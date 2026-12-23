@@ -244,11 +244,10 @@ use kiseki_common::locks::LockOrDie;
 ///   shard topology is committed so the immediately-following gateway
 ///   write routes through `shard_map`. The data path serializes on
 ///   this call only the first time a namespace is touched.
-/// - **Safe under concurrent calls**: multiple gateway threads racing
-///   on the same fresh namespace must converge on one topology
-///   (`ControlError::Rejected("namespace creation in progress")` is
-///   the expected raced loser; the runtime impl swallows it and
-///   waits-then-returns).
+/// - **Safe under concurrent calls**: gateways racing on one fresh namespace
+///   converge on one topology, and each of them succeeds.
+/// - **Recorded** (I-A7): the creation is in the audit log before it takes
+///   effect. An error means the caller must not create the namespace itself.
 #[async_trait::async_trait]
 pub trait NamespaceProvisioner: Send + Sync {
     /// Ensure the namespace exists in the control-plane shard map
@@ -1829,125 +1828,110 @@ impl InMemoryGateway {
     /// Used by `create_bucket` so the composition store has a registered
     /// namespace before any object write targets it.
     ///
-    /// ADR-040 Phase 18 — when running with a Raft log attached, the
-    /// new namespace is replicated to followers via a `NamespaceCreate`
-    /// delta. Without this, follower hydrators see Create deltas for an
-    /// unregistered namespace and skip them indefinitely
-    /// (`reason="namespace_not_registered"`), producing the cross-node
-    /// 404 symptom we hit on the GCP perf cluster. The local
-    /// registration happens *first* (and is idempotent) so subsequent
-    /// writes on the same node don't race the Raft round-trip; the
-    /// emitted delta then catches followers up. If the Raft emit
-    /// itself fails (`KeyOutOfRange`, `LeaderUnavailable`, etc.), the
-    /// local registration is rolled back so the next call can retry
-    /// against the actual leader rather than serving locally with no
-    /// follower visibility.
+    /// # Errors
+    /// The provisioner's refusal, [`register_new_namespace`]'s error, or
+    /// [`GatewayError::PreconditionFailed`] if another tenant has the name.
     pub async fn ensure_namespace_exists(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<(), GatewayError> {
-        // ADR-033 §1: if a multi-shard topology provisioner is wired,
-        // create the namespace in the control-plane shard map BEFORE
-        // the local composition registration. The provisioner submits
-        // CreateNamespace to the cluster-control Raft group, which
-        // hydrates this gateway's shard_map via the apply hook
-        // (`ControlStateMachine::hydrate_shard_map`) on every node.
-        // After this returns the gateway's `route_to_shard` lookup
-        // covers the fresh namespace's N shards — without it the
-        // first PUT lands on one Raft leader and PUT throughput
-        // collapses (RCA: 2026-05-17).
-        //
-        // Avoid the provisioner call when the namespace is already in
-        // the local shard_map (fast path: every subsequent PUT in the
-        // same namespace skips the trip).
-        let already_provisioned = {
-            let guard = self.shard_map.read().lock_or_die("mem_gateway.unknown");
-            guard
-                .as_ref()
-                .is_some_and(|sm| sm.namespace_exists(&namespace_id.0.to_string()))
-        };
-        if !already_provisioned {
+        // ADR-033 §1: the control plane's shard map is the truth about a
+        // namespace. A provisioner creates it there, and in the audit log
+        // first (I-A7). If it cannot, nothing is registered here either: a
+        // namespace of this node's own would be unrecorded and off the map.
+        if !self.in_shard_map(namespace_id) {
             let provisioner = self
                 .namespace_provisioner
                 .read()
                 .lock_or_die("mem_gateway.unknown")
                 .clone();
             if let Some(p) = provisioner {
-                if let Err(e) = p.provision(namespace_id, tenant_id).await {
-                    tracing::warn!(
-                        namespace_id = %namespace_id.0,
-                        error = %e,
-                        "ensure_namespace_exists: provisioner failed — falling back to local single-shard registration",
-                    );
-                    // Don't bail — proceed with the legacy path so a
-                    // transient control-plane outage doesn't make all
-                    // writes 5xx. The follower hydrator path still
-                    // syncs the composition state via the per-shard
-                    // log; routing degrades to single-shard until the
-                    // next call hits a healthy provisioner.
-                }
+                p.provision(namespace_id, tenant_id).await?;
             }
         }
+        if let Some(ns) = self.compositions.namespace(namespace_id) {
+            return if same_tenant(ns.tenant_id, tenant_id) {
+                Ok(())
+            } else {
+                Err(GatewayError::PreconditionFailed(
+                    "the namespace name is taken".into(),
+                ))
+            };
+        }
+        let registered = register_new_namespace(&self.compositions, tenant_id, namespace_id).await;
+        if registered.is_err() && self.in_shard_map(namespace_id) {
+            // The control plane registers it on every node, so the delta was
+            // a second copy of that news, and its loss costs nothing.
+            self.compositions
+                .add_namespace(new_namespace(tenant_id, namespace_id));
+            return Ok(());
+        }
+        registered
+    }
 
-        let shard_id = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
-        let ns = kiseki_composition::namespace::Namespace {
-            id: namespace_id,
-            tenant_id,
-            shard_id,
-            read_only: false,
-            versioning_enabled: false,
-            compliance_tags: Vec::new(),
-            tier_policy: Vec::new(),
-            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-            read_staleness_pref_ms: None,
-        };
-        // Phase 1: local mutation + capture log handle. Scope the
-        // MutexGuard so it drops before any .await point.
-        let log = {
-            let comps = self.compositions.as_ref();
-            if comps.namespace(namespace_id).is_some() {
-                return Ok(()); // already registered locally; no-op
-            }
-            comps.add_namespace(ns.clone());
-            comps.log()
-        };
-        // Phase 2: replicate to followers if a Raft log is attached.
-        if let Some(log) = log {
-            match kiseki_composition::log_bridge::emit_namespace_create(
-                log.as_ref(),
-                shard_id,
-                tenant_id,
-                &ns,
-            )
-            .await
-            {
-                Ok(_seq) => {
-                    tracing::debug!(
-                        namespace_id = %namespace_id.0,
-                        "ensure_namespace_exists: NamespaceCreate replicated via Raft",
-                    );
-                    Ok(())
-                }
-                Err(e) => {
-                    // Roll back the local registration — without
-                    // follower visibility this would be a stealth
-                    // single-node namespace.
-                    let comps = self.compositions.as_ref();
-                    comps.remove_namespace(namespace_id);
-                    tracing::warn!(
-                        namespace_id = %namespace_id.0,
-                        error = %e,
-                        "ensure_namespace_exists: Raft emit failed — rolled back local registration",
-                    );
-                    Err(GatewayError::Upstream(format!(
-                        "namespace replication failed: {e}"
-                    )))
-                }
-            }
-        } else {
-            // Single-node / no-Raft mode: local-only is the contract.
-            Ok(())
+    fn in_shard_map(&self, namespace_id: kiseki_common::ids::NamespaceId) -> bool {
+        self.shard_map
+            .read()
+            .lock_or_die("mem_gateway.unknown")
+            .as_ref()
+            .is_some_and(|sm| sm.namespace_exists(&namespace_id.0.to_string()))
+    }
+}
+
+/// A namespace as a first touch makes it: writable, with no policy.
+fn new_namespace(
+    tenant_id: kiseki_common::ids::OrgId,
+    namespace_id: kiseki_common::ids::NamespaceId,
+) -> kiseki_composition::namespace::Namespace {
+    kiseki_composition::namespace::Namespace {
+        id: namespace_id,
+        tenant_id,
+        shard_id: kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
+        read_only: false,
+        versioning_enabled: false,
+        compliance_tags: Vec::new(),
+        tier_policy: Vec::new(),
+        size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
+    }
+}
+
+/// Register a new namespace in `compositions` and, with a log attached, tell
+/// the followers (a `NamespaceCreate` delta, ADR-040). If they cannot be told
+/// it is taken out again: they would skip every object written to it.
+///
+/// # Errors
+/// [`GatewayError::Upstream`] if the delta did not commit.
+pub async fn register_new_namespace(
+    compositions: &CompositionStore,
+    tenant_id: kiseki_common::ids::OrgId,
+    namespace_id: kiseki_common::ids::NamespaceId,
+) -> Result<(), GatewayError> {
+    let ns = new_namespace(tenant_id, namespace_id);
+    compositions.add_namespace(ns.clone());
+    let Some(log) = compositions.log() else {
+        return Ok(());
+    };
+    let sent = kiseki_composition::log_bridge::emit_namespace_create(
+        log.as_ref(),
+        ns.shard_id,
+        tenant_id,
+        &ns,
+    )
+    .await;
+    match sent {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            compositions.remove_namespace(namespace_id);
+            tracing::warn!(
+                namespace_id = %namespace_id.0,
+                error = %e,
+                "NamespaceCreate not replicated; the local registration is rolled back",
+            );
+            Err(GatewayError::Upstream(format!(
+                "namespace replication failed: {e}"
+            )))
         }
     }
 }
@@ -4861,6 +4845,43 @@ mod chunking_tests {
         );
         gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
         (gw, tenant, namespace)
+    }
+
+    struct RefusingProvisioner;
+
+    #[async_trait::async_trait]
+    impl NamespaceProvisioner for RefusingProvisioner {
+        async fn provision(&self, _: NamespaceId, _: OrgId) -> Result<(), GatewayError> {
+            Err(GatewayError::ServiceUnavailable("not recorded".into()))
+        }
+    }
+
+    /// I-A7: a namespace the provisioner refused does not exist here either.
+    /// The gateway used to log the refusal and register it locally.
+    #[tokio::test]
+    async fn a_refused_first_touch_creates_nothing() {
+        let (gw, tenant, _) = build_gateway().await;
+        gw.set_namespace_provisioner(Arc::new(RefusingProvisioner));
+        let fresh = NamespaceId(uuid::Uuid::from_u128(902));
+        let refused = gw.ensure_namespace_exists(tenant, fresh).await;
+        assert!(
+            matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+            "{refused:?}"
+        );
+        assert!(gw.compositions_handle().namespace(fresh).is_none());
+    }
+
+    /// Another tenant's namespace is not one's own to have created.
+    #[tokio::test]
+    async fn a_first_touch_of_another_tenants_namespace_is_refused() {
+        let (gw, tenant, namespace) = build_gateway().await;
+        let other = OrgId(uuid::Uuid::from_u128(903));
+        let refused = gw.ensure_namespace_exists(other, namespace).await;
+        assert!(
+            matches!(refused, Err(GatewayError::PreconditionFailed(_))),
+            "{refused:?}"
+        );
+        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
     }
 
     /// Composition for a 384 MiB write must reference at least 2 chunks.

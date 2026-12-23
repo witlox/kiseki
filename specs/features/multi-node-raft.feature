@@ -702,7 +702,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   Scenario: A namespace creation is recorded in its tenant's audit trail
     Given a 3-node kiseki cluster with cross-tenant audit reads enabled
     When the admin creates a 1-shard namespace via admin HTTP
-    And a client creates a new S3 bucket on the control-plane leader
+    And a client creates a new S3 bucket on a control-plane follower
     Then every node's audit log records both namespace creations, requested and applied, in each owner's trail
 
   # I-A7 (cluster-admin access with the tenant's answer; policy; maintenance),

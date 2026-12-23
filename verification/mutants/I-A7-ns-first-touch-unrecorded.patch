@@ -1,12 +1,19 @@
-diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
---- a/crates/kiseki-server/src/runtime.rs
-+++ b/crates/kiseki-server/src/runtime.rs
-@@ -851,7 +851,7 @@
-                 let leads = ctrl.raft().current_leader().await == Some(node_id);
-                 let proposer = Arc::clone(&ctrl);
-                 let resp = crate::control_audit::topology_change_audited(
--                    Some(audit),
-+                    { drop(audit); None }, // MUTANT: first touch proposes unrecorded
-                     leads,
-                     kiseki_control::control_audit::GATEWAY_ACTOR,
-                     action,
+diff --git a/crates/kiseki-server/src/first_touch.rs b/crates/kiseki-server/src/first_touch.rs
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -89,13 +89,8 @@
+     action: ControlAuditAction,
+     cmd: ControlCommand,
+ ) -> Result<(), Status> {
+-    let submitted = audited(
+-        audit,
+-        GATEWAY_ACTOR.to_owned(),
+-        action,
+-        move || async move { registry.create_namespace(cmd).await },
+-    )
+-    .await;
++    drop((audit, action)); // MUTANT: proposed unrecorded
++    let submitted = registry.create_namespace(cmd).await;
+     match submitted {
+         Err(s) if s.code() == tonic::Code::AlreadyExists => Ok(()),
+         other => other,

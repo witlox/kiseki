@@ -1264,6 +1264,12 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
+            // Another tenant has the name.
+            crate::error::GatewayError::PreconditionFailed(_) => s3_error_response(
+                StatusCode::CONFLICT,
+                "BucketAlreadyExists",
+                "The requested bucket name is not available.",
+            ),
             other => gateway_error_fallback(other),
         };
     }

@@ -1,0 +1,25 @@
+diff --git a/crates/kiseki-server/src/first_touch.rs b/crates/kiseki-server/src/first_touch.rs
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -187,17 +187,10 @@
+             return Ok(());
+         }
+         let store = Arc::clone(&self.compositions);
+-        audited(
+-            Arc::clone(&self.audit),
+-            GATEWAY_ACTOR.to_owned(),
+-            creation(namespace_id, tenant_id, 1),
+-            move || async move {
+-                register_new_namespace(&store, tenant_id, namespace_id)
+-                    .await
+-                    .map_err(|e| Status::unavailable(e.to_string()))
+-            },
+-        )
+-        .await
++        // MUTANT: created unrecorded
++        register_new_namespace(&store, tenant_id, namespace_id)
++            .await
++            .map_err(|e| Status::unavailable(e.to_string()))
+         .map_err(|s| refusal(&s))
+     }
+ }

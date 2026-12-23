@@ -635,7 +635,14 @@ async fn api_create_sharded_namespace(
     let submitted =
         crate::control_audit::topology_change_audited(recorder, leads, ADMIN_ACTOR, action, {
             let control = Arc::clone(cluster_control_store);
-            move || async move { control.submit(cmd).await }
+            move || async move {
+                let response = control.submit(cmd).await?;
+                // Lost to a creation since the check above: not ours to
+                // record as applied, or to answer 201 with our shard ids.
+                crate::storage_admin::refused_by_control_plane("CreateNamespace", &response)
+                    .map_err(|s| std::io::Error::other(s.message().to_owned()))?;
+                Ok(response)
+            }
         })
         .await;
     match submitted {
@@ -693,7 +700,7 @@ async fn api_create_sharded_namespace(
             // leader-only, so this node hosts a (follower) replica of
             // every shard and `shard_health` sees each leader once the
             // assigned leader's `AppendEntries` arrives. 30 s upper
-            // bound matches `ControlPlaneProvisioner::provision`.
+            // bound matches `first_touch::WRITABLE_WAIT`.
             if let Some(log) = state.log_store.as_ref() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 for s in &shards {
@@ -736,6 +743,8 @@ async fn api_create_sharded_namespace(
             // to retry against the leader.
             let code = if msg.contains("forward request to") {
                 StatusCode::MISDIRECTED_REQUEST
+            } else if msg.contains("already exists") {
+                StatusCode::CONFLICT
             } else if msg.starts_with("audit log:") || msg.starts_with("an earlier action") {
                 // Route (a): not recorded, so not attempted.
                 StatusCode::SERVICE_UNAVAILABLE

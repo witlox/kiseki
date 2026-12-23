@@ -749,198 +749,6 @@ fn parse_node_metadata_soft_limit_from_metrics(text: &str) -> Option<u64> {
     None
 }
 
-/// `NamespaceProvisioner` impl backed by the control-plane Raft group.
-///
-/// Called from the gateway's `ensure_namespace_exists` on the first
-/// touch of a fresh namespace (ADR-033 §1). Submits a
-/// `ControlCommand::CreateNamespace` that hydrates the
-/// `NamespaceShardMapStore` on every node via the state machine's
-/// apply hook. Subsequent writes route by `hashed_key` range.
-///
-/// Idempotent: re-submission of an already-existing namespace is
-/// caught both in `ensure_namespace_exists`'s `shard_map` fast-path
-/// check and (defensively) by the state machine's `apply_command`
-/// which returns the existing shard count.
-struct ControlPlaneProvisioner {
-    ctrl_store: Arc<crate::cluster_control::OpenRaftControlStore>,
-    /// I-A7: records each first-touch `CreateNamespace` by route (a).
-    audit: Arc<crate::control_audit::ControlAuditLog>,
-    node_id: u64,
-    raft_store: Arc<kiseki_log::RaftShardStore>,
-    active_nodes: Vec<kiseki_common::ids::NodeId>,
-    raft_runtime: tokio::runtime::Handle,
-}
-
-#[async_trait::async_trait]
-impl kiseki_gateway::mem_gateway::NamespaceProvisioner for ControlPlaneProvisioner {
-    async fn provision(
-        &self,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        tenant_id: kiseki_common::ids::OrgId,
-    ) -> Result<(), kiseki_gateway::error::GatewayError> {
-        // First-touch defaults to N=1 (single-shard). The system path
-        // (S3 buckets created by casual `aws s3 cp`, NFS / FUSE root
-        // mount) is overwhelmingly sequential — one client, one key
-        // at a time — and pays no benefit from the formula's `3×N`
-        // fanout while paying its per-shard apply/hydrator overhead.
-        // Per ADR-033 §1, the formula targets **tenant-admin-created
-        // namespaces** with parallel-write workloads; those clients
-        // route through `POST /admin/topology/namespaces` (which
-        // accepts an explicit `shards: u32`), not through first-touch.
-        let n: u32 = 1;
-        let shards: Vec<crate::cluster_control::commands::ShardRecord> =
-            kiseki_control::shard_topology::compute_shard_ranges(n, &self.active_nodes)
-                .into_iter()
-                .map(|r| crate::cluster_control::commands::ShardRecord {
-                    shard_id: r.shard_id,
-                    range_start: r.range_start,
-                    range_end: r.range_end,
-                    leader_node: r.leader_node,
-                    members: r.members.clone(),
-                })
-                .collect();
-        let shard_ids: Vec<kiseki_common::ids::ShardId> =
-            shards.iter().map(|s| s.shard_id).collect();
-        let cmd = crate::cluster_control::ControlCommand::CreateNamespace {
-            namespace_id: namespace_id.0.to_string(),
-            tenant_id,
-            shards,
-            // First-touch namespaces (S3 bucket auto-create, NFS /
-            // FUSE root) genuinely have no policy — defaults are the
-            // correct fidelity here, matching what
-            // `ensure_namespace_exists` registers locally.
-            fidelity: crate::cluster_control::NamespaceFidelity::default(),
-        };
-        // The data path may be on the host tokio runtime; openraft's
-        // client_write must run on the Raft runtime. Cross to the
-        // Raft runtime so we don't deadlock when the leader's apply
-        // pipeline parks on the host runtime's reactor.
-        let ctrl = Arc::clone(&self.ctrl_store);
-        let store = Arc::clone(&self.raft_store);
-        let audit = Arc::clone(&self.audit);
-        let node_id = self.node_id;
-        let action = kiseki_control::control_audit::ControlAuditAction::CreateNamespace {
-            namespace_id: namespace_id.0.to_string(),
-            tenant: tenant_id,
-            shards: shard_ids.len(),
-            via: "gateway first touch",
-        };
-        // submit_and_wait_for_voters waits for all voters to receive
-        // the CreateNamespace log entry — the apply hook will have
-        // fired (or will fire imminently) on every node. After that
-        // the *control-plane leader* (the node whose `submit`
-        // returned `Ok`) initializes membership on each fresh
-        // per-shard Raft group so writes can land. Followers learn
-        // membership through AppendEntries.
-        //
-        // Earlier this branch was gated on `is_bootstrap` (the
-        // `KISEKI_BOOTSTRAP=true` flag), under the assumption that
-        // the bootstrap node was always the control-plane Raft
-        // leader. That breaks the moment leadership rotates to any
-        // other node: the bootstrap's `submit` returns
-        // `ForwardToLeader` (Err, so the initialize branch is
-        // skipped), and the actual leader has `is_bootstrap=false`
-        // (so it also skips). The new per-shard group ends up
-        // created on every node via the apply hook but with no
-        // membership initialized — no election, no leader, every
-        // write 5xx's with "leader unavailable" until a node
-        // restart. CI tracing pinned this 2026-05-19: control-plane
-        // term T3 had node-2 as leader; node-1's provision returned
-        // ForwardToLeader, the test retried via node-2, node-2
-        // submitted successfully but skipped initialize because
-        // `is_bootstrap=false`.
-        //
-        // The leader is the only node whose `submit` can succeed
-        // (openraft maps follower writes to `ForwardToLeader` Err),
-        // so gating on `resp.is_ok()` alone is equivalent to "I am
-        // the control-plane leader" — which is the right condition
-        // for who-initializes-the-new-shard.
-        let mut provisioning =
-            crate::control_audit::AbortOnDrop(self.raft_runtime.spawn(async move {
-                // I-A7, route (a) (R1 rev 4): recorded before it is
-                // proposed; a follower refuses unrecorded, as Raft would.
-                let leads = ctrl.raft().current_leader().await == Some(node_id);
-                let proposer = Arc::clone(&ctrl);
-                let resp = crate::control_audit::topology_change_audited(
-                    Some(audit),
-                    leads,
-                    kiseki_control::control_audit::GATEWAY_ACTOR,
-                    action,
-                    move || async move {
-                        proposer
-                            .submit_and_wait_for_voters(cmd, std::time::Duration::from_secs(10))
-                            .await
-                    },
-                )
-                .await;
-                // GH #101: the per-shard Raft membership is initialized by
-                // each shard's assigned `leader_node` via the control-plane
-                // apply hook (`ShardStoreApplyHook::on_create_namespace`),
-                // not here — that is what distributes leadership across
-                // nodes. This path only waits for the result below.
-                //
-                // Completing the namespace-creation contract: `provision`
-                // must not return success until each fresh shard has an
-                // elected leader. Without this, callers like S3
-                // `CreateBucket` would receive `200 OK` for a bucket
-                // that is not yet writable — the subsequent `PutObject`
-                // races the per-shard Raft election and 5xx's with
-                // `leader unavailable: ShardId(...)`. Same contract
-                // logic for any namespace-creating path (admin API,
-                // future first-touch auto-provisioning): when this
-                // function returns success, the namespace is fully
-                // ready for writes.
-                //
-                // openraft's `Raft::initialize()` returns once the
-                // configuration is recorded locally but BEFORE the
-                // election has converged across the cluster.
-                // `shard_health` returns `ShardNotFound` on a voter
-                // that hasn't applied the CreateNamespace yet, so the
-                // same poll naturally absorbs the apply-lag race too.
-                // 30 s upper bound matches the BDD harness's outer
-                // retry budget — if consensus genuinely hasn't
-                // happened in 30 s, something is wrong and the
-                // failure should surface, not be hidden by a longer
-                // wait.
-                if resp.is_ok() {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    for shard_id in &shard_ids {
-                        while std::time::Instant::now() < deadline {
-                            if let Ok(info) =
-                                kiseki_log::LogOps::shard_health(&*store, *shard_id).await
-                            {
-                                if info.leader.is_some() {
-                                    break;
-                                }
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                    }
-                }
-                resp
-            }));
-        let res = (&mut provisioning.0).await.map_err(|e| {
-            kiseki_gateway::error::GatewayError::Upstream(format!("raft join failed: {e}"))
-        })?;
-        match res {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                // The control-plane state machine is idempotent: a
-                // race-loser's submit gets `AlreadyExists` from the
-                // local store. Treat that as success — the topology
-                // is committed.
-                let msg = e.to_string();
-                if msg.contains("AlreadyExists") || msg.contains("already exists") {
-                    return Ok(());
-                }
-                Err(kiseki_gateway::error::GatewayError::Upstream(format!(
-                    "namespace provision: {e}"
-                )))
-            }
-        }
-    }
-}
-
 /// GH #192: `NamespaceRegistrar` impl that bridges control-plane
 /// `CreateNamespace` applies (live submit, restart log replay,
 /// snapshot install) into the gateway's volatile namespace registry.
@@ -1593,7 +1401,7 @@ pub async fn run_main(
         //   registration in `ensure_namespace_exists`.
         // * Fresh tenant namespaces (created via
         //   `POST /admin/topology/namespaces` or first-touch through
-        //   `ControlPlaneProvisioner`) get the formula's full
+        //   `ControlPlaneNamespaces`) get the formula's full
         //   `max(min(3×N, 64), 3)` shards. That's where the multi-
         //   shard fanout actually pays off — tenants run parallel
         //   workloads across many keys.
@@ -3392,49 +3200,54 @@ pub async fn run_main(
         gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(ctrl))));
     }
 
-    // ADR-033 §1: wire the first-touch provisioner so any namespace
-    // touched for the first time by S3, NFS, FUSE, or native gets
-    // registered in the control-plane shard map. First-touch creates
-    // single-shard namespaces (safe for the sequential workloads that
-    // dominate the system path); tenant-admin-created namespaces go
-    // through `POST /admin/topology/namespaces` with an explicit
-    // shard count for parallel-write fanout. See
-    // `ControlPlaneProvisioner::provision`.
-    //
-    // Only wired in multi-node mode where `cluster_control_store`
-    // exists; single-node smoke clusters fall back to the legacy
-    // single-shard `comps.add_namespace` path.
-    if let (Some(ctrl_store), Some(raft_store)) = (
+    // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):
+    // an approval then holds on every node, and past a restart. Without a
+    // control plane, access requests stay on this node, in memory.
+    let control_registry = match cluster_control_store.as_ref() {
+        Some(ctrl) => Some(Arc::new(
+            crate::cluster_control::hold_registry::ControlRaftRegistry::new(
+                Arc::clone(ctrl),
+                cfg.node_id,
+            )
+            .with_forwarding(
+                admin_peers.clone(),
+                cfg.tls.as_ref().map(peer_client_tls).transpose()?,
+            ),
+        )),
+        None => None,
+    };
+
+    // ADR-033 §1, I-A7: a bucket's first touch creates its namespace, recorded
+    // first, in the control plane or, without one, in this node's store.
+    let namespace_audit: Arc<dyn kiseki_control::control_audit::ControlAuditRecorder> = Arc::new(
+        crate::control_audit::ControlAuditLog::new(Arc::clone(&audit_for_ui), cfg.node_id),
+    );
+    if let (Some(control), Some(registry), Some(raft_store)) = (
         cluster_control_store.as_ref(),
+        control_registry.as_ref(),
         raft_shard_store_for_admin.as_ref(),
     ) {
-        let active_nodes: Vec<kiseki_common::ids::NodeId> = cfg
+        let mut active_nodes: Vec<kiseki_common::ids::NodeId> = cfg
             .raft_peers
             .iter()
             .map(|(id, _)| kiseki_common::ids::NodeId(*id))
             .collect();
-        let active_nodes = if active_nodes.is_empty() {
-            vec![kiseki_common::ids::NodeId(cfg.node_id)]
-        } else {
-            active_nodes
-        };
-        let provisioner = Arc::new(ControlPlaneProvisioner {
-            ctrl_store: Arc::clone(ctrl_store),
-            audit: Arc::new(crate::control_audit::ControlAuditLog::new(
-                Arc::clone(&audit_for_ui),
-                cfg.node_id,
-            )),
-            node_id: cfg.node_id,
+        if active_nodes.is_empty() {
+            active_nodes.push(kiseki_common::ids::NodeId(cfg.node_id));
+        }
+        gw.set_namespace_provisioner(Arc::new(crate::first_touch::ControlPlaneNamespaces {
+            control: Arc::clone(control),
+            registry: Arc::clone(registry),
+            audit: namespace_audit,
             raft_store: Arc::clone(raft_store),
             active_nodes,
             raft_runtime: raft_store.raft_runtime_handle(),
-        });
-        gw.set_namespace_provisioner(provisioner);
-        tracing::info!(
-            "gateway namespace provisioner: wired \
-             (ADR-033 §1 first-touch single-shard; tenant-admin path \
-             via POST /admin/topology/namespaces for multi-shard)",
-        );
+        }));
+    } else {
+        gw.set_namespace_provisioner(Arc::new(crate::first_touch::LocalNamespaces {
+            compositions: gw.compositions_handle(),
+            audit: namespace_audit,
+        }));
     }
 
     // FUSE / NFS `fsync(2)` correctness under the eventual-durability
@@ -3588,22 +3401,6 @@ pub async fn run_main(
         Arc::new(kiseki_control::namespace::NamespaceStore::new());
     let drain_orchestrator: Arc<kiseki_control::node_lifecycle::DrainOrchestrator> =
         Arc::new(kiseki_control::node_lifecycle::DrainOrchestrator::new());
-    // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):
-    // an approval then holds on every node, and past a restart. Without a
-    // control plane, access requests stay on this node, in memory.
-    let control_registry = match cluster_control_store.as_ref() {
-        Some(ctrl) => Some(Arc::new(
-            crate::cluster_control::hold_registry::ControlRaftRegistry::new(
-                Arc::clone(ctrl),
-                cfg.node_id,
-            )
-            .with_forwarding(
-                admin_peers.clone(),
-                cfg.tls.as_ref().map(peer_client_tls).transpose()?,
-            ),
-        )),
-        None => None,
-    };
     let access_requests: Arc<dyn kiseki_control::iam::AccessRequestRegistry> =
         match control_registry.as_ref() {
             Some(r) => Arc::clone(r) as _,

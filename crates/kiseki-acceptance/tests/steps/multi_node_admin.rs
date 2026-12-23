@@ -1201,25 +1201,19 @@ async fn when_admin_create_sharded_ns(w: &mut KisekiWorld, shards: u32) {
 }
 
 /// I-A7: S3 `CreateBucket` of a fresh bucket, which provisions its
-/// namespace through the gateway's first touch. Sent to the node that
-/// accepted the admin namespace create, the control-plane leader: on a
-/// follower the provisioner refuses and the gateway falls back to a local
-/// single-shard namespace, which proposes no `CreateNamespace`.
-#[when("a client creates a new S3 bucket on the control-plane leader")]
-async fn when_create_new_bucket_on_leader(w: &mut KisekiWorld) {
+/// namespace through the gateway's first touch. Sent to a control-plane
+/// follower, which records it and forwards the command to the leader. Before
+/// 2026-12-23 a follower made a local namespace instead, with no record.
+#[when("a client creates a new S3 bucket on a control-plane follower")]
+async fn when_create_new_bucket_on_follower(w: &mut KisekiWorld) {
     let bucket = format!("ia7-{}", uuid::Uuid::new_v4().simple());
-    let leader_port: u16 = w
-        .cluster
-        .name_index_state
-        .get("ns99_leader_port")
-        .and_then(|p| p.parse().ok())
-        .expect("the admin namespace step recorded the leader's port");
     let (base, http) = {
         let g = cluster(w);
+        let leader = control_leader(g).await;
         let n = g
-            .nodes()
-            .find(|n| n.ports.metrics == leader_port)
-            .expect("one node has the leader's port");
+            .running_nodes()
+            .find(|n| n.node_id != leader)
+            .expect("a node other than the control-plane leader");
         (n.s3_base.clone(), n.http.clone())
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1831,7 +1825,7 @@ async fn then_chunks_evacuated(w: &mut KisekiWorld, width: u32, drained: u64) {
     for c in &chunks {
         let mut held = std::collections::BTreeSet::new();
         for node in guard.nodes().filter(|n| n.node_id != drained) {
-            let v = get_json(node, &format!("admin/chunk/{c}")).await;
+            let v = get_json(node, &format!("admin/test/chunk/{c}")).await;
             // Fragment 0 may be stored as the whole chunk (PutFragment
             // writes index 0 through `write_chunk`), so it is read from
             // `fragment0_bytes`: what `GetFragment(0)` serves. Not
@@ -3588,7 +3582,7 @@ async fn nodes_holding_chunks_by_id(w: &KisekiWorld) -> (Vec<String>, Vec<u64>) 
     for node in guard.nodes() {
         let mut has = false;
         for c in &chunks {
-            let v = get_json(node, &format!("admin/chunk/{c}")).await;
+            let v = get_json(node, &format!("admin/test/chunk/{c}")).await;
             let local = v
                 .get("has_chunk_local")
                 .and_then(serde_json::Value::as_bool)

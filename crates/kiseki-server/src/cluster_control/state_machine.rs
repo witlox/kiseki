@@ -263,7 +263,10 @@ impl StateMachineInner {
         let r = self.apply_command(cmd);
         let dispatch = !matches!(
             r,
-            ControlResponse::PolicyRejected { .. } | ControlResponse::SplitRejected { .. }
+            ControlResponse::PolicyRejected { .. }
+                | ControlResponse::SplitRejected { .. }
+                // Its shards are not in the map; they get no Raft group.
+                | ControlResponse::NamespaceExists { .. }
         );
         (r, dispatch)
     }
@@ -431,13 +434,10 @@ impl StateMachineInner {
                 fidelity,
             } => {
                 if self.namespaces.contains_key(namespace_id) {
-                    // Idempotent on replay: ignore re-creation. The
-                    // count returned matches what's already in the
-                    // map so admin RPCs see a stable response.
-                    let existing_count = u32::try_from(self.namespaces[namespace_id].shards.len())
-                        .unwrap_or(u32::MAX);
-                    return ControlResponse::NamespaceCreated {
-                        shard_count: existing_count,
+                    // Changes nothing, and says so: the proposer's record
+                    // must not claim a creation (I-A7).
+                    return ControlResponse::NamespaceExists {
+                        namespace_id: namespace_id.clone(),
                     };
                 }
                 let mut shards: Vec<ShardSnapshot> =
@@ -1499,7 +1499,14 @@ mod tests {
         // openraft replays committed entries on snapshot install
         // followed by tail catch-up, and any non-idempotent apply
         // would diverge replicas.
-        assert_eq!(resp2, ControlResponse::NamespaceCreated { shard_count: 1 });
+        assert_eq!(
+            resp2,
+            ControlResponse::NamespaceExists { namespace_id: ns() }
+        );
+        assert!(
+            !sm.apply_outcome(&cmd).1,
+            "no Raft group for a loser's shard"
+        );
         assert_eq!(sm.namespaces[&ns()].version, 1);
         assert_eq!(sm.namespaces[&ns()].shards.len(), 1);
     }

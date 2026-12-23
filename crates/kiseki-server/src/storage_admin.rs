@@ -1975,6 +1975,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "SubmitControlCommand: this node is not the control-plane leader",
                 ));
             }
+            first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
             let cmd = cmd
                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
                 .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;
@@ -2511,8 +2512,9 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
     match cmd {
         // `SplitShard` on a source leader that does not lead the control
         // plane; retention holds, access requests and their answers taken
-        // by a follower.
+        // by a follower; a gateway's first touch (`first_touch_shape`).
         C::RecordSplit { .. }
+        | C::CreateNamespace { .. }
         | C::SetRetentionHold { .. }
         | C::ReleaseRetentionHold { .. }
         | C::RecordAccessRequest { .. }
@@ -2521,8 +2523,7 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
         C::RecordMerge { .. } => merge_wired,
         // Proposed locally by the node that decides them, or (placement
         // policy, workload params, retire) by nothing in production.
-        C::CreateNamespace { .. }
-        | C::RetireShard { .. }
+        C::RetireShard { .. }
         | C::UpsertNodeInventory { .. }
         | C::SetPlacementPolicy { .. }
         | C::SetWorkloadParams { .. }
@@ -2574,8 +2575,61 @@ pub(crate) fn refused_by_control_plane(
         | R::AccessRejected { reason } => Err(Status::failed_precondition(format!(
             "{op}: refused by the control plane: {reason}"
         ))),
+        R::NamespaceExists { namespace_id } => Err(Status::already_exists(format!(
+            "{op}: namespace {namespace_id} already exists"
+        ))),
         _ => Ok(()),
     }
+}
+
+/// I-A7: a forwarded `CreateNamespace` is a gateway's first touch and nothing
+/// more: one new shard over the whole key range, placed on voters, with no
+/// policy. A storage node cannot choose a layout or a policy this way, or
+/// put a shard that is in use into a second map.
+async fn first_touch_shape(
+    state: &crate::cluster_control::ControlStateMachine,
+    voters: &[(u64, String)],
+    cmd: &crate::cluster_control::ControlCommand,
+) -> Result<(), Status> {
+    use crate::cluster_control::ControlCommand as C;
+    let C::CreateNamespace {
+        namespace_id,
+        shards,
+        fidelity,
+        ..
+    } = cmd
+    else {
+        return Ok(());
+    };
+    // Apply answers `NamespaceExists` and changes nothing. A forward sent
+    // again after its first reply was lost ends here.
+    if state.namespace(namespace_id).await.is_some() {
+        return Ok(());
+    }
+    let denied = |why: &str| {
+        Err(Status::permission_denied(format!(
+            "SubmitControlCommand: a forwarded CreateNamespace {why}"
+        )))
+    };
+    let [shard] = shards.as_slice() else {
+        return denied("has one shard");
+    };
+    if shard.range_start != [0; 32] || shard.range_end != [0xff; 32] {
+        return denied("covers the whole key range");
+    }
+    if *fidelity != crate::cluster_control::NamespaceFidelity::default() {
+        return denied("carries no policy");
+    }
+    let is_voter = |n: &kiseki_common::ids::NodeId| voters.iter().any(|(id, _)| *id == n.0);
+    if !is_voter(&shard.leader_node) || !shard.members.iter().all(is_voter) {
+        return denied("is placed on voters");
+    }
+    if state.split_owner(shard.shard_id).await
+        != crate::cluster_control::state_machine::ShardOwner::Unknown
+    {
+        return denied("names a new shard");
+    }
+    Ok(())
 }
 
 /// Who may propose `cmd` through `SubmitControlCommand` (D41, owner
@@ -5960,6 +6014,133 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
     }
 
+    /// The same at the handler. Sent again, a creation that committed is
+    /// answered as one that exists, not as a misshapen one.
+    #[tokio::test]
+    async fn submit_control_command_admits_only_a_first_touch() {
+        use crate::cluster_control::commands::{NamespaceFidelity, ShardRecord};
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let peers = std::collections::BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let ctrl = crate::cluster_control::OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &listener.registry(),
+            Arc::new(crate::cluster_control::NoopApplyHook),
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("control store");
+        while ctrl.raft().current_leader().await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ctrl = Arc::new(ctrl);
+        let grpc = StorageAdminGrpc {
+            self_node_id: 1,
+            cluster_control: Some(Arc::clone(&ctrl)),
+            ..StorageAdminGrpc::for_tests()
+        };
+        let forward = |shards: &[u128]| {
+            Request::new(pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(&C::CreateNamespace {
+                    namespace_id: "ns".into(),
+                    tenant_id: OrgId(uuid::Uuid::nil()),
+                    shards: shards
+                        .iter()
+                        .map(|n| ShardRecord {
+                            shard_id: ShardId(uuid::Uuid::from_u128(*n)),
+                            range_start: [0; 32],
+                            range_end: [0xff; 32],
+                            leader_node: NodeId(1),
+                            members: vec![NodeId(1)],
+                        })
+                        .collect(),
+                    fidelity: NamespaceFidelity::default(),
+                })
+                .unwrap(),
+                wait_for_voters: false,
+            })
+        };
+        let err = grpc
+            .submit_control_command(forward(&[50, 51]))
+            .await
+            .expect_err("two shards");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+        assert!(ctrl.state().namespace("ns").await.is_none());
+        grpc.submit_control_command(forward(&[50]))
+            .await
+            .expect("a first touch");
+        let err = grpc
+            .submit_control_command(forward(&[50]))
+            .await
+            .expect_err("sent again");
+        assert_eq!(err.code(), tonic::Code::AlreadyExists, "{err:?}");
+    }
+
+    /// A storage node may forward a gateway's first touch, not a namespace
+    /// with a layout or policy of its choosing, nor one over a used shard.
+    #[tokio::test]
+    async fn a_forwarded_namespace_creation_is_only_a_first_touch() {
+        use crate::cluster_control::commands::{NamespaceFidelity, ShardRecord};
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let state = crate::cluster_control::ControlStateMachine::new();
+        let voters = [(1, "a:1".to_owned()), (2, "b:1".to_owned())];
+        let shard = |n: u128| ShardRecord {
+            shard_id: ShardId(uuid::Uuid::from_u128(n)),
+            range_start: [0; 32],
+            range_end: [0xff; 32],
+            leader_node: NodeId(2),
+            members: vec![NodeId(1), NodeId(2)],
+        };
+        let create = |shards: Vec<ShardRecord>, fidelity| C::CreateNamespace {
+            namespace_id: "ns".into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards,
+            fidelity,
+        };
+        let plain = NamespaceFidelity::default;
+        first_touch_shape(&state, &voters, &create(vec![shard(50)], plain()))
+            .await
+            .expect("a first touch");
+        let half = ShardRecord {
+            range_end: [0x7f; 32],
+            ..shard(50)
+        };
+        let elsewhere = ShardRecord {
+            leader_node: NodeId(3),
+            ..shard(50)
+        };
+        let on_a_stranger = ShardRecord {
+            members: vec![NodeId(1), NodeId(3)],
+            ..shard(50)
+        };
+        let read_only = NamespaceFidelity {
+            read_only: true,
+            ..plain()
+        };
+        for (why, cmd) in [
+            ("no shard", create(vec![], plain())),
+            ("two shards", create(vec![shard(50), shard(51)], plain())),
+            ("half the range", create(vec![half], plain())),
+            ("an unknown leader", create(vec![elsewhere], plain())),
+            ("an unknown member", create(vec![on_a_stranger], plain())),
+            ("a policy", create(vec![shard(50)], read_only)),
+            // The bootstrap shard is in use from the start.
+            ("a used shard", create(vec![shard(1)], plain())),
+        ] {
+            let err = first_touch_shape(&state, &voters, &cmd)
+                .await
+                .expect_err(why);
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{why}: {err:?}");
+        }
+    }
+
     /// The classification itself, for every command (review: a table, so
     /// a re-admitted bypass or a refused forward fails here, not only in
     /// Tier 2). The `match` being exhaustive forces a new command to be
@@ -5988,8 +6169,8 @@ mod tests {
                     shards: Vec::new(),
                     fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
                 },
-                false,
-                false,
+                true,
+                true,
             ),
             (
                 C::RecordSplit {

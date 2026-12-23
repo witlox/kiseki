@@ -81,13 +81,32 @@ impl ControlRaftRegistry {
             .map(|_| ())
             .map_err(|s| match reach {
                 // Apply refused it on every replica: a definite answer.
-                Reach::Majority if s.code() == tonic::Code::FailedPrecondition => s,
+                Reach::Majority
+                    if matches!(
+                        s.code(),
+                        tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists
+                    ) =>
+                {
+                    s
+                }
                 _ => unconfirmed(
                     op,
                     &format!("forwarded to node-{leader}: {}", s.message()),
                     reach,
                 ),
             })
+    }
+
+    /// I-A7: a gateway's first touch of a namespace. A majority is enough:
+    /// a node that lags confirms an unknown namespace with the control plane
+    /// before it answers a read (I-CS2), and one that is down must not stop
+    /// every other node from creating buckets.
+    ///
+    /// # Errors
+    /// `ALREADY_EXISTS` if somebody created it before; `UNAVAILABLE` if it is
+    /// not confirmed.
+    pub(crate) async fn create_namespace(&self, cmd: ControlCommand) -> Result<(), Status> {
+        self.submit("CreateNamespace", cmd, Reach::Majority).await
     }
 
     async fn submit(&self, op: &str, cmd: ControlCommand, reach: Reach) -> Result<(), Status> {
@@ -131,6 +150,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             "not confirmed",
             "Ask again; the tenant may then see two requests",
         ),
+        Reach::Majority if op == "CreateNamespace" => ("not confirmed", "Retry"),
         Reach::Majority => ("not confirmed", "Give the same answer again"),
     };
     Status::unavailable(format!(

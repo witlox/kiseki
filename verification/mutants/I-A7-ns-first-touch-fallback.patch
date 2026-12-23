@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1847,7 +1847,7 @@
+                 .lock_or_die("mem_gateway.unknown")
+                 .clone();
+             if let Some(p) = provisioner {
+-                p.provision(namespace_id, tenant_id).await?;
++                let _ = p.provision(namespace_id, tenant_id).await; // MUTANT: fall back to a local namespace
+             }
+         }
+         if let Some(ns) = self.compositions.namespace(namespace_id) {

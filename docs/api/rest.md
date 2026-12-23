@@ -139,7 +139,7 @@ are not documented here.
 - Admin tier:
   - `/admin/whoami`, `/admin/config`
   - `/admin/audit/query`
-  - `/admin/chunk/{chunk_id}`, `/admin/composition/{composition_id}`
+  - `/admin/composition/{composition_id}`
   - `/admin/drains`, `/admin/drains/cancel`
   - `/admin/keys/status`, `/admin/keys/rotate`, `/admin/keys/shred`
     (the last two answer 501 and do nothing; #367, D26a-iii)

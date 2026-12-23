@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1975,7 +1975,7 @@
+                     "SubmitControlCommand: this node is not the control-plane leader",
+                 ));
+             }
+-            first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
++            // MUTANT: any CreateNamespace is forwarded
+             let cmd = cmd
+                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
+                 .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;

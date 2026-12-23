@@ -26,6 +26,11 @@ pub enum ControlResponse {
         /// Final shard count after apply.
         shard_count: u32,
     },
+    /// `CreateNamespace` changed nothing: somebody created it before.
+    NamespaceExists {
+        /// Which one.
+        namespace_id: String,
+    },
     /// `RecordSplit` was applied; the namespace map now contains the
     /// new shard. The id is echoed back so the admin RPC can return
     /// it to the caller (the same id that was supplied in the
@@ -66,6 +71,9 @@ impl std::fmt::Display for ControlResponse {
             Self::Applied => write!(f, "Applied"),
             Self::NamespaceCreated { shard_count } => {
                 write!(f, "NamespaceCreated(shards={shard_count})")
+            }
+            Self::NamespaceExists { namespace_id } => {
+                write!(f, "NamespaceExists({namespace_id})")
             }
             Self::SplitRecorded { new_shard_id } => {
                 write!(f, "SplitRecorded(new={:?})", new_shard_id.0)

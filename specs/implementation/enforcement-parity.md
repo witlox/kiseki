@@ -15963,3 +15963,46 @@ best effort.
   namespace in the shard map; a refused record creates nothing, locally or in
   the map; a race's loser does not record `applied`; one live scenario writes
   through a follower.
+
+**Blocker 1, built (2026-12-23).** As designed, in
+`crates/kiseki-server/src/first_touch.rs`: `ControlPlaneNamespaces` with a
+control plane, `LocalNamespaces` without one. What building it settled:
+- **A forwarded `CreateNamespace` may only be a first touch**
+  (`first_touch_shape`): one new shard over the whole key range, on voters,
+  with no policy. Otherwise a storage node could choose a tenant's layout or
+  policy, or put a used shard into a second map. The leader checks before it
+  proposes; two forwards racing on one shard id are not caught in apply.
+- **A majority confirms it**, not every voter. The old path waited for every
+  voter, so one dead node stopped every first touch.
+- **A loser's shards get no Raft group:** `NamespaceExists` skips the apply
+  hook.
+- **Another tenant's name** is refused: S3 409 `BucketAlreadyExists`.
+- **The admin route** now answers 409 to the loser of a race, where it said
+  201 with shard ids that did not exist (N5's second half). No test covers
+  that race on the route itself.
+- **`NamespaceCreate` delta:** if it cannot commit but the control plane holds
+  the namespace, the first touch succeeds. The control plane registers it on
+  every node.
+
+This also removes the fallback that could stall a follower for good
+(`specs/escalations/2026-12-15-hydrator-exhausted-retries-advances-past-an-acked-write.md`,
+"created on the fallback path").
+
+Checks: 592 unit tests of `kiseki-server` and the gateway's namespace code;
+live `lemma:I-A7` 5/5, the first touch now through a follower. Mutants killed:
+`I-A7-ns-first-touch-fallback`, `-unrecorded`, `-unwired` (live),
+`I-A7-ns-local-first-touch-unrecorded`, `I-A7-ns-loser-recorded-applied`,
+`I-A7-ns-forward-any-shape`, and again `I-A7-ns-admin-unrecorded` and
+`I-A7-approval-node-local` (both live), whose anchors had moved.
+
+**Blocker 2, built (2026-12-23, architect default).** `GET /admin/chunk/{id}`
+is gone. Only the test harness used it, it read the bootstrap tenant's rows
+whoever's chunk it was, and a chunk id does not name the tenant whose approval
+would be needed. The harness reads `GET /admin/test/chunk/{id}`, behind the
+test knobs that production refuses to start with. An operator who needs it
+gets it back with a tenant and an access request. Mutant killed:
+`I-A7-chunk-read-open`.
+
+Checks for both: `make` rc=0 (3,209 + 132 tests, 254 smoke scenarios), then
+live `lemma:I-A7` 5/5 and `chunk-storage.feature` 25/25. Not yet run: the full
+scenario suite, and a second adversary review.

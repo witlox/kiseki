@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-server/src/web/api.rs b/crates/kiseki-server/src/web/api.rs
+--- a/crates/kiseki-server/src/web/api.rs
++++ b/crates/kiseki-server/src/web/api.rs
+@@ -246,6 +246,7 @@
+         )
+         .route("/admin/test/control/leader", get(admin_test_control_leader))
+         .route("/admin/test/chunk/{chunk_id}", get(admin_test_chunk))
++        .route("/admin/chunk/{chunk_id}", get(admin_test_chunk)) // MUTANT: open again
+         .route(
+             "/admin/test/composition/{composition_id}",
+             get(admin_test_composition),
