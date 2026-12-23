@@ -34,14 +34,35 @@ on. With both followers in that state nothing commits: a PUT on the leader hangs
 round stays in flight, and reads that need the leader answer 503. Followers still
 answer 200, because a decoupled write needs only their intent stores.
 
-- *Fixed:* 10 s for a replication call and 120 s for a snapshot. After that the
-  connection is dropped and the call is sent again.
+**One silent peer is enough to stop a node** (review of #534, run on a real
+openraft leader). A leader that steps down waits, inside its main loop, for the
+replication calls it has in flight (`core/raft_core.rs`, `close_replication`).
+Without a limit it never votes, appends or ticks again, and is then a silent peer to
+the next leader. This is a candidate, not the cause: such a node sends no
+heartbeats, and heartbeats were seen.
+
+- *Fixed:* a replication call ends after 1 s plus 1 s per MB sent, so a small one
+  ends within the shortest election timeout (1.5 s) and a slow link still gets a
+  32 MiB batch across. A snapshot gets 120 s plus the same. After that the
+  connection is dropped and the call is sent again. A leader that steps down with a
+  large batch in flight to a silent peer still waits up to about 33 s.
 - *Fixed, found next to it:* openraft drops a heartbeat after 500 ms, and the
   client kept its connection. The next heartbeat then read the previous one's
   reply. A `ReadIndex` round opens a new connection, so no read was confirmed by
   such a reply. Votes use a pool that already discards the connection of a call
   that was dropped.
-- *Not explained:* why two followers would both leave a reply out.
+- *Fixed, made by the previous point and found in review:* each heartbeat dropped
+  that way takes its connection along, and the server kept serving it. A shard that
+  never answers filled the 256 connections a peer may have in about two minutes, and
+  shut out every other shard. The server now ends a Raft call when its client goes.
+- *Fixed, older, found in review:* a follower whose Raft had stopped on a storage
+  error sent that error as a reply, and the leader read it as "stored up to index 1
+  of term 0". It could not commit anything. It is now a failed call.
+- *Not explained:* why a follower would leave a reply out.
+- *Owed:* a peer that vanishes without closing keeps its connection (no keepalive or
+  read limit on the server); `AuxMuxPool::rpc_raw` has no limit of its own, and
+  `seal_and_gather` and `fetch_shard_base_page` set none where they call it; the
+  snapshot call ignores openraft's cancel signal.
 
 ## Tried to repeat it (2026-12-23)
 

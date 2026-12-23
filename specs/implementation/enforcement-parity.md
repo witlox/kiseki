@@ -16545,5 +16545,16 @@ stopped answering reads (escalation of the same date). A replication call had no
 time limit, so one lost reply ended replication to that peer for good. A heartbeat
 that openraft gave up on left its connection behind, and the next one read the late
 reply. Both fixed in `tcp_transport.rs`, each with a test that fails without it.
-*Defaults:* 10 s for a replication call, 120 s for a snapshot. They are constants, not
-settings, until someone needs another value.
+
+An independent review of #534 refused the first version, and was right:
+
+- **Its own new fault:** a dropped heartbeat took its connection along, the server went
+  on serving it, and one stuck shard used up its peer's 256 connections in about two
+  minutes. *Fixed:* the server ends a Raft call when its client goes.
+- **A flat 10 s was wrong both ways:** longer than an election, which freezes a leader
+  that steps down, and too short for a 32 MiB batch below 3 MB/s, which would then
+  never arrive. *Default now:* 1 s plus 1 s per MB for a replication call, 120 s plus
+  the same for a snapshot. Constants, not settings, until someone needs another value.
+- **Older:** a stopped follower's storage error was read as a partial success. *Fixed.*
+
+What is owed is listed in the escalation.
