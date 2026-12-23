@@ -16537,3 +16537,13 @@ Owed from the second pass:
   catches up. Refusal is safe.
 - A cluster stopped serving reads and did not recover, once:
   `specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md`.
+
+### Raft transport: a reply that never comes (2026-12-23)
+
+Not a lemma: progress (P). Found while looking for the cause of the shard that
+stopped answering reads (escalation of the same date). A replication call had no
+time limit, so one lost reply ended replication to that peer for good. A heartbeat
+that openraft gave up on left its connection behind, and the next one read the late
+reply. Both fixed in `tcp_transport.rs`, each with a test that fails without it.
+*Defaults:* 10 s for a replication call, 120 s for a snapshot. They are constants, not
+settings, until someone needs another value.

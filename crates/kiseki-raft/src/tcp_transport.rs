@@ -1331,6 +1331,32 @@ pub async fn rpc_call_aux_raw<Resp: DeserializeOwned>(
     pool.rpc_raw(shard_id, outer_bytes).await
 }
 
+/// The longest one replication call may wait for its reply.
+///
+/// openraft puts its own limit on heartbeats, votes and `ReadIndex` rounds,
+/// but not on replication (0.10.0-alpha.21), so without this one lost reply
+/// stops replication to that peer for good while heartbeats go on. It is far
+/// above openraft's own hint (the 500 ms heartbeat interval), because a slow
+/// peer can need longer to store a full batch, and a call cut short is sent
+/// again.
+const APPEND_RPC_MAX: Duration = Duration::from_secs(10);
+
+/// As [`APPEND_RPC_MAX`], for a whole snapshot (at most one Raft frame).
+const SNAPSHOT_RPC_MAX: Duration = Duration::from_secs(120);
+
+/// `call`, or a transport error once `limit` has passed.
+async fn within<T>(
+    limit: Duration,
+    call: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(network_error(
+            NetworkErrorKind::Transport,
+            format!("no reply within {limit:?}"),
+        ))
+    })
+}
+
 fn to_rpc_error<C: RaftTypeConfig>(e: io::Error) -> RPCError<C> {
     RPCError::Unreachable(Unreachable::new(&e))
 }
@@ -1359,6 +1385,11 @@ impl TcpNetwork {
     /// the held connection is stale/half-open. On a second failure the
     /// error propagates — openraft treats it as `Unreachable` and retries
     /// replication later, so no entry is silently dropped.
+    ///
+    /// Cancel-safe: the connection is held by this call and handed back only
+    /// after a complete exchange. openraft drops a heartbeat after 500 ms; a
+    /// connection kept across that would give the next call the reply to
+    /// this one.
     async fn rpc_pooled<Req: Serialize, Resp: DeserializeOwned>(
         &mut self,
         tag: &str,
@@ -1367,20 +1398,21 @@ impl TcpNetwork {
         let shard_id = self.shard_id;
         let mut last_err: Option<io::Error> = None;
         for _ in 0..2 {
-            if self.conn.is_none() {
-                self.conn = Some(self.connect().await?);
-            }
-            let res = match self.conn.as_mut().expect("conn set above") {
+            let mut conn = match self.conn.take() {
+                Some(conn) => conn,
+                None => self.connect().await?,
+            };
+            let res = match &mut conn {
                 RaftConn::Plain(s) => rpc_exchange(s, shard_id, tag, req).await,
                 RaftConn::Tls(s) => rpc_exchange(&mut **s, shard_id, tag, req).await,
             };
             match res {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    // Drop the (possibly half-open) connection and retry once.
-                    self.conn = None;
-                    last_err = Some(e);
+                Ok(resp) => {
+                    self.conn = Some(conn);
+                    return Ok(resp);
                 }
+                // Drop the (possibly half-open) connection and retry once.
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err
@@ -1398,7 +1430,7 @@ where
         rpc: openraft::raft::AppendEntriesRequest<C>,
         _option: openraft::network::RPCOption,
     ) -> Result<openraft::raft::AppendEntriesResponse<C>, RPCError<C>> {
-        self.rpc_pooled("append_entries", &rpc)
+        within(APPEND_RPC_MAX, self.rpc_pooled("append_entries", &rpc))
             .await
             .map_err(to_rpc_error::<C>)
     }
@@ -1419,12 +1451,15 @@ where
             data,
         };
 
-        let resp: openraft::raft::SnapshotResponse<C> = rpc_call(
-            &self.addr,
-            self.shard_id,
-            "full_snapshot",
-            self.tls_config.as_ref(),
-            &envelope,
+        let resp: openraft::raft::SnapshotResponse<C> = within(
+            SNAPSHOT_RPC_MAX,
+            rpc_call(
+                &self.addr,
+                self.shard_id,
+                "full_snapshot",
+                self.tls_config.as_ref(),
+                &envelope,
+            ),
         )
         .await
         .map_err(|e| openraft::error::StreamingError::Unreachable(Unreachable::new(&e)))?;
@@ -3204,6 +3239,74 @@ mod tests {
             "no redial — the abandoned call must not tear the connection down"
         );
         assert!(conn_after.pending.is_empty(), "no map leak after success");
+    }
+
+    openraft::declare_raft_types!(
+        TimedConfig:
+            D = String,
+            R = String,
+            NodeId = u64,
+            Node = KisekiNode,
+            SnapshotData = Cursor<Vec<u8>>,
+    );
+
+    fn network_to(addr: String, shard_id: ShardId) -> TcpNetwork {
+        TcpNetwork {
+            addr,
+            shard_id,
+            tls_config: None,
+            conn: None,
+        }
+    }
+
+    /// (P): a peer that takes a replication call and never answers must not
+    /// hold replication for good. openraft sets no limit of its own there.
+    /// The clock is paused, so the limit passes without waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_replication_call_to_a_silent_peer_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut net = network_to(addr, ShardId(uuid::Uuid::from_u128(0x0337_0001)));
+        let rpc = openraft::raft::AppendEntriesRequest::<TimedConfig> {
+            vote: openraft::Vote::new(1, 1),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        let option = openraft::network::RPCOption::new(Duration::from_millis(500));
+        let ended = tokio::time::timeout(
+            APPEND_RPC_MAX * 6,
+            RaftNetworkV2::<TimedConfig>::append_entries(&mut net, rpc, option),
+        )
+        .await
+        .expect("the call ends by itself");
+        assert!(matches!(ended, Err(RPCError::Unreachable(_))));
+        assert!(net.conn.is_none(), "the silent connection is not reused");
+        drop(listener);
+    }
+
+    /// openraft drops a heartbeat after 500 ms. The next call on that
+    /// client must get its own reply, not the late one.
+    #[tokio::test]
+    async fn a_call_after_an_abandoned_one_gets_its_own_reply() {
+        let (addr, registry) = spawn_listener().await;
+        let shard = ShardId(uuid::Uuid::from_u128(0x0337_0002));
+        registry.inner.insert(shard, stub_raft_dispatch());
+        registry.register_aux(shard, delay_echo_aux());
+        let mut net = network_to(addr, shard);
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(50),
+            net.rpc_pooled::<_, Vec<u8>>("delay_echo", &(200u64, b"late".to_vec())),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the first call is dropped unanswered");
+
+        let reply: Vec<u8> = net
+            .rpc_pooled("delay_echo", &(0u64, b"next".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(reply, b"next".to_vec());
     }
 
     /// A connection drop fails ALL pending callers promptly (DrainGuard)
