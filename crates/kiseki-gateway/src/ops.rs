@@ -552,6 +552,9 @@ pub trait GatewayOps: Send + Sync {
 /// Blanket impl: `Arc<G>` delegates to `G` via deref.
 #[async_trait::async_trait]
 impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
+    async fn fsync_pending(&self) -> Result<(), GatewayError> {
+        (**self).fsync_pending().await
+    }
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
         (**self).read(req).await
     }

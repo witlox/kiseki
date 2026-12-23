@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use crate::nfs_ops::{FileHandle, NfsContext};
+use crate::nfs_ops::{CreateHow, FileHandle, NfsContext};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
 use kiseki_common::locks::LockOrDie;
@@ -101,7 +101,13 @@ pub mod nfs4_status {
     /// RFC 8881 §15.1.1.3: the server cannot answer now; retry later.
     /// I-V3 answers it when a POSIX read floor is not yet reached.
     pub const NFS4ERR_DELAY: u32 = 10008;
+    pub const NFS4ERR_SYMLINK: u32 = 10029;
+    pub const NFS4ERR_ISDIR: u32 = 21;
+    pub const NFS4ERR_INVAL: u32 = 22;
+    pub const NFS4ERR_FBIG: u32 = 27;
     pub const NFS4ERR_NOSPC: u32 = 28;
+    pub const NFS4ERR_ROFS: u32 = 30;
+    pub const NFS4ERR_STALE: u32 = 70;
     pub const NFS4ERR_NOTSUPP: u32 = 10004;
     pub const NFS4ERR_BADHANDLE: u32 = 10001;
     pub const NFS4ERR_STALE_CLIENTID: u32 = 10012;
@@ -367,6 +373,49 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::CrossShardRename => nfs4_status::NFS4ERR_XDEV,
         _ => io_or_retry(e),
     }
+}
+
+/// The status of a change of a file that failed.
+fn write_failure(e: &crate::error::GatewayError) -> u32 {
+    use crate::error::GatewayError as E;
+    match e {
+        E::FileTooLarge => nfs4_status::NFS4ERR_FBIG,
+        E::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+        E::InvalidArgument(_) => nfs4_status::NFS4ERR_INVAL,
+        E::AlreadyExists(_) => nfs4_status::NFS4ERR_EXIST,
+        E::InsufficientStorage(_) => nfs4_status::NFS4ERR_NOSPC,
+        E::ReadOnlyNamespace => nfs4_status::NFS4ERR_ROFS,
+        _ => io_or_retry(e),
+    }
+}
+
+/// [`write_failure`] for a change of `fh`, which may be no file.
+fn failure_on<G: GatewayOps>(
+    ctx: &NfsContext<G>,
+    fh: &FileHandle,
+    e: &crate::error::GatewayError,
+) -> u32 {
+    if ctx.handles.is_directory(fh) {
+        return nfs4_status::NFS4ERR_ISDIR;
+    }
+    write_failure(e)
+}
+
+/// `fattr4`: the size in it, if it has one. The rest is dropped. No attribute
+/// that a client can set comes before it.
+fn read_fattr4_size(reader: &mut XdrReader<'_>) -> Option<u64> {
+    let words = reader.read_u32().unwrap_or(0);
+    let mut first = 0;
+    for i in 0..words {
+        let word = reader.read_u32().ok()?;
+        if i == 0 {
+            first = word;
+        }
+    }
+    let values = reader.read_opaque().unwrap_or_default();
+    let has_size = first & (1 << fattr4::SIZE) != 0;
+    let size = values.get(..8).filter(|_| has_size)?;
+    Some(u64::from_be_bytes(size.try_into().ok()?))
 }
 
 /// The status of an operation that failed: retriable or not.
@@ -957,6 +1006,7 @@ async fn op_getattr<G: GatewayOps>(
             gid: 0,
             size: 0,
             fileid: 1,
+            change: 1,
         }
     } else {
         match ctx.getattr(&fh).await {
@@ -1039,10 +1089,7 @@ async fn op_getattr<G: GatewayOps>(
         result_word0 |= 1 << fattr4::FH_EXPIRE_TYPE;
     }
     if want(fattr4::CHANGE) {
-        // change_id4 (uint64) — kiseki uses fileid as a stable proxy
-        // until per-composition versioning is wired into the GetAttr
-        // path.
-        attr_w.write_u64(attrs.fileid);
+        attr_w.write_u64(attrs.change);
         result_word0 |= 1 << fattr4::CHANGE;
     }
     if want(fattr4::SIZE) {
@@ -1090,10 +1137,7 @@ async fn op_getattr<G: GatewayOps>(
         result_word0 |= 1 << fattr4::FILEID;
     }
     if want(fattr4::MAXFILESIZE) {
-        // RFC 8881 §5.8.1.21 — uint64. u64::MAX advertises "no
-        // server-imposed cap"; the actual limit is whatever the
-        // chunk store + composition log can carry.
-        attr_w.write_u64(u64::MAX);
+        attr_w.write_u64(crate::nfs_ops::MAX_FILE_BYTES);
         result_word0 |= 1 << fattr4::MAXFILESIZE;
     }
     if want(fattr4::MAXREAD) {
@@ -1254,7 +1298,7 @@ async fn op_write<G: GatewayOps>(
     // stateid + offset + stable + data
     let sid_bytes = reader.read_opaque_fixed(16).unwrap_or_default();
     let offset = reader.read_u64().unwrap_or(0);
-    let _stable = reader.read_u32().unwrap_or(2); // FILE_SYNC
+    let stable = reader.read_u32().unwrap_or(2); // FILE_SYNC4
     let data = reader.read_opaque().unwrap_or_default();
 
     let mut w = XdrWriter::new();
@@ -1274,18 +1318,24 @@ async fn op_write<G: GatewayOps>(
     let _ = sessions;
     let _ = sid_bytes;
 
-    // Buffer the write data at the given offset. All writes for a
-    // file handle are accumulated and flushed as a single composition
-    // on CLOSE or COMMIT. This supports sequential NFS writes
-    // (offset 0, 4096, 8192, ...) correctly.
+    // UNSTABLE writes are collected, and stored as one composition on COMMIT
+    // or CLOSE. Until then the client has to keep the data.
     let status = if let Some(fh) = state.current_fh {
-        ctx.buffer_write(&fh, offset, &data);
+        let verifier = ctx.write_verifier();
+        let committed = match ctx.write_at(&fh, offset, &data, stable).await {
+            Ok(committed) => committed,
+            Err(e) => {
+                let status = failure_on(ctx, &fh, &e);
+                w.write_u32(status);
+                return (status, w.into_bytes());
+            }
+        };
         #[allow(clippy::cast_possible_truncation)]
         let count = data.len() as u32;
         w.write_u32(nfs4_status::NFS4_OK);
         w.write_u32(count);
-        w.write_u32(2); // FILE_SYNC
-        w.write_opaque_fixed(&[0u8; 8]); // verifier
+        w.write_u32(committed);
+        w.write_opaque_fixed(&verifier);
         nfs4_status::NFS4_OK
     } else {
         w.write_u32(nfs4_status::NFS4ERR_NOFILEHANDLE);
@@ -1907,27 +1957,24 @@ async fn op_open<G: GatewayOps>(
 
     // openflag4 union — opentype + createhow body (only when CREATE).
     let open_type = reader.read_u32().unwrap_or(OPEN4_NOCREATE);
+    let mut how = CreateHow::Unchecked { size: None };
     if open_type == OPEN4_CREATE {
         let createhow_type = reader.read_u32().unwrap_or(UNCHECKED4);
         match createhow_type {
             UNCHECKED4 | GUARDED4 => {
-                // fattr4: bitmap4 (count + words) + opaque attr_vals.
-                let bm_count = reader.read_u32().unwrap_or(0);
-                for _ in 0..bm_count {
-                    let _ = reader.read_u32();
-                }
-                let _attr_vals = reader.read_opaque().unwrap_or_default();
+                let size = read_fattr4_size(reader);
+                how = if createhow_type == GUARDED4 {
+                    CreateHow::Guarded
+                } else {
+                    CreateHow::Unchecked { size }
+                };
             }
-            EXCLUSIVE4 => {
-                let _verifier = reader.read_opaque_fixed(8).unwrap_or_default();
-            }
-            EXCLUSIVE4_1 => {
-                let _verifier = reader.read_opaque_fixed(8).unwrap_or_default();
-                let bm_count = reader.read_u32().unwrap_or(0);
-                for _ in 0..bm_count {
-                    let _ = reader.read_u32();
+            EXCLUSIVE4 | EXCLUSIVE4_1 => {
+                let verifier = reader.read_opaque_fixed(8).unwrap_or_default();
+                how = CreateHow::Exclusive(verifier.try_into().unwrap_or_default());
+                if createhow_type == EXCLUSIVE4_1 {
+                    let _ = read_fattr4_size(reader); // the file is new
                 }
-                let _attr_vals = reader.read_opaque().unwrap_or_default();
             }
             _ => {}
         }
@@ -1973,9 +2020,13 @@ async fn op_open<G: GatewayOps>(
         w.write_u64(0); // before changeid4
         w.write_u64(0); // after changeid4
         w.write_u32(rflags);
-        // attrset (bitmap4): empty — server didn't set any attrs as
-        // part of the OPEN. Encoded as `count=0` (no words).
-        w.write_u32(0);
+        // attrset (bitmap4): the size, if the client gave one.
+        if matches!(how, CreateHow::Unchecked { size: Some(_) }) {
+            w.write_u32(1);
+            w.write_u32(1 << fattr4::SIZE);
+        } else {
+            w.write_u32(0);
+        }
         // open_delegation4 — RFC 8881 §10.4.2 + §18.16.4.
         //
         // NFSv4.1 added OPEN_DELEGATE_NONE_EXT (=4) with a `why_no_delegation4`
@@ -2018,8 +2069,8 @@ async fn op_open<G: GatewayOps>(
         // optimisation as NFSv3 reply_create — the wasted empty
         // composition was ~22% of CPU on the PUT path.
         tracing::debug!(name = %name, "nfs4 op_open: CREATE path");
-        match ctx.create_pending_named(&name).await {
-            Ok((fh, _resp)) => {
+        match ctx.open_or_create(&name, how).await {
+            Ok(fh) => {
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
                 state.current_stateid = Some(sid);
@@ -2033,10 +2084,20 @@ async fn op_open<G: GatewayOps>(
                 tracing::warn!(
                     name = %name,
                     error = %e,
-                    "nfs4 op_open: CREATE failed → NFS4ERR_IO",
+                    "nfs4 op_open: CREATE failed",
                 );
-                w.write_u32(nfs4_status::NFS4ERR_IO);
-                nfs4_status::NFS4ERR_IO
+                // RFC 8881 §18.16.4: what is there is not a file.
+                let there = match &how {
+                    CreateHow::Unchecked { .. } => ctx.dir_index.lookup(ctx.namespace_id, &name),
+                    _ => None,
+                };
+                let status = match there.map(|entry| entry.file_handle) {
+                    Some(fh) if ctx.handles.is_directory(&fh) => nfs4_status::NFS4ERR_ISDIR,
+                    Some(fh) if ctx.handles.is_symlink(&fh) => nfs4_status::NFS4ERR_SYMLINK,
+                    _ => write_failure(&e),
+                };
+                w.write_u32(status);
+                status
             }
         }
     } else if claim_is_fh {
@@ -2100,16 +2161,11 @@ async fn op_close<G: GatewayOps>(
     let _seqid = reader.read_u32().unwrap_or(0);
     let sid_bytes = reader.read_opaque_fixed(16).unwrap_or_default();
 
-    // Flush buffered writes before closing the file. #50 fix: this
-    // is the ONLY flush trigger in NFSv4 now (op_commit is a no-op),
-    // so all sustained-write traffic between OPEN and CLOSE
-    // collapses into a single gateway.write — one Raft entry, one
-    // composition, no hydrator backlog.
+    // Store what was written and not committed before closing the file.
     let mut flush_failed = None;
     if let Some(fh) = state.current_fh {
         match ctx.flush_writes(&fh).await {
-            Ok(Some((new_fh, _resp))) => state.current_fh = Some(new_fh),
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => {
                 let status = io_or_retry(&e);
                 tracing::warn!(error = %e, status, "nfs4 CLOSE: buffered writes not stored");
@@ -2121,15 +2177,11 @@ async fn op_close<G: GatewayOps>(
                     return (status, w.into_bytes());
                 }
                 // RFC 8881 §15.2 allows CLOSE no NFS4ERR_IO.
-                flush_failed = Some(nfs4_status::NFS4ERR_SERVERFAULT);
+                flush_failed = Some(match e {
+                    crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+                    _ => nfs4_status::NFS4ERR_SERVERFAULT,
+                });
             }
-        }
-        // Drop the per-fh buffer + flushed-length state so the
-        // server's in-memory footprint doesn't grow unbounded with
-        // long-running clients that open many files. Safe to call
-        // even if there was no buffered data.
-        if let Some(fh) = state.current_fh {
-            ctx.release_buffer(&fh);
         }
     }
 
@@ -2406,11 +2458,7 @@ async fn op_setattr<G: GatewayOps>(
 ) -> (u32, Vec<u8>) {
     // stateid + attrmask + attr_vals
     let _stateid = reader.read_opaque_fixed(16).unwrap_or_default();
-    let bitmap_count = reader.read_u32().unwrap_or(0);
-    for _ in 0..bitmap_count {
-        let _ = reader.read_u32();
-    }
-    let _attr_vals = reader.read_opaque().unwrap_or_default();
+    let size = read_fattr4_size(reader);
 
     let mut w = XdrWriter::new();
     w.write_u32(op::SETATTR);
@@ -2421,13 +2469,18 @@ async fn op_setattr<G: GatewayOps>(
         return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
     };
 
-    let status = match ctx.setattr(fh, None).await {
+    let status = match ctx.setattr(fh, None, size).await {
         Ok(_) => nfs4_status::NFS4_OK,
-        Err(crate::error::GatewayError::ServiceUnavailable(_)) => nfs4_status::NFS4ERR_DELAY,
-        Err(_) => nfs4_status::NFS4ERR_IO,
+        Err(e) => failure_on(ctx, fh, &e),
     };
     w.write_u32(status);
-    w.write_u32(0); // attrsset bitmap count (none actually set)
+    // attrsset: what was set. The size is the only one that can be.
+    if status == nfs4_status::NFS4_OK && size.is_some() {
+        w.write_u32(1);
+        w.write_u32(1 << fattr4::SIZE);
+    } else {
+        w.write_u32(0);
+    }
 
     (status, w.into_bytes())
 }
@@ -2586,8 +2639,8 @@ async fn op_create<G: GatewayOps>(
         _ => {
             // Regular file or unsupported — pending fh (no
             // composition until first WRITE+COMMIT).
-            match ctx.create_pending_named(&name).await {
-                Ok((fh, _)) => {
+            match ctx.open_or_create(&name, CreateHow::Guarded).await {
+                Ok(fh) => {
                     state.current_fh = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
@@ -2605,33 +2658,29 @@ async fn op_create<G: GatewayOps>(
 
 async fn op_commit<G: GatewayOps>(
     reader: &mut XdrReader<'_>,
-    _ctx: &NfsContext<G>,
-    _state: &mut CompoundState,
+    ctx: &NfsContext<G>,
+    state: &CompoundState,
 ) -> (u32, Vec<u8>) {
-    // RFC 8881 §18.3 COMMIT4args: offset(8) + count(4)
+    // RFC 8881 §18.3 COMMIT4args: offset(8) + count(4). All of the file is
+    // stored, whatever the range.
     let _offset = reader.read_u64().unwrap_or(0);
     let _count = reader.read_u32().unwrap_or(0);
 
-    // #50 fix: COMMIT is a no-op for the flush path. Pre-fix this
-    // called `flush_writes` per COMMIT, which fio --direct=1 sends
-    // after every 1 MB WRITE — that turned each WRITE+COMMIT pair
-    // into a Raft entry + composition delta + hydrator apply. The
-    // 2nd+ deltas hit `mem_gateway::create_at`'s idempotency no-op
-    // and the new data was silently dropped, while the Raft/hydrator
-    // cost compounded into the 2026-05-16 GCP wedge.
-    //
-    // The accumulated buffer is now flushed exclusively on CLOSE
-    // (op_close), which collapses N WRITE+COMMIT pairs into one
-    // gateway.write call with the full file content. Durability
-    // window matches the rest of the eventual-durability posture
-    // (see docs/operations/durability.md): data committed within
-    // KISEKI_COMPOSITION_FLUSH_INTERVAL_MS of the CLOSE.
-
     let mut w = XdrWriter::new();
     w.write_u32(op::COMMIT);
-    w.write_u32(nfs4_status::NFS4_OK);
-    w.write_opaque_fixed(&[0u8; 8]); // write verifier
-    (nfs4_status::NFS4_OK, w.into_bytes())
+    let Some(fh) = state.current_fh else {
+        w.write_u32(nfs4_status::NFS4ERR_NOFILEHANDLE);
+        return (nfs4_status::NFS4ERR_NOFILEHANDLE, w.into_bytes());
+    };
+    let status = match ctx.commit_writes(&fh).await {
+        Ok(()) => nfs4_status::NFS4_OK,
+        Err(e) => write_failure(&e),
+    };
+    w.write_u32(status);
+    if status == nfs4_status::NFS4_OK {
+        w.write_opaque_fixed(&ctx.write_verifier());
+    }
+    (status, w.into_bytes())
 }
 
 async fn op_putfh(reader: &mut XdrReader<'_>, state: &mut CompoundState) -> (u32, Vec<u8>) {
@@ -3024,8 +3073,9 @@ mod tests {
     async fn write_returns_ok_with_count_and_file_sync() {
         let ctx = test_ctx();
         let sessions = test_sessions();
+        let (file, _) = ctx.create_pending_named("f").await.unwrap();
         let mut state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(file),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3062,8 +3112,9 @@ mod tests {
         // writes (Phase 16a perf regression).
         let ctx = test_ctx();
         let sessions = test_sessions();
+        let (file, _) = ctx.create_pending_named("f").await.unwrap();
         let mut state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(file),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3072,7 +3123,7 @@ mod tests {
         let mut body = XdrWriter::new();
         body.write_opaque_fixed(&[0u8; 16]);
         body.write_u64(0);
-        body.write_u32(2);
+        body.write_u32(0); // UNSTABLE4
         body.write_opaque(b"test data");
         let body_bytes = body.into_bytes();
         let mut reader = XdrReader::new(&body_bytes);
@@ -4465,7 +4516,7 @@ mod tests {
         let (ctx, keys) = crate::test_keys::nfs_ctx();
         let sessions = SessionManager::new();
         let (fh, _) = ctx.create_pending_named("f").await.unwrap();
-        ctx.buffer_write(&fh, 0, b"payload");
+        ctx.buffer_write(&fh, 0, b"payload").await.unwrap();
         let sid = sessions.open_file(fh);
         let mut args = XdrWriter::new();
         args.write_u32(0); // seqid
@@ -4489,7 +4540,7 @@ mod tests {
 
         // A final failure is reported too, and ends the open.
         let (fh, _) = ctx.create_pending_named("g").await.unwrap();
-        ctx.buffer_write(&fh, 0, b"lost");
+        ctx.buffer_write(&fh, 0, b"lost").await.unwrap();
         let sid = sessions.open_file(fh);
         let mut args = XdrWriter::new();
         args.write_u32(0);

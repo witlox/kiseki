@@ -949,80 +949,89 @@ async fn s18_22_read_without_current_fh_returns_nofilehandle() {
 // §18.32 — WRITE
 // ===========================================================================
 
+/// An OPEN that creates `name`, after `PUTROOTFH`.
+fn open_create(w: &mut XdrWriter, name: &str) {
+    w.write_u32(v4op::PUTROOTFH);
+    w.write_u32(v4op::OPEN);
+    w.write_u32(0); // seqid
+    w.write_u32(3); // share access: both
+    w.write_u32(0); // share deny
+    w.write_u64(1); // client id
+    w.write_opaque(b"owner");
+    w.write_u32(1); // OPEN4_CREATE
+    w.write_u32(0); // UNCHECKED4
+    w.write_u32(0); // no attributes
+    w.write_opaque(&[]);
+    w.write_u32(0); // CLAIM_NULL
+    w.write_string(name);
+}
+
 /// RFC 8881 §18.32.4 — WRITE on success returns count + committed +
-/// writeverf4 (8-byte verifier). After PUTROOTFH the WRITE creates
-/// the namespace root anchor file and reports `committed = FILE_SYNC`
-/// (2). Production handles offset=0 only (kiseki immutable
-/// compositions); larger offsets MUST yield `NFS4ERR_*`.
+/// writeverf4 (8-byte verifier). A client that asks for `FILE_SYNC4` gets it.
 #[tokio::test(flavor = "multi_thread")]
 async fn s18_32_write_at_offset_zero_returns_count_and_file_sync() {
     let payload = b"rfc8881 hello";
-    let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 2, |w| {
-        w.write_u32(v4op::PUTROOTFH);
+    let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 3, |w| {
+        open_create(w, "f");
         w.write_u32(v4op::WRITE);
         w.write_opaque_fixed(&[0u8; 16]); // special anonymous stateid
         w.write_u64(0); // offset
-        w.write_u32(2); // FILE_SYNC
+        w.write_u32(2); // FILE_SYNC4
         w.write_opaque(payload);
     });
     let reply = drive_compound(0x9001, &body).await;
+    // The last result: op, status, count, committed, writeverf4.
+    let mut r = XdrReader::new(&reply[reply.len() - 24..]);
+    assert_eq!(r.read_u32().unwrap(), v4op::WRITE);
+    assert_eq!(r.read_u32().unwrap(), nfs4_status::NFS4_OK);
+    assert_eq!(r.read_u32().unwrap() as usize, payload.len());
+    assert_eq!(r.read_u32().unwrap(), 2, "FILE_SYNC4");
+}
+
+/// RFC 8881 §18.32.3 — WRITE to a directory is `NFS4ERR_ISDIR`.
+#[tokio::test(flavor = "multi_thread")]
+async fn s18_32_write_to_a_directory_is_refused() {
+    let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 2, |w| {
+        w.write_u32(v4op::PUTROOTFH);
+        w.write_u32(v4op::WRITE);
+        w.write_opaque_fixed(&[0u8; 16]);
+        w.write_u64(0);
+        w.write_u32(2);
+        w.write_opaque(b"data");
+    });
+    let reply = drive_compound(0x9002, &body).await;
     let mut r = reader_at_compound_result(&reply);
-    let _ = r.read_u32(); // compound status
-    let _ = r.read_opaque(); // tag
-    let _ = r.read_u32(); // resarray_len
-    let _ = r.read_u32(); // PUTROOTFH op
-    let _ = r.read_u32(); // PUTROOTFH status
-    let _ = r.read_u32(); // WRITE op
-    let status = r.read_u32().unwrap();
-    assert_eq!(
-        status,
-        nfs4_status::NFS4_OK,
-        "RFC 8881 §18.32.4: WRITE @ offset=0 MUST succeed"
-    );
-    let count = r.read_u32().expect("count");
-    assert_eq!(
-        count as usize,
-        payload.len(),
-        "RFC 8881 §18.32.4: WRITE.count is the byte-count of the payload"
-    );
-    let committed = r.read_u32().expect("committed");
-    assert_eq!(
-        committed, 2,
-        "RFC 8881 §18.32.4: committed=FILE_SYNC4 (2) for full-sync writes"
-    );
-    let verifier = r.read_opaque_fixed(8).expect("writeverf4");
-    assert_eq!(
-        verifier.len(),
-        8,
-        "RFC 8881 §18.32.4: writeverf4 is 8 bytes"
-    );
+    assert_eq!(r.read_u32().unwrap(), nfs4_status::NFS4ERR_ISDIR);
 }
 
 // ===========================================================================
 // §18.3 — COMMIT
 // ===========================================================================
 
-/// RFC 8881 §18.3.4 — COMMIT returns `writeverf4` (8 bytes). The
-/// verifier MUST be stable across calls in a single server-instance
-/// epoch. Today's `op_commit` always writes 8 zeroes — captured below
-/// as a fidelity gap on top of the basic shape.
+/// RFC 8881 §18.3.4 — COMMIT returns `writeverf4` (8 bytes), and without a
+/// file handle it is refused. What the verifier says is tested in
+/// `nfs_write_buffers.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn s18_3_commit_returns_8_byte_writeverf() {
-    let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 1, |w| {
+    let commit = |w: &mut XdrWriter| {
         w.write_u32(v4op::COMMIT);
         w.write_u64(0); // offset
         w.write_u32(0); // count
+    };
+    let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 3, |w| {
+        open_create(w, "f");
+        commit(w);
     });
     let reply = drive_compound(0xA001, &body).await;
-    let mut r = reader_at_compound_result(&reply);
-    let _ = r.read_u32(); // compound status
-    let _ = r.read_opaque(); // tag
-    let _ = r.read_u32(); // resarray_len
+    // The last result: op, status, writeverf4.
+    let mut r = XdrReader::new(&reply[reply.len() - 16..]);
     assert_eq!(r.read_u32().unwrap(), v4op::COMMIT);
-    let status = r.read_u32().unwrap();
-    assert_eq!(status, nfs4_status::NFS4_OK);
-    let verifier = r.read_opaque_fixed(8).expect("writeverf4");
-    assert_eq!(verifier.len(), 8);
+    assert_eq!(r.read_u32().unwrap(), nfs4_status::NFS4_OK);
+
+    let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 1, commit);
+    let reply = drive_compound(0xA002, &body).await;
+    let status = reader_at_compound_result(&reply).read_u32().unwrap();
+    assert_eq!(status, nfs4_status::NFS4ERR_NOFILEHANDLE);
 }
 
 // ===========================================================================

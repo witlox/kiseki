@@ -16754,7 +16754,7 @@ The lock is this node's. Two nodes that change one name at once are ordered by t
 need a race.
 - **Critical:** a flush was skipped unless the file had grown. The rename flushes, so what was
   written in the same place afterwards was acknowledged and dropped. A flush now asks whether
-  anything was written since the last one (`I-V2-update-in-place-not-flushed`).
+  anything was written since the last one.
 - **Critical:** a file that another node renamed got a second entry here with the same handle.
   A write could then be dropped. An object has one name in the log, so the file now moves to the
   name it is found under (`I-V2-renamed-elsewhere-keeps-two-entries`).
@@ -16806,6 +16806,107 @@ Owed, found on the way: the line numbers in most older rows of the lemma table p
 at the wrong line, because later work moved the code, and no gate notices.
 *Default:* `lemma-obligations.py` checks that a cited line holds the symbol the row
 names, and the rows are corrected once.
+
+**The NFS write buffers (2026-12-23, `parity/i-v2-write-buffers`).** Item 3 of this slice, with
+the data loss found beside it
+(`specs/escalations/2026-12-23-an-nfs-write-after-a-flush-loses-the-file.md`). Tests first: nine
+over the wire format, on NFSv3 and NFSv4, failed on the code before.
+- *I-V2:* a READ is answered from the store. What was written through a handle of the file is
+  stored first, so no reader sees data that is not in the log.
+- A file has one buffer, whichever handle writes. It starts as what the file holds, loaded under
+  the file's lock after the POSIX read floor, and is gone once stored.
+- CREATE and OPEN open a file that exists. A size in SETATTR, CREATE or OPEN is applied and stored.
+- WRITE answers `UNSTABLE` unless the client asks for more. Then it, like COMMIT and a
+  SETATTR with a size, stores the file and forces the disk.
+
+*Architect defaults:* (a) a file over NFS has at most 4 GiB - 1 (`MAX_FILE_BYTES`), because a file
+is one object written from memory with a 32-bit count; past it `FBIG`. (b) GETATTR shows the stored
+size: storing on GETATTR would store after every WRITE. (c) Every COMMIT writes the
+whole file again. Adding only the new part to the old object is not safe while readers compute a
+chunk's position from its index, unless the old part ends on a chunk boundary. (d) An exclusive
+create can be repeated by its client on the same gateway, until something is written. (e) A flush
+to a file that was removed or renamed elsewhere meanwhile answers `STALE` and stores nothing. This
+narrows N3 (a handle follows its name; the last store wins): it does not bring a file back. (f) Data
+that cannot be stored is dropped, with a new write verifier, so every client with uncommitted
+data sends it again. Only `ServiceUnavailable` keeps it for a retry.
+
+*Sixth adversary review (`3e09937e`, by reading): refused, ten findings, all accepted.* Fixed;
+`ROFS`, `NOSPC` and `ISDIR` on SETATTR have no test:
+- High: a flush changed the `fileid`, which a Linux client takes for another file. It comes from the
+  handle now; NFSv4 `change` still moves with each store.
+- High: a size or stable write that was refused stayed in the buffer and happened at the next COMMIT.
+- High: data dropped on a failed CLOSE left the other writers of the file with a COMMIT that said OK.
+- Medium: a COMMIT brought back a file that was gone; a buffer that could not be stored
+  made the file unreadable; the first WRITE to a file created here did not meet the POSIX read floor.
+- Low: `ISDIR`, `SYMLINK`, `ROFS` and `NOSPC` answered as other errors; OPEN did not report the size
+  it set.
+- Still owed: two nodes writing different parts of one file. The last whole-file store
+  wins. *Default:* keep the written ranges and merge at the flush.
+
+The tests had run without a log, where a store that fails leaves its row behind. A server
+always has a log, so the test gateway has one now, with the real hydrator.
+
+*Seventh adversary review (`650dde4d`, by reading): refused, three of the ten only partly closed.*
+Fixed, the first three with a test that failed before:
+- Medium-high: a file created here, first stored by another node and removed there came back at this
+  node's COMMIT. "Created here" was not dropped when the other node's data was loaded.
+- Medium: a READ failed when what another client had written could not be stored. It answers from the
+  store now.
+- Medium: an open handle kept reading its old object after a LOOKUP had found a newer one. Without a
+  LOOKUP on this node it still does, and so does a pNFS layout.
+- Low: CLOSE changed the current file handle of its COMPOUND (no test).
+
+*Not fixed, architect defaults:* (g) each store gives the file another handle for LOOKUP and
+READDIR, and so another `fileid` than the open handle has: `fstat` and `stat` disagree, and a Linux
+client probably keeps two inodes. Keeping the first handle is not safe alone. A handle is
+the id of an object, and after a restart or on another node it would lead to the first object, with
+old data. *Default:* the log gives a file an identity of its own, with the empty files that are
+planned there. Medium; every handle that is open today has the same limit after a restart. (h) The verifier is one per gateway, so one dropped buffer makes every client with
+uncommitted data send it again: safe, but costly. (i) This repository's own NFSv4 client asks for
+`FILE_SYNC` on every WRITE and so stores the whole file for each part; it should write `UNSTABLE` and
+COMMIT once.
+
+*Eighth adversary review (`e2ac11ed`, by reading): refused.* Two findings on this branch, both fixed: a
+removed file still came back if it had been looked up between the WRITE and the COMMIT (test first),
+and a READ that raced the first WRITE of a new file could answer `IO` (no test). The fourth reading of
+the fix (`a57cb6e8`) said it may merge. One High finding is
+older and lies below every surface: **a chunk write that lost its quorum is acknowledged without one
+when it is tried again**
+(`specs/escalations/2026-12-23-a-retried-chunk-write-is-acked-on-one-copy.md`). It is the next item.
+- *I-L5 goes from ENFORCED to WIRED* until then, because the bridge's premise does not hold.
+  **Counter: 17 ENFORCED, 19 WIRED, 9 UNBUILT.**
+- Answering `ServiceUnavailable` for a lost chunk quorum was built here and taken out again: it leads the
+  client straight to that retry. It comes back with the fix.
+- Low, older, recorded only: S3 can answer an error for a PUT that later appears, because the chunks and the
+  intent are sent together. A READ on a handle whose file was stored by another node and then removed
+  answers empty or `IO`, not `STALE`.
+
+*Mutants, each failing a named test:* `I-V2-buffer-starts-empty`, `-buffer-loaded-unlocked`,
+`-one-buffer-per-handle`, `-create-replaces-a-file`, `-size-dropped`, `-read-from-the-buffer`,
+`-stable-write-not-stored`, `-write-during-a-flush-dropped`, `-restart-keeps-the-verifier`,
+`-commit-stores-nothing`, `-commit-skips-the-disk`, `-fileid-changes`, `-change-attribute-stays`,
+`-refused-change-stays`, `-dropped-writes-keep-the-verifier`, `-unstorable-writes-stay`,
+`-commit-brings-a-file-back`, `-commit-without-a-name`, `-write-behind-the-log`,
+`-commit-behind-the-log`, `-created-here-stays-created`, `-read-fails-for-anothers-write`,
+`-open-handle-stays-behind`, `-seen-file-comes-back`. `I-V2-update-in-place-not-flushed` is gone with
+the code it changed.
+
+*Owed:* (1) the pNFS data server's buffer has the same faults; next. (2) A limit on all buffers
+together: a client that never commits fills the memory. (3) Appending to an object instead of
+writing it again, for files that end on a chunk boundary. (4) `GatewayOps for Arc<G>` drops two more
+calls, and the server's S3 gateway goes through it: `set_object_content_type`, probably why a
+Content-Type is lost after a restart, and `write_with_forwarding`, so an S3 PUT may never get the
+forward-to-leader answer. *Default:* its own item, because both change what S3 does on a cluster,
+and the first can bring back a deleted row. (5) NFSv3 times and a directory's
+change attribute are constant. (6) No run with a kernel client yet.
+
+*Found by `make` on this branch:* `kiseki-keymanager`'s `three_members_agree_on_one_key` failed once,
+"did not form within 20s". Another process had taken the port between the test's choice and the
+bind, and the keyserver dropped the bind error and waited. A member takes its address before it
+starts a group now (`RaftRpcListener::bind`), and does not start without it; both listener paths have
+a test, and the tests choose new ports and try again. An earlier version watched the
+listener while it waited, and passed 720 of 720 runs under load with five such clashes; the review found
+that a restarted member could be ready before its bind failed.
 
 ### Raft transport: a reply that never comes (2026-12-23)
 

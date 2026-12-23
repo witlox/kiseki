@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -524,7 +524,7 @@
+                 }
+                 // Dropped. Whoever wrote it sees that on COMMIT, and this
+                 // reader gets what is stored.
+-                Err(e) => tracing::warn!(error = %e, "nfs READ: buffered writes not stored"),
++                Err(e) => return Err(e),
+             }
+             surface = crate::ops::ReadSurface::Posix;
+         }

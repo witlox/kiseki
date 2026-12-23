@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/ops.rs b/crates/kiseki-gateway/src/ops.rs
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -553,7 +553,7 @@
+ #[async_trait::async_trait]
+ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
+     async fn fsync_pending(&self) -> Result<(), GatewayError> {
+-        (**self).fsync_pending().await
++        Ok(())
+     }
+     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
+         (**self).read(req).await

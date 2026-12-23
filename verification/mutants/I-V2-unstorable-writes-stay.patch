@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -933,7 +933,7 @@
+         match &stored {
+             Ok(_) => self.stored(fh, writes, |_| {}),
+             Err(GatewayError::ServiceUnavailable(_)) => {}
+-            Err(_) => self.drop_writes(fh),
++            Err(_) => {}
+         }
+         stored.map(Some)
+     }

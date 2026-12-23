@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -816,7 +816,7 @@
+         let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.stored");
+         let key = self.buffer_key(&buffers, fh);
+         match buffers.get_mut(&key) {
+-            Some(buffer) if buffer.writes > writes.unwrap_or(0) => {
++            Some(buffer) if buffer.writes > writes.unwrap_or(u64::MAX) + 9 => {
+                 buffer.created = false;
+                 rest(buffer);
+             }

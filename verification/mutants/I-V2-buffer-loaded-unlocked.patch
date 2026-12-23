@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -672,7 +672,7 @@
+         }
+         // A flush takes the same lock, so none comes between what is loaded
+         // here and the buffer it goes into.
+-        let (name, _file) = self.lock_file(fh).await;
++        let (name, _) = self.lock_file(fh).await;
+         let loaded = match self.buffered(fh) {
+             Some(buffer) => {
+                 buffer.check_name(name.as_deref())?;

@@ -16,7 +16,7 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::nfs_ops::NfsContext;
+use crate::nfs_ops::{CreateHow, NfsContext};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
 
@@ -71,6 +71,10 @@ mod status {
     pub const NFS3ERR_XDEV: u32 = 18;
     pub const NFS3ERR_NOTDIR: u32 = 20;
     pub const NFS3ERR_INVAL: u32 = 22;
+    pub const NFS3ERR_FBIG: u32 = 27;
+    pub const NFS3ERR_NOSPC: u32 = 28;
+    pub const NFS3ERR_ROFS: u32 = 30;
+    pub const NFS3ERR_STALE: u32 = 70;
     pub const NFS3ERR_NOTEMPTY: u32 = 66;
     pub const NFS3ERR_NOTSUPP: u32 = 10004;
     pub const NFS3ERR_BADHANDLE: u32 = 10001;
@@ -137,6 +141,43 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::CrossShardRename => status::NFS3ERR_XDEV,
         _ => io_or_retry(e),
     }
+}
+
+/// The status of a change of a file that failed.
+fn write_failure(e: &crate::error::GatewayError) -> u32 {
+    use crate::error::GatewayError as E;
+    match e {
+        E::FileTooLarge => status::NFS3ERR_FBIG,
+        E::NotFound(_) => status::NFS3ERR_STALE,
+        E::InvalidArgument(_) => status::NFS3ERR_INVAL,
+        E::AlreadyExists(_) => status::NFS3ERR_EXIST,
+        E::InsufficientStorage(_) => status::NFS3ERR_NOSPC,
+        E::ReadOnlyNamespace => status::NFS3ERR_ROFS,
+        _ => io_or_retry(e),
+    }
+}
+
+/// `sattr3` (RFC 1813 §2.5.3): the mode and the size. The rest is dropped.
+fn read_sattr3(reader: &mut XdrReader<'_>) -> (Option<u32>, Option<u64>) {
+    let word = |r: &mut XdrReader<'_>| {
+        let set = r.read_bool().unwrap_or(false);
+        set.then(|| r.read_u32().unwrap_or(0o644))
+    };
+    let mode = word(reader);
+    let _uid = word(reader);
+    let _gid = word(reader);
+    let size = if reader.read_bool().unwrap_or(false) {
+        reader.read_u64().ok()
+    } else {
+        None
+    };
+    // atime and mtime: 0 = leave, 1 = server time, 2 = a time follows.
+    for _ in 0..2 {
+        if reader.read_u32().unwrap_or(0) == 2 {
+            let _ = reader.read_u64();
+        }
+    }
+    (mode, size)
 }
 
 /// The status of an operation that failed: retriable or not.
@@ -374,43 +415,28 @@ async fn reply_write<G: GatewayOps>(
 
     let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
 
-    // Mirror the NFSv4 path (Phase 14e fix 40cac2b): buffer the write
-    // per-handle and flush on COMMIT (or immediately on stable >=
-    // DATA_SYNC). Prior code called ctx.write(data) which created a
-    // *fresh* composition and discarded the supplied handle, so
-    // CREATE → WRITE → LOOKUP → READ returned 0 bytes from the
-    // empty composition CREATE allocated.
-    ctx.buffer_write(&fh, offset, &data);
-
-    // #50 fix: never inline-flush on stable >= 1. fio with
-    // `--direct=1` sets `stable=FILE_SYNC` on every WRITE; the
-    // pre-fix path turned each such WRITE into a `flush_writes` +
-    // Raft entry, which (a) hit `mem_gateway::create_at`'s
-    // idempotency no-op (silent data loss past the first WRITE)
-    // and (b) saturated the hydrator under sustained load (the
-    // 2026-05-16 GCP F-1 wedge). The accumulated buffer is flushed
-    // on `reply_commit` (the NFSv3 close-equivalent). Crash
-    // semantics match the eventual-durability posture documented
-    // in docs/operations/durability.md — same window as the
-    // composition flush interval.
-    let _ = stable;
+    // An UNSTABLE write is stored by the client's COMMIT.
+    let verifier = ctx.write_verifier();
+    let committed = match ctx.write_at(&fh, offset, &data, stable).await {
+        Ok(committed) => committed,
+        Err(e) => {
+            w.write_u32(write_failure(&e));
+            w.write_bool(false); // pre-op
+            w.write_bool(false); // post-op
+            return w.into_bytes();
+        }
+    };
 
     w.write_u32(status::NFS3_OK);
     // wcc_data (before + after attributes, both absent)
     w.write_bool(false); // pre-op
     w.write_bool(false); // post-op
     w.write_u32(count);
-    // committed = UNSTABLE (0), NOT the client's requested `stable`. The
-    // #50 fix BUFFERS every WRITE and flushes only on COMMIT, so the data
-    // is NOT on stable storage when we reply. Echoing the client's
-    // FILE_SYNC back (RFC 1813 §3.3.7 `committed`) tells the kernel the
-    // bytes are durable → it skips COMMIT → the buffer never flushes →
-    // silent data loss (`echo > f` lands a size-0 file; verified live on
-    // GCP 2026-05-28). Replying UNSTABLE forces the kernel to COMMIT,
-    // which is where `flush_writes` runs. Same contract the pNFS DS WRITE
-    // path already enforces (committed=UNSTABLE).
-    w.write_u32(0); // NFS3_UNSTABLE — force the client to COMMIT
-    w.write_opaque_fixed(&[0u8; 8]); // write verifier (stable across session)
+    // What is not stored must not be called stable: the client would skip
+    // COMMIT and the data be lost (`echo > f` left an empty file on GCP,
+    // 2026-05-28).
+    w.write_u32(committed);
+    w.write_opaque_fixed(&verifier);
 
     w.into_bytes()
 }
@@ -457,13 +483,24 @@ async fn reply_create<G: GatewayOps>(
     let _dir_fh = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
 
+    let how = match reader.read_u32().unwrap_or(0) {
+        1 => CreateHow::Guarded,
+        2 => {
+            let verifier = reader.read_opaque_fixed(8).unwrap_or_default();
+            CreateHow::Exclusive(verifier.try_into().unwrap_or_default())
+        }
+        _ => CreateHow::Unchecked {
+            size: read_sattr3(reader).1,
+        },
+    };
+
     // NFSv3 CREATE creates an empty file. Use the pending-fh path
     // — synthesize the handle without calling gateway.write(). The
     // following WRITE op's flush_writes call will create the actual
     // composition. Saves the per-PUT cost of a wasted empty
     // composition + Raft delta + fjall journal write.
-    match ctx.create_pending_named(&name).await {
-        Ok((new_fh, _resp)) => {
+    match ctx.open_or_create(&name, how).await {
+        Ok(new_fh) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
             w.write_opaque(&new_fh);
@@ -471,8 +508,8 @@ async fn reply_create<G: GatewayOps>(
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
+        Err(e) => {
+            w.write_u32(write_failure(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -624,7 +661,7 @@ async fn reply_fsinfo<G: GatewayOps>(xid: u32, _ctx: &NfsContext<G>) -> Vec<u8> 
                        // dtpref (readdir)
     w.write_u32(65536);
     // maxfilesize
-    w.write_u64(u64::MAX);
+    w.write_u64(crate::nfs_ops::MAX_FILE_BYTES);
     // time_delta (seconds, nseconds)
     w.write_u32(0);
     w.write_u32(1);
@@ -658,57 +695,21 @@ async fn reply_setattr<G: GatewayOps>(
         }
     };
 
-    // sattr3: each field is optional (bool + value).
-    // Read mode if present.
-    let set_mode = reader.read_bool().unwrap_or(false);
-    let mode = if set_mode {
-        Some(reader.read_u32().unwrap_or(0o644))
-    } else {
-        None
-    };
-    // sattr3 fields per RFC 1813: uid (u32), gid (u32), size (u64),
-    // atime (set_it + nfstime3), mtime (set_it + nfstime3).
-    // uid
-    if reader.read_bool().unwrap_or(false) {
-        let _ = reader.read_u32();
-    }
-    // gid
-    if reader.read_bool().unwrap_or(false) {
-        let _ = reader.read_u32();
-    }
-    // size (uint64 per RFC 1813)
-    if reader.read_bool().unwrap_or(false) {
-        let _ = reader.read_u64();
-    }
-    // atime: set_it enum (0=DONT, 1=SET_TO_SERVER_TIME, 2=SET_TO_CLIENT_TIME)
-    let atime_set = reader.read_u32().unwrap_or(0);
-    if atime_set == 2 {
-        let _ = reader.read_u32(); // seconds
-        let _ = reader.read_u32(); // nseconds
-    }
-    // mtime: same as atime
-    let mtime_set = reader.read_u32().unwrap_or(0);
-    if mtime_set == 2 {
-        let _ = reader.read_u32(); // seconds
-        let _ = reader.read_u32(); // nseconds
-    }
+    let (mode, size) = read_sattr3(reader);
     // guard check (sattrguard3): bool + optional pre-op ctime
     if reader.read_bool().unwrap_or(false) {
         let _ = reader.read_u32(); // seconds
         let _ = reader.read_u32(); // nseconds
     }
 
-    match ctx.setattr(&fh, mode).await {
+    match ctx.setattr(&fh, mode, size).await {
         Ok(_attrs) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
         Err(e) => {
-            w.write_u32(match e {
-                crate::error::GatewayError::ServiceUnavailable(_) => status::NFS3ERR_JUKEBOX,
-                _ => status::NFS3ERR_IO,
-            });
+            w.write_u32(write_failure(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -1012,6 +1013,7 @@ async fn reply_pathconf<G: GatewayOps>(
         uid: 0,
         gid: 0,
         fileid: 1,
+        change: 1,
     });
     let ftype = match attrs.file_type {
         crate::nfs_ops::FileType::Regular => 1u32,
@@ -1063,25 +1065,15 @@ async fn reply_commit<G: GatewayOps>(
         return w.into_bytes();
     };
 
-    // Flush any buffered writes for this handle (#50: COMMIT is now
-    // the only flush trigger in NFSv3 since reply_write defers all
-    // stable >= 1 flushes here). `flush_writes` returns `Ok(None)`
-    // when there's no data or no growth since the previous flush —
-    // a fast path, not an error.
-    //
-    // After the flush, drop the per-fh buffer + flushed-length state
-    // so a long-running client that opens many files doesn't leak.
-    // NFSv3 has no CLOSE op, so COMMIT is the natural release point.
-    match ctx.flush_writes(&fh).await {
-        Ok(_) => {
-            ctx.release_buffer(&fh);
+    match ctx.commit_writes(&fh).await {
+        Ok(()) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
-            w.write_opaque_fixed(&[0u8; 8]); // write verifier
+            w.write_opaque_fixed(&ctx.write_verifier());
         }
         Err(e) => {
-            w.write_u32(io_or_retry(&e));
+            w.write_u32(write_failure(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -1215,11 +1207,7 @@ mod tests {
         let count = r.read_u32().unwrap();
         assert_eq!(count, 16, "count should equal bytes written");
         let committed = r.read_u32().unwrap();
-        // MUST be UNSTABLE (0) even though the client requested FILE_SYNC:
-        // the WRITE is buffered and only flushes on COMMIT (#50), so
-        // claiming FILE_SYNC would make the kernel skip COMMIT → silent
-        // data loss. See reply_write + write_filesync_then_commit_persists_data.
-        assert_eq!(committed, 0, "WRITE must reply UNSTABLE to force a COMMIT");
+        assert_eq!(committed, 2, "FILE_SYNC, as the client asked");
     }
 
     /// Regression for the NFSv3 silent-data-loss bug (verified live on
@@ -1449,7 +1437,7 @@ mod tests {
         let _wtmult = r.read_u32().unwrap();
         let _dtpref = r.read_u32().unwrap();
         let maxfilesize = r.read_u64().unwrap();
-        assert_eq!(maxfilesize, u64::MAX, "maxfilesize should be u64::MAX");
+        assert_eq!(maxfilesize, crate::nfs_ops::MAX_FILE_BYTES);
     }
 
     // ---------- FSSTAT (§3.3.21) ----------

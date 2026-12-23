@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -894,7 +894,7 @@
+         }
+         self.posix_read_floor().await?;
+         let there = self.lookup_locked(name).await?;
+-        there.map(|_| ()).ok_or_else(gone)
++        there.map_or(Ok(()), |_| Ok(()))
+     }
+ 
+     /// Store what was written to the file since it was last stored, as a new

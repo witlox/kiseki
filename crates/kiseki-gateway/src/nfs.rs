@@ -81,6 +81,15 @@ impl<G: GatewayOps> NfsGateway<G> {
         Self { inner }
     }
 
+    /// Force what this server still holds back to disk (see
+    /// [`GatewayOps::fsync_pending`]).
+    ///
+    /// # Errors
+    /// Whatever the stores report.
+    pub async fn fsync_pending(&self) -> Result<(), GatewayError> {
+        self.inner.fsync_pending().await
+    }
+
     /// I-V3: the POSIX read floor for `namespace_id` (see
     /// [`GatewayOps::posix_read_floor`]).
     ///

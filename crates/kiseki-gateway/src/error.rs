@@ -95,6 +95,10 @@ pub enum GatewayError {
     #[error("already exists: {0}")]
     AlreadyExists(String),
 
+    /// The file would be larger than this server takes (POSIX `EFBIG`).
+    #[error("file too large")]
+    FileTooLarge,
+
     /// I-L8: a rename that more than one shard would have to agree on. The
     /// client copies and deletes instead, as POSIX callers do on `EXDEV`.
     #[error("cross-shard rename (EXDEV)")]

@@ -1738,7 +1738,7 @@ mod nfs_names {
     use super::*;
     use kiseki_common::ids::CompositionId;
     use kiseki_gateway::nfs::NfsGateway;
-    use kiseki_gateway::nfs_ops::NfsContext;
+    use kiseki_gateway::nfs_ops::{CreateHow, NfsContext};
     use kiseki_gateway::pnfs::{LayoutIoMode, MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
     use kiseki_log::delta::OperationType;
 
@@ -1795,15 +1795,17 @@ mod nfs_names {
         })
     }
 
-    /// Create a file and store `data` in it. The handle stays open.
+    /// Open `name`, empty or new, and store `data` in it. The handle stays
+    /// open.
     async fn open(n: &Node, name: &str, data: &[u8]) -> [u8; 32] {
-        let (fh, _) = n.create_pending_named(name).await.unwrap();
+        let how = CreateHow::Unchecked { size: Some(0) };
+        let fh = n.open_or_create(name, how).await.unwrap();
         write(n, &fh, 0, data).await;
         fh
     }
 
     async fn write(n: &Node, fh: &[u8; 32], offset: u64, data: &[u8]) {
-        n.buffer_write(fh, offset, data);
+        n.buffer_write(fh, offset, data).await.unwrap();
         n.flush_writes(fh).await.unwrap().unwrap();
         n.posix_read_floor().await.unwrap();
     }
@@ -1922,8 +1924,8 @@ mod nfs_names {
         assert_eq!(size(&a, "new").await, Some(13));
     }
 
-    /// A file stored on the new name while the rename is on its way replaces
-    /// the renamed one, or is replaced by it: the handles agree with the log.
+    /// The new name is opened and written while the rename is on its way: that
+    /// comes after it, and changes the renamed file. The handles agree.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_stored_on_the_new_name_meanwhile_agrees_with_the_log() {
         let (log, gw) = live();
@@ -1938,7 +1940,7 @@ mod nfs_names {
         let other = other.await.unwrap();
         assert_eq!(size(&a, "new").await, Some(5));
         assert_eq!(name_of(&a, &other).as_deref(), Some("new"));
-        assert_eq!(name_of(&a, &renamed), None);
+        assert_eq!(name_of(&a, &renamed).as_deref(), Some("new"));
         assert_eq!(size(&a, "old").await, None);
     }
 
@@ -1993,7 +1995,7 @@ mod nfs_names {
         let (log, gw) = live();
         let a = node(&gw);
         let (writer, _) = a.create_pending_named("f").await.unwrap();
-        a.buffer_write(&writer, 0, b"one");
+        a.buffer_write(&writer, 0, b"one").await.unwrap();
         let c = Arc::clone(&a);
         let later = beside(&log.on_commit, async move {
             c.create_pending_named("f").await.unwrap()
@@ -2004,6 +2006,24 @@ mod nfs_names {
         assert_eq!(name_of(&a, &writer), None);
         let entry = a.dir_index.lookup(test_namespace(), "f").unwrap();
         assert_eq!(entry.composition_id, made.composition_id);
+    }
+
+    /// What is written while a flush is on its way is stored by the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_during_a_flush_is_not_dropped() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        let fh = open(&a, "f", b"one").await;
+        a.buffer_write(&fh, 3, b" two").await.unwrap();
+        let c = Arc::clone(&a);
+        let later = beside(&log.on_commit, async move {
+            c.buffer_write(&fh, 7, b" three").await.unwrap();
+        });
+        a.flush_writes(&fh).await.unwrap();
+        later.await.unwrap();
+        assert_eq!(size(&a, "f").await, Some(7));
+        a.flush_writes(&fh).await.unwrap();
+        assert_eq!(size(&a, "f").await, Some(13));
     }
 
     /// Whichever comes first, the flush or the rename: what the flush stored
@@ -2019,12 +2039,12 @@ mod nfs_names {
                 if flush_first {
                     c.rename_file("old", "new").await.unwrap();
                 } else {
-                    c.buffer_write(&fh, 4, b"two ");
+                    c.buffer_write(&fh, 4, b"two ").await.unwrap();
                     c.flush_writes(&fh).await.unwrap().unwrap();
                 }
             });
             if flush_first {
-                a.buffer_write(&fh, 4, b"two ");
+                a.buffer_write(&fh, 4, b"two ").await.unwrap();
                 a.flush_writes(&fh).await.unwrap().unwrap();
             } else {
                 a.rename_file("old", "new").await.unwrap();
@@ -2048,7 +2068,7 @@ mod nfs_names {
             c.rename_file("log", "log.1").await.unwrap();
             open(&c, "log", b"a new file").await
         });
-        a.buffer_write(&fh, 4, b"two ");
+        a.buffer_write(&fh, 4, b"two ").await.unwrap();
         a.flush_writes(&fh).await.unwrap().unwrap();
         let fresh = other.await.unwrap();
         assert_eq!(size(&a, "log.1").await, Some(8));
@@ -2066,7 +2086,7 @@ mod nfs_names {
         let fh = open(&a, "f", b"one ").await;
         let c = Arc::clone(&a);
         let other = beside(&log.on_index, async move {
-            c.buffer_write(&fh, 4, b"two ");
+            c.buffer_write(&fh, 4, b"two ").await.unwrap();
             c.flush_writes(&fh).await.unwrap().unwrap();
         });
         a.lookup_by_name("f").await.unwrap().unwrap();
@@ -2105,7 +2125,7 @@ mod nfs_names {
         for i in 0..20 {
             let (old, new) = (format!("old{i}"), format!("new{i}"));
             let fh = open(&a, &old, b"one ").await;
-            a.buffer_write(&fh, 4, b"two ");
+            a.buffer_write(&fh, 4, b"two ").await.unwrap();
             a.flush_writes(&fh).await.unwrap().unwrap();
             a.rename_file(&old, &new).await.unwrap();
             assert!(a.lookup_by_name(&old).await.unwrap().is_none());
@@ -2223,7 +2243,7 @@ mod nfs_names {
         let (_log, gw) = live();
         let a = node(&gw);
         let (fh, _) = a.create_pending_named("f").await.unwrap();
-        a.buffer_write(&fh, 0, b"aaaa");
+        a.buffer_write(&fh, 0, b"aaaa").await.unwrap();
         a.rename_file("f", "g").await.unwrap();
         for data in [b"bbbb", b"cccc"] {
             write(&a, &fh, 0, data).await;
@@ -2279,10 +2299,10 @@ mod nfs_names {
         let a = node(&gw);
         open(&a, "f", b"data").await;
         let (fh, _) = a.lookup_by_name("f").await.unwrap().unwrap();
-        open(&a, "f", b"another").await;
+        open(&a, "other", b"another").await;
+        a.rename_file("other", "f").await.unwrap();
         assert_eq!(name_of(&a, &fh), None);
         write(&a, &fh, 0, b"late").await;
-        a.release_buffer(&fh);
         assert_eq!(a.read(&fh, 0, 9).await.unwrap().data, b"late");
         assert_eq!(size(&a, "f").await, Some(7));
     }

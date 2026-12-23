@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -727,8 +727,7 @@
+         name: Option<&str>,
+         keep: bool,
+     ) -> Result<Vec<u8>, GatewayError> {
+-        // The last one to store the file may have been another node.
+-        self.posix_read_floor().await?;
++
+         let at = match name {
+             Some(name) => self.lookup_locked(name).await?.ok_or_else(gone)?.0,
+             None => *fh,

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1732,7 +1732,7 @@
+     /// `name` is the name the file has now. One that had a name and has none
+     /// was removed or replaced.
+     fn check_name(&self, name: Option<&str>) -> Result<(), GatewayError> {
+-        if self.named && name.is_none() {
++        if self.named && name.is_none() && self.writes == 0 {
+             return Err(gone());
+         }
+         Ok(())

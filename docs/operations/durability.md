@@ -50,7 +50,8 @@ converts one of them from fsync-per-write to a periodic flush, which is
 exactly where that store's loss window comes from. `fsync(2)` is meant
 to be the override: it should drive `gateway.fsync_pending()`, which
 forces every windowed store to commit before the call returns. That is
-**specified, not enforced** for NFS and remote FUSE clients today — see
+so for NFS, except through a pNFS data server; there and for remote FUSE
+clients it is **specified, not enforced** today — see
 [fsync(2) semantics](#fsync2-semantics).
 
 ```mermaid
@@ -452,15 +453,14 @@ and returns only once data is durable.
 | Client path | `close(2)` | `fsync(2)` / COMMIT |
 |---|---|---|
 | FUSE (`kiseki-client mount`) against a server | drains the dirty buffer through the gateway; group-commit window applies | calls the client gateway's `fsync_pending()`. None of the client's remote gateways (`NativeRemoteGateway`, `RemoteHttpGateway`, `Nfs4Client`) override it, so it is the trait default `Ok(())` (`kiseki-gateway/src/ops.rs`): **no server-side flush is forced** |
-| Native protocol `Fsync` RPC | — | the server handler calls `fsync_pending()` (`native/server.rs`) — the only production call site. No shipped client sends this RPC (escalation §2, not traced here), so in practice nothing reaches it |
-| NFSv3 | — | COMMIT flushes the per-handle write buffer through the gateway (`flush_writes`) but does **not** call `fsync_pending()`; group-commit windows apply |
-| NFSv4 | data is flushed to the gateway on CLOSE only | WRITE buffers in memory and replies `FILE_SYNC`; COMMIT is a no-op (`nfs4_server.rs` `op_commit`, "#50 fix") — **data the client was told is stable may still be only in server memory** |
+| Native protocol `Fsync` RPC | — | the server handler calls `fsync_pending()` (`native/server.rs`). No shipped client sends this RPC (escalation §2, not traced here), so in practice nothing reaches it |
+| NFSv3 | — | COMMIT, and a WRITE that asks for `DATA_SYNC` or `FILE_SYNC`, store the write buffer and call `fsync_pending()`. Other WRITEs answer `UNSTABLE` |
+| NFSv4 | the write buffer is stored; group-commit window applies | as NFSv3 |
 
-> **Warning — NFS COMMIT and FUSE fsync do not force durability today.**
-> An application that calls `fsync(2)` on an NFS or remote FUSE mount gets
-> success without the server forcing its group-commit stores to disk; on
-> NFSv4 the data may not have left server memory. Recorded as #2 (NFSv4)
-> and §2 (remote `fsync_pending`) of
+> **Warning — FUSE fsync does not force durability today.**
+> An application that calls `fsync(2)` on a remote FUSE mount gets
+> success without the server forcing its group-commit stores to disk.
+> Recorded in §2 (remote `fsync_pending`) of
 > [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 > Until fixed, the only bound on loss is the flush intervals above.
 

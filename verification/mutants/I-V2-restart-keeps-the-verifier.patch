@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1635,7 +1635,7 @@
+ 
+ pub(crate) fn new_write_verifier() -> WriteVerifier {
+     let mut verifier = [0; 8];
+-    verifier.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
++    verifier.copy_from_slice(&uuid::Uuid::max().as_bytes()[..8]);
+     verifier
+ }
+ 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -754,7 +754,7 @@
+         let name = self.dir_index.name_for(self.namespace_id, fh);
+         let all = name.map(|n| self.dir_index.handles(self.namespace_id, &n));
+         let all = all.unwrap_or_default();
+-        *all.iter().find(written).unwrap_or(fh)
++        *all.iter().find(written).map_or(fh, |_| fh)
+     }
+ 
+     /// How many writes to the file of `fh` are not stored yet. `Some(0)`: it
