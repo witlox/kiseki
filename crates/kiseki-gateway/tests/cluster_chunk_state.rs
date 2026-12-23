@@ -164,6 +164,16 @@ impl LogOps for RecordingLog {
         Err(LogError::Unavailable)
     }
 
+    /// These tests apply a write from a log of their own, so nothing here is
+    /// ever behind.
+    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+
+    async fn read_index(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+
     async fn set_maintenance(&self, _shard_id: ShardId, _enabled: bool) -> Result<(), LogError> {
         Ok(())
     }

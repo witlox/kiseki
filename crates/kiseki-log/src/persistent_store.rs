@@ -1018,6 +1018,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(seq, SequenceNumber(1));
+        // What a read must have applied covers the acknowledged write.
+        assert_eq!(store.read_barrier(test_shard()).await.unwrap(), seq);
+        assert_eq!(store.read_index(test_shard()).await.unwrap(), seq);
 
         let deltas = store
             .read_deltas(ReadDeltasRequest {

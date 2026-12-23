@@ -1644,3 +1644,37 @@ async fn a_condition_is_not_judged_on_a_write_that_never_entered_the_log() {
     assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
     put(Some(WriteConditional::IfNoneMatch)).await.unwrap();
 }
+
+/// A single node has no Raft and no intents to drain, but its store follows
+/// its log through the hydrator all the same. A condition on an object that
+/// was just acknowledged must see that object, applied here yet or not.
+#[tokio::test]
+async fn a_condition_without_raft_sees_the_write_acknowledged_before_it() {
+    let log = Arc::new(kiseki_log::MemShardStore::new());
+    log.create_shard(
+        test_shard(),
+        test_tenant(),
+        NodeId(1),
+        ShardConfig::default(),
+    );
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    kiseki_composition::HydratorRegistry::new(gw.compositions_handle(), log, None)
+        .with_name_keys(hydrate::tenant_keys())
+        .register(test_shard());
+    let put = |name: String, conditional| {
+        let mut req = write_req(WriteSurface::S3, vec![1; 64]);
+        (req.name, req.conditional) = (Some(name), conditional);
+        gw.write(req)
+    };
+    let refused = |r| matches!(r, Err(GatewayError::PreconditionFailed(_)));
+    for i in 0..10 {
+        let name = || format!("k{i}");
+        let first = put(name(), None).await.unwrap().composition_id;
+        assert!(refused(
+            put(name(), Some(WriteConditional::IfNoneMatch)).await
+        ));
+        let on_first = || Some(WriteConditional::IfMatch(first));
+        put(name(), on_first()).await.unwrap();
+        assert!(refused(put(name(), on_first()).await));
+    }
+}
