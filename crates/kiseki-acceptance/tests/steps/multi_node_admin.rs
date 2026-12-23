@@ -1300,25 +1300,7 @@ pub(crate) async fn tenant_audit_events_on_node(
     node: &crate::steps::cluster_harness::NodeHandle,
     tenant: &str,
 ) -> Vec<serde_json::Value> {
-    let url = node.admin_url(&format!(
-        "admin/audit/query?tenant={tenant}&local_only=true&limit=500"
-    ));
-    let resp = node
-        .http
-        .get(&url)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
-    let status = resp.status();
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .unwrap_or_else(|e| panic!("tenant audit query ({status}) was not JSON: {e}"));
-    assert!(status.is_success(), "GET {url}: {status} {json}");
-    json.get("events")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+    tenant_audit_query(node, &format!("tenant={tenant}&local_only=true&limit=500")).await
 }
 
 #[then(
@@ -2239,7 +2221,14 @@ async fn tenant_audit_events(
     node: &crate::steps::cluster_harness::NodeHandle,
     tenant: &str,
 ) -> Vec<serde_json::Value> {
-    let url = node.admin_url(&format!("admin/audit/query?tenant={tenant}&limit=500"));
+    tenant_audit_query(node, &format!("tenant={tenant}&limit=500")).await
+}
+
+async fn tenant_audit_query(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    query: &str,
+) -> Vec<serde_json::Value> {
+    let url = node.admin_url(&format!("admin/audit/query?{query}"));
     // The opt-in takes effect only once its downgrade record has committed
     // (`metrics.rs`, retried every 5 s), so a fresh cluster refuses for a
     // while. Wait that out; a refusal that outlasts it is a failure.
