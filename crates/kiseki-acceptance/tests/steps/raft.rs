@@ -1485,40 +1485,42 @@ async fn then_p99_latency(w: &mut KisekiWorld) {
 
 #[when("all 10 shards receive concurrent writes")]
 async fn when_10_concurrent(w: &mut KisekiWorld) {
-    // Block-scope each cluster borrow so we can reassign world fields
-    // afterwards without the borrow checker treating the cluster
-    // reference as still held.
-    let baseline = {
+    // One round lasts some 15 ms on a CI runner that is also running three
+    // other scenarios, so a single one can be off by a factor of five
+    // either way (measured 2026-12-22: 1.7x to 14.9x under load, 7x to 8x
+    // idle). Alternate the two and judge the round with the median ratio.
+    let mut rounds = Vec::new();
+    {
         let c = cluster(w);
-        let baseline_n = 20usize;
-        let baseline_start = std::time::Instant::now();
-        for i in 0..baseline_n {
-            c.write_delta((i % 254 + 1) as u8)
-                .await
-                .expect("baseline write");
-        }
-        (baseline_n, baseline_start.elapsed())
-    };
-    w.raft.single_shard_throughput = Some(baseline);
-
-    // Concurrent batch — 10 producers feed the same Raft group via
-    // join_all (not spawn) so the futures share the cluster reference
-    // without needing to send it across threads. The runtime still
-    // multiplexes them, which is what the throughput assertion cares
-    // about: "does concurrency improve aggregate throughput?".
-    let throughput = {
-        let c = cluster(w);
-        let total = 100usize;
-        let start = std::time::Instant::now();
-        let futs = (0..10).map(|batch| async move {
-            for i in 0..(total / 10) {
-                let key = ((batch * 10 + i) % 254 + 1) as u8;
-                let _ = c.write_delta(key).await;
+        for _ in 0..5 {
+            let baseline_n = 20usize;
+            let start = std::time::Instant::now();
+            for i in 0..baseline_n {
+                c.write_delta((i % 254 + 1) as u8)
+                    .await
+                    .expect("baseline write");
             }
-        });
-        futures::future::join_all(futs).await;
-        (total, start.elapsed())
-    };
+            let baseline = (baseline_n, start.elapsed());
+
+            // 10 producers feed the same Raft group via join_all (not
+            // spawn), so the futures share the cluster reference. The
+            // question is "does concurrency improve aggregate throughput?".
+            let total = 100usize;
+            let start = std::time::Instant::now();
+            let futs = (0..10).map(|batch| async move {
+                for i in 0..(total / 10) {
+                    let key = ((batch * 10 + i) % 254 + 1) as u8;
+                    c.write_delta(key).await.expect("concurrent write");
+                }
+            });
+            futures::future::join_all(futs).await;
+            rounds.push((baseline, (total, start.elapsed())));
+        }
+    }
+    let rate = |(n, took): (usize, std::time::Duration)| n as f64 / took.as_secs_f64();
+    rounds.sort_by(|a, b| (rate(a.1) / rate(a.0)).total_cmp(&(rate(b.1) / rate(b.0))));
+    let (baseline, throughput) = rounds[rounds.len() / 2];
+    w.raft.single_shard_throughput = Some(baseline);
     w.raft.throughput = Some(throughput);
 }
 

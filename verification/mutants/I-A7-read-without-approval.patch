@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
+--- a/crates/kiseki-server/src/web/tenant_reads.rs
++++ b/crates/kiseki-server/src/web/tenant_reads.rs
+@@ -52,7 +52,7 @@
+     /// The refusal to send.
+     pub(super) async fn judge(state: &UiState, params: &AccessParams) -> Result<Self, Refused> {
+         let Some(id) = params.access_request.as_deref() else {
+-            if state.auth.cross_tenant_read_permitted() {
++            if true {
+                 return Ok(Self::OptIn(params.tenant.as_deref().and_then(tenant_id)));
+             }
+             return Err(Box::new(refusal(

@@ -40,6 +40,9 @@ use kiseki_control::tenant::TenantStore;
 use kiseki_keymanager::KeyManagerOps;
 
 use super::api::UiState;
+use super::tenant_reads::{
+    api_list_namespaces, api_list_projects, api_list_workloads, api_tenant_describe,
+};
 
 // ---------------------------------------------------------------------------
 // Router
@@ -922,7 +925,8 @@ fn tenancy_creation(
 /// { "inline": "<pool>", "replicated": "<pool>", "ec": "<pool>" }
 /// ```
 /// An empty-string value clears that band back to the cluster default.
-/// A missing field leaves that band's selector unchanged. Effects:
+/// A missing field leaves that band's selector unchanged and out of the
+/// answer; a body that names no band is refused. Effects:
 /// 1. Record the change in the tenant's audit trail (I-A7); 503 and no
 ///    change if it cannot be.
 /// 2. Emit a `NamespaceCreate` delta on the namespace's shard so
@@ -985,7 +989,29 @@ async fn api_set_namespace_size_band_pools(
     // Per-band update: present + non-empty → set, present + empty → clear,
     // absent → leave alone. The CLI maps the `default` sentinel to empty.
     let band = |key: &str| parsed.get(key).and_then(serde_json::Value::as_str);
-    let bands = ["inline", "replicated", "ec"].map(|k| band(k).map(str::to_owned));
+    let names = ["inline", "replicated", "ec"];
+    let bands = names.map(|k| band(k).map(str::to_owned));
+    // The bands left alone are the tenant's configuration: this is a change,
+    // not a way to read them (I-T4).
+    if bands.iter().all(Option::is_none) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "name at least one band to change: inline, replicated, ec",
+            })),
+        );
+    }
+    let set: serde_json::Map<String, serde_json::Value> = names
+        .into_iter()
+        .zip(&bands)
+        .filter_map(|(k, v)| {
+            let v = v.as_ref()?;
+            Some((
+                k.to_owned(),
+                serde_json::json!((!v.is_empty()).then_some(v)),
+            ))
+        })
+        .collect();
     let change = format!(
         "size-band pools (inline, replicated, ec; None = unchanged, empty = default) {bands:?}"
     );
@@ -1003,19 +1029,14 @@ async fn api_set_namespace_size_band_pools(
         }
     })
     .await;
-    let ns = match edited {
-        Ok(ns) => ns,
-        Err(refused) => return refused,
-    };
+    if let Err(refused) = edited {
+        return refused;
+    }
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
             "namespace_id": namespace_id,
-            "size_band_pools": {
-                "inline": ns.size_band_pools.inline,
-                "replicated": ns.size_band_pools.replicated,
-                "ec": ns.size_band_pools.ec,
-            }
+            "size_band_pools": set,
         })),
     )
 }
@@ -2414,85 +2435,6 @@ async fn api_create_namespace(
 }
 
 #[derive(serde::Deserialize)]
-struct TenantDescribeQuery {
-    id: String,
-}
-
-async fn api_tenant_describe(
-    State(state): State<UiState>,
-    Query(params): Query<TenantDescribeQuery>,
-) -> impl IntoResponse {
-    let Some(store) = state.tenants.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "tenant store not wired"})),
-        );
-    };
-    // Auto-detect type by looking it up in each store in order: org,
-    // project, workload, namespace.
-    if let Ok(o) = store.get_org(&params.id) {
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "kind": "organization",
-                "id": o.id,
-                "name": o.name,
-                "quota": {
-                    "capacity_bytes": o.quota.capacity_bytes,
-                    "iops": o.quota.iops,
-                    "metadata_ops_per_sec": o.quota.metadata_ops_per_sec,
-                },
-                "compression_enabled": o.compression_enabled,
-            })),
-        );
-    }
-    if let Ok(p) = store.get_project(&params.id) {
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "kind": "project",
-                "id": p.id,
-                "org_id": p.org_id,
-                "name": p.name,
-            })),
-        );
-    }
-    if let Ok(w) = store.get_workload(&params.id) {
-        return (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "kind": "workload",
-                "id": w.id,
-                "org_id": w.org_id,
-                "project_id": w.project_id,
-                "name": w.name,
-            })),
-        );
-    }
-    if let Some(ns_store) = state.namespaces.as_ref() {
-        if let Ok(n) = ns_store.get(&params.id) {
-            return (
-                axum::http::StatusCode::OK,
-                axum::Json(serde_json::json!({
-                    "kind": "namespace",
-                    "id": n.id,
-                    "org_id": n.org_id,
-                    "project_id": n.project_id,
-                    "shard_id": n.shard_id,
-                    "read_only": n.read_only,
-                })),
-            );
-        }
-    }
-    (
-        axum::http::StatusCode::NOT_FOUND,
-        axum::Json(serde_json::json!({
-            "error": format!("no org / project / workload / namespace with id {}", params.id),
-        })),
-    )
-}
-
-#[derive(serde::Deserialize)]
 struct TenantDeleteBody {
     id: String,
 }
@@ -2519,64 +2461,6 @@ async fn api_tenant_delete(
             ),
         })),
     )
-}
-
-async fn api_list_projects(State(state): State<UiState>) -> impl IntoResponse {
-    let Some(store) = state.tenants.as_ref() else {
-        return axum::Json(serde_json::json!({"projects": [], "available": false}));
-    };
-    let projects: Vec<_> = store
-        .list_projects()
-        .into_iter()
-        .map(|p| {
-            serde_json::json!({
-                "id": p.id,
-                "org_id": p.org_id,
-                "name": p.name,
-                "capacity_bytes": p.quota.capacity_bytes,
-            })
-        })
-        .collect();
-    axum::Json(serde_json::json!({"projects": projects, "available": true}))
-}
-
-async fn api_list_workloads(State(state): State<UiState>) -> impl IntoResponse {
-    let Some(store) = state.tenants.as_ref() else {
-        return axum::Json(serde_json::json!({"workloads": [], "available": false}));
-    };
-    let workloads: Vec<_> = store
-        .list_workloads()
-        .into_iter()
-        .map(|w| {
-            serde_json::json!({
-                "id": w.id,
-                "org_id": w.org_id,
-                "project_id": w.project_id,
-                "name": w.name,
-            })
-        })
-        .collect();
-    axum::Json(serde_json::json!({"workloads": workloads, "available": true}))
-}
-
-async fn api_list_namespaces(State(state): State<UiState>) -> impl IntoResponse {
-    let Some(store) = state.namespaces.as_ref() else {
-        return axum::Json(serde_json::json!({"namespaces": [], "available": false}));
-    };
-    let ns: Vec<_> = store
-        .list()
-        .into_iter()
-        .map(|n| {
-            serde_json::json!({
-                "id": n.id,
-                "org_id": n.org_id,
-                "project_id": n.project_id,
-                "shard_id": n.shard_id,
-                "read_only": n.read_only,
-            })
-        })
-        .collect();
-    axum::Json(serde_json::json!({"namespaces": ns, "available": true}))
 }
 
 async fn fragment_tenants_table(State(state): State<UiState>) -> Html<String> {
@@ -2610,54 +2494,13 @@ async fn fragment_tenants_table(State(state): State<UiState>) -> Html<String> {
     }
     html.push_str("</tbody></table></div>");
 
-    let _ = write!(
-        html,
-        "<div class=\"chart-box\"><h3>Projects</h3><table><thead><tr><th>ID</th><th>Org</th><th>Name</th></tr></thead><tbody>",
+    // I-A7: projects, workloads and namespaces are the tenant's. This
+    // fragment is polled and names no approval, so it does not show them.
+    html.push_str(
+        "<div class=\"chart-box\"><h3>Projects, workloads, namespaces</h3><p style=\"color:var(--dim)\">\
+These are the tenant's. List them with the tenant's approval: <code>kiseki-admin tenant list \
+--type project --access-request ID</code>.</p></div>",
     );
-    if let Some(store) = state.tenants.as_ref() {
-        let projects = store.list_projects();
-        if projects.is_empty() {
-            html.push_str(
-                "<tr><td colspan=\"3\" style=\"color:var(--dim)\">No projects yet</td></tr>",
-            );
-        } else {
-            for p in &projects {
-                let _ = write!(
-                    html,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    short_id(&p.id),
-                    short_id(&p.org_id),
-                    html_escape(&p.name),
-                );
-            }
-        }
-    }
-    html.push_str("</tbody></table></div>");
-
-    let _ = write!(
-        html,
-        "<div class=\"chart-box\"><h3>Workloads</h3><table><thead><tr><th>ID</th><th>Org</th><th>Project</th><th>Name</th></tr></thead><tbody>",
-    );
-    if let Some(store) = state.tenants.as_ref() {
-        let workloads = store.list_workloads();
-        if workloads.is_empty() {
-            html.push_str(
-                "<tr><td colspan=\"4\" style=\"color:var(--dim)\">No workloads yet</td></tr>",
-            );
-        } else {
-            for w in &workloads {
-                let _ = write!(
-                    html,
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    short_id(&w.id),
-                    short_id(&w.org_id),
-                    short_id(&w.project_id),
-                    html_escape(&w.name),
-                );
-            }
-        }
-    }
-    html.push_str("</tbody></table></div>");
     Html(html)
 }
 
@@ -2822,42 +2665,16 @@ async fn record_cross_tenant_audit_read(
     state: &UiState,
     tenant: kiseki_common::ids::OrgId,
     endpoint: &str,
-) -> Result<(), kiseki_audit::error::AuditError> {
-    use kiseki_audit::event::{AuditEvent, AuditEventType};
-    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let Some(audit) = state.audit.as_ref() else {
-        return Ok(());
-    };
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-    audit
-        .append_committed(AuditEvent {
-            sequence: kiseki_common::ids::SequenceNumber(0),
-            timestamp: DeltaTimestamp {
-                hlc: HybridLogicalClock {
-                    physical_ms: now_ms,
-                    logical: 0,
-                    node_id: kiseki_common::ids::NodeId(state.node_info.node_id),
-                },
-                wall: WallTime {
-                    millis_since_epoch: now_ms,
-                    timezone: "UTC".into(),
-                },
-                quality: ClockQuality::Ntp,
-            },
-            event_type: AuditEventType::AdminAction,
-            tenant_id: Some(tenant),
-            actor: "cluster-admin".to_string(),
-            description: format!(
-                "cluster-admin read this tenant's audit events via {endpoint} \
+) -> Result<(), String> {
+    super::tenant_reads::append_read_record(
+        state,
+        tenant,
+        format!(
+            "cluster-admin read this tenant's audit events via {endpoint} \
 (permitted by KISEKI_AUDIT_CROSS_TENANT_READ)"
-            ),
-            origin_node: None,
-        })
-        .await
+        ),
+    )
+    .await
 }
 
 /// The refusal body for a tenant-scoped audit query the operator has not
@@ -2893,22 +2710,18 @@ async fn api_audit_query(
             )
                 .into_response();
         }
-        // `no_fanout` marks a peer-recursion leg of a read whose
-        // coordinator already recorded it; recording again on every node
-        // would multiply one operator action into N events.
-        if !params.no_fanout {
-            if let Err(e) =
-                record_cross_tenant_audit_read(&state, tenant, "/admin/audit/query").await
-            {
-                return (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    axum::Json(serde_json::json!({
-                        "error": format!("audit log: {e}; the read could not be recorded"),
-                        "events": [],
-                    })),
-                )
-                    .into_response();
-            }
+        // Also when `no_fanout` says a coordinator recorded the read: any
+        // holder of the token can set it. A replicated log is never fanned
+        // out, so a cluster still records one read once.
+        if let Err(e) = record_cross_tenant_audit_read(&state, tenant, "/admin/audit/query").await {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({
+                    "error": format!("audit log: {e}; the read could not be recorded"),
+                    "events": [],
+                })),
+            )
+                .into_response();
         }
     }
     let event_type = parse_event_type(params.event_type.as_deref());
@@ -4540,6 +4353,7 @@ mod tests {
             key_manager: None,
             tenants: None,
             namespaces: None,
+            access_requests: None,
             drain: None,
             auth: crate::web::auth::AuthConfig::default(),
         }
@@ -4607,6 +4421,34 @@ mod tests {
         .await;
         assert_eq!(r.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(comps.namespace(ns_id).unwrap().size_band_pools.ec, None);
+    }
+
+    /// The bands a change leaves alone are the tenant's configuration (I-T4):
+    /// the answer does not hold them, and a body that changes none is refused.
+    #[tokio::test]
+    async fn a_size_band_change_does_not_read_the_other_bands() {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        use kiseki_common::ids::{NamespaceId, OrgId};
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(9));
+        let (log, comps) = one_namespace(ns_id, OrgId(uuid::Uuid::from_u128(7)));
+        let mut state = drain_state(Arc::new(kiseki_audit::store::AuditLog::new())).await;
+        state.compositions = Some(comps);
+        state.log_store = Some(log);
+        let set = |body: &str| {
+            let id = Path(ns_id.0.to_string());
+            api_set_namespace_size_band_pools(State(state.clone()), id, body.to_owned())
+        };
+        assert_eq!(set(r#"{"ec": "bulk"}"#).await.0, StatusCode::OK);
+        for none in ["", "{}", r#"{"typo": "x"}"#] {
+            let (status, body) = set(none).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{none}");
+            assert!(!body.0.to_string().contains("bulk"));
+        }
+        let (status, body) = set(r#"{"inline": "fast"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        let want = serde_json::json!({"inline": "fast"});
+        assert_eq!(body.0["size_band_pools"], want);
     }
 
     /// I-A7, route (a): the routes that set a namespace's placement policy

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -2476,6 +2476,9 @@
+     }
+     html.push_str("</tbody></table></div>");
+ 
++    for p in state.tenants.iter().flat_map(|t| t.list_projects()) {
++        html.push_str(&p.name);
++    }
+     // I-A7: projects, workloads and namespaces are the tenant's. This
+     // fragment is polled and names no approval, so it does not show them.
+     html.push_str(

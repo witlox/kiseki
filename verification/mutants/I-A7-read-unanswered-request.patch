@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
+--- a/crates/kiseki-server/src/web/tenant_reads.rs
++++ b/crates/kiseki-server/src/web/tenant_reads.rs
+@@ -64,7 +64,7 @@
+             None => None,
+         };
+         match request {
+-            Some(r) if r.grant_window_open() => Ok(Self::Approved(Box::new(r))),
++            Some(r) => Ok(Self::Approved(Box::new(r))),
+             _ => Err(Box::new(refusal(
+                 "this node knows no approved, unexpired access request with that id",
+             ))),

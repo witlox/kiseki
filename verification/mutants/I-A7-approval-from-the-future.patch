@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/iam.rs b/crates/kiseki-control/src/iam.rs
+--- a/crates/kiseki-control/src/iam.rs
++++ b/crates/kiseki-control/src/iam.rs
+@@ -224,7 +224,7 @@
+ 
+     fn active(&self, same_tenant: bool, now_ms: u64) -> bool {
+         self.approved_at_ms.is_some_and(|at| {
+-            at <= now_ms.saturating_add(APPROVAL_SKEW_MS)
++            at <= u64::MAX
+                 && crate::tenant_policy_kernel::access_grant_is_active(
+                     self.status.as_code(),
+                     same_tenant,

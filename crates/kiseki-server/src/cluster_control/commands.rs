@@ -174,6 +174,54 @@ pub enum ControlCommand {
         /// `production`, `test` or `dev`.
         profile: String,
     },
+    /// I-T4: a cluster admin asks for access to a tenant's data. Stored
+    /// unanswered whatever it carries; an id already present is unchanged.
+    /// Requests that are spent as of this one's time are dropped.
+    RecordAccessRequest {
+        /// The request, stamped by the control-plane leader.
+        request: kiseki_control::iam::AccessRequest,
+    },
+    /// I-T4: the tenant's answer. The first answer stands.
+    AnswerAccessRequest {
+        /// The request.
+        request_id: String,
+        /// Whether it is granted.
+        approve: bool,
+        /// The control-plane leader's wall clock; the window runs from it.
+        at_ms: u64,
+    },
+    // New commands go here, at the end: the Raft log is postcard, which
+    // encodes a variant by its position.
+}
+
+/// How far a forwarding node's clock may be from the leader's for a command
+/// that starts or ends an access window.
+const FORWARD_SKEW_MS: u64 = 60_000;
+
+impl ControlCommand {
+    /// Take the time of an access request or answer from the leader's clock,
+    /// `now_ms`, so that one clock sets every window. The forwarding node's
+    /// own time is the check on it.
+    ///
+    /// # Errors
+    /// If the two clocks disagree by more than a minute: one of them is wrong,
+    /// and the window would open or close at a time nobody chose.
+    pub fn stamped_by_leader(mut self, now_ms: u64) -> Result<Self, String> {
+        let at = match &mut self {
+            Self::RecordAccessRequest { request } => &mut request.requested_at_ms,
+            Self::AnswerAccessRequest { at_ms, .. } => at_ms,
+            _ => return Ok(self),
+        };
+        if at.abs_diff(now_ms) > FORWARD_SKEW_MS {
+            return Err(format!(
+                "the forwarding node's clock and the control-plane leader's differ by {} s; \
+                 correct them first",
+                at.abs_diff(now_ms) / 1000
+            ));
+        }
+        *at = now_ms;
+        Ok(self)
+    }
 }
 
 /// What a retention hold covers. Recorded for the namespace-precise
@@ -258,6 +306,14 @@ impl std::fmt::Display for ControlCommand {
             Self::ReleaseRetentionHold { hold_id } => {
                 write!(f, "ReleaseRetentionHold(id={hold_id})")
             }
+            Self::RecordAccessRequest { request } => {
+                write!(f, "RecordAccessRequest(id={})", request.id)
+            }
+            Self::AnswerAccessRequest {
+                request_id,
+                approve,
+                ..
+            } => write!(f, "AnswerAccessRequest(id={request_id}, approve={approve})"),
             Self::SetClusterProfile { profile } => write!(f, "SetClusterProfile({profile})"),
             Self::SetNodeDraining { node_id, draining } => {
                 write!(
@@ -346,4 +402,31 @@ pub struct ShardRecord {
     /// bootstrap shard, and records written before members were placed.
     #[serde(default)]
     pub members: Vec<NodeId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window runs by the leader's clock. A forwarding node whose clock
+    /// disagrees is refused rather than believed or overruled.
+    #[test]
+    fn the_leaders_clock_stamps_access_commands() {
+        let now = 10_000_000;
+        let answer = |at_ms| ControlCommand::AnswerAccessRequest {
+            request_id: "r".into(),
+            approve: true,
+            at_ms,
+        };
+        for at in [now - 60_000, now + 60_000] {
+            assert_eq!(answer(at).stamped_by_leader(now), Ok(answer(now)));
+        }
+        for at in [now - 60_001, now + 60_001] {
+            assert!(answer(at).stamped_by_leader(now).is_err());
+        }
+        let hold = ControlCommand::ReleaseRetentionHold {
+            hold_id: "h".into(),
+        };
+        assert_eq!(hold.clone().stamped_by_leader(now), Ok(hold));
+    }
 }

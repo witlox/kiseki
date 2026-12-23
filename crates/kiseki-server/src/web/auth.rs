@@ -65,10 +65,12 @@ pub struct AuthConfig {
     /// no tenant identity of its own: every `?tenant=<org>` audit query
     /// made through it is an unattributable cross-tenant read. I-A3
     /// excludes tenant-scoped events from *unapproved* cluster-admin
-    /// views, and until grant state exists in the control plane
-    /// (`AccessRequest::can_access` has no store to consult) this knob
-    /// is the only approval signal available. It is deliberately coarse:
-    /// cluster-wide, not per-tenant.
+    /// views, and this route does not take an access request yet, so the
+    /// knob is its only way in. It is deliberately coarse: cluster-wide,
+    /// not per-tenant.
+    ///
+    /// It also admits the reads of `super::tenant_reads` that name no
+    /// access request. They are recorded like the others.
     ///
     /// Turning it on is a documented security downgrade and is treated
     /// as one — `SecurityDowngradeEnabled` is emitted at every boot

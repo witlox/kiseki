@@ -817,6 +817,7 @@ enum Command {
     },
     TenantDescribe {
         id: String,
+        access: TenantAccess,
     },
     TenantDelete {
         id: String,
@@ -824,6 +825,7 @@ enum Command {
     },
     TenantList {
         kind: String,
+        access: TenantAccess,
     },
     /// `snapshot {create|list|restore}`
     SnapshotCreate {
@@ -940,12 +942,12 @@ fn print_usage() {
          \x20 shard merge <left> <right>      Merge two adjacent shards\n\
          \x20 forwarding                     Proxy + stale-leader counters\n\
          \x20 metadata-capacity              Metadata-role device capacity + cluster_max_files (ADR-030)\n\
-         \x20 tenant list [--type org|project|workload|namespace]\n\
+         \x20 tenant list [--type org|project|workload|namespace] [--access-request ID]\n\
          \x20 tenant create-org <name>\n\
          \x20 tenant create-project <org-id> <name>\n\
          \x20 tenant create-workload <project-id> <name>\n\
          \x20 tenant create-namespace <workload-id> <name>\n\
-         \x20 tenant describe <id>\n\
+         \x20 tenant describe <id> [--access-request ID]\n\
          \x20 tenant delete <id> [--yes]\n\
          \x20 audit query [--tenant T] [--type X] [--limit N] [--from S] [--local-only]\n\
          \x20   (--tenant needs KISEKI_AUDIT_CROSS_TENANT_READ=true on the server:\n\
@@ -1595,6 +1597,46 @@ fn parse_audit(rest: &[String]) -> Result<Command, String> {
     })
 }
 
+/// What a read of a tenant's data relies on (I-T4, I-A7): the tenant's
+/// approval, or, on a server that opted in, only the tenant's name.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TenantAccess {
+    access_request: Option<String>,
+    tenant: Option<String>,
+}
+
+impl TenantAccess {
+    /// Take the option at `rest[*i]` if it is one of these.
+    fn take(&mut self, rest: &[String], i: &mut usize) -> Result<bool, String> {
+        let slot = match rest[*i].as_str() {
+            "--access-request" => &mut self.access_request,
+            "--tenant" => &mut self.tenant,
+            _ => return Ok(false),
+        };
+        let value = rest
+            .get(*i + 1)
+            .ok_or_else(|| format!("{} requires a value", rest[*i]))?;
+        *slot = Some(value.clone());
+        *i += 2;
+        Ok(true)
+    }
+
+    /// `path` with these as query parameters.
+    fn on(&self, path: &str) -> String {
+        let mut out = path.to_owned();
+        for (key, value) in [
+            ("access_request", &self.access_request),
+            ("tenant", &self.tenant),
+        ] {
+            if let Some(v) = value {
+                out.push(if out.contains('?') { '&' } else { '?' });
+                let _ = write!(out, "{key}={}", url_encode(v));
+            }
+        }
+        out
+    }
+}
+
 fn parse_tenant(rest: &[String]) -> Result<Command, String> {
     let sub = rest
         .first()
@@ -1603,8 +1645,12 @@ fn parse_tenant(rest: &[String]) -> Result<Command, String> {
         "list" => {
             // optional --type flag; default = orgs
             let mut kind = String::from("org");
+            let mut access = TenantAccess::default();
             let mut i = 1;
             while i < rest.len() {
+                if access.take(rest, &mut i)? {
+                    continue;
+                }
                 match rest[i].as_str() {
                     "--type" => {
                         i += 1;
@@ -1614,7 +1660,7 @@ fn parse_tenant(rest: &[String]) -> Result<Command, String> {
                 }
                 i += 1;
             }
-            Ok(Command::TenantList { kind })
+            Ok(Command::TenantList { kind, access })
         }
         "create-org" => {
             let name = rest.get(1).ok_or("create-org requires <name>")?.clone();
@@ -1655,7 +1701,14 @@ fn parse_tenant(rest: &[String]) -> Result<Command, String> {
         }
         "describe" => {
             let id = rest.get(1).ok_or("describe requires <id>")?.clone();
-            Ok(Command::TenantDescribe { id })
+            let mut access = TenantAccess::default();
+            let mut i = 2;
+            while i < rest.len() {
+                if !access.take(rest, &mut i)? {
+                    return Err(format!("unknown tenant describe option: {}", rest[i]));
+                }
+            }
+            Ok(Command::TenantDescribe { id, access })
         }
         "delete" => {
             let id = rest.get(1).ok_or("delete requires <id>")?.clone();
@@ -2348,14 +2401,20 @@ fn main() {
             };
             http_get(&args.endpoint, &path).map(|b| if json { b } else { format_audit(&b) })
         }
-        Command::TenantList { kind } => {
+        Command::TenantList { kind, access } => {
             let path = match kind.as_str() {
                 "project" | "projects" => "/admin/tenants/projects",
                 "workload" | "workloads" => "/admin/tenants/workloads",
                 "namespace" | "namespaces" => "/admin/tenants/namespaces",
                 _ => "/admin/tenants/orgs",
             };
-            http_get(&args.endpoint, path).map(|b| if json { b } else { format_tenants(&b, &kind) })
+            http_get(&args.endpoint, &access.on(path)).map(|b| {
+                if json {
+                    b
+                } else {
+                    format_tenants(&b, &kind)
+                }
+            })
         }
         Command::TenantCreateOrg { name } => {
             let body = format!(r#"{{"name":"{}"}}"#, json_escape(&name));
@@ -2409,9 +2468,10 @@ fn main() {
                 }
             })
         }
-        Command::TenantDescribe { id } => {
+        Command::TenantDescribe { id, access } => {
             let path = format!("/admin/tenants/describe?id={}", url_encode(&id));
-            http_get(&args.endpoint, &path).map(|b| if json { b } else { format!("{b}\n") })
+            http_get(&args.endpoint, &access.on(&path))
+                .map(|b| if json { b } else { format!("{b}\n") })
         }
         Command::TenantDelete { id, yes } => {
             if !yes
@@ -3342,10 +3402,42 @@ mod tests {
     fn tenant_describe_takes_one_id() {
         let cmd = parse(&["tenant", "describe", "ORG-1"]).unwrap();
         match cmd {
-            Command::TenantDescribe { id } => assert_eq!(id, "ORG-1"),
+            Command::TenantDescribe { id, .. } => assert_eq!(id, "ORG-1"),
             _ => panic!("expected TenantDescribe"),
         }
         assert!(parse(&["tenant", "describe"]).is_err());
+    }
+
+    #[test]
+    fn tenant_reads_name_their_access_request() {
+        let cmd = parse(&[
+            "tenant",
+            "list",
+            "--access-request",
+            "r 1",
+            "--type",
+            "project",
+        ]);
+        let Command::TenantList { kind, access } = cmd.unwrap() else {
+            panic!("expected TenantList")
+        };
+        assert_eq!(kind, "project");
+        assert_eq!(access.on("/p"), "/p?access_request=r%201");
+        let cmd = parse(&[
+            "tenant",
+            "describe",
+            "x",
+            "--access-request",
+            "r",
+            "--tenant",
+            "t",
+        ]);
+        let Command::TenantDescribe { access, .. } = cmd.unwrap() else {
+            panic!("expected TenantDescribe")
+        };
+        assert_eq!(access.on("/d?id=x"), "/d?id=x&access_request=r&tenant=t");
+        assert!(parse(&["tenant", "list", "--access-request"]).is_err());
+        assert!(parse(&["tenant", "describe", "x", "--nope"]).is_err());
     }
 
     #[test]

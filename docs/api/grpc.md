@@ -106,7 +106,9 @@ is refused after 10 seconds. A change that has not answered in 20 seconds
 returns `DEADLINE_EXCEEDED` and may still take effect.
 
 `RequestAccess` stores the level and duration asked for; unstated means
-read-only for 24 hours. `tenant_id` must be a tenant's id, and an `org`
+read-only for 24 hours, and the longest window is 720 hours. An approval holds
+on every node and past a restart. Giving the same answer twice is safe.
+`tenant_id` must be a tenant's id, and an `org`
 scope must name the same tenant. `SetMaintenanceMode` applies to every
 namespace and refuses a `shard_id` scope.
 

@@ -169,8 +169,11 @@ const EFFECT_LIMIT: Duration = Duration::from_secs(20);
 /// number and leave; they would share the audit log's window with every
 /// other caller on the node. A caller has one place: its next action waits,
 /// in the request, until the last has its outcome, and is refused after
-/// [`PLACE_WAIT`]. So its actions also start in the order it sent them.
-async fn place(actor: &str) -> Result<OwnedSemaphorePermit, Status> {
+/// `PLACE_WAIT`. So its actions also start in the order it sent them.
+///
+/// # Errors
+/// `UNAVAILABLE` after that wait.
+pub async fn place(actor: &str) -> Result<OwnedSemaphorePermit, Status> {
     static PLACES: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
     let places = {
         let mut all = PLACES.lock().lock_or_die("control_audit.places");

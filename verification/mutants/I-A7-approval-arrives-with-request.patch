@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/iam.rs b/crates/kiseki-control/src/iam.rs
+--- a/crates/kiseki-control/src/iam.rs
++++ b/crates/kiseki-control/src/iam.rs
+@@ -316,7 +316,7 @@
+         }
+         self.0
+             .entry(request.id.clone())
+-            .or_insert_with(|| request.unanswered());
++            .or_insert_with(|| request);
+         Ok(())
+     }
+ 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/commands.rs b/crates/kiseki-server/src/cluster_control/commands.rs
+--- a/crates/kiseki-server/src/cluster_control/commands.rs
++++ b/crates/kiseki-server/src/cluster_control/commands.rs
+@@ -219,7 +219,7 @@
+                 at.abs_diff(now_ms) / 1000
+             ));
+         }
+-        *at = now_ms;
++        let _ = at;
+         Ok(self)
+     }
+ }

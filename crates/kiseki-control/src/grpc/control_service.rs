@@ -18,9 +18,6 @@ use crate::maintenance::MaintenanceState;
 use crate::namespace::{Namespace, NamespaceStore};
 use crate::retention::RetentionStore;
 use crate::tenant::{Organization, Project, TenantStore, Workload};
-use kiseki_common::locks::LockOrDie;
-
-type AccessRequests = Arc<std::sync::Mutex<std::collections::HashMap<String, iam::AccessRequest>>>;
 
 /// gRPC handler wrapping the control-plane stores.
 pub struct ControlGrpc {
@@ -29,7 +26,8 @@ pub struct ControlGrpc {
     retention: RetentionStore,
     federation: Arc<FederationRegistry>,
     maintenance: Arc<MaintenanceState>,
-    access_requests: AccessRequests,
+    /// I-T4: cluster-wide where the node has a control plane.
+    access_requests: Arc<dyn iam::AccessRequestRegistry>,
     /// D28e: where holds are recorded durably. `None` refuses holds.
     hold_registry: Option<Arc<dyn crate::retention::RetentionHoldRegistry>>,
     /// I-A7: commits policy-change records. Without one, the audited
@@ -57,7 +55,7 @@ impl ControlGrpc {
             retention: RetentionStore::new(),
             federation: Arc::new(FederationRegistry::new()),
             maintenance: Arc::new(MaintenanceState::new()),
-            access_requests: AccessRequests::default(),
+            access_requests: Arc::new(iam::LocalAccessRequests::default()),
             hold_registry: None,
             audit: None,
         }
@@ -70,6 +68,14 @@ impl ControlGrpc {
         registry: Arc<dyn crate::retention::RetentionHoldRegistry>,
     ) -> Self {
         self.hold_registry = Some(registry);
+        self
+    }
+
+    /// I-T4: keep access requests and their answers in `registry` (the
+    /// control-plane Raft), so an approval holds on every node.
+    #[must_use]
+    pub fn with_access_requests(mut self, registry: Arc<dyn iam::AccessRequestRegistry>) -> Self {
+        self.access_requests = registry;
         self
     }
 
@@ -126,43 +132,32 @@ impl ControlGrpc {
         approve: bool,
         reason: String,
     ) -> Result<(), Status> {
-        let action = {
-            let requests = self
-                .access_requests
-                .lock()
-                .lock_or_die("control_service.access_requests");
-            let ar = requests
-                .get(&request_id)
-                .ok_or_else(|| Status::not_found("access request not found"))?;
-            // I-T4: only the target tenant answers; never the cluster admin.
-            super::authz::check_tenant(role, &ar.tenant_id)?;
-            if ar.status != iam::RequestStatus::Pending {
-                return Err(Status::failed_precondition(format!(
-                    "access request is already {:?}",
-                    ar.status
-                )));
-            }
-            ControlAuditAction::AnswerAccess {
-                request_id: request_id.clone(),
-                tenant: org_id_of(&ar.tenant_id),
-                requester: ar.requester_id.clone(),
-                approve,
-                reason,
-            }
+        let ar = self
+            .access_requests
+            .get(&request_id)
+            .await
+            .ok_or_else(|| Status::not_found("access request not found"))?;
+        // I-T4: only the target tenant answers; never the cluster admin.
+        super::authz::check_tenant(role, &ar.tenant_id)?;
+        // The same answer again goes ahead and is recorded: the first reply may
+        // have been lost, and its record left unconfirmed.
+        if ar.status != iam::RequestStatus::Pending && !ar.answered(approve) {
+            return Err(Status::failed_precondition(format!(
+                "access request is already {:?}",
+                ar.status
+            )));
+        }
+        let recorder = Arc::clone(self.require_audit("access answer")?);
+        let action = ControlAuditAction::AnswerAccess {
+            request_id: request_id.clone(),
+            tenant: org_id_of(&ar.tenant_id),
+            requester: ar.requester_id,
+            approve,
+            reason,
         };
         let requests = Arc::clone(&self.access_requests);
-        self.recorded("access answer", actor, action, move || {
-            let mut requests = requests
-                .lock()
-                .lock_or_die("control_service.access_requests");
-            let ar = requests
-                .get_mut(&request_id)
-                .ok_or_else(|| ControlError::NotFound("access request".into()))?;
-            if approve {
-                ar.approve()
-            } else {
-                ar.deny()
-            }
+        audited(recorder, actor, action, move || async move {
+            requests.answer(&request_id, approve).await
         })
         .await
     }
@@ -204,6 +199,12 @@ fn asked_access(
     };
     let hours = match req.duration_hours {
         0 => 24,
+        h if h > iam::MAX_ACCESS_HOURS => {
+            return Err(Status::invalid_argument(format!(
+                "duration_hours is at most {}",
+                iam::MAX_ACCESS_HOURS
+            )));
+        }
         h => h,
     };
     // As `check_tenant` compares it.
@@ -510,13 +511,10 @@ impl ControlService for ControlGrpc {
                 access_req.scope, access_req.scope_target, access_req.access_level
             ),
         };
-        let (requests, key) = (Arc::clone(&self.access_requests), id.clone());
-        self.recorded("access request", actor, action, move || {
-            requests
-                .lock()
-                .lock_or_die("control_service.access_requests")
-                .insert(key, access_req);
-            Ok(())
+        let recorder = Arc::clone(self.require_audit("access request")?);
+        let requests = Arc::clone(&self.access_requests);
+        audited(recorder, actor, action, move || async move {
+            requests.record(access_req).await
         })
         .await?;
         Ok(Response::new(pb::AccessRequestResponse { request_id: id }))
@@ -1352,12 +1350,7 @@ mod role_tests {
             .expect("admin asks")
             .into_inner()
             .request_id;
-        let recorded = svc
-            .access_requests
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|r| r.requester_id.clone());
+        let recorded = svc.access_requests.get(&id).await.map(|r| r.requester_id);
         assert_eq!(recorded.as_deref(), Some("CN=alice"));
     }
 }
@@ -1500,9 +1493,18 @@ mod action_audit_tests {
                     reason: if granted { "" } else { "not needed" }.into(),
                 }
             );
-            // Answered once: a second answer attempts nothing.
-            svc.approve_access(approve(&id)).await.expect_err("again");
-            assert!(trail.seen.lock().unwrap().is_empty());
+            // The other answer attempts nothing; the same one again succeeds
+            // and is recorded, since the first reply may have been lost.
+            if granted {
+                svc.deny_access(deny(&id)).await.expect_err("changed");
+                assert!(trail.seen.lock().unwrap().is_empty());
+                svc.approve_access(approve(&id)).await.expect("again");
+            } else {
+                svc.approve_access(approve(&id)).await.expect_err("changed");
+                assert!(trail.seen.lock().unwrap().is_empty());
+                svc.deny_access(deny(&id)).await.expect("again");
+            }
+            let _ = trail.one("tenant t admin CN=bob");
         }
     }
 
@@ -1512,6 +1514,8 @@ mod action_audit_tests {
     async fn an_access_request_is_recorded_as_stored_or_refused() {
         use pb::access_request::Scope;
         let (svc, trail) = fixture();
+        let kept = Arc::new(iam::LocalAccessRequests::default());
+        let svc = svc.with_access_requests(Arc::clone(&kept) as _);
         let asks = |tenant: &str, scope, level: pb::AccessLevel, hours| {
             alice(pb::AccessRequest {
                 tenant_id: Some(pb::OrgId {
@@ -1551,9 +1555,8 @@ mod action_audit_tests {
                 panic!("not a request")
             };
             assert_eq!(scope, text);
-            let requests = svc.access_requests.lock().unwrap();
-            let got = &requests[&id];
-            assert_eq!((got.access_level.clone(), got.duration_hours), stored);
+            let got = svc.access_requests.get(&id).await.expect("kept");
+            assert_eq!((got.access_level, got.duration_hours), stored);
         }
         let other = Scope::Org(pb::OrgId {
             value: uuid::Uuid::from_u128(8).to_string(),
@@ -1561,11 +1564,12 @@ mod action_audit_tests {
         for bad in [
             asks(&t, Some(other), pb::AccessLevel::ReadOnly, 1),
             asks("org-pharma", None, pb::AccessLevel::ReadOnly, 1),
+            asks(&t, None, pb::AccessLevel::ReadOnly, 721),
         ] {
             let err = svc.request_access(bad).await.unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
-        assert_eq!(svc.access_requests.lock().unwrap().len(), 2);
+        assert_eq!(kept.count(), 2);
         assert!(trail.seen.lock().unwrap().is_empty());
     }
 
@@ -1679,6 +1683,8 @@ mod action_audit_tests {
     #[tokio::test]
     async fn an_action_the_audit_log_cannot_record_is_not_taken() {
         let (svc, trail) = fixture();
+        let kept = Arc::new(iam::LocalAccessRequests::default());
+        let svc = svc.with_access_requests(Arc::clone(&kept) as _);
         let id = asked(&svc).await;
         trail.down.store(true, Ordering::SeqCst);
         let refused = |s: Status| assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
@@ -1686,11 +1692,9 @@ mod action_audit_tests {
         refused(svc.request_access(ask()).await.unwrap_err());
         refused(svc.approve_access(approve(&id)).await.unwrap_err());
         refused(svc.deny_access(deny(&id)).await.unwrap_err());
-        {
-            let requests = svc.access_requests.lock().unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[&id].status, iam::RequestStatus::Pending);
-        }
+        assert_eq!(kept.count(), 1);
+        let kept = svc.access_requests.get(&id).await.expect("kept");
+        assert_eq!(kept.status, iam::RequestStatus::Pending);
         refused(
             svc.register_peer(alice(pb::RegisterPeerRequest {
                 site_name: "site-b".into(),

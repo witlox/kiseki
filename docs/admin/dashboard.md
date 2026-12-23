@@ -227,18 +227,20 @@ target individual devices without scraping gRPC.
 
 ## Tenants tab
 
-The Tenants tab lists the three-level tenant hierarchy
-(Organization → Project → Workload) plus namespaces, all read from the
-in-process `TenantStore` and `NamespaceStore` (ADR-009 / I-T1..I-T4).
+The Tenants tab lists the organizations. Their projects, workloads and
+namespaces are the tenant's own data (I-T4), so the tab does not show them.
 
-The same data is reachable via:
+They are reachable via these routes. All but the first need
+`?access_request=<id>`, an access request the tenant's admin approved
+([REST API](../api/rest.md#reads-of-a-tenants-data)):
 
 - `GET /admin/tenants/orgs`
 - `GET /admin/tenants/projects`
 - `GET /admin/tenants/workloads`
 - `GET /admin/tenants/namespaces`
 
-`kiseki-admin tenant list --type org|project|workload|namespace`
+`kiseki-admin tenant list --type org|project|workload|namespace
+[--access-request ID]`
 prints the JSON or a tabular view.
 
 Create + describe verbs (D3) are now available over HTTP:

@@ -998,6 +998,7 @@ pub async fn run_metrics_server(
     key_manager: Option<crate::web::admin_extra::KeyManagerHandle>,
     tenants: Option<crate::web::admin_extra::TenantHandle>,
     namespaces: Option<crate::web::admin_extra::NamespaceHandle>,
+    access_requests: std::sync::Arc<dyn kiseki_control::iam::AccessRequestRegistry>,
     drain: Option<crate::web::admin_extra::DrainHandle>,
     master_key_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
@@ -1032,6 +1033,7 @@ pub async fn run_metrics_server(
         key_manager,
         tenants,
         namespaces,
+        access_requests: Some(access_requests),
         drain,
         auth: auth.clone(),
     };

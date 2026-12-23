@@ -150,4 +150,24 @@ are not documented here.
   - `/admin/tenants/orgs|projects|workloads|namespaces|describe|delete`
   - `/admin/topology/shards[/split|/merge]`, `/admin/topology/forwarding`
 - Test-only knobs under `/admin/test/*`, active only with
-  `KISEKI_ENABLE_TEST_KNOBS=1`.
+  `KISEKI_ENABLE_TEST_KNOBS=1`. A production node refuses to start with it.
+
+### Reads of a tenant's data
+
+`GET` on `/admin/tenants/projects`, `/workloads`, `/namespaces`, on
+`/admin/tenants/describe` for anything but an organization, and on
+`/admin/composition/{id}` returns a tenant's data. Each needs
+`?access_request=<id>`: a request made with `ControlService.RequestAccess`
+that the tenant's admin approved and whose window is still open.
+
+- Without one the answer is `403`. An approval taken on another node may need a
+  moment to reach this one.
+- Lists hold the approving tenant's rows only. Another tenant's object is
+  answered `404`, as a missing one is.
+- An approval for one namespace reaches that namespace and its objects.
+- The read is recorded in the tenant's audit trail before it is answered. If it
+  cannot be recorded the answer is `503`.
+
+On a server with `KISEKI_AUDIT_CROSS_TENANT_READ=true`, a development opt-in,
+the request may be left out. Lists then need `?tenant=<org id>`. The read is
+still recorded.

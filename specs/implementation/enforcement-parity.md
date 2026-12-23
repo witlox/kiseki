@@ -15725,3 +15725,132 @@ owner may reverse it).** Under I-T4 and I-A7:
   lost on restart; the HTTP routes share one credential, so they cannot say
   which admin asks; the audit query's opt-in (I-A2) is the precedent for a
   development escape.
+
+### The throughput scenario's measurement (2026-12-22)
+
+"Throughput scales with shard count" failed four full runs in one day (one on
+`main`). It compared one round of 20 sequential writes with one of 100
+concurrent ones, some 15 ms each on a CI runner. Undisturbed the ratio is 7 to
+8, on disk and in RAM, debug and release. Under CPU contention single rounds
+ranged from 1.7 to 14.9. The bar (1.5) is unchanged; the scenario now takes the
+median of five alternating rounds, and a failed concurrent write fails it
+instead of counting as throughput. 12 of 12 runs pass, 6 of them under load; with the writes serialised, 6 of 6 fail.
+**Owed:** the scenario says 10 shards, but the step drives one Raft group from
+10 writers. It shows that one shard batches concurrent writes, not that
+throughput scales with shards (ADR-026).
+
+### I-A7 slice 5, design: a cluster admin reads tenant data only with the tenant's approval (2026-12-22)
+
+**Lemma.** I-A7's `adminAccess` class ("cluster-admin access to tenant
+config, logs or data, with the tenant-admin approval that permits it").
+It also gives I-T4 its first production caller of
+`tenant_policy_kernel::access_grant_is_active`. No Lean change is planned:
+the kernel exists and is proven, and nothing calls it.
+
+**Today.** `POST`-side access requests exist (slice 4), but an approval
+permits nothing. It lives in one node's memory, so the other nodes do not know
+it and a restart loses it. The reads it should permit are open.
+
+**Decisions (architect defaults; the owner may reverse any).**
+1. **Requests and answers are replicated**, as retention holds are (D28e): two
+   control-plane commands, `RecordAccessRequest` and `AnswerAccessRequest`.
+   The first answer stands: apply ignores a second, and says so in its
+   response, so the audit record of a lost race reads "failed". The proposer
+   stamps the time; apply reads no clock (ADR-049). An entry is dropped once
+   its window has closed, or after 30 days unanswered.
+2. **A read names the request it relies on:** `?access_request=<id>`. The HTTP
+   admin routes share one token, so they cannot tell which admin asks. The
+   approved request names the admin and the tenant.
+3. **The check** is the kernel's: approved, same tenant, inside the window. A
+   namespace-scoped approval reaches that namespace only. A node decides from
+   its own replica: one that lags refuses more, never less, because nothing
+   revokes an approval (a revoke is not specified).
+4. **The record** goes in the tenant's trail before the answer is sent, route
+   (a). It names the request, its requester and what was read. If it cannot be
+   committed, the read is refused.
+5. **Routes.**
+   - `/admin/tenants/projects`, `/workloads`, `/namespaces`: only the
+     approving tenant's rows.
+   - `/describe` for those kinds, and `/admin/composition/{id}`: only if the
+     object is that tenant's. Another tenant's object is answered as a missing
+     one (I-T1's existence rule).
+   - Without an approval: 403, naming `RequestAccess`. Organizations stay open
+     (the M1 ruling above).
+6. **Development escape:** the I-A2 opt-in
+   (`KISEKI_AUDIT_CROSS_TENANT_READ`), which already records itself as a
+   security downgrade, also permits these reads without an approval. They are
+   still recorded. The test harness reads `/admin/composition/{id}` in many
+   scenarios and takes this path.
+
+**Trust, stated.** A follower forwards the command to the control-plane leader
+over the fabric (`SubmitControlCommand`), which cannot re-check the tenant's
+certificate. A storage node could therefore forge an approval, as it can a
+retention hold (review F1, 2026-12-21).
+
+**Order of work.** (a) Commands, state and registry, with the kernel check;
+(b) the five routes and their records; (c) a live scenario: refused without an
+approval, served on a node other than the one that took the answer, refused
+for another tenant, recorded on every replica; (d) mutants for the check, the
+record and the tenant filter; (e) adversary review.
+
+**What is then left for I-A7 WIRED:** a check that fails when a class held by
+absence gains a producer (blocked replication, post-shred cache wipe, provider
+configuration), and the analyst ruling on "policy-enforcement denial".
+
+**Built (2026-12-23), before review.** As designed, with these differences:
+- **Six routes, not five:** the dashboard's tenants fragment listed every
+  tenant's projects and workloads. It is polled and names no approval, so it now
+  shows organizations only.
+- **The scenarios use a test knob, not the opt-in.** On a plaintext cluster no
+  caller has a tenant identity, so nobody can approve. The default cluster must
+  also keep refusing (I-A3), so it cannot be opted in.
+  `GET /admin/test/composition/{id}` serves the harness, and **a production node
+  now refuses to start with `KISEKI_ENABLE_TEST_KNOBS=1`**.
+- **A named request decides, opted in or not.**
+- **Acknowledged by a majority**, not by every voter as a hold is: a node that
+  lags an approval refuses.
+- **Clock skew:** an approval more than 60 s in a node's future is refused there.
+  Within that, skew moves the window by as much.
+- Analyst ruling: which shards a namespace has, and where, is topology, which
+  the cluster admin operates. `/admin/topology/shards` and `/cluster/info` stay
+  open.
+
+**Checks:** 906 tests in `kiseki-control`, `kiseki-server` and `kiseki-client`;
+12 mutants killed, one of them only by the live cluster; live, one at a time:
+`lemma:I-A7` 5/5, I-A3 1/1, I-A2 1/1, "etention hold" 4/4, "placement" 6/6.
+
+**Adversary review (2026-12-23), nine findings; 1 to 8 fixed.**
+1. **High.** The two commands sat above `SetClusterProfile`. The Raft log is
+   postcard, which encodes a variant by its position, so a cluster's recorded
+   profile would have been misread on replay. They are last now, and a test pins
+   every position.
+2. The window ran by the clock of whichever node took the answer. The leader
+   stamps it now, and refuses a forward whose clock is more than a minute off.
+   Left: a leader whose own clock is wrong shifts the windows it stamps.
+3. A lost reply left an approval in force with its outcome unconfirmed. Giving
+   the same answer again now succeeds and is recorded; the window does not
+   restart.
+4. The size-band route answered with the bands it had not changed, and took an
+   empty body, so it read a namespace's policy. It does neither now.
+5. `no_fanout=true` skipped the record of an opted-in audit read. It is recorded
+   whatever the flags.
+6. The snapshot test built no snapshot, and nothing restarted a node. Both are
+   covered; the scenario restarts node-3.
+7. Lists were looked up before the approval was judged.
+8. A window is at most 720 hours, a requester has at most 100 requests waiting,
+   and a node commits one read record at a time.
+
+**Exception to state with the claim:** `/admin/topology/shards` maps namespace
+ids to shards, and gRPC `ListShards` maps shards to tenants. A cluster admin who
+joins them learns which namespace ids a tenant has. That is topology, by the
+ruling above.
+
+**Checks after the fixes:** `kiseki-control` and `kiseki-server` tests; 19
+mutants killed in all; live, one at a time: `lemma:I-A7` 5/5 (with the
+restart), I-A3 1/1, I-A2 1/1, "etention hold" 4/4. The fixes had no second
+review.
+
+**Owed:** the audit-trail read (`/admin/audit/query?tenant=`) takes the opt-in
+only, not an approval; there is no revoke; `GET /admin/chunk/{id}` is open and
+unrecorded, and tells anyone who holds a chunk id its size, refcount and creation
+time (finding 9, predates this slice).

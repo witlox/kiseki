@@ -51,6 +51,10 @@ pub mod op {
     pub const SET_RETENTION_HOLD: &str = "set_retention_hold";
     /// `ReleaseRetentionHold` (D28e).
     pub const RELEASE_RETENTION_HOLD: &str = "release_retention_hold";
+    /// `RecordAccessRequest` (I-T4).
+    pub const RECORD_ACCESS_REQUEST: &str = "record_access_request";
+    /// `AnswerAccessRequest` (I-T4).
+    pub const ANSWER_ACCESS_REQUEST: &str = "answer_access_request";
     /// `SetClusterProfile` (the per-cluster deployment profile).
     pub const SET_CLUSTER_PROFILE: &str = "set_cluster_profile";
 }
@@ -207,6 +211,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetNodeEvicted { .. } => op::SET_NODE_EVICTED,
             super::ControlCommand::SetRetentionHold { .. } => op::SET_RETENTION_HOLD,
             super::ControlCommand::ReleaseRetentionHold { .. } => op::RELEASE_RETENTION_HOLD,
+            super::ControlCommand::RecordAccessRequest { .. } => op::RECORD_ACCESS_REQUEST,
+            super::ControlCommand::AnswerAccessRequest { .. } => op::ANSWER_ACCESS_REQUEST,
             super::ControlCommand::SetClusterProfile { .. } => op::SET_CLUSTER_PROFILE,
         }
     }

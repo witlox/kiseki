@@ -58,16 +58,22 @@ shared with `ControlService`. Reads work over HTTP; writes beyond
 
 ```bash
 kiseki-admin tenant list                  # orgs
-kiseki-admin tenant list --type project
-kiseki-admin tenant list --type workload
-kiseki-admin tenant list --type namespace
+kiseki-admin tenant list --type project --access-request <request-id>
+kiseki-admin tenant list --type workload --access-request <request-id>
+kiseki-admin tenant list --type namespace --access-request <request-id>
 kiseki-admin tenant create-org "Acme Corp"
 kiseki-admin tenant create-project <org-id> "ml-research"
 kiseki-admin tenant create-workload <project-id> "trainer"
 kiseki-admin tenant create-namespace <workload-id> "ns-a"
-kiseki-admin tenant describe <id>          # auto-detects org/project/workload/namespace
+kiseki-admin tenant describe <id> [--access-request <request-id>]
+                                          # auto-detects org/project/workload/namespace
 kiseki-admin tenant delete <id> [--yes]    # requires typed-id confirmation
 ```
+
+Projects, workloads and namespaces are the tenant's. Reading them needs an
+access request the tenant's admin approved, and each read is recorded in the
+tenant's audit trail
+([REST API](../api/rest.md#reads-of-a-tenants-data)).
 
 Create verbs hit `POST /admin/tenants/{projects,workloads,namespaces}`.
 `tenant describe` resolves the id against each store in order and
