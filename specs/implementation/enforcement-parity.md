@@ -16166,3 +16166,110 @@ owner when that node installs a base. If the object was deleted at or below the
 base, the row stays as a ghost on that node. Default: at install, drop the
 unowned rows whose shard is the base's and that the base does not carry; needs
 the log shard at write time, which the gateway knows.
+
+### I-L7: sealed names in the composition store — design (2026-12-23)
+
+**Selected** as the next UNBUILT row: D26e is decided (2026-12-18: look names up
+by a keyed hash, seal names and values, key derived from the tenant root and not
+from an epoch) and the failing scenario exists (`key-management.feature`, "No
+object name reaches a device unsealed", `@deferred-feature`). Role: architect.
+Lemma: `I_L7`, no tenant payload on a device except under a seal by that
+tenant's key. Unit and bridge: none (WIRED is the target).
+
+**Reviewed** by an adversary before building: GO WITH CHANGES, 7 High (one of
+them the shard base defect above, fixed separately). This is rev 2, with the
+changes in.
+
+**Read in the code, 2026-12-23**
+- The names are in three fjall keyspaces of the composition store: `names` and
+  `name_seqs` (key `ns || name`) and `names_rev` (value `ns || name`).
+- `content_type` is in the `comps` record. No delta carries it: it is set on the
+  ingress node only, followers never have it and a rebuild loses it. (Rev 1 said
+  it came in the sealed payload; that was wrong.)
+- A listing by prefix already walks the whole namespace and filters
+  (`name_list`). (Rev 1 said it is a range scan; that was wrong.)
+- The storage trait is synchronous and has users with no tenant key: shard base
+  export and install, reclaim, the compactor, boot.
+- `DeltaHeader.hashed_key` is a hash of the namespace and the random composition
+  id, not of the name as its comment says. No leak.
+- The review found no other file under the data directory holding a name, an
+  attribute or inline data, on the paths it read. It did not read the chunk
+  metadata, small-object store, NFS state and backups beyond their comments.
+
+**Design**
+1. *Storage holds no key and no name.* `CompositionStorage` takes a 32-byte
+   `NameToken` where it took a name, and an opaque `SealedName` beside it. The
+   keyspaces become `names`: `ns || token` → `comp || sealed name`; `name_seqs`:
+   `ns || token`; `names_rev`: `comp` → `ns || token`. One typed decoder reads
+   the `names` value at every site; today several treat it as a bare id.
+2. *The caller brings the key.* `kiseki-composition` stays crypto-free: it
+   defines `NameKey` (`token`, `seal`, `open`, `check`) and an async
+   `NameKeys::for_tenant`. Each `CompositionStore` method that takes or returns
+   a name takes a `&dyn NameKey`. One key serves the whole operation, and token
+   and seal are computed before any lock. Nothing stores a `NameKey`. The
+   tenant is the registered namespace's owner, never a handler's fallback, and
+   ownership is checked before the key is fetched.
+3. *Keys.* HKDF-SHA256 from the tenant root, with distinct labels, per (tenant,
+   namespace): a token key (HMAC-SHA256 over the name, not truncated) and a seal
+   key. Each name is sealed under `HKDF(seal key, token)` with a fixed nonce,
+   namespace and token as associated data. A token determines its name, so a
+   key only ever seals one plaintext, and replicas are byte-identical. (A random
+   nonce under one key would pass 2^32 seals in a busy namespace within a day.)
+   Derived keys live in the `TenantKeyCache` entry: locked memory, same
+   admission (I-O3) and same expiry (I-K15).
+4. *A changed root is refused, not read as empty.* The store keeps a check value
+   per namespace, `HMAC(root-derived key, label)`, written with the first name.
+   An operation whose key does not match it fails. Under a new root (ADR-003,
+   recovery) the names can be made again only from readable deltas; that
+   procedure is not built, and neither is root replacement.
+5. *Content type.* Sealed under a tenant-wide key derived per composition, with
+   tenant and composition id as associated data, because a rename can change the
+   namespace. It can be set again for the same composition, so it uses a random
+   nonce. It is sealed before the object is written, and opened only for a
+   caller that returns it.
+6. *No key.* The operation fails as `ServiceUnavailable`, or as shredded with
+   its own type, before it changes anything: multipart complete before finalize,
+   a write before its chunks, an NFS rename before `dir_index`. NFS must not
+   turn either into "no such file" or into success, as it does today with any
+   store error. Reads by composition id and reclaim work without a key.
+7. *Hydrator.* It fetches the name key with the payload key, before staging. A
+   missing one is a transient skip, never an applied row without its name.
+8. *Memory.* The pending overlay is keyed by token and holds sealed names. The
+   NFS `DirectoryIndex` keeps plaintext names for the life of the process, so
+   it answers only while the tenant's key is live and is wiped on expiry.
+9. *Shard base.* It carries tokens and sealed names as stored, so a receiver
+   needs no key and no name crosses the wire in clear. The messages get a
+   version, and a mismatch is refused: postcard would read an old donor's
+   plaintext name as a sealed one.
+10. *Layout stamp 3 and record version 2, together.* An older store is refused
+    at open and boot fails. The operator wipes it; the node then replays the
+    log, or pulls bases if it was pruned. A pruned shard with no upgraded donor
+    is lost. Acceptable only because there is no installation.
+11. *The log refuses what is not sealed.* `LogService` wraps the raw log store
+    and stores what it is sent. It checks `parse_sealed_delta` and refuses, or
+    the lemma cannot be claimed.
+
+**Listing** opens every name in the namespace. It is already linear, so no
+directory-structured token (which would also show shared parents). To be measured
+at 10^5 names before merge.
+
+**Spec gap to close first (analyst, G45): equality of names.** A token shows
+whoever reads the device that a name in a namespace is used again. That is not
+structure under G38: "delete `a`, create `a`" and "delete `a`, create `b`" have
+the same structure and different tokens. **Default:** a new item D12 (d), "which
+names within one namespace of `t` are equal". Name references get their own
+kind and MAC domain; `EquivT` and `IdsOk` change with it, and `N_iso` and
+`N_shred` are proved again. G45 also states that a namespace id is an unkeyed
+hash of the bucket name, so a bucket name can be confirmed by guessing.
+
+**Slices:** (1) G45 and Lean; (2) key derivation, check value and codec;
+(3) storage layout, store API, hydrator, overlay, shard base and `content_type`
+under one stamp; (4) typed key failures through the gateway, NFS and the
+directory index; (5) `LogService` refuses unsealed payloads; (6) the scenario,
+widened to a follower, a POSIX create, a multipart upload, a rename, a restart,
+key loss and a pulled base, its mutants and the row.
+
+**Owed from the review, not blocking:** names in `warn` log lines; one tenant's
+missing key stalls every tenant on a shared shard; `rebuild_blocking` logs a
+shard stopped on a missing key as rebuilt; `bind_name` and `unbind_name` do not
+take the name locks; the client-chosen `idempotency_key` is stored in clear.
