@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **25 Anneal units** prove per-function contracts of **167 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 38 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**12 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **69 replayed bridge theorems** connect all ten protocol modules, and nine Anneal units, to those lemmas. **157 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **25 Anneal units** prove per-function contracts of **167 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 38 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**12 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **70 replayed bridge theorems** connect all ten protocol modules, and nine Anneal units, to those lemmas. **158 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -19,7 +19,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
   - All ten modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Most bridges are conditional on hypotheses they state.
   - A module claims only the invariants its theorems support.
   - A bridge that contradicts the spec produces a spec finding (`specs/theorem-gaps.md`), never a weaker proof.
-- **"157 of 221"** counts invariants whose ID a gated README row claims. 183 of 221 (2026-12-18) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
+- **"158 of 221"** counts invariants whose ID a gated README row claims. 183 of 221 (2026-12-18) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
 
 Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced** is recorded in `specs/escalations/` and `specs/architecture/enforcement-map.md`, not here.
 
@@ -154,19 +154,19 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 
 ---
 
-## Coverage: 157 of 221 invariants claimed
+## Coverage: 158 of 221 invariants claimed
 
 `python3 verification/invariant-attribution.py --coverage` computes two figures:
 
-- **157 of 221 invariants are claimed** by a README row, and the attribution gate checks every such claim.
+- **158 of 221 invariants are claimed** by a README row, and the attribution gate checks every such claim.
 - **183 of 221 are named** (2026-12-18) by some `.lean` file outside `verification/theorem/`.
 
 Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assumes the invariant rather than proving it.
 
-**The 64 unclaimed invariants:**
+**The 63 unclaimed invariants:**
 
 - 9 are deliberately not mechanized. `verification/README.md` gives the reason for each.
-- 4 are named only as lemma hypotheses (theorem gap G34).
+- 3 are named only as lemma hypotheses (theorem gap G34; the fourth, `I-V5`, is claimed since 2026-12-23).
 - 1 was added in Phase 23e (G39a): `I-K21`, named only as a lemma hypothesis.
 - 3 were added on 2026-12-19 with no Lean model yet: `I-O10`, `I-Auth6` and `I-K22`.
 - 47 are supported by no module or unit theorem. Four of them, `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, were dropped in Phase 24 step 2, when checking each Anneal unit's claims against the Lean lemmas showed the kernel does not support them. No invariant of the `I-TQ` or `I-DI` families is claimed.
