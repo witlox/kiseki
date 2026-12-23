@@ -139,7 +139,11 @@ pub enum ChunkScope<'a> {
     CrossTenant,
 }
 
-fn hkdf32(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+pub(crate) fn hkdf32(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     let prk = Salt::new(HKDF_SHA256, salt).extract(ikm);
     let mut out = Zeroizing::new([0u8; 32]);
     prk.expand(&[info], Len32)

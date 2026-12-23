@@ -16209,16 +16209,18 @@ changes in.
    and seal are computed before any lock. Nothing stores a `NameKey`. The
    tenant is the registered namespace's owner, never a handler's fallback, and
    ownership is checked before the key is fetched.
-3. *Keys.* HKDF-SHA256 from the tenant root, with distinct labels, per (tenant,
-   namespace): a token key (HMAC-SHA256 over the name, not truncated) and a seal
-   key. Each name is sealed under `HKDF(seal key, token)` with a fixed nonce,
-   namespace and token as associated data. A token determines its name, so a
+3. *Keys.* HKDF-SHA256 from the tenant root, with distinct labels, per tenant:
+   a token key (HMAC-SHA256 over the 16-byte namespace id, then the name, not
+   truncated) and a seal key. Each name is sealed under `HKDF(seal key, token)`
+   with a fixed nonce and the token as associated data. (Built so 2026-12-23: a
+   key per namespace gave the same separation and needed a cache of its own.) A token determines its name, so a
    key only ever seals one plaintext, and replicas are byte-identical. (A random
    nonce under one key would pass 2^32 seals in a busy namespace within a day.)
    Derived keys live in the `TenantKeyCache` entry: locked memory, same
    admission (I-O3) and same expiry (I-K15).
 4. *A changed root is refused, not read as empty.* The store keeps a check value
-   per namespace, `HMAC(root-derived key, label)`, written with the first name.
+   per namespace, derived from the root under its own label, written with the
+   first name.
    An operation whose key does not match it fails. Under a new root (ADR-003,
    recovery) the names can be made again only from readable deltas; that
    procedure is not built, and neither is root replacement.
@@ -16280,3 +16282,19 @@ over names as well as payloads. The reference execution stores two sealed names
 with their tokens. `names_item_is_needed` settles the choice between "structure"
 and "declared": without the item (N) is false. (N) and `kiseki_safety` are
 proved again on `propext` and `Quot.sound`. No lemma verdict changes.
+
+**Slice 2 built (2026-12-23): keys.** `kiseki_crypto::NameKeys` derives the
+token, seal and attribute keys and the check value from the tenant root.
+`kiseki_composition::naming` holds the traits (`NameKey`, `NameKeySource`), the
+token and the sealed name; `TenantKeyCache` implements them, so the derived keys
+share the root's locked memory, admission and expiry. Tests: a name opens only
+under its token and root, tokens do not link across namespaces or tenants, a KEK
+rotation leaves stored names readable, a shred ends them within the TTL. No
+production caller yet: slice 3.
+
+**Owed, test infrastructure (2026-12-23).** The slow test
+`gateway_put_serializes_on_the_journal_mutex` failed once in CI at 1.18x against
+its lower bound of 2x (run 51226952385, PR #531, which does not touch that path);
+alone on this machine it measured 4.4x to 7.5x in five runs. It has the slow job
+to itself no more than its neighbours do. Default: repeat the measurement and
+judge the best of three, since load can only hide the serialization.

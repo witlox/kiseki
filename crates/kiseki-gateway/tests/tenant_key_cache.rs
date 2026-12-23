@@ -199,3 +199,32 @@ fn the_configured_ttl_is_admitted_by_the_kernel() {
         "a fraction over 300 s is out of range"
     );
 }
+
+/// I-L7, D26e: a stored name still opens after the tenant's KEK rotates,
+/// because its keys come from the root, and stops opening within the TTL
+/// after a shred.
+#[tokio::test]
+async fn stored_names_outlive_a_kek_rotation_and_not_a_shred() {
+    use kiseki_common::ids::NamespaceId;
+    use kiseki_composition::naming::NameKeySource as _;
+
+    let (fetcher, clock, cache) = cache(Duration::from_secs(30));
+    let ns = NamespaceId(uuid::Uuid::from_u128(5));
+    let before = cache.name_key(T).await.unwrap();
+    let row = before.seal(ns, "scan.dcm").unwrap();
+
+    fetcher.epoch.store(2, Ordering::SeqCst);
+    clock.advance(Duration::from_secs(31));
+    let after = cache.name_key(T).await.unwrap();
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2, "fetched again");
+    assert_eq!(after.token(ns, "scan.dcm"), row.token);
+    assert_eq!(after.open(&row).unwrap(), "scan.dcm");
+    assert_eq!(after.check(), before.check());
+
+    *fetcher.verdict.lock().unwrap() = Some(DeltaCodecError::TenantShredded);
+    clock.advance(Duration::from_secs(31));
+    assert_eq!(
+        cache.name_key(T).await.err(),
+        Some(DeltaCodecError::TenantShredded)
+    );
+}

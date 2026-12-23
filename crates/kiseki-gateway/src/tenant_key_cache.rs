@@ -16,11 +16,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kiseki_common::ids::OrgId;
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::tenancy::KeyEpoch;
+use kiseki_composition::naming::{NameKey, NameKeySource, NameToken, SealedName};
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
-use kiseki_crypto::LockedSecret32;
+use kiseki_crypto::{LockedSecret32, NameKeys};
 
 use crate::delta_codec::DeltaKeySource;
 
@@ -56,6 +57,8 @@ pub struct TenantKeyMaterial {
     /// Each locked in memory and excluded from core dumps (I-O3, D26c).
     keks: BTreeMap<u64, LockedSecret32>,
     root: LockedSecret32,
+    /// Derived from `root`, so names expire with it (I-L7, I-K15).
+    names: NameKeys,
 }
 
 impl std::fmt::Debug for TenantKeyMaterial {
@@ -81,6 +84,7 @@ impl TenantKeyMaterial {
                 .into_iter()
                 .map(|(e, k)| (e, LockedSecret32::new(k)))
                 .collect(),
+            names: name_keys(&root)?,
             root: LockedSecret32::new(root),
         })
     }
@@ -103,6 +107,7 @@ impl TenantKeyMaterial {
         }
         Ok(Self {
             keks,
+            names: name_keys(root)?,
             root: LockedSecret32::new(*root),
         })
     }
@@ -135,7 +140,57 @@ impl TenantKeyMaterial {
     /// Whether every key here was locked in memory (D26c's condition).
     #[must_use]
     pub fn mlocked(&self) -> bool {
-        self.root.mlocked() && self.keks.values().all(LockedSecret32::mlocked)
+        self.root.mlocked()
+            && self.names.mlocked()
+            && self.keks.values().all(LockedSecret32::mlocked)
+    }
+}
+
+fn name_keys(root: &[u8; 32]) -> Result<NameKeys, DeltaCodecError> {
+    NameKeys::derive(root).map_err(|_| DeltaCodecError::KeyUnavailable)
+}
+
+impl NameKey for TenantKeyMaterial {
+    fn token(&self, ns: NamespaceId, name: &str) -> NameToken {
+        NameToken(self.names.token(ns.0.as_bytes(), name))
+    }
+
+    fn seal(&self, ns: NamespaceId, name: &str) -> Result<SealedName, DeltaCodecError> {
+        let token = NameKey::token(self, ns, name);
+        let sealed = self
+            .names
+            .seal_name(&token.0, name)
+            .map_err(|_| DeltaCodecError::KeyUnavailable)?;
+        Ok(SealedName { token, sealed })
+    }
+
+    fn open(&self, sealed: &SealedName) -> Result<String, DeltaCodecError> {
+        self.names
+            .open_name(&sealed.token.0, &sealed.sealed)
+            .map_err(|_| DeltaCodecError::Undecryptable)
+    }
+
+    fn seal_attribute(&self, id: CompositionId, value: &str) -> Result<Vec<u8>, DeltaCodecError> {
+        self.names
+            .seal_attribute(id.0.as_bytes(), value)
+            .map_err(|_| DeltaCodecError::KeyUnavailable)
+    }
+
+    fn open_attribute(&self, id: CompositionId, sealed: &[u8]) -> Result<String, DeltaCodecError> {
+        self.names
+            .open_attribute(id.0.as_bytes(), sealed)
+            .map_err(|_| DeltaCodecError::Undecryptable)
+    }
+
+    fn check(&self) -> [u8; 32] {
+        self.names.check()
+    }
+}
+
+#[async_trait::async_trait]
+impl NameKeySource for TenantKeyCache {
+    async fn name_key(&self, tenant: OrgId) -> Result<Arc<dyn NameKey>, DeltaCodecError> {
+        Ok(self.tenant(tenant).await?)
     }
 }
 
