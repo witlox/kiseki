@@ -445,6 +445,11 @@ pub struct HydrationBatch {
     /// Composition ids to remove (Delete deltas). Rows only: each needs a
     /// [`NameOp::Unbind`] too, or its name outlives it.
     pub removes: Vec<CompositionId>,
+    /// Rows whose Create delta found them already present, because this
+    /// node wrote them first. Nothing to insert, but the row is attributed
+    /// to `shard_id` like one from `puts`; without that the shard base
+    /// leaves the object out (ADR-040 §D6.2). Disjoint from `removes`.
+    pub owned: Vec<CompositionId>,
     /// Changes to the name index, in log order. Order matters: a key can be
     /// deleted and written again within one batch.
     pub name_ops: Vec<NameOp>,
@@ -478,6 +483,7 @@ impl HydrationBatch {
             shard_id,
             puts: Vec::new(),
             removes: Vec::new(),
+            owned: Vec::new(),
             name_ops: Vec::new(),
             namespaces: Vec::new(),
             new_last_applied_seq,
@@ -758,6 +764,9 @@ impl CompositionStorage for MemoryStorage {
         for comp in batch.puts {
             owner.insert(comp.id, batch.shard_id);
             compositions.insert(comp.id, comp);
+        }
+        for id in batch.owned {
+            owner.insert(id, batch.shard_id);
         }
         for id in batch.removes {
             owner.remove(&id);
@@ -1069,6 +1078,7 @@ mod lww_guard_tests {
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             puts: Vec::new(),
             removes: Vec::new(),
+            owned: Vec::new(),
             name_ops: vec![NameOp::Bind {
                 ns,
                 name: "k".into(),

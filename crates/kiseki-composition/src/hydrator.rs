@@ -65,6 +65,10 @@ struct Staging {
     puts: HashMap<CompositionId, Composition>,
     /// Composition ids scheduled for delete in this batch.
     removes: HashSet<CompositionId>,
+    /// Rows already present when their Create delta arrived, because this
+    /// node wrote them itself (an NFS create, a multipart complete). The row
+    /// needs no write, but it now belongs to this shard (ADR-040 §D6.2).
+    owned: HashSet<CompositionId>,
     /// Changes to the name index, in delta order.
     name_ops: Vec<NameOp>,
     /// ADR-040 Phase 18 — namespaces to register in the in-memory
@@ -103,6 +107,7 @@ impl Staging {
 
     fn remove(&mut self, id: CompositionId) {
         self.puts.remove(&id);
+        self.owned.remove(&id);
         self.removes.insert(id);
         self.name_ops.push(NameOp::Unbind(id));
     }
@@ -655,6 +660,7 @@ impl CompositionHydrator {
             shard_id,
             puts,
             removes,
+            owned: staging.owned.into_iter().collect(),
             name_ops: staging.name_ops,
             namespaces: namespace_inserts,
             new_last_applied_seq: last_applied_in_batch,
@@ -765,6 +771,7 @@ impl CompositionHydrator {
             shard_id,
             puts: Vec::new(),
             removes: Vec::new(),
+            owned: Vec::new(),
             name_ops: Vec::new(),
             namespaces: Vec::new(),
             new_last_applied_seq: self.last_applied_cache,
@@ -824,6 +831,7 @@ fn stage_create(
     // perspective-seq guard at apply time (MF-1) keeps a stale-seq
     // re-bind from regressing a newer-seq winner.
     if staging.view(store, comp_id).is_some() {
+        staging.owned.insert(comp_id);
         if let Some(name) = name {
             // ADR-047 hot-path timer (hydrator.bind_name) — re-bind
             // path. Cheaper than the fresh-create bind below but
@@ -2000,6 +2008,40 @@ mod tests {
         assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(4));
     }
 
+    /// ADR-040 §D6.2: a row this node wrote before its own Create delta was
+    /// hydrated (an NFS create, a multipart complete) belongs to that
+    /// delta's shard. Left out of the base, the object is missing on every
+    /// node that recovers from it, and the delta below the base is gone.
+    #[tokio::test]
+    async fn a_row_written_before_its_own_create_delta_is_in_the_shard_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let store = Arc::new(CompositionStore::with_storage(Box::new(
+            crate::persistent::FjallStorage::open(dir.path()).unwrap(),
+        )));
+        let ns = fresh_store_with_default_ns().list_namespaces()[0].clone();
+        store.add_namespace(ns.clone());
+        let id = |n: u64| CompositionId(uuid::Uuid::from_u128(u128::from(n)));
+        for n in [1, 2] {
+            store.create_at(id(n), ns.id, Vec::new(), 1).unwrap();
+        }
+        let mut delete = build_delta_at_seq(3, encode_composition_delete_payload(id(2)));
+        delete.header.operation = OperationType::Delete;
+        let deltas = vec![
+            build_delta_at_seq(1, enc_create(id(1), ns.id, 1)),
+            build_delta_at_seq(2, enc_create(id(2), ns.id, 1)),
+            delete,
+        ];
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+        assert_eq!(h.poll(&shard_log(deltas, 1, 3)).await, 3);
+
+        let base = store
+            .with_storage_locked(|s| s.export_shard_base(shard))
+            .unwrap();
+        let ids: Vec<_> = base.compositions.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![id(1)], "the live row, and not the deleted one");
+    }
+
     /// #371, reproduced at unit level. A namespace that reached a follower
     /// only through its `NamespaceCreate` delta is gone after a restart
     /// (ADR-040 §D11 keeps namespaces in memory), while `last_applied`
@@ -2499,6 +2541,7 @@ mod tests {
                         shard_id: ShardId(uuid::Uuid::from_u128(1)),
                         puts: Vec::new(),
                         removes: Vec::new(),
+                        owned: Vec::new(),
                         name_ops: Vec::new(),
                         namespaces: Vec::new(),
                         new_last_applied_seq: kiseki_common::ids::SequenceNumber(5),

@@ -593,12 +593,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # cannot, because the deltas are gone. The last step makes the scenario
   # non-vacuous: if nothing was pruned, the node would rebuild by replay
   # and install no base. Own cluster: it destroys a node's store.
+  # A multipart upload is written to the completing node's store before its
+  # delta is hydrated there. One goes through each node, so whichever node
+  # donates the base, it has a row that it wrote itself.
   # For I-V1 this is the other half: a view that restarts at 0 enters again
   # at or above the boundary.
   @integration @multi-node @cross-node @lemma:I-L4 @lemma:I-V1
   Scenario: A node that lost its composition store after pruning rebuilds it from the shard base (I-L4, ADR-040 §D6.2)
     Given a 3-node kiseki cluster of its own for shard base transfer
-    When a client writes 5 objects via the leader and the watermark rounds run
+    When a client completes a multipart upload through each node
+    And a client writes 5 objects via the leader and the watermark rounds run
     And one follower loses its composition store and restarts
     Then that follower serves every object, without a stalled hydrator
     And that follower installed a shard base

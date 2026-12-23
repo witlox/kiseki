@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -831,7 +831,6 @@
+     // perspective-seq guard at apply time (MF-1) keeps a stale-seq
+     // re-bind from regressing a newer-seq winner.
+     if staging.view(store, comp_id).is_some() {
+-        staging.owned.insert(comp_id);
+         if let Some(name) = name {
+             // ADR-047 hot-path timer (hydrator.bind_name) — re-bind
+             // path. Cheaper than the fresh-create bind below but

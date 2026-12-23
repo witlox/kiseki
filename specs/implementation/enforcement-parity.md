@@ -16141,3 +16141,28 @@ spec is right and the code is not.
   "applied".
 - 27 mutant patches no longer apply, and no gate notices (`lemma-obligations`
   checks only `<ID>.patch`).
+
+### A shard base left out rows its donor wrote itself (2026-12-23)
+
+**Found** by the adversary review of the I-L7 design, by reading; **reproduced**
+in `a_row_written_before_its_own_create_delta_is_in_the_shard_base` (the base
+came out empty) before the fix. Lemma: `I-L4`, its last conjunct (the boundary
+advances only while the shard base is obtainable), and ADR-040 §D6.2.
+
+- An NFS create and a multipart complete write the composition row before the
+  Create delta is hydrated on that node. `stage_create` found the row present
+  and staged nothing, so the row never got an owner, and `export_shard_base`
+  reads owned rows only. After pruning, a node that recovered from that donor
+  did not have the object, and nothing reported it.
+- **Fix:** `HydrationBatch::owned`; both backends attribute those rows in the
+  batch that applies the delta.
+- The live scenario for §D6.2 wrote plain S3 objects only, whose rows the
+  hydrator writes itself on every node, so it could not see this. It now also completes a
+  multipart upload through each node.
+- Mutant: `I-L4-base-drops-local-rows`.
+
+**Owed.** A row a node wrote itself whose delta it has *not* hydrated has no
+owner when that node installs a base. If the object was deleted at or below the
+base, the row stays as a ghost on that node. Default: at install, drop the
+unowned rows whose shard is the base's and that the base does not carry; needs
+the log shard at write time, which the gateway knows.
