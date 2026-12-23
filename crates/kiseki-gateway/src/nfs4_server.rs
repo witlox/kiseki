@@ -94,6 +94,8 @@ pub mod nfs4_status {
     pub const NFS4_OK: u32 = 0;
     pub const NFS4ERR_NOENT: u32 = 2;
     pub const NFS4ERR_IO: u32 = 5;
+    pub const NFS4ERR_EXIST: u32 = 17;
+    pub const NFS4ERR_XDEV: u32 = 18;
     /// RFC 8881 §15.1.1.6: an error with no more specific status.
     pub const NFS4ERR_SERVERFAULT: u32 = 10006;
     /// RFC 8881 §15.1.1.3: the server cannot answer now; retry later.
@@ -361,6 +363,8 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::NotFound(_) | E::NamespaceNotFound(_) | E::ProtocolError(_) | E::InvalidArgument(_) => {
             nfs4_status::NFS4ERR_NOENT
         }
+        E::AlreadyExists(_) => nfs4_status::NFS4ERR_EXIST,
+        E::CrossShardRename => nfs4_status::NFS4ERR_XDEV,
         _ => io_or_retry(e),
     }
 }
@@ -529,7 +533,7 @@ async fn process_op<G: GatewayOps>(
         op::WRITE => op_write(reader, ctx, sessions, state).await,
         op::REMOVE => op_remove(reader, ctx).await,
         op::RENAME => op_rename(reader, ctx).await,
-        op::LINK => op_link(reader, ctx, state).await,
+        op::LINK => op_link(reader),
         op::READDIR => op_readdir(reader, ctx, state).await,
         op::READLINK => op_readlink(ctx, state).await,
         op::CREATE => op_create(reader, ctx, state).await,
@@ -1046,7 +1050,7 @@ async fn op_getattr<G: GatewayOps>(
         result_word0 |= 1 << fattr4::SIZE;
     }
     if want(fattr4::LINK_SUPPORT) {
-        attr_w.write_bool(true); // kiseki supports hard links
+        attr_w.write_bool(false); // ADR-013, "Hard links are not built"
         result_word0 |= 1 << fattr4::LINK_SUPPORT;
     }
     if want(fattr4::SYMLINK_SUPPORT) {
@@ -1588,7 +1592,7 @@ async fn op_layoutget_ff<G: GatewayOps>(
     // that composition — otherwise the file is unresolvable by name.
     // `fh` is `[u8; 32]` == `FileHandle`; re-stamped on every LAYOUTGET
     // so a cache-rebuilt (nameless) layout self-heals before COMMIT.
-    if let Some(fname) = ctx.dir_index.name_for(ctx.namespace_id, fh) {
+    if let Some((fname, _name)) = ctx.lock_name_of(fh).await {
         mgr.set_composition_name(comp_id, fname);
     }
 
@@ -2014,7 +2018,7 @@ async fn op_open<G: GatewayOps>(
         // optimisation as NFSv3 reply_create — the wasted empty
         // composition was ~22% of CPU on the PUT path.
         tracing::debug!(name = %name, "nfs4 op_open: CREATE path");
-        match ctx.create_pending_named(&name) {
+        match ctx.create_pending_named(&name).await {
             Ok((fh, _resp)) => {
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
@@ -2463,39 +2467,14 @@ async fn op_rename<G: GatewayOps>(
     (status, w.into_bytes())
 }
 
-async fn op_link<G: GatewayOps>(
-    reader: &mut XdrReader<'_>,
-    ctx: &NfsContext<G>,
-    state: &CompoundState,
-) -> (u32, Vec<u8>) {
-    let new_name = reader.read_string().unwrap_or_default();
-
+/// The log gives an object one name, so there is nothing a hard link could be
+/// (ADR-013, "Hard links are not built"). `LINK_SUPPORT` says so too.
+fn op_link(reader: &mut XdrReader<'_>) -> (u32, Vec<u8>) {
+    let _new_name = reader.read_string();
     let mut w = XdrWriter::new();
     w.write_u32(op::LINK);
-
-    // LINK uses saved_fh as the target and current_fh's dir for the new name.
-    let Some(target_fh) = &state.saved_fh else {
-        w.write_u32(nfs4_status::NFS4ERR_BADHANDLE);
-        return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
-    };
-
-    let status = match ctx.link(target_fh, &new_name) {
-        Ok(()) => {
-            w.write_u32(nfs4_status::NFS4_OK);
-            // LINK4resok cinfo (change_info4) — RFC 7530 §16.20.4.
-            // Same #53-shape wire bug as REMOVE / RENAME.
-            w.write_bool(false); // atomic
-            w.write_u64(0); // before changeid4
-            w.write_u64(0); // after  changeid4
-            nfs4_status::NFS4_OK
-        }
-        Err(_) => {
-            w.write_u32(nfs4_status::NFS4ERR_IO);
-            nfs4_status::NFS4ERR_IO
-        }
-    };
-
-    (status, w.into_bytes())
+    w.write_u32(nfs4_status::NFS4ERR_NOTSUPP);
+    (nfs4_status::NFS4ERR_NOTSUPP, w.into_bytes())
 }
 
 async fn op_readlink<G: GatewayOps>(ctx: &NfsContext<G>, state: &CompoundState) -> (u32, Vec<u8>) {
@@ -2577,7 +2556,7 @@ async fn op_create<G: GatewayOps>(
     let status = match obj_type {
         2 => {
             // Directory
-            match ctx.mkdir(&name) {
+            match ctx.mkdir(&name).await {
                 Ok((fh, _)) => {
                     state.current_fh = Some(fh);
                     write_create_resok(&mut w);
@@ -2607,7 +2586,7 @@ async fn op_create<G: GatewayOps>(
         _ => {
             // Regular file or unsupported — pending fh (no
             // composition until first WRITE+COMMIT).
-            match ctx.create_pending_named(&name) {
+            match ctx.create_pending_named(&name).await {
                 Ok((fh, _)) => {
                     state.current_fh = Some(fh);
                     write_create_resok(&mut w);
@@ -4485,7 +4464,7 @@ mod tests {
     async fn close_reports_a_write_it_could_not_store() {
         let (ctx, keys) = crate::test_keys::nfs_ctx();
         let sessions = SessionManager::new();
-        let (fh, _) = ctx.create_pending_named("f").unwrap();
+        let (fh, _) = ctx.create_pending_named("f").await.unwrap();
         ctx.buffer_write(&fh, 0, b"payload");
         let sid = sessions.open_file(fh);
         let mut args = XdrWriter::new();
@@ -4509,7 +4488,7 @@ mod tests {
         assert_eq!(ctx.read(&fh, 0, 64).await.unwrap().data, b"payload");
 
         // A final failure is reported too, and ends the open.
-        let (fh, _) = ctx.create_pending_named("g").unwrap();
+        let (fh, _) = ctx.create_pending_named("g").await.unwrap();
         ctx.buffer_write(&fh, 0, b"lost");
         let sid = sessions.open_file(fh);
         let mut args = XdrWriter::new();
@@ -4521,5 +4500,17 @@ mod tests {
         let (status, _) = op_close(&mut XdrReader::new(&args), &ctx, &sessions, &mut state).await;
         assert_eq!(status, nfs4_status::NFS4ERR_SERVERFAULT);
         assert!(!sessions.close_file(&sid), "the open is gone");
+    }
+
+    /// A file has one name (ADR-013, "Hard links are not built").
+    #[test]
+    fn link_is_refused() {
+        let mut args = XdrWriter::new();
+        args.write_string("link");
+        let args = args.into_bytes();
+        let mut reader = XdrReader::new(&args);
+        let (status, _) = op_link(&mut reader);
+        assert_eq!(status, nfs4_status::NFS4ERR_NOTSUPP);
+        assert_eq!(reader.remaining(), 0, "the next op starts here");
     }
 }

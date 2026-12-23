@@ -16679,8 +16679,8 @@ as `HydratorRegistry` paces it. The failure itself was not reproduced; a stall o
 - A node removes a deleted row as soon as its Delete has committed. Entries from other
   nodes with lower positions may not be applied here yet, so a reader can see entry 6
   without entry 5. (Synchronous creates did the same until the review of slice 1.)
-- NFS rename (`unbind_object_name`) removes the old name in the local store only and
-  writes no delta. Names then differ between nodes, and from the log.
+- **Built 2026-12-23, see below.** NFS rename (`unbind_object_name`) removed the old name in the local store only and
+  wrote no delta. Names then differ between nodes, and from the log.
   *Confirmed 2026-12-23 with a failing test:* the new name lives only in the node's
   `dir_index`. A second NFS context over the same store, which is this node after a
   restart, finds neither the old name nor the new one. The file's composition is still
@@ -16694,6 +16694,113 @@ as `HydratorRegistry` paces it. The failure itself was not reproduced; a stall o
   that, because its barrier already waits for the shard's tip. A delete and an update
   leave a held marker, so a read of that object waits instead of showing the old
   state. A rename writes a delta that moves the name.
+
+**The logged rename (2026-12-23, `parity/i-v2-logged-rename`).** As designed, with these
+choices:
+- The payload is a Create's: composition id, namespace and the new name. The old name is
+  not in it. The store drops whatever name the object had when it binds a new one, so the
+  hydrator needs no check against the old name.
+- The rename has the key of its object's Create, so both are in one shard and in order. An
+  object that is gone when its rename is applied was deleted first: nothing is bound.
+- A rename first meets what a delete meets (control plane, then the shard leader's
+  barrier). Otherwise a write acknowledged before it could take the new name back.
+- Buffered data is flushed under the old name first. On the node that did the rename, every
+  handle the file has moves along, so a client that keeps the file open goes on writing it
+  under the new name. A handle open on another node keeps the old name
+  until that node looks the new name up.
+- *Architect default:* a handle follows its name, and the last store under a name is the
+  one that stays, whichever node or surface it comes from. So a flush of that other
+  handle before then makes a file under the old name, or replaces one that somebody put there since.
+  The other choice, refusing that flush, would drop the acknowledged write that came last.
+- A directory, a symlink and a file without data have no object. Their names live in
+  `dir_index` only, and so does their rename (as before).
+- A file made on another node, or before a restart, can now be renamed. It was "not found".
+
+*Found on the way, High:* writes to an NFS file that already has data lose that data
+(`specs/escalations/2026-12-23-an-nfs-write-after-a-flush-loses-the-file.md`). The part
+that took the name off the writer's handle is fixed here. The other part, a buffer that
+starts as zeros, goes with the third item of this slice.
+
+*An adversary review refused the first version, and was right.* Eleven findings, most with a
+failing probe:
+- **Critical:** a repeated rename deleted the renamed file for the whole cluster and answered
+  OK. The server asks for that retry itself (`NFS4ERR_DELAY`). "The old name does not lead to
+  my object" was read as "a file without data", whose rename deletes the target.
+- **High:** the old name stayed on every node that had seen the file; a file created on the
+  old name during the rename was moved in its place; a LOOKUP beside a flush took the name
+  off the writer's handle; a rename has no order against a write in another shard.
+
+*Fixed* by one change of design. `dir_index` now holds files with an identity, and an entry
+says whether its name is kept on this node alone or in the log. For a name in the log only the
+replicated index says whether it exists.
+
+*A second review refused that version too*, with twelve findings. Most had one cause: a flush, a
+rename, a REMOVE and a CREATE of one name each changed the log first and `dir_index` later, and
+the rename guessed afterwards what had come between. Two files renamed onto one name could
+leave the name with the wrong one; a REMOVE beside a rename deleted the renamed file.
+
+*Fixed* by taking the guess away. `NfsContext` has one lock per name in use (`NameLocks`),
+held from before the log until `dir_index` follows; a rename holds both names. Where
+`dir_index` and this node's store disagree about a name, the store may be the one that is
+behind, so the shard leader's barrier is met before either is believed. Also fixed: the
+pNFS layout of a replaced or removed file kept the name, so its DS COMMIT took the name back; a
+file with a pNFS layout no longer deletes the target of its rename. Mutants, each failing a named
+test: `I-V2-names-not-locked`, `I-V2-older-object-adopted`,
+`I-V2-replaced-layout-keeps-its-name`, `I-V2-layout-file-deletes-its-target`.
+
+The lock is this node's. Two nodes that change one name at once are ordered by the log alone.
+
+*A third review refused it once more:* the lock itself held up, and six other faults did not
+need a race.
+- **Critical:** a flush was skipped unless the file had grown. The rename flushes, so what was
+  written in the same place afterwards was acknowledged and dropped. A flush now asks whether
+  anything was written since the last one (`I-V2-update-in-place-not-flushed`).
+- **Critical:** a file that another node renamed got a second entry here with the same handle.
+  A write could then be dropped. An object has one name in the log, so the file now moves to the
+  name it is found under (`I-V2-renamed-elsewhere-keeps-two-entries`).
+- **High:** the DS COMMIT read the layout's name and stored under it without the lock. It takes
+  the lock of the `NfsContext` that granted the layout (`I-V2-ds-commit-takes-no-lock`).
+- **Medium:** CREATE, MKDIR and SYMLINK over a name left the old file's layout the name.
+
+A write through a handle without a name was dropped when the handle's object was stored already;
+it makes an object of its own now (`I-V2-write-to-a-replaced-file-dropped`).
+
+*Architect default, hard links are refused:* the second, third and fourth review each found a new
+way in which a hard link lost data. A link lived in one node's memory, and the log gives an object
+one name. LINK now answers `NOTSUPP` on NFSv3 and NFSv4, and `LINK_SUPPORT` is false. ADR-013 still
+promises hard links and has a note that they are not built
+(`specs/escalations/2026-12-23-hard-links-are-not-built.md`). The fourth review also found that a
+rebuilt pNFS layout had no name until it was stamped; it keeps the name of the one it replaces.
+
+*A fifth review passed it*, with two small faults, both fixed. A file renamed on another node took
+its handles along here and not its pNFS layouts, so a DS COMMIT made the old name again
+(`I-V2-layout-stays-behind`). NFSv3 FSINFO still said that hard links work. Owed, and the same on
+`main` before this: a layout that was evicted or returned has no name, and a DS COMMIT after that
+stores an object without one and answers OK.
+
+*Architect decision, I-L8:* names have no order across shards, so `rename_object` refuses a
+namespace with more than one shard, and NFS answers `XDEV`; the client copies and deletes. NFS
+serves the bootstrap namespace, which has one shard. This is stricter than I-L8 asks, because a
+later PUT in another shard would be as unordered as the rename's own target.
+
+*Owed:* (1) An object replaced by a rename loses its name but keeps its row and chunks, as
+one replaced by a PUT does. (2) `compact_shard` keeps the newest delta per key, so it would
+drop the Create below a rename (and, already, below an update). No server code calls it;
+*default:* it must keep an object's Create before anything does. (3) A split that copies the
+log from its start applies a Create again below a rename, and a file can lose its name. Mapped
+namespaces are not split today; *default:* solved with I-L17, before they are. (4) Two **nodes**
+that change one file at the same moment. Two renames can both be told OK, and the later one in
+the log decides. A REMOVE on one node beside a rename on another can delete the renamed file,
+since a delete names the object and not the name. (5) A symlink or an empty file renamed over
+a file removes that file in the log, while its own name lives on this node only, so a restart
+leaves neither. (6) A write to a handle whose file was removed is stored without a name.
+(7) A file that was created here, stored by another node or a data server and renamed there
+is still shown here, empty, under its old name. **Renaming that stale entry onto the file's
+new name deletes acknowledged data**, unless the entry has a pNFS layout. *Default for (5) and
+(7):* an empty file gets an object in the log, with the write-buffer work of this slice.
+(8) A file keeps one old handle per flush for as long as it has a name. (9) When the answer to a rename was
+lost and someone looked the new name up before the retry, the retry answers "no such file",
+although the rename is done.
 
 Owed, found on the way: the line numbers in most older rows of the lemma table point
 at the wrong line, because later work moved the code, and no gate notices.

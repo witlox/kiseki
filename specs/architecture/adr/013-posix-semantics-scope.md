@@ -36,6 +36,15 @@ POSIX support via FUSE with explicit compatibility matrix.
 | O_DIRECT | Bypasses client cache but still goes through FUSE |
 | flock (advisory) | Best-effort; not guaranteed across gateway failover |
 
+#### Hard links are not built (ist, 2026-12-23)
+
+The row above is the target, and it stands. The NFS server refuses LINK with
+`NFS4ERR_NOTSUPP` / `NFS3ERR_NOTSUPP` and reports `LINK_SUPPORT` as false. The log gives an
+object one name, so a hard link lived in one gateway's memory only: no other node had it, a
+restart lost it, and removing the target deleted the data of both names. Building it needs an
+object that can have several names in the log. See
+`specs/escalations/2026-12-23-hard-links-are-not-built.md`.
+
 ### Not supported
 
 | Operation | Reason |

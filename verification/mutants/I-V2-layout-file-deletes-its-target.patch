@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1224,7 +1224,7 @@
+             self.gateway
+                 .rename(self.tenant_id, ns, id, old_name, new_name)
+                 .await?;
+-        } else if !from_dir && !self.has_layout(&source_fh) {
++        } else if !from_dir {
+             // What a file without data or a symlink replaces must not come
+             // back. With a pNFS layout there may be data already that this
+             // node has not seen: its DS COMMIT replaces the target.

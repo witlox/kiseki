@@ -74,6 +74,8 @@ struct DecoupledSpyLog {
     /// I-CS2: run once, on the next `read_index` (a delta applied while
     /// the read confirms a shard).
     on_index: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, inside the next `read_barrier`: what the barrier waits for.
+    on_barrier: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The tenant key every append is refused for, as `SealedLog` refuses
     /// one whose key ran out after the gateway had checked it.
     keyless: AtomicBool,
@@ -81,6 +83,8 @@ struct DecoupledSpyLog {
     on_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The intent quorum never answers.
     hung: AtomicBool,
+    /// Where synchronous appends go, for a gateway with a hydrator behind it.
+    behind: std::sync::OnceLock<Arc<kiseki_log::MemShardStore>>,
 }
 
 impl DecoupledSpyLog {
@@ -97,11 +101,18 @@ impl DecoupledSpyLog {
         }
     }
 
-    fn sync_append(&self) -> Result<SequenceNumber, LogError> {
+    async fn sync_append(
+        &self,
+        req: AppendChunkAndDeltaRequest,
+    ) -> Result<SequenceNumber, LogError> {
+        self.appended.lock().unwrap().push(req.clone());
         self.sync_calls.fetch_add(1, Ordering::SeqCst);
         self.committing();
         if self.keyless.load(Ordering::SeqCst) {
             return Err(LogError::TenantKeyUnavailable(test_tenant()));
+        }
+        if let Some(log) = self.behind.get() {
+            return log.append_chunk_and_delta(req).await;
         }
         Ok(SequenceNumber(1))
     }
@@ -109,7 +120,14 @@ impl DecoupledSpyLog {
 
 #[async_trait::async_trait]
 impl LogOps for DecoupledSpyLog {
-    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+    async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        let hook = self.on_barrier.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if let Some(log) = self.behind.get() {
+            return log.read_barrier(shard_id).await;
+        }
         Ok(SequenceNumber(self.barrier.load(Ordering::SeqCst)))
     }
 
@@ -118,6 +136,9 @@ impl LogOps for DecoupledSpyLog {
         let hook = self.on_index.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
+        }
+        if let Some(log) = self.behind.get() {
+            return log.read_index(shard_id).await;
         }
         if let Some(i) = self.index_of.lock().unwrap().get(&shard_id) {
             return Ok(SequenceNumber(*i));
@@ -147,46 +168,38 @@ impl LogOps for DecoupledSpyLog {
     }
 
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
-        self.appended
-            .lock()
-            .unwrap()
-            .push(AppendChunkAndDeltaRequest {
-                delta: req,
-                new_chunks: Vec::new(),
-                inline_payloads: Vec::new(),
-            });
-        self.sync_append()
+        self.sync_append(AppendChunkAndDeltaRequest {
+            delta: req,
+            new_chunks: Vec::new(),
+            inline_payloads: Vec::new(),
+        })
+        .await
     }
 
     async fn append_delta_with_forwarding(
         &self,
         req: AppendDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.appended
-            .lock()
-            .unwrap()
-            .push(AppendChunkAndDeltaRequest {
-                delta: req,
-                new_chunks: Vec::new(),
-                inline_payloads: Vec::new(),
-            });
-        self.sync_append()
+        self.sync_append(AppendChunkAndDeltaRequest {
+            delta: req,
+            new_chunks: Vec::new(),
+            inline_payloads: Vec::new(),
+        })
+        .await
     }
 
     async fn append_chunk_and_delta(
         &self,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.appended.lock().unwrap().push(req);
-        self.sync_append()
+        self.sync_append(req).await
     }
 
     async fn append_chunk_and_delta_with_forwarding(
         &self,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.appended.lock().unwrap().push(req);
-        self.sync_append()
+        self.sync_append(req).await
     }
 
     async fn read_deltas(
@@ -793,7 +806,7 @@ async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
         }
     };
     assert_eq!(reply(2).await, [10_008, 0, 0], "status, then wcc_data");
-    assert_eq!(reply(20).await, [0, 0, 1024, 255, 1, 0, 0, 1]);
+    assert_eq!(reply(20).await, [0, 0, 1, 255, 1, 0, 0, 1]);
     match ctx.getattr(&fh).await {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         got => panic!("GETATTR answered without a confirmation: {got:?}"),
@@ -1620,6 +1633,46 @@ async fn a_slow_write_delays_no_listing_and_no_getattr() {
     stuck.abort();
 }
 
+/// I-V2: an NFS rename is a delta in the log, not a change to this node's
+/// store: the store has the new name once the hydrator applied it, and a
+/// rename the log refused changed nothing.
+#[tokio::test]
+async fn an_nfs_rename_goes_through_the_log() {
+    use kiseki_gateway::nfs::NfsGateway;
+    use kiseki_gateway::nfs_ops::NfsContext;
+    use kiseki_log::delta::OperationType;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let nfs = || {
+        NfsContext::new(
+            NfsGateway::new(Arc::clone(&gw)),
+            test_tenant(),
+            test_namespace(),
+        )
+    };
+    let before = nfs();
+    before.write_named("old", vec![1; 64]).await.unwrap();
+    let id = gw.compositions_handle().pending_in(test_namespace())[0];
+    incorporated(&log, &gw, id).await;
+
+    log.keyless.store(true, Ordering::SeqCst);
+    before.rename_file("old", "new").await.unwrap_err();
+    assert!(before.lookup_by_name("old").await.unwrap().is_some());
+    log.keyless.store(false, Ordering::SeqCst);
+
+    let written = log.appended.lock().unwrap().len();
+    before.rename_file("old", "new").await.unwrap();
+    let renames = log.appended.lock().unwrap().split_off(written);
+    assert_eq!(renames.len(), 1);
+    assert_eq!(renames[0].delta.operation, OperationType::Rename);
+
+    // A node that starts now has neither name until it applied the delta.
+    assert!(nfs().lookup_by_name("new").await.unwrap().is_none());
+    hydrate::apply(&gw, renames[0].clone()).await;
+    assert!(nfs().lookup_by_name("new").await.unwrap().is_some());
+    assert!(nfs().lookup_by_name("old").await.unwrap().is_none());
+}
+
 /// A row that was acknowledged but whose delta never enters the log (a native
 /// retry the intent store took for a duplicate) must not decide a condition:
 /// the barrier the conditional write has met covers it.
@@ -1676,5 +1729,561 @@ async fn a_condition_without_raft_sees_the_write_acknowledged_before_it() {
         let on_first = || Some(WriteConditional::IfMatch(first));
         put(name(), on_first()).await.unwrap();
         assert!(refused(put(name(), on_first()).await));
+    }
+}
+
+/// I-V2: what an NFS name leads to, when this node is not the only one that
+/// changes it. Two `NfsContext`s over one store are two nodes.
+mod nfs_names {
+    use super::*;
+    use kiseki_common::ids::CompositionId;
+    use kiseki_gateway::nfs::NfsGateway;
+    use kiseki_gateway::nfs_ops::NfsContext;
+    use kiseki_gateway::pnfs::{LayoutIoMode, MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
+    use kiseki_log::delta::OperationType;
+
+    type Gw = Arc<InMemoryGateway>;
+    type Node = Arc<NfsContext<Gw>>;
+
+    fn env() -> (Arc<DecoupledSpyLog>, Gw) {
+        let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+        let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+        (log, gw)
+    }
+
+    fn node(gw: &Gw) -> Node {
+        let gateway = NfsGateway::new(Arc::clone(gw));
+        Arc::new(NfsContext::new(gateway, test_tenant(), test_namespace()))
+    }
+
+    /// As [`env`], with a log and a hydrator behind it: what is acknowledged
+    /// is applied, and a barrier waits for it.
+    fn live() -> (Arc<DecoupledSpyLog>, Gw) {
+        let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+        let store = Arc::new(kiseki_log::MemShardStore::new());
+        let config = ShardConfig::default();
+        store.create_shard(test_shard(), test_tenant(), NodeId(1), config);
+        assert!(log.behind.set(Arc::clone(&store)).is_ok());
+        let ops = Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>;
+        let gw = Arc::new(setup_with_staleness(ops, Some(0), Vec::new()));
+        kiseki_composition::HydratorRegistry::new(gw.compositions_handle(), store, None)
+            .with_name_keys(hydrate::tenant_keys())
+            .register(test_shard());
+        (log, gw)
+    }
+
+    type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+    /// Run `op` when the log gets to `hook`, which goes on when `op` ends, or
+    /// after a while if `op` waits for it.
+    fn beside<T: Send + 'static>(
+        hook: &Hook,
+        op: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        let (start, started) = tokio::sync::oneshot::channel::<()>();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            start.send(()).unwrap();
+            let wait = std::time::Duration::from_millis(100);
+            tokio::task::block_in_place(|| ended.recv_timeout(wait)).ok();
+        }));
+        tokio::spawn(async move {
+            started.await.unwrap();
+            let result = op.await;
+            end.send(()).ok();
+            result
+        })
+    }
+
+    /// Create a file and store `data` in it. The handle stays open.
+    async fn open(n: &Node, name: &str, data: &[u8]) -> [u8; 32] {
+        let (fh, _) = n.create_pending_named(name).await.unwrap();
+        write(n, &fh, 0, data).await;
+        fh
+    }
+
+    async fn write(n: &Node, fh: &[u8; 32], offset: u64, data: &[u8]) {
+        n.buffer_write(fh, offset, data);
+        n.flush_writes(fh).await.unwrap().unwrap();
+        n.posix_read_floor().await.unwrap();
+    }
+
+    fn name_of(n: &Node, fh: &[u8; 32]) -> Option<String> {
+        n.dir_index.name_for(test_namespace(), fh)
+    }
+
+    async fn put(
+        log: &DecoupledSpyLog,
+        gw: &Gw,
+        n: &Node,
+        name: &str,
+        len: usize,
+    ) -> CompositionId {
+        let (_, r) = n.write_named(name, vec![1; len]).await.unwrap();
+        incorporated(log, gw, r.composition_id).await;
+        r.composition_id
+    }
+
+    fn operations(log: &DecoupledSpyLog) -> Vec<OperationType> {
+        let appended = log.appended.lock().unwrap();
+        appended.iter().map(|a| a.delta.operation).collect()
+    }
+
+    /// Apply the rename that was logged last.
+    async fn apply_rename(log: &DecoupledSpyLog, gw: &Gw) {
+        let last = log.appended.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.delta.operation, OperationType::Rename);
+        hydrate::apply(gw, last).await;
+    }
+
+    async fn size(n: &Node, name: &str) -> Option<u64> {
+        let found = n.lookup_by_name(name).await.unwrap();
+        found.map(|(_, attrs)| attrs.size)
+    }
+
+    fn stored(gw: &Gw, id: CompositionId) -> bool {
+        let comps = gw.compositions_handle();
+        comps.with_storage_locked(|s| s.get(id).unwrap()).is_some()
+    }
+
+    /// The log has the rename and only the answer was lost. The server asks
+    /// for the retry itself, with `NFS4ERR_DELAY`.
+    #[tokio::test]
+    async fn a_repeated_rename_is_done() {
+        let (log, gw) = env();
+        let n = node(&gw);
+        let id = put(&log, &gw, &n, "old", 64).await;
+        log.keyless.store(true, Ordering::SeqCst);
+        n.rename_file("old", "new").await.unwrap_err();
+        log.keyless.store(false, Ordering::SeqCst);
+        apply_rename(&log, &gw).await;
+        let logged = operations(&log).len();
+        n.rename_file("old", "new").await.unwrap();
+        assert_eq!(operations(&log).len(), logged, "the retry logged something");
+        assert!(stored(&gw, id));
+        assert_eq!(size(&n, "new").await, Some(64));
+        assert_eq!(size(&n, "old").await, None);
+    }
+
+    /// Another node renamed the file: its old name is gone here too, for
+    /// every operation, although this node wrote the file.
+    #[tokio::test]
+    async fn a_name_that_another_node_renamed_is_gone() {
+        let (log, gw) = env();
+        let (a, b) = (node(&gw), node(&gw));
+        let id = put(&log, &gw, &a, "old", 64).await;
+        let other = put(&log, &gw, &b, "other", 32).await;
+        b.rename_file("old", "new").await.unwrap();
+        apply_rename(&log, &gw).await;
+
+        assert_eq!(size(&a, "old").await, None);
+        let mut names: Vec<_> = a.readdir().await.unwrap();
+        names.sort_by(|x, y| x.name.cmp(&y.name));
+        let names: Vec<_> = names.into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["new", "other"]);
+        let gone = |r| matches!(r, Err(GatewayError::NotFound(_)));
+        assert!(gone(a.rename_file("old", "other").await));
+        assert!(gone(a.remove_file("old").await));
+        a.rename_file("old", "new").await.unwrap();
+        assert!(stored(&gw, id) && stored(&gw, other));
+        assert_eq!(size(&a, "other").await, Some(32));
+        assert_eq!(size(&a, "new").await, Some(64));
+    }
+
+    #[tokio::test]
+    async fn a_file_deleted_over_s3_cannot_be_renamed() {
+        let (log, gw) = env();
+        let a = node(&gw);
+        put(&log, &gw, &a, "old", 64).await;
+        let other = put(&log, &gw, &a, "other", 32).await;
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        assert!(gw.delete_by_name(tenant, ns, "old").await.unwrap());
+        let refused = a.rename_file("old", "other").await;
+        assert!(matches!(refused, Err(GatewayError::NotFound(_))));
+        assert!(stored(&gw, other));
+    }
+
+    /// A file created on the old name while the rename is on its way is
+    /// another file, and stays where it was created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_created_on_the_old_name_meanwhile_stays_there() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        let writer = open(&a, "old", b"one").await;
+        let c = Arc::clone(&a);
+        let made = beside(&log.on_commit, async move {
+            c.create_pending_named("old").await.unwrap().0
+        });
+        a.rename_file("old", "new").await.unwrap();
+        let made = made.await.unwrap();
+        write(&a, &made, 0, b"fresh").await;
+        write(&a, &writer, 3, b" two three").await;
+        assert_eq!(size(&a, "old").await, Some(5));
+        assert_eq!(size(&a, "new").await, Some(13));
+    }
+
+    /// A file stored on the new name while the rename is on its way replaces
+    /// the renamed one, or is replaced by it: the handles agree with the log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_stored_on_the_new_name_meanwhile_agrees_with_the_log() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        let renamed = open(&a, "old", b"renamed").await;
+        let c = Arc::clone(&a);
+        let other = beside(
+            &log.on_commit,
+            async move { open(&c, "new", b"later").await },
+        );
+        a.rename_file("old", "new").await.unwrap();
+        let other = other.await.unwrap();
+        assert_eq!(size(&a, "new").await, Some(5));
+        assert_eq!(name_of(&a, &other).as_deref(), Some("new"));
+        assert_eq!(name_of(&a, &renamed), None);
+        assert_eq!(size(&a, "old").await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_files_renamed_onto_one_name_agree_with_the_log() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        let first = open(&a, "x", b"first").await;
+        let last = open(&a, "y", b"last").await;
+        let c = Arc::clone(&a);
+        let other = beside(&log.on_commit, async move { c.rename_file("y", "n").await });
+        a.rename_file("x", "n").await.unwrap();
+        other.await.unwrap().unwrap();
+        assert_eq!(size(&a, "n").await, Some(4));
+        assert_eq!(name_of(&a, &last).as_deref(), Some("n"));
+        assert_eq!(name_of(&a, &first), None);
+        write(&a, &last, 4, b" and more").await;
+        assert_eq!(size(&a, "n").await, Some(13));
+    }
+
+    /// A REMOVE and a rename of one file: one of them finds nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_remove_beside_a_rename_deletes_only_what_it_found() {
+        let gone = |r: Result<(), _>| matches!(r, Err(GatewayError::NotFound(_)));
+        for rename_first in [true, false] {
+            let (log, gw) = live();
+            let a = node(&gw);
+            open(&a, "old", b"one").await;
+            let c = Arc::clone(&a);
+            let other = beside(&log.on_commit, async move {
+                if rename_first {
+                    c.remove_file("old").await
+                } else {
+                    c.rename_file("old", "new").await
+                }
+            });
+            if rename_first {
+                a.rename_file("old", "new").await.unwrap();
+            } else {
+                a.remove_file("old").await.unwrap();
+            }
+            assert!(gone(other.await.unwrap()));
+            assert_eq!(size(&a, "new").await, rename_first.then_some(3));
+            assert_eq!(size(&a, "old").await, None);
+        }
+    }
+
+    /// A flush that ends after another file took the name leaves that file's
+    /// handles alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flush_does_not_take_over_a_later_file() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        let (writer, _) = a.create_pending_named("f").await.unwrap();
+        a.buffer_write(&writer, 0, b"one");
+        let c = Arc::clone(&a);
+        let later = beside(&log.on_commit, async move {
+            c.create_pending_named("f").await.unwrap()
+        });
+        a.flush_writes(&writer).await.unwrap();
+        let (later, made) = later.await.unwrap();
+        assert_eq!(name_of(&a, &later).as_deref(), Some("f"));
+        assert_eq!(name_of(&a, &writer), None);
+        let entry = a.dir_index.lookup(test_namespace(), "f").unwrap();
+        assert_eq!(entry.composition_id, made.composition_id);
+    }
+
+    /// Whichever comes first, the flush or the rename: what the flush stored
+    /// is under the name the file has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flush_and_a_rename_that_cross_agree_on_the_name() {
+        for flush_first in [true, false] {
+            let (log, gw) = live();
+            let a = node(&gw);
+            let fh = open(&a, "old", b"one ").await;
+            let c = Arc::clone(&a);
+            let other = beside(&log.on_commit, async move {
+                if flush_first {
+                    c.rename_file("old", "new").await.unwrap();
+                } else {
+                    c.buffer_write(&fh, 4, b"two ");
+                    c.flush_writes(&fh).await.unwrap().unwrap();
+                }
+            });
+            if flush_first {
+                a.buffer_write(&fh, 4, b"two ");
+                a.flush_writes(&fh).await.unwrap().unwrap();
+            } else {
+                a.rename_file("old", "new").await.unwrap();
+            }
+            other.await.unwrap();
+            a.posix_read_floor().await.unwrap();
+            assert_eq!(size(&a, "new").await, Some(8), "flush first: {flush_first}");
+            assert_eq!(size(&a, "old").await, None);
+            assert_eq!(name_of(&a, &fh).as_deref(), Some("new"));
+        }
+    }
+
+    /// Log rotation beside a slow flush: the rename, then a new file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_flush_stays_with_its_file_when_the_log_is_rotated() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        let fh = open(&a, "log", b"one ").await;
+        let c = Arc::clone(&a);
+        let other = beside(&log.on_commit, async move {
+            c.rename_file("log", "log.1").await.unwrap();
+            open(&c, "log", b"a new file").await
+        });
+        a.buffer_write(&fh, 4, b"two ");
+        a.flush_writes(&fh).await.unwrap().unwrap();
+        let fresh = other.await.unwrap();
+        assert_eq!(size(&a, "log.1").await, Some(8));
+        assert_eq!(size(&a, "log").await, Some(10));
+        assert_eq!(name_of(&a, &fh).as_deref(), Some("log.1"));
+        assert_eq!(name_of(&a, &fresh).as_deref(), Some("log"));
+    }
+
+    /// A LOOKUP that began before a flush ended must not take the name off
+    /// the handle that is being written, nor put the older object back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lookup_beside_a_flush_leaves_the_writer_its_name() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        let fh = open(&a, "f", b"one ").await;
+        let c = Arc::clone(&a);
+        let other = beside(&log.on_index, async move {
+            c.buffer_write(&fh, 4, b"two ");
+            c.flush_writes(&fh).await.unwrap().unwrap();
+        });
+        a.lookup_by_name("f").await.unwrap().unwrap();
+        other.await.unwrap();
+        let entry = a.dir_index.lookup(test_namespace(), "f").unwrap();
+        assert_eq!(entry.size, 8);
+        write(&a, &fh, 8, b"more").await;
+        assert_eq!(size(&node(&gw), "f").await, Some(12));
+    }
+
+    /// A LOOKUP of the old name on a node that has not applied the rename yet
+    /// does not take the writer's handle back to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lookup_before_the_rename_is_applied_leaves_the_handle() {
+        let (log, gw) = env();
+        let a = node(&gw);
+        put(&log, &gw, &a, "old", 64).await;
+        let (fh, _) = a.lookup_by_name("old").await.unwrap().unwrap();
+        a.rename_file("old", "new").await.unwrap();
+        let (l, g) = (Arc::clone(&log), Arc::clone(&gw));
+        let rt = tokio::runtime::Handle::current();
+        *log.on_barrier.lock().unwrap() = Some(Box::new(move || {
+            tokio::task::block_in_place(|| rt.block_on(apply_rename(&l, &g)));
+        }));
+        assert!(a.lookup_by_name("old").await.unwrap().is_none());
+        assert_eq!(name_of(&a, &fh).as_deref(), Some("new"));
+        assert_eq!(size(&a, "new").await, Some(64));
+    }
+
+    /// A node whose store is behind its own flush must not find the older
+    /// object under the name and rename or serve that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rename_straight_after_a_flush_moves_what_was_flushed() {
+        let (_log, gw) = live();
+        let a = node(&gw);
+        for i in 0..20 {
+            let (old, new) = (format!("old{i}"), format!("new{i}"));
+            let fh = open(&a, &old, b"one ").await;
+            a.buffer_write(&fh, 4, b"two ");
+            a.flush_writes(&fh).await.unwrap().unwrap();
+            a.rename_file(&old, &new).await.unwrap();
+            assert!(a.lookup_by_name(&old).await.unwrap().is_none());
+            assert_eq!(size(&a, &new).await, Some(8));
+        }
+    }
+
+    fn node_with_layouts(gw: &Gw) -> (Node, Arc<MdsLayoutManager>) {
+        let config = MdsLayoutConfig {
+            stripe_size_bytes: 1_048_576,
+            layout_ttl_ms: 300_000,
+            max_entries: 100,
+            storage_ds_addrs: vec!["n1:2052".into()],
+            max_stripes_per_layout: 64,
+        };
+        let key = PnfsFhMacKey::from_bytes([0xab; 32]);
+        let mgr = Arc::new(MdsLayoutManager::new(key, config));
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        let gateway = NfsGateway::new(Arc::clone(gw));
+        let layouts = Some(Arc::clone(&mgr));
+        let n = NfsContext::with_storage_nodes_and_mgr(gateway, tenant, ns, vec![], layouts);
+        (Arc::new(n), mgr)
+    }
+
+    /// The DS COMMIT of a file that was replaced or removed must not take the
+    /// name back.
+    #[tokio::test]
+    async fn the_layout_of_a_file_that_is_gone_has_no_name() {
+        let (log, gw) = env();
+        let (n, mgr) = node_with_layouts(&gw);
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        for name in ["replaced", "removed", "created again"] {
+            let id = put(&log, &gw, &n, name, 64).await;
+            let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
+            mgr.set_composition_name(id, name.into());
+            // A LAYOUTGET after the layout has expired keeps the name.
+            let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 900_000);
+            assert_eq!(mgr.composition_name(id).as_deref(), Some(name));
+            if name == "removed" {
+                n.remove_file(name).await.unwrap();
+            } else if name == "created again" {
+                n.create_pending_named(name).await.unwrap();
+            } else {
+                put(&log, &gw, &n, "tmp", 32).await;
+                n.rename_file("tmp", name).await.unwrap();
+            }
+            assert_eq!(mgr.composition_name(id), None, "{name}");
+        }
+    }
+
+    /// A data server may have stored the file already, and another node may
+    /// have renamed it: what is under the new name can be this very file.
+    #[tokio::test]
+    async fn a_file_with_a_layout_does_not_delete_what_it_is_renamed_to() {
+        let (log, gw) = env();
+        let (n, mgr) = node_with_layouts(&gw);
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        let there = put(&log, &gw, &node(&gw), "final", 64).await;
+        let (_, r) = n.create_pending_named("tmp").await.unwrap();
+        let id = r.composition_id;
+        let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
+        mgr.set_composition_name(id, "tmp".into());
+        n.rename_file("tmp", "final").await.unwrap();
+        assert!(stored(&gw, there));
+    }
+
+    /// The DS COMMIT names what it stores after the layout.
+    #[tokio::test]
+    async fn a_pnfs_layout_follows_the_rename() {
+        let (_log, gw) = env();
+        let (n, mgr) = node_with_layouts(&gw);
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        let (_, r) = n.create_pending_named("tmp").await.unwrap();
+        let id = r.composition_id;
+        let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
+        mgr.set_composition_name(id, "tmp".into());
+        n.rename_file("tmp", "final").await.unwrap();
+        assert_eq!(mgr.composition_name(id).as_deref(), Some("final"));
+    }
+
+    /// Another node renamed the file. Once this node has seen the new name,
+    /// the DS COMMIT stores under it too, and does not bring the old one back.
+    #[tokio::test]
+    async fn a_pnfs_layout_follows_a_rename_on_another_node() {
+        let (_log, gw) = live();
+        let (a, mgr) = node_with_layouts(&gw);
+        let fh = open(&a, "f", b"data").await;
+        let id = CompositionId(uuid::Uuid::from_slice(&fh[..16]).unwrap());
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
+        mgr.set_composition_name(id, "f".into());
+        node(&gw).rename_file("f", "g").await.unwrap();
+        assert_eq!(size(&a, "g").await, Some(4));
+        assert_eq!(mgr.composition_name(id).as_deref(), Some("g"));
+    }
+
+    /// RFC 8881 §18.26.3.
+    #[tokio::test]
+    async fn a_file_does_not_replace_a_directory() {
+        let (log, gw) = env();
+        let a = node(&gw);
+        put(&log, &gw, &a, "f", 64).await;
+        a.mkdir("d").await.unwrap();
+        for (from, to) in [("f", "d"), ("d", "f")] {
+            let refused = a.rename_file(from, to).await;
+            assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
+        }
+        assert_eq!(size(&a, "f").await, Some(64));
+    }
+
+    /// What is written over data that a rename or a COMMIT has flushed is
+    /// stored too, although the file does not grow.
+    #[tokio::test]
+    async fn an_update_in_place_after_a_rename_is_stored() {
+        let (_log, gw) = live();
+        let a = node(&gw);
+        let (fh, _) = a.create_pending_named("f").await.unwrap();
+        a.buffer_write(&fh, 0, b"aaaa");
+        a.rename_file("f", "g").await.unwrap();
+        for data in [b"bbbb", b"cccc"] {
+            write(&a, &fh, 0, data).await;
+            let (stored, _) = node(&gw).lookup_by_name("g").await.unwrap().unwrap();
+            let read = node(&gw).read(&stored, 0, 4).await;
+            assert_eq!(read.unwrap().data, data);
+        }
+        assert!(a.flush_writes(&fh).await.unwrap().is_none());
+    }
+
+    /// The answer to a rename was lost, and somebody looked the new name up
+    /// before the retry: the handle they got still writes the file.
+    #[tokio::test]
+    async fn a_lookup_before_a_repeated_rename_gives_a_handle_with_a_name() {
+        let (log, gw) = env();
+        let n = node(&gw);
+        put(&log, &gw, &n, "old", 64).await;
+        log.keyless.store(true, Ordering::SeqCst);
+        n.rename_file("old", "new").await.unwrap_err();
+        log.keyless.store(false, Ordering::SeqCst);
+        apply_rename(&log, &gw).await;
+        let (fh, _) = n.lookup_by_name("new").await.unwrap().unwrap();
+        // Done already, under a name that is gone.
+        n.rename_file("old", "new").await.unwrap_err();
+        assert_eq!(name_of(&n, &fh).as_deref(), Some("new"));
+        assert_eq!(size(&n, "new").await, Some(64));
+    }
+
+    /// Another node renames a file and back: the handle that is open here
+    /// and the one a LOOKUP gives lead to the name it has.
+    #[tokio::test]
+    async fn a_handle_follows_a_rename_on_another_node_and_back() {
+        let (_log, gw) = live();
+        let (a, b) = (node(&gw), node(&gw));
+        let fh = open(&a, "f", b"data").await;
+        for (from, to) in [("f", "g"), ("g", "f")] {
+            b.rename_file(from, to).await.unwrap();
+            assert_eq!(size(&a, to).await, Some(4));
+            assert_eq!(size(&a, from).await, None);
+            assert_eq!(name_of(&a, &fh).as_deref(), Some(to));
+        }
+        let (found, _) = a.lookup_by_name("f").await.unwrap().unwrap();
+        write(&a, &found, 0, b"longer data").await;
+        assert_eq!(size(&b, "f").await, Some(11));
+        assert_eq!(size(&b, "g").await, None);
+    }
+
+    /// A handle whose file was replaced writes a file without a name; the
+    /// write is not dropped on an object that is stored already.
+    #[tokio::test]
+    async fn a_write_to_a_replaced_file_can_be_read_back() {
+        let (_log, gw) = live();
+        let a = node(&gw);
+        open(&a, "f", b"data").await;
+        let (fh, _) = a.lookup_by_name("f").await.unwrap().unwrap();
+        open(&a, "f", b"another").await;
+        assert_eq!(name_of(&a, &fh), None);
+        write(&a, &fh, 0, b"late").await;
+        a.release_buffer(&fh);
+        assert_eq!(a.read(&fh, 0, 9).await.unwrap().data, b"late");
+        assert_eq!(size(&a, "f").await, Some(7));
     }
 }

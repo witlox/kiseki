@@ -480,7 +480,7 @@ mod nfs_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn nfs3_mkdir_and_rmdir() {
         let ctx = setup_nfs_ctx();
-        let (_fh, attrs) = ctx.mkdir("subdir").unwrap();
+        let (_fh, attrs) = ctx.mkdir("subdir").await.unwrap();
         assert_eq!(attrs.file_type, FileType::Directory);
         assert_eq!(attrs.mode, 0o755);
 
@@ -490,7 +490,7 @@ mod nfs_tests {
         assert!(names.contains(&"subdir"));
 
         // Remove it.
-        ctx.rmdir("subdir").unwrap();
+        ctx.rmdir("subdir").await.unwrap();
         let entries = ctx.readdir().await.expect("answered");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(!names.contains(&"subdir"));
@@ -521,23 +521,6 @@ mod nfs_tests {
 
         let target = ctx.readlink(&fh).await.unwrap();
         assert_eq!(target, "/target/path");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn nfs3_link_creates_hard_link() {
-        let ctx = setup_nfs_ctx();
-        let (fh, _) = ctx
-            .write_named("original.txt", b"content".to_vec())
-            .await
-            .unwrap();
-
-        ctx.link(&fh, "hardlink.txt").unwrap();
-        let (link_fh, _) = ctx
-            .lookup_by_name("hardlink.txt")
-            .await
-            .expect("answered")
-            .unwrap();
-        assert_eq!(link_fh, fh); // same handle
     }
 
     #[tokio::test(flavor = "multi_thread")]

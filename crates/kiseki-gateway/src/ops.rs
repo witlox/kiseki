@@ -380,21 +380,24 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
-    /// Drop ONLY a name→composition binding from the name index,
-    /// leaving the composition (and its chunks) intact. Distinct from
-    /// `delete_by_name`, which also deletes the composition. Used by the
-    /// NFS rename path (#127) to retire the old name. Returns `true` if
-    /// a binding existed.
+    /// Give the object `composition_id` the name `new_name`; it loses
+    /// `old_name`, and an object that held `new_name` loses that. Returns once
+    /// the change is in the log, so it reaches every node and survives a
+    /// restart (I-V2).
     ///
-    /// Default: `Ok(false)`.
-    async fn unbind_object_name(
+    /// Default: refused, as nothing would move the name.
+    async fn rename_object(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-        name: &str,
-    ) -> Result<bool, GatewayError> {
-        let _ = (tenant_id, namespace_id, name);
-        Ok(false)
+        composition_id: CompositionId,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), GatewayError> {
+        let _ = (tenant_id, namespace_id, composition_id, old_name, new_name);
+        Err(GatewayError::ProtocolError(
+            "this gateway cannot rename an object".into(),
+        ))
     }
 
     /// Enumerate `(name, composition_id, size)` for objects in a
@@ -657,14 +660,16 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     ) -> Result<bool, GatewayError> {
         (**self).delete_by_name(tenant_id, namespace_id, name).await
     }
-    async fn unbind_object_name(
+    async fn rename_object(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-        name: &str,
-    ) -> Result<bool, GatewayError> {
+        composition_id: CompositionId,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), GatewayError> {
         (**self)
-            .unbind_object_name(tenant_id, namespace_id, name)
+            .rename_object(tenant_id, namespace_id, composition_id, old_name, new_name)
             .await
     }
     async fn list_named(

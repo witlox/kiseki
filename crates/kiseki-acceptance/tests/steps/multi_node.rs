@@ -1332,10 +1332,8 @@ async fn i_v3_reader(w: &KisekiWorld, which: &str) -> u64 {
 }
 
 async fn nfs_read_once(w: &KisekiWorld, node_id: u64, name: &str) -> Result<Vec<u8>, String> {
-    let port = cluster(w).node(node_id).ports.nfs_tcp;
-    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("nfs addr");
-    let nfs = kiseki_client::remote_nfs::v4::Nfs4Client::v41(addr);
-    nfs.read_by_name(name, 1 << 20)
+    nfs_client(w, node_id)
+        .read_by_name(name, 1 << 20)
         .await
         .map_err(|e| format!("{e}"))
 }
@@ -1457,6 +1455,69 @@ async fn then_nfs_lookup_returns_body(w: &mut KisekiWorld, secs: u64, which: Str
             ),
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+fn nfs_client(w: &KisekiWorld, node_id: u64) -> kiseki_client::remote_nfs::v4::Nfs4Client {
+    let port = cluster(w).node(node_id).ports.nfs_tcp;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    kiseki_client::remote_nfs::v4::Nfs4Client::v41(addr)
+}
+
+/// NFS4ERR_DELAY is the only refusal a client may retry.
+fn is_delay(e: &impl std::fmt::Display) -> bool {
+    format!("{e}").contains("10008")
+}
+
+#[when("a client renames it over NFSv4 on a follower")]
+async fn when_nfs_rename_on_follower(w: &mut KisekiWorld) {
+    let old = w.cluster.name_index_state["l2_key"].clone();
+    let new = format!("{old}-renamed");
+    // Every node knows the file by its old name when the rename comes.
+    for node in 1..=3 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while let Err(e) = nfs_read_once(w, node, &old).await {
+            let retry = is_delay(&e) && std::time::Instant::now() < deadline;
+            assert!(retry, "I-V2: node-{node} did not find {old}: {e}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    let node = i_v3_reader(w, "a follower").await;
+    let nfs = nfs_client(w, node);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while let Err(e) = nfs.rename_by_name(&old, &new).await {
+        let retry = is_delay(&e) && std::time::Instant::now() < deadline;
+        assert!(retry, "I-V2: node-{node} did not rename {old}: {e}");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("l2_key".to_owned(), new);
+    s.insert("v2_old_key".to_owned(), old);
+}
+
+/// The rename is acknowledged, so the first answer that is not "retry later"
+/// must have it on every node: the POSIX read barrier covers it.
+#[then("every node's first NFSv4 answer has the object under its new name only")]
+async fn then_rename_is_everywhere(w: &mut KisekiWorld) {
+    let new = w.cluster.name_index_state["l2_key"].clone();
+    let old = w.cluster.name_index_state["v2_old_key"].clone();
+    let body = w.cluster.name_index_state["l2_body"].clone();
+    for node in 1..=3 {
+        for (name, there) in [(&new, true), (&old, false)] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let answer = loop {
+                match nfs_read_once(w, node, name).await {
+                    Err(e) if is_delay(&e) && std::time::Instant::now() < deadline => {}
+                    answer => break answer,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            let right = match &answer {
+                Ok(data) => there && data == body.as_bytes(),
+                Err(e) => !there && e.ends_with("failed: 2"),
+            };
+            assert!(right, "I-V2: node-{node} answered {answer:?} for {name}");
+        }
     }
 }
 

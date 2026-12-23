@@ -582,6 +582,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the leader's incorporation is resumed
     Then within 15 seconds the leader answers the acknowledged body for both
 
+  # I-V2 falsifier, the names: a rename that changes only the store of the
+  # node that took it leaves the old name on every other node, and is gone
+  # after a restart. As a delta in the log it reaches each of them.
+  @integration @multi-node @cross-node @lemma:I-V2
+  Scenario: A rename over NFS reaches every node (I-V2)
+    Given a 3-node kiseki cluster
+    When a client S3 PUTs an object to the leader and it is acknowledged
+    And a client renames it over NFSv4 on a follower
+    Then every node's first NFSv4 answer has the object under its new name only
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

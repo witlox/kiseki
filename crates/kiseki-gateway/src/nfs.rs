@@ -206,17 +206,29 @@ impl<G: GatewayOps> NfsGateway<G> {
         self.inner.list_named(tenant_id, namespace_id, None).await
     }
 
-    /// Retire ONLY a name binding (leave the composition) — the NFS
-    /// rename path's old-name cleanup (#127). Mirrors
-    /// `GatewayOps::unbind_object_name`.
-    pub async fn unbind_name(
+    /// Mirrors `GatewayOps::rename_object`.
+    pub async fn rename(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        composition_id: kiseki_common::ids::CompositionId,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), GatewayError> {
+        self.inner
+            .rename_object(tenant_id, namespace_id, composition_id, old_name, new_name)
+            .await
+    }
+
+    /// Mirrors `GatewayOps::delete_by_name`.
+    pub async fn delete_name(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<bool, GatewayError> {
         self.inner
-            .unbind_object_name(tenant_id, namespace_id, name)
+            .delete_by_name(tenant_id, namespace_id, name)
             .await
     }
 

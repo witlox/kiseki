@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_dir.rs b/crates/kiseki-gateway/src/nfs_dir.rs
+--- a/crates/kiseki-gateway/src/nfs_dir.rs
++++ b/crates/kiseki-gateway/src/nfs_dir.rs
+@@ -334,7 +334,7 @@
+                 let entry = dir.files.get(id).map(|n| &n.entry);
+                 entry.is_some_and(|e| !e.local && e.composition_id == composition_id)
+             });
+-            if let Some(file) = renamed.filter(|file| Some(*file) != there) {
++            if let Some(file) = renamed.filter(|_| false) {
+                 let open = there.map_or_else(Vec::new, |there| dir.handles(there));
+                 dir.rename(file, name);
+                 for fh in open {
