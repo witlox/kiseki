@@ -4626,6 +4626,7 @@ mod halt_mode_tests {
                 shard_id: kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
                 puts: Vec::new(),
                 removes: Vec::new(),
+                owned: Vec::new(),
                 name_ops: Vec::new(),
                 namespaces: Vec::new(),
                 new_last_applied_seq: kiseki_common::ids::SequenceNumber(0),

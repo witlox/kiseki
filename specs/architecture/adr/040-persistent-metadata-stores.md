@@ -486,7 +486,11 @@ Rev 6 records the construction:
   ends). Otherwise it stays halted and retries.
 - **Attribution.** The store records which log shard's hydrator last
   wrote each row, because `Composition.shard_id` is the namespace's shard,
-  not the log's. Name bindings travel with their composition.
+  not the log's. Name bindings travel with their composition. A row the
+  node wrote itself before its Create delta was hydrated (an NFS create, a
+  multipart complete) is attributed when that delta is applied (amended
+  2026-12-23: it was left without an owner, and so out of every base the
+  node donated).
 - **Layout (D4).** A store written before attribution is refused at
   open; the operator wipes it and the node pulls its bases.
 - **Limits.** Donor and receiver each hold one base in memory during a

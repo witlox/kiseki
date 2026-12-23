@@ -2753,16 +2753,55 @@ async fn given_3_node_base_transfer(w: &mut KisekiWorld) {
 #[when(regex = r"^a client writes (\d+) objects via the leader and the watermark rounds run$")]
 async fn when_writes_then_rounds(w: &mut KisekiWorld, n: usize) {
     let stamp = unique_key();
-    let keys: Vec<String> = (0..n).map(|i| format!("d62-{stamp}-{i}")).collect();
+    let mut keys: Vec<String> = (0..n).map(|i| format!("d62-{stamp}-{i}")).collect();
     for k in &keys {
         let leader = cluster(w).leader_id().await.expect("no leader");
         when_s3_put_keyed_to_node(w, format!("body-{k}"), k.clone(), leader).await;
+    }
+    if let Some(uploads) = w.cluster.name_index_state.get("d62_uploads") {
+        keys.extend(uploads.split(',').map(str::to_owned));
     }
     w.cluster
         .name_index_state
         .insert("d62_keys".to_owned(), keys.join(","));
     // Every voter hydrates, so several 500 ms rounds prune behind them.
     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+}
+
+#[when("a client completes a multipart upload through each node")]
+async fn when_multipart_through_each_node(w: &mut KisekiWorld) {
+    let stamp = unique_key();
+    let nodes: Vec<(u64, String, reqwest::Client)> = cluster(w)
+        .nodes()
+        .map(|n| (n.node_id, n.s3_base.clone(), n.http.clone()))
+        .collect();
+    let mut keys = Vec::new();
+    for (id, base, http) in nodes {
+        let key = format!("d62-mp-{stamp}-{id}");
+        let url = format!("{base}/default/{key}");
+        let ok = |what: &str, r: reqwest::Result<reqwest::Response>| {
+            r.and_then(reqwest::Response::error_for_status)
+                .unwrap_or_else(|e| panic!("{what} on node-{id}: {e}"))
+        };
+        let created = http.post(format!("{url}?uploads")).send().await;
+        let json: serde_json::Value = ok("CreateMultipartUpload", created)
+            .json()
+            .await
+            .expect("upload JSON");
+        let upload = json["uploadId"].as_str().expect("uploadId").to_owned();
+        let part = http
+            .put(format!("{url}?partNumber=1&uploadId={upload}"))
+            .body(format!("body-{key}"))
+            .send()
+            .await;
+        ok("UploadPart", part);
+        let done = http.post(format!("{url}?uploadId={upload}")).send().await;
+        ok("CompleteMultipartUpload", done);
+        keys.push(key);
+    }
+    w.cluster
+        .name_index_state
+        .insert("d62_uploads".to_owned(), keys.join(","));
 }
 
 #[when("one follower loses its composition store and restarts")]

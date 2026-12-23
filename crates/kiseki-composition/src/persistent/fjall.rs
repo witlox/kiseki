@@ -771,6 +771,9 @@ impl CompositionStorage for FjallStorage {
             wb.insert(&self.comps, comp.id.0.as_bytes().to_vec(), bytes);
             self.attribute(&mut wb, comp.id, Some(batch.shard_id))?;
         }
+        for id in batch.owned {
+            self.attribute(&mut wb, id, Some(batch.shard_id))?;
+        }
         // A write batch cannot be read back, so what this batch has already
         // done to a name is kept beside it: one tick may bind a name twice.
         let mut names = StagedKeys::over(&self.names);
@@ -1439,6 +1442,7 @@ mod tests {
                     shard_id: shard,
                     puts: staged.values().cloned().collect(),
                     removes: Vec::new(),
+                    owned: Vec::new(),
                     name_ops: name_binds(name_inserts.clone()),
                     namespaces: Vec::new(),
                     new_last_applied_seq: SequenceNumber((round + 1) * batch_size),

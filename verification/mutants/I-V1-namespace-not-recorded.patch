@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -656,7 +656,7 @@
-             puts,
+@@ -662,7 +662,7 @@
              removes,
+             owned: staging.owned.into_iter().collect(),
              name_ops: staging.name_ops,
 -            namespaces: namespace_inserts,
 +            namespaces: Vec::new(),
