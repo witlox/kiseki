@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::tenancy::KeyEpoch;
-use kiseki_composition::naming::{NameKey, NameKeySource, NameToken, SealedName};
+use kiseki_composition::naming::{NameKey, NameKeySource, NameToken, SealedAttribute, SealedName};
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
 use kiseki_crypto::{LockedSecret32, NameKeys};
@@ -170,15 +170,24 @@ impl NameKey for TenantKeyMaterial {
             .map_err(|_| DeltaCodecError::Undecryptable)
     }
 
-    fn seal_attribute(&self, id: CompositionId, value: &str) -> Result<Vec<u8>, DeltaCodecError> {
+    fn seal_attribute(
+        &self,
+        id: CompositionId,
+        value: &str,
+    ) -> Result<SealedAttribute, DeltaCodecError> {
         self.names
             .seal_attribute(id.0.as_bytes(), value)
+            .map(SealedAttribute)
             .map_err(|_| DeltaCodecError::KeyUnavailable)
     }
 
-    fn open_attribute(&self, id: CompositionId, sealed: &[u8]) -> Result<String, DeltaCodecError> {
+    fn open_attribute(
+        &self,
+        id: CompositionId,
+        sealed: &SealedAttribute,
+    ) -> Result<String, DeltaCodecError> {
         self.names
-            .open_attribute(id.0.as_bytes(), sealed)
+            .open_attribute(id.0.as_bytes(), &sealed.0)
             .map_err(|_| DeltaCodecError::Undecryptable)
     }
 

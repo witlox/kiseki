@@ -3786,7 +3786,9 @@ pub async fn run_main(
         // pruning can never outrun the slowest node.
         let mut registry =
             kiseki_composition::HydratorRegistry::new(hyd_compositions, hyd_log, Some(hyd_metrics))
-                .with_codec(Arc::clone(&delta_codec));
+                .with_codec(Arc::clone(&delta_codec))
+                // I-L7: names are sealed on the way into this node's store.
+                .with_name_keys(Arc::clone(&tenant_key_cache) as _);
         // ADR-040 §D6.2 (#370): this node serves its shard bases to peers,
         // and a hydrator that halts on a pruned log pulls one from the
         // shard's other voters over the Raft aux channel, as the watermark

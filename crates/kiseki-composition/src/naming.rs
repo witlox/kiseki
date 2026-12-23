@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use serde::{Deserialize, Serialize};
 
 use crate::sealing::DeltaCodecError;
 
@@ -26,6 +27,11 @@ pub struct SealedName {
     /// The name, sealed under the tenant's key and bound to `token`.
     pub sealed: Vec<u8>,
 }
+
+/// An attribute of one composition (its Content-Type) as the store keeps
+/// it: sealed under the tenant's key and bound to that composition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedAttribute(pub Vec<u8>);
 
 /// One tenant's keys for names and attributes, held for one operation.
 /// Never store one: it is tenant key material under the `I-K15` bound.
@@ -46,12 +52,20 @@ pub trait NameKey: Send + Sync {
     ///
     /// # Errors
     /// Sealing failed.
-    fn seal_attribute(&self, id: CompositionId, value: &str) -> Result<Vec<u8>, DeltaCodecError>;
+    fn seal_attribute(
+        &self,
+        id: CompositionId,
+        value: &str,
+    ) -> Result<SealedAttribute, DeltaCodecError>;
     /// An attribute sealed for `id`.
     ///
     /// # Errors
     /// `Undecryptable` if it was not sealed under this key for `id`.
-    fn open_attribute(&self, id: CompositionId, sealed: &[u8]) -> Result<String, DeltaCodecError>;
+    fn open_attribute(
+        &self,
+        id: CompositionId,
+        sealed: &SealedAttribute,
+    ) -> Result<String, DeltaCodecError>;
     /// Tells one tenant root from another; not secret. The store refuses a
     /// key whose check differs from the one its rows were written under.
     fn check(&self) -> [u8; 32];
@@ -66,3 +80,7 @@ pub trait NameKeySource: Send + Sync {
     /// `KeyUnavailable` may clear; `TenantShredded` will not.
     async fn name_key(&self, tenant: OrgId) -> Result<Arc<dyn NameKey>, DeltaCodecError>;
 }
+
+#[cfg(test)]
+#[path = "../tests/common/name_key.rs"]
+pub(crate) mod testing;

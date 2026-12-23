@@ -30,7 +30,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   # (`composition-meta/*.jnl`), not in the delta log, which is sealed. Kept
   # as the failing test until D26e is decided (escalation
   # 2026-12-17-composition-store-holds-names-in-plaintext).
-  @integration @lemma:I-L7 @deferred-feature
+  @integration @lemma:I-L7
   Scenario: No object name reaches a device unsealed (I-L7)
     When a client S3 PUTs an object whose name carries a marker
     Then after the server stops, no file under its data dir contains the object name

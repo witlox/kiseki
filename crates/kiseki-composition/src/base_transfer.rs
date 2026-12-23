@@ -14,7 +14,8 @@
 //!   install it.
 //!
 //! Records travel as the store's own encoded bytes, so a wrapped object
-//! secret inside a composition stays opaque (ADR-003 Rev 2). The transport
+//! secret inside a composition stays opaque (ADR-003 Rev 2), and names
+//! travel as tokens and sealed bytes (I-L7). The transport
 //! is the Raft aux channel (`kiseki_log::intent_sync::SHARD_BASE_PAGE_TAG`),
 //! which carries these bytes without reading them.
 
@@ -29,8 +30,14 @@ use kiseki_log::intent::PerspectiveSeq;
 use serde::{Deserialize, Serialize};
 
 use crate::composition::CompositionStore;
+use crate::naming::{NameToken, SealedName};
 use crate::persistent::encoding::{decode_composition, encode_composition};
 use crate::persistent::ShardBase;
+
+/// Version of the messages below. 2 = sealed names. A donor refuses a
+/// request of any other version, so no page of another format is ever
+/// decoded.
+pub const TRANSFER_VERSION: u8 = 2;
 
 /// Compositions per page. A page stays far below the aux frame limit.
 pub const PAGE_ROWS: usize = 256;
@@ -47,6 +54,8 @@ pub type BaseFetchFn =
 /// and answers with page 0 and the session for the rest.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PageRequest {
+    /// [`TRANSFER_VERSION`] of the receiver.
+    pub version: u8,
     /// The donor's session, or 0 to start one.
     pub session: u64,
     /// Page index.
@@ -68,6 +77,8 @@ pub enum PageResponse {
         comps: Vec<serde_bytes::ByteBuf>,
         /// The name binding of each record that has one.
         names: Vec<WireName>,
+        /// The key check of each namespace named in the base; on page 0.
+        name_checks: Vec<([u8; 16], [u8; 32])>,
     },
     /// The donor cannot serve this base.
     Refused(String),
@@ -77,7 +88,9 @@ pub enum PageResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireName {
     ns: [u8; 16],
-    name: String,
+    token: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    sealed: Vec<u8>,
     id: [u8; 16],
     seq: Option<(u64, u32, u64)>,
 }
@@ -87,7 +100,8 @@ impl WireName {
         let (ns, name, id, seq) = n;
         Self {
             ns: *ns.0.as_bytes(),
-            name: name.clone(),
+            token: name.token.0,
+            sealed: name.sealed.clone(),
             id: *id.0.as_bytes(),
             seq: seq.map(|s| (s.0.physical_ms, s.0.logical, s.0.node_id.0)),
         }
@@ -96,7 +110,10 @@ impl WireName {
     fn into_base(self) -> crate::persistent::BaseName {
         (
             NamespaceId(uuid::Uuid::from_bytes(self.ns)),
-            self.name,
+            SealedName {
+                token: NameToken(self.token),
+                sealed: self.sealed,
+            },
             CompositionId(uuid::Uuid::from_bytes(self.id)),
             self.seq.map(|(physical_ms, logical, node)| {
                 PerspectiveSeq(HybridLogicalClock {
@@ -112,6 +129,7 @@ impl WireName {
 struct Session {
     created: Instant,
     last_applied: u64,
+    name_checks: Vec<([u8; 16], [u8; 32])>,
     pages: Vec<(Vec<serde_bytes::ByteBuf>, Vec<WireName>)>,
 }
 
@@ -141,6 +159,12 @@ impl BaseExportService {
     }
 
     fn answer(&self, shard_id: ShardId, req: &PageRequest) -> PageResponse {
+        if req.version != TRANSFER_VERSION {
+            return PageResponse::Refused(format!(
+                "shard base transfer version {} is not {TRANSFER_VERSION}",
+                req.version
+            ));
+        }
         let mut sessions = self.sessions.lock();
         sessions.retain(|_, s| s.created.elapsed() < SESSION_TTL);
         let session = if req.session == 0 {
@@ -172,6 +196,11 @@ impl BaseExportService {
             pages: u32::try_from(s.pages.len()).unwrap_or(u32::MAX),
             comps: comps.clone(),
             names: names.clone(),
+            name_checks: if req.page == 0 {
+                s.name_checks.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -210,6 +239,11 @@ impl BaseExportService {
         Ok(Session {
             created: Instant::now(),
             last_applied: base.last_applied.0,
+            name_checks: base
+                .name_checks
+                .iter()
+                .map(|(ns, c)| (*ns.0.as_bytes(), *c))
+                .collect(),
             pages,
         })
     }
@@ -249,10 +283,16 @@ async fn pull_from(shard_id: ShardId, peer: &str, call: &PageCallFn) -> Result<S
         last_applied: SequenceNumber(0),
         compositions: Vec::new(),
         names: Vec::new(),
+        name_checks: Vec::new(),
     };
     let (mut session, mut page, mut pages) = (0u64, 0u32, 1u32);
     while page < pages {
-        let req = postcard::to_stdvec(&PageRequest { session, page }).map_err(|e| e.to_string())?;
+        let req = postcard::to_stdvec(&PageRequest {
+            version: TRANSFER_VERSION,
+            session,
+            page,
+        })
+        .map_err(|e| e.to_string())?;
         let bytes = call(peer.to_owned(), shard_id, req)
             .await
             .map_err(|e| e.to_string())?;
@@ -264,11 +304,16 @@ async fn pull_from(shard_id: ShardId, peer: &str, call: &PageCallFn) -> Result<S
                 pages: n,
                 comps,
                 names,
+                name_checks,
             } => {
                 if page == 0 {
                     session = s;
                     pages = n;
                     base.last_applied = SequenceNumber(last_applied);
+                    base.name_checks = name_checks
+                        .into_iter()
+                        .map(|(ns, c)| (NamespaceId(uuid::Uuid::from_bytes(ns)), c))
+                        .collect();
                 } else if s != session || last_applied != base.last_applied.0 {
                     return Err("the donor's base changed between pages".to_owned());
                 }

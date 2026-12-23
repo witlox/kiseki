@@ -21,6 +21,7 @@ use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::tenancy::DedupPolicy;
 use kiseki_composition::composition::{CompositionOps, CompositionStore, ConditionalCheck};
+use kiseki_composition::naming::{NameKey, NameKeySource as _};
 
 /// Pre-resolved children of the put-phase `HistogramVec` — one
 /// `prometheus::Histogram` per fixed write-path phase label, so the
@@ -286,6 +287,16 @@ fn tenant_key_error(e: kiseki_composition::sealing::DeltaCodecError) -> GatewayE
         _ => GatewayError::ServiceUnavailable(
             "tenant keys are unavailable on this node (GH #332); retry".into(),
         ),
+    }
+}
+
+/// A composition error from an operation on object names (I-L7): a key
+/// that is missing or shredded keeps its own meaning, and is not an answer
+/// about the object.
+fn name_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
+    match e {
+        kiseki_composition::error::CompositionError::Name(k) => tenant_key_error(*k),
+        _ => GatewayError::Upstream(e.to_string()),
     }
 }
 
@@ -1377,6 +1388,26 @@ impl InMemoryGateway {
         upload_id: &str,
         name: Option<&str>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
+        // I-L7: the key first, and proof that it seals this name, so a
+        // missing or wrong one refuses the completion before the upload is
+        // finalized and the client can retry it.
+        let name_key = match (name, self.compositions.multipart_namespace(upload_id)) {
+            (Some(n), Some(ns_id)) => {
+                let owner = self
+                    .compositions
+                    .namespace(ns_id)
+                    .map(|ns| ns.tenant_id)
+                    .ok_or_else(|| GatewayError::NamespaceNotFound(ns_id.0.to_string()))?;
+                let key = self.tenant_name_key(owner).await?;
+                self.compositions
+                    .seal_name(ns_id, n, key.as_ref())
+                    .map_err(|e| name_error(&e))?;
+                Some(key)
+            }
+            // An unknown upload is `finalize_multipart`'s to report.
+            _ => None,
+        };
+
         // Phase 1: lock store, finalize, gather everything we need
         // for the Raft emit + name bind, drop the lock before any
         // await on Raft consensus (ADR-032).
@@ -1415,12 +1446,12 @@ impl InMemoryGateway {
             // Bind the URL key locally so the leader resolves
             // GET-by-key immediately; followers get the same binding
             // via the Raft delta's `name` field.
-            if let Some(n) = name {
+            if let (Some(n), Some(key)) = (name, name_key.as_ref()) {
                 comps
-                    .bind_name(comp.namespace_id, n.to_owned(), comp_id)
+                    .bind_name(comp.namespace_id, n, comp_id, key.as_ref())
                     .map_err(|e| {
                         tracing::warn!(error = %e, "complete_multipart: local bind_name failed");
-                        GatewayError::Upstream(e.to_string())
+                        name_error(&e)
                     })?;
             }
             let log = comps.log();
@@ -1668,6 +1699,37 @@ impl InMemoryGateway {
             dedup_key,
             scope_key,
         })
+    }
+
+    /// The key the names in `namespace` are sealed under (I-L7): its
+    /// owner's. `None` if that owner is not `tenant`, decided before any
+    /// key is fetched (I-T1).
+    async fn name_key(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        namespace: kiseki_common::ids::NamespaceId,
+    ) -> Result<Option<Arc<dyn NameKey>>, GatewayError> {
+        if self
+            .compositions
+            .namespace(namespace)
+            .is_some_and(|ns| !same_tenant(ns.tenant_id, tenant))
+        {
+            tracing::warn!("gateway: refusing names of another tenant's namespace");
+            return Ok(None);
+        }
+        self.tenant_name_key(tenant).await.map(Some)
+    }
+
+    async fn tenant_name_key(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Result<Arc<dyn NameKey>, GatewayError> {
+        let cache = self.tenant_keys.as_ref().ok_or_else(|| {
+            GatewayError::ServiceUnavailable(
+                "this gateway has no tenant key source (GH #332)".into(),
+            )
+        })?;
+        cache.name_key(tenant).await.map_err(tenant_key_error)
     }
 
     /// Derive `piece`'s chunk id, secret and wrapped secret (ADR-003 Rev 2).
@@ -2571,7 +2633,17 @@ impl GatewayOps for InMemoryGateway {
         // range read thrash: 16 chunks × 12 misses/read × 64 MiB ≈
         // 786 GiB of AES-GCM for one 1 GiB sequential `dd`. The
         // window-only loop fixes that.
-        let content_type = comp.content_type.clone();
+        //
+        // I-L7: the attribute is opened only for a caller that returns it.
+        let content_type = match (&comp.content_type, req.surface) {
+            (Some(sealed), crate::ops::ReadSurface::Object) => Some(
+                self.tenant_name_key(comp.tenant_id)
+                    .await?
+                    .open_attribute(comp.id, sealed)
+                    .map_err(tenant_key_error)?,
+            ),
+            _ => None,
+        };
         let comp_size = usize::try_from(comp.size).unwrap_or(usize::MAX);
 
         // Resolve [start, end) against `comp.size` rather than against
@@ -2838,11 +2910,16 @@ impl GatewayOps for InMemoryGateway {
         content_type: Option<String>,
     ) -> Result<(), GatewayError> {
         let comps = self.compositions.as_ref();
+        let owner = comps
+            .get(composition_id)
+            .map_err(|e| GatewayError::Upstream(e.to_string()))?
+            .tenant_id;
+        let key = self.tenant_name_key(owner).await?;
         comps
-            .set_content_type(composition_id, content_type)
+            .set_content_type(composition_id, content_type.as_deref(), key.as_ref())
             .map_err(|e| {
                 tracing::warn!(error = %e, "gateway set_object_content_type: failed");
-                GatewayError::Upstream(e.to_string())
+                name_error(&e)
             })
     }
 
@@ -3130,12 +3207,12 @@ impl GatewayOps for InMemoryGateway {
         Ok(())
     }
 
+    // I-L7: no object name in a span; spans reach the node's logs.
     #[tracing::instrument(
-        skip(self),
+        skip(self, name),
         fields(
             tenant_id = %tenant_id.0,
             namespace_id = %namespace_id.0,
-            name,
             composition_id = %composition_id.0,
         ),
     )]
@@ -3162,17 +3239,20 @@ impl GatewayOps for InMemoryGateway {
                 return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
             }
         }
+        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+            return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+        };
         comps
-            .bind_name(namespace_id, name.to_owned(), composition_id)
+            .bind_name(namespace_id, name, composition_id, key.as_ref())
             .map_err(|e| {
                 tracing::warn!(error = %e, "gateway bind_object_name: bind_name failed");
-                GatewayError::Upstream(e.to_string())
+                name_error(&e)
             })?;
         tracing::debug!("gateway bind_object_name: bound");
         Ok(())
     }
 
-    #[tracing::instrument(skip(self), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0, name))]
+    #[tracing::instrument(skip(self, name), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
     async fn lookup_object_by_name(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
@@ -3183,10 +3263,15 @@ impl GatewayOps for InMemoryGateway {
         // bound too, so the name lookup meets the object read floor.
         let confirmed = self.await_object_read_floor(namespace_id).await?;
         let comps = self.compositions.as_ref();
-        let id = comps.lookup_by_name(namespace_id, name).map_err(|e| {
-            tracing::warn!(error = %e, "gateway lookup_object_by_name: lookup_by_name failed");
-            GatewayError::Upstream(e.to_string())
-        })?;
+        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+            return Ok(None);
+        };
+        let id = comps
+            .lookup_by_name(namespace_id, name, key.as_ref())
+            .map_err(|e| {
+                tracing::warn!(error = %e, "gateway lookup_object_by_name: lookup_by_name failed");
+                name_error(&e)
+            })?;
         if id.is_some() && !confirmed {
             return Err(unconfirmed_namespace(namespace_id));
         }
@@ -3225,7 +3310,7 @@ impl GatewayOps for InMemoryGateway {
             .lookup_object_by_name(tenant_id, namespace_id, name)
             .await?
         else {
-            tracing::debug!(name = %name, "gateway delete_by_name: name not bound");
+            tracing::debug!("gateway delete_by_name: name not bound");
             return Ok(false);
         };
         self.delete(tenant_id, namespace_id, comp_id).await?;
@@ -3237,7 +3322,7 @@ impl GatewayOps for InMemoryGateway {
 
     async fn unbind_object_name(
         &self,
-        _tenant_id: kiseki_common::ids::OrgId,
+        tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<bool, GatewayError> {
@@ -3248,10 +3333,15 @@ impl GatewayOps for InMemoryGateway {
         // node cluster a rename's name change is leader-local until a
         // dedicated rename delta lands (tracked follow-up).
         let comps = self.compositions.as_ref();
-        comps.unbind_name(namespace_id, name).map_err(|e| {
-            tracing::warn!(error = %e, "gateway unbind_object_name: unbind_name failed");
-            GatewayError::Upstream(e.to_string())
-        })
+        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+            return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+        };
+        comps
+            .unbind_name(namespace_id, name, key.as_ref())
+            .map_err(|e| {
+                tracing::warn!(error = %e, "gateway unbind_object_name: unbind_name failed");
+                name_error(&e)
+            })
     }
 
     #[tracing::instrument(skip(self, prefix), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
@@ -3264,10 +3354,15 @@ impl GatewayOps for InMemoryGateway {
         // I-CS2: a listing reports absence too; it meets the object floor.
         let confirmed = self.await_object_read_floor(namespace_id).await?;
         let comps = self.compositions.as_ref();
-        let pairs = comps.list_names(namespace_id, prefix).map_err(|e| {
-            tracing::warn!(error = %e, "gateway list_named: list_names failed");
-            GatewayError::Upstream(e.to_string())
-        })?;
+        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+            return Ok(Vec::new());
+        };
+        let pairs = comps
+            .list_names(namespace_id, prefix, key.as_ref())
+            .map_err(|e| {
+                tracing::warn!(error = %e, "gateway list_named: list_names failed");
+                name_error(&e)
+            })?;
         if !pairs.is_empty() && !confirmed {
             return Err(unconfirmed_namespace(namespace_id));
         }
@@ -3616,6 +3711,12 @@ impl InMemoryGateway {
         // tenant keys, no write either.
         let master_key = self.master_key()?;
         let chunk_keys = self.chunk_keys(req.tenant_id).await?;
+        // I-L7: and no name key, no write, before any chunk is stored. The
+        // namespace's owner is `req.tenant_id` (checked above).
+        let named = match (req.name.as_deref(), req.comp_id_override) {
+            (Some(name), None) => Some((name, self.tenant_name_key(req.tenant_id).await?)),
+            _ => None,
+        };
         // Each piece's secret wrapped under the tenant KEK, parallel to
         // `landed`; it rides on the chunk reference (ADR-003 Rev 2).
         let mut wrapped_secrets: Vec<Vec<u8>> = Vec::with_capacity(pieces_len);
@@ -3939,7 +4040,7 @@ impl InMemoryGateway {
             // possible `?` propagation includes the map_err cost.
             let comp_res = {
                 kiseki_tracing::hot_timer_guard!(_ht_comp = "gw.comp_create");
-                match (req.name.as_deref(), req.comp_id_override) {
+                match (&named, req.comp_id_override) {
                     // Cross-protocol comp-id pin (Group V #1). The NFS
                     // flush-on-COMMIT path supplies the placeholder UUID it
                     // returned to the client at CREATE time so the resulting
@@ -3957,7 +4058,7 @@ impl InMemoryGateway {
                             final_bytes_written,
                         )
                         .map(|()| target_id),
-                    (Some(name), None) => {
+                    (Some((name, name_key)), None) => {
                         let check_owner = req
                             .conditional
                             .as_ref()
@@ -3970,19 +4071,21 @@ impl InMemoryGateway {
                             // materialization rides the hydrator.
                             comps.create_with_name_volatile(
                                 req.namespace_id,
-                                name.to_owned(),
+                                name,
                                 check_ref,
                                 chunk_ids.clone(),
                                 final_bytes_written,
                                 pre_minted_seq,
+                                name_key.as_ref(),
                             )
                         } else {
                             comps.create_with_name(
                                 req.namespace_id,
-                                name.to_owned(),
+                                name,
                                 check_ref,
                                 chunk_ids.clone(),
                                 final_bytes_written,
+                                name_key.as_ref(),
                             )
                         }
                     }
@@ -4017,7 +4120,7 @@ impl InMemoryGateway {
                 {
                     GatewayError::PreconditionFailed(reason)
                 } else {
-                    GatewayError::Upstream(e.to_string())
+                    name_error(&e)
                 }
             })?;
             // The four params for the Raft delta are knowable without

@@ -48,6 +48,7 @@ use crate::composition::{
     decode_composition_update_payload, Composition, CompositionStore, INLINE_DATA_THRESHOLD,
 };
 use crate::metrics::{skip_reason, CompositionMetrics};
+use crate::naming::{NameKeySource, SealedName};
 use crate::persistent::{HydrationBatch, NameOp};
 use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
@@ -130,7 +131,7 @@ impl Staging {
     fn bind_name(
         &mut self,
         ns: NamespaceId,
-        name: String,
+        name: SealedName,
         id: CompositionId,
         perspective_seq: Option<PerspectiveSeq>,
     ) {
@@ -227,6 +228,9 @@ pub struct CompositionHydrator {
     /// codec, production runs without one (owner decision 2026-12-16:
     /// phases 3 to 5 land as one unit).
     codec: Option<Arc<dyn DeltaPayloadCodec>>,
+    /// Seals the names Create deltas carry (I-L7). `None` cannot store a
+    /// name, so a delta that has one waits.
+    names: Option<Arc<dyn NameKeySource>>,
     /// ADR-040 §D6.2: pulls the shard base when the hydrator halts on a
     /// pruned log. `None` keeps the pre-§D6.2 behaviour (halt until an
     /// operator rebuilds).
@@ -266,6 +270,7 @@ impl CompositionHydrator {
             batch_window: read_hydrator_batch(),
             metrics: None,
             codec: None,
+            names: None,
             base_fetch: None,
             last_base_pull: None,
         }
@@ -359,6 +364,99 @@ impl CompositionHydrator {
     pub fn with_codec(mut self, codec: Arc<dyn DeltaPayloadCodec>) -> Self {
         self.codec = Some(codec);
         self
+    }
+
+    /// Seal hydrated names with keys from `names` (I-L7).
+    #[must_use]
+    pub fn with_name_keys(mut self, names: Arc<dyn NameKeySource>) -> Self {
+        self.names = Some(names);
+        self
+    }
+
+    /// Decode a Create delta and seal the name it carries for the tenant
+    /// that owns the namespace, as the gateway does on lookup.
+    async fn open_create(
+        &self,
+        store: &CompositionStore,
+        staging: &Staging,
+        delta: &Delta,
+    ) -> Result<CreateRow, DeltaOutcome> {
+        // ADR-047 hot-path timer (hydrator.decode_payload) — per-delta
+        // create-payload decode (postcard). Per the escalation this is
+        // a candidate for the unattributed hydrator-apply cost on
+        // followers.
+        let decoded = kiseki_tracing::hot_span!("hydrator.decode_payload", {
+            decode_composition_create_payload(&delta.payload.ciphertext)
+        });
+        let Some((id, namespace_id, size, name, chunk_plaintext_lens, perspective_seq)) = decoded
+        else {
+            return Err(DeltaOutcome::PermanentSkip {
+                reason: "create_payload_decode",
+            });
+        };
+        // First in this batch's staged namespaces (ADR-040 Phase 18: a
+        // NamespaceCreate delta may immediately precede the Create in the
+        // same poll), then in the registered ones.
+        let namespace = staging
+            .namespace_inserts
+            .iter()
+            .find(|n| n.id == namespace_id)
+            .map(|n| (n.tenant_id, n.shard_id))
+            .or_else(|| {
+                store
+                    .namespace(namespace_id)
+                    .map(|n| (n.tenant_id, n.shard_id))
+            });
+        let name = match name {
+            None => None,
+            Some(name) => {
+                // The row's own tenant if the namespace is not registered.
+                let Some(tenant) = namespace
+                    .map(|n| n.0)
+                    .or_else(|| staging.view(store, id).map(|c| c.tenant_id))
+                else {
+                    return Err(DeltaOutcome::TransientSkip {
+                        reason: "namespace_not_registered",
+                    });
+                };
+                let unavailable = DeltaOutcome::TransientSkip {
+                    reason: skip_reason::TENANT_KEY_UNAVAILABLE,
+                };
+                let Some(names) = self.names.as_ref() else {
+                    return Err(unavailable);
+                };
+                let key = match names.name_key(tenant).await {
+                    Ok(key) => key,
+                    Err(DeltaCodecError::TenantShredded) => {
+                        return Err(DeltaOutcome::PermanentSkip {
+                            reason: skip_reason::TENANT_SHREDDED,
+                        })
+                    }
+                    Err(_) => return Err(unavailable),
+                };
+                match store.seal_name(namespace_id, &name, key.as_ref()) {
+                    Ok(name) => Some(name),
+                    Err(e) => {
+                        tracing::warn!(
+                            shard = %self.shard_id.0,
+                            comp_id = %id.0,
+                            error = %e,
+                            "composition hydrator: cannot seal a name; will retry",
+                        );
+                        return Err(unavailable);
+                    }
+                }
+            }
+        };
+        Ok(CreateRow {
+            id,
+            namespace_id,
+            namespace,
+            size,
+            name,
+            chunk_plaintext_lens,
+            perspective_seq,
+        })
     }
 
     /// Open `delta`'s payload when the hydrator will decode it. `Ok(None)`:
@@ -545,7 +643,12 @@ impl CompositionHydrator {
                 Ok(opened) => {
                     let delta = opened.as_ref().unwrap_or(delta);
                     match delta.header.operation {
-                        OperationType::Create => stage_create(store, &mut staging, delta),
+                        OperationType::Create => {
+                            match self.open_create(store, &staging, delta).await {
+                                Ok(row) => stage_create(store, &mut staging, delta, row),
+                                Err(skip) => skip,
+                            }
+                        }
                         OperationType::Update => stage_update(store, &mut staging, delta),
                         OperationType::Delete => stage_delete(&mut staging, delta),
                         OperationType::NamespaceCreate => {
@@ -806,24 +909,33 @@ impl CompositionHydrator {
 // the appropriate batch vec, and return the outcome.
 // ---------------------------------------------------------------------------
 
+/// A decoded Create delta, its name already sealed.
+struct CreateRow {
+    id: CompositionId,
+    namespace_id: NamespaceId,
+    /// The namespace's owner and shard, if it is known here.
+    namespace: Option<(kiseki_common::ids::OrgId, ShardId)>,
+    size: u64,
+    name: Option<SealedName>,
+    chunk_plaintext_lens: Option<Vec<u32>>,
+    perspective_seq: Option<PerspectiveSeq>,
+}
+
 fn stage_create(
     store: &CompositionStore,
     staging: &mut Staging,
     delta: &kiseki_log::delta::Delta,
+    row: CreateRow,
 ) -> DeltaOutcome {
-    // ADR-047 hot-path timer (hydrator.decode_payload) — per-delta
-    // create-payload decode (postcard). Per the escalation this is
-    // a candidate for the unattributed hydrator-apply cost on
-    // followers.
-    let decoded = kiseki_tracing::hot_span!("hydrator.decode_payload", {
-        decode_composition_create_payload(&delta.payload.ciphertext)
-    });
-    let Some((comp_id, namespace_id, size, name, chunk_plaintext_lens, perspective_seq)) = decoded
-    else {
-        return DeltaOutcome::PermanentSkip {
-            reason: "create_payload_decode",
-        };
-    };
+    let CreateRow {
+        id: comp_id,
+        namespace_id,
+        namespace,
+        size,
+        name,
+        chunk_plaintext_lens,
+        perspective_seq,
+    } = row;
     // Idempotent: if the comp is already visible (durable or in-batch
     // from a previous create in the same poll), nothing to do — but
     // still re-bind the name so a follower that re-applies a Create
@@ -842,24 +954,11 @@ fn stage_create(
         }
         return DeltaOutcome::Applied;
     }
-    // Look up the namespace — first in this batch's staged
-    // namespace_inserts (ADR-040 Phase 18: a NamespaceCreate delta
-    // may immediately precede the Create delta in the same poll),
-    // then in the durable in-memory store. If neither has it, fall
-    // back to the transient skip — the producer side either hasn't
-    // emitted the NamespaceCreate yet (rolling upgrade), or there's
-    // a delta-ordering bug. Either way the next poll will retry; past
-    // the retry budget the hydrator alarms as stalled and keeps
-    // retrying (I-CP6, G35c).
-    let (tenant_id_for_comp, shard_id_for_comp) = if let Some(ns) = staging
-        .namespace_inserts
-        .iter()
-        .find(|n| n.id == namespace_id)
-    {
-        (ns.tenant_id, ns.shard_id)
-    } else if let Some(ns) = store.namespace(namespace_id) {
-        (ns.tenant_id, ns.shard_id)
-    } else {
+    // Without the namespace, skip and retry: the producer side either
+    // hasn't emitted the NamespaceCreate yet (rolling upgrade), or there's
+    // a delta-ordering bug. Past the retry budget the hydrator alarms as
+    // stalled and keeps retrying (I-CP6, G35c).
+    let Some((tenant_id_for_comp, shard_id_for_comp)) = namespace else {
         return DeltaOutcome::TransientSkip {
             reason: "namespace_not_registered",
         };
@@ -1043,6 +1142,19 @@ fn stage_namespace_create(staging: &mut Staging, delta: &kiseki_log::delta::Delt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::naming::testing::{key, source};
+
+    /// The Content-Type of `id`, opened.
+    fn content_type(store: &CompositionStore, id: CompositionId) -> Option<String> {
+        opened(&store.get(id).unwrap())
+    }
+
+    /// The Content-Type of `comp`, opened.
+    fn opened(comp: &Composition) -> Option<String> {
+        use crate::naming::NameKey as _;
+        let sealed = comp.content_type.as_ref()?;
+        Some(key().open_attribute(comp.id, sealed).unwrap())
+    }
     use crate::composition::{
         encode_composition_create_payload, encode_composition_delete_payload,
         encode_composition_update_payload, CompositionOps, CompositionStore,
@@ -1180,7 +1292,8 @@ mod tests {
             .await;
         }
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         let started = std::time::Instant::now();
         let mut applied_total: u64 = 0;
         let deadline = started + std::time::Duration::from_secs(5);
@@ -1237,6 +1350,7 @@ mod tests {
             Arc::new(log),
             None,
         )
+        .with_name_keys(source())
         .with_poll_interval(std::time::Duration::from_secs(4))
         .with_batch_window(1_000);
         let started = std::time::Instant::now();
@@ -1318,8 +1432,9 @@ mod tests {
         // with_batch_window, NOT std::env::set_var: env mutation races
         // sibling test threads under plain `cargo test` (the Coverage
         // llvm-cov lane), which is exactly how this test failed there.
-        let mut hydrator =
-            CompositionHydrator::new(Arc::clone(&store), shard_id).with_batch_window(WINDOW);
+        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id)
+            .with_name_keys(source())
+            .with_batch_window(WINDOW);
 
         for (expected, batch) in [(2_000u64, 2_000u64), (4_000, 2_000), (5_000, 1_000)] {
             let applied = hydrator.poll(&log).await;
@@ -1413,7 +1528,8 @@ mod tests {
                 .await;
             }
 
-            let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
             std::env::remove_var("KISEKI_HYDRATOR_BATCH");
             let started = std::time::Instant::now();
             let mut polls = 0u64;
@@ -1467,7 +1583,8 @@ mod tests {
         shard_id: ShardId,
         n: u64,
     ) -> std::time::Duration {
-        let mut hydrator = CompositionHydrator::new(Arc::clone(store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(store), shard_id).with_name_keys(source());
         let started = std::time::Instant::now();
         let mut applied = 0u64;
         let mut polls = 0u64;
@@ -1609,7 +1726,8 @@ mod tests {
         )
         .await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 1);
 
         let s = store.as_ref();
@@ -1631,7 +1749,8 @@ mod tests {
         let payload = enc_create(comp_id, ns_id, 42);
         append_create(&log, shard_id, payload, vec![]).await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 1);
         assert_eq!(hydrator.poll(&log).await, 0);
         assert_eq!(hydrator.poll(&log).await, 0);
@@ -1648,7 +1767,8 @@ mod tests {
         // the loop doesn't get stuck.
         append_create(&log, shard_id, vec![0u8; 5], vec![]).await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 0);
         assert_eq!(hydrator.last_applied().0, 1);
     }
@@ -1685,7 +1805,8 @@ mod tests {
         )
         .await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 2);
 
         let s = store.as_ref();
@@ -1718,7 +1839,8 @@ mod tests {
         )
         .await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 2);
 
         let s = store.as_ref();
@@ -1730,7 +1852,8 @@ mod tests {
         // `last_applied_seq` is now 2; h2 polls from 3 and finds nothing.
         // (`s` was a shared borrow of the store; the prior `drop(&s)`
         // was a no-op caught by `clippy::dropping_references`.)
-        let mut h2 = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut h2 =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(h2.poll(&log).await, 0);
     }
 
@@ -1756,6 +1879,7 @@ mod tests {
             crate::metrics::CompositionMetrics::register(&prometheus::Registry::new()).unwrap(),
         );
         let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id)
+            .with_name_keys(source())
             .with_metrics(Arc::clone(&metrics));
         // Past the budget (3) and beyond: never advances, keeps counting.
         for expected in 1..=5 {
@@ -1995,7 +2119,8 @@ mod tests {
         {
             let store = open();
             let deltas = vec![ns_delta(1, false), create(2), ns_delta(3, true)];
-            let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+            let mut h =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
             assert_eq!(h.poll(&shard_log(deltas, 1, 3)).await, 3);
         }
 
@@ -2003,7 +2128,7 @@ mod tests {
         assert_eq!(store.namespace(ns(true).id), None, "not without asking");
         assert_eq!(store.restore_namespaces().unwrap(), 1);
         assert_eq!(store.namespace(ns(true).id), Some(ns(true)));
-        let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
         h.poll(&shard_log(vec![create(4)], 1, 4)).await;
         assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(4));
     }
@@ -2032,7 +2157,7 @@ mod tests {
             build_delta_at_seq(2, enc_create(id(2), ns.id, 1)),
             delete,
         ];
-        let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
         assert_eq!(h.poll(&shard_log(deltas, 1, 3)).await, 3);
 
         let base = store
@@ -2088,7 +2213,8 @@ mod tests {
 
         {
             let store = open(dir.path());
-            let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+            let mut h =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
             let first = vec![
                 ns_delta.clone(),
                 build_delta_at_seq(
@@ -2105,7 +2231,7 @@ mod tests {
 
         // Restart: same storage, namespaces rebuilt from the defaults only.
         let store = open(dir.path());
-        let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
         let after = vec![
             ns_delta,
             build_delta_at_seq(
@@ -2183,24 +2309,39 @@ mod tests {
         ) -> Result<bool, crate::persistent::PersistentStoreError> {
             self.inner.remove(id)
         }
+        fn name_check(
+            &self,
+            ns: NamespaceId,
+        ) -> Result<Option<[u8; 32]>, crate::persistent::PersistentStoreError> {
+            self.inner.name_check(ns)
+        }
+        fn name_check_record(
+            &self,
+            ns: NamespaceId,
+            check: [u8; 32],
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.name_check_record(ns, check)
+        }
         fn name_lookup(
             &self,
             ns: NamespaceId,
-            name: &str,
+            name: &crate::naming::NameToken,
         ) -> Result<Option<CompositionId>, crate::persistent::PersistentStoreError> {
             self.inner.name_lookup(ns, name)
         }
         fn name_for(
             &self,
             id: CompositionId,
-        ) -> Result<Option<(NamespaceId, String)>, crate::persistent::PersistentStoreError>
-        {
+        ) -> Result<
+            Option<(NamespaceId, crate::naming::SealedName)>,
+            crate::persistent::PersistentStoreError,
+        > {
             self.inner.name_for(id)
         }
         fn name_insert(
             &self,
             ns: NamespaceId,
-            name: String,
+            name: crate::naming::SealedName,
             id: CompositionId,
         ) -> Result<(), crate::persistent::PersistentStoreError> {
             self.inner.name_insert(ns, name, id)
@@ -2208,14 +2349,14 @@ mod tests {
         fn name_seq_lookup(
             &self,
             ns: NamespaceId,
-            name: &str,
+            name: &crate::naming::NameToken,
         ) -> Result<Option<PerspectiveSeq>, crate::persistent::PersistentStoreError> {
             self.inner.name_seq_lookup(ns, name)
         }
         fn name_seq_record(
             &self,
             ns: NamespaceId,
-            name: String,
+            name: crate::naming::NameToken,
             seq: Option<PerspectiveSeq>,
         ) -> Result<(), crate::persistent::PersistentStoreError> {
             self.inner.name_seq_record(ns, name, seq)
@@ -2223,16 +2364,18 @@ mod tests {
         fn name_remove(
             &self,
             ns: NamespaceId,
-            name: &str,
+            name: &crate::naming::NameToken,
         ) -> Result<bool, crate::persistent::PersistentStoreError> {
             self.inner.name_remove(ns, name)
         }
         fn name_list(
             &self,
             ns: NamespaceId,
-            prefix: Option<&str>,
-        ) -> Result<Vec<(String, CompositionId)>, crate::persistent::PersistentStoreError> {
-            self.inner.name_list(ns, prefix)
+        ) -> Result<
+            Vec<(crate::naming::SealedName, CompositionId)>,
+            crate::persistent::PersistentStoreError,
+        > {
+            self.inner.name_list(ns)
         }
         fn last_applied_seq(
             &self,
@@ -2301,7 +2444,8 @@ mod tests {
             shard_id: shard,
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
         };
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
 
         assert_eq!(hydrator.poll(&log).await, 0, "a gap applies nothing");
         assert!(
@@ -2345,7 +2489,8 @@ mod tests {
         };
 
         let mut hydrator =
-            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)));
+            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+                .with_name_keys(source());
         assert!(!hydrator.halted(), "fresh hydrator must not be halted");
 
         let applied = hydrator.poll(&log).await;
@@ -2396,6 +2541,7 @@ mod tests {
         });
 
         let report = crate::hydrator_registry::HydratorRegistry::new(Arc::clone(&store), log, None)
+            .with_name_keys(source())
             .rebuild_blocking(&[shard_id])
             .await;
 
@@ -2442,7 +2588,8 @@ mod tests {
         };
 
         let mut hydrator =
-            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)));
+            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+                .with_name_keys(source());
         let applied = hydrator.poll(&log).await;
         assert_eq!(applied, 0);
         assert!(
@@ -2475,7 +2622,8 @@ mod tests {
         };
 
         let mut hydrator =
-            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)));
+            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+                .with_name_keys(source());
         let applied = hydrator.poll(&log).await;
         assert_eq!(applied, 0);
         assert!(
@@ -2504,7 +2652,8 @@ mod tests {
             shard_id: shard_a,
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
         };
-        let mut hydrator_a = CompositionHydrator::new(Arc::clone(&store), shard_a);
+        let mut hydrator_a =
+            CompositionHydrator::new(Arc::clone(&store), shard_a).with_name_keys(source());
         hydrator_a.poll(&log_a).await;
         assert!(hydrator_a.halted(), "precondition: shard_a halted");
         assert!(
@@ -2521,7 +2670,8 @@ mod tests {
 
         // And a fresh hydrator for shard_b must observe halted=false
         // at boot.
-        let hydrator_b = CompositionHydrator::new(Arc::clone(&store), shard_b);
+        let hydrator_b =
+            CompositionHydrator::new(Arc::clone(&store), shard_b).with_name_keys(source());
         assert!(
             !hydrator_b.halted(),
             "fresh hydrator on unrelated shard_b MUST boot un-halted (I-CP5b)",
@@ -2560,7 +2710,8 @@ mod tests {
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
         };
         let mut hydrator =
-            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)));
+            CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+                .with_name_keys(source());
         let applied = hydrator.poll(&log).await;
         assert_eq!(applied, 0);
         assert!(!hydrator.halted(), "caught-up steady state must not halt");
@@ -2599,7 +2750,8 @@ mod tests {
         )
         .await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         hydrator.poll(&log).await;
         let v = store.get(comp_id).unwrap().version;
         assert_eq!(v, 2, "version should bump exactly once for two ops");
@@ -2624,7 +2776,7 @@ mod tests {
         // Ingress-side volatile create (what the gateway's async path
         // does at ack time).
         let comp_id = store
-            .create_with_name_volatile(ns_id, "obj".to_owned(), None, vec![], 64, Some(seq))
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 64, Some(seq), &key())
             .unwrap();
         assert_eq!(store.pending_len(), 1);
         // The hydrator's raw-storage view must NOT see the row (the
@@ -2638,7 +2790,8 @@ mod tests {
             encode_composition_create_payload(comp_id, ns_id, 64, Some("obj"), &[], Some(seq));
         append_create(&log, shard_id, payload, vec![]).await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 1);
 
         // Durable row materialized through raw storage...
@@ -2656,7 +2809,10 @@ mod tests {
         );
         // Reads keep resolving (now from storage).
         assert_eq!(store.get(comp_id).unwrap().size, 64);
-        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), Some(comp_id));
+        assert_eq!(
+            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
+            Some(comp_id)
+        );
     }
 
     /// A key deleted and written again must resolve to the new object on a
@@ -2668,7 +2824,8 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
         let named = |c| encode_composition_create_payload(c, ns_id, 1, Some("obj"), &[], None);
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
 
         append_create(&log, shard_id, named(id(11)), vec![]).await;
         assert_eq!(hydrator.poll(&log).await, 1);
@@ -2677,7 +2834,10 @@ mod tests {
         append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
         append_create(&log, shard_id, named(id(12)), vec![]).await;
         assert_eq!(hydrator.poll(&log).await, 2);
-        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), Some(id(12)));
+        assert_eq!(
+            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
+            Some(id(12))
+        );
 
         // Written and deleted within one poll: nothing is left behind.
         let delete = encode_composition_delete_payload(id(12));
@@ -2686,7 +2846,7 @@ mod tests {
         let delete = encode_composition_delete_payload(id(13));
         append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
         assert_eq!(hydrator.poll(&log).await, 3);
-        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), None);
+        assert_eq!(store.lookup_by_name(ns_id, "obj", &key()).unwrap(), None);
 
         // The delete cleared the first write's sequence, so an older one
         // that lands after it is bound: log order decides.
@@ -2703,7 +2863,10 @@ mod tests {
         append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
         append_create(&log, shard_id, named_at(id(15), 5), vec![]).await;
         assert_eq!(hydrator.poll(&log).await, 3);
-        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), Some(id(15)));
+        assert_eq!(
+            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
+            Some(id(15))
+        );
     }
 
     /// P4 (#226) — LWW across the drain: applying the OLDER comp's
@@ -2725,18 +2888,22 @@ mod tests {
         };
 
         let older = store
-            .create_with_name_volatile(ns_id, "obj".to_owned(), None, vec![], 1, Some(seq_at(1)))
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 1, Some(seq_at(1)), &key())
             .unwrap();
         let newer = store
-            .create_with_name_volatile(ns_id, "obj".to_owned(), None, vec![], 2, Some(seq_at(2)))
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 2, Some(seq_at(2)), &key())
             .unwrap();
-        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), Some(newer));
+        assert_eq!(
+            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
+            Some(newer)
+        );
 
         // Apply ONLY the older comp's Create delta.
         let payload =
             encode_composition_create_payload(older, ns_id, 1, Some("obj"), &[], Some(seq_at(1)));
         append_create(&log, shard_id, payload, vec![]).await;
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 1);
 
         // Older is durable; newer still pending — and its bind must
@@ -2746,7 +2913,7 @@ mod tests {
             .is_some());
         assert_eq!(store.pending_len(), 1);
         assert_eq!(
-            store.lookup_by_name(ns_id, "obj").unwrap(),
+            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
             Some(newer),
             "drain of the older comp dropped the newer pending bind",
         );
@@ -2759,7 +2926,7 @@ mod tests {
 
         assert_eq!(store.pending_len(), 0);
         assert_eq!(
-            store.lookup_by_name(ns_id, "obj").unwrap(),
+            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
             Some(newer),
             "durable name index must converge on the newer comp (seq LWW)",
         );
@@ -2789,10 +2956,10 @@ mod tests {
         // Ingress: volatile create at ack, then the post-ack
         // Content-Type set (the s3.rs put_object shape).
         let comp_id = store
-            .create_with_name_volatile(ns_id, "obj".to_owned(), None, vec![], 64, Some(seq))
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 64, Some(seq), &key())
             .unwrap();
         store
-            .set_content_type(comp_id, Some("application/json".to_owned()))
+            .set_content_type(comp_id, Some("application/json"), &key())
             .unwrap();
 
         // The Create delta the async committer incorporates — it does
@@ -2801,7 +2968,8 @@ mod tests {
             encode_composition_create_payload(comp_id, ns_id, 64, Some("obj"), &[], Some(seq));
         append_create(&log, shard_id, payload, vec![]).await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
         assert_eq!(hydrator.poll(&log).await, 1);
 
         // Overlay drained...
@@ -2812,13 +2980,13 @@ mod tests {
             .with_storage_locked(|s| s.get(comp_id).unwrap())
             .expect("durable row materialized");
         assert_eq!(
-            durable.content_type.as_deref(),
+            opened(&durable).as_deref(),
             Some("application/json"),
             "Content-Type set within the hydration lag reverted to None at drain",
         );
         // Read path agrees post-drain.
         assert_eq!(
-            store.get(comp_id).unwrap().content_type.as_deref(),
+            content_type(&store, comp_id).as_deref(),
             Some("application/json"),
         );
     }
@@ -2849,7 +3017,8 @@ mod tests {
             .collect();
         let donor = fresh_store_with_default_ns();
         let log = shard_log(deltas, 1, 9);
-        let mut h = CompositionHydrator::new(Arc::clone(&donor), ShardId(uuid::Uuid::from_u128(1)));
+        let mut h = CompositionHydrator::new(Arc::clone(&donor), ShardId(uuid::Uuid::from_u128(1)))
+            .with_name_keys(source());
         while h.poll(&log).await > 0 {}
         assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(9));
         (donor, ids)
@@ -2885,6 +3054,7 @@ mod tests {
             10,
         );
         let mut h = CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+            .with_name_keys(source())
             .with_base_fetch(in_process_fetch(donor));
 
         assert_eq!(h.poll(&log).await, 0);
@@ -2920,6 +3090,7 @@ mod tests {
             12,
         );
         let mut h = CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+            .with_name_keys(source())
             .with_base_fetch(in_process_fetch(donor));
         h.poll(&log).await;
         assert!(h.halted());
@@ -2962,7 +3133,7 @@ mod tests {
             .collect();
         let donor = fresh_store_with_default_ns();
         let shard = ShardId(uuid::Uuid::from_u128(1));
-        let mut h = CompositionHydrator::new(Arc::clone(&donor), shard);
+        let mut h = CompositionHydrator::new(Arc::clone(&donor), shard).with_name_keys(source());
         let log = shard_log(deltas, 1, n as u64);
         while h.poll(&log).await > 0 {}
         let base = (in_process_fetch(donor))(shard).await.unwrap();

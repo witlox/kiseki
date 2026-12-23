@@ -19,6 +19,11 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 8** (2026-12-23, #340, owner decision D26e of 2026-12-18): §D1.1.
+  No object name and no content type is stored in clear. Record version 2
+  and store layout 3; an older store is refused at open. §D8's upgrade
+  path does not apply to this step: it would need every tenant's key at
+  boot.
 - **rev 7** (2026-12-22, architect default): §D11. The hydration batch
   also records namespaces, and a boot without a control plane restores
   them. With a control plane nothing changes; #371 (D28b) stays open.
@@ -265,6 +270,32 @@ const META: TableDefinition<'_, &str, &[u8]>
   derived `serde::Serialize`.
 - Schema versioning via a leading `u8` discriminator on each record.
   See D8.
+
+### D1.1. Object names are sealed (rev 8, I-L7)
+
+A composition's name and content type belong to the tenant-encrypted part
+of a delta (I-L7), so the store that a delta is applied to does not hold
+them in clear either.
+
+- **Lookup.** The name index is keyed by `namespace id || token`, where
+  the token is a MAC over the namespace id and the name. The row's value is
+  `composition id || sealed name`.
+- **Keys.** One set per tenant, derived from the tenant root, not from a
+  KEK epoch: a rotation leaves stored names readable and a crypto-shred
+  ends them. The store never holds a key; each operation brings one. A
+  check value per namespace, stored with its first name, tells a wrong key
+  from an unknown name.
+- **Content type.** Sealed under a key of its composition.
+- **Listing.** Tokens have no useful order, so a listing opens every name
+  of the namespace and filters by prefix after that.
+- **Hydration.** A delta that carries a name or needs one is applied only
+  with the owner's key. Without it the hydrator waits; for a crypto-shredded
+  tenant it moves on.
+- **Base transfer (§D6.2).** Pages carry tokens, sealed names and the check
+  values. The message format is versioned; another version is refused.
+- **What a reader of the disk still learns.** How many names a namespace
+  has, their lengths, and whether two rows name the same object
+  (`theorem.md` D12 (d)).
 
 ### D2. Encoding
 
@@ -666,7 +697,8 @@ for the ADR sibling that turns on log compaction:**
 > **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 Each persisted record is `[1 byte version][postcard payload]`. The
-current version is `1`. When a future schema change happens:
+current version is `2` for compositions (rev 8, which replaced version 1
+without an upgrade path) and `1` for views. When a future schema change happens:
 
 - Backwards-compatible additions (new optional fields): bump payload
   format inside version 1; old code reads optional fields as

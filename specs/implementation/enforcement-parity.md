@@ -16292,6 +16292,31 @@ under its token and root, tokens do not link across namespaces or tenants, a KEK
 rotation leaves stored names readable, a shred ends them within the TTL. No
 production caller yet: slice 3.
 
+**Slice 3 built (2026-12-23): the store.** No name and no content type reaches
+the composition store in clear, on any path that writes one: a durable or a
+volatile write, a bind, a multipart complete, a hydrated delta, an installed
+base. ADR-040 rev 8 (§D1.1) records the format: store layout 3, record version
+2, transfer version 2. An older store is refused at open.
+- `tests/names_at_rest.rs` scans the store's files after each path, with a
+  positive control, and checks that a wrong key is refused, not read as "no such
+  name". The `@lemma:I-L7` scenario runs again; it passes on a server started
+  with the binary of this slice. Mutant `I-L7.patch`: the name is stored beside
+  its sealed form.
+- The gateway fetches the name key before it stores a chunk and before it
+  finalizes a multipart upload. A name operation on another tenant's namespace
+  is refused before any key is fetched (I-T1).
+- `bind_object_name` and `lookup_object_by_name` no longer put the name in their
+  tracing spans.
+- A content type is sealed only after the write has minted the object's id. Its
+  key is present because the write itself fetched it moments before; if it
+  expires in between, the object is stored and the request fails.
+- Checks: `make` rc=0 (3,224 + 132 unit tests, 254 smoke scenarios); the four
+  slow composition tests; the key-management feature 17/17, twice, at two
+  scenarios at a time. At the default four it fails on the development machine
+  in a different step each run, and so does the server of slice 2: a sync takes
+  6 ms on that disk. CI's full run at the default is still to come.
+No verdict change yet: slices 4 to 6.
+
 **Owed, test infrastructure (2026-12-23).** The slow test
 `gateway_put_serializes_on_the_journal_mutex` failed once in CI at 1.18x against
 its lower bound of 2x (run 51226952385, PR #531, which does not touch that path);

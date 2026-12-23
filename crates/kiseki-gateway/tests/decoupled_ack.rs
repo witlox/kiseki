@@ -1155,7 +1155,9 @@ async fn failed_fan_discards_volatile_row() {
         "rollback must discard the volatile row from the overlay"
     );
     assert_eq!(
-        comps.lookup_by_name(test_namespace(), "obj").unwrap(),
+        gw.lookup_object_by_name(test_tenant(), test_namespace(), "obj")
+            .await
+            .unwrap(),
         None,
         "rollback must drop the pending name binding"
     );
