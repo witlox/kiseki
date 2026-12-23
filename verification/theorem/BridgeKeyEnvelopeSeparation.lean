@@ -463,7 +463,7 @@ def wS : SecExec where
   base := wBase
   len := id
   H := id
-  Hm := fun _ v => v
+  Hm := fun _ _ v => v
   keyed := fun _ => true
   derive := fun _ => []
   beta := 0

@@ -12,6 +12,7 @@ use lru::LruCache;
 use crate::error::CompositionError;
 use crate::multipart::MultipartUpload;
 use crate::namespace::Namespace;
+use crate::naming::{NameKey, NameToken, SealedAttribute, SealedName};
 
 /// Default inline data threshold in bytes. Data below this size is
 /// stored inline in the delta payload rather than as a separate chunk.
@@ -639,7 +640,7 @@ pub struct Composition {
     /// Stored on the composition so it survives across gateway
     /// instances (per ADV-PA-4: a per-`S3State` `HashMap` loses the
     /// header on multi-gateway deployments).
-    pub content_type: Option<String>,
+    pub content_type: Option<SealedAttribute>,
     /// Per-chunk plaintext length, when the chunks do **not** fit the
     /// regular `MAX_PLAINTEXT_PER_CHUNK` grid that the write path
     /// produces. Currently set only by `complete_multipart`: S3
@@ -905,6 +906,9 @@ pub struct CompositionStore {
     /// never by name alone, so a newer pending bind on the same name
     /// survives an older comp's drain (LWW).
     pending_names: parking_lot::RwLock<PendingNames>,
+    /// Key checks already read from storage, per namespace (I-L7). A check
+    /// is written once and never changes.
+    name_checks: parking_lot::Mutex<HashMap<NamespaceId, [u8; 32]>>,
     /// Cap on `pending` entries (`KISEKI_COMPOSITION_PENDING_MAX`,
     /// default [`DEFAULT_COMPOSITION_PENDING_MAX`]). At the cap,
     /// volatile creates fall back to the durable write-through path
@@ -917,13 +921,14 @@ pub struct CompositionStore {
 
 /// Volatile overlay name bindings (P4 #226), indexed both ways.
 ///
-/// `by_name`: `(ns, name) → (comp_id, perspective_seq)` — the lookup
-/// direction (`lookup_by_name`, conditional checks, LIST merge). The
+/// `by_name`: `(ns, token) → (comp_id, perspective_seq, sealed name)` —
+/// the lookup direction (`lookup_by_name`, conditional checks, LIST
+/// merge). Sealed here too: this map outlives the key's TTL (I-L7). The
 /// optional [`PerspectiveSeq`] is the ingress-minted seq the eventual
 /// Create delta carries — recorded for observability and LWW
 /// reasoning; drains key off the `comp_id` alone.
 ///
-/// `by_id`: `comp_id → (ns, name)` — the removal direction. Exists so
+/// `by_id`: `comp_id → (ns, token)` — the removal direction. Exists so
 /// per-id removal (`drain_pending` / `discard_volatile` / volatile
 /// delete) and `name_for` are O(1) instead of a full-map scan under
 /// the write lock. The scan was #256: every hydrator drain held the
@@ -937,20 +942,29 @@ pub struct CompositionStore {
 /// never remove the newer bind (LWW preserved).
 #[derive(Default)]
 struct PendingNames {
-    by_name: HashMap<(NamespaceId, String), (CompositionId, Option<PerspectiveSeq>)>,
-    by_id: HashMap<CompositionId, (NamespaceId, String)>,
+    by_name: HashMap<PendingKey, (CompositionId, Option<PerspectiveSeq>, Vec<u8>)>,
+    by_id: HashMap<CompositionId, PendingKey>,
 }
+
+type PendingKey = (NamespaceId, NameToken);
 
 impl PendingNames {
     /// Bind `key → id` (newest wins). If the key was bound to an
     /// older comp, that comp's reverse entry is evicted here — after
     /// this, `remove_by_id(old)` is a no-op on `by_name`.
-    fn bind(&mut self, key: (NamespaceId, String), id: CompositionId, seq: Option<PerspectiveSeq>) {
+    fn bind(
+        &mut self,
+        ns: NamespaceId,
+        name: SealedName,
+        id: CompositionId,
+        seq: Option<PerspectiveSeq>,
+    ) {
+        let key = (ns, name.token);
         debug_assert!(
             !self.by_id.contains_key(&id),
             "volatile comp bound twice — no production emitter re-binds a pending row"
         );
-        if let Some((old_id, _)) = self.by_name.insert(key.clone(), (id, seq)) {
+        if let Some((old_id, ..)) = self.by_name.insert(key, (id, seq, name.sealed)) {
             if old_id != id {
                 self.by_id.remove(&old_id);
             }
@@ -961,10 +975,7 @@ impl PendingNames {
         // points at `id` — otherwise it would shadow durable reads on
         // that name forever (adversary review of #256, finding 1).
         if let Some(prev_key) = self.by_id.insert(id, key) {
-            // `key` moved into the map; read it back for the
-            // same-key (re-bind) comparison — rare branch only.
-            let rebound_same_key = self.by_id.get(&id) == Some(&prev_key);
-            if !rebound_same_key && self.by_name.get(&prev_key).map(|v| v.0) == Some(id) {
+            if prev_key != key && self.by_name.get(&prev_key).map(|v| v.0) == Some(id) {
                 self.by_name.remove(&prev_key);
             }
         }
@@ -973,8 +984,8 @@ impl PendingNames {
     /// Remove whatever binding owns `key` (the durable write-through
     /// overflow path: the durable bind is strictly newer, the pending
     /// one is superseded).
-    fn remove_by_name(&mut self, key: &(NamespaceId, String)) {
-        if let Some((old_id, _)) = self.by_name.remove(key) {
+    fn remove_by_name(&mut self, key: &PendingKey) {
+        if let Some((old_id, ..)) = self.by_name.remove(key) {
             self.by_id.remove(&old_id);
         }
     }
@@ -1020,15 +1031,10 @@ pub const NAME_LOCK_SHARDS: usize = 256;
 /// as `NAME_LOCK_SHARDS` — 256 buckets, ~few KiB total.
 pub const ID_LOCK_SHARDS: usize = 256;
 
-fn name_shard(ns: NamespaceId, name: &str) -> usize {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    ns.0.hash(&mut h);
-    name.hash(&mut h);
-    // Modulo in u64 first so the cast lands on a value already
-    // bounded by NAME_LOCK_SHARDS — fits in usize on every target.
-    let shard = h.finish() % NAME_LOCK_SHARDS as u64;
-    usize::try_from(shard).expect("shard < NAME_LOCK_SHARDS fits in usize")
+fn name_shard(token: &NameToken) -> usize {
+    // A token is a MAC over namespace and name, so its bytes are uniform.
+    let n = u16::from_le_bytes([token.0[0], token.0[1]]);
+    usize::from(n) % NAME_LOCK_SHARDS
 }
 
 /// Whether a rename crosses independent shard consensus domains and must
@@ -1113,6 +1119,7 @@ impl CompositionStore {
             eviction_sink: parking_lot::RwLock::new(None),
             pending: parking_lot::RwLock::new(HashMap::new()),
             pending_names: parking_lot::RwLock::new(PendingNames::default()),
+            name_checks: parking_lot::Mutex::new(HashMap::new()),
             pending_max: pending_max_capacity(),
             pending_overflows: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1317,8 +1324,12 @@ impl CompositionStore {
     pub fn set_content_type(
         &self,
         id: CompositionId,
-        content_type: Option<String>,
+        content_type: Option<&str>,
+        key: &dyn NameKey,
     ) -> Result<(), CompositionError> {
+        let content_type = content_type
+            .map(|v| key.seal_attribute(id, v))
+            .transpose()?;
         let _g = self.id_locks[id_shard(id)].lock();
         // P4 (#226): metadata ops on a fresh (volatile) row mutate the
         // overlay in place — the durable backend doesn't have the row
@@ -1357,6 +1368,19 @@ impl CompositionStore {
         chunk_plaintext_lens: Vec<u32>,
         size: u64,
     ) -> Result<CompositionId, CompositionError> {
+        let id = CompositionId(uuid::Uuid::new_v4());
+        self.create_as(id, namespace_id, chunks, chunk_plaintext_lens, size)
+    }
+
+    /// [`Self::create_with_lens`] under a chosen id.
+    fn create_as(
+        &self,
+        id: CompositionId,
+        namespace_id: NamespaceId,
+        chunks: Vec<ChunkRef>,
+        chunk_plaintext_lens: Vec<u32>,
+        size: u64,
+    ) -> Result<CompositionId, CompositionError> {
         if chunk_plaintext_lens.len() != chunks.len() {
             return Err(CompositionError::InvalidArgument(format!(
                 "chunk_plaintext_lens length {} != chunks length {}",
@@ -1375,7 +1399,6 @@ impl CompositionStore {
             (ns.tenant_id, ns.shard_id)
         };
 
-        let id = CompositionId(uuid::Uuid::new_v4());
         let has_inline_data = chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD;
         let comp = Composition {
             id,
@@ -1454,47 +1477,108 @@ impl CompositionStore {
     // keeping the storage trait the single source of truth so
     // followers replay name changes via the hydration batch.
 
+    //
+    // I-L7: the caller brings the tenant's `NameKey` for each call. A name
+    // is sealed before any lock is taken, and nothing here keeps the key.
+
+    /// Refuse `key` if `ns`'s names were sealed under another one; with
+    /// `record`, note it as the namespace's key if it has none yet.
+    fn check_name_key(
+        &self,
+        ns: NamespaceId,
+        key: &dyn NameKey,
+        record: bool,
+    ) -> Result<(), CompositionError> {
+        let check = key.check();
+        let mut seen = self.name_checks.lock();
+        let stored = match seen.get(&ns) {
+            Some(c) => Some(*c),
+            None => self.storage.name_check(ns)?,
+        };
+        match stored {
+            Some(c) if c != check => return Err(CompositionError::NameKeyMismatch(ns)),
+            Some(_) => {}
+            None if record => self.storage.name_check_record(ns, check)?,
+            None => return Ok(()),
+        }
+        seen.insert(ns, check);
+        Ok(())
+    }
+
+    /// `name` as this store keeps it, once `key` is known to be `ns`'s.
+    ///
+    /// # Errors
+    /// `NameKeyMismatch`, `Name` if sealing fails, `Storage` on backend
+    /// failure.
+    pub fn seal_name(
+        &self,
+        ns: NamespaceId,
+        name: &str,
+        key: &dyn NameKey,
+    ) -> Result<SealedName, CompositionError> {
+        let sealed = key.seal(ns, name)?;
+        self.check_name_key(ns, key, true)?;
+        Ok(sealed)
+    }
+
     /// Resolve `(namespace_id, name)` → `composition_id`.
     ///
     /// # Errors
-    /// Returns `CompositionError::Storage` on backend failure.
+    /// `CompositionError::Storage` on backend failure; `NameKeyMismatch`
+    /// if `key` is not the one the namespace's names were sealed under.
     pub fn lookup_by_name(
         &self,
         namespace_id: NamespaceId,
         name: &str,
+        key: &dyn NameKey,
     ) -> Result<Option<CompositionId>, CompositionError> {
+        self.check_name_key(namespace_id, key, false)?;
+        let token = key.token(namespace_id, name);
         // P4 (#226): a pending (volatile) bind is strictly newer than
         // any durable bind on the same name — consult the overlay
         // first.
-        if let Some(&(id, _)) = self
+        if let Some((id, ..)) = self
             .pending_names
             .read()
             .by_name
-            .get(&(namespace_id, name.to_owned()))
+            .get(&(namespace_id, token))
         {
-            return Ok(Some(id));
+            return Ok(Some(*id));
         }
-        Ok(self.storage.name_lookup(namespace_id, name)?)
+        Ok(self.storage.name_lookup(namespace_id, &token)?)
     }
 
     /// Reverse-lookup: `composition_id` → `(namespace_id, name)` if the
     /// composition was created with a name.
     ///
     /// # Errors
-    /// Returns `CompositionError::Storage` on backend failure.
+    /// `CompositionError::Storage` on backend failure; `Name` if the name
+    /// does not open under `key`.
     pub fn name_for(
         &self,
         id: CompositionId,
+        key: &dyn NameKey,
     ) -> Result<Option<(NamespaceId, String)>, CompositionError> {
         // P4 (#226): reverse check on the volatile overlay first — a
         // fresh async write's binding only exists there until the
         // hydrator materializes it. O(1) via the `by_id` index
         // (#256: the previous full scan held the lock for O(overlay)
         // per call).
-        if let Some((ns, n)) = self.pending_names.read().by_id.get(&id) {
-            return Ok(Some((*ns, n.clone())));
-        }
-        Ok(self.storage.name_for(id)?)
+        let pending = {
+            let pend = self.pending_names.read();
+            pend.by_id.get(&id).and_then(|k| {
+                let (_, _, sealed) = pend.by_name.get(k)?;
+                let (token, sealed) = (k.1, sealed.clone());
+                Some((k.0, SealedName { token, sealed }))
+            })
+        };
+        let Some((ns, name)) = (match pending {
+            Some(p) => Some(p),
+            None => self.storage.name_for(id)?,
+        }) else {
+            return Ok(None);
+        };
+        Ok(Some((ns, key.open(&name)?)))
     }
 
     /// Bind `name` to `id` in `ns`. Overwrites any existing binding;
@@ -1505,9 +1589,11 @@ impl CompositionStore {
     pub fn bind_name(
         &self,
         namespace_id: NamespaceId,
-        name: String,
+        name: &str,
         id: CompositionId,
+        key: &dyn NameKey,
     ) -> Result<(), CompositionError> {
+        let name = self.seal_name(namespace_id, name, key)?;
         Ok(self.storage.name_insert(namespace_id, name, id)?)
     }
 
@@ -1545,10 +1631,11 @@ impl CompositionStore {
     pub fn create_with_name(
         &self,
         namespace_id: NamespaceId,
-        name: String,
+        name: &str,
         cond: Option<&dyn ConditionalCheck>,
         chunks: Vec<ChunkRef>,
         size: u64,
+        key: &dyn NameKey,
     ) -> Result<CompositionId, CompositionError> {
         let ns_snap = {
             let nss = self.namespaces.read();
@@ -1587,8 +1674,9 @@ impl CompositionStore {
         // ~33k op/s). Per-name sharding lifts the ceiling for
         // unique-name workloads (NFS, native, FUSE — fresh UUIDs
         // per PUT).
-        let _g = self.name_locks[name_shard(namespace_id, &name)].lock();
-        let existing = self.storage.name_lookup(namespace_id, &name)?;
+        let name = self.seal_name(namespace_id, name, key)?;
+        let _g = self.name_locks[name_shard(&name.token)].lock();
+        let existing = self.storage.name_lookup(namespace_id, &name.token)?;
         if let Some(cond) = cond {
             cond.check(existing)
                 .map_err(CompositionError::PreconditionFailed)?;
@@ -1606,8 +1694,11 @@ impl CompositionStore {
         &self,
         namespace_id: NamespaceId,
         name: &str,
+        key: &dyn NameKey,
     ) -> Result<bool, CompositionError> {
-        Ok(self.storage.name_remove(namespace_id, name)?)
+        self.check_name_key(namespace_id, key, false)?;
+        let token = key.token(namespace_id, name);
+        Ok(self.storage.name_remove(namespace_id, &token)?)
     }
 
     /// Enumerate `(name, composition_id)` bindings in a namespace,
@@ -1620,31 +1711,37 @@ impl CompositionStore {
         &self,
         namespace_id: NamespaceId,
         prefix: Option<&str>,
+        key: &dyn NameKey,
     ) -> Result<Vec<(String, CompositionId)>, CompositionError> {
-        let mut out = self.storage.name_list(namespace_id, prefix)?;
+        self.check_name_key(namespace_id, key, false)?;
         // P4 (#226): merge the volatile overlay — a pending bind is
         // strictly newer than any durable bind on the same name, so
         // it wins on duplicates (LIST coherence within the hydration
-        // lag window).
-        let overlay: Vec<(String, CompositionId)> = {
+        // lag window). Equal names have equal tokens, so the merge needs
+        // no key.
+        //
+        // The overlay is read FIRST: a bind drained between the two reads
+        // is then seen twice, not lost.
+        let mut rows: HashMap<NameToken, (CompositionId, Vec<u8>)> = {
             let pend = self.pending_names.read();
-            let mut v = Vec::new();
-            for ((ns, n), (cid, _)) in &pend.by_name {
-                if *ns == namespace_id && prefix.is_none_or(|p| n.starts_with(p)) {
-                    v.push((n.clone(), *cid));
-                }
-            }
-            v
+            pend.by_name
+                .iter()
+                .filter(|((ns, _), _)| *ns == namespace_id)
+                .map(|((_, token), (id, _, sealed))| (*token, (*id, sealed.clone())))
+                .collect()
         };
-        if !overlay.is_empty() {
-            {
-                let shadowed: std::collections::HashSet<&str> =
-                    overlay.iter().map(|(n, _)| n.as_str()).collect();
-                out.retain(|(n, _)| !shadowed.contains(n.as_str()));
-            }
-            out.extend(overlay);
-            out.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, id) in self.storage.name_list(namespace_id)? {
+            rows.entry(name.token).or_insert((id, name.sealed));
         }
+        // Tokens carry no order or prefix, so every name is opened.
+        let mut out = Vec::new();
+        for (token, (id, sealed)) in rows {
+            let name = key.open(&SealedName { token, sealed })?;
+            if prefix.is_none_or(|p| name.starts_with(p)) {
+                out.push((name, id));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -1743,14 +1840,16 @@ impl CompositionStore {
     /// Same surface as `create_with_name`: `NamespaceNotFound`,
     /// `ReadOnlyNamespace`, `PreconditionFailed`; `Storage` on the
     /// existing-binding lookup or the overflow fallback.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_with_name_volatile(
         &self,
         namespace_id: NamespaceId,
-        name: String,
+        name: &str,
         cond: Option<&dyn ConditionalCheck>,
         chunks: Vec<ChunkRef>,
         size: u64,
         perspective_seq: Option<PerspectiveSeq>,
+        key: &dyn NameKey,
     ) -> Result<CompositionId, CompositionError> {
         let ns_snap = {
             let nss = self.namespaces.read();
@@ -1784,14 +1883,15 @@ impl CompositionStore {
         // `If-None-Match: *` stays race-free — including against
         // concurrent durable writers on the same name (they contend on
         // the same shard).
-        let _g = self.name_locks[name_shard(namespace_id, &name)].lock();
-        let key = (namespace_id, name.clone());
+        let name = self.seal_name(namespace_id, name, key)?;
+        let _g = self.name_locks[name_shard(&name.token)].lock();
+        let pending_key = (namespace_id, name.token);
         let pending_existing = self
             .pending_names
             .read()
             .by_name
-            .get(&key)
-            .map(|&(cid, _)| cid);
+            .get(&pending_key)
+            .map(|(cid, ..)| *cid);
         // #226 100k attempt — LAZY durable lookup. The storage
         // name_lookup is a point read against a growing fjall
         // keyspace ON THE ACK PATH of every named PUT, yet its result
@@ -1803,7 +1903,7 @@ impl CompositionStore {
         // seq-guarded LWW name_insert (persistent/fjall.rs), exactly
         // as it always did.
         let storage_existing = if cond.is_some() && pending_existing.is_none() {
-            self.storage.name_lookup(namespace_id, &name)?
+            self.storage.name_lookup(namespace_id, &name.token)?
         } else {
             None
         };
@@ -1826,18 +1926,20 @@ impl CompositionStore {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let storage_existing = match storage_existing {
                 Some(s) => Some(s),
-                None => self.storage.name_lookup(namespace_id, &name)?,
+                None => self.storage.name_lookup(namespace_id, &name.token)?,
             };
             self.storage
                 .put_with_name(comp, namespace_id, name, storage_existing)?;
-            self.pending_names.write().remove_by_name(&key);
+            self.pending_names.write().remove_by_name(&pending_key);
             return Ok(id);
         }
         // Row before name: a concurrent `lookup_by_name` → `get` must
         // never observe the name without the row.
         pend.insert(id, comp);
         drop(pend);
-        self.pending_names.write().bind(key, id, perspective_seq);
+        self.pending_names
+            .write()
+            .bind(namespace_id, name, id, perspective_seq);
         Ok(id)
     }
 
@@ -1911,7 +2013,7 @@ impl CompositionStore {
     ///
     /// Caller must hold the per-id shard lock for `overlay.id`.
     fn merge_drained_overlay_metadata(&self, overlay: &Composition) {
-        let Some(ct) = overlay.content_type.as_deref() else {
+        let Some(ct) = overlay.content_type.as_ref() else {
             // Nothing ingress-local to merge — zero storage I/O on
             // the common (no Content-Type) drain.
             return;
@@ -1919,11 +2021,11 @@ impl CompositionStore {
         let id = overlay.id;
         match self.storage.get(id) {
             Ok(Some(mut durable)) => {
-                if durable.content_type.as_deref() == Some(ct) {
+                if durable.content_type.as_ref() == Some(ct) {
                     // Already merged (replayed drain) — no extra write.
                     return;
                 }
-                durable.content_type = Some(ct.to_owned());
+                durable.content_type = Some(ct.clone());
                 match self.storage.put(durable) {
                     // Same publish discipline as `set_content_type`:
                     // drop the cache entry under the id-shard lock.
@@ -1969,6 +2071,29 @@ impl CompositionStore {
     #[must_use]
     pub fn multipart_namespace(&self, upload_id: &str) -> Option<NamespaceId> {
         self.multiparts.lock().get(upload_id).map(|(_, ns)| *ns)
+    }
+
+    /// Take back [`CompositionOps::finalize_multipart`] after the log refused
+    /// the object: its row and name binding go, and the upload is open again
+    /// for a retry or an abort. No delete marker, even in a versioned
+    /// namespace: the object never existed.
+    ///
+    /// # Errors
+    /// On backend failure; the upload then stays finalized.
+    pub fn undo_finalize(
+        &self,
+        upload_id: &str,
+        id: CompositionId,
+    ) -> Result<(), CompositionError> {
+        {
+            let _g = self.id_locks[id_shard(id)].lock();
+            self.storage.remove(id)?;
+            self.read_cache.lock().pop(&id);
+        }
+        if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+            upload.reopen();
+        }
+        Ok(())
     }
 
     /// Drop a finalized upload once its completion has gone through
@@ -2322,7 +2447,7 @@ impl CompositionOps for CompositionStore {
         // Drop the multipart-state lock before calling self.create_with_lens
         // (which takes the storage lock) to keep the critical sections
         // disjoint.
-        let (chunks, chunk_plaintext_lens, size, ns_id) = {
+        let (id, chunks, chunk_plaintext_lens, size, ns_id) = {
             let mut multiparts = self.multiparts.lock();
             let (upload, ns_id) = multiparts
                 .get_mut(upload_id)
@@ -2350,7 +2475,10 @@ impl CompositionOps for CompositionStore {
                 .map(|p| u32::try_from(p.size).unwrap_or(u32::MAX))
                 .collect();
             let size = upload.total_size();
-            (chunks, lens, size, *ns_id)
+            let id = *upload
+                .object
+                .get_or_insert_with(|| CompositionId(uuid::Uuid::new_v4()));
+            (id, chunks, lens, size, *ns_id)
         };
 
         // Create the composition now that it's visible (I-L5). The upload
@@ -2358,7 +2486,7 @@ impl CompositionOps for CompositionStore {
         // cannot race the create; if the create fails it reopens (#374
         // item 1). On success it stays until the caller, which still
         // reads its parts, retires it (`retire_multipart`).
-        let created = self.create_with_lens(ns_id, chunks, chunk_plaintext_lens, size);
+        let created = self.create_as(id, ns_id, chunks, chunk_plaintext_lens, size);
         if created.is_err() {
             if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
                 upload.reopen();
@@ -2391,6 +2519,19 @@ pub fn composition_hash_key(ns: NamespaceId, comp: CompositionId) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::naming::testing::{key, token};
+
+    /// The Content-Type of `id`, opened.
+    fn content_type(store: &CompositionStore, id: CompositionId) -> Option<String> {
+        opened(&store.get(id).unwrap())
+    }
+
+    /// The Content-Type of `comp`, opened.
+    fn opened(comp: &Composition) -> Option<String> {
+        use crate::naming::NameKey as _;
+        let sealed = comp.content_type.as_ref()?;
+        Some(key().open_attribute(comp.id, sealed).unwrap())
+    }
 
     fn test_tenant() -> OrgId {
         OrgId(uuid::Uuid::from_u128(100))
@@ -3684,11 +3825,11 @@ mod tests {
         assert_eq!(v1.content_type, None);
 
         store
-            .set_content_type(id, Some("application/json".into()))
+            .set_content_type(id, Some("application/json"), &key())
             .unwrap();
 
         let after = store.get(id).unwrap();
-        assert_eq!(after.content_type.as_deref(), Some("application/json"));
+        assert_eq!(opened(&after).as_deref(), Some("application/json"));
     }
 
     #[test]
@@ -3998,13 +4139,14 @@ mod tests {
             let id = store
                 .create_with_name_volatile(
                     test_ns(),
-                    "k1".to_owned(),
+                    "k1",
                     None,
                     vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
                         [0x01; 32],
                     ))],
                     1024,
                     Some(pseq(1)),
+                    &key(),
                 )
                 .unwrap();
 
@@ -4013,15 +4155,18 @@ mod tests {
             assert_eq!(comp.size, 1024);
             assert_eq!(comp.tenant_id, test_tenant());
             // lookup_by_name
-            assert_eq!(store.lookup_by_name(test_ns(), "k1").unwrap(), Some(id));
+            assert_eq!(
+                store.lookup_by_name(test_ns(), "k1", &key()).unwrap(),
+                Some(id)
+            );
             // name_for (reverse)
             assert_eq!(
-                store.name_for(id).unwrap(),
+                store.name_for(id, &key()).unwrap(),
                 Some((test_ns(), "k1".to_owned()))
             );
             // list_names (LIST coherence)
             assert_eq!(
-                store.list_names(test_ns(), None).unwrap(),
+                store.list_names(test_ns(), None, &key()).unwrap(),
                 vec![("k1".to_owned(), id)]
             );
             // list_by_namespace (by-id LIST coherence)
@@ -4040,14 +4185,7 @@ mod tests {
         fn volatile_overlay_invisible_to_storage_trait() {
             let store = setup();
             let id = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k1".to_owned(),
-                    None,
-                    vec![],
-                    64,
-                    Some(pseq(1)),
-                )
+                .create_with_name_volatile(test_ns(), "k1", None, vec![], 64, Some(pseq(1)), &key())
                 .unwrap();
 
             // Visible through the store wrapper...
@@ -4062,7 +4200,9 @@ mod tests {
             );
             assert!(
                 store
-                    .with_storage_locked(|s| s.name_lookup(test_ns(), "k1").unwrap())
+                    .with_storage_locked(|s| s
+                        .name_lookup(test_ns(), &token(test_ns(), "k1"))
+                        .unwrap())
                     .is_none(),
                 "volatile name binding leaked into the storage name index",
             );
@@ -4072,19 +4212,12 @@ mod tests {
         fn discard_volatile_drops_row_and_names() {
             let store = setup();
             let id = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k1".to_owned(),
-                    None,
-                    vec![],
-                    0,
-                    Some(pseq(1)),
-                )
+                .create_with_name_volatile(test_ns(), "k1", None, vec![], 0, Some(pseq(1)), &key())
                 .unwrap();
 
             assert!(store.discard_volatile(id));
             assert!(store.get(id).is_err());
-            assert_eq!(store.lookup_by_name(test_ns(), "k1").unwrap(), None);
+            assert_eq!(store.lookup_by_name(test_ns(), "k1", &key()).unwrap(), None);
             assert_eq!(store.pending_len(), 0);
             // Second discard: row already gone.
             assert!(!store.discard_volatile(id));
@@ -4096,31 +4229,20 @@ mod tests {
         fn drain_pending_keeps_newer_bind_on_same_name() {
             let store = setup();
             let older = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k".to_owned(),
-                    None,
-                    vec![],
-                    1,
-                    Some(pseq(1)),
-                )
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 1, Some(pseq(1)), &key())
                 .unwrap();
             let newer = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k".to_owned(),
-                    None,
-                    vec![],
-                    2,
-                    Some(pseq(2)),
-                )
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 2, Some(pseq(2)), &key())
                 .unwrap();
-            assert_eq!(store.lookup_by_name(test_ns(), "k").unwrap(), Some(newer));
+            assert_eq!(
+                store.lookup_by_name(test_ns(), "k", &key()).unwrap(),
+                Some(newer)
+            );
 
             store.drain_pending(older);
 
             assert_eq!(
-                store.lookup_by_name(test_ns(), "k").unwrap(),
+                store.lookup_by_name(test_ns(), "k", &key()).unwrap(),
                 Some(newer),
                 "draining the older comp_id dropped the newer pending \
                  bind on the same name (drain must key off comp_id, \
@@ -4138,46 +4260,32 @@ mod tests {
         fn name_for_overlay_index_consistency() {
             let store = setup();
             let older = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k".to_owned(),
-                    None,
-                    vec![],
-                    1,
-                    Some(pseq(1)),
-                )
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 1, Some(pseq(1)), &key())
                 .unwrap();
             assert_eq!(
-                store.name_for(older).unwrap(),
+                store.name_for(older, &key()).unwrap(),
                 Some((test_ns(), "k".to_owned()))
             );
 
             let newer = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k".to_owned(),
-                    None,
-                    vec![],
-                    2,
-                    Some(pseq(2)),
-                )
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 2, Some(pseq(2)), &key())
                 .unwrap();
             // The newer bind owns the name; the older comp's binding
             // is gone from the overlay in BOTH directions.
             assert_eq!(
-                store.name_for(newer).unwrap(),
+                store.name_for(newer, &key()).unwrap(),
                 Some((test_ns(), "k".to_owned()))
             );
             assert_eq!(
-                store.name_for(older).unwrap(),
+                store.name_for(older, &key()).unwrap(),
                 None,
                 "superseded comp must not resolve via a stale by_id entry",
             );
 
             // Drain the newer comp: both directions clear.
             store.drain_pending(newer);
-            assert_eq!(store.name_for(newer).unwrap(), None);
-            assert_eq!(store.lookup_by_name(test_ns(), "k").unwrap(), None);
+            assert_eq!(store.name_for(newer, &key()).unwrap(), None);
+            assert_eq!(store.lookup_by_name(test_ns(), "k", &key()).unwrap(), None);
         }
 
         #[test]
@@ -4211,35 +4319,23 @@ mod tests {
             store.add_namespace(make_ns(10, test_tenant(), test_shard()));
 
             let older = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k".to_owned(),
-                    None,
-                    vec![],
-                    1,
-                    Some(pseq(1)),
-                )
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 1, Some(pseq(1)), &key())
                 .unwrap();
             // Overlay full → durable write-through.
             let newer = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k".to_owned(),
-                    None,
-                    vec![],
-                    2,
-                    Some(pseq(2)),
-                )
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 2, Some(pseq(2)), &key())
                 .unwrap();
 
             assert_eq!(store.pending_overflows(), 1);
             assert_eq!(
-                store.lookup_by_name(test_ns(), "k").unwrap(),
+                store.lookup_by_name(test_ns(), "k", &key()).unwrap(),
                 Some(newer),
                 "the stale pending bind shadows the newer durable bind",
             );
             assert_eq!(
-                store.with_storage_locked(|s| s.name_lookup(test_ns(), "k").unwrap()),
+                store.with_storage_locked(|s| s
+                    .name_lookup(test_ns(), &token(test_ns(), "k"))
+                    .unwrap()),
                 Some(newer),
             );
             // The older row stays readable by id until its drain.
@@ -4253,23 +4349,17 @@ mod tests {
         fn conditional_check_sees_pending_binding() {
             let store = setup();
             store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k".to_owned(),
-                    None,
-                    vec![],
-                    0,
-                    Some(pseq(1)),
-                )
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 0, Some(pseq(1)), &key())
                 .unwrap();
 
             let res = store.create_with_name_volatile(
                 test_ns(),
-                "k".to_owned(),
+                "k",
                 Some(&IfNoneMatchStar),
                 vec![],
                 0,
                 Some(pseq(2)),
+                &key(),
             );
             assert!(
                 matches!(res, Err(CompositionError::PreconditionFailed(_))),
@@ -4318,12 +4408,9 @@ mod tests {
             let id = store.create_volatile(test_ns(), vec![], 0).unwrap();
 
             store
-                .set_content_type(id, Some("text/plain".to_owned()))
+                .set_content_type(id, Some("text/plain"), &key())
                 .unwrap();
-            assert_eq!(
-                store.get(id).unwrap().content_type.as_deref(),
-                Some("text/plain")
-            );
+            assert_eq!(content_type(&store, id).as_deref(), Some("text/plain"));
             assert!(store.with_storage_locked(|s| s.get(id).unwrap()).is_none());
         }
 
@@ -4333,13 +4420,14 @@ mod tests {
             let id = store
                 .create_with_name_volatile(
                     test_ns(),
-                    "k".to_owned(),
+                    "k",
                     None,
                     vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
                         [0x03; 32],
                     ))],
                     64,
                     Some(pseq(1)),
+                    &key(),
                 )
                 .unwrap();
 
@@ -4348,7 +4436,7 @@ mod tests {
                 matches!(res, DeleteResult::Removed(chunks) if chunks == vec![ChunkId([0x03; 32])])
             );
             assert!(store.get(id).is_err());
-            assert_eq!(store.lookup_by_name(test_ns(), "k").unwrap(), None);
+            assert_eq!(store.lookup_by_name(test_ns(), "k", &key()).unwrap(), None);
             assert_eq!(store.pending_len(), 0);
         }
 
@@ -4381,34 +4469,20 @@ mod tests {
             let store = setup();
             // Durable binds for "a" and "b".
             let durable_a = store
-                .create_with_name(test_ns(), "a".to_owned(), None, vec![], 0)
+                .create_with_name(test_ns(), "a", None, vec![], 0, &key())
                 .unwrap();
             store
-                .create_with_name(test_ns(), "b".to_owned(), None, vec![], 0)
+                .create_with_name(test_ns(), "b", None, vec![], 0, &key())
                 .unwrap();
             // Pending overwrite of "a" + a fresh pending "c".
             let pending_a = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "a".to_owned(),
-                    None,
-                    vec![],
-                    0,
-                    Some(pseq(1)),
-                )
+                .create_with_name_volatile(test_ns(), "a", None, vec![], 0, Some(pseq(1)), &key())
                 .unwrap();
             let pending_c = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "c".to_owned(),
-                    None,
-                    vec![],
-                    0,
-                    Some(pseq(2)),
-                )
+                .create_with_name_volatile(test_ns(), "c", None, vec![], 0, Some(pseq(2)), &key())
                 .unwrap();
 
-            let listed = store.list_names(test_ns(), None).unwrap();
+            let listed = store.list_names(test_ns(), None, &key()).unwrap();
             let names: Vec<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
             assert_eq!(names, vec!["a", "b", "c"], "sorted, no duplicates");
             assert_eq!(listed[0].1, pending_a, "pending bind wins on 'a'");
@@ -4416,7 +4490,7 @@ mod tests {
             assert_eq!(listed[2].1, pending_c);
 
             // Prefix filtering applies to the overlay too.
-            let prefixed = store.list_names(test_ns(), Some("c")).unwrap();
+            let prefixed = store.list_names(test_ns(), Some("c"), &key()).unwrap();
             assert_eq!(prefixed, vec![("c".to_owned(), pending_c)]);
         }
 
@@ -4436,15 +4510,16 @@ mod tests {
             assert_eq!(store.pending_len(), 0);
 
             store
-                .set_content_type(id, Some("text/plain".to_owned()))
+                .set_content_type(id, Some("text/plain"), &key())
                 .unwrap();
             // Durable immediately (the row went write-through).
             assert_eq!(
-                store
-                    .with_storage_locked(|s| s.get(id).unwrap())
-                    .expect("write-through row is durable")
-                    .content_type
-                    .as_deref(),
+                opened(
+                    &store
+                        .with_storage_locked(|s| s.get(id).unwrap())
+                        .expect("write-through row is durable")
+                )
+                .as_deref(),
                 Some("text/plain"),
             );
 
@@ -4452,7 +4527,7 @@ mod tests {
             // touched id when the Create delta applies.
             store.drain_pending(id);
             assert_eq!(
-                store.get(id).unwrap().content_type.as_deref(),
+                content_type(&store, id).as_deref(),
                 Some("text/plain"),
                 "drain of an overflowed (no-overlay) row disturbed its Content-Type",
             );
@@ -4537,10 +4612,23 @@ mod tests {
             ) -> Result<bool, crate::persistent::PersistentStoreError> {
                 self.inner.remove(id)
             }
+            fn name_check(
+                &self,
+                ns: NamespaceId,
+            ) -> Result<Option<[u8; 32]>, crate::persistent::PersistentStoreError> {
+                self.inner.name_check(ns)
+            }
+            fn name_check_record(
+                &self,
+                ns: NamespaceId,
+                check: [u8; 32],
+            ) -> Result<(), crate::persistent::PersistentStoreError> {
+                self.inner.name_check_record(ns, check)
+            }
             fn name_lookup(
                 &self,
                 ns: NamespaceId,
-                name: &str,
+                name: &crate::naming::NameToken,
             ) -> Result<Option<CompositionId>, crate::persistent::PersistentStoreError>
             {
                 self.inner.name_lookup(ns, name)
@@ -4548,14 +4636,16 @@ mod tests {
             fn name_for(
                 &self,
                 id: CompositionId,
-            ) -> Result<Option<(NamespaceId, String)>, crate::persistent::PersistentStoreError>
-            {
+            ) -> Result<
+                Option<(NamespaceId, crate::naming::SealedName)>,
+                crate::persistent::PersistentStoreError,
+            > {
                 self.inner.name_for(id)
             }
             fn name_insert(
                 &self,
                 ns: NamespaceId,
-                name: String,
+                name: crate::naming::SealedName,
                 id: CompositionId,
             ) -> Result<(), crate::persistent::PersistentStoreError> {
                 self.inner.name_insert(ns, name, id)
@@ -4563,7 +4653,7 @@ mod tests {
             fn name_seq_lookup(
                 &self,
                 ns: NamespaceId,
-                name: &str,
+                name: &crate::naming::NameToken,
             ) -> Result<Option<PerspectiveSeq>, crate::persistent::PersistentStoreError>
             {
                 self.inner.name_seq_lookup(ns, name)
@@ -4571,7 +4661,7 @@ mod tests {
             fn name_seq_record(
                 &self,
                 ns: NamespaceId,
-                name: String,
+                name: crate::naming::NameToken,
                 seq: Option<PerspectiveSeq>,
             ) -> Result<(), crate::persistent::PersistentStoreError> {
                 self.inner.name_seq_record(ns, name, seq)
@@ -4579,17 +4669,18 @@ mod tests {
             fn name_remove(
                 &self,
                 ns: NamespaceId,
-                name: &str,
+                name: &crate::naming::NameToken,
             ) -> Result<bool, crate::persistent::PersistentStoreError> {
                 self.inner.name_remove(ns, name)
             }
             fn name_list(
                 &self,
                 ns: NamespaceId,
-                prefix: Option<&str>,
-            ) -> Result<Vec<(String, CompositionId)>, crate::persistent::PersistentStoreError>
-            {
-                self.inner.name_list(ns, prefix)
+            ) -> Result<
+                Vec<(crate::naming::SealedName, CompositionId)>,
+                crate::persistent::PersistentStoreError,
+            > {
+                self.inner.name_list(ns)
             }
             fn last_applied_seq(
                 &self,
@@ -4667,7 +4758,7 @@ mod tests {
             let (store, gets, puts) = counting_store();
             let id = store.create_volatile(test_ns(), vec![], 0).unwrap();
             store
-                .set_content_type(id, Some("application/json".to_owned()))
+                .set_content_type(id, Some("application/json"), &key())
                 .unwrap();
             // Materialize the durable row the way stage_create does:
             // raw storage put with content_type: None.
@@ -4689,7 +4780,7 @@ mod tests {
                 "merging drain must do exactly one get + one put",
             );
             assert_eq!(
-                store.get(id).unwrap().content_type.as_deref(),
+                content_type(&store, id).as_deref(),
                 Some("application/json"),
             );
 
@@ -4697,7 +4788,7 @@ mod tests {
             // CT (defensive replay shape) — read, but no write.
             let id2 = store.create_volatile(test_ns(), vec![], 0).unwrap();
             store
-                .set_content_type(id2, Some("text/csv".to_owned()))
+                .set_content_type(id2, Some("text/csv"), &key())
                 .unwrap();
             let durable2 = store.get(id2).unwrap(); // CT already set
             store.with_storage_locked(|s| s.put(durable2)).unwrap();

@@ -24,6 +24,7 @@ use kiseki_log::intent::PerspectiveSeq;
 use super::error::PersistentStoreError;
 use crate::composition::Composition;
 use crate::namespace::Namespace;
+use crate::naming::{NameToken, SealedName};
 
 /// ADR-047 MF-1 / MF-9 — per-name LWW guard predicate. Returns `true`
 /// iff a bind / unbind with the `incoming` perspective seq should be
@@ -96,13 +97,27 @@ pub trait CompositionStorage: Send + Sync {
     // DELETE-by-key impossible to express. The hydrator updates the
     // index from the Create delta's optional `name` field so
     // followers see the same key→id mapping as the leader.
+    //
+    // I-L7: a name reaches this trait only as the token it is found by
+    // and its sealed form. No backend can read or write one in clear.
+
+    /// The key check recorded for `ns` with its first name
+    /// ([`crate::naming::NameKey::check`]), `None` if it never had one.
+    fn name_check(&self, ns: NamespaceId) -> Result<Option<[u8; 32]>, PersistentStoreError>;
+
+    /// Record `ns`'s key check. The caller has seen that it has none.
+    fn name_check_record(
+        &self,
+        ns: NamespaceId,
+        check: [u8; 32],
+    ) -> Result<(), PersistentStoreError>;
 
     /// Resolve `(namespace_id, name)` → `composition_id`. Returns
     /// `None` if no composition is bound to that name in the namespace.
     fn name_lookup(
         &self,
         ns: NamespaceId,
-        name: &str,
+        name: &NameToken,
     ) -> Result<Option<CompositionId>, PersistentStoreError>;
 
     /// Reverse lookup: `composition_id` → `(namespace_id, name)`.
@@ -111,7 +126,7 @@ pub trait CompositionStorage: Send + Sync {
     fn name_for(
         &self,
         id: CompositionId,
-    ) -> Result<Option<(NamespaceId, String)>, PersistentStoreError>;
+    ) -> Result<Option<(NamespaceId, SealedName)>, PersistentStoreError>;
 
     /// Bind `name` to `id` in `ns`. Overwrites any existing binding
     /// (S3 PUT-overwrite semantics — the caller is responsible for
@@ -130,7 +145,7 @@ pub trait CompositionStorage: Send + Sync {
     fn name_insert(
         &self,
         ns: NamespaceId,
-        name: String,
+        name: SealedName,
         id: CompositionId,
     ) -> Result<(), PersistentStoreError>;
 
@@ -160,16 +175,17 @@ pub trait CompositionStorage: Send + Sync {
     fn name_insert_with_seq(
         &self,
         ns: NamespaceId,
-        name: String,
+        name: SealedName,
         id: CompositionId,
         incoming: Option<PerspectiveSeq>,
     ) -> Result<bool, PersistentStoreError> {
-        let stored = self.name_seq_lookup(ns, &name)?;
+        let token = name.token;
+        let stored = self.name_seq_lookup(ns, &token)?;
         if !lww_accepts_bind(stored, incoming) {
             return Ok(false);
         }
-        self.name_insert(ns, name.clone(), id)?;
-        self.name_seq_record(ns, name, incoming)?;
+        self.name_insert(ns, name, id)?;
+        self.name_seq_record(ns, token, incoming)?;
         Ok(true)
     }
 
@@ -182,7 +198,7 @@ pub trait CompositionStorage: Send + Sync {
     fn name_seq_lookup(
         &self,
         ns: NamespaceId,
-        name: &str,
+        name: &NameToken,
     ) -> Result<Option<PerspectiveSeq>, PersistentStoreError>;
 
     /// Record (or clear) the perspective seq for `(ns, name)`. Called
@@ -192,7 +208,7 @@ pub trait CompositionStorage: Send + Sync {
     fn name_seq_record(
         &self,
         ns: NamespaceId,
-        name: String,
+        name: NameToken,
         seq: Option<PerspectiveSeq>,
     ) -> Result<(), PersistentStoreError>;
 
@@ -242,7 +258,7 @@ pub trait CompositionStorage: Send + Sync {
         &self,
         comp: Composition,
         ns: NamespaceId,
-        name: String,
+        name: SealedName,
         _prior_id: Option<CompositionId>,
     ) -> Result<(), PersistentStoreError> {
         let id = comp.id;
@@ -259,7 +275,7 @@ pub trait CompositionStorage: Send + Sync {
     /// [`Self::name_remove_with_seq`] which applies the LWW guard
     /// (an older-seq Delete must not unbind a newer-seq Create's
     /// binding).
-    fn name_remove(&self, ns: NamespaceId, name: &str) -> Result<bool, PersistentStoreError>;
+    fn name_remove(&self, ns: NamespaceId, name: &NameToken) -> Result<bool, PersistentStoreError>;
 
     /// Unbind `name` in `ns` with an ingress-assigned
     /// [`PerspectiveSeq`] guard. Same cross-surface rule as
@@ -276,7 +292,7 @@ pub trait CompositionStorage: Send + Sync {
     fn name_remove_with_seq(
         &self,
         ns: NamespaceId,
-        name: &str,
+        name: &NameToken,
         incoming: Option<PerspectiveSeq>,
     ) -> Result<bool, PersistentStoreError> {
         let stored = self.name_seq_lookup(ns, name)?;
@@ -286,18 +302,17 @@ pub trait CompositionStorage: Send + Sync {
         let removed = self.name_remove(ns, name)?;
         // Clear the seq row even when the binding row was absent —
         // keeps the two indexes consistent on a stale unbind replay.
-        self.name_seq_record(ns, name.to_owned(), None)?;
+        self.name_seq_record(ns, *name, None)?;
         Ok(removed)
     }
 
-    /// Enumerate `(name, composition_id)` bindings in a namespace.
-    /// `prefix` filters by string prefix when `Some` (S3 LIST with
-    /// `?prefix=`).
+    /// Every `(name, composition_id)` binding in a namespace, in no useful
+    /// order: the store cannot read the names, so whoever opens them sorts
+    /// and filters.
     fn name_list(
         &self,
         ns: NamespaceId,
-        prefix: Option<&str>,
-    ) -> Result<Vec<(String, CompositionId)>, PersistentStoreError>;
+    ) -> Result<Vec<(SealedName, CompositionId)>, PersistentStoreError>;
 
     // -- Hydrator meta state (ADR-040 §D5, §D5.1, §D6.3, I-CP1, I-CP6) --
 
@@ -386,7 +401,12 @@ pub trait CompositionStorage: Send + Sync {
 
 /// One name binding carried by a [`ShardBase`]:
 /// `(namespace, name, composition, perspective seq stamp)`.
-pub type BaseName = (NamespaceId, String, CompositionId, Option<PerspectiveSeq>);
+pub type BaseName = (
+    NamespaceId,
+    SealedName,
+    CompositionId,
+    Option<PerspectiveSeq>,
+);
 
 /// A shard base `(κ_p, p)` (ADR-040 §D6.2, `theorem.md` D4): the
 /// composition rows a shard's log produced up to `last_applied`, which is
@@ -401,6 +421,9 @@ pub struct ShardBase {
     pub compositions: Vec<Composition>,
     /// The name binding of each row that has one.
     pub names: Vec<BaseName>,
+    /// The key check of each namespace in `names` (I-L7). A receiver whose
+    /// own check differs refuses the base.
+    pub name_checks: Vec<(NamespaceId, [u8; 32])>,
 }
 
 /// One change to the name index, from one delta.
@@ -416,7 +439,7 @@ pub enum NameOp {
         /// Namespace of the name.
         ns: NamespaceId,
         /// The name.
-        name: String,
+        name: SealedName,
         /// The composition it resolves to.
         id: CompositionId,
         /// Ingress sequence, if the write was asynchronous.
@@ -505,6 +528,8 @@ impl HydrationBatch {
 // pre-ADR-040 CompositionStore behavior.
 // ---------------------------------------------------------------------------
 
+type NameRowKey = (NamespaceId, NameToken);
+
 /// In-memory `CompositionStorage` for tests and single-node clusters.
 ///
 /// All fields use interior mutability so the `CompositionStorage`
@@ -514,16 +539,17 @@ impl HydrationBatch {
 /// `parking_lot::Mutex` here).
 pub struct MemoryStorage {
     compositions: parking_lot::Mutex<HashMap<CompositionId, Composition>>,
-    /// Name index forward: (`namespace_id`, name) → `composition_id`.
+    /// Name index forward: (`namespace_id`, token) → `composition_id` and
+    /// the sealed name.
     /// Maintained alongside the composition table; persisted as part
     /// of `apply_hydration_batch` on the leader and updated atomically
     /// with the underlying composition mutations on followers via
     /// `name_ops`.
-    names: parking_lot::Mutex<HashMap<(NamespaceId, String), CompositionId>>,
+    names: parking_lot::Mutex<HashMap<NameRowKey, (CompositionId, Vec<u8>)>>,
     /// Name index reverse: `composition_id` → (`namespace_id`, name). Used
     /// by Delete deltas to find what to unbind. A composition without
     /// a name (NFS path, internal use) has no entry here.
-    names_reverse: parking_lot::Mutex<HashMap<CompositionId, (NamespaceId, String)>>,
+    names_reverse: parking_lot::Mutex<HashMap<CompositionId, NameRowKey>>,
     /// ADR-047 MF-1: per-name perspective-seq stamp for the LWW
     /// guard. `Some(_)` = the binding was last touched by an async
     /// (decoupled-ack) write at that seq; absent = the binding was
@@ -531,7 +557,9 @@ pub struct MemoryStorage {
     /// Lives in its own map so a sync write that goes through
     /// `name_insert` keeps the existing fast path (clears the seq
     /// via `name_seq_record(None)`).
-    name_seqs: parking_lot::Mutex<HashMap<(NamespaceId, String), PerspectiveSeq>>,
+    name_seqs: parking_lot::Mutex<HashMap<NameRowKey, PerspectiveSeq>>,
+    /// Per-namespace key check (I-L7).
+    name_checks: parking_lot::Mutex<HashMap<NamespaceId, [u8; 32]>>,
     /// Per-shard last-applied sequence. Multi-shard hydrators write
     /// disjoint keys.
     last_applied_seq: parking_lot::Mutex<HashMap<ShardId, SequenceNumber>>,
@@ -564,6 +592,7 @@ impl MemoryStorage {
             names: parking_lot::Mutex::new(HashMap::new()),
             names_reverse: parking_lot::Mutex::new(HashMap::new()),
             name_seqs: parking_lot::Mutex::new(HashMap::new()),
+            name_checks: parking_lot::Mutex::new(HashMap::new()),
             last_applied_seq: parking_lot::Mutex::new(HashMap::new()),
             stuck_state: parking_lot::Mutex::new(HashMap::new()),
             halted: parking_lot::Mutex::new(HashMap::new()),
@@ -608,32 +637,54 @@ impl CompositionStorage for MemoryStorage {
         // otherwise a future PUT to the same key would resolve to a
         // dangling composition_id. The reverse map AND the per-name
         // seq stamp stay consistent.
-        if let Some((ns, name)) = self.names_reverse.lock().remove(&id) {
-            self.names.lock().remove(&(ns, name.clone()));
-            self.name_seqs.lock().remove(&(ns, name));
+        let key = self.names_reverse.lock().remove(&id);
+        if let Some(key) = key {
+            self.names.lock().remove(&key);
+            self.name_seqs.lock().remove(&key);
         }
         Ok(self.compositions.lock().remove(&id).is_some())
+    }
+
+    fn name_check(&self, ns: NamespaceId) -> Result<Option<[u8; 32]>, PersistentStoreError> {
+        Ok(self.name_checks.lock().get(&ns).copied())
+    }
+
+    fn name_check_record(
+        &self,
+        ns: NamespaceId,
+        check: [u8; 32],
+    ) -> Result<(), PersistentStoreError> {
+        self.name_checks.lock().insert(ns, check);
+        Ok(())
     }
 
     fn name_lookup(
         &self,
         ns: NamespaceId,
-        name: &str,
+        name: &NameToken,
     ) -> Result<Option<CompositionId>, PersistentStoreError> {
-        Ok(self.names.lock().get(&(ns, name.to_owned())).copied())
+        Ok(self.names.lock().get(&(ns, *name)).map(|(id, _)| *id))
     }
 
     fn name_for(
         &self,
         id: CompositionId,
-    ) -> Result<Option<(NamespaceId, String)>, PersistentStoreError> {
-        Ok(self.names_reverse.lock().get(&id).cloned())
+    ) -> Result<Option<(NamespaceId, SealedName)>, PersistentStoreError> {
+        // Forward before reverse, as every writer locks them.
+        let names = self.names.lock();
+        let Some(&(ns, token)) = self.names_reverse.lock().get(&id) else {
+            return Ok(None);
+        };
+        Ok(names.get(&(ns, token)).map(|(_, sealed)| {
+            let sealed = sealed.clone();
+            (ns, SealedName { token, sealed })
+        }))
     }
 
     fn name_insert(
         &self,
         ns: NamespaceId,
-        name: String,
+        name: SealedName,
         id: CompositionId,
     ) -> Result<(), PersistentStoreError> {
         // Overwrite-replace: if name already binds to a different
@@ -649,36 +700,35 @@ impl CompositionStorage for MemoryStorage {
         let mut names = self.names.lock();
         let mut names_reverse = self.names_reverse.lock();
         let mut name_seqs = self.name_seqs.lock();
-        if let Some(old_id) = names.get(&(ns, name.clone())).copied() {
+        let key = (ns, name.token);
+        if let Some((old_id, _)) = names.insert(key, (id, name.sealed)) {
             if old_id != id {
                 names_reverse.remove(&old_id);
             }
         }
-        if let Some((old_ns, old_name)) = names_reverse.get(&id).cloned() {
-            if old_ns != ns || old_name != name {
-                names.remove(&(old_ns, old_name.clone()));
-                name_seqs.remove(&(old_ns, old_name));
+        if let Some(old_key) = names_reverse.insert(id, key) {
+            if old_key != key {
+                names.remove(&old_key);
+                name_seqs.remove(&old_key);
             }
         }
-        names.insert((ns, name.clone()), id);
-        names_reverse.insert(id, (ns, name.clone()));
         // Sync write: clear the seq stamp.
-        name_seqs.remove(&(ns, name));
+        name_seqs.remove(&key);
         Ok(())
     }
 
     fn name_seq_lookup(
         &self,
         ns: NamespaceId,
-        name: &str,
+        name: &NameToken,
     ) -> Result<Option<PerspectiveSeq>, PersistentStoreError> {
-        Ok(self.name_seqs.lock().get(&(ns, name.to_owned())).copied())
+        Ok(self.name_seqs.lock().get(&(ns, *name)).copied())
     }
 
     fn name_seq_record(
         &self,
         ns: NamespaceId,
-        name: String,
+        name: NameToken,
         seq: Option<PerspectiveSeq>,
     ) -> Result<(), PersistentStoreError> {
         let mut name_seqs = self.name_seqs.lock();
@@ -694,14 +744,14 @@ impl CompositionStorage for MemoryStorage {
         Ok(())
     }
 
-    fn name_remove(&self, ns: NamespaceId, name: &str) -> Result<bool, PersistentStoreError> {
-        let key = (ns, name.to_owned());
+    fn name_remove(&self, ns: NamespaceId, name: &NameToken) -> Result<bool, PersistentStoreError> {
+        let key = (ns, *name);
         let mut names = self.names.lock();
         let mut names_reverse = self.names_reverse.lock();
         let mut name_seqs = self.name_seqs.lock();
         // Sync unbind: clear the seq stamp unconditionally.
         name_seqs.remove(&key);
-        if let Some(id) = names.remove(&key) {
+        if let Some((id, _)) = names.remove(&key) {
             names_reverse.remove(&id);
             Ok(true)
         } else {
@@ -712,18 +762,17 @@ impl CompositionStorage for MemoryStorage {
     fn name_list(
         &self,
         ns: NamespaceId,
-        prefix: Option<&str>,
-    ) -> Result<Vec<(String, CompositionId)>, PersistentStoreError> {
-        let mut out: Vec<(String, CompositionId)> = self
+    ) -> Result<Vec<(SealedName, CompositionId)>, PersistentStoreError> {
+        Ok(self
             .names
             .lock()
             .iter()
-            .filter(|((n, name), _)| *n == ns && prefix.is_none_or(|p| name.starts_with(p)))
-            .map(|((_, name), id)| (name.clone(), *id))
-            .collect();
-        // Stable order — S3 LIST ordering is alphabetical.
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(out)
+            .filter(|((n, _), _)| *n == ns)
+            .map(|(&(_, token), (id, sealed))| {
+                let sealed = sealed.clone();
+                (SealedName { token, sealed }, *id)
+            })
+            .collect())
     }
 
     fn last_applied_seq(&self, shard_id: ShardId) -> Result<SequenceNumber, PersistentStoreError> {
@@ -788,12 +837,12 @@ impl CompositionStorage for MemoryStorage {
                     continue;
                 }
             };
-            let key = (ns, name.clone());
+            let key = (ns, name.token);
             let stored = name_seqs.get(&key).copied();
             if !lww_accepts_bind(stored, incoming_seq) {
                 tracing::debug!(
                     ns = %ns.0,
-                    name = %name,
+                    comp_id = %id.0,
                     stored = ?stored,
                     incoming = ?incoming_seq,
                     "name-bind: skipped (LWW guard: incoming seq < stored)",
@@ -801,19 +850,17 @@ impl CompositionStorage for MemoryStorage {
                 continue;
             }
             // Overwrite-replace cascade (matches `name_insert`).
-            if let Some(old_id) = names.get(&key).copied() {
+            if let Some((old_id, _)) = names.insert(key, (id, name.sealed)) {
                 if old_id != id {
                     names_reverse.remove(&old_id);
                 }
             }
-            if let Some((old_ns, old_name)) = names_reverse.get(&id).cloned() {
-                if old_ns != ns || old_name != name {
-                    names.remove(&(old_ns, old_name.clone()));
-                    name_seqs.remove(&(old_ns, old_name));
+            if let Some(old_key) = names_reverse.insert(id, key) {
+                if old_key != key {
+                    names.remove(&old_key);
+                    name_seqs.remove(&old_key);
                 }
             }
-            names.insert(key.clone(), id);
-            names_reverse.insert(id, (ns, name));
             match incoming_seq {
                 Some(s) => {
                     name_seqs.insert(key, s);
@@ -846,6 +893,7 @@ impl CompositionStorage for MemoryStorage {
         // Hold every lock the hydrator's apply takes, so the read is one
         // instant.
         let compositions = self.compositions.lock();
+        let names_forward = self.names.lock();
         let names_reverse = self.names_reverse.lock();
         let name_seqs = self.name_seqs.lock();
         let owner = self.owner.lock();
@@ -856,19 +904,28 @@ impl CompositionStorage for MemoryStorage {
             .filter_map(|(id, _)| compositions.get(id).cloned())
             .collect();
         comps.sort_by_key(|c| c.id.0);
-        let names = comps
+        let names: Vec<BaseName> = comps
             .iter()
             .filter_map(|c| {
-                let (ns, name) = names_reverse.get(&c.id)?.clone();
-                let seq = name_seqs.get(&(ns, name.clone())).copied();
-                Some((ns, name, c.id, seq))
+                let key = *names_reverse.get(&c.id)?;
+                let sealed = names_forward.get(&key)?.1.clone();
+                let token = key.1;
+                let seq = name_seqs.get(&key).copied();
+                Some((key.0, SealedName { token, sealed }, c.id, seq))
             })
+            .collect();
+        let checks = self.name_checks.lock();
+        let spaces: std::collections::HashSet<NamespaceId> = names.iter().map(|n| n.0).collect();
+        let name_checks = spaces
+            .into_iter()
+            .filter_map(|ns| Some((ns, *checks.get(&ns)?)))
             .collect();
         Ok(ShardBase {
             shard_id,
             last_applied: last_applied.unwrap_or(SequenceNumber(0)),
             compositions: comps,
             names,
+            name_checks,
         })
     }
 
@@ -878,6 +935,13 @@ impl CompositionStorage for MemoryStorage {
         let mut names_reverse = self.names_reverse.lock();
         let mut name_seqs = self.name_seqs.lock();
         let mut owner = self.owner.lock();
+        let mut checks = self.name_checks.lock();
+        for (ns, check) in &base.name_checks {
+            if checks.get(ns).is_some_and(|c| c != check) {
+                return Err(PersistentStoreError::NameKeyMismatch(*ns));
+            }
+        }
+        checks.extend(base.name_checks);
         let shard = base.shard_id;
         let shard_rows: Vec<CompositionId> = owner
             .iter()
@@ -887,9 +951,9 @@ impl CompositionStorage for MemoryStorage {
         for id in shard_rows {
             owner.remove(&id);
             compositions.remove(&id);
-            if let Some((ns, name)) = names_reverse.remove(&id) {
-                names.remove(&(ns, name.clone()));
-                name_seqs.remove(&(ns, name));
+            if let Some(key) = names_reverse.remove(&id) {
+                names.remove(&key);
+                name_seqs.remove(&key);
             }
         }
         let mut installed = std::collections::HashSet::new();
@@ -905,13 +969,13 @@ impl CompositionStorage for MemoryStorage {
             if !installed.contains(&id) {
                 continue;
             }
-            let key = (ns, name.clone());
-            if let Some(prev) = names.insert(key.clone(), id) {
+            let key = (ns, name.token);
+            if let Some((prev, _)) = names.insert(key, (id, name.sealed)) {
                 if prev != id {
                     names_reverse.remove(&prev);
                 }
             }
-            names_reverse.insert(id, (ns, name));
+            names_reverse.insert(id, key);
             match seq {
                 Some(s) => name_seqs.insert(key, s),
                 None => name_seqs.remove(&key),
@@ -933,6 +997,7 @@ impl CompositionStorage for MemoryStorage {
 #[cfg(test)]
 mod lww_guard_tests {
     use super::*;
+    use crate::naming::testing::{sealed, token};
     use kiseki_common::ids::NodeId;
     use kiseki_common::time::HybridLogicalClock;
 
@@ -979,15 +1044,18 @@ mod lww_guard_tests {
         let ns = ns();
         // First: bind name with seq=2
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(1), Some(seq(2, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(1), Some(seq(2, 0, 1)))
             .unwrap());
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(1)));
         // Then: bind same name with seq=3, different id → wins
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(2), Some(seq(3, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(2), Some(seq(3, 0, 1)))
             .unwrap());
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(2)));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(seq(3, 0, 1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(2)));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(seq(3, 0, 1))
+        );
     }
 
     #[test]
@@ -996,15 +1064,18 @@ mod lww_guard_tests {
         let ns = ns();
         // First: bind with seq=3
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(1), Some(seq(3, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(1), Some(seq(3, 0, 1)))
             .unwrap());
         // Then: try to bind with seq=2 → REJECTED
         assert!(!store
-            .name_insert_with_seq(ns, "k".into(), id(2), Some(seq(2, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(2), Some(seq(2, 0, 1)))
             .unwrap());
         // Lookup still resolves to original id; stored seq unchanged
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(1)));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(seq(3, 0, 1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(1)));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(seq(3, 0, 1))
+        );
     }
 
     #[test]
@@ -1012,14 +1083,17 @@ mod lww_guard_tests {
         let store = MemoryStorage::new();
         let ns = ns();
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(1), Some(seq(3, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(1), Some(seq(3, 0, 1)))
             .unwrap());
         // Same seq, same id → idempotent accept (a retry of the same write).
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(1), Some(seq(3, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(1), Some(seq(3, 0, 1)))
             .unwrap());
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(1)));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(seq(3, 0, 1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(1)));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(seq(3, 0, 1))
+        );
     }
 
     #[test]
@@ -1027,12 +1101,12 @@ mod lww_guard_tests {
         let store = MemoryStorage::new();
         let ns = ns();
         // sync writes through name_insert (the plain sync entry point).
-        store.name_insert(ns, "k".into(), id(1)).unwrap();
-        store.name_insert(ns, "k".into(), id(2)).unwrap();
+        store.name_insert(ns, sealed(ns, "k"), id(1)).unwrap();
+        store.name_insert(ns, sealed(ns, "k"), id(2)).unwrap();
         // Second sync write wins — raft commit order is authoritative.
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(2)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(2)));
         // Sync clears the seq stamp.
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), None);
+        assert_eq!(store.name_seq_lookup(ns, &token(ns, "k")).unwrap(), None);
     }
 
     #[test]
@@ -1040,14 +1114,17 @@ mod lww_guard_tests {
         let store = MemoryStorage::new();
         let ns = ns();
         // Sync first: no seq stamped.
-        store.name_insert(ns, "k".into(), id(1)).unwrap();
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), None);
+        store.name_insert(ns, sealed(ns, "k"), id(1)).unwrap();
+        assert_eq!(store.name_seq_lookup(ns, &token(ns, "k")).unwrap(), None);
         // Async with Some(seq) → None < Some(_), so async wins.
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(2), Some(seq(5, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(2), Some(seq(5, 0, 1)))
             .unwrap());
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(2)));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(seq(5, 0, 1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(2)));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(seq(5, 0, 1))
+        );
     }
 
     #[test]
@@ -1056,13 +1133,16 @@ mod lww_guard_tests {
         let ns = ns();
         // Async first: stamp seq=5.
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(1), Some(seq(5, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(1), Some(seq(5, 0, 1)))
             .unwrap());
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(seq(5, 0, 1)));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(seq(5, 0, 1))
+        );
         // Sync (None) → unconditional bind. Sync wins, stamp cleared.
-        store.name_insert(ns, "k".into(), id(2)).unwrap();
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(2)));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), None);
+        store.name_insert(ns, sealed(ns, "k"), id(2)).unwrap();
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(2)));
+        assert_eq!(store.name_seq_lookup(ns, &token(ns, "k")).unwrap(), None);
     }
 
     #[test]
@@ -1072,7 +1152,7 @@ mod lww_guard_tests {
         let store = MemoryStorage::new();
         let ns = ns();
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(1), Some(seq(5, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id(1), Some(seq(5, 0, 1)))
             .unwrap());
         let batch = HydrationBatch {
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
@@ -1081,7 +1161,7 @@ mod lww_guard_tests {
             owned: Vec::new(),
             name_ops: vec![NameOp::Bind {
                 ns,
-                name: "k".into(),
+                name: sealed(ns, "k"),
                 id: id(2),
                 seq: Some(seq(2, 0, 1)),
             }],
@@ -1092,7 +1172,10 @@ mod lww_guard_tests {
             migrated_chunk_evictions: Vec::new(),
         };
         store.apply_hydration_batch(batch).unwrap();
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(1)));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(seq(5, 0, 1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(1)));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(seq(5, 0, 1))
+        );
     }
 }

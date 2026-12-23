@@ -22,7 +22,7 @@ def I_K1 (S : SecExec) : Prop :=
 /-- **I-L7**: Delta envelope has structurally separated system-visible header (cleartext/system-encrypted) and tenant-encrypted payload. Compaction operates on headers only; payloads are carried opaquely. -/
 def I_L7 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .device → ∀ t,
-    ConfinedP t (fun r => Conf S t r ∧ r.kind = .payload) a.2
+    ConfinedP t (fun r => Conf S t r ∧ r.kind ≠ .chunk) a.2
 
 /-- **I-K2**: No plaintext payload is ever sent on the wire **between Kiseki components** (gateway↔log, gateway↔chunk, inter-node fabric, inter-node replication). This does **not** cover the client protocol edge: a client authorized for the tenant receives plaintext by design — that is what I-PN3 states for the pNFS Data Server, and the S3 / NFS / FUSE gateway surfaces do the same. Scoped 2026-12-14: read literally, "between any components" contradicted I-PN3 and every shipped read path. -/
 def I_K2 (S : SecExec) : Prop :=

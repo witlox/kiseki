@@ -364,7 +364,8 @@ fn tenant_label_from_auth(resolved: Option<OrgId>) -> String {
 /// hydrator's halt mode (ADR-040 §D6.3 + I-2) and a node that has not
 /// yet obtained its system master key (GH #109) are both transient and
 /// node-local, so load balancers route around the node and the client
-/// retries. Everything else is a 500.
+/// retries. A crypto-shredded tenant is 410: gone, and no retry helps.
+/// Everything else is a 500.
 fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Response {
     match e {
         crate::error::GatewayError::ServiceUnavailable(msg) => {
@@ -378,6 +379,9 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
                     .insert(axum::http::header::RETRY_AFTER, v);
             }
             resp
+        }
+        crate::error::GatewayError::TenantShredded(msg) => {
+            s3_error_response(axum::http::StatusCode::GONE, "TenantShredded", &msg)
         }
         other => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -914,12 +918,9 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
             Ok(u) => CompositionId(u),
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
         },
-        // I-CS2 / clause (R): a node that cannot meet the read floor
-        // answers unavailable, never absent.
-        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")]).into_response();
-        }
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        // I-CS2 / clause (R): a node that cannot answer says so, never
+        // "absent". Nor does a failed lookup (I-L7).
+        Err(e) => return gateway_error_fallback(e),
     };
 
     match state
@@ -939,9 +940,10 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
             ],
         )
             .into_response(),
-        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
-            (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")]).into_response()
-        }
+        Err(
+            e @ (crate::error::GatewayError::ServiceUnavailable(_)
+            | crate::error::GatewayError::TenantShredded(_)),
+        ) => gateway_error_fallback(e),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -2968,5 +2970,65 @@ mod tests {
             .header("authorization", auth)
             .body(Body::from(body.to_vec()))
             .unwrap()
+    }
+
+    /// I-L7: without the tenant's key a name is neither found nor missing.
+    /// Every verb on it says "retry", and "gone" after a shred. A multipart
+    /// completion refused for the key can be repeated once it is back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_without_its_key_is_not_a_missing_object() {
+        use kiseki_composition::sealing::DeltaCodecError;
+        let ns = namespace_from_bucket("b");
+        let (gw, keys) = crate::test_keys::gateway(ns);
+        let gw = Arc::new(gw);
+        let app = s3_router(
+            crate::s3::S3Gateway::new(Arc::clone(&gw)),
+            crate::test_keys::tenant(),
+        );
+        let send = |method: &'static str, uri: String| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::from("x"))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        assert_eq!(send("PUT", "/b/known".into()).await, StatusCode::OK);
+        let upload = gw.start_multipart(ns).await.unwrap();
+        gw.upload_part(&upload, 1, b"part").await.unwrap();
+
+        for (verdict, want) in [
+            (
+                DeltaCodecError::KeyUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (DeltaCodecError::TenantShredded, StatusCode::GONE),
+        ] {
+            keys.set(Some(verdict));
+            for method in ["GET", "HEAD", "DELETE", "PUT"] {
+                for key in ["known", "unknown"] {
+                    let got = send(method, format!("/b/{key}")).await;
+                    assert_eq!(got, want, "{verdict:?}: {method} {key}");
+                }
+            }
+            assert_eq!(send("GET", "/b".into()).await, want, "{verdict:?}: list");
+            if verdict == DeltaCodecError::KeyUnavailable {
+                let refused = gw.complete_multipart(&upload, Some("mp")).await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(crate::error::GatewayError::ServiceUnavailable(_))
+                    ),
+                    "{refused:?}"
+                );
+                keys.set(None);
+                gw.complete_multipart(&upload, Some("mp")).await.unwrap();
+                assert_eq!(send("GET", "/b/mp".into()).await, StatusCode::OK);
+                assert_eq!(send("GET", "/b/known".into()).await, StatusCode::OK);
+            }
+        }
     }
 }

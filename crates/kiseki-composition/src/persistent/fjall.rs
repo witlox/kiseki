@@ -14,8 +14,9 @@
 //! database:
 //!
 //! - `comps`     — `comp_id.0.as_bytes()` → `[version][postcard(Composition)]`
-//! - `names`     — 16-byte `ns_id` || name → `comp_id.0.as_bytes()`
-//! - `names_rev` — `comp_id.0.as_bytes()` → 16-byte `ns_id` || name
+//! - `names`     — 16-byte `ns_id` || 32-byte token → 16-byte `comp_id` ||
+//!   sealed name (I-L7: no name is on disk in clear)
+//! - `names_rev` — `comp_id.0.as_bytes()` → 16-byte `ns_id` || token
 //! - `meta`      — fixed string keys (`last_applied_seq`,
 //!   `stuck_state`, `halted`, `schema_version`)
 //!
@@ -52,10 +53,11 @@ use super::error::PersistentStoreError;
 use super::storage::{lww_accepts_bind, CompositionStorage, HydrationBatch, NameOp, ShardBase};
 use crate::composition::Composition;
 use crate::namespace::Namespace;
+use crate::naming::{NameToken, SealedName};
 
 use super::encoding::{
-    decode_composition, decode_stuck_state, encode_composition, encode_stuck_state, name_key,
-    COMPOSITION_RECORD_SCHEMA_VERSION,
+    decode_composition, decode_name_key, decode_name_row, decode_stuck_state, encode_composition,
+    encode_name_row, encode_stuck_state, name_key, COMPOSITION_RECORD_SCHEMA_VERSION,
 };
 
 // Each fjall keyspace is its own physical LSM-tree (column-family
@@ -75,8 +77,9 @@ const KS_OWNER: &str = "owner";
 const KS_OWNER_REV: &str = "owner_rev";
 
 /// Store layout this binary writes and requires. 2 = per-shard row
-/// attribution (ADR-040 §D6.2). A store without the stamp is layout 1.
-pub const STORE_LAYOUT: u8 = 2;
+/// attribution (ADR-040 §D6.2); 3 = names and attributes sealed (I-L7).
+/// A store without the stamp is layout 1.
+pub const STORE_LAYOUT: u8 = 3;
 
 fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);
@@ -142,6 +145,13 @@ mod meta_keys {
     /// Namespace record key: `b"namespace:" || namespace_uuid_bytes`.
     pub fn namespace(id: kiseki_common::ids::NamespaceId) -> Vec<u8> {
         let mut out = NAMESPACE_PREFIX.to_vec();
+        out.extend_from_slice(id.0.as_bytes());
+        out
+    }
+
+    /// Key check of a namespace's names (I-L7): `b"name_check:" || ns`.
+    pub fn name_check(id: kiseki_common::ids::NamespaceId) -> Vec<u8> {
+        let mut out = b"name_check:".to_vec();
         out.extend_from_slice(id.0.as_bytes());
         out
     }
@@ -332,6 +342,14 @@ impl FjallStorage {
         Ok(())
     }
 
+    /// The composition the name at `key` is bound to.
+    fn bound_id(&self, key: &[u8]) -> Result<Option<CompositionId>, PersistentStoreError> {
+        match self.names.get(key)? {
+            None => Ok(None),
+            Some(row) => Ok(Some(decode_name_row(&row)?.0)),
+        }
+    }
+
     /// Open or create a fjall database at `path`.
     pub fn open(path: &Path) -> Result<Self, PersistentStoreError> {
         let db = Database::builder(path).open()?;
@@ -358,9 +376,9 @@ impl FjallStorage {
                     supported: COMPOSITION_RECORD_SCHEMA_VERSION,
                 });
             }
-            // An existing store must carry the attribution layout: rows
-            // written before it have no owner, so a shard base exported
-            // from them would be silently incomplete. Refuse (D4).
+            // Refuse an older layout (D4): before 2, rows have no owner, so
+            // a shard base exported from them would be silently
+            // incomplete; before 3, names lie in clear (I-L7).
             let layout = meta
                 .get(meta_keys::LAYOUT)?
                 .and_then(|l| l.first().copied())
@@ -530,60 +548,58 @@ impl CompositionStorage for FjallStorage {
         Ok(existed)
     }
 
+    fn name_check(&self, ns: NamespaceId) -> Result<Option<[u8; 32]>, PersistentStoreError> {
+        self.meta
+            .get(meta_keys::name_check(ns))?
+            .map(|v| check_from_bytes(&v))
+            .transpose()
+    }
+
+    fn name_check_record(
+        &self,
+        ns: NamespaceId,
+        check: [u8; 32],
+    ) -> Result<(), PersistentStoreError> {
+        self.meta
+            .insert(meta_keys::name_check(ns), check.as_slice())?;
+        self.persist_after_write()
+    }
+
     fn name_lookup(
         &self,
         ns: NamespaceId,
-        name: &str,
+        name: &NameToken,
     ) -> Result<Option<CompositionId>, PersistentStoreError> {
         let key = name_key(ns, name);
         match self.names.get(&key)? {
             None => Ok(None),
-            Some(slice) => {
-                let bytes = slice.as_ref();
-                if bytes.len() != 16 {
-                    return Err(PersistentStoreError::Decode(format!(
-                        "name forward value has wrong length: {}",
-                        bytes.len()
-                    )));
-                }
-                let mut buf = [0u8; 16];
-                buf.copy_from_slice(bytes);
-                Ok(Some(CompositionId(uuid::Uuid::from_bytes(buf))))
-            }
+            Some(row) => Ok(Some(decode_name_row(&row)?.0)),
         }
     }
 
     fn name_for(
         &self,
         id: CompositionId,
-    ) -> Result<Option<(NamespaceId, String)>, PersistentStoreError> {
-        match self.names_rev.get(id.0.as_bytes())? {
-            None => Ok(None),
-            Some(slice) => {
-                let bytes = slice.as_ref();
-                if bytes.len() < 16 {
-                    return Err(PersistentStoreError::Decode(format!(
-                        "name reverse value too short: {}",
-                        bytes.len()
-                    )));
-                }
-                let mut ns_buf = [0u8; 16];
-                ns_buf.copy_from_slice(&bytes[..16]);
-                let name = std::str::from_utf8(&bytes[16..])
-                    .map_err(|e| PersistentStoreError::Decode(format!("name reverse utf8: {e}")))?
-                    .to_owned();
-                Ok(Some((NamespaceId(uuid::Uuid::from_bytes(ns_buf)), name)))
-            }
-        }
+    ) -> Result<Option<(NamespaceId, SealedName)>, PersistentStoreError> {
+        let Some(key) = self.names_rev.get(id.0.as_bytes())? else {
+            return Ok(None);
+        };
+        let (ns, token) = decode_name_key(&key)?;
+        // A concurrent unbind may have taken the row in between.
+        let Some(row) = self.names.get(&key)? else {
+            return Ok(None);
+        };
+        let sealed = decode_name_row(&row)?.1.to_vec();
+        Ok(Some((ns, SealedName { token, sealed })))
     }
 
     fn name_insert(
         &self,
         ns: NamespaceId,
-        name: String,
+        name: SealedName,
         id: CompositionId,
     ) -> Result<(), PersistentStoreError> {
-        let new_key = name_key(ns, &name);
+        let new_key = name_key(ns, &name.token);
         let id_bytes = id.0.as_bytes();
 
         // Overwrite-replace semantics matching redb: if the new
@@ -596,13 +612,13 @@ impl CompositionStorage for FjallStorage {
         // `name_insert` is the sync-surface path — clears any
         // stored perspective-seq stamp for this name (so the next
         // async write with `Some(seq)` wins LWW).
-        let prev_id = self.names.get(&new_key)?.map(|s| s.to_vec());
+        let prev_id = self.bound_id(&new_key)?;
         let old_rev_for_id = self.names_rev.get(id_bytes)?.map(|s| s.to_vec());
 
         let mut batch = self.db.batch();
         if let Some(prev) = prev_id {
-            if prev.as_slice() != id_bytes.as_slice() {
-                batch.remove(&self.names_rev, prev);
+            if prev != id {
+                batch.remove(&self.names_rev, prev.0.as_bytes().to_vec());
             }
         }
         if let Some(old_rev) = old_rev_for_id {
@@ -611,7 +627,11 @@ impl CompositionStorage for FjallStorage {
                 batch.remove(&self.name_seqs, old_rev);
             }
         }
-        batch.insert(&self.names, new_key.clone(), id_bytes.to_vec());
+        batch.insert(
+            &self.names,
+            new_key.clone(),
+            encode_name_row(id, &name.sealed),
+        );
         batch.insert(&self.names_rev, id_bytes.to_vec(), new_key.clone());
         // Sync write: clear the seq stamp (treat sync as -∞).
         batch.remove(&self.name_seqs, new_key);
@@ -622,7 +642,7 @@ impl CompositionStorage for FjallStorage {
     fn name_seq_lookup(
         &self,
         ns: NamespaceId,
-        name: &str,
+        name: &NameToken,
     ) -> Result<Option<PerspectiveSeq>, PersistentStoreError> {
         let key = name_key(ns, name);
         match self.name_seqs.get(&key)? {
@@ -634,7 +654,7 @@ impl CompositionStorage for FjallStorage {
     fn name_seq_record(
         &self,
         ns: NamespaceId,
-        name: String,
+        name: NameToken,
         seq: Option<PerspectiveSeq>,
     ) -> Result<(), PersistentStoreError> {
         let key = name_key(ns, &name);
@@ -647,15 +667,15 @@ impl CompositionStorage for FjallStorage {
         self.persist_after_write()
     }
 
-    fn name_remove(&self, ns: NamespaceId, name: &str) -> Result<bool, PersistentStoreError> {
+    fn name_remove(&self, ns: NamespaceId, name: &NameToken) -> Result<bool, PersistentStoreError> {
         let key = name_key(ns, name);
-        let existed_id = self.names.get(&key)?.map(|s| s.to_vec());
+        let existed_id = self.bound_id(&key)?;
         let mut batch = self.db.batch();
         // Sync unbind: clear the seq stamp unconditionally.
         batch.remove(&self.name_seqs, key.clone());
-        let removed = if let Some(id_bytes) = existed_id {
+        let removed = if let Some(id) = existed_id {
             batch.remove(&self.names, key);
-            batch.remove(&self.names_rev, id_bytes);
+            batch.remove(&self.names_rev, id.0.as_bytes().to_vec());
             true
         } else {
             false
@@ -668,45 +688,15 @@ impl CompositionStorage for FjallStorage {
     fn name_list(
         &self,
         ns: NamespaceId,
-        prefix: Option<&str>,
-    ) -> Result<Vec<(String, CompositionId)>, PersistentStoreError> {
-        // Keys are 16-byte ns_id || name. Prefix-scan the namespace
-        // segment (free range scan via the LSM ordering); filter
-        // by `prefix` in-process — keys are short.
-        let ns_prefix = ns.0.as_bytes();
-        let mut out: Vec<(String, CompositionId)> = Vec::new();
-        for entry in self.names.prefix(ns_prefix) {
+    ) -> Result<Vec<(SealedName, CompositionId)>, PersistentStoreError> {
+        let mut out = Vec::new();
+        for entry in self.names.prefix(ns.0.as_bytes()) {
             let (k, v) = entry.into_inner()?;
-            let kbytes = k.as_ref();
-            if kbytes.len() < 16 {
-                continue;
-            }
-            let name = std::str::from_utf8(&kbytes[16..])
-                .map_err(|e| PersistentStoreError::Decode(format!("name forward utf8: {e}")))?;
-            if let Some(p) = prefix {
-                if !name.starts_with(p) {
-                    continue;
-                }
-            }
-            let vbytes = v.as_ref();
-            if vbytes.len() != 16 {
-                return Err(PersistentStoreError::Decode(format!(
-                    "name forward value has wrong length: {}",
-                    vbytes.len()
-                )));
-            }
-            let mut id_buf = [0u8; 16];
-            id_buf.copy_from_slice(vbytes);
-            out.push((
-                name.to_owned(),
-                CompositionId(uuid::Uuid::from_bytes(id_buf)),
-            ));
+            let (_, token) = decode_name_key(&k)?;
+            let (id, sealed) = decode_name_row(&v)?;
+            let sealed = sealed.to_vec();
+            out.push((SealedName { token, sealed }, id));
         }
-        // Stable order — S3 LIST ordering is alphabetical. The LSM
-        // iterator yields key-sorted output, but the merge-sort
-        // across memtables can interleave entries with the same
-        // logical position; sort defensively.
-        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -803,7 +793,7 @@ impl CompositionStorage for FjallStorage {
                     continue;
                 }
             };
-            let new_key = name_key(ns, &name);
+            let new_key = name_key(ns, &name.token);
             let id_bytes = id.0.as_bytes();
             let stored = match name_seqs.get(&new_key)? {
                 Some(bytes) => Some(decode_name_seq(&bytes)?),
@@ -812,16 +802,17 @@ impl CompositionStorage for FjallStorage {
             if !lww_accepts_bind(stored, incoming_seq) {
                 tracing::debug!(
                     ns = %ns.0,
-                    name = %name,
+                    comp_id = %id.0,
                     stored = ?stored,
                     incoming = ?incoming_seq,
                     "name-bind: skipped (LWW guard: incoming seq < stored)",
                 );
                 continue;
             }
-            if let Some(prev) = names.get(&new_key)? {
-                if prev.as_slice() != id_bytes.as_slice() {
-                    names_rev.remove(&mut wb, prev);
+            if let Some(row) = names.get(&new_key)? {
+                let prev = decode_name_row(&row)?.0;
+                if prev != id {
+                    names_rev.remove(&mut wb, prev.0.as_bytes().to_vec());
                 }
             }
             if let Some(old) = names_rev.get(id_bytes)? {
@@ -830,7 +821,7 @@ impl CompositionStorage for FjallStorage {
                     name_seqs.remove(&mut wb, old);
                 }
             }
-            names.insert(&mut wb, new_key.clone(), id_bytes.to_vec());
+            names.insert(&mut wb, new_key.clone(), encode_name_row(id, &name.sealed));
             names_rev.insert(&mut wb, id_bytes.to_vec(), new_key.clone());
             match incoming_seq {
                 Some(s) => name_seqs.insert(&mut wb, new_key, encode_name_seq(s).to_vec()),
@@ -912,6 +903,7 @@ impl CompositionStorage for FjallStorage {
         };
         let mut compositions = Vec::new();
         let mut names = Vec::new();
+        let mut name_checks: Vec<(NamespaceId, [u8; 32])> = Vec::new();
         for entry in snap.prefix(&self.owner, shard_id.0.as_bytes()) {
             let key = entry.key()?;
             let id = comp_from_bytes(&key[16..])?;
@@ -920,13 +912,21 @@ impl CompositionStorage for FjallStorage {
             };
             compositions.push(decode_composition(&bytes)?);
             if let Some(nk) = snap.get(&self.names_rev, id.0.as_bytes())? {
-                let (ns, name) =
-                    super::encoding::decode_name_key(&nk).map_err(PersistentStoreError::Decode)?;
+                let (ns, token) = decode_name_key(&nk)?;
+                let Some(row) = snap.get(&self.names, nk.as_ref())? else {
+                    continue;
+                };
+                let sealed = decode_name_row(&row)?.1.to_vec();
                 let seq = match snap.get(&self.name_seqs, nk.as_ref())? {
                     Some(v) => Some(decode_name_seq(v.as_ref())?),
                     None => None,
                 };
-                names.push((ns, name, id, seq));
+                names.push((ns, SealedName { token, sealed }, id, seq));
+                if !name_checks.iter().any(|(n, _)| *n == ns) {
+                    if let Some(c) = snap.get(&self.meta, meta_keys::name_check(ns))? {
+                        name_checks.push((ns, check_from_bytes(&c)?));
+                    }
+                }
             }
         }
         Ok(ShardBase {
@@ -934,12 +934,19 @@ impl CompositionStorage for FjallStorage {
             last_applied,
             compositions,
             names,
+            name_checks,
         })
     }
 
     fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError> {
         let shard = base.shard_id;
         let mut wb = self.db.batch();
+        for (ns, check) in &base.name_checks {
+            if self.name_check(*ns)?.is_some_and(|c| c != *check) {
+                return Err(PersistentStoreError::NameKeyMismatch(*ns));
+            }
+            wb.insert(&self.meta, meta_keys::name_check(*ns), check.to_vec());
+        }
         // Drop the shard's current rows and their name bindings.
         for entry in self.owner.prefix(shard.0.as_bytes()) {
             let key = entry.key()?;
@@ -977,13 +984,13 @@ impl CompositionStorage for FjallStorage {
             if !installed.contains(id) {
                 continue;
             }
-            let nk = name_key(*ns, name);
-            if let Some(prev) = self.names.get(&nk)? {
-                if prev.as_ref() != id.0.as_bytes().as_slice() {
-                    wb.remove(&self.names_rev, prev.to_vec());
+            let nk = name_key(*ns, &name.token);
+            if let Some(prev) = self.bound_id(&nk)? {
+                if prev != *id {
+                    wb.remove(&self.names_rev, prev.0.as_bytes().to_vec());
                 }
             }
-            wb.insert(&self.names, nk.clone(), id.0.as_bytes().to_vec());
+            wb.insert(&self.names, nk.clone(), encode_name_row(*id, &name.sealed));
             wb.insert(&self.names_rev, id.0.as_bytes().to_vec(), nk.clone());
             match seq {
                 Some(s) => wb.insert(&self.name_seqs, nk, encode_name_seq(*s).to_vec()),
@@ -1010,7 +1017,7 @@ impl CompositionStorage for FjallStorage {
         &self,
         comp: Composition,
         ns: NamespaceId,
-        name: String,
+        name: SealedName,
         prior_id: Option<CompositionId>,
     ) -> Result<(), PersistentStoreError> {
         // One `WriteBatch` covers the composition row + the forward
@@ -1030,24 +1037,28 @@ impl CompositionStorage for FjallStorage {
         // didn't have the result handy.
         let id = comp.id;
         let id_bytes = id.0.as_bytes();
-        let new_key = name_key(ns, &name);
+        let new_key = name_key(ns, &name.token);
         let comp_bytes = encode_composition(&comp)?;
 
         // Resolve the forward cascade: prefer caller-supplied
         // prior_id, fall back to a fjall.get.
-        let prev_id_bytes: Option<Vec<u8>> = match prior_id {
-            Some(id) => Some(id.0.as_bytes().to_vec()),
-            None => self.names.get(&new_key)?.map(|s| s.to_vec()),
+        let prev_id = match prior_id {
+            Some(id) => Some(id),
+            None => self.bound_id(&new_key)?,
         };
 
         let mut batch = self.db.batch();
         batch.insert(&self.comps, id_bytes.to_vec(), comp_bytes);
-        if let Some(prev) = prev_id_bytes {
-            if prev.as_slice() != id_bytes.as_slice() {
-                batch.remove(&self.names_rev, prev);
+        if let Some(prev) = prev_id {
+            if prev != id {
+                batch.remove(&self.names_rev, prev.0.as_bytes().to_vec());
             }
         }
-        batch.insert(&self.names, new_key.clone(), id_bytes.to_vec());
+        batch.insert(
+            &self.names,
+            new_key.clone(),
+            encode_name_row(id, &name.sealed),
+        );
         batch.insert(&self.names_rev, id_bytes.to_vec(), new_key.clone());
         // Sync surface (gateway create_with_name): clear the
         // perspective-seq stamp (ADR-047 MF-9). Async producers
@@ -1056,6 +1067,11 @@ impl CompositionStorage for FjallStorage {
         batch.commit()?;
         self.persist_after_write()
     }
+}
+
+fn check_from_bytes(b: &[u8]) -> Result<[u8; 32], PersistentStoreError> {
+    b.try_into()
+        .map_err(|_| PersistentStoreError::Decode(format!("name check has length {}", b.len())))
 }
 
 fn shard_from_bytes(b: &[u8]) -> Result<ShardId, PersistentStoreError> {
@@ -1075,6 +1091,7 @@ fn comp_from_bytes(b: &[u8]) -> Result<CompositionId, PersistentStoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::naming::testing::{key, sealed, token};
     use kiseki_common::ids::OrgId;
 
     fn name_binds(
@@ -1082,7 +1099,12 @@ mod tests {
     ) -> Vec<NameOp> {
         names
             .into_iter()
-            .map(|(ns, name, id, seq)| NameOp::Bind { ns, name, id, seq })
+            .map(|(ns, name, id, seq)| NameOp::Bind {
+                ns,
+                name: sealed(ns, &name),
+                id,
+                seq,
+            })
             .collect()
     }
 
@@ -1134,7 +1156,10 @@ mod tests {
             }
             NameOp::Bind {
                 ns: NamespaceId(uuid::Uuid::from_u128(case)),
-                name: ["a", "b"][k / 2 % 2].into(),
+                name: sealed(
+                    NamespaceId(uuid::Uuid::from_u128(case)),
+                    ["a", "b"][k / 2 % 2],
+                ),
                 id,
                 seq: [None, Some(seq(5)), Some(seq(10))][k / 4],
             }
@@ -1170,8 +1195,8 @@ mod tests {
             let ns = NamespaceId(uuid::Uuid::from_u128(case as u128));
             let index = |store: &dyn CompositionStorage| {
                 (
-                    ["a", "b"].map(|n| store.name_lookup(ns, n).unwrap()),
-                    ["a", "b"].map(|n| store.name_seq_lookup(ns, n).unwrap()),
+                    ["a", "b"].map(|n| store.name_lookup(ns, &token(ns, n)).unwrap()),
+                    ["a", "b"].map(|n| store.name_seq_lookup(ns, &token(ns, n)).unwrap()),
                     ids(case as u128).map(|id| store.name_for(id).unwrap()),
                 )
             };
@@ -1405,14 +1430,19 @@ mod tests {
                     wb.insert(&split.comps, comp.id.0.as_bytes().to_vec(), bytes);
                 }
                 for (ns_id, name, id, seq) in &name_inserts {
-                    let new_key = name_key(*ns_id, name);
+                    let name = sealed(*ns_id, name);
+                    let new_key = name_key(*ns_id, &name.token);
                     let id_bytes = id.0.as_bytes();
                     // Same 3 point reads `apply_hydration_batch` pays.
                     let stored = split.name_seqs.get(&new_key).unwrap();
                     assert!(stored.is_none(), "fresh name");
                     let _prev = split.names.get(&new_key).unwrap();
                     let _old_rev = split.names_rev.get(id_bytes).unwrap();
-                    wb.insert(&split.names, new_key.clone(), id_bytes.to_vec());
+                    wb.insert(
+                        &split.names,
+                        new_key.clone(),
+                        encode_name_row(*id, &name.sealed),
+                    );
                     wb.insert(&split.names_rev, id_bytes.to_vec(), new_key.clone());
                     wb.insert(
                         &split.name_seqs,
@@ -1478,7 +1508,7 @@ mod tests {
         let n = 10_000u32;
         for i in 0..n {
             let name = format!("bench/run-2026-06-10/objects/obj-{:08}", i % 5000 + 1);
-            let _ = store.name_lookup(ns, &name).unwrap();
+            let _ = store.name_lookup(ns, &token(ns, &name)).unwrap();
         }
         let per_lookup = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
         println!();
@@ -1552,7 +1582,7 @@ mod tests {
         let (ops0, fsy0) = (store.write_ops.load(Relaxed), store.fsyncs.load(Relaxed));
         let comp_a = make_comp(1);
         store
-            .put_with_name(comp_a.clone(), ns, "alpha".into(), None)
+            .put_with_name(comp_a.clone(), ns, sealed(ns, "alpha"), None)
             .unwrap();
         let a_ops = store.write_ops.load(Relaxed) - ops0;
         let a_fsyncs = store.fsyncs.load(Relaxed) - fsy0;
@@ -1563,7 +1593,9 @@ mod tests {
         let (ops1, fsy1) = (store.write_ops.load(Relaxed), store.fsyncs.load(Relaxed));
         let comp_b = make_comp(2);
         store.put(comp_b.clone()).unwrap();
-        store.name_insert(ns, "beta".into(), comp_b.id).unwrap();
+        store
+            .name_insert(ns, sealed(ns, "beta"), comp_b.id)
+            .unwrap();
         let b_ops = store.write_ops.load(Relaxed) - ops1;
         let b_fsyncs = store.fsyncs.load(Relaxed) - fsy1;
 
@@ -1597,9 +1629,15 @@ mod tests {
 
         // The write actually happened: a counting gate must not pass on
         // a path that silently did nothing.
-        assert_eq!(store.name_lookup(ns, "alpha").unwrap(), Some(comp_a.id));
+        assert_eq!(
+            store.name_lookup(ns, &token(ns, "alpha")).unwrap(),
+            Some(comp_a.id)
+        );
         assert_eq!(store.get(comp_a.id).unwrap(), Some(comp_a));
-        assert_eq!(store.name_lookup(ns, "beta").unwrap(), Some(comp_b.id));
+        assert_eq!(
+            store.name_lookup(ns, &token(ns, "beta")).unwrap(),
+            Some(comp_b.id)
+        );
     }
 
     /// Perf GATE + measurement: the gateway PUT path **serializes on fjall's
@@ -1711,7 +1749,9 @@ mod tests {
                             let comp = make_comp((rep * N + i + 1) as u8);
                             scope.spawn(move || {
                                 b.wait();
-                                store.put_with_name(comp, ns, name, None).unwrap();
+                                store
+                                    .put_with_name(comp, ns, sealed(ns, &name), None)
+                                    .unwrap();
                             })
                         })
                         .collect();
@@ -1776,7 +1816,10 @@ mod tests {
         for i in 0..N {
             let want = format!("shared-r0-op{i}");
             assert!(
-                shared[0].name_lookup(ns, &want).unwrap().is_some(),
+                shared[0]
+                    .name_lookup(ns, &token(ns, &want))
+                    .unwrap()
+                    .is_some(),
                 "shared arm lost the write for {want}"
             );
         }
@@ -1817,27 +1860,40 @@ mod tests {
         let store = FjallStorage::open(dir.path()).unwrap();
         let id = CompositionId(uuid::Uuid::from_u128(42));
         let ns = NamespaceId(uuid::Uuid::from_u128(2));
-        store.name_insert(ns, "alpha".into(), id).unwrap();
-        assert_eq!(store.name_lookup(ns, "alpha").unwrap(), Some(id));
-        assert_eq!(store.name_for(id).unwrap(), Some((ns, "alpha".to_string())));
-        assert!(store.name_remove(ns, "alpha").unwrap());
-        assert_eq!(store.name_lookup(ns, "alpha").unwrap(), None);
+        store.name_insert(ns, sealed(ns, "alpha"), id).unwrap();
+        assert_eq!(
+            store.name_lookup(ns, &token(ns, "alpha")).unwrap(),
+            Some(id)
+        );
+        assert_eq!(store.name_for(id).unwrap(), Some((ns, sealed(ns, "alpha"))));
+        assert!(store.name_remove(ns, &token(ns, "alpha")).unwrap());
+        assert_eq!(store.name_lookup(ns, &token(ns, "alpha")).unwrap(), None);
         assert_eq!(store.name_for(id).unwrap(), None);
     }
 
     #[test]
-    fn name_list_prefix_scan() {
+    fn name_list_scans_one_namespace() {
         let dir = tempfile::tempdir().unwrap();
         let store = FjallStorage::open(dir.path()).unwrap();
         let ns = NamespaceId(uuid::Uuid::from_u128(2));
         for (i, n) in ["alpha", "beta", "alphabet"].iter().enumerate() {
             let id = CompositionId(uuid::Uuid::from_u128(i as u128 + 100));
-            store.name_insert(ns, (*n).to_string(), id).unwrap();
+            store.name_insert(ns, sealed(ns, n), id).unwrap();
         }
-        let all = store.name_list(ns, None).unwrap();
-        assert_eq!(all.len(), 3);
-        let alpha_only = store.name_list(ns, Some("alpha")).unwrap();
-        assert_eq!(alpha_only.len(), 2);
+        // A longer namespace must not leak into the scan.
+        let other = NamespaceId(uuid::Uuid::from_u128(3));
+        let stray = CompositionId(uuid::Uuid::from_u128(200));
+        store
+            .name_insert(other, sealed(other, "alpha"), stray)
+            .unwrap();
+        let mut all: Vec<String> = store
+            .name_list(ns)
+            .unwrap()
+            .iter()
+            .map(|(n, _)| crate::naming::NameKey::open(&key(), n).unwrap())
+            .collect();
+        all.sort();
+        assert_eq!(all, ["alpha", "alphabet", "beta"]);
     }
 
     #[test]
@@ -1870,13 +1926,16 @@ mod tests {
         let id1 = CompositionId(uuid::Uuid::from_u128(1));
         let id2 = CompositionId(uuid::Uuid::from_u128(2));
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id1, Some(ps(2, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id1, Some(ps(2, 0, 1)))
             .unwrap());
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id2, Some(ps(3, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id2, Some(ps(3, 0, 1)))
             .unwrap());
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id2));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(ps(3, 0, 1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id2));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(ps(3, 0, 1))
+        );
     }
 
     #[test]
@@ -1887,13 +1946,16 @@ mod tests {
         let id1 = CompositionId(uuid::Uuid::from_u128(1));
         let id2 = CompositionId(uuid::Uuid::from_u128(2));
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id1, Some(ps(3, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id1, Some(ps(3, 0, 1)))
             .unwrap());
         assert!(!store
-            .name_insert_with_seq(ns, "k".into(), id2, Some(ps(2, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id2, Some(ps(2, 0, 1)))
             .unwrap());
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id1));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(ps(3, 0, 1)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id1));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(ps(3, 0, 1))
+        );
     }
 
     #[test]
@@ -1904,23 +1966,26 @@ mod tests {
         {
             let store = FjallStorage::open(dir.path()).unwrap();
             assert!(store
-                .name_insert_with_seq(ns, "k".into(), id1, Some(ps(42, 7, 9)))
+                .name_insert_with_seq(ns, sealed(ns, "k"), id1, Some(ps(42, 7, 9)))
                 .unwrap());
         }
         // Re-open: the per-name seq must survive a restart (fjall WAL).
         let store = FjallStorage::open(dir.path()).unwrap();
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id1));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(ps(42, 7, 9)));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id1));
+        assert_eq!(
+            store.name_seq_lookup(ns, &token(ns, "k")).unwrap(),
+            Some(ps(42, 7, 9))
+        );
         // And the LWW guard still works post-restart.
         assert!(!store
             .name_insert_with_seq(
                 ns,
-                "k".into(),
+                sealed(ns, "k"),
                 CompositionId(uuid::Uuid::from_u128(99)),
                 Some(ps(41, 0, 0))
             )
             .unwrap());
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id1));
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id1));
     }
 
     #[test]
@@ -1931,12 +1996,12 @@ mod tests {
         let id1 = CompositionId(uuid::Uuid::from_u128(1));
         let id2 = CompositionId(uuid::Uuid::from_u128(2));
         assert!(store
-            .name_insert_with_seq(ns, "k".into(), id1, Some(ps(5, 0, 1)))
+            .name_insert_with_seq(ns, sealed(ns, "k"), id1, Some(ps(5, 0, 1)))
             .unwrap());
         // Sync overwrite clears the stamp.
-        store.name_insert(ns, "k".into(), id2).unwrap();
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id2));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), None);
+        store.name_insert(ns, sealed(ns, "k"), id2).unwrap();
+        assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id2));
+        assert_eq!(store.name_seq_lookup(ns, &token(ns, "k")).unwrap(), None);
     }
 
     // ADR-040 §D6.2: per-shard attribution, export and atomic install.
@@ -1982,7 +2047,7 @@ mod tests {
         let mut ids: Vec<_> = base.compositions.iter().map(|c| c.id).collect();
         ids.sort_by_key(|i| i.0);
         assert_eq!(ids, vec![c1.id, c2.id]);
-        assert_eq!(base.names, vec![(ns, "one".to_string(), c1.id, None)]);
+        assert_eq!(base.names, vec![(ns, sealed(ns, "one"), c1.id, None)]);
 
         // A remove drops the attribution with the row.
         let mut rm = HydrationBatch::advance(a, SequenceNumber(8));
@@ -2034,7 +2099,10 @@ mod tests {
         assert!(!store.halted(a).unwrap());
         assert_eq!(store.get(c1.id).unwrap(), Some(c1.clone()));
         assert_eq!(store.get(c2.id).unwrap(), Some(c2));
-        assert_eq!(store.name_lookup(ns, "one").unwrap(), Some(c1.id));
+        assert_eq!(
+            store.name_lookup(ns, &token(ns, "one")).unwrap(),
+            Some(c1.id)
+        );
         assert_eq!(
             store.get(stale.id).unwrap(),
             None,

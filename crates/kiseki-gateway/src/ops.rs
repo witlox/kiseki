@@ -461,6 +461,20 @@ pub trait GatewayOps: Send + Sync {
         Ok(())
     }
 
+    /// I-L7: whether this node can read the object names of `namespace_id`
+    /// now. A surface that keeps names in memory asks before it answers
+    /// from them, so they end with the tenant's keys.
+    ///
+    /// Default: yes (gateways that seal nothing).
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] without the tenant's key,
+    /// [`GatewayError::TenantShredded`] once there is none.
+    async fn names_readable(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        let _ = namespace_id;
+        Ok(())
+    }
+
     /// Ensure a namespace exists in the composition store.
     ///
     /// Called by `create_bucket` to register the namespace before any
@@ -531,6 +545,9 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     }
     async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).posix_read_floor(namespace_id).await
+    }
+    async fn names_readable(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        (**self).names_readable(namespace_id).await
     }
     async fn lookup_object_by_name(
         &self,

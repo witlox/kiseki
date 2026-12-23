@@ -31,6 +31,7 @@ pub mod hkdf;
 pub mod key_epoch_dedup_kernel;
 pub mod keys;
 pub(crate) mod mem_protect;
+pub mod name_seal;
 pub mod object_key;
 pub mod shred;
 
@@ -43,3 +44,4 @@ pub use envelope::{open_envelope, seal_envelope, unwrap_tenant, wrap_for_tenant}
 pub use error::CryptoError;
 pub use hkdf::derive_system_dek;
 pub use keys::{LockedSecret32, MasterKeyCache, SystemMasterKey};
+pub use name_seal::NameKeys;

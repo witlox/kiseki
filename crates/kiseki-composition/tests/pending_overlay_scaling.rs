@@ -22,6 +22,9 @@ use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::NamespaceSizeBandPools;
 use kiseki_composition::Namespace;
 
+mod common;
+use common::name_key::key;
+
 fn ns_id() -> NamespaceId {
     NamespaceId(uuid::Uuid::from_u128(0x256))
 }
@@ -45,10 +48,19 @@ fn store_with_capacity(max: usize) -> CompositionStore {
 /// Fill the overlay with `n` named volatile rows; return the first
 /// `drain` ids created (the hydrator drains oldest-first).
 fn fill(store: &CompositionStore, n: usize) -> Vec<CompositionId> {
+    let key = key();
     (0..n)
         .map(|i| {
             store
-                .create_with_name_volatile(ns_id(), format!("key-{i:07}"), None, vec![], 64, None)
+                .create_with_name_volatile(
+                    ns_id(),
+                    &format!("key-{i:07}"),
+                    None,
+                    vec![],
+                    64,
+                    None,
+                    &key,
+                )
                 .expect("volatile create")
         })
         .collect()

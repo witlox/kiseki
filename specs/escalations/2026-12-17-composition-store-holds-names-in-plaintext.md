@@ -1,6 +1,6 @@
 # The composition store persists object names in plaintext (I-L7)
 
-**Status** (2026-12-17): **open, architect decision owed (D26e).**
+**Status** (2026-12-23): **decided, being built.** D26e chose (b) with sealed values (2026-12-18); design in `specs/implementation/enforcement-parity.md`, "I-L7: sealed names in the composition store".
 **From**: implementer (enforcement-parity Phase 26 step 3, #340)
 **Clause**: (N), lemma `I-L7`.
 

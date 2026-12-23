@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2114,7 +2114,7 @@
+                     w.write_u32(status);
+                     return (status, w.into_bytes());
+                 }
+-                flush_failed = Some(status);
++                flush_failed = None; // MUTANT: a lost write is reported as closed.
+             }
+         }
+         // Drop the per-fh buffer + flushed-length state so the

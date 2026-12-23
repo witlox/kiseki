@@ -83,6 +83,8 @@ pub struct HydratorRegistry {
     batch_window: Option<u64>,
     /// Opens sealed payloads in every hydrator (I-K3, GH #332).
     codec: Option<Arc<dyn DeltaPayloadCodec>>,
+    /// Seals names in every hydrator (I-L7).
+    names: Option<Arc<dyn crate::naming::NameKeySource>>,
     /// ADR-040 §D6.2 base pull, given to every per-shard poll loop (not
     /// to the boot rebuild, which must not wait on peers).
     base_fetch: Option<crate::base_transfer::BaseFetchFn>,
@@ -113,6 +115,7 @@ impl HydratorRegistry {
             poll_interval: std::time::Duration::from_millis(poll_ms),
             batch_window: None,
             codec: None,
+            names: None,
             base_fetch: None,
         }
     }
@@ -151,6 +154,13 @@ impl HydratorRegistry {
         self
     }
 
+    /// Seal every hydrated name with keys from `names` (I-L7).
+    #[must_use]
+    pub fn with_name_keys(mut self, names: Arc<dyn crate::naming::NameKeySource>) -> Self {
+        self.names = Some(names);
+        self
+    }
+
     /// Register a shard for hydration. Spawns a new tokio task that
     /// polls this shard's delta log every 100 ms. Idempotent —
     /// re-registering an active shard returns immediately.
@@ -174,6 +184,7 @@ impl HydratorRegistry {
         let interval = self.poll_interval;
         let batch_window = self.batch_window;
         let codec = self.codec.clone();
+        let names = self.names.clone();
         let base_fetch = self.base_fetch.clone();
         tokio::spawn(async move {
             let mut hydrator = CompositionHydrator::new(compositions, shard_id);
@@ -188,6 +199,9 @@ impl HydratorRegistry {
             }
             if let Some(c) = codec {
                 hydrator = hydrator.with_codec(c);
+            }
+            if let Some(n) = names {
+                hydrator = hydrator.with_name_keys(n);
             }
             tracing::info!(
                 shard_id = %shard_id.0,
@@ -274,6 +288,9 @@ impl HydratorRegistry {
             if let Some(c) = self.codec.clone() {
                 hydrator = hydrator.with_codec(c);
             }
+            if let Some(n) = self.names.clone() {
+                hydrator = hydrator.with_name_keys(n);
+            }
             loop {
                 let applied = hydrator.poll(self.log.as_ref()).await;
                 if applied == 0 {
@@ -322,6 +339,7 @@ pub struct RebuildReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::naming::testing::source;
 
     use kiseki_common::ids::{ChunkId, CompositionId, NamespaceId, OrgId, SequenceNumber};
     use kiseki_log::delta::{Delta, OperationType};
@@ -570,6 +588,7 @@ mod tests {
         // Steady state: the index is materialised and complete.
         let before = fresh_store_with_default_ns();
         let first = HydratorRegistry::new(Arc::clone(&before), Arc::clone(&log_ops), None)
+            .with_name_keys(source())
             .rebuild_blocking(&[shard_id])
             .await;
         assert_eq!(first.deltas_applied, N);
@@ -581,6 +600,7 @@ mod tests {
         assert_eq!(after.count().unwrap(), 0, "a fresh index starts empty");
 
         let report = HydratorRegistry::new(Arc::clone(&after), Arc::clone(&log_ops), None)
+            .with_name_keys(source())
             .rebuild_blocking(&[shard_id])
             .await;
 
@@ -615,7 +635,8 @@ mod tests {
         append_creates(&log, shard_id, N, 0).await;
         let log_ops = Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>;
         let store = fresh_store_with_default_ns();
-        let registry = HydratorRegistry::new(Arc::clone(&store), Arc::clone(&log_ops), None);
+        let registry = HydratorRegistry::new(Arc::clone(&store), Arc::clone(&log_ops), None)
+            .with_name_keys(source());
 
         assert_eq!(
             registry.rebuild_blocking(&[shard_id]).await.deltas_applied,
@@ -637,7 +658,8 @@ mod tests {
             Arc::clone(&store),
             Arc::clone(&rec) as Arc<dyn LogOps + Send + Sync>,
             None,
-        );
+        )
+        .with_name_keys(source());
         registry.register(shard_id);
 
         assert!(
@@ -688,7 +710,8 @@ mod tests {
             Arc::clone(&store),
             Arc::clone(&rec) as Arc<dyn LogOps + Send + Sync>,
             None,
-        );
+        )
+        .with_name_keys(source());
         registry.register(shard_id);
 
         assert!(

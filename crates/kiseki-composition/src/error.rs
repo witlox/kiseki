@@ -3,6 +3,8 @@
 use kiseki_common::error::{KisekiError, PermanentError};
 use kiseki_common::ids::{CompositionId, NamespaceId, ShardId};
 
+use crate::sealing::DeltaCodecError;
+
 /// Errors from composition operations.
 #[derive(Debug, thiserror::Error)]
 pub enum CompositionError {
@@ -46,6 +48,15 @@ pub enum CompositionError {
     /// — the gateway maps this to HTTP 412 Precondition Failed.
     #[error("composition precondition failed: {0}")]
     PreconditionFailed(String),
+
+    /// A stored name or attribute could not be sealed or opened (I-L7).
+    #[error("object name: {0}")]
+    Name(#[from] DeltaCodecError),
+
+    /// The tenant's key is not the one this namespace's names were sealed
+    /// under. Refused: every lookup would otherwise answer "no such object".
+    #[error("tenant key does not match the names stored in namespace {0:?}")]
+    NameKeyMismatch(NamespaceId),
 
     /// Caller passed an inconsistent argument (e.g. `chunk_plaintext_lens`
     /// length doesn't match `chunks` length on `create_with_lens`).

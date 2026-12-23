@@ -197,11 +197,15 @@ impl WireIntent {
     ///
     /// # Errors
     /// [`IntentError::Codec`] if `append_proto` is not a valid
-    /// [`ProtoChunkAppendReq`] or a field is malformed.
+    /// [`ProtoChunkAppendReq`], a field is malformed, or the payload is not
+    /// sealed (I-L7): whether a peer pushed the intent or was asked for it,
+    /// it goes no further.
     fn into_intent(self) -> Result<WriteIntent, IntentError> {
         let proto = ProtoChunkAppendReq::decode(self.append_proto.as_slice())
             .map_err(|e| IntentError::Codec(format!("WireIntent proto decode: {e}")))?;
         let append = proto_to_append_chunk_and_delta(proto).map_err(IntentError::Codec)?;
+        crate::grpc::require_sealed(&append.delta.payload)
+            .map_err(|e| IntentError::Codec(e.into()))?;
         Ok(WriteIntent {
             perspective_seq: PerspectiveSeq(self.seq),
             idempotency_key: self.idem,
@@ -723,6 +727,7 @@ impl PeerIntentGatherer for TransportIntentGatherer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_sealed::sealed;
     use kiseki_common::ids::{ChunkId, OrgId};
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, WallTime};
 
@@ -809,7 +814,7 @@ mod tests {
                             (0u8..68).collect(),
                         ),
                     ],
-                    payload: vec![0xde, 0xad, 0xbe, 0xef],
+                    payload: sealed(&[0xde, 0xad, 0xbe, 0xef]),
                     has_inline_data: true,
                 },
                 new_chunks: vec![NewChunkMeta {
@@ -935,6 +940,21 @@ mod tests {
         assert_append_eq(&pending[1].append, &two.append);
         assert_eq!(pending[2].perspective_seq, three.perspective_seq);
         assert_append_eq(&pending[2].append, &three.append);
+    }
+
+    /// I-L7: a write intent whose payload is not sealed is not stored, and
+    /// the batch it came in is not acked.
+    #[tokio::test]
+    async fn dispatcher_intent_put_refuses_an_unsealed_payload() {
+        let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let good = rich_intent(seq(7, 3, 2), None);
+        let mut bad = rich_intent(seq(7, 4, 2), None);
+        bad.append.delta.payload = b"an object name in clear".to_vec();
+        let wires: Vec<WireIntent> = [&good, &bad].map(WireIntent::from).to_vec();
+        let outcome = dispatch(INTENT_PUT_TAG, &postcard::to_stdvec(&wires).unwrap()).await;
+        assert!(matches!(outcome, DispatchOutcome::ParseError));
+        assert!(store.pending().unwrap().is_empty());
     }
 
     /// I-V3 (adversary F2): `intent_seal_and_gather` returns what the

@@ -30,6 +30,9 @@
 //! drives its async section through an explicit runtime `block_on`, matching
 //! `multi_shard_transport.rs`.
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, ShardId};
@@ -106,7 +109,7 @@ fn rich_intent(s: PerspectiveSeq, key: Option<IdempotencyKey>) -> WriteIntent {
                     kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x11u8; 32])),
                     kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x22u8; 32])),
                 ],
-                payload: vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02],
+                payload: common::sealed(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]),
                 has_inline_data: true,
             },
             new_chunks: vec![NewChunkMeta {
@@ -239,6 +242,23 @@ fn gather_pending_preserves_appends_over_the_wire() {
         assert_eq!(got.idempotency_key, exp.idempotency_key, "idempotency_key");
         assert_append_eq(&got.append, &exp.append);
     }
+}
+
+/// I-L7: an unsealed intent in a peer's store does not reach the leader's log
+/// by being asked for, any more than by being pushed. The peer that holds it
+/// counts as one that did not answer.
+#[test]
+fn an_unsealed_intent_is_not_gathered() {
+    let (node_b, addr_b) = spawn_node(2);
+    let mut unsealed = rich_intent(seq(1, 0, 2), None);
+    unsealed.append.delta.payload = b"patients/jane-doe".to_vec();
+    let b_store = node_b.intent_store(test_shard()).unwrap();
+    b_store.put(unsealed).unwrap();
+
+    let gatherer = TransportIntentGatherer::new(test_shard(), vec![(NodeId(2), addr_b)], None);
+    let gathered = make_runtime().block_on(gatherer.gather_pending());
+    let taken = gathered.map_or(0, |peers| peers.iter().map(|(_, i)| i.len()).sum::<usize>());
+    assert_eq!(taken, 0);
 }
 
 /// An unreachable peer (an addr with no listener) is omitted from the recovery

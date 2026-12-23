@@ -36,6 +36,10 @@ def chunk0 : PRef := ⟨0, .chunk, 0⟩
 def c1a : PRef := ⟨1, .chunk, 1⟩
 def c1b : PRef := ⟨1, .chunk, 2⟩
 
+/-- Two bindings of a name in tenant 0's namespace 5 (§7 G45). -/
+def n0a : PRef := ⟨0, .name 5, 1⟩
+def n0b : PRef := ⟨0, .name 5, 2⟩
+
 def betaW : Nat := 2
 
 def commonArts : List (Loc × Term) :=
@@ -47,6 +51,8 @@ def commonArts : List (Loc × Term) :=
     (.device, .seal (.kek 1) 5 (.keyMat (.osec 1 0))),
     (.device, .macId c1a),
     (.device, .macId c1b),
+    (.device, .pair (.macId n0a) (.seal (.dek 0 1) 8 (.pt n0a))),
+    (.device, .pair (.macId n0b) (.seal (.dek 0 1) 9 (.pt n0b))),
     (.wire, .seal (.sess 0 0 0) 6 (.pt pay0)),
     (.edge, .seal (.sess 0 0 1) 7 (.pt pay0)),
     (.telemetry, .hdr 3),
@@ -78,13 +84,13 @@ def refS : SecExec where
   base := refBase
   len := fun v => v / 2
   H := id
-  Hm := fun _ v => v
+  Hm := fun _ _ v => v
   keyed := fun t => decide (t = 1)
   derive := revTwo
   beta := betaW
   admin := 2
 
-theorem refS_ax : AxCsym refS := ⟨fun _ _ h => h, fun _ _ _ h => h⟩
+theorem refS_ax : AxCsym refS := ⟨fun _ _ h => h, fun _ _ _ _ h => h⟩
 
 /-! ## Checkers, and their soundness -/
 
@@ -187,14 +193,14 @@ theorem keysB_noKek {t : TenantId} :
 
 def idsB (S : SecExec) : Term → Bool
   | .hashId r => decide (r.kind = .chunk ∧ S.keyed r.owner = false)
-  | .macId r => decide (r.kind = .chunk ∧ S.keyed r.owner = true)
+  | .macId r => decide (r.kind = .chunk ∧ S.keyed r.owner = true) || r.kind.isName
   | .seal _ _ m => idsB S m
   | .pair a b => idsB S a && idsB S b
   | _ => true
 
 theorem idsB_sound (S : SecExec) : ∀ m, idsB S m = true → IdsOk S m
   | .hashId _, h => by simp only [idsB, decide_eq_true_eq] at h; exact h
-  | .macId _, h => by simp only [idsB, decide_eq_true_eq] at h; exact h
+  | .macId _, h => by simp only [idsB, Bool.or_eq_true, decide_eq_true_eq] at h; exact h
   | .seal _ _ m, h => idsB_sound S m h
   | .pair a b, h => by
       simp only [idsB, Bool.and_eq_true] at h
@@ -373,6 +379,14 @@ theorem Cw_equiv : EquivT refS 0 Cw Cw' where
     · next h => subst h; exact nomatch hk
     · rfl
   eqp := fun h => absurd h (by decide)
+  eqn := fun ns r₁ r₂ _ _ h₁ h₂ => by
+    have hne : ∀ r : PRef, r.kind = .name ns → Cw' r = 0 := fun r hr => by
+      show (if r = pay0 then 1 else 0) = 0
+      split
+      · next h => subst h; exact nomatch hr
+      · rfl
+    rw [hne r₁ h₁, hne r₂ h₂]
+    exact Iff.rfl
 
 /-- **Rule 5 for (N).** In `refS`:
     - the cluster admin, which holds the system master key but not `K_0`,
@@ -388,6 +402,35 @@ theorem n_witness :
     refS.E.label 7 = .destroyKey 0 300 :=
   ⟨rfl, knowN_noKek rfl ref_noKek rfl, Cw_equiv, by decide, by decide,
     fun h => absurd h.1 (by decide), rfl⟩
+
+/-! ## Why D12 has item (d)
+
+A name is looked up by a keyed token, so whoever reads the device sees when
+a name is used again. `Cw` binds one name twice, `CwN` binds two names. The
+two agree on every other item of D12 and have the same structure, and the
+cluster admin tells them apart. So equality of names is declassified, not
+structure, and (N) without item (d) would be false. -/
+
+def CwN : Content := fun r => if r = n0b then 1 else 0
+
+theorem CwN_off_pay (r : PRef) (h : r ≠ n0b) : Cw r = CwN r := by
+  show 0 = (if r = n0b then 1 else 0)
+  rw [ite_eq_right h]
+
+theorem names_item_is_needed :
+    (∀ r : PRef, r.owner ≠ 0 → Cw r = CwN r) ∧
+    (∀ r : PRef, refS.len (Cw r) = refS.len (CwN r)) ∧
+    (∀ r : PRef, r.kind = .chunk → Cw r = CwN r) ∧
+    refS.lacks 0 2 0 ∧
+    ¬ SymEq (refS.obs (outside 0) 0 2 0 Cw) (refS.obs (outside 0) 0 2 0 CwN) := by
+  refine ⟨fun r hr => CwN_off_pay r (fun h => hr (by rw [h]; rfl)), fun r => ?_,
+    fun r hr => CwN_off_pay r (fun h => ?_), knowN_noKek rfl ref_noKek rfl, fun h => ?_⟩
+  · show 0 / 2 = (if r = n0b then 1 else 0) / 2
+    split <;> rfl
+  · subst h; exact nomatch hr
+  · have hp := h.2.2 2 3
+    revert hp
+    decide
 
 /-! ## Rev 1 of ADR-003 falsifies (N)
 
@@ -442,6 +485,14 @@ theorem Cw_equiv1 : EquivT refS1 0 Cw Cw' where
     · next h => subst h; exact nomatch hk
     · rfl
   eqp := fun h => absurd h (by decide)
+  eqn := fun ns r₁ r₂ _ _ h₁ h₂ => by
+    have hne : ∀ r : PRef, r.kind = .name ns → Cw' r = 0 := fun r hr => by
+      show (if r = pay0 then 1 else 0) = 0
+      split
+      · next h => subst h; exact nomatch hr
+      · rfl
+    rw [hne r₁ h₁, hne r₂ h₂]
+    exact Iff.rfl
 
 theorem rev1_breaks_N : refS1.lacks 0 2 0 ∧ ¬ N_iso refS1 := by
   have hl : refS1.lacks 0 2 0 := knowN_noKek rfl (ref_noKek (τ := 0) (P := 2)) rfl

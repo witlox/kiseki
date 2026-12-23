@@ -16166,3 +16166,259 @@ owner when that node installs a base. If the object was deleted at or below the
 base, the row stays as a ghost on that node. Default: at install, drop the
 unowned rows whose shard is the base's and that the base does not carry; needs
 the log shard at write time, which the gateway knows.
+
+### I-L7: sealed names in the composition store — design (2026-12-23)
+
+**Selected** as the next UNBUILT row: D26e is decided (2026-12-18: look names up
+by a keyed hash, seal names and values, key derived from the tenant root and not
+from an epoch) and the failing scenario exists (`key-management.feature`, "No
+object name reaches a device unsealed", `@deferred-feature`). Role: architect.
+Lemma: `I_L7`, no tenant payload on a device except under a seal by that
+tenant's key. Unit and bridge: none (WIRED is the target).
+
+**Reviewed** by an adversary before building: GO WITH CHANGES, 7 High (one of
+them the shard base defect above, fixed separately). This is rev 2, with the
+changes in.
+
+**Read in the code, 2026-12-23**
+- The names are in three fjall keyspaces of the composition store: `names` and
+  `name_seqs` (key `ns || name`) and `names_rev` (value `ns || name`).
+- `content_type` is in the `comps` record. No delta carries it: it is set on the
+  ingress node only, followers never have it and a rebuild loses it. (Rev 1 said
+  it came in the sealed payload; that was wrong.)
+- A listing by prefix already walks the whole namespace and filters
+  (`name_list`). (Rev 1 said it is a range scan; that was wrong.)
+- The storage trait is synchronous and has users with no tenant key: shard base
+  export and install, reclaim, the compactor, boot.
+- `DeltaHeader.hashed_key` is a hash of the namespace and the random composition
+  id, not of the name as its comment says. No leak.
+- The review found no other file under the data directory holding a name, an
+  attribute or inline data, on the paths it read. It did not read the chunk
+  metadata, small-object store, NFS state and backups beyond their comments.
+
+**Design**
+1. *Storage holds no key and no name.* `CompositionStorage` takes a 32-byte
+   `NameToken` where it took a name, and an opaque `SealedName` beside it. The
+   keyspaces become `names`: `ns || token` → `comp || sealed name`; `name_seqs`:
+   `ns || token`; `names_rev`: `comp` → `ns || token`. One typed decoder reads
+   the `names` value at every site; today several treat it as a bare id.
+2. *The caller brings the key.* `kiseki-composition` stays crypto-free: it
+   defines `NameKey` (`token`, `seal`, `open`, `check`) and an async
+   `NameKeys::for_tenant`. Each `CompositionStore` method that takes or returns
+   a name takes a `&dyn NameKey`. One key serves the whole operation, and token
+   and seal are computed before any lock. Nothing stores a `NameKey`. The
+   tenant is the registered namespace's owner, never a handler's fallback, and
+   ownership is checked before the key is fetched.
+3. *Keys.* HKDF-SHA256 from the tenant root, with distinct labels, per tenant:
+   a token key (HMAC-SHA256 over the 16-byte namespace id, then the name, not
+   truncated) and a seal key. Each name is sealed under `HKDF(seal key, token)`
+   with a fixed nonce and the token as associated data. (Built so 2026-12-23: a
+   key per namespace gave the same separation and needed a cache of its own.) A token determines its name, so a
+   key only ever seals one plaintext, and replicas are byte-identical. (A random
+   nonce under one key would pass 2^32 seals in a busy namespace within a day.)
+   Derived keys live in the `TenantKeyCache` entry: locked memory, same
+   admission (I-O3) and same expiry (I-K15).
+4. *A changed root is refused, not read as empty.* The store keeps a check value
+   per namespace, derived from the root under its own label, written with the
+   first name.
+   An operation whose key does not match it fails. Under a new root (ADR-003,
+   recovery) the names can be made again only from readable deltas; that
+   procedure is not built, and neither is root replacement.
+5. *Content type.* Sealed under a tenant-wide key derived per composition, with
+   tenant and composition id as associated data, because a rename can change the
+   namespace. It can be set again for the same composition, so it uses a random
+   nonce. It is sealed before the object is written, and opened only for a
+   caller that returns it.
+6. *No key.* The operation fails as `ServiceUnavailable`, or as shredded with
+   its own type, before it changes anything: multipart complete before finalize,
+   a write before its chunks, an NFS rename before `dir_index`. NFS must not
+   turn either into "no such file" or into success, as it does today with any
+   store error. Reads by composition id and reclaim work without a key.
+7. *Hydrator.* It fetches the name key with the payload key, before staging. A
+   missing one is a transient skip, never an applied row without its name.
+8. *Memory.* The pending overlay is keyed by token and holds sealed names. The
+   NFS `DirectoryIndex` keeps plaintext names for the life of the process, so
+   it answers only while the tenant's key is live and is wiped on expiry.
+9. *Shard base.* It carries tokens and sealed names as stored, so a receiver
+   needs no key and no name crosses the wire in clear. The messages get a
+   version, and a mismatch is refused: postcard would read an old donor's
+   plaintext name as a sealed one.
+10. *Layout stamp 3 and record version 2, together.* An older store is refused
+    at open and boot fails. The operator wipes it; the node then replays the
+    log, or pulls bases if it was pruned. A pruned shard with no upgraded donor
+    is lost. Acceptable only because there is no installation.
+11. *The log refuses what is not sealed.* `LogService` wraps the raw log store
+    and stores what it is sent. It checks `parse_sealed_delta` and refuses, or
+    the lemma cannot be claimed.
+
+**Listing** opens every name in the namespace. It is already linear, so no
+directory-structured token (which would also show shared parents). To be measured
+at 10^5 names before merge.
+
+**Spec gap to close first (analyst, G45): equality of names.** A token shows
+whoever reads the device that a name in a namespace is used again. That is not
+structure under G38: "delete `a`, create `a`" and "delete `a`, create `b`" have
+the same structure and different tokens. **Default:** a new item D12 (d), "which
+names within one namespace of `t` are equal". Name references get their own
+kind and MAC domain; `EquivT` and `IdsOk` change with it, and `N_iso` and
+`N_shred` are proved again. G45 also states that a namespace id is an unkeyed
+hash of the bucket name, so a bucket name can be confirmed by guessing.
+
+**Slices:** (1) G45 and Lean; (2) key derivation, check value and codec;
+(3) storage layout, store API, hydrator, overlay, shard base and `content_type`
+under one stamp; (4) typed key failures through the gateway, NFS and the
+directory index; (5) `LogService` refuses unsealed payloads; (6) the scenario,
+widened to a follower, a POSIX create, a multipart upload, a rename, a restart,
+key loss and a pulled base, its mutants and the row.
+
+**Owed from the review, not blocking:** names in `warn` log lines; one tenant's
+missing key stalls every tenant on a shared shard; `rebuild_blocking` logs a
+shard stopped on a missing key as rebuilt; `bind_name` and `unbind_name` do not
+take the name locks; the client-chosen `idempotency_key` is stored in clear.
+
+**Slice 1 built (2026-12-23): G45.** D12 item (d) is in `theorem.md`. In Lean:
+`RefKind.name ns`, one MAC domain per kind, `EquivT.eqn`, `MacOk`, and `I_L7`
+over names as well as payloads. The reference execution stores two sealed names
+with their tokens. `names_item_is_needed` settles the choice between "structure"
+and "declared": without the item (N) is false. (N) and `kiseki_safety` are
+proved again on `propext` and `Quot.sound`. No lemma verdict changes.
+
+**Slice 2 built (2026-12-23): keys.** `kiseki_crypto::NameKeys` derives the
+token, seal and attribute keys and the check value from the tenant root.
+`kiseki_composition::naming` holds the traits (`NameKey`, `NameKeySource`), the
+token and the sealed name; `TenantKeyCache` implements them, so the derived keys
+share the root's locked memory, admission and expiry. Tests: a name opens only
+under its token and root, tokens do not link across namespaces or tenants, a KEK
+rotation leaves stored names readable, a shred ends them within the TTL. No
+production caller yet: slice 3.
+
+**Slice 3 built (2026-12-23): the store.** No name and no content type reaches
+the composition store in clear, on any path that writes one: a durable or a
+volatile write, a bind, a multipart complete, a hydrated delta, an installed
+base. ADR-040 rev 8 (§D1.1) records the format: store layout 3, record version
+2, transfer version 2. An older store is refused at open.
+- `tests/names_at_rest.rs` scans the store's files after each path, with a
+  positive control, and checks that a wrong key is refused, not read as "no such
+  name". The `@lemma:I-L7` scenario runs again; it passes on a server started
+  with the binary of this slice. Mutant `I-L7.patch`: the name is stored beside
+  its sealed form.
+- The gateway fetches the name key before it stores a chunk and before it
+  finalizes a multipart upload. A name operation on another tenant's namespace
+  is refused before any key is fetched (I-T1).
+- `bind_object_name` and `lookup_object_by_name` no longer put the name in their
+  tracing spans.
+- A content type is sealed only after the write has minted the object's id. Its
+  key is present because the write itself fetched it moments before; if it
+  expires in between, the object is stored and the request fails.
+- Checks: `make` rc=0 (3,224 + 132 unit tests, 254 smoke scenarios); the four
+  slow composition tests; the key-management feature 17/17, twice, at two
+  scenarios at a time. At the default four it fails on the development machine
+  in a different step each run, and so does the server of slice 2: a sync takes
+  6 ms on that disk. CI's full run at the default is still to come.
+No verdict change yet: slices 4 to 6.
+
+**Slice 4 built (2026-12-23): no key is not "no such file".**
+- A shred has its own error, `GatewayError::TenantShredded`: S3 410, NFS IO,
+  native `FAILED_PRECONDITION`. A missing key stays retriable. S3 HEAD answered
+  404 for any failed lookup; it no longer does.
+- The NFS read floor also needs the tenant's name key, and NFSv3 CREATE, MKDIR,
+  SYMLINK, LINK, RMDIR and RENAME now meet that floor too (owed under I-V3).
+  NFS reads only an explicit "not found" as absent; every other error is one.
+- RENAME retires the replicated bindings before it touches `dir_index`, and
+  reports a failure there. REMOVE no longer reports success on a shred.
+- Design point 8, amended: `dir_index` is not wiped when a key expires, because
+  directories, symlinks and pending creates exist nowhere else. It is not
+  answered from until the key is back, and a shred wipes it (within a minute on
+  an idle server).
+- **Found and fixed: NFSv4 CLOSE reported success for a write it had failed to
+  store.** The buffered data was dropped and only the absence of the file showed
+  it. A retriable failure now answers `DELAY` and keeps the open and its data; a
+  final one answers `IO`.
+- Still true, not changed: NFSv4 COMMIT is a no-op, so an `fsync` before CLOSE
+  succeeds with the data only in this server's memory
+  (`docs/operations/durability.md`).
+- Mutants: `I-L7-nfs-names-outlive-key`, `I-L7-close-hides-failed-flush`.
+
+**Slice 5 built (2026-12-23): the log refuses what is not sealed.** Both append
+calls of `LogService` and the `intent_put` dispatcher check for the sealed header
+and refuse anything else before it is stored. The log holds no key, so it checks
+the header and not the seal: this stops a sender that skipped sealing, not one
+that forges a header (D41). Mutants: `I-L7-log-takes-unsealed`,
+`I-L7-intent-takes-unsealed`.
+
+**Slice 6 built (2026-12-23): the scenarios.** `@lemma:I-L7` now tags three:
+- *No object name reaches a device unsealed*: a PUT with a marked name and
+  content type, a multipart completion, an NFS create and a rename, then a
+  restart, a listing by name, and a scan of the data dir. The server of slice 2
+  fails it.
+- *A name whose key is missing is not a missing object*: keyserver stopped, 5 s
+  key TTL; GET, HEAD, LIST, NFS LOOKUP and REMOVE ask for a retry, for names
+  that exist and names that do not.
+- The I-L4 base-transfer scenario also scans every file of all three nodes: names
+  written locally, hydrated, and received in a pulled base.
+- The scan reads only the data ranges of a file (`SEEK_DATA`). A node's device is
+  a sparse 4 GiB file, and reading the holes took more than ten minutes.
+- Listing, measured (`measure_listing_a_hundred_thousand_names`, release build,
+  this machine): 100,000 names in 168 ms with every name opened, 54 ms for the
+  rows alone.
+
+**I-L7: UNBUILT to WIRED (2026-12-23).** `run-mutant.sh I-L7` fails. Obligations: 17 ENFORCED,
+17 WIRED, 11 UNBUILT. Not ENFORCED: no kernel decides whether a payload is
+sealed. The scenario run in CI is 51250016194.
+
+**Adversary reviews of I-L7 (2026-12-23): nothing Critical or High; WIRED
+stands.** Two reviewers, one on confidentiality and one on correctness.
+Fixed before merge:
+- An append refused for a missing key or a lost quorum reached the surfaces as a
+  final error. NFS CLOSE then dropped the file's data, REMOVE answered OK for a
+  file that was still there, and a multipart upload could not be completed any
+  more. `append_error` now keeps a refusal's kind on all four paths, and a
+  refused completion is taken back: the row goes, the name returns to the object
+  that held it, the upload is open again, and a retry with the same parts creates
+  the same object. Mutants `I-L7-append-refusal-untyped`,
+  `I-L7-refused-completion-stays`.
+- The leader took an unsealed intent when it asked a peer for it. The check moved
+  into the decoder, which push and pull share.
+- `complete_multipart` recorded the object's name in its tracing span.
+- `I-L7.patch` broke reading a name too, so two scenarios failed before their
+  scan. It now fails at the scan.
+- NFSv4 CLOSE answers `SERVERFAULT`, not `IO`, which RFC 8881 does not allow it.
+
+Owed from these reviews:
+- A name-key mismatch stops a shard's hydrator for good, for every tenant on it,
+  and is reported as a missing key. Reachable without a control plane when two
+  tenants create one bucket at the same time, because a later `NamespaceCreate`
+  replaces the owner. Default: the first owner stays, and the mismatch gets its
+  own skip reason and alarm.
+- `require_sealed` does not look at `inline_payloads`. Default: require the
+  chunk envelope form there.
+- One name row that does not open makes the whole listing answer "retry" for ever.
+- A failed synchronous overwrite, or a rename whose source is taken meanwhile,
+  loses the older binding of the target name on this node.
+- `pnfs_ds_server.rs` COMMIT answers `IO` for a missing key; READ there answers
+  DELAY.
+- NFS write buffers outlive a shred, and those of a client that never returns are
+  never freed: there is no lease expiry in `nfs4_server.rs`.
+- `TenantKeyCache` has neither a negative cache nor a single flight: with the
+  keyserver down every NFS request makes its own call.
+- The device scan counts a file it cannot open as clean.
+
+**Owed, found by these scenarios; the server of slice 2 does the same
+(2026-12-23).**
+- *A renamed file's old name comes back.* After an NFS create and a rename, S3
+  LIST shows the old name again. The rename unbinds it on this node only and
+  emits no delta. Likely cause, not traced: the file's own Create delta is
+  hydrated after the rename and binds the name again. Default: a rename delta,
+  with the "delete after rename" item, which has the same root.
+- *An object's Content-Type does not survive a restart.* GET right after a
+  restart answers without the type the PUT carried. Likely cause, not traced:
+  the Create delta does not carry the attribute, so the hydrated row replaces the
+  one that had it, and other nodes never have it. Default: carry it in the
+  delta's sealed payload.
+
+**Owed, test infrastructure (2026-12-23).** The slow test
+`gateway_put_serializes_on_the_journal_mutex` failed once in CI at 1.18x against
+its lower bound of 2x (run 51226952385, PR #531, which does not touch that path);
+alone on this machine it measured 4.4x to 7.5x in five runs. It has the slow job
+to itself no more than its neighbours do. Default: repeat the measurement and
+judge the best of three, since load can only hide the serialization.

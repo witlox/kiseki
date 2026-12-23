@@ -1,0 +1,24 @@
+diff --git a/crates/kiseki-crypto/src/name_seal.rs b/crates/kiseki-crypto/src/name_seal.rs
+--- a/crates/kiseki-crypto/src/name_seal.rs
++++ b/crates/kiseki-crypto/src/name_seal.rs
+@@ -104,7 +104,11 @@
+     /// Key derivation or sealing failed.
+     pub fn seal_name(&self, token: &[u8; 32], name: &str) -> Result<Vec<u8>, CryptoError> {
+         let key = hkdf32(self.seal.as_bytes(), token, NAME_ROW_INFO)?;
+-        Aead::new().seal_with_nonce(&key, [0; GCM_NONCE_LEN], name.as_bytes(), token)
++        // MUTANT: the name is stored next to its sealed form, and is still read.
++        let mut out =
++            Aead::new().seal_with_nonce(&key, [0; GCM_NONCE_LEN], name.as_bytes(), token)?;
++        out.extend_from_slice(name.as_bytes());
++        Ok(out)
+     }
+ 
+     /// The name [`Self::seal_name`] sealed under `token`.
+@@ -113,6 +117,7 @@
+     /// `sealed` was not sealed under these keys and `token`.
+     pub fn open_name(&self, token: &[u8; 32], sealed: &[u8]) -> Result<String, CryptoError> {
+         let key = hkdf32(self.seal.as_bytes(), token, NAME_ROW_INFO)?;
++        let sealed = &sealed[..sealed.len() / 2 + 8]; // name, 16-byte tag, name
+         let name = Aead::new().open(&key, &[0; GCM_NONCE_LEN], sealed, token)?;
+         String::from_utf8(name).map_err(|_| CryptoError::AuthenticationFailed)
+     }

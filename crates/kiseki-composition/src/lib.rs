@@ -23,6 +23,7 @@ pub mod log_bridge;
 pub mod metrics;
 pub mod multipart;
 pub mod namespace;
+pub mod naming;
 pub mod persistent;
 pub mod sealing;
 

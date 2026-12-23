@@ -38,6 +38,11 @@ pub enum PersistentStoreError {
         required: u8,
     },
 
+    /// A shard base carries names sealed under another tenant key than the
+    /// names already stored in this namespace (I-L7).
+    #[error("shard base names in namespace {0:?} are sealed under another key")]
+    NameKeyMismatch(kiseki_common::ids::NamespaceId),
+
     /// Postcard decode failure — payload bytes don't match the
     /// declared schema's struct shape.
     #[error("persistent store decode: {0}")]
@@ -77,6 +82,7 @@ impl PersistentStoreError {
             Self::Io(_) => "io",
             Self::SchemaTooNew { .. } => "schema_too_new",
             Self::LayoutTooOld { .. } => "layout_too_old",
+            Self::NameKeyMismatch(_) => "name_key_mismatch",
             Self::Decode(_) => "decode",
             Self::Composition(_) => "composition",
             Self::Commit(_) => "commit",

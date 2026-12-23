@@ -28,6 +28,8 @@ pub mod metrics;
 pub mod ops;
 pub mod pnfs_security_kernel;
 pub mod tenant_key_cache;
+#[cfg(test)]
+pub(crate) mod test_keys;
 
 #[cfg(feature = "nfs")]
 pub mod nfs_auth;

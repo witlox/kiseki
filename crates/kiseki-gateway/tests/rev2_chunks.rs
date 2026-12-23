@@ -209,7 +209,7 @@ async fn a_shredded_tenants_chunks_stop_opening() {
     );
     let gw = f.gw.with_tenant_keys(Arc::new(cold));
     let err = get(&gw, A, comp).await.unwrap_err();
-    assert!(matches!(err, GatewayError::NotFound(_)), "{err:?}");
+    assert!(matches!(err, GatewayError::TenantShredded(_)), "{err:?}");
 }
 
 /// 5d: a reference with no secret (the phase 3 interim form) is refused,
@@ -270,7 +270,7 @@ async fn cached_plaintext_does_not_outlive_its_key_entry() {
 
     let res = get(&gw, A, comp).await;
     assert!(
-        matches!(res, Err(GatewayError::NotFound(_))),
+        matches!(res, Err(GatewayError::TenantShredded(_))),
         "after the key entry expired: served from cache = {}, error = {:?}",
         res.is_ok(),
         res.err()

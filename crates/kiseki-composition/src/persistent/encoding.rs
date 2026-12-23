@@ -5,13 +5,15 @@
 //!
 //! Schema version bumps go through ADR-040 §D8.
 
-use kiseki_common::ids::{NamespaceId, SequenceNumber};
+use kiseki_common::ids::{CompositionId, NamespaceId, SequenceNumber};
 
 use super::error::PersistentStoreError;
 use crate::composition::Composition;
+use crate::naming::NameToken;
 
 /// Current on-disk schema version. Bumped on incompatible changes.
-pub const COMPOSITION_RECORD_SCHEMA_VERSION: u8 = 1;
+/// 2 = `content_type` is sealed (I-L7).
+pub const COMPOSITION_RECORD_SCHEMA_VERSION: u8 = 2;
 
 // -- Composition record (`comps` partition) ---------------------------
 
@@ -24,8 +26,9 @@ pub fn encode_composition(comp: &Composition) -> Result<Vec<u8>, PersistentStore
     Ok(out)
 }
 
-/// Inverse of [`encode_composition`]. Rejects records whose
-/// `schema_version` byte is greater than what this binary supports.
+/// Inverse of [`encode_composition`]. Rejects every other
+/// `schema_version`: an older record carries a plaintext `content_type`
+/// this binary would take for a sealed one.
 pub fn decode_composition(bytes: &[u8]) -> Result<Composition, PersistentStoreError> {
     let Some((&version, payload)) = bytes.split_first() else {
         return Err(PersistentStoreError::Decode("empty record".to_owned()));
@@ -36,34 +39,54 @@ pub fn decode_composition(bytes: &[u8]) -> Result<Composition, PersistentStoreEr
             supported: COMPOSITION_RECORD_SCHEMA_VERSION,
         });
     }
+    if version < COMPOSITION_RECORD_SCHEMA_VERSION {
+        return Err(PersistentStoreError::Decode(format!(
+            "record version {version} is older than {COMPOSITION_RECORD_SCHEMA_VERSION}"
+        )));
+    }
     Ok(postcard::from_bytes(payload)?)
 }
 
-// -- Name index keys (`names` / `names_rev` partitions) ---------------
+// -- Name index (`names` / `names_rev` partitions, I-L7) ---------------
 
-/// Encode a (`namespace_id`, name) tuple as a flat key. Layout:
-/// 16 bytes `ns_id` || UTF-8 name. The fixed namespace prefix gives a
-/// free per-namespace range scan in any LSM / B-tree backend.
+/// A name's key: 16 bytes `ns_id` || 32-byte token. The fixed namespace
+/// prefix gives a per-namespace range scan in any LSM / B-tree backend.
 #[must_use]
-pub fn name_key(ns: NamespaceId, name: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + name.len());
+pub fn name_key(ns: NamespaceId, token: &NameToken) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
     out.extend_from_slice(ns.0.as_bytes());
-    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&token.0);
     out
 }
 
-/// Decode the reverse-index value (composite (ns, name)) back into
-/// the typed pair. Mirror of [`name_key`].
-pub fn decode_name_key(bytes: &[u8]) -> Result<(NamespaceId, String), String> {
-    if bytes.len() < 16 {
-        return Err(format!("name key too short: {}", bytes.len()));
-    }
-    let mut ns_buf = [0u8; 16];
-    ns_buf.copy_from_slice(&bytes[..16]);
-    let name = std::str::from_utf8(&bytes[16..])
-        .map_err(|e| format!("name utf8: {e}"))?
-        .to_owned();
-    Ok((NamespaceId(uuid::Uuid::from_bytes(ns_buf)), name))
+/// Inverse of [`name_key`]; also the `names_rev` value.
+pub fn decode_name_key(bytes: &[u8]) -> Result<(NamespaceId, NameToken), PersistentStoreError> {
+    let (Some((ns, rest)), true) = (bytes.split_first_chunk::<16>(), bytes.len() == 48) else {
+        return Err(PersistentStoreError::Decode(format!(
+            "name key has wrong length: {}",
+            bytes.len()
+        )));
+    };
+    let mut token = [0u8; 32];
+    token.copy_from_slice(rest);
+    Ok((NamespaceId(uuid::Uuid::from_bytes(*ns)), NameToken(token)))
+}
+
+/// A `names` value: 16-byte composition id || sealed name.
+#[must_use]
+pub fn encode_name_row(id: CompositionId, sealed: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + sealed.len());
+    out.extend_from_slice(id.0.as_bytes());
+    out.extend_from_slice(sealed);
+    out
+}
+
+/// Inverse of [`encode_name_row`]. The only reader of a `names` value.
+pub fn decode_name_row(bytes: &[u8]) -> Result<(CompositionId, &[u8]), PersistentStoreError> {
+    let (id, sealed) = bytes.split_first_chunk::<16>().ok_or_else(|| {
+        PersistentStoreError::Decode(format!("name row too short: {}", bytes.len()))
+    })?;
+    Ok((CompositionId(uuid::Uuid::from_bytes(*id)), sealed))
 }
 
 // -- Stuck-state meta value -------------------------------------------

@@ -7,6 +7,8 @@
 //! production graph has no crypto edge). It lets each test make a
 //! tenant's key unavailable or shredded.
 
+mod common;
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -142,6 +144,7 @@ async fn raw_payload(inner: &MemShardStore, seq: u64) -> Vec<u8> {
 fn hydrator(store: &Arc<CompositionStore>, codec: &Arc<TestCodec>) -> CompositionHydrator {
     CompositionHydrator::new(Arc::clone(store), SHARD)
         .with_codec(Arc::clone(codec) as Arc<dyn DeltaPayloadCodec>)
+        .with_name_keys(common::name_key::source())
 }
 
 fn last_applied(store: &CompositionStore) -> u64 {

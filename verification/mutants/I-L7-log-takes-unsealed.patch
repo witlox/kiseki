@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/grpc.rs b/crates/kiseki-log/src/grpc.rs
+--- a/crates/kiseki-log/src/grpc.rs
++++ b/crates/kiseki-log/src/grpc.rs
+@@ -478,7 +478,7 @@
+         let _s = kiseki_tracing::span("LogService.AppendChunkAndDelta");
+         let req = request.into_inner();
+         let domain_req = proto_to_append_chunk_and_delta(req).map_err(Status::invalid_argument)?;
+-        require_sealed(&domain_req.delta.payload).map_err(Status::invalid_argument)?;
++        // MUTANT: a forwarded delta is stored as sent.
+         let seq = self
+             .ops
+             .append_chunk_and_delta(domain_req)

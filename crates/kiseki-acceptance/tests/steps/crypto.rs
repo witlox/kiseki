@@ -1224,31 +1224,56 @@ async fn when_put_marker_objects(w: &mut KisekiWorld) {
     }
 }
 
-/// Bytes read and whether `marker` occurs, streaming so a large
+/// The next range of `f` at or after `from` that holds data. A file-backed
+/// device is a sparse file of several GiB, almost all of it holes; a hole
+/// holds no byte to find.
+fn next_data(f: &std::fs::File, from: u64) -> Option<(u64, u64)> {
+    use std::os::fd::AsRawFd;
+    let from = libc::off_t::try_from(from).expect("offset");
+    // SAFETY: `lseek(2)` on a descriptor `f` keeps open; no memory is
+    // touched. It returns -1 (ENXIO) when no data follows.
+    let (start, end) = unsafe {
+        let start = libc::lseek(f.as_raw_fd(), from, libc::SEEK_DATA);
+        if start < 0 {
+            return None;
+        }
+        (start, libc::lseek(f.as_raw_fd(), start, libc::SEEK_HOLE))
+    };
+    Some((u64::try_from(start).ok()?, u64::try_from(end).ok()?))
+}
+
+/// Bytes of data read and whether `marker` occurs, streaming so a large
 /// file-backed device does not have to fit in memory.
 fn ik1_scan_file(path: &std::path::Path, marker: &[u8]) -> (u64, bool) {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
+    use std::os::unix::fs::FileExt;
+    let Ok(f) = std::fs::File::open(path) else {
         return (0, false);
     };
     let mut buf = vec![0u8; 1 << 20];
-    let mut carry: Vec<u8> = Vec::new();
     let mut total = 0u64;
-    loop {
-        let n = f.read(&mut buf).expect("read data-dir file");
-        if n == 0 {
-            return (total, false);
-        }
-        total += n as u64;
-        carry.extend_from_slice(&buf[..n]);
-        if carry.windows(marker.len()).any(|win| win == marker) {
-            return (total, true);
-        }
-        let keep = marker.len() - 1;
-        if carry.len() > keep {
-            carry.drain(..carry.len() - keep);
+    let mut at = 0u64;
+    while let Some((start, end)) = next_data(&f, at) {
+        at = start;
+        let mut carry: Vec<u8> = Vec::new();
+        while at < end {
+            let want = usize::try_from(end - at).map_or(buf.len(), |n| n.min(buf.len()));
+            let n = f.read_at(&mut buf[..want], at).expect("read data-dir file");
+            if n == 0 {
+                return (total, false);
+            }
+            at += n as u64;
+            total += n as u64;
+            carry.extend_from_slice(&buf[..n]);
+            if carry.windows(marker.len()).any(|win| win == marker) {
+                return (total, true);
+            }
+            let keep = marker.len() - 1;
+            if carry.len() > keep {
+                carry.drain(..carry.len() - keep);
+            }
         }
     }
+    (total, false)
 }
 
 #[then("after the server stops, no file under its data dir contains the marker")]
@@ -1289,14 +1314,22 @@ async fn then_no_marker_on_device(w: &mut KisekiWorld) {
 /// hold object names, so a payload persisted unsealed carries it.
 const IL7_NAME_MARKER: &str = "kiseki-il7-object-name-marker-5e0c1d7a";
 
-#[when("a client S3 PUTs an object whose name carries a marker")]
+/// The names that hold the marker once every write below has run.
+fn il7_names() -> [String; 3] {
+    ["s3", "multipart", "nfs"].map(|p| format!("{p}-{IL7_NAME_MARKER}"))
+}
+
+#[when("a client S3 PUTs an object whose name and content type carry a marker")]
 async fn when_put_named_marker(w: &mut KisekiWorld) {
-    w.ensure_server().await.expect("ensure_server");
-    let url = w.server().s3_url(&format!("default/{IL7_NAME_MARKER}.bin"));
+    if w.server.is_none() {
+        w.ensure_server().await.expect("ensure_server");
+    }
+    let url = w.server().s3_url(&format!("default/{}", il7_names()[0]));
     let resp = w
         .server()
         .http
         .put(&url)
+        .header("content-type", format!("application/x-{IL7_NAME_MARKER}"))
         .body(ik1_large_body())
         .send()
         .await
@@ -1304,27 +1337,150 @@ async fn when_put_named_marker(w: &mut KisekiWorld) {
     assert!(resp.status().is_success(), "S3 PUT: {}", resp.status());
 }
 
-#[then("after the server stops, no file under its data dir contains the object name")]
-async fn then_no_name_on_device(w: &mut KisekiWorld) {
-    w.server_mut().stop();
-    let mut stack = vec![w.server().data_dir().to_path_buf()];
+#[when("a client completes a multipart upload whose name carries the marker")]
+async fn when_multipart_named_marker(w: &mut KisekiWorld) {
+    let url = w.server().s3_url(&format!("default/{}", il7_names()[1]));
+    let http = &w.server().http;
+    let ok = |what: &str, r: reqwest::Result<reqwest::Response>| {
+        r.and_then(reqwest::Response::error_for_status)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+    };
+    let created = http.post(format!("{url}?uploads")).send().await;
+    let json: serde_json::Value = ok("CreateMultipartUpload", created)
+        .json()
+        .await
+        .expect("upload JSON");
+    let upload = json["uploadId"].as_str().expect("uploadId");
+    let part = http.put(format!("{url}?partNumber=1&uploadId={upload}"));
+    ok("UploadPart", part.body("part").send().await);
+    let done = http.post(format!("{url}?uploadId={upload}")).send().await;
+    ok("CompleteMultipartUpload", done);
+}
+
+/// An `NFSv3` call whose arguments are `names`, each in the root directory.
+/// Returns the procedure's status.
+fn il7_nfs3(w: &KisekiWorld, procedure: u32, names: &[&str]) -> u32 {
+    let mut args = kiseki_gateway::nfs_xdr::XdrWriter::new();
+    for name in names {
+        args.write_opaque(&[0; 32]);
+        args.write_string(name);
+    }
+    let reply = w
+        .server()
+        .nfs_rpc_call(100_003, 3, procedure, &args.into_bytes())
+        .expect("NFSv3 call");
+    u32::from_be_bytes(reply[..4].try_into().unwrap())
+}
+
+#[when("an NFS client creates a file whose name carries the marker and renames another")]
+async fn when_nfs_named_marker(w: &mut KisekiWorld) {
+    let nfs = w.server().nfs4_client();
+    let [_, _, kept] = il7_names();
+    let renamed = format!("renamed-{IL7_NAME_MARKER}");
+    for name in [&kept, &renamed] {
+        nfs.write_named_at_offsets(name, &[(0, b"over nfs".to_vec())])
+            .await
+            .unwrap_or_else(|e| panic!("NFS create {name}: {e}"));
+    }
+    let status = il7_nfs3(w, 14, &[&renamed, &format!("{renamed}-after")]);
+    assert_eq!(status, 0, "NFSv3 RENAME");
+}
+
+/// S3 `LIST` of the bucket: the status and the body.
+async fn il7_list(w: &KisekiWorld) -> (u16, String) {
+    let resp = w
+        .server()
+        .http
+        .get(w.server().s3_url("default"))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .expect("HTTP LIST failed");
+    (resp.status().as_u16(), resp.text().await.expect("body"))
+}
+
+#[then(regex = r"^S3 lists the marked names written by (.+)$")]
+async fn then_marked_names_listed(w: &mut KisekiWorld, writers: String) {
+    let want: Vec<String> = writers
+        .split(", ")
+        .map(|p| format!("\"{p}-{IL7_NAME_MARKER}\""))
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (status, body) = il7_list(w).await;
+        if status == 200 && want.iter().all(|name| body.contains(name)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "want {want:?}; LIST answered {status}: {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[then("once the tenant keys have expired every lookup by name asks for a retry")]
+async fn then_names_ask_for_a_retry(w: &mut KisekiWorld) {
+    // 5 s TTL from the last fetch, plus margin.
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    let [stored, _, over_nfs] = il7_names();
+    for name in [stored.as_str(), "never-written"] {
+        let url = w.server().s3_url(&format!("default/{name}"));
+        for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+            let req = w.server().http.request(method.clone(), &url);
+            let resp = req.send().await.expect("HTTP request failed");
+            assert_eq!(resp.status().as_u16(), 503, "I-L7: S3 {method} {name}");
+        }
+    }
+    assert_eq!(il7_list(w).await.0, 503, "I-L7: S3 LIST");
+    // NFS3ERR_JUKEBOX: "try again later". The file is one this server also
+    // keeps in its own directory index.
+    for name in [over_nfs.as_str(), "never-written"] {
+        for (what, procedure) in [("LOOKUP", 3), ("REMOVE", 12)] {
+            let status = il7_nfs3(w, procedure, &[name]);
+            assert_eq!(status, 10008, "I-L7: NFSv3 {what} {name}");
+        }
+    }
+}
+
+/// The files under `root` that hold one of `needles`, and the bytes read.
+pub(crate) fn files_containing(
+    root: &std::path::Path,
+    needles: &[String],
+) -> (u64, Vec<std::path::PathBuf>) {
+    let mut stack = vec![root.to_path_buf()];
     let mut total = 0u64;
     let mut hits = Vec::new();
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read_dir") {
-            let entry = entry.expect("dir entry");
-            let kind = entry.file_type().expect("file type");
+        // A running node may drop a file between the listing and the read.
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_dir() {
                 stack.push(entry.path());
             } else if kind.is_file() {
-                let (n, found) = ik1_scan_file(&entry.path(), IL7_NAME_MARKER.as_bytes());
-                total += n;
-                if found {
-                    hits.push(entry.path());
+                for needle in needles {
+                    let (n, found) = ik1_scan_file(&entry.path(), needle.as_bytes());
+                    total += n;
+                    if found {
+                        hits.push(entry.path());
+                        break;
+                    }
                 }
             }
         }
     }
+    (total, hits)
+}
+
+#[then("after the server stops, no file under its data dir contains the object name")]
+async fn then_no_name_on_device(w: &mut KisekiWorld) {
+    w.server_mut().stop();
+    let (total, hits) = files_containing(w.server().data_dir(), &[IL7_NAME_MARKER.to_owned()]);
     assert!(
         total >= IK1_LARGE_LEN as u64,
         "the data dir holds {total} bytes, less than the object: nothing reached disk"

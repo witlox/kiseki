@@ -143,6 +143,12 @@ impl DirectoryIndex {
         true
     }
 
+    /// Forget every name of a namespace; how many there were.
+    pub fn clear(&self, ns: NamespaceId) -> usize {
+        let mut entries = self.entries.lock().lock_or_die("nfs_dir.unknown");
+        entries.remove(&ns).map_or(0, |dir| dir.by_name.len())
+    }
+
     /// Rename a file within a namespace.
     pub fn rename(&self, ns: NamespaceId, old_name: &str, new_name: &str) -> bool {
         let mut entries = self.entries.lock().lock_or_die("nfs_dir.unknown");

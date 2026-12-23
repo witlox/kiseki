@@ -31,6 +31,9 @@
     clippy::cast_possible_truncation
 )]
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -105,7 +108,7 @@ fn intent(s: PerspectiveSeq) -> WriteIntent {
                 chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
                     [s.0.physical_ms as u8; 32],
                 ))],
-                payload: vec![0xab],
+                payload: common::sealed(&[0xab]),
                 has_inline_data: false,
             },
             new_chunks: vec![NewChunkMeta {

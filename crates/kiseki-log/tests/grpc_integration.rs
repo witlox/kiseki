@@ -1,13 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! gRPC integration test: write a delta via `LogService`, read it back.
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::sync::Arc;
+
+use common::sealed;
 
 use kiseki_common::ids::{NodeId, OrgId, ShardId};
 use kiseki_log::grpc::LogGrpc;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::store::MemShardStore;
-use kiseki_proto::v1::log_service_server::LogServiceServer;
+use kiseki_proto::v1::log_service_server::{LogService, LogServiceServer};
 use kiseki_proto::v1::{self as proto};
 use tonic::transport::Server;
 
@@ -70,6 +75,7 @@ async fn grpc_append_and_read_roundtrip() {
         .unwrap();
 
     // Append a delta.
+    let first_payload = sealed(b"encrypted-payload");
     let append_resp = client
         .append_delta(proto::AppendDeltaRequest {
             shard_id: Some(proto::ShardId {
@@ -82,7 +88,7 @@ async fn grpc_append_and_read_roundtrip() {
             timestamp: Some(make_timestamp()),
             hashed_key: vec![0x42; 32],
             chunk_refs: vec![],
-            payload: b"encrypted-payload".to_vec(),
+            payload: first_payload.clone(),
             has_inline_data: true,
         })
         .await
@@ -103,7 +109,7 @@ async fn grpc_append_and_read_roundtrip() {
             timestamp: Some(make_timestamp()),
             hashed_key: vec![0x43; 32],
             chunk_refs: vec![],
-            payload: b"second-payload".to_vec(),
+            payload: sealed(b"second-payload"),
             has_inline_data: false,
         })
         .await
@@ -132,10 +138,7 @@ async fn grpc_append_and_read_roundtrip() {
     assert_eq!(h1.sequence, 1);
     assert_eq!(h1.operation, 1); // Create
     assert!(h1.has_inline_data);
-    assert_eq!(
-        d1.payload.as_ref().unwrap().ciphertext,
-        b"encrypted-payload"
-    );
+    assert_eq!(d1.payload.as_ref().unwrap().ciphertext, first_payload);
 
     // Verify second delta.
     let d2 = &deltas[1];
@@ -262,7 +265,7 @@ async fn grpc_maintenance_mode() {
             timestamp: Some(make_timestamp()),
             hashed_key: vec![0x42; 32],
             chunk_refs: vec![],
-            payload: vec![],
+            payload: sealed(b""),
             has_inline_data: false,
         })
         .await
@@ -402,4 +405,58 @@ impl kiseki_log::grpc::MaintenanceRecorder for Recorder {
         }
         change.await
     }
+}
+
+/// I-L7: the log stores what another node sends it, so it refuses a payload
+/// that is not sealed, on both append calls, and stores nothing.
+#[tokio::test]
+async fn an_unsealed_payload_is_refused() {
+    let store = Arc::new(MemShardStore::new());
+    store.create_shard(
+        test_shard(),
+        test_tenant(),
+        NodeId(1),
+        ShardConfig::default(),
+    );
+    let log = LogGrpc::new(Arc::clone(&store) as Arc<dyn kiseki_log::LogOps + Send + Sync>);
+    let shard_id = Some(proto::ShardId {
+        value: test_shard().0.to_string(),
+    });
+    let tenant_id = Some(proto::OrgId {
+        value: test_tenant().0.to_string(),
+    });
+    let name = b"an object name in clear".to_vec();
+
+    let plain = log
+        .append_delta(tonic::Request::new(proto::AppendDeltaRequest {
+            shard_id: shard_id.clone(),
+            tenant_id: tenant_id.clone(),
+            operation: 1,
+            timestamp: Some(make_timestamp()),
+            hashed_key: vec![0x42; 32],
+            payload: name.clone(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    let chunked = log
+        .append_chunk_and_delta(tonic::Request::new(proto::AppendChunkAndDeltaRequest {
+            shard_id,
+            tenant_id,
+            operation: 1,
+            timestamp: Some(make_timestamp()),
+            hashed_key: vec![0x42; 32],
+            payload: name,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    for refused in [plain, chunked] {
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(refused.message().contains("not sealed"), "{refused:?}");
+    }
+    let health = kiseki_log::LogOps::shard_health(store.as_ref(), test_shard())
+        .await
+        .unwrap();
+    assert_eq!(health.delta_count, 0, "nothing was stored");
 }

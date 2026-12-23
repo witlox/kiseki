@@ -24,6 +24,9 @@
 //! the per-test runtime mid-flight causes "Cannot drop a runtime
 //! within an asynchronous context" panics.
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -308,7 +311,7 @@ fn measure_openraft_round_latency() {
         },
         hashed_key: [(i % 251) as u8; 32],
         chunk_refs: vec![],
-        payload: vec![0xab; 32],
+        payload: common::sealed(&[0xab; 32]),
         has_inline_data: false,
     };
 
@@ -409,7 +412,7 @@ fn measure_openraft_round_latency_fjall() {
         },
         hashed_key: [(i % 251) as u8; 32],
         chunk_refs: vec![],
-        payload: vec![0xab; 32],
+        payload: common::sealed(&[0xab; 32]),
         has_inline_data: false,
     };
     rt.block_on(async {
@@ -501,7 +504,7 @@ fn measure_round_latency_raftshardstore() {
             },
             hashed_key: [(i % 251) as u8; 32],
             chunk_refs: vec![],
-            payload: vec![0xab; 32],
+            payload: common::sealed(&[0xab; 32]),
             has_inline_data: false,
         },
         new_chunks: vec![],
@@ -623,7 +626,7 @@ fn measure_sm_mutex_contention() {
         },
         hashed_key: [(i % 251) as u8; 32],
         chunk_refs: vec![],
-        payload: vec![0xab; 32],
+        payload: common::sealed(&[0xab; 32]),
         has_inline_data: false,
     };
     let stats = |mut v: Vec<Duration>| {
@@ -745,7 +748,7 @@ fn mk_ca(i: u64) -> kiseki_log::traits::AppendChunkAndDeltaRequest {
             },
             hashed_key: [(i % 251) as u8; 32],
             chunk_refs: vec![],
-            payload: vec![0xab; 32],
+            payload: common::sealed(&[0xab; 32]),
             has_inline_data: false,
         },
         new_chunks: vec![],

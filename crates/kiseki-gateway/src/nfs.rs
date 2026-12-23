@@ -90,6 +90,14 @@ impl<G: GatewayOps> NfsGateway<G> {
         self.inner.posix_read_floor(namespace_id).await
     }
 
+    /// I-L7: see [`GatewayOps::names_readable`].
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` or `TenantShredded`.
+    pub async fn names_readable(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        self.inner.names_readable(namespace_id).await
+    }
+
     /// NFS READ — reads from a file handle at a given offset.
     pub async fn read(&self, req: NfsReadRequest) -> Result<NfsReadResponse, GatewayError> {
         let read_resp = self

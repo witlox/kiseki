@@ -94,6 +94,8 @@ pub mod nfs4_status {
     pub const NFS4_OK: u32 = 0;
     pub const NFS4ERR_NOENT: u32 = 2;
     pub const NFS4ERR_IO: u32 = 5;
+    /// RFC 8881 §15.1.1.6: an error with no more specific status.
+    pub const NFS4ERR_SERVERFAULT: u32 = 10006;
     /// RFC 8881 §15.1.1.3: the server cannot answer now; retry later.
     /// I-V3 answers it when a POSIX read floor is not yet reached.
     pub const NFS4ERR_DELAY: u32 = 10008;
@@ -351,12 +353,24 @@ where
     }
 }
 
-/// I-V3: a store that cannot answer yet is not "no such file".
+/// The status of an operation on a name: only a gateway that says there
+/// is nothing is "no such file" (I-V3, I-L7).
 fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
+    use crate::error::GatewayError as E;
+    match e {
+        E::NotFound(_) | E::NamespaceNotFound(_) | E::ProtocolError(_) | E::InvalidArgument(_) => {
+            nfs4_status::NFS4ERR_NOENT
+        }
+        _ => io_or_retry(e),
+    }
+}
+
+/// The status of an operation that failed: retriable or not.
+fn io_or_retry(e: &crate::error::GatewayError) -> u32 {
     if matches!(e, crate::error::GatewayError::ServiceUnavailable(_)) {
         nfs4_status::NFS4ERR_DELAY
     } else {
-        nfs4_status::NFS4ERR_NOENT
+        nfs4_status::NFS4ERR_IO
     }
 }
 
@@ -435,10 +449,11 @@ async fn dispatch_compound<G: GatewayOps>(
 
         if !floor_checked && needs_posix_read_floor(op_code) {
             floor_checked = true;
-            if ctx.posix_read_floor().await.is_err() {
+            if let Err(e) = ctx.posix_read_floor().await {
+                let refusal = io_or_retry(&e);
                 let mut w = XdrWriter::new();
                 w.write_u32(op_code);
-                w.write_u32(nfs4_status::NFS4ERR_DELAY);
+                w.write_u32(refusal);
                 // SETATTR4res is a struct: its `attrsset` bitmap follows
                 // the status even on error (RFC 8881 §18.30). Every other
                 // gated op's result is void on error.
@@ -446,7 +461,7 @@ async fn dispatch_compound<G: GatewayOps>(
                     w.write_u32(0);
                 }
                 op_results.push(w.into_bytes());
-                compound_status = nfs4_status::NFS4ERR_DELAY;
+                compound_status = refusal;
                 break;
             }
         }
@@ -2086,9 +2101,24 @@ async fn op_close<G: GatewayOps>(
     // so all sustained-write traffic between OPEN and CLOSE
     // collapses into a single gateway.write — one Raft entry, one
     // composition, no hydrator backlog.
+    let mut flush_failed = None;
     if let Some(fh) = state.current_fh {
-        if let Ok(Some((new_fh, _resp))) = ctx.flush_writes(&fh).await {
-            state.current_fh = Some(new_fh);
+        match ctx.flush_writes(&fh).await {
+            Ok(Some((new_fh, _resp))) => state.current_fh = Some(new_fh),
+            Ok(None) => {}
+            Err(e) => {
+                let status = io_or_retry(&e);
+                tracing::warn!(error = %e, status, "nfs4 CLOSE: buffered writes not stored");
+                if status == nfs4_status::NFS4ERR_DELAY {
+                    // The open and its buffer stay for the client's retry.
+                    let mut w = XdrWriter::new();
+                    w.write_u32(op::CLOSE);
+                    w.write_u32(status);
+                    return (status, w.into_bytes());
+                }
+                // RFC 8881 §15.2 allows CLOSE no NFS4ERR_IO.
+                flush_failed = Some(nfs4_status::NFS4ERR_SERVERFAULT);
+            }
         }
         // Drop the per-fh buffer + flushed-length state so the
         // server's in-memory footprint doesn't grow unbounded with
@@ -2107,9 +2137,14 @@ async fn op_close<G: GatewayOps>(
         sid.copy_from_slice(&sid_bytes);
         if sessions.close_file(&StateId(sid)) {
             state.current_stateid = None;
-            w.write_u32(nfs4_status::NFS4_OK);
-            w.write_opaque_fixed(&[0u8; 16]); // zeroed stateid (closed)
-            nfs4_status::NFS4_OK
+            if let Some(status) = flush_failed {
+                w.write_u32(status);
+                status
+            } else {
+                w.write_u32(nfs4_status::NFS4_OK);
+                w.write_opaque_fixed(&[0u8; 16]); // zeroed stateid (closed)
+                nfs4_status::NFS4_OK
+            }
         } else {
             w.write_u32(nfs4_status::NFS4ERR_BAD_STATEID);
             nfs4_status::NFS4ERR_BAD_STATEID
@@ -2418,9 +2453,10 @@ async fn op_rename<G: GatewayOps>(
             w.write_u64(0); //                after
             nfs4_status::NFS4_OK
         }
-        Err(_) => {
-            w.write_u32(nfs4_status::NFS4ERR_NOENT);
-            nfs4_status::NFS4ERR_NOENT
+        Err(e) => {
+            let status = absent_or_retry(&e);
+            w.write_u32(status);
+            status
         }
     };
 
@@ -2561,9 +2597,10 @@ async fn op_create<G: GatewayOps>(
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
-                Err(_) => {
-                    w.write_u32(nfs4_status::NFS4ERR_IO);
-                    nfs4_status::NFS4ERR_IO
+                Err(e) => {
+                    let status = io_or_retry(&e);
+                    w.write_u32(status);
+                    status
                 }
             }
         }
@@ -4380,5 +4417,109 @@ mod tests {
             tail_u32s(&reply, 2),
             vec![op::PUTROOTFH, nfs4_status::NFS4_OK]
         );
+    }
+
+    const NO_KEY: Option<kiseki_composition::sealing::DeltaCodecError> =
+        Some(kiseki_composition::sealing::DeltaCodecError::KeyUnavailable);
+    const SHREDDED: Option<kiseki_composition::sealing::DeltaCodecError> =
+        Some(kiseki_composition::sealing::DeltaCodecError::TenantShredded);
+
+    /// One COMPOUND of `PUTROOTFH` and `op` with `args`; its last status.
+    async fn root_op(
+        ctx: &NfsContext<InMemoryGateway>,
+        sessions: &SessionManager,
+        op_code: u32,
+        args: impl FnOnce(&mut XdrWriter),
+    ) -> u32 {
+        let mut w = XdrWriter::new();
+        w.write_opaque(&[]); // tag
+        w.write_u32(1); // minor version
+        w.write_u32(2);
+        w.write_u32(op::PUTROOTFH);
+        w.write_u32(op_code);
+        args(&mut w);
+        let body = w.into_bytes();
+        let header = RpcCallHeader {
+            xid: 7,
+            program: 100_003,
+            version: 4,
+            procedure: 1,
+        };
+        let reply = dispatch_compound(&header, &mut XdrReader::new(&body), ctx, sessions).await;
+        // xid, REPLY, accepted, verifier (2), SUCCESS, then COMPOUND status.
+        u32::from_be_bytes(reply[24..28].try_into().unwrap())
+    }
+
+    /// I-L7: without the tenant's key a name is neither found nor missing.
+    /// A retriable failure asks for a retry, a shred is final, and neither
+    /// is `NOENT`, for a file this node has in its directory index as for
+    /// one it has not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_without_its_key_is_not_a_missing_file() {
+        let (ctx, keys) = crate::test_keys::nfs_ctx();
+        let sessions = SessionManager::new();
+        ctx.write_named("known", b"x".to_vec()).await.unwrap();
+        for (verdict, want) in [
+            (NO_KEY, nfs4_status::NFS4ERR_DELAY),
+            (SHREDDED, nfs4_status::NFS4ERR_IO),
+        ] {
+            keys.set(verdict);
+            for name in ["known", "unknown"] {
+                for op_code in [op::LOOKUP, op::REMOVE] {
+                    let got = root_op(&ctx, &sessions, op_code, |w| w.write_string(name)).await;
+                    assert_eq!(got, want, "{verdict:?}: op {op_code} on {name}");
+                }
+            }
+            let got = root_op(&ctx, &sessions, op::RENAME, |w| {
+                w.write_string("known");
+                w.write_string("moved");
+            })
+            .await;
+            assert_eq!(got, want, "{verdict:?}: RENAME");
+        }
+    }
+
+    /// CLOSE is where buffered writes are stored. One that cannot be stored
+    /// is reported, and a retriable failure keeps the data for the retry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_reports_a_write_it_could_not_store() {
+        let (ctx, keys) = crate::test_keys::nfs_ctx();
+        let sessions = SessionManager::new();
+        let (fh, _) = ctx.create_pending_named("f").unwrap();
+        ctx.buffer_write(&fh, 0, b"payload");
+        let sid = sessions.open_file(fh);
+        let mut args = XdrWriter::new();
+        args.write_u32(0); // seqid
+        args.write_opaque_fixed(&sid.0);
+        let args = args.into_bytes();
+        let mut state = CompoundState {
+            current_fh: Some(fh),
+            saved_fh: None,
+            current_stateid: Some(sid),
+        };
+
+        keys.set(NO_KEY);
+        let (status, _) = op_close(&mut XdrReader::new(&args), &ctx, &sessions, &mut state).await;
+        assert_eq!(status, nfs4_status::NFS4ERR_DELAY);
+
+        keys.set(None);
+        let (status, _) = op_close(&mut XdrReader::new(&args), &ctx, &sessions, &mut state).await;
+        assert_eq!(status, nfs4_status::NFS4_OK);
+        let (fh, _) = ctx.lookup_by_name("f").await.unwrap().unwrap();
+        assert_eq!(ctx.read(&fh, 0, 64).await.unwrap().data, b"payload");
+
+        // A final failure is reported too, and ends the open.
+        let (fh, _) = ctx.create_pending_named("g").unwrap();
+        ctx.buffer_write(&fh, 0, b"lost");
+        let sid = sessions.open_file(fh);
+        let mut args = XdrWriter::new();
+        args.write_u32(0);
+        args.write_opaque_fixed(&sid.0);
+        state.current_fh = Some(fh);
+        keys.set(SHREDDED);
+        let args = args.into_bytes();
+        let (status, _) = op_close(&mut XdrReader::new(&args), &ctx, &sessions, &mut state).await;
+        assert_eq!(status, nfs4_status::NFS4ERR_SERVERFAULT);
+        assert!(!sessions.close_file(&sid), "the open is gone");
     }
 }

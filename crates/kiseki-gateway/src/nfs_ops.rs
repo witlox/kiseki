@@ -324,13 +324,14 @@ pub struct NfsContext<G: GatewayOps> {
     pub last_flushed_len: Mutex<HashMap<FileHandle, usize>>,
 }
 
-/// The answer in `result`, or `None` for an error NFS reads as "nothing
-/// there". A refusal is neither: I-V3 and I-CS2 have the client retry.
+/// The answer in `result`, or `None` where the gateway says there is
+/// nothing. Every other error is no answer: a node that is behind (I-V3,
+/// I-CS2), has no key (I-L7) or cannot read its store does not know.
 fn answered<T>(result: Result<T, GatewayError>) -> Result<Option<T>, GatewayError> {
     match result {
         Ok(v) => Ok(Some(v)),
-        Err(e @ GatewayError::ServiceUnavailable(_)) => Err(e),
-        Err(_) => Ok(None),
+        Err(GatewayError::NotFound(_) | GatewayError::NamespaceNotFound(_)) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -340,10 +341,35 @@ impl<G: GatewayOps> NfsContext<G> {
     /// node is not answered `NOENT` here.
     ///
     /// # Errors
-    /// `ServiceUnavailable` when the floor is not reached in time; the
-    /// NFS server answers `NFS4ERR_DELAY` and the client retries.
+    /// `ServiceUnavailable` when the floor is not reached in time or the
+    /// tenant's key is missing (I-L7); the NFS server answers
+    /// `NFS4ERR_DELAY` and the client retries. `TenantShredded` is final.
     pub async fn posix_read_floor(&self) -> Result<(), GatewayError> {
-        self.gateway.posix_read_floor(self.namespace_id).await
+        let met = self.gateway.posix_read_floor(self.namespace_id).await;
+        self.forget_shredded_names(&met);
+        met
+    }
+
+    /// I-L7: whether the names in `dir_index` may still be used. They are
+    /// in clear, so they end with the tenant's keys: while a key is only
+    /// missing they stay but are not answered from (directories, symlinks
+    /// and pending creates exist nowhere else); a shred removes them.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` or `TenantShredded`.
+    pub async fn names_readable(&self) -> Result<(), GatewayError> {
+        let readable = self.gateway.names_readable(self.namespace_id).await;
+        self.forget_shredded_names(&readable);
+        readable
+    }
+
+    fn forget_shredded_names(&self, verdict: &Result<(), GatewayError>) {
+        if matches!(verdict, Err(GatewayError::TenantShredded(_))) {
+            let names = self.dir_index.clear(self.namespace_id);
+            if names > 0 {
+                tracing::info!(names, "NFS: tenant shredded; its cached names are gone");
+            }
+        }
     }
 
     /// Create a new NFS context.
@@ -1092,16 +1118,14 @@ impl<G: GatewayOps> NfsContext<G> {
         let composition_id = if let Some(entry) = self.dir_index.lookup(self.namespace_id, name) {
             entry.composition_id
         } else {
-            match self
-                .gateway
-                .lookup_name(self.tenant_id, self.namespace_id, name)
-                .await
-            {
-                Ok(Some(id)) => id,
-                // I-V3: a store that cannot answer yet is not "absent".
-                Err(e @ GatewayError::ServiceUnavailable(_)) => return Err(e),
-                _ => return Err(GatewayError::ProtocolError("file not found".into())),
-            }
+            // I-V3, I-L7: a store that cannot answer is not "absent".
+            answered(
+                self.gateway
+                    .lookup_name(self.tenant_id, self.namespace_id, name)
+                    .await,
+            )?
+            .flatten()
+            .ok_or_else(|| GatewayError::NotFound("file not found".into()))?
         };
 
         // Skip the gateway delete for placeholder/nil compositions —
@@ -1126,7 +1150,9 @@ impl<G: GatewayOps> NfsContext<G> {
             .gateway
             .delete(self.tenant_id, self.namespace_id, composition_id)
             .await;
-        if let Err(e @ GatewayError::ServiceUnavailable(_)) = deleted {
+        if let Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::TenantShredded(_))) =
+            deleted
+        {
             return Err(e);
         }
         // Drop the local dir entry before REMOVE returns, so the kernel
@@ -1156,32 +1182,34 @@ impl<G: GatewayOps> NfsContext<G> {
     /// replicated rebind is leader-local for now (no rename delta yet),
     /// so cross-node visibility of a rename is a tracked follow-up; the
     /// common read-after-write path (#127) is unaffected.
+    ///
+    /// The replicated bindings go first, and a failure there stops the
+    /// rename with the local entry as it was: the client is told, and can
+    /// retry (I-L7).
     pub async fn rename_file(&self, old_name: &str, new_name: &str) -> Result<(), GatewayError> {
-        if !self.dir_index.rename(self.namespace_id, old_name, new_name) {
-            return Err(GatewayError::ProtocolError("source file not found".into()));
-        }
-        // Retire the old name in the replicated index (name-only — keep
-        // the composition). The new name resolves via the renamed
-        // dir_index entry locally.
-        if let Err(e) = self
-            .gateway
-            .unbind_name(self.tenant_id, self.namespace_id, old_name)
-            .await
-        {
-            tracing::warn!(error = %e, %old_name, "nfs rename: replicated old-name unbind failed");
+        let missing = || GatewayError::NotFound("source file not found".into());
+        if self.dir_index.lookup(self.namespace_id, old_name).is_none() {
+            return Err(missing());
         }
         // Adversary F1: a rename over an existing name replaces it. Retire
         // the target's replicated binding too, or `lookup_by_name` (which
         // prefers a differing replicated binding, M3) would resolve the
-        // target to the overwritten file.
-        if let Err(e) = self
-            .gateway
-            .unbind_name(self.tenant_id, self.namespace_id, new_name)
-            .await
-        {
-            tracing::warn!(error = %e, %new_name, "nfs rename: replicated target unbind failed");
+        // target to the overwritten file. The old name's binding is retired
+        // name-only (the composition stays); the new name resolves via the
+        // renamed dir_index entry locally.
+        for name in [old_name, new_name] {
+            self.gateway
+                .unbind_name(self.tenant_id, self.namespace_id, name)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(error = %e, "nfs rename: replicated unbind failed");
+                })?;
         }
-        Ok(())
+        if self.dir_index.rename(self.namespace_id, old_name, new_name) {
+            Ok(())
+        } else {
+            Err(missing())
+        }
     }
 
     /// Set file attributes (mode, size). Returns updated attrs.

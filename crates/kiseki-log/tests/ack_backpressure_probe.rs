@@ -77,6 +77,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -135,7 +138,7 @@ fn intent_for(s: ShardId, physical_ms: u64) -> WriteIntent {
                 chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
                     [0x11u8; 32],
                 ))],
-                payload: vec![0xde, 0xad, 0xbe, 0xef],
+                payload: common::sealed(&[0xde, 0xad, 0xbe, 0xef]),
                 has_inline_data: true,
             },
             new_chunks: vec![NewChunkMeta {

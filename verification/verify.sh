@@ -384,6 +384,7 @@ REPLAY_DECLS=(
   Kiseki.Theorem.n_from_lemmas
   Kiseki.Theorem.ref_NLemmas
   Kiseki.Theorem.n_witness
+  Kiseki.Theorem.names_item_is_needed
   Kiseki.Theorem.rev1_breaks_N
   Kiseki.Theorem.rev1_other_lemmas
   Kiseki.Theorem.policy_falsifies_no_clause

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/intent_sync.rs b/crates/kiseki-log/src/intent_sync.rs
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -204,8 +204,6 @@
+         let proto = ProtoChunkAppendReq::decode(self.append_proto.as_slice())
+             .map_err(|e| IntentError::Codec(format!("WireIntent proto decode: {e}")))?;
+         let append = proto_to_append_chunk_and_delta(proto).map_err(IntentError::Codec)?;
+-        crate::grpc::require_sealed(&append.delta.payload)
+-            .map_err(|e| IntentError::Codec(e.into()))?;
+         Ok(WriteIntent {
+             perspective_seq: PerspectiveSeq(self.seq),
+             idempotency_key: self.idem,

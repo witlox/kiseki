@@ -3,7 +3,7 @@
 //! A multipart upload goes through: Started → parts uploaded →
 //! Finalized (visible to readers) or Aborted.
 
-use kiseki_common::ids::ChunkId;
+use kiseki_common::ids::{ChunkId, CompositionId};
 
 /// Multipart upload state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -25,6 +25,10 @@ pub struct MultipartUpload {
     pub state: MultipartState,
     /// Parts uploaded so far (ordered by part number).
     pub parts: Vec<MultipartPart>,
+    /// The object the completion creates, once one was tried. A retry with
+    /// the same parts creates the same object, so a first attempt that
+    /// survived on some replica is not a second one.
+    pub object: Option<CompositionId>,
 }
 
 /// A single part of a multipart upload.
@@ -58,6 +62,7 @@ impl MultipartUpload {
             upload_id,
             state: MultipartState::InProgress,
             parts: Vec::new(),
+            object: None,
         }
     }
 
@@ -67,6 +72,7 @@ impl MultipartUpload {
             return false;
         }
         self.parts.push(part);
+        self.object = None;
         true
     }
 
