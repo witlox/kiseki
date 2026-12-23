@@ -1,6 +1,7 @@
 # A shard stopped answering reads and did not recover
 
-**Status** (2026-12-23): **open, cause unknown.** Seen once in 8 runs.
+**Status** (2026-12-23): **open.** Seen once in 8 runs. A fault that can cause
+most of it is found and fixed (below); that it was the cause is not shown.
 **From**: adversary (second pass on I-V5)
 **Clause**: (P), progress. No wrong answer was seen.
 
@@ -23,9 +24,60 @@
 A shard that needs a restart to serve reads again. Nothing acknowledged was seen
 lost.
 
+## Found by reading (2026-12-23)
+
+`TcpNetwork::append_entries` had no time limit. openraft's documentation says it
+ends a call that takes too long, and it does for heartbeats, votes and `ReadIndex`
+rounds, but not for replication (`replication/mod.rs`, 0.10.0-alpha.21). One reply
+that never came stopped replication to that peer for good, while heartbeats went
+on. With both followers in that state nothing commits: a PUT on the leader hangs, a
+round stays in flight, and reads that need the leader answer 503. Followers still
+answer 200, because a decoupled write needs only their intent stores.
+
+**One silent peer is enough to stop a node** (review of #534, run on a real
+openraft leader). A leader that steps down waits, inside its main loop, for the
+replication calls it has in flight (`core/raft_core.rs`, `close_replication`).
+Without a limit it never votes, appends or ticks again, and is then a silent peer to
+the next leader. This is a candidate, not the cause: such a node sends no
+heartbeats, and heartbeats were seen.
+
+- *Fixed:* a replication call ends after 1 s plus 1 s per MB sent, so a small one
+  ends within the shortest election timeout (1.5 s) and a slow link still gets a
+  32 MiB batch across. A snapshot gets 120 s plus the same. After that the
+  connection is dropped and the call is sent again. A leader that steps down with a
+  large batch in flight to a silent peer still waits up to about 33 s.
+- *Fixed, found next to it:* openraft drops a heartbeat after 500 ms, and the
+  client kept its connection. The next heartbeat then read the previous one's
+  reply. A `ReadIndex` round opens a new connection, so no read was confirmed by
+  such a reply. Votes use a pool that already discards the connection of a call
+  that was dropped.
+- *Fixed, made by the previous point and found in review:* each heartbeat dropped
+  that way takes its connection along, and the server kept serving it. A shard that
+  never answers filled the 256 connections a peer may have in about two minutes, and
+  shut out every other shard. The server now ends a Raft call when its client goes.
+- *Fixed, older, found in review:* a follower whose Raft had stopped on a storage
+  error sent that error as a reply, and the leader read it as "stored up to index 1
+  of term 0". It could not commit anything. It is now a failed call.
+- *Not explained:* why a follower would leave a reply out.
+- *Owed:* a peer that vanishes without closing keeps its connection (no keepalive or
+  read limit on the server); `AuxMuxPool::rpc_raw` has no limit of its own, and
+  `seal_and_gather` and `fetch_shard_base_page` set none where they call it; the
+  snapshot call ignores openraft's cancel signal.
+
+## Tried to repeat it (2026-12-23)
+
+109 rounds over four runs, three of them side by side, on the build before this
+fix: each round 256 PUTs, 256 DELETEs (128 at a time) and 20 PUT, DELETE, PUT
+sequences, then a read on every node that needs the leader. Every node answered
+within 1.4 s in 106 rounds, and after 5.1, 5.4 and 7.7 s in three. Those three were
+at the same moment, one in each of the clusters running side by side, while a
+compiler was loading the machine: heartbeats went unanswered for 500 ms, leaders
+changed, and the clusters recovered. So openraft does drop heartbeats in practice,
+which is what the second fix is about. The shard that stays stuck was not seen
+again, so its cause is not shown, and the fixes rest on their two unit tests.
+
 ## Next step
 
-Read the committer's round and the read index path for a wait without a time
-limit, then repeat the stress run on the unmodified build until it shows or 50
-runs pass. Default: this comes before the next lemma, because every read, delete
-and NFS request now goes through that path.
+None is planned. If it shows again: keep the cluster, and read its thread stacks
+before stopping it. Close this after the fix has been in the full scenario runs for
+a month without a repeat (2027-01-23).
