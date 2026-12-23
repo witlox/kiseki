@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3409,7 +3409,7 @@
+@@ -3429,7 +3429,7 @@
          requested_ns: kiseki_common::ids::NamespaceId,
          composition_id: kiseki_common::ids::CompositionId,
      ) -> Result<(), GatewayError> {

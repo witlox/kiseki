@@ -2512,15 +2512,35 @@ impl InMemoryGateway {
 impl InMemoryGateway {
     /// What a delete waits for before it looks: every write acknowledged
     /// before it is in the log. A Delete carries no perspective sequence, so
-    /// one that lands before the write it deletes is undone by it. Then the
-    /// object floor (I-CS2), for the control plane. Returns whether the
-    /// namespace's shards were confirmed.
+    /// one that lands before the write it deletes is undone by it. The
+    /// control plane is asked first: that write may be on a shard this node
+    /// has not heard of. Returns whether the namespace's shards were
+    /// confirmed.
     async fn await_delete_floor(
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<bool, GatewayError> {
-        let barrier = self.await_posix_read_floor(namespace_id).await?;
+        let barrier = self.await_floor_of_now(namespace_id).await?;
         Ok(self.await_object_read_floor(namespace_id).await? && barrier)
+    }
+
+    /// The shard leaders' barrier (I-V3) on every shard the namespace has
+    /// now, not on those this node last heard of. `false` is a namespace
+    /// confirmed absent.
+    async fn await_floor_of_now(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<bool, GatewayError> {
+        let control = self
+            .control_read
+            .read()
+            .lock_or_die("mem_gateway.control_read")
+            .clone();
+        if let Some(control) = control {
+            let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+            self.confirm_control_now(control.as_ref(), deadline).await?;
+        }
+        self.await_posix_read_floor(namespace_id).await
     }
 
     /// Delete an object once [`Self::await_delete_floor`] was met.
@@ -2635,10 +2655,21 @@ impl InMemoryGateway {
         // Re-acquire the parking_lot guard briefly for the delete.
         let delete_result = {
             let compositions = self.compositions.as_ref();
-            compositions.delete(composition_id).map_err(|e| {
-                tracing::warn!(error = %e, "gateway delete: local compositions.delete failed");
-                GatewayError::Upstream(e.to_string())
-            })?
+            match compositions.delete(composition_id) {
+                Ok(result) => result,
+                // The hydrator, or a delete beside this one, was first: the
+                // object is gone, as asked. Its chunks are not released here:
+                // two deletes of one object would release them twice.
+                Err(kiseki_composition::error::CompositionError::CompositionNotFound(_))
+                    if log.is_some() =>
+                {
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "gateway delete: local compositions.delete failed");
+                    return Err(composition_error(&e));
+                }
+            }
         }; // guard drops here — chunk-refcount Raft work runs off-lock
 
         // Decrement chunk refcounts only when actually removed (not
@@ -2723,20 +2754,9 @@ impl GatewayOps for InMemoryGateway {
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<(), GatewayError> {
-        let control = self
-            .control_read
-            .read()
-            .lock_or_die("mem_gateway.control_read")
-            .clone();
-        if let Some(control) = control {
-            // The barrier below must reach the shard the write went to, so
-            // this node needs the shard map of now.
-            let deadline = std::time::Instant::now() + gateway_read_retry_budget();
-            self.confirm_control_now(control.as_ref(), deadline).await?;
-        }
-        // `false` is a namespace confirmed absent: no write was acknowledged
-        // in it.
-        self.await_posix_read_floor(namespace_id).await.map(|_| ())
+        // `false`, a namespace confirmed absent, is met: no write was
+        // acknowledged in it.
+        self.await_floor_of_now(namespace_id).await.map(|_| ())
     }
 
     fn perspective_now(&self) -> Option<kiseki_log::intent::PerspectiveSeq> {

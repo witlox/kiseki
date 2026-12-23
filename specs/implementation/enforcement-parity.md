@@ -16471,11 +16471,11 @@ Not chosen: comparing `p` with a per-shard applied sequence, which would save th
 leader round trip when this node is already past `p`. Intents are incorporated in
 rounds per shard, and no store records "all sequences up to `p` are applied".
 Cost: a read with a token pays a leader round trip per shard; one without a token
-pays nothing new.
+pays nothing new. A DELETE always pays it, with or without a token (below).
 
 **I-V5: UNBUILT to ENFORCED (2026-12-23), S3 only.** Kernel `posix_read_floor_met`
 (unit 16, whose README row now claims I-V5), new `bridge_I_V5`, two `@lemma:I-V5`
-scenarios on a three-node cluster, unit tests for the router and the floor, four
+scenarios on a three-node cluster, unit tests for the router and the floor, five
 mutants. Counter: 18 ENFORCED, 17 WIRED, 10 UNBUILT.
 
 **Adversary review (2026-12-23): it withheld ENFORCED, and was right.** One
@@ -16513,3 +16513,27 @@ Owed from this review:
   that confirms the node; it may flake on a slow runner.
 - A write on the synchronous path has no sequence either, so a late intent can
   replace its name binding (escalation above, item 6).
+
+**Second pass by the same reviewer (2026-12-23).** The fixes above hold, except:
+- *High, blocked ENFORCED, fixed:* a DELETE without a token met the barrier only on
+  the shards this node had heard of. After a split, or for a new namespace, the
+  write it follows could be on another one. The delete now asks the control plane
+  first, as a read with a token does (`await_floor_of_now`, mutant
+  `I-V5-delete-on-older-map`).
+- *High, a regression of the first fix, fixed:* many DELETEs at once answered 500
+  although they had succeeded (118 of 200), because the hydrator had removed the
+  object first. That is now success.
+- *Cost of a DELETE*, debug build, one at a time on the leader: about 108 ms, against
+  67 ms without the barrier.
+
+Owed from the second pass:
+- When the hydrator removes the object first, its chunks are not released, so their
+  space is not reclaimed. Older than this item. The release cannot simply be moved:
+  two deletes of one object would then release twice, which can free a chunk
+  another object still uses. Default: release in the shard's state machine, when the
+  Delete delta is applied.
+- A client can push one node's clock up to 5 s ahead with a token. Tokens from that
+  node are then refused (503) on a node whose clock is further behind, until it
+  catches up. Refusal is safe.
+- A cluster stopped serving reads and did not recover, once:
+  `specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md`.

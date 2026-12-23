@@ -70,6 +70,8 @@ struct DecoupledSpyLog {
     /// The tenant key every append is refused for, as `SealedLog` refuses
     /// one whose key ran out after the gateway had checked it.
     keyless: AtomicBool,
+    /// Run once, while the next write is on its way into the log.
+    on_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DecoupledSpyLog {
@@ -79,8 +81,16 @@ impl DecoupledSpyLog {
         s
     }
 
+    fn committing(&self) {
+        let hook = self.on_commit.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn sync_append(&self) -> Result<SequenceNumber, LogError> {
         self.sync_calls.fetch_add(1, Ordering::SeqCst);
+        self.committing();
         if self.keyless.load(Ordering::SeqCst) {
             return Err(LogError::TenantKeyUnavailable(test_tenant()));
         }
@@ -407,6 +417,44 @@ async fn a_delete_waits_for_the_writes_before_it() {
     log.barrier.store(0, Ordering::SeqCst);
     assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 1);
+}
+
+/// The write a delete follows may be on a shard this node has not heard of
+/// (a split, a new namespace). An earlier look at the control plane does not
+/// tell: the delete asks again, and is refused while this node is behind.
+#[tokio::test]
+async fn a_delete_is_not_judged_on_an_older_shard_map() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let control = Arc::new(SpyControl::default());
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    assert!(!gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+
+    control.index.store(3, Ordering::SeqCst);
+    let behind = gw.delete_by_name(tenant, ns, "obj").await;
+    assert!(
+        matches!(behind, Err(GatewayError::ServiceUnavailable(_))),
+        "{behind:?}"
+    );
+    control.applied.store(3, Ordering::SeqCst);
+    assert!(!gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+}
+
+/// The hydrator can apply a Delete before the gateway that sent it gets to
+/// its own store. The object is gone, which is what was asked.
+#[tokio::test]
+async fn a_delete_the_hydrator_applied_first_succeeds() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let put = gw.write(write_req(WriteSurface::Nfs, vec![1; 64])).await;
+    let object = put.unwrap().composition_id;
+    let store = gw.compositions_handle();
+    *log.on_commit.lock().unwrap() = Some(Box::new(move || store.delete_at(object).unwrap()));
+    gw.delete(test_tenant(), test_namespace(), object)
+        .await
+        .expect("deleted");
+    assert_eq!(log.sync_calls.load(Ordering::SeqCst), 2, "PUT and DELETE");
 }
 
 /// I-V5: each presented sequence has the control plane asked after it
