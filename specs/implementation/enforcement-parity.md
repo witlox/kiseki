@@ -16418,7 +16418,93 @@ Owed from these reviews:
 
 **Owed, test infrastructure (2026-12-23).** The slow test
 `gateway_put_serializes_on_the_journal_mutex` failed once in CI at 1.18x against
-its lower bound of 2x (run 51226952385, PR #531, which does not touch that path);
+its lower bound of 2x (run 51226952385, PR #531, which does not touch that path)
+and again at 1.24x (run 51255519290, PR #532);
 alone on this machine it measured 4.4x to 7.5x in five runs. It has the slow job
-to itself no more than its neighbours do. Default: repeat the measurement and
-judge the best of three, since load can only hide the serialization.
+to itself no more than its neighbours do. In the second run
+`fsync_amortises_with_a_shared_database_but_not_per_shard` failed as well, at
+11.99x against 4x. Fixed on the I-V5 branch: each of the two measures up to three
+times and fails only when all three miss the same bounds as before.
+
+### I-V5: a read that presents a write's token — design (2026-12-23)
+
+Architect default; the owner may reverse. Lemma `I_V5`, issue #337. No ADR is
+needed: ADR-014 ("Write-ack consistency") and ADR-047 already say that an object
+client gets read-your-writes from the perspective sequence it holds. Neither says
+how it gets one or how a node honours it.
+
+1. **The token.** Every successful S3 PUT, POST and DELETE answers
+   `x-kiseki-perspective: <physical_ms>.<logical>.<node_id>`, taken from the
+   ingress node's perspective clock after the write is acknowledged. It is thus
+   not below the sequence of the write it answers. A write on the synchronous
+   path has no sequence of its own and still gets a token.
+2. **Presenting it.** A GET, HEAD, LIST or DELETE that carries the header meets
+   the *presented floor* before its handler runs. DELETE is included because it
+   resolves a name first: on a lagging node it would answer "nothing to delete".
+   A malformed header is 400, never ignored.
+3. **The presented floor** is the control plane confirmed now (not within the
+   5 s bound), then I-V3's read barrier on every shard of the namespace. The
+   barrier covers every write acknowledged before the read began, by any client,
+   so it covers every write of this client at or below `p`. The value of `p` is
+   not compared with anything here. A floor not met within the read budget is 503.
+   A **write** that presents `p` merges it into the node's clock first (ADR-047
+   §1), so an overwrite sent to a node whose clock is behind is not ordered below
+   the write it replaces. A `p` more than 5 s ahead (I-T6's hard limit, taken for
+   ADR-047's bound B, which has no value of its own) is 503.
+4. **One place.** Both halves are one middleware on the S3 router, so no handler
+   can forget one.
+5. **The native surface** cannot present a sequence, so the lemma has nothing to
+   hold there. Owed, not part of the verdict: a field in `ControlFields` and in the
+   write responses. That changes the postcard form of every request, so it needs
+   its own check of what a node of the previous version answers.
+6. **Clients.** Owed: `RemoteHttpGateway` keeps the last token it was given and
+   presents it on every read.
+7. **Kernel and bridge.** The decision is `posix_read_floor_met`, already
+   verified and called by the barrier wait. `bridge_I_V5` is new.
+
+Not chosen: comparing `p` with a per-shard applied sequence, which would save the
+leader round trip when this node is already past `p`. Intents are incorporated in
+rounds per shard, and no store records "all sequences up to `p` are applied".
+Cost: a read with a token pays a leader round trip per shard; one without a token
+pays nothing new.
+
+**I-V5: UNBUILT to ENFORCED (2026-12-23), S3 only.** Kernel `posix_read_floor_met`
+(unit 16, whose README row now claims I-V5), new `bridge_I_V5`, two `@lemma:I-V5`
+scenarios on a three-node cluster, unit tests for the router and the floor, four
+mutants. Counter: 18 ENFORCED, 17 WIRED, 10 UNBUILT.
+
+**Adversary review (2026-12-23): it withheld ENFORCED, and was right.** One
+Critical, three High. All of these are fixed:
+- *Critical, older than this item:* **an acknowledged DELETE was undone by the PUT
+  before it.** A PUT is acknowledged before it is in the log, a DELETE went
+  straight into the log. Deleting an object right after writing it brought it back
+  on every node, for good: 37 of 40 in the review's run, 29 of 40 in the mutant's.
+  This was item 1 of
+  `specs/escalations/2026-12-22-late-and-stale-intents-vs-deletes-and-failed-writes.md`,
+  whose default is now built: every delete meets the leader's read barrier first,
+  on every surface. Cost: one barrier per delete, not measured.
+- *High, older:* a GET, HEAD or DELETE of an object whose chunk could not be read
+  answered "no such object". "Not found" is now a type and not a text match.
+- *High:* a PUT ignored the token it presented (design point 3 above).
+- *High, touches I-CS2 and I-V3 too:* a wall clock set back kept an old
+  confirmation fresh for as long as the step, and "bound 0" could reuse an answer
+  from the same millisecond. Confirmations now use the monotonic clock, and "now"
+  is a count of rounds, so reads that wait together share one.
+- *Medium:* the bridge assumed more than the code does. It now assumes the lemma's
+  own client and sequence, and names what is left.
+
+Owed from this review:
+- `HEAD /{bucket}` and `GET /` answer from a set each node keeps for itself, so a
+  bucket made on one node is unknown on the others. Default: answer from the
+  namespace registry.
+- Every barrier makes the leader gather all replicas' pending intents before it
+  drains, so a steady stream of token reads, deletes or NFS requests can hold up
+  incorporation on that shard, and a replica that hangs costs up to 10 s per
+  round. Default: requests that wait together share one round, as the
+  control-plane confirmation now does.
+- A conditional PUT does not confirm the control plane for a namespace it knows.
+- The 503 text names the shard and log positions.
+- The step "without the token answers 404" must run within about 3 s of the read
+  that confirms the node; it may flake on a slow runner.
+- A write on the synchronous path has no sequence either, so a late intent can
+  replace its name binding (escalation above, item 6).

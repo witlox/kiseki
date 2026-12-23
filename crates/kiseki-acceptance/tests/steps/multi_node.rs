@@ -1246,6 +1246,7 @@ async fn given_leader_incorporation_paused(w: &mut KisekiWorld) {
 async fn when_put_acked_on_leader(w: &mut KisekiWorld) {
     let key = format!("l2-{}", unique_key());
     let body = format!("body-{key}");
+    let token;
     {
         let guard = cluster(w);
         let leader = guard.leader_id().await.expect("no leader");
@@ -1259,6 +1260,11 @@ async fn when_put_acked_on_leader(w: &mut KisekiWorld) {
             .await
             .unwrap_or_else(|e| panic!("PUT {url}: {e}"));
         let status = resp.status();
+        token = resp
+            .headers()
+            .get("x-kiseki-perspective")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         assert!(
             status.is_success(),
             "the leader must acknowledge on the intent quorum even while \
@@ -1267,6 +1273,9 @@ async fn when_put_acked_on_leader(w: &mut KisekiWorld) {
         );
     }
     let s = &mut w.cluster.name_index_state;
+    if let Some(token) = token {
+        s.insert("v5_token".to_owned(), token);
+    }
     s.insert("l2_key".to_owned(), key);
     s.insert("l2_body".to_owned(), body);
 }
@@ -2685,6 +2694,169 @@ async fn then_s3_on_paused_follower_body(w: &mut KisekiWorld, secs: u64) {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     panic!("node-{id} never served {key} within {secs}s (last: {last})");
+}
+
+// ---------------------------------------------------------------------------
+// I-V5: a read that presents a write's token is answered from a store that
+// holds the write, or is refused.
+// ---------------------------------------------------------------------------
+
+/// Every node's object-read confirmation is then younger than the 5 s bound
+/// of I-CS2, so nothing but the token can hold the next reads back.
+#[given("an object read has just been answered on every node")]
+async fn given_object_read_answered_everywhere(w: &mut KisekiWorld) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for node in cluster(w).nodes() {
+        let url = s3_node_url(node, "v5-never-written");
+        loop {
+            let status = node
+                .http
+                .get(&url)
+                .send()
+                .await
+                .map(|r| r.status().as_u16());
+            if matches!(status, Ok(404)) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node-{} never answered a read: {status:?}",
+                node.node_id
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// One request on the paused follower for the object of this scenario:
+/// status and body.
+async fn v5_request(w: &KisekiWorld, method: &str, token: bool) -> (u16, Vec<u8>) {
+    let state = &w.cluster.name_index_state;
+    let guard = cluster(w);
+    let node = guard.node(paused_follower(w));
+    let mut url = s3_node_url(node, &state["l2_key"]);
+    if method == "LIST" {
+        url.truncate(url.rfind('/').expect("bucket in the URL"));
+    }
+    let verb = if method == "LIST" { "GET" } else { method };
+    let mut req = node
+        .http
+        .request(verb.parse().expect("method"), &url)
+        .timeout(std::time::Duration::from_secs(10));
+    if token {
+        let held = state.get("v5_token").expect("the PUT returned no token");
+        req = req.header("x-kiseki-perspective", held);
+    }
+    let resp = req
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
+    let status = resp.status().as_u16();
+    (status, resp.bytes().await.unwrap_or_default().to_vec())
+}
+
+#[then("an S3 GET of it on the paused follower without the token answers 404")]
+async fn then_get_without_token_misses(w: &mut KisekiWorld) {
+    let (status, _) = v5_request(w, "GET", false).await;
+    assert_eq!(
+        status, 404,
+        "the follower is not behind, so nothing is tested"
+    );
+}
+
+#[then("an S3 GET, HEAD, LIST and DELETE on the paused follower with the token each answer 503")]
+async fn then_token_reads_refused(w: &mut KisekiWorld) {
+    for method in ["GET", "HEAD", "LIST", "DELETE"] {
+        let (status, body) = v5_request(w, method, true).await;
+        assert_eq!(
+            status,
+            503,
+            "I-V5: {method} with the write's token was answered by a store that does not \
+             hold the write: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
+#[then(
+    regex = r"^within (\d+) seconds an S3 GET of it on the paused follower with the token returns its body$"
+)]
+async fn then_token_get_returns_body(w: &mut KisekiWorld, secs: u64) {
+    let body = w.cluster.name_index_state["l2_body"].clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let (status, got) = v5_request(w, "GET", true).await;
+        if status == 200 && got == body.as_bytes() {
+            return;
+        }
+        assert_eq!(status, 503, "I-V5: only a refusal or the body is allowed");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never served within {secs}s"
+        );
+    }
+}
+
+#[when(
+    regex = r"^a client S3 PUTs (\d+) objects through the leader and DELETEs each as soon as it is acknowledged$"
+)]
+async fn when_put_then_delete_at_once(w: &mut KisekiWorld, count: usize) {
+    let mut deleted = Vec::with_capacity(count);
+    {
+        let guard = cluster(w);
+        let node = guard.node(guard.leader_id().await.expect("no leader"));
+        for _ in 0..count {
+            let key = format!("v5-del-{}", unique_key());
+            let url = s3_node_url(node, &key);
+            let put = node.http.put(&url).body("gone").send().await;
+            let put = put.unwrap_or_else(|e| panic!("PUT {url}: {e}")).status();
+            assert!(put.is_success(), "PUT {url}: {put}");
+            let del = node.http.delete(&url).send().await;
+            let del = del.unwrap_or_else(|e| panic!("DELETE {url}: {e}"));
+            assert_eq!(del.status().as_u16(), 204, "DELETE {url}");
+            let token = del.headers()["x-kiseki-perspective"].to_str().unwrap();
+            deleted.push(format!("{key}={token}"));
+        }
+    }
+    let state = &mut w.cluster.name_index_state;
+    state.insert("v5_deleted".into(), deleted.join(","));
+}
+
+/// How many of the deleted objects `node` still serves, presenting the
+/// DELETE's token.
+async fn v5_undone(
+    w: &KisekiWorld,
+    node: &crate::steps::cluster_harness::NodeHandle,
+) -> Vec<String> {
+    let mut undone = Vec::new();
+    for entry in w.cluster.name_index_state["v5_deleted"].split(',') {
+        let (key, token) = entry.split_once('=').expect("key=token");
+        let url = s3_node_url(node, key);
+        let req = node.http.get(&url).header("x-kiseki-perspective", token);
+        let status = req.send().await.map(|r| r.status().as_u16());
+        if !matches!(status, Ok(404)) {
+            undone.push(format!("{key}: {status:?}"));
+        }
+    }
+    undone
+}
+
+#[then("a GET that presents the DELETE's token answers 404 for each of them")]
+async fn then_deleted_objects_are_gone(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let node = guard.node(guard.leader_id().await.expect("no leader"));
+    let undone = v5_undone(w, node).await;
+    assert!(undone.is_empty(), "acknowledged deletes undone: {undone:?}");
+}
+
+#[then(regex = r"^(\d+) seconds later every node still answers 404 for each of them$")]
+async fn then_deleted_objects_stay_gone(w: &mut KisekiWorld, secs: u64) {
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    for node in cluster(w).nodes() {
+        let undone = v5_undone(w, node).await;
+        let id = node.node_id;
+        assert!(undone.is_empty(), "deletes undone on node-{id}: {undone:?}");
+    }
 }
 
 #[then("the follower serves every object written while it was paused, without a stalled hydrator")]

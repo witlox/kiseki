@@ -362,6 +362,116 @@ async fn posix_read_waits_for_the_leaders_barrier() {
     assert_eq!(posix.data, plaintext);
 }
 
+/// I-V5: a read that presents a perspective sequence waits for the same
+/// barrier, and first for the control plane of now: a stale shard map would
+/// have it wait on a shard the write did not go to.
+#[tokio::test]
+async fn a_presented_sequence_waits_for_the_control_plane_and_the_barrier() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let control = Arc::new(SpyControl::default());
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    let floor = || gw.presented_read_floor(test_namespace());
+    let refused = |r| matches!(r, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(floor().await.is_ok(), "everything is applied");
+
+    log.barrier.store(5, Ordering::SeqCst);
+    assert!(refused(floor().await), "the shard is behind the barrier");
+    log.barrier.store(0, Ordering::SeqCst);
+    // Confirmed a moment ago, and that is not enough.
+    control.index.store(5, Ordering::SeqCst);
+    assert!(refused(floor().await), "the control plane is behind");
+    control.applied.store(5, Ordering::SeqCst);
+    assert!(floor().await.is_ok());
+}
+
+/// An acknowledged delete stays deleted: it waits for the leader's barrier,
+/// which puts every write acknowledged before it into the log first. Without
+/// that the Delete lands before the write, and the write brings the object
+/// back on every node.
+#[tokio::test]
+async fn a_delete_waits_for_the_writes_before_it() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let put = gw.write(write_req(WriteSurface::S3, vec![1; 64]));
+    let object = put.await.unwrap().composition_id;
+
+    log.barrier.store(5, Ordering::SeqCst);
+    let by_id = gw.delete(tenant, ns, object).await;
+    assert!(matches!(by_id, Err(GatewayError::ServiceUnavailable(_))));
+    let by_name = gw.delete_by_name(tenant, ns, "obj").await;
+    assert!(matches!(by_name, Err(GatewayError::ServiceUnavailable(_))));
+    assert_eq!(log.sync_calls.load(Ordering::SeqCst), 0, "no Delete landed");
+
+    log.barrier.store(0, Ordering::SeqCst);
+    assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+    assert_eq!(log.sync_calls.load(Ordering::SeqCst), 1);
+}
+
+/// I-V5: each presented sequence has the control plane asked after it
+/// arrived, even within one millisecond, and those that wait together share
+/// one question.
+#[tokio::test]
+async fn the_control_plane_is_asked_after_each_presented_sequence() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let control = Arc::new(SpyControl::default());
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    for asked in 1..=50 {
+        gw.presented_read_floor(test_namespace()).await.unwrap();
+        assert_eq!(control.asked.load(Ordering::SeqCst), asked);
+    }
+
+    control.delay_ms.store(20, Ordering::SeqCst);
+    let mut floors = tokio::task::JoinSet::new();
+    for _ in 0..200 {
+        let gw = Arc::clone(&gw);
+        floors.spawn(async move { gw.presented_read_floor(test_namespace()).await });
+    }
+    while let Some(floor) = floors.join_next().await {
+        floor.unwrap().unwrap();
+    }
+    let asked = control.asked.load(Ordering::SeqCst) - 50;
+    assert!(asked <= 5, "200 waiting reads asked {asked} times");
+}
+
+/// I-V5, ADR-047 §1: a write that presents a sequence is ordered after it,
+/// though this node's clock is behind the one that gave it. One further
+/// ahead than healthy clocks differ moves nothing.
+#[tokio::test]
+async fn a_write_is_sequenced_after_the_one_its_client_presents() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let mut presented = gw.perspective_now().unwrap();
+    presented.0.physical_ms += 2_000;
+    gw.observe_perspective(presented).unwrap();
+    gw.write(write_req(WriteSurface::S3, vec![1; 64]))
+        .await
+        .unwrap();
+    let written = log.intents.lock().unwrap()[0].perspective_seq;
+    assert!(written > presented, "{written} <= {presented}");
+
+    let mut far = presented;
+    far.0.physical_ms += 3_600_000;
+    let refused = gw.observe_perspective(far);
+    assert!(matches!(refused, Err(GatewayError::ServiceUnavailable(_))));
+    assert!(gw.perspective_now().unwrap() < far);
+}
+
+/// I-V5: the sequence handed out after a write is not below the write's own.
+#[tokio::test]
+async fn the_sequence_handed_out_covers_the_write_before_it() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    gw.write(write_req(WriteSurface::S3, vec![1; 64]))
+        .await
+        .unwrap();
+    let given = gw.perspective_now().unwrap();
+    let written = log.intents.lock().unwrap()[0].perspective_seq;
+    assert!(given >= written, "{given} < {written}");
+}
+
 /// I-V1 (D5), I-V3, I-CS2: the read floor confirms the shards of the
 /// namespace the request names, so an object must be answered only through
 /// its own namespace. Naming another one, known or unknown, would serve the
@@ -480,8 +590,8 @@ async fn a_row_whose_namespace_is_not_registered_is_not_served() {
 }
 
 /// I-CS2: a delete reports absence and acts on what it finds, so it meets
-/// the object read floor of the namespace it names, and removes only an
-/// object of that namespace.
+/// the floor of the namespace it names, and removes only an object of that
+/// namespace.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
     use kiseki_composition::CompositionOps;
@@ -505,7 +615,7 @@ async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
         .await
         .expect("S3 write must fast-ack")
         .composition_id;
-    log.index_of.lock().unwrap().insert(test_shard(), 5);
+    log.barrier.store(5, Ordering::SeqCst);
     let absent = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
     for target in [id, absent] {
         match gw.delete(test_tenant(), test_namespace(), target).await {
@@ -513,7 +623,7 @@ async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
             got => panic!("a delete was judged on a store behind the log: {got:?}"),
         }
     }
-    log.index_of.lock().unwrap().clear();
+    log.barrier.store(0, Ordering::SeqCst);
     let got = gw.delete(test_tenant(), other, id).await;
     assert!(
         matches!(&got, Err(e) if e.to_string().contains("not found")),
@@ -933,11 +1043,19 @@ async fn a_namespace_learned_during_the_bootstrap_confirm_meets_its_own_floor() 
 struct SpyControl {
     index: AtomicU64,
     applied: AtomicU64,
+    /// How often it was asked, and how long an answer takes.
+    asked: AtomicU64,
+    delay_ms: AtomicU64,
 }
 
 #[async_trait::async_trait]
 impl kiseki_gateway::mem_gateway::ControlReadIndex for SpyControl {
     async fn read_index(&self) -> Result<u64, String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let delay = self.delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         Ok(self.index.load(Ordering::SeqCst))
     }
     fn applied_index(&self) -> u64 {

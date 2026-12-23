@@ -1726,6 +1726,10 @@ mod tests {
 
         const N: usize = 8;
         const REPS: usize = 3;
+        /// A busy moment of the host hides the serialization (CI, twice:
+        /// 1.18x and 1.24x). One that is really gone stays gone, so the test
+        /// fails only when three measurements in a row miss the bounds.
+        const ATTEMPTS: usize = 3;
 
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/gate-journal-contention");
@@ -1735,9 +1739,9 @@ mod tests {
 
         // Time N concurrent put_with_name, each thread i using stores[i % len].
         // len == 1 -> all contend on one journal mutex; len == N -> none do.
-        let run = |stores: &[Arc<FjallStorage>], tag: &str| -> f64 {
+        let run = |stores: &[Arc<FjallStorage>], tag: &str, attempt: usize| -> f64 {
             let mut best = f64::MAX;
-            for rep in 0..REPS {
+            for rep in attempt * REPS..(attempt + 1) * REPS {
                 let barrier = Arc::new(Barrier::new(N));
                 let t = std::thread::scope(|scope| {
                     let handles: Vec<_> = (0..N)
@@ -1772,27 +1776,32 @@ mod tests {
             shared[0].sync_per_write,
             "contention is only visible when each write fsyncs"
         );
-        let shared_ms = run(&shared, "shared");
-
         // Arm B — N stores, N writers: barriers run in parallel.
         let isolated: Vec<Arc<FjallStorage>> = (0..N)
             .map(|i| Arc::new(FjallStorage::open(&root.join(format!("iso-{i}"))).unwrap()))
             .collect();
-        let isolated_ms = run(&isolated, "iso");
+        let mut ratio = 0.0;
+        for attempt in 0..ATTEMPTS {
+            let shared_ms = run(&shared, "shared", attempt);
+            let isolated_ms = run(&isolated, "iso", attempt);
+            ratio = shared_ms / isolated_ms.max(1e-9);
+            println!();
+            println!("journal-mutex contention, N={N} concurrent gateway PUTs (min of {REPS}):");
+            println!(
+                "  one shared store : {shared_ms:8.2} ms  ({:6.2} ms/op serialized)",
+                shared_ms / N as f64
+            );
+            println!(
+                "  {N} isolated stores: {isolated_ms:8.2} ms  ({:6.2} ms/op parallel)",
+                isolated_ms / N as f64
+            );
+            println!("  ratio            : {ratio:8.2}x   (ideal serialization = {N}x)");
+            println!();
 
-        let ratio = shared_ms / isolated_ms.max(1e-9);
-        println!();
-        println!("journal-mutex contention, N={N} concurrent gateway PUTs (min of {REPS}):");
-        println!(
-            "  one shared store : {shared_ms:8.2} ms  ({:6.2} ms/op serialized)",
-            shared_ms / N as f64
-        );
-        println!(
-            "  {N} isolated stores: {isolated_ms:8.2} ms  ({:6.2} ms/op parallel)",
-            isolated_ms / N as f64
-        );
-        println!("  ratio            : {ratio:8.2}x   (ideal serialization = {N}x)");
-        println!();
+            if ratio > 2.0 && ratio < 3.0 * N as f64 {
+                break;
+            }
+        }
 
         assert!(
             ratio > 2.0,

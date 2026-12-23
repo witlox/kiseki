@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2427,7 +2427,8 @@
+@@ -2716,7 +2716,8 @@
          if !self.await_posix_read_floor(namespace_id).await? {
              return Err(unconfirmed_namespace(namespace_id));
          }
@@ -10,4 +10,4 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 +        Ok(())
      }
  
-     async fn names_readable(
+     async fn presented_read_floor(

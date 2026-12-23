@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
 --- a/crates/kiseki-gateway/src/nfs4_server.rs
 +++ b/crates/kiseki-gateway/src/nfs4_server.rs
-@@ -2114,7 +2114,7 @@
-                     w.write_u32(status);
+@@ -2117,7 +2117,7 @@
                      return (status, w.into_bytes());
                  }
--                flush_failed = Some(status);
+                 // RFC 8881 §15.2 allows CLOSE no NFS4ERR_IO.
+-                flush_failed = Some(nfs4_status::NFS4ERR_SERVERFAULT);
 +                flush_failed = None; // MUTANT: a lost write is reported as closed.
              }
          }

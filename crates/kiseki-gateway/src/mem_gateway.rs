@@ -895,9 +895,7 @@ impl InMemoryGateway {
     /// clock value rather than failing the write — the seq stays unique per
     /// node because the logical counter has already advanced on prior ticks.
     fn next_perspective_seq(&self) -> kiseki_log::intent::PerspectiveSeq {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let now_ms = wall_clock_ms();
         let mut clock = self
             .perspective_clock
             .lock()
@@ -2110,6 +2108,10 @@ fn gateway_read_retry_budget() -> std::time::Duration {
 struct ShardReadConfirm {
     confirmed_at_ms: std::sync::atomic::AtomicU64,
     refresh: tokio::sync::Mutex<()>,
+    /// Requests for a refresh that begins after them, and how many of them a
+    /// finished refresh has served.
+    asked: std::sync::atomic::AtomicU64,
+    served: std::sync::atomic::AtomicU64,
 }
 
 /// I-CS2: a confirmed read of the control plane, which owns the namespace
@@ -2125,7 +2127,22 @@ pub trait ControlReadIndex: Send + Sync {
     fn applied_index(&self) -> u64;
 }
 
-fn wall_ms() -> u64 {
+///
+/// Not the wall clock: one set back would keep an old confirmation fresh for
+/// as long as the step. It starts a day in, so that 0 is never fresh.
+fn confirm_clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let up = START.get_or_init(std::time::Instant::now).elapsed();
+    86_400_000 + u64::try_from(up.as_millis()).unwrap_or(u64::MAX / 2)
+}
+
+/// How far ahead of this node's clock a presented perspective sequence may
+/// be: `ADR-047`'s bound B, at the hard limit of `ClockSkewDetector` (I-T6).
+/// A node further off is not fit to order writes, and a client must not be
+/// able to push this one's clock out there.
+const MAX_PRESENTED_AHEAD_MS: u64 = 5_000;
+
+fn wall_clock_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -2312,7 +2329,7 @@ impl InMemoryGateway {
             confirm
                 .confirmed_at_ms
                 .load(std::sync::atomic::Ordering::Acquire),
-            wall_ms().saturating_add(margin_ms),
+            confirm_clock_ms().saturating_add(margin_ms),
             bound_ms,
         )
     }
@@ -2335,7 +2352,7 @@ impl InMemoryGateway {
         if Self::confirmation_fresh(&confirm, bound_ms, margin_ms) {
             return Ok(());
         }
-        let asked_at = wall_ms();
+        let asked_at = confirm_clock_ms();
         self.await_applied(shard_id, deadline, "I-CS2: read index", || {
             log.read_index(shard_id)
         })
@@ -2364,7 +2381,44 @@ impl InMemoryGateway {
         if Self::confirmation_fresh(confirm, bound_ms, margin_ms) {
             return Ok(());
         }
-        let asked_at = wall_ms();
+        self.refresh_control(control, deadline).await
+    }
+
+    /// The control plane as of now: a refresh that begins after this call.
+    /// Callers waiting together are served by one refresh.
+    async fn confirm_control_now(
+        &self,
+        control: &dyn ControlReadIndex,
+        deadline: std::time::Instant,
+    ) -> Result<(), GatewayError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let confirm = &self.control_confirm;
+        let ticket = confirm.asked.fetch_add(1, SeqCst) + 1;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let _one_refresh = tokio::time::timeout(remaining, confirm.refresh.lock())
+            .await
+            .map_err(|_| {
+                GatewayError::ServiceUnavailable(
+                    "I-V5: the control plane was not confirmed within the read budget".into(),
+                )
+            })?;
+        if confirm.served.load(SeqCst) >= ticket {
+            return Ok(());
+        }
+        let serves = confirm.asked.load(SeqCst);
+        self.refresh_control(control, deadline).await?;
+        confirm.served.store(serves, SeqCst);
+        Ok(())
+    }
+
+    /// One control-plane refresh. The caller holds `control_confirm.refresh`.
+    async fn refresh_control(
+        &self,
+        control: &dyn ControlReadIndex,
+        deadline: std::time::Instant,
+    ) -> Result<(), GatewayError> {
+        let confirm = &self.control_confirm;
+        let asked_at = confirm_clock_ms();
         let mut pause = POSIX_FLOOR_POLL;
         let required = loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2428,9 +2482,7 @@ impl InMemoryGateway {
                 .lock_or_die("mem_gateway.control_read")
                 .clone();
             if let Some(control) = control {
-                // Bound 0 always refreshes: no staleness is allowed here.
-                self.confirm_control(control.as_ref(), 0, 0, deadline)
-                    .await?;
+                self.confirm_control_now(control.as_ref(), deadline).await?;
             }
             let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
             self.await_applied(bootstrap, deadline, "I-V3: read barrier", || {
@@ -2443,7 +2495,7 @@ impl InMemoryGateway {
             }
         };
         for shard_id in self.namespace_read_shards(&ns) {
-            let asked_at = wall_ms();
+            let asked_at = confirm_clock_ms();
             self.await_applied(shard_id, deadline, "I-V3: read barrier", || {
                 log.read_barrier(shard_id)
             })
@@ -2454,6 +2506,170 @@ impl InMemoryGateway {
                 .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
         }
         Ok(true)
+    }
+}
+
+impl InMemoryGateway {
+    /// What a delete waits for before it looks: every write acknowledged
+    /// before it is in the log. A Delete carries no perspective sequence, so
+    /// one that lands before the write it deletes is undone by it. Then the
+    /// object floor (I-CS2), for the control plane. Returns whether the
+    /// namespace's shards were confirmed.
+    async fn await_delete_floor(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<bool, GatewayError> {
+        let barrier = self.await_posix_read_floor(namespace_id).await?;
+        Ok(self.await_object_read_floor(namespace_id).await? && barrier)
+    }
+
+    /// Delete an object once [`Self::await_delete_floor`] was met.
+    #[allow(clippy::too_many_lines)]
+    async fn delete_confirmed(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        requested_ns: kiseki_common::ids::NamespaceId,
+        composition_id: kiseki_common::ids::CompositionId,
+        confirmed: bool,
+    ) -> Result<(), GatewayError> {
+        // Phase 17 item 1: emit a Delete delta to the Raft log so
+        // followers' composition hydrators can apply `delete_at` and
+        // remove the composition from their local stores. Without
+        // this, an S3 DELETE on the leader was invisible to followers
+        // (the gateway's `compositions` HashMap is per-node).
+        //
+        // Lock discipline: hold the compositions lock across (1) the
+        // tenant check, (2) the delta emit, and (3) the local delete.
+        // The hydrator polls the same Arc<Mutex<...>> so without
+        // lock-spanning we could race: hydrator applies `delete_at`
+        // (composition gone), gateway's `compositions.delete(...)`
+        // then errors with `CompositionNotFound`, S3 sees a 5xx for
+        // a delete that actually succeeded. tokio::sync::Mutex lets
+        // us hold across the emit await; release before chunk-
+        // refcount Raft work since that's a separate transaction.
+        tracing::debug!("gateway delete: entry");
+        // parking_lot::Mutex is non-async, so we extract everything
+        // we need from the composition under a brief lock, drop the
+        // guard, then run the emit (async). Re-acquire the lock for
+        // the local delete after the emit commits. The window between
+        // emit-commit and local-delete is small; a concurrent reader
+        // may briefly see the composition while the cluster-wide
+        // tombstone has already landed — acceptable per S3 / POSIX
+        // delete semantics (no atomicity-with-readers contract).
+        let (shard_id, namespace_id, log) = {
+            let compositions = self.compositions.as_ref();
+            let comp = compositions.get(composition_id).map_err(|e| {
+                tracing::warn!(error = %e, "gateway delete: compositions.get failed");
+                composition_error(&e)
+            })?;
+            if !same_tenant(comp.tenant_id, tenant_id) {
+                tracing::warn!(
+                    expected_tenant = %tenant_id.0,
+                    actual_tenant = %comp.tenant_id.0,
+                    "gateway delete: tenant mismatch",
+                );
+                return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+            }
+            // The floor covered the named namespace only (as in `read`).
+            if comp.namespace_id != requested_ns {
+                return Err(composition_missing(composition_id));
+            }
+            if !confirmed {
+                return Err(unconfirmed_namespace(requested_ns));
+            }
+            (comp.shard_id, comp.namespace_id, compositions.log())
+            // guard drops here — emit runs off-lock
+        };
+
+        // Emit the Delete tombstone if a log is attached. If the emit
+        // fails, the local store is left intact so the operation is
+        // re-tryable from the same client. Multi-node clusters depend
+        // on this — without the delta, followers retain stale
+        // compositions until the next operator-driven full re-sync.
+        if let Some(ref log) = log {
+            let hashed_key = kiseki_composition::composition_hash_key(namespace_id, composition_id);
+            // Resolve the actual write-shard the same way as the
+            // Create path (ADR-033 multi-shard routing).
+            let routed_shard = if let Some(ref shard_map) =
+                *self.shard_map.read().lock_or_die("mem_gateway.unknown")
+            {
+                let ns_str = namespace_id.0.to_string();
+                if let Ok(map) = shard_map.get(&ns_str, tenant_id) {
+                    kiseki_control::shard_topology::route_to_shard(&map, &hashed_key)
+                        .unwrap_or(shard_id)
+                } else {
+                    shard_id
+                }
+            } else {
+                shard_id
+            };
+            let payload = kiseki_composition::encode_composition_delete_payload(composition_id);
+            tracing::debug!(
+                shard_id = %routed_shard.0,
+                "gateway delete: emit_chunk_and_delta(Delete) start",
+            );
+            // #111: forward-aware so a delete routed to a remote-led
+            // shard commits on the leader (delta-only append; the
+            // refcount decrement + fan-out run on the leader).
+            kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
+                log.as_ref(),
+                self.forwarder.as_deref(),
+                routed_shard,
+                tenant_id,
+                kiseki_log::delta::OperationType::Delete,
+                hashed_key,
+                Vec::new(),
+                payload,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "gateway delete: delete delta emit failed");
+                append_error("delete delta emit", &e)
+            })?;
+            tracing::debug!("gateway delete: delete delta committed");
+        }
+
+        // Local delete only after the cluster has the tombstone.
+        // Re-acquire the parking_lot guard briefly for the delete.
+        let delete_result = {
+            let compositions = self.compositions.as_ref();
+            compositions.delete(composition_id).map_err(|e| {
+                tracing::warn!(error = %e, "gateway delete: local compositions.delete failed");
+                GatewayError::Upstream(e.to_string())
+            })?
+        }; // guard drops here — chunk-refcount Raft work runs off-lock
+
+        // Decrement chunk refcounts only when actually removed (not
+        // a versioned delete marker). I-C2: GC when refcount reaches 0.
+        // Two refcount tracks:
+        //   - Local `ChunkStore` refcount drives this node's GC sweep.
+        //   - `cluster_chunk_state` refcount drives cluster-wide GC
+        //     (DeleteFragment fan-out lands in the next step).
+        if let kiseki_composition::DeleteResult::Removed(ref released) = delete_result {
+            for chunk_id in released {
+                let _ = self.chunks.decrement_refcount(chunk_id).await;
+                if let Some(ref log) = log {
+                    // Phase 16c: read the tombstone signal from the
+                    // Raft state machine. `true` means
+                    // `cluster_chunk_state[(tenant, chunk_id)]`
+                    // transitioned refcount → 0; the leader fans
+                    // `DeleteFragment` out to the placement list so
+                    // every peer's local store can reclaim. `false`
+                    // means another composition still references the
+                    // chunk — leave it alone.
+                    let tombstoned = self
+                        .decrement_cluster_refcount(log.as_ref(), shard_id, tenant_id, *chunk_id)
+                        .await;
+                    if tombstoned {
+                        let _ = self.chunks.delete_distributed(chunk_id, tenant_id).await;
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -2470,10 +2686,20 @@ fn unconfirmed_namespace(namespace_id: kiseki_common::ids::NamespaceId) -> Gatew
 /// The answer for a composition this node does not hold in the namespace
 /// the request names.
 fn composition_missing(composition_id: kiseki_common::ids::CompositionId) -> GatewayError {
-    GatewayError::Upstream(
-        kiseki_composition::error::CompositionError::CompositionNotFound(composition_id)
-            .to_string(),
+    composition_error(
+        &kiseki_composition::error::CompositionError::CompositionNotFound(composition_id),
     )
+}
+
+/// A failed lookup of a composition by id. Only the store saying that it
+/// holds none is "not found"; a surface answers that as absence.
+fn composition_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
+    match e {
+        kiseki_composition::error::CompositionError::CompositionNotFound(_) => {
+            GatewayError::NotFound(e.to_string())
+        }
+        e => GatewayError::Upstream(e.to_string()),
+    }
 }
 
 #[async_trait::async_trait]
@@ -2491,6 +2717,51 @@ impl GatewayOps for InMemoryGateway {
             return Err(unconfirmed_namespace(namespace_id));
         }
         self.names_readable(namespace_id).await
+    }
+
+    async fn presented_read_floor(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        let control = self
+            .control_read
+            .read()
+            .lock_or_die("mem_gateway.control_read")
+            .clone();
+        if let Some(control) = control {
+            // The barrier below must reach the shard the write went to, so
+            // this node needs the shard map of now.
+            let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+            self.confirm_control_now(control.as_ref(), deadline).await?;
+        }
+        // `false` is a namespace confirmed absent: no write was acknowledged
+        // in it.
+        self.await_posix_read_floor(namespace_id).await.map(|_| ())
+    }
+
+    fn perspective_now(&self) -> Option<kiseki_log::intent::PerspectiveSeq> {
+        Some(self.next_perspective_seq())
+    }
+
+    fn observe_perspective(
+        &self,
+        seq: kiseki_log::intent::PerspectiveSeq,
+    ) -> Result<(), GatewayError> {
+        let now_ms = wall_clock_ms();
+        let ahead = || {
+            GatewayError::ServiceUnavailable(
+                "the presented perspective sequence is too far ahead of this node's clock".into(),
+            )
+        };
+        if seq.0.physical_ms > now_ms.saturating_add(MAX_PRESENTED_AHEAD_MS) {
+            return Err(ahead());
+        }
+        let mut clock = self
+            .perspective_clock
+            .lock()
+            .lock_or_die("mem_gateway.perspective_clock");
+        *clock = clock.merge(seq.0, now_ms).map_err(|_| ahead())?;
+        Ok(())
     }
 
     async fn names_readable(
@@ -2619,7 +2890,7 @@ impl GatewayOps for InMemoryGateway {
                     Err(guard
                         .get(req.composition_id)
                         .map(|_| ()) // map success-impossible (we already checked)
-                        .map_err(|e| GatewayError::Upstream(e.to_string()))
+                        .map_err(|e| composition_error(&e))
                         .err()
                         .unwrap_or_else(|| {
                             GatewayError::Upstream(
@@ -3138,147 +3409,9 @@ impl GatewayOps for InMemoryGateway {
         requested_ns: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
-        // I-CS2: "no such object" is an answer from this node's store, and
-        // the object found is acted on, so a delete meets the read floor.
-        let confirmed = self.await_object_read_floor(requested_ns).await?;
-        // Phase 17 item 1: emit a Delete delta to the Raft log so
-        // followers' composition hydrators can apply `delete_at` and
-        // remove the composition from their local stores. Without
-        // this, an S3 DELETE on the leader was invisible to followers
-        // (the gateway's `compositions` HashMap is per-node).
-        //
-        // Lock discipline: hold the compositions lock across (1) the
-        // tenant check, (2) the delta emit, and (3) the local delete.
-        // The hydrator polls the same Arc<Mutex<...>> so without
-        // lock-spanning we could race: hydrator applies `delete_at`
-        // (composition gone), gateway's `compositions.delete(...)`
-        // then errors with `CompositionNotFound`, S3 sees a 5xx for
-        // a delete that actually succeeded. tokio::sync::Mutex lets
-        // us hold across the emit await; release before chunk-
-        // refcount Raft work since that's a separate transaction.
-        tracing::debug!("gateway delete: entry");
-        // parking_lot::Mutex is non-async, so we extract everything
-        // we need from the composition under a brief lock, drop the
-        // guard, then run the emit (async). Re-acquire the lock for
-        // the local delete after the emit commits. The window between
-        // emit-commit and local-delete is small; a concurrent reader
-        // may briefly see the composition while the cluster-wide
-        // tombstone has already landed — acceptable per S3 / POSIX
-        // delete semantics (no atomicity-with-readers contract).
-        let (shard_id, namespace_id, log) = {
-            let compositions = self.compositions.as_ref();
-            let comp = compositions.get(composition_id).map_err(|e| {
-                tracing::warn!(error = %e, "gateway delete: compositions.get failed");
-                GatewayError::Upstream(e.to_string())
-            })?;
-            if !same_tenant(comp.tenant_id, tenant_id) {
-                tracing::warn!(
-                    expected_tenant = %tenant_id.0,
-                    actual_tenant = %comp.tenant_id.0,
-                    "gateway delete: tenant mismatch",
-                );
-                return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
-            }
-            // The floor covered the named namespace only (as in `read`).
-            if comp.namespace_id != requested_ns {
-                return Err(composition_missing(composition_id));
-            }
-            if !confirmed {
-                return Err(unconfirmed_namespace(requested_ns));
-            }
-            (comp.shard_id, comp.namespace_id, compositions.log())
-            // guard drops here — emit runs off-lock
-        };
-
-        // Emit the Delete tombstone if a log is attached. If the emit
-        // fails, the local store is left intact so the operation is
-        // re-tryable from the same client. Multi-node clusters depend
-        // on this — without the delta, followers retain stale
-        // compositions until the next operator-driven full re-sync.
-        if let Some(ref log) = log {
-            let hashed_key = kiseki_composition::composition_hash_key(namespace_id, composition_id);
-            // Resolve the actual write-shard the same way as the
-            // Create path (ADR-033 multi-shard routing).
-            let routed_shard = if let Some(ref shard_map) =
-                *self.shard_map.read().lock_or_die("mem_gateway.unknown")
-            {
-                let ns_str = namespace_id.0.to_string();
-                if let Ok(map) = shard_map.get(&ns_str, tenant_id) {
-                    kiseki_control::shard_topology::route_to_shard(&map, &hashed_key)
-                        .unwrap_or(shard_id)
-                } else {
-                    shard_id
-                }
-            } else {
-                shard_id
-            };
-            let payload = kiseki_composition::encode_composition_delete_payload(composition_id);
-            tracing::debug!(
-                shard_id = %routed_shard.0,
-                "gateway delete: emit_chunk_and_delta(Delete) start",
-            );
-            // #111: forward-aware so a delete routed to a remote-led
-            // shard commits on the leader (delta-only append; the
-            // refcount decrement + fan-out run on the leader).
-            kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
-                log.as_ref(),
-                self.forwarder.as_deref(),
-                routed_shard,
-                tenant_id,
-                kiseki_log::delta::OperationType::Delete,
-                hashed_key,
-                Vec::new(),
-                payload,
-                Vec::new(),
-                Vec::new(),
-            )
+        let confirmed = self.await_delete_floor(requested_ns).await?;
+        self.delete_confirmed(tenant_id, requested_ns, composition_id, confirmed)
             .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "gateway delete: delete delta emit failed");
-                append_error("delete delta emit", &e)
-            })?;
-            tracing::debug!("gateway delete: delete delta committed");
-        }
-
-        // Local delete only after the cluster has the tombstone.
-        // Re-acquire the parking_lot guard briefly for the delete.
-        let delete_result = {
-            let compositions = self.compositions.as_ref();
-            compositions.delete(composition_id).map_err(|e| {
-                tracing::warn!(error = %e, "gateway delete: local compositions.delete failed");
-                GatewayError::Upstream(e.to_string())
-            })?
-        }; // guard drops here — chunk-refcount Raft work runs off-lock
-
-        // Decrement chunk refcounts only when actually removed (not
-        // a versioned delete marker). I-C2: GC when refcount reaches 0.
-        // Two refcount tracks:
-        //   - Local `ChunkStore` refcount drives this node's GC sweep.
-        //   - `cluster_chunk_state` refcount drives cluster-wide GC
-        //     (DeleteFragment fan-out lands in the next step).
-        if let kiseki_composition::DeleteResult::Removed(ref released) = delete_result {
-            for chunk_id in released {
-                let _ = self.chunks.decrement_refcount(chunk_id).await;
-                if let Some(ref log) = log {
-                    // Phase 16c: read the tombstone signal from the
-                    // Raft state machine. `true` means
-                    // `cluster_chunk_state[(tenant, chunk_id)]`
-                    // transitioned refcount → 0; the leader fans
-                    // `DeleteFragment` out to the placement list so
-                    // every peer's local store can reclaim. `false`
-                    // means another composition still references the
-                    // chunk — leave it alone.
-                    let tombstoned = self
-                        .decrement_cluster_refcount(log.as_ref(), shard_id, tenant_id, *chunk_id)
-                        .await;
-                    if tombstoned {
-                        let _ = self.chunks.delete_distributed(chunk_id, tenant_id).await;
-                    }
-                }
-            }
-        }
-
-        Ok(())
     }
 
     // I-L7: no object name in a span; spans reach the node's logs.
@@ -3380,6 +3513,9 @@ impl GatewayOps for InMemoryGateway {
         // are emitted. The hydrator will drop the name binding via
         // the reverse-lookup in stage_delete on every follower; we
         // also drop it locally here for the leader.
+        // The floor comes first: the name may be bound to a newer object
+        // that this node has not applied yet.
+        let confirmed = self.await_delete_floor(namespace_id).await?;
         let Some(comp_id) = self
             .lookup_object_by_name(tenant_id, namespace_id, name)
             .await?
@@ -3387,7 +3523,8 @@ impl GatewayOps for InMemoryGateway {
             tracing::debug!("gateway delete_by_name: name not bound");
             return Ok(false);
         };
-        self.delete(tenant_id, namespace_id, comp_id).await?;
+        self.delete_confirmed(tenant_id, namespace_id, comp_id, confirmed)
+            .await?;
         // The standard delete path's storage.remove drops the name
         // binding via the same reverse-index logic, but be explicit
         // here in case a future code path takes a different exit.
@@ -4861,8 +4998,8 @@ mod halt_mode_tests {
         let result = gw.read(req).await;
         std::env::remove_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS");
         assert!(
-            matches!(result, Err(GatewayError::Upstream(_))),
-            "expected Upstream(NotFound), got {result:?}"
+            matches!(result, Err(GatewayError::NotFound(_))),
+            "expected NotFound, got {result:?}"
         );
     }
 
@@ -4894,7 +5031,7 @@ mod halt_mode_tests {
         let elapsed = started.elapsed();
         std::env::remove_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS");
 
-        assert!(matches!(result, Err(GatewayError::Upstream(_))));
+        assert!(matches!(result, Err(GatewayError::NotFound(_))));
         // Allow generous slack (CI variance, mutex acquire), but
         // strictly less than the 1 s default — otherwise the env
         // override didn't take effect.

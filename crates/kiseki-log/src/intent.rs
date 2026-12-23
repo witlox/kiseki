@@ -97,6 +97,43 @@ impl From<fjall::Error> for IntentError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PerspectiveSeq(pub HybridLogicalClock);
 
+/// The form a client holds (I-V5): `<physical_ms>.<logical>.<node_id>`.
+impl std::fmt::Display for PerspectiveSeq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let HybridLogicalClock {
+            physical_ms,
+            logical,
+            node_id,
+        } = self.0;
+        write!(f, "{physical_ms}.{logical}.{}", node_id.0)
+    }
+}
+
+/// A text that is not a [`PerspectiveSeq`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("not a perspective sequence")]
+pub struct NotAPerspectiveSeq;
+
+impl std::str::FromStr for PerspectiveSeq {
+    type Err = NotAPerspectiveSeq;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let mut parts = text.split('.');
+        let mut next = || parts.next().ok_or(NotAPerspectiveSeq);
+        let physical_ms = next()?.parse().map_err(|_| NotAPerspectiveSeq)?;
+        let logical = next()?.parse().map_err(|_| NotAPerspectiveSeq)?;
+        let node = next()?.parse().map_err(|_| NotAPerspectiveSeq)?;
+        if parts.next().is_some() {
+            return Err(NotAPerspectiveSeq);
+        }
+        Ok(Self(HybridLogicalClock {
+            physical_ms,
+            logical,
+            node_id: NodeId(node),
+        }))
+    }
+}
+
 /// Client-supplied idempotency key — stable across retries and re-ingress on
 /// a different node (ADR-047 §5 / gate-1 O3). The *server* perspective seq is
 /// NOT used for dedup because it differs per ingress.
@@ -1659,6 +1696,27 @@ mod tests {
                 new_chunks: vec![],
                 inline_payloads: vec![],
             },
+        }
+    }
+
+    /// I-V5: a client gets back exactly the sequence it was given, and a
+    /// text this service did not produce is not one.
+    #[test]
+    fn a_perspective_sequence_survives_its_text_form() {
+        let seq = PerspectiveSeq(HybridLogicalClock {
+            physical_ms: u64::MAX,
+            logical: 7,
+            node_id: NodeId(3),
+        });
+        assert_eq!(seq.to_string().parse(), Ok(seq));
+        for bad in [
+            "", "1", "1.2", "1.2.3.4", "1.2.x", "-1.2.3", "1..3", " 1.2.3",
+        ] {
+            assert_eq!(
+                bad.parse::<PerspectiveSeq>(),
+                Err(NotAPerspectiveSeq),
+                "{bad:?}"
+            );
         }
     }
 

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2402,7 +2402,8 @@
+                     "I-V5: the control plane was not confirmed within the read budget".into(),
+                 )
+             })?;
+-        if confirm.served.load(SeqCst) >= ticket {
++        // MUTANT: a recent answer is taken for now.
++        if Self::confirmation_fresh(confirm, 5000, 0) {
+             return Ok(());
+         }
+         let serves = confirm.asked.load(SeqCst);
