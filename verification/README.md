@@ -9,13 +9,14 @@ This directory contains Kiseki's machine-checked formal verification suite combi
    - a symbolic security layer for (N);
    - every §4 line as a Lean definition, 23 of 23. `theorem-sync.py --final` keeps the definitions in step with the spec.
 
-   **11 theorems are replayed**:
+   **13 theorems are replayed**:
    - `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and (A)'s `π_adm` line follow from 45 lemma hypotheses under symbolic Ax-C. Each hypothesis is generated from its `invariants.md` row by `gen_lemmas.py`;
    - `reference_satisfies_all`: some execution in F meets every hypothesis;
    - `safety_from_lemmas` and `n_from_lemmas`: the two halves of the derivation;
    - `reference_satisfies`, `reference_lemmas` and `ref_NLemmas`: satisfiability;
    - `witness` and `n_witness`: non-vacuity;
-   - `rev1_breaks_N` and `rev1_other_lemmas`: ADR-003 Rev 1's key derivation, a DEK from the system master key alone, meets every other (N) lemma and still falsifies (N). The derivation half of `I_K4` is therefore necessary, not idle.
+   - `rev1_breaks_N` and `rev1_other_lemmas`: ADR-003 Rev 1's key derivation, a DEK from the system master key alone, meets every other (N) lemma and still falsifies (N). The derivation half of `I_K4` is therefore necessary, not idle;
+   - `names_item_is_needed`: a name's lookup token shows when the name is used again, so (N) would be false if D12 did not declare it (§7 G45).
 
    (P) is stated in `TheoremProgress.lean` and not proved.
 

@@ -354,6 +354,12 @@ say are recorded here; the build items it found are in
 | G42b | `I-Auth6`, `I-T4`, D10 | `I-T4`'s approvals now need a tenant-admin certificate, so `I-Auth6` defines "tenant admin" inside a ρ→`I-T3` lemma. | Π holds only because D10 models a tenant as one principal. The row says so. If D10 ever splits a tenant into principals, `I-Auth6` becomes ρ→`I-T3`. |
 | G42c | `I-O10` | The first wording said a mismatched node "does not run", and that production refuses "a safety rule that dev and test only warn about". In fact a node serves until its watcher sees the recorded profile; whichever node first leads records its own profile, so a dev node can win at bootstrap; an empty key-group report is accepted; and the fixed development master key ran under production. | The row now names its cases. The development key is refused under production (D26c-iii). The bootstrap race and the serve-before-check window are owed (D26c-iv). |
 
+### G45 — equality of object names (2026-12-23)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G45 | D12, `EquivT`, `IdsOk`, `I_L7`, (N) | `I-L7` requires names sealed on a device, and the owner chose lookup by a keyed hash (D26e). The hash shows whoever reads the device that a name in a namespace is used again. Nothing said whether (N) allows that. It is not structure in the sense of G38: "delete `a`, create `a`" and "delete `a`, create `b`" have the same structure and different tokens. The model also had no names: `Term.macId` was allowed of chunks only | **Resolved 2026-12-23 (analyst default; the owner may reverse).** D12 gains item (d): which names within one namespace of `t` are equal. Names of different namespaces and tenants stay unlinkable, because the token key differs. In Lean a name is its own reference kind and its own MAC domain, `EquivT` gains `eqn`, `I_L7` covers names, and (N) is proved again. `names_item_is_needed` shows (N) would be false without the item. **Also stated:** a namespace id is an unkeyed hash of the bucket name (UUIDv5) and is a cleartext header, so whoever can guess a bucket name can confirm it. Bucket names are tenant configuration, not payload; a tenant that needs one hidden must not put the secret in it |
+
 ### G44 — what a policy-enforcement denial is (2026-12-23)
 
 | ID | Where | Defect | Resolution |

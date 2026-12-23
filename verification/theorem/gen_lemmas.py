@@ -181,7 +181,7 @@ NLEMMAS = [
     ("I-K1", "I_K1", """∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .device → ∀ t,
     ConfinedP t (fun r => Conf S t r ∧ r.kind = .chunk) a.2"""),
     ("I-L7", "I_L7", """∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .device → ∀ t,
-    ConfinedP t (fun r => Conf S t r ∧ r.kind = .payload) a.2"""),
+    ConfinedP t (fun r => Conf S t r ∧ r.kind ≠ .chunk) a.2"""),
     ("I-K2", "I_K2", """∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .wire → ∀ t, ConfinedP t (Conf S t) a.2"""),
     ("I-Auth1", "I_Auth1", """∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .edge → ∀ t, ConfinedP t (Conf S t) a.2"""),
     ("I-WA5", "I_WA5", """∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .telemetry → ∀ t, ConfinedP t (Conf S t) a.2"""),

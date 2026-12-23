@@ -61,9 +61,17 @@ def KeyName.dom : KeyName → Option TenantId
 inductive RefKind where
   | payload
   | chunk
+  /-- An object name bound in namespace `ns` (§7 G45). It is its own kind
+      because a store looks it up by a keyed token. -/
+  | name (ns : Nat)
 deriving DecidableEq
 
-/-- A plaintext reference: a delta payload or a chunk, owned by a tenant. -/
+def RefKind.isName : RefKind → Bool
+  | .name _ => true
+  | _ => false
+
+/-- A plaintext reference: a delta payload, a chunk or an object name, owned
+    by a tenant. -/
 structure PRef where
   owner : TenantId
   kind : RefKind
@@ -82,7 +90,8 @@ inductive Term where
   | keyMat (k : KeyName)
   /-- A global-hash chunk ID, `H(p)`. -/
   | hashId (r : PRef)
-  /-- A per-tenant keyed chunk ID, `HMAC(p, K_owner)`. -/
+  /-- A per-tenant keyed MAC: a chunk ID, `HMAC(p, K_owner)`, or the token
+      an object name is looked up by. -/
   | macId (r : PRef)
   | pair (a b : Term)
 deriving DecidableEq
@@ -108,7 +117,9 @@ structure SecExec where
   base : Nat → Principal → KeyName → Bool
   len : Nat → Nat
   H : Nat → Nat
-  Hm : TenantId → Nat → Nat
+  /-- The per-tenant keyed hash, one function per domain: chunk IDs, and the
+      names of each namespace, are keyed apart. -/
+  Hm : TenantId → RefKind → Nat → Nat
   /-- The dedup policy: `true` for per-tenant keyed chunk IDs, the
       default; `false` for a tenant that opted in to cross-tenant dedup
       (`I-K10`, §7 G37). -/
@@ -162,7 +173,9 @@ inductive Obs where
   | opened (k : KeyName) (nonce : Nat) (o : Obs)
   | key (k : KeyName)
   | hashId (v : Nat)
-  | macId (t : TenantId) (v : Nat)
+  /-- A MAC value of `t` in domain `d`. The domain is visible: a chunk ID and
+      a name token are stored in different places. -/
+  | macId (t : TenantId) (d : RefKind) (v : Nat)
   | pair (a b : Obs)
 deriving DecidableEq
 
@@ -181,7 +194,7 @@ def view (S : SecExec) (C : Content) (kb : KeyName → Bool) : Term → Obs
   | .seal k n m => if kb k then .opened k n (view S C kb m) else .sealed k n (size S C m)
   | .keyMat k => .key k
   | .hashId r => .hashId (S.H (C r))
-  | .macId r => .macId r.owner (S.Hm r.owner (C r))
+  | .macId r => .macId r.owner r.kind (S.Hm r.owner r.kind (C r))
   | .pair a b => .pair (view S C kb a) (view S C kb b)
 
 /-- `obs_P` at `τ`, over the locations `sel` admits, at unwrapping depth `n`. -/
@@ -192,13 +205,13 @@ def SecExec.obs (S : SecExec) (sel : Loc → Bool) (τ : Nat) (P : Principal) (n
 /-- MAC values erased. -/
 def Obs.erase : Obs → Obs
   | .opened k n o => .opened k n o.erase
-  | .macId t _ => .macId t 0
+  | .macId t d _ => .macId t d 0
   | .pair a b => .pair a.erase b.erase
   | o => o
 
-def Obs.macs : Obs → List (TenantId × Nat)
+def Obs.macs : Obs → List (TenantId × RefKind × Nat)
   | .opened _ _ o => o.macs
-  | .macId t v => [(t, v)]
+  | .macId t d v => [(t, d, v)]
   | .pair a b => a.macs ++ b.macs
   | _ => []
 
@@ -214,11 +227,11 @@ def SymEq (l l' : List Obs) : Prop :=
 
 /-! ## `≈_t` (D12) and symbolic Ax-C -/
 
-/-- A reference whose content `≈_t` lets vary: `t`'s payloads, and the
-    chunks of `t` if `t` uses keyed chunk IDs (the default). A chunk opted in
+/-- A reference whose content `≈_t` lets vary: `t`'s payloads and names, and
+    the chunks of `t` if `t` uses keyed chunk IDs (the default). A chunk opted in
     to cross-tenant dedup is pinned by its ID under (b) and `AxCsym`. -/
 def Conf (S : SecExec) (t : TenantId) (r : PRef) : Prop :=
-  r.owner = t ∧ (r.kind = .payload ∨ S.keyed t = true)
+  r.owner = t ∧ (r.kind ≠ .chunk ∨ S.keyed t = true)
 
 /-- D12. `E ≈_t E'`: the same execution, contents differing only in `t`'s
     plaintexts, agreeing on the declared declassification. -/
@@ -232,12 +245,15 @@ structure EquivT (S : SecExec) (t : TenantId) (C C' : Content) : Prop where
   /-- (c): the chunk equalities of a tenant on keyed IDs. -/
   eqp : S.keyed t = true → ∀ r₁ r₂ : PRef, r₁.owner = t → r₂.owner = t →
     r₁.kind = .chunk → r₂.kind = .chunk → (C r₁ = C r₂ ↔ C' r₁ = C' r₂)
+  /-- (d): which names within one namespace are equal (§7 G45). -/
+  eqn : ∀ ns, ∀ r₁ r₂ : PRef, r₁.owner = t → r₂.owner = t →
+    r₁.kind = .name ns → r₂.kind = .name ns → (C r₁ = C r₂ ↔ C' r₁ = C' r₂)
 
 /-- Ax-C, symbolically: `H` is collision-resistant and HMAC is a PRF, read
     as injectivity. A hypothesis of the clauses, never an axiom. -/
 structure AxCsym (S : SecExec) : Prop where
   hInj : ∀ a b, S.H a = S.H b → a = b
-  mInj : ∀ t a b, S.Hm t a = S.Hm t b → a = b
+  mInj : ∀ t d a b, S.Hm t d a = S.Hm t d b → a = b
 
 /-- Line 1's locations: everything outside `t`'s client domain (G36b). -/
 def outside (t : TenantId) (l : Loc) : Bool := l != .cache t
@@ -273,11 +289,17 @@ def NoKek (t : TenantId) : Term → Prop
   | .pair a b => NoKek t a ∧ NoKek t b
   | _ => True
 
+/-- What a keyed MAC may be of: a chunk of a tenant on keyed IDs, or an
+    object name (the token it is looked up by). -/
+def MacOk (S : SecExec) (r : PRef) : Prop :=
+  (r.kind = .chunk ∧ S.keyed r.owner = true) ∨ r.kind.isName = true
+
 /-- Chunk IDs follow the dedup policy: a keyed ID only for a chunk of a
-    tenant on keyed IDs, a global hash only for an opted-in tenant's. -/
+    tenant on keyed IDs, a global hash only for an opted-in tenant's. A name
+    is never hashed without a key. -/
 def IdsOk (S : SecExec) : Term → Prop
   | .hashId r => r.kind = .chunk ∧ S.keyed r.owner = false
-  | .macId r => r.kind = .chunk ∧ S.keyed r.owner = true
+  | .macId r => MacOk S r
   | .seal _ _ m => IdsOk S m
   | .pair a b => IdsOk S a ∧ IdsOk S b
   | _ => True

@@ -81,7 +81,7 @@ theorem kernel_ids_ok (S : SecExec) : ∀ m, IdsFromKernel S m → IdsOk S m
       rw [hf] at this
       cases this
   | .macId r, ⟨hk, code, keyed, hsat, hcode, hf⟩ => by
-    refine ⟨hk, ?_⟩
+    refine Or.inl ⟨hk, ?_⟩
     subst hf
     exact hcode.mp (hsat.mp rfl)
   | .seal _ _ m, h => kernel_ids_ok S m h

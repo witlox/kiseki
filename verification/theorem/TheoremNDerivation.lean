@@ -168,7 +168,8 @@ theorem fixed_of_not_conf {S : SecExec} {t : TenantId} {C C' : Content} (hax : A
   | isFalse ho => exact he.off r ho
   | isTrue ho =>
     cases hk : r.kind with
-    | payload => exact absurd ⟨ho, Or.inl hk⟩ hr
+    | payload => exact absurd ⟨ho, Or.inl (by rw [hk]; exact fun h => nomatch h)⟩ hr
+    | name ns => exact absurd ⟨ho, Or.inl (by rw [hk]; exact fun h => nomatch h)⟩ hr
     | chunk =>
       cases hopt : S.keyed t with
       | true => exact absurd ⟨ho, Or.inr hopt⟩ hr
@@ -230,8 +231,8 @@ def macRefs (kb : KeyName → Bool) : Term → List PRef
   | .pair a b => macRefs kb a ++ macRefs kb b
   | _ => []
 
-def macVal (S : SecExec) (C : Content) (r : PRef) : TenantId × Nat :=
-  (r.owner, S.Hm r.owner (C r))
+def macVal (S : SecExec) (C : Content) (r : PRef) : TenantId × RefKind × Nat :=
+  (r.owner, r.kind, S.Hm r.owner r.kind (C r))
 
 theorem macs_view (S : SecExec) (C : Content) (kb : KeyName → Bool) :
     ∀ m, (view S C kb m).macs = (macRefs kb m).map (macVal S C)
@@ -251,7 +252,7 @@ theorem macs_view (S : SecExec) (C : Content) (kb : KeyName → Bool) :
       rw [macs_view S C kb a, macs_view S C kb b]
 
 theorem macRefs_ok {S : SecExec} {kb : KeyName → Bool} :
-    ∀ m r, r ∈ macRefs kb m → IdsOk S m → r.kind = .chunk ∧ S.keyed r.owner = true
+    ∀ m r, r ∈ macRefs kb m → IdsOk S m → MacOk S r
   | .hdr _, _, hr, _ => nomatch hr
   | .pt _, _, hr, _ => nomatch hr
   | .keyMat _, _, hr, _ => nomatch hr
@@ -271,35 +272,46 @@ theorem macRefs_ok {S : SecExec} {kb : KeyName → Bool} :
 
 theorem macVal_iff {S : SecExec} {t : TenantId} {C C' : Content} (hax : AxCsym S)
     (he : EquivT S t C C') (x y : PRef)
-    (hx : x.kind = .chunk ∧ S.keyed x.owner = true)
-    (hy : y.kind = .chunk ∧ S.keyed y.owner = true) :
+    (hx : MacOk S x) :
     (macVal S C x = macVal S C y ↔ macVal S C' x = macVal S C' y) := by
-  have key : ∀ D : Content, macVal S D x = macVal S D y ↔ x.owner = y.owner ∧ D x = D y := by
+  have key : ∀ D : Content, macVal S D x = macVal S D y ↔
+      x.owner = y.owner ∧ x.kind = y.kind ∧ D x = D y := by
     intro D
     constructor
     · intro h
       have ho : x.owner = y.owner := congrArg Prod.fst h
-      refine ⟨ho, ?_⟩
-      have h2 : S.Hm x.owner (D x) = S.Hm y.owner (D y) := congrArg Prod.snd h
-      rw [← ho] at h2
-      exact hax.mInj _ _ _ h2
+      have hd : x.kind = y.kind := congrArg (fun p => p.2.1) h
+      refine ⟨ho, hd, ?_⟩
+      have h2 : S.Hm x.owner x.kind (D x) = S.Hm y.owner y.kind (D y) :=
+        congrArg (fun p => p.2.2) h
+      rw [← ho, ← hd] at h2
+      exact hax.mInj _ _ _ _ h2
     · intro h
       unfold macVal
-      rw [h.1, h.2]
-  have same : x.owner = y.owner → (C x = C y ↔ C' x = C' y) := by
-    intro ho
+      rw [h.1, h.2.1, h.2.2]
+  have same : x.owner = y.owner → x.kind = y.kind → (C x = C y ↔ C' x = C' y) := by
+    intro ho hd
     cases decEq x.owner t with
     | isFalse hn =>
       have hn' : y.owner ≠ t := by rw [← ho]; exact hn
       rw [he.off x hn, he.off y hn']
     | isTrue ht =>
-      have hopt : S.keyed t = true := by rw [← ht]; exact hx.2
       have hy' : y.owner = t := by rw [← ho]; exact ht
-      exact he.eqp hopt x y ht hy' hx.1 hy.1
+      cases hk : x.kind with
+      | payload =>
+        rcases hx with h | h
+        · exact nomatch hk.symm.trans h.1
+        · rw [hk] at h; exact nomatch h
+      | chunk =>
+        rcases hx with h | h
+        · have hopt : S.keyed t = true := by rw [← ht]; exact h.2
+          exact he.eqp hopt x y ht hy' hk (hd.symm.trans hk)
+        · rw [hk] at h; exact nomatch h
+      | name ns => exact he.eqn ns x y ht hy' hk (hd.symm.trans hk)
   rw [key C, key C']
   constructor
-  · intro h; exact ⟨h.1, (same h.1).mp h.2⟩
-  · intro h; exact ⟨h.1, (same h.1).mpr h.2⟩
+  · intro h; exact ⟨h.1, h.2.1, (same h.1 h.2.1).mp h.2.2⟩
+  · intro h; exact ⟨h.1, h.2.1, (same h.1 h.2.1).mpr h.2.2⟩
 
 theorem pattern_map {α β : Type} (rs : List α) (f g : α → β)
     (h : ∀ x ∈ rs, ∀ y ∈ rs, (f x = f y ↔ g x = g y)) :
@@ -350,10 +362,9 @@ theorem symEq_of {S : SecExec} {t : TenantId} {C C' : Content} (hax : AxCsym S)
   refine ⟨erase_list hax he hkb L hc hi, ?_⟩
   rw [macs_list S C kb L, macs_list S C' kb L]
   apply pattern_map
-  intro x hx y hy
+  intro x hx y _
   obtain ⟨a, ha, hxa⟩ := List.mem_flatMap.mp hx
-  obtain ⟨b, hb, hyb⟩ := List.mem_flatMap.mp hy
-  exact macVal_iff hax he x y (macRefs_ok a.2 x hxa (hi a ha)) (macRefs_ok b.2 y hyb (hi b hb))
+  exact macVal_iff hax he x y (macRefs_ok a.2 x hxa (hi a ha))
 
 /-! ## Placement -/
 
@@ -394,7 +405,8 @@ theorem confined_at {S : SecExec} (hK1 : I_K1 S) (hL7 : I_L7 S) (hK2 : I_K2 S)
     refine confined_mono (fun r hr => ?_) a.2 h
     cases hk : r.kind with
     | chunk => exact Or.inl ⟨hr, rfl⟩
-    | payload => exact Or.inr ⟨hr, rfl⟩
+    | payload => exact Or.inr ⟨hr, fun h => nomatch h⟩
+    | name ns => exact Or.inr ⟨hr, fun h => nomatch h⟩
   | .wire => exact hK2 τ P a ha hl t
   | .edge => exact hAuth1 τ P a ha hl t
   | .telemetry => exact hWA5 τ P a ha hl t

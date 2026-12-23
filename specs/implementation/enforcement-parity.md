@@ -16273,3 +16273,10 @@ key loss and a pulled base, its mutants and the row.
 missing key stalls every tenant on a shared shard; `rebuild_blocking` logs a
 shard stopped on a missing key as rebuilt; `bind_name` and `unbind_name` do not
 take the name locks; the client-chosen `idempotency_key` is stored in clear.
+
+**Slice 1 built (2026-12-23): G45.** D12 item (d) is in `theorem.md`. In Lean:
+`RefKind.name ns`, one MAC domain per kind, `EquivT.eqn`, `MacOk`, and `I_L7`
+over names as well as payloads. The reference execution stores two sealed names
+with their tokens. `names_item_is_needed` settles the choice between "structure"
+and "declared": without the item (N) is false. (N) and `kiseki_safety` are
+proved again on `propext` and `Quot.sound`. No lemma verdict changes.
