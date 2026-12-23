@@ -16646,6 +16646,17 @@ was shown by a test that fails, on a snapshot of the change.
   Now one search per second.
 - *Text:* "bounds every leak" and "only the hydrator stores a row" were too strong.
 
+**Its re-check of those fixes (2026-12-23): refused once more, on one point, fixed.**
+The sentence on N3 was false on a single node. `read_barrier` answered 0 by default, for a
+store without Raft, "because it runs no hydrator"; since this slice the hydrator is what
+fills its store. So a condition ignored the object acknowledged just before it, and
+`If-None-Match: *` replaced that object (its measurement: 45 of 50 tries, 0 of 50 before).
+The default of `read_barrier` and `read_index` is now the store's own tip. Test
+`a_condition_without_raft_sees_the_write_acknowledged_before_it`, mutant
+`I-V2-no-barrier-without-raft`. The cap and the first case of N3 hold, by its runs. It asks
+for no further full review. *Consequence:* a read on a single node now waits for the
+hydrator, as on a cluster; a waiting read makes it poll at once.
+
 *Owed, by its numbers:* (3) and (4) a retried multipart completion, and two deletes of
 one object through two nodes: late-intents escalation, items 7 to 9; (5)
 `set_content_type` reads and writes a whole row outside the hydrator's batch, and can
@@ -16688,3 +16699,24 @@ Owed, found on the way: the line numbers in most older rows of the lemma table p
 at the wrong line, because later work moved the code, and no gate notices.
 *Default:* `lemma-obligations.py` checks that a cited line holds the symbol the row
 names, and the rows are corrected once.
+
+### Raft transport: a reply that never comes (2026-12-23)
+
+Not a lemma: progress (P). Found while looking for the cause of the shard that
+stopped answering reads (escalation of the same date). A replication call had no
+time limit, so one lost reply ended replication to that peer for good. A heartbeat
+that openraft gave up on left its connection behind, and the next one read the late
+reply. Both fixed in `tcp_transport.rs`, each with a test that fails without it.
+
+An independent review of #534 refused the first version, and was right:
+
+- **Its own new fault:** a dropped heartbeat took its connection along, the server went
+  on serving it, and one stuck shard used up its peer's 256 connections in about two
+  minutes. *Fixed:* the server ends a Raft call when its client goes.
+- **A flat 10 s was wrong both ways:** longer than an election, which freezes a leader
+  that steps down, and too short for a 32 MiB batch below 3 MB/s, which would then
+  never arrive. *Default now:* 1 s plus 1 s per MB for a replication call, 120 s plus
+  the same for a snapshot. Constants, not settings, until someone needs another value.
+- **Older:** a stopped follower's storage error was read as a partial success. *Fixed.*
+
+What is owed is listed in the escalation.

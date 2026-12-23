@@ -49,4 +49,4 @@ uuid = { workspace = true }
 [dev-dependencies]
 rcgen = "0.14"
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

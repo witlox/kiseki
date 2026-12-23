@@ -46,7 +46,9 @@ use openraft::network::RaftNetworkFactory;
 use openraft::RaftTypeConfig;
 use rustls::pki_types::ServerName;
 use serde::{de::DeserializeOwned, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
+};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
@@ -503,12 +505,21 @@ where
     Req: Serialize,
     Resp: DeserializeOwned,
 {
-    // Frame and send.
     let body = encode_request_body(shard_id, tag, req)?;
+    exchange_body(stream, shard_id, &body).await
+}
+
+/// [`rpc_exchange`] for a request that is already encoded.
+async fn exchange_body<S, Resp>(stream: &mut S, shard_id: ShardId, body: &[u8]) -> io::Result<Resp>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+    Resp: DeserializeOwned,
+{
+    // Frame and send.
     let len = u32::try_from(body.len())
         .map_err(|_| network_error(NetworkErrorKind::Transport, "request too large"))?;
     stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(&body).await?;
+    stream.write_all(body).await?;
     stream.flush().await?;
 
     // Read length.
@@ -1331,6 +1342,45 @@ pub async fn rpc_call_aux_raw<Resp: DeserializeOwned>(
     pool.rpc_raw(shard_id, outer_bytes).await
 }
 
+/// The longest one replication call with a request of `len` bytes may wait
+/// for its reply.
+///
+/// openraft puts its own limit on heartbeats, votes and `ReadIndex` rounds,
+/// but not on replication (0.10.0-alpha.21), so without this one lost reply
+/// stops replication to that peer for good while heartbeats go on.
+///
+/// A leader that steps down waits for the calls it has in flight, and does
+/// nothing else meanwhile. So a small call ends within the shortest election
+/// timeout. A large one gets the time a slow link needs, because it is sent
+/// again whole: cut short every time, it would never arrive.
+fn append_limit(len: usize) -> Duration {
+    Duration::from_secs(1) + transfer_time(len)
+}
+
+/// As [`append_limit`], for a whole snapshot. No election waits for this
+/// call, and its time includes the install.
+fn snapshot_limit(len: usize) -> Duration {
+    Duration::from_secs(120) + transfer_time(len)
+}
+
+/// The time to send `len` bytes at 1 MB/s.
+fn transfer_time(len: usize) -> Duration {
+    Duration::from_micros(u64::try_from(len).unwrap_or(u64::MAX))
+}
+
+/// `call`, or a transport error once `limit` has passed.
+async fn within<T>(
+    limit: Duration,
+    call: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout(limit, call).await.unwrap_or_else(|_| {
+        Err(network_error(
+            NetworkErrorKind::Transport,
+            format!("no reply within {limit:?}"),
+        ))
+    })
+}
+
 fn to_rpc_error<C: RaftTypeConfig>(e: io::Error) -> RPCError<C> {
     RPCError::Unreachable(Unreachable::new(&e))
 }
@@ -1359,28 +1409,40 @@ impl TcpNetwork {
     /// the held connection is stale/half-open. On a second failure the
     /// error propagates — openraft treats it as `Unreachable` and retries
     /// replication later, so no entry is silently dropped.
+    ///
+    /// Cancel-safe: the connection is held by this call and handed back only
+    /// after a complete exchange. openraft drops a heartbeat after 500 ms; a
+    /// connection kept across that would give the next call the reply to
+    /// this one.
     async fn rpc_pooled<Req: Serialize, Resp: DeserializeOwned>(
         &mut self,
         tag: &str,
         req: &Req,
     ) -> io::Result<Resp> {
         let shard_id = self.shard_id;
+        let body = encode_request_body(shard_id, tag, req)?;
+        within(append_limit(body.len()), self.exchange_pooled(&body)).await
+    }
+
+    async fn exchange_pooled<Resp: DeserializeOwned>(&mut self, body: &[u8]) -> io::Result<Resp> {
+        let shard_id = self.shard_id;
         let mut last_err: Option<io::Error> = None;
         for _ in 0..2 {
-            if self.conn.is_none() {
-                self.conn = Some(self.connect().await?);
-            }
-            let res = match self.conn.as_mut().expect("conn set above") {
-                RaftConn::Plain(s) => rpc_exchange(s, shard_id, tag, req).await,
-                RaftConn::Tls(s) => rpc_exchange(&mut **s, shard_id, tag, req).await,
+            let mut conn = match self.conn.take() {
+                Some(conn) => conn,
+                None => self.connect().await?,
+            };
+            let res = match &mut conn {
+                RaftConn::Plain(s) => exchange_body(s, shard_id, body).await,
+                RaftConn::Tls(s) => exchange_body(&mut **s, shard_id, body).await,
             };
             match res {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    // Drop the (possibly half-open) connection and retry once.
-                    self.conn = None;
-                    last_err = Some(e);
+                Ok(resp) => {
+                    self.conn = Some(conn);
+                    return Ok(resp);
                 }
+                // Drop the (possibly half-open) connection and retry once.
+                Err(e) => last_err = Some(e),
             }
         }
         Err(last_err
@@ -1419,12 +1481,15 @@ where
             data,
         };
 
-        let resp: openraft::raft::SnapshotResponse<C> = rpc_call(
-            &self.addr,
-            self.shard_id,
-            "full_snapshot",
-            self.tls_config.as_ref(),
-            &envelope,
+        let resp: openraft::raft::SnapshotResponse<C> = within(
+            snapshot_limit(envelope.data.len()),
+            rpc_call(
+                &self.addr,
+                self.shard_id,
+                "full_snapshot",
+                self.tls_config.as_ref(),
+                &envelope,
+            ),
         )
         .await
         .map_err(|e| openraft::error::StreamingError::Unreachable(Unreachable::new(&e)))?;
@@ -1479,11 +1544,30 @@ pub type ShardDispatch = Arc<
 pub enum DispatchOutcome {
     Ok(Vec<u8>),
     ParseError,
+    /// The handler panicked, or the shard's Raft has stopped.
     Panicked,
     /// The dispatcher does not recognize this tag — the listener may
     /// fall through to an auxiliary dispatcher; if none handles it,
     /// the wire status is `ParseError`.
     UnknownTag,
+}
+
+/// The outcome of one call into a shard's Raft. An error means that this Raft
+/// has stopped, on a storage error for one. It must not travel as a reply:
+/// the caller decodes a reply as an answer, and the bytes of a storage error
+/// read as "partly stored" (review of #534).
+fn raft_outcome<T: Serialize, E: std::fmt::Display>(
+    tag: &str,
+    result: std::thread::Result<Result<T, E>>,
+) -> DispatchOutcome {
+    match result {
+        Ok(Ok(resp)) => DispatchOutcome::Ok(postcard::to_stdvec(&resp).unwrap_or_default()),
+        Ok(Err(e)) => {
+            tracing::warn!(tag, error = %e, "Raft RPC: this shard's Raft has stopped");
+            DispatchOutcome::Panicked
+        }
+        Err(_) => DispatchOutcome::Panicked,
+    }
 }
 
 /// Clonable handle to the per-node shard registry. Each shard's
@@ -1553,15 +1637,7 @@ impl RegistryHandle {
                                 hook(openraft::entry::RaftEntry::log_id_parts(last).1);
                             }
                             let result = std::panic::AssertUnwindSafe(raft.append_entries(req));
-                            match futures::FutureExt::catch_unwind(result).await {
-                                Ok(Ok(resp)) => DispatchOutcome::Ok(
-                                    postcard::to_stdvec(&resp).unwrap_or_default(),
-                                ),
-                                Ok(Err(e)) => DispatchOutcome::Ok(
-                                    postcard::to_stdvec(&Err::<(), _>(e)).unwrap_or_default(),
-                                ),
-                                Err(_) => DispatchOutcome::Panicked,
-                            }
+                            raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
                         }
                         "vote" => {
                             let req: openraft::raft::VoteRequest<C> =
@@ -1570,15 +1646,7 @@ impl RegistryHandle {
                                     Err(_) => return DispatchOutcome::ParseError,
                                 };
                             let result = std::panic::AssertUnwindSafe(raft.vote(req));
-                            match futures::FutureExt::catch_unwind(result).await {
-                                Ok(Ok(resp)) => DispatchOutcome::Ok(
-                                    postcard::to_stdvec(&resp).unwrap_or_default(),
-                                ),
-                                Ok(Err(e)) => DispatchOutcome::Ok(
-                                    postcard::to_stdvec(&Err::<(), _>(e)).unwrap_or_default(),
-                                ),
-                                Err(_) => DispatchOutcome::Panicked,
-                            }
+                            raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
                         }
                         "full_snapshot" => {
                             let env: SnapshotEnvelope<C> = match postcard::from_bytes(&payload) {
@@ -1592,15 +1660,7 @@ impl RegistryHandle {
                             let result = std::panic::AssertUnwindSafe(
                                 raft.install_full_snapshot(env.vote, snapshot),
                             );
-                            match futures::FutureExt::catch_unwind(result).await {
-                                Ok(Ok(resp)) => DispatchOutcome::Ok(
-                                    postcard::to_stdvec(&resp).unwrap_or_default(),
-                                ),
-                                Ok(Err(e)) => DispatchOutcome::Ok(
-                                    postcard::to_stdvec(&Err::<(), _>(e)).unwrap_or_default(),
-                                ),
-                                Err(_) => DispatchOutcome::Panicked,
-                            }
+                            raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
                         }
                         // Not a Raft tag. Signal the listener to fall
                         // through to the auxiliary dispatcher (if any);
@@ -2003,7 +2063,8 @@ async fn serve_connection_frames<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut read_half, write_half) = tokio::io::split(stream);
+    let (read_half, write_half) = tokio::io::split(stream);
+    let mut read_half = tokio::io::BufReader::new(read_half);
     let write_half = Arc::new(tokio::sync::Mutex::new(write_half));
 
     loop {
@@ -2077,12 +2138,28 @@ where
             });
         } else {
             // V2 — the pre-#228 serial path, byte-identical.
-            if !serve_v2_request(req_buf, &write_half, &registry, metrics.as_deref(), started)
-                .await?
+            let gone = client_gone(&mut read_half);
+            if !serve_v2_request(
+                req_buf,
+                &write_half,
+                gone,
+                &registry,
+                metrics.as_deref(),
+                started,
+            )
+            .await?
             {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Ends when the client has closed the connection. Reads nothing away: bytes
+/// that arrive instead stay in the buffer for the next frame.
+async fn client_gone(reader: &mut (impl AsyncBufRead + Unpin)) {
+    if matches!(reader.fill_buf().await, Ok(more) if !more.is_empty()) {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -2128,9 +2205,16 @@ async fn aux_fallthrough(
 /// Returns Ok(true) when the request was served and the connection is
 /// still frame-synced (keep-alive); Ok(false) when the connection must
 /// close.
+///
+/// A Raft call ends when its client is `gone`: a client drops the connection
+/// of a call it no longer waits for and dials again, so a shard that never
+/// answers would otherwise fill its peer's connection cap, and shut out every
+/// other shard. openraft carries on with a call it has received; only the
+/// reply is lost. An auxiliary call runs to its end, as it always did.
 async fn serve_v2_request<W>(
     req_buf: Vec<u8>,
     write_half: &Arc<tokio::sync::Mutex<W>>,
+    gone: impl std::future::Future<Output = ()>,
     registry: &RegistryHandle,
     metrics: Option<&crate::transport_metrics::RaftTransportMetrics>,
     started: std::time::Instant,
@@ -2175,7 +2259,11 @@ where
     // encoded inner bytes directly — pass them through untouched
     // to the dispatcher, which postcard-decodes against the typed
     // handler.
-    let outcome = dispatch(&tag, &payload_value).await;
+    let outcome = tokio::select! {
+        biased;
+        outcome = dispatch(&tag, &payload_value) => outcome,
+        () = gone => return Ok(false),
+    };
     // ADR-047 auxiliary tag-dispatch: the Raft dispatcher signals
     // `UnknownTag` for any non-Raft tag. Fall through to the shard's
     // auxiliary (non-Raft) dispatcher if one is registered. The Raft
@@ -3204,6 +3292,124 @@ mod tests {
             "no redial — the abandoned call must not tear the connection down"
         );
         assert!(conn_after.pending.is_empty(), "no map leak after success");
+    }
+
+    openraft::declare_raft_types!(
+        TimedConfig:
+            D = String,
+            R = String,
+            NodeId = u64,
+            Node = KisekiNode,
+            SnapshotData = Cursor<Vec<u8>>,
+    );
+
+    fn network_to(addr: String, shard_id: ShardId) -> TcpNetwork {
+        TcpNetwork {
+            addr,
+            shard_id,
+            tls_config: None,
+            conn: None,
+        }
+    }
+
+    /// (P): a peer that takes a replication call and never answers must not
+    /// hold replication for good. openraft sets no limit of its own there.
+    /// The clock is paused, so the limit passes without waiting for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_replication_call_to_a_silent_peer_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut net = network_to(addr, ShardId(uuid::Uuid::from_u128(0x0337_0001)));
+        let rpc = openraft::raft::AppendEntriesRequest::<TimedConfig> {
+            vote: openraft::Vote::new(1, 1),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        let option = openraft::network::RPCOption::new(Duration::from_millis(500));
+        let ended = tokio::time::timeout(
+            Duration::from_millis(crate::KisekiRaftConfig::default_config().election_timeout_min),
+            RaftNetworkV2::<TimedConfig>::append_entries(&mut net, rpc, option),
+        )
+        .await
+        .expect("the call ends by itself, before an election needs it to");
+        assert!(matches!(ended, Err(RPCError::Unreachable(_))));
+        assert!(net.conn.is_none(), "the silent connection is not reused");
+        drop(listener);
+    }
+
+    /// A batch cut short is sent again whole, so a slow link must be given
+    /// the time to carry it.
+    #[test]
+    fn a_large_batch_gets_the_time_a_slow_link_needs() {
+        let at_2_mb_per_s = Duration::from_secs(16);
+        assert!(append_limit(32 << 20) > at_2_mb_per_s);
+        assert!(snapshot_limit(max_raft_rpc_size()) > at_2_mb_per_s * 4);
+    }
+
+    /// A shard that never answers must not use up its peer's connections:
+    /// each call openraft drops takes its connection along.
+    #[tokio::test]
+    async fn a_stuck_shard_does_not_shut_out_the_others() {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let listener = RaftRpcListener::new(addr.clone(), None).with_cap_for_tests(4);
+        let registry = listener.registry();
+        tokio::spawn(listener.run());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stuck = ShardId(uuid::Uuid::from_u128(0x0534_0001));
+        let healthy = ShardId(uuid::Uuid::from_u128(0x0534_0002));
+        let never: ShardDispatch = Arc::new(|_, _| Box::pin(std::future::pending()));
+        let answers: ShardDispatch =
+            Arc::new(|_, body| Box::pin(async move { DispatchOutcome::Ok(body.to_vec()) }));
+        registry.inner.insert(stuck, never);
+        registry.inner.insert(healthy, answers);
+
+        let mut net = network_to(addr.clone(), stuck);
+        for _ in 0..12 {
+            let call = net.rpc_pooled::<_, u64>("append_entries", &7u64);
+            let cut = tokio::time::timeout(Duration::from_millis(50), call).await;
+            assert!(cut.is_err(), "the stuck shard answered: {cut:?}");
+        }
+        let mut other = network_to(addr, healthy);
+        let reply: u64 = other.rpc_pooled("append_entries", &7u64).await.unwrap();
+        assert_eq!(reply, 7);
+    }
+
+    /// A shard whose Raft has stopped on a storage error has stored nothing;
+    /// the leader must not read its error as an answer.
+    #[test]
+    fn a_stopped_raft_sends_no_reply() {
+        let stopped: Result<u64, _> = Err(io::Error::other("disk"));
+        let outcome = raft_outcome("append_entries", Ok(stopped));
+        assert!(matches!(outcome, DispatchOutcome::Panicked));
+        let answered = raft_outcome("append_entries", Ok(Ok::<_, io::Error>(7u64)));
+        assert!(matches!(answered, DispatchOutcome::Ok(b) if b == [7]));
+    }
+
+    /// openraft drops a heartbeat after 500 ms. The next call on that
+    /// client must get its own reply, not the late one.
+    #[tokio::test]
+    async fn a_call_after_an_abandoned_one_gets_its_own_reply() {
+        let (addr, registry) = spawn_listener().await;
+        let shard = ShardId(uuid::Uuid::from_u128(0x0337_0002));
+        registry.inner.insert(shard, stub_raft_dispatch());
+        registry.register_aux(shard, delay_echo_aux());
+        let mut net = network_to(addr, shard);
+
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(50),
+            net.rpc_pooled::<_, Vec<u8>>("delay_echo", &(200u64, b"late".to_vec())),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the first call is dropped unanswered");
+
+        let reply: Vec<u8> = net
+            .rpc_pooled("delay_echo", &(0u64, b"next".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(reply, b"next".to_vec());
     }
 
     /// A connection drop fails ALL pending callers promptly (DrainGuard)
