@@ -15937,3 +15937,29 @@ in the order it will be built:
 To state in the row: `SetClusterProfile` is committed at boot unrecorded; the
 loser of a `CreateNamespace` race records `applied`; native denial records are
 best effort.
+
+**Blocker 1, design (2026-12-23, architect default; the owner may reverse).**
+- **The leader is asked, not bypassed.** `ControlPlaneProvisioner::provision`
+  submits through `ControlRaftRegistry::submit`, as holds and access answers
+  do: on a follower it forwards `CreateNamespace` over `SubmitControlCommand`.
+  `forwardable` admits it from one other voter's fabric certificate (D41). A
+  storage node can already forward a split or a hold, so this adds no new kind
+  of trust.
+- **The node that took the request records it**, route (a), in the owning
+  tenant's trail, as an honest forward does today. `SubmitControlCommand`
+  itself still records nothing.
+- **No fallback when a provisioner is wired.** `ensure_namespace_exists`
+  returns a retryable refusal (S3 503, NFS DELAY) if the record or the command
+  cannot commit. This trades availability for the record: a first touch during
+  a control-plane or audit outage fails. Writes to a namespace that exists are
+  not touched.
+- **The state machine says whether it created the namespace.** A duplicate
+  answers `NamespaceExists`, so the loser of a race records that and not
+  `applied`. If the namespace belongs to another tenant the answer is a
+  refusal.
+- **Single-node mode** has no control plane and no provisioner. Its local
+  creation is recorded through the same helper before the store changes.
+- **Tests first:** a follower's first touch is recorded and creates one
+  namespace in the shard map; a refused record creates nothing, locally or in
+  the map; a race's loser does not record `applied`; one live scenario writes
+  through a follower.
