@@ -343,12 +343,6 @@ pub struct ServerLayout {
     pub issued_at_ms: u64,
     /// TTL in ms — eviction at `issued_at_ms + ttl_ms`.
     pub ttl_ms: u64,
-    /// Filename the MDS bound to this composition at OPEN, carried so a
-    /// pNFS DS COMMIT can name the composition it mints (`name: None`
-    /// otherwise leaves the file unresolvable by name — #127 pNFS half).
-    /// Set by `op_layoutget` via [`MdsLayoutManager::set_composition_name`];
-    /// read by the DS COMMIT via [`MdsLayoutManager::composition_name`].
-    pub name: Option<String>,
 }
 
 /// Reasons the MDS may invalidate a layout. Used by Phase 15c LAYOUTRECALL.
@@ -513,9 +507,6 @@ pub struct MdsLayoutManager {
     inner: std::sync::Mutex<MdsLayoutInner>,
     config: MdsLayoutConfig,
     mac_key: std::sync::RwLock<PnfsFhMacKey>,
-    /// The name locks of the `NfsContext` that hands out these layouts. A DS
-    /// COMMIT stores under a name too.
-    names: std::sync::Arc<crate::nfs_dir::NameLocks>,
 }
 
 struct MdsLayoutInner {
@@ -641,7 +632,6 @@ impl MdsLayoutManager {
             }),
             config,
             mac_key: std::sync::RwLock::new(mac_key),
-            names: std::sync::Arc::default(),
         }
     }
 
@@ -834,22 +824,16 @@ impl MdsLayoutManager {
         let now_ms_bytes = now_ms.to_be_bytes();
         stateid[12..16].copy_from_slice(&now_ms_bytes[4..8]);
 
-        let mut layout = ServerLayout {
+        let layout = ServerLayout {
             composition_id,
             stripes,
             stateid,
             issued_at_ms: now_ms,
             ttl_ms: self.config.layout_ttl_ms,
-            // `set_composition_name` stamps it.
-            name: None,
         };
 
         // Insert + LRU-evict on capacity (I-PN8).
         let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
-        // A DS COMMIT may come before the caller stamps the new layout: until
-        // then it has the name of the one it replaces.
-        let replaced = inner.cache.get(&composition_id);
-        layout.name = replaced.and_then(|l| l.name.clone());
         inner.cache.insert(composition_id, layout.clone());
         if inner.cache.len() > self.config.max_entries {
             // Evict the entry with the smallest issued_at_ms.
@@ -863,46 +847,6 @@ impl MdsLayoutManager {
             }
         }
         layout
-    }
-
-    /// Stamp the filename the MDS resolved at OPEN onto the cached
-    /// layout for `composition_id`. The pNFS DS COMMIT reads it back via
-    /// [`Self::composition_name`] so the composition it mints carries a
-    /// name (replicated via the Create delta) — without this the kernel
-    /// pNFS write path leaves the file unresolvable by name (#127 pNFS
-    /// half). No-op if the layout isn't cached (evicted before COMMIT).
-    pub fn set_composition_name(&self, composition_id: CompositionId, name: String) {
-        let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
-        if let Some(layout) = inner.cache.get_mut(&composition_id) {
-            layout.name = Some(name);
-        }
-    }
-
-    pub(crate) fn names(&self) -> &std::sync::Arc<crate::nfs_dir::NameLocks> {
-        &self.names
-    }
-
-    /// Change the name a layout was stamped with, or take it away. A layout
-    /// that has none is of an unnamed file and stays so.
-    pub fn rename_layout(&self, composition_id: CompositionId, name: Option<&str>) {
-        let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
-        if let Some(layout) = inner.cache.get_mut(&composition_id) {
-            if layout.name.is_some() {
-                layout.name = name.map(str::to_owned);
-            }
-        }
-    }
-
-    /// Filename previously stamped via [`Self::set_composition_name`] for
-    /// `composition_id`, if the layout is still cached. Read by the pNFS
-    /// DS COMMIT to name the composition it mints.
-    #[must_use]
-    pub fn composition_name(&self, composition_id: CompositionId) -> Option<String> {
-        let inner = self.inner.lock().lock_or_die("pnfs.inner");
-        inner
-            .cache
-            .get(&composition_id)
-            .and_then(|l| l.name.clone())
     }
 
     /// LAYOUTRETURN. Returns true if state was present.
@@ -1177,49 +1121,6 @@ mod mds_layout_tests {
         // The drain is cancelled: new layouts may use the DS again.
         mgr.ds_drain_cancelled("n2:2052");
         assert_eq!(mirrors(&get(3, 2_200)), addrs.to_vec());
-    }
-
-    #[test]
-    fn composition_name_round_trips_through_cached_layout() {
-        // #127 (pNFS half): the filename the MDS resolves at OPEN is
-        // stamped onto the cached layout so the DS COMMIT can name the
-        // composition it mints. Verify set/get round-trip + the no-op
-        // semantics the COMMIT relies on (eviction → nameless → file
-        // stays UUID-named rather than panicking).
-        let mgr = MdsLayoutManager::new(fixed_key(), cfg_with_nodes(vec!["n1:2052"]));
-        let c = comp(42);
-
-        // No layout cached yet: read is None, and a stamp is a no-op
-        // (we never resurrect an evicted layout just to hold a name).
-        assert_eq!(mgr.composition_name(c), None);
-        mgr.set_composition_name(c, "ghost.txt".into());
-        assert_eq!(
-            mgr.composition_name(c),
-            None,
-            "stamping an uncached layout must be a no-op"
-        );
-
-        // Issue a layout (caches it). A freshly built layout is nameless
-        // until op_layoutget stamps it.
-        let _ = mgr.layout_get(
-            OrgId(uuid::Uuid::nil()),
-            NamespaceId(uuid::Uuid::from_u128(1)),
-            c,
-            0,
-            1,
-            LayoutIoMode::ReadWrite,
-            1000,
-        );
-        assert_eq!(
-            mgr.composition_name(c),
-            None,
-            "rebuilt layout starts nameless"
-        );
-
-        // Stamp + read back — this is exactly the op_layoutget → DS COMMIT
-        // handoff.
-        mgr.set_composition_name(c, "real.txt".into());
-        assert_eq!(mgr.composition_name(c), Some("real.txt".to_owned()));
     }
 
     #[tokio::test(flavor = "multi_thread")]

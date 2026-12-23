@@ -1,6 +1,6 @@
 # ADR-038: pNFS Layout and Data Server Subprotocol
 
-**Status**: Accepted (rev 3 — §D5 amended for chunk-staging DS WRITE pattern; per `specs/escalations/2026-05-10-pnfs-ds-write-design.md` Option C)
+**Status**: Accepted (rev 4 — no write layouts, see the revision history; rev 3 — §D5 amended for chunk-staging DS WRITE pattern; per `specs/escalations/2026-05-10-pnfs-ds-write-design.md` Option C)
 **Date**: 2026-04-27 (proposed); 2026-05-03 (rev 2 status update — code fully shipped); 2026-05-10 (rev 3 — §D5 amendment)
 **Deciders**: Architect (diamond workflow: architect → adversary gate 1 → implementer)
 **Context**: Phase 14 closed; perf-cluster spin-up gated on pNFS completeness (ADR-013, RFC 5661, RFC 8435, RFC 9289)
@@ -17,6 +17,12 @@
   encoding is one segment × N mirrors per RFC 8435 §13.2 — see
   ADR-039 for the full revision.
 - **rev 3 (2026-05-10)**: §D5 DS-WRITE shape rewritten. Original rev-2 wording claimed DS WRITE was "a thin XDR-decode wrapper around `GatewayOps::write`," but `GatewayOps::write` creates a new composition for the entire payload — it has no `composition_id` or `offset` parameter and so doesn't match pNFS write-to-an-existing-stripe semantics. `pnfs_ds_server.rs:53-56` correctly excluded WRITE from `ALLOWED_DS_OPS` pending this resolution. Per `specs/escalations/2026-05-10-pnfs-ds-write-design.md` (Option C accepted), the DS WRITE path mirrors the v4 inline-write pattern: per-`stateid` chunk-staging buffer, drained on COMMIT/LAYOUTCOMMIT via existing `GatewayOps::write`. New §D5.1 caps the buffer size. Composition immutability + content-addressing (ADR-040, ADR-005) preserved by construction.
+- **rev 4 (2026-12-23)**: no write layouts. LAYOUTGET with `LAYOUTIOMODE4_RW` answers
+  `NFS4ERR_LAYOUTUNAVAILABLE`, and a DS refuses WRITE and COMMIT; clients write through the MDS. §D5's
+  write half and §D5.1 are withdrawn. The DS buffer answered reads from data that was not in the log (I-V2) and
+  could lose writes, and with ADR-039's N mirrors a client sends each write to every DS, which each stored the
+  file. A DS now answers READ only while the name of the layout's composition still leads to it, and
+  `NFS4ERR_STALE` after that, because the file can change past the layout.
 
 ## Problem
 
@@ -233,6 +239,8 @@ behavior — decryption happens server-side, not client-side, since
 the protocol is plaintext NFS-on-the-wire). DS calls
 `GatewayOps::read` which already returns plaintext via `kiseki-gateway`
 → `kiseki-composition` → `kiseki-chunk` → `kiseki-crypto::decrypt`.
+
+*Withdrawn by rev 4, up to and including §D5.1; kept as the record of rev 3.*
 
 DS writes (LAYOUTIOMODE4_RW): plaintext from client accumulates in a
 per-`stateid` in-memory buffer on the DS, mirroring `nfs_ops::WriteBuffers`

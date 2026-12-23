@@ -188,6 +188,22 @@ impl<G: GatewayOps> NfsGateway<G> {
             .await
     }
 
+    /// See [`GatewayOps::is_current`].
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: the read floor is not met yet.
+    pub async fn is_current(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        composition_id: CompositionId,
+        surface: crate::ops::ReadSurface,
+    ) -> Result<bool, GatewayError> {
+        self.inner
+            .is_current(tenant_id, namespace_id, composition_id, surface)
+            .await
+    }
+
     /// Resolve a POSIX name via the **replicated** name index (#127).
     /// The cross-node / post-restart LOOKUP fallback when this node's
     /// in-memory `dir_index` misses — reads the local store the hydrator

@@ -50,8 +50,7 @@ converts one of them from fsync-per-write to a periodic flush, which is
 exactly where that store's loss window comes from. `fsync(2)` is meant
 to be the override: it should drive `gateway.fsync_pending()`, which
 forces every windowed store to commit before the call returns. That is
-so for NFS, except through a pNFS data server; there and for remote FUSE
-clients it is **specified, not enforced** today — see
+so for NFS; for remote FUSE clients it is **specified, not enforced** today — see
 [fsync(2) semantics](#fsync2-semantics).
 
 ```mermaid
@@ -542,9 +541,8 @@ export KISEKI_OBSERVABILITY=off
 # read regression was a server bug (fresh OPEN stateid seqid=0 +
 # OPEN_DELEGATE_NONE_EXT mis-encoded as v4.2 instead of v4.1)
 # resolved in commit `d7d90a5` (2026-05-10) — multi-node compose
-# now reads at 800+ MB/s. DS WRITE fix in `6ff8e65` plugged the
-# matching silent-data-loss bug (replied UNSTABLE so the kernel
-# COMMITs before DESTROY_SESSION).
+# now reads at 800+ MB/s. Layouts are for reading only; clients
+# write through the MDS.
 #
 # Leave KISEKI_DISABLE_PNFS_LAYOUT unset (or "0") for normal use.
 # Set to "1" only if you need to force the MDS metadata-stream

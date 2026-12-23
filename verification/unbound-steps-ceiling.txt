@@ -11,7 +11,7 @@
 # property of the suite and not a matcher artifact. Reducing it is its own
 # work and is not funded by 18f; the gate exists so it cannot grow while
 # that work is sequenced.
-1877
+1875
 # 2026-12-12: 1867 -> 1874. The audit-emission tranche parked 8 scenario
 # lines whose steps fabricated the audit event they asserted on (one step
 # def bound two of those lines, hence +7 not +8). The claims are recorded
@@ -27,3 +27,4 @@
 # `Some(node_id)`, and the I-L15 and cache-invalidation bodies were empty. The
 # scenario is retitled to the range partition it does verify and those three
 # claims are parked.
+# 2026-12-23: 1877 -> 1875, with the steps about the pNFS data server's write buffer.

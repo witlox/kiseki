@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -552,7 +552,7 @@
+     ) -> Result<Option<(NamespaceId, OrgId, CompositionId)>, GatewayError> {
+         use crate::ops::ReadSurface::{Posix, PosixFloorMet};
+         // The COMPOUND met the floor before this operation.
+-        let stored = self.store_written(fh).await?;
++        let stored = false;
+         let mut floor = if stored { Posix } else { PosixFloorMet };
+         if self.follow(fh, floor).await? {
+             floor = PosixFloorMet;

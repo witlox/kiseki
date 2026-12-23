@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1521,7 +1521,7 @@
+ 
+     // ADR-038 rev 4: a client sends each write to every mirror. It writes
+     // through this server instead.
+-    if iomode != LAYOUTIOMODE4_READ {
++    if iomode == 0 {
+         w.write_u32(nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE);
+         return (nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE, w.into_bytes());
+     }

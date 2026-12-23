@@ -26,6 +26,14 @@ pub struct PnfsState {
     pub mds_mgr: Option<Arc<kiseki_gateway::pnfs::MdsLayoutManager>>,
     pub last_layout: Option<kiseki_gateway::pnfs::ServerLayout>,
     pub clock_ms: u64,
+    pub mds_ctx: Option<
+        Arc<kiseki_gateway::nfs_ops::NfsContext<Arc<kiseki_gateway::mem_gateway::InMemoryGateway>>>,
+    >,
+    /// The handles the client has open, by name.
+    pub files: std::collections::HashMap<String, [u8; 32]>,
+    /// The answer to the client's last LAYOUTGET.
+    pub layout_status: Option<u32>,
+    pub layout_fh: Option<Vec<u8>>,
 }
 
 impl PnfsState {
@@ -44,6 +52,10 @@ impl PnfsState {
             mds_mgr: None,
             last_layout: None,
             clock_ms: 1_000_000,
+            mds_ctx: None,
+            files: std::collections::HashMap::new(),
+            layout_status: None,
+            layout_fh: None,
         }
     }
 }

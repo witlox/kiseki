@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3672,7 +3672,7 @@
+         }
+         // Before the name is opened, which fails for another tenant's.
+         match self.compositions.get(composition_id) {
+-            Ok(object) if object.namespace_id == namespace_id => {}
++            Ok(_) if namespace_id == namespace_id => {}
+             Ok(_) | Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
+                 return Ok(false)
+             }

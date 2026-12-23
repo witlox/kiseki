@@ -205,7 +205,6 @@ operational.rs::then_shred_success
 operational.rs::then_switch_format
 pnfs.rs::then_bytes_match_canonical
 pnfs.rs::then_ds_stateless
-pnfs.rs::then_eleven_ops
 pnfs.rs::then_event_after_shard_commit
 pnfs.rs::then_listener_wraps_tls
 pnfs.rs::then_mountstats_layoutget

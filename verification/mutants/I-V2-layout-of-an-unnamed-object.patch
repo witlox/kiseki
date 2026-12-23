@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -561,7 +561,7 @@
+             return Ok(None);
+         };
+         let current = self.gateway.is_current(tenant, ns, id, floor).await?;
+-        Ok(current.then_some((ns, tenant, id)))
++        Ok((current || !current).then_some((ns, tenant, id)))
+     }
+ 
+     async fn read_with_surface(

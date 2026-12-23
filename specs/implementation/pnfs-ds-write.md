@@ -1,5 +1,7 @@
 # pNFS DS WRITE Implementation Plan
 
+**Withdrawn 2026-12-23 (ADR-038 rev 4).** What this plan built is deleted: clients write through the metadata server. See `enforcement-parity.md`, "I-V2: pNFS writes go to the metadata server". Kept as the record of what was tried.
+
 **Status:** **DONE 2026-05-10** — Phase 1 + Phase 3 landed (commits `330b312`, `3030abe`, `236d1c8`, `d7d90a5`). Phase 2 (DS session cache) **deferred** — see "Phase 2 deferral note" at the bottom. The original 5 s `openat()` regression Phase 3 was blocked on was root-caused to two unrelated server bugs (random OPEN stateid seqid + legacy `OPEN_DELEGATE_NONE`) and fixed in `d7d90a5`; see `specs/escalations/2026-05-10-pnfs-read-hang-post-ds-write.md` for the RCA.
 **Created:** 2026-05-10
 **Tracks:** ADR-038 §D5 + §D5.1 (chunk-staging DS WRITE) and the two coupled perf items.

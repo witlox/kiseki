@@ -852,7 +852,6 @@ fn main() {
             //     I-L12's placement engine is UNBUILT. Tagged 2026-12-12:
             //     its When pushed the string "AutoSplitFired:s5" and its
             //     leader-placement Then assigned the leader itself.
-            //   - pnfs-rfc8435.feature DS WRITE plaintext buffering (ADR-038)
             //   - small-file-placement.feature #129 multi-node inline
             if sc.tags.iter().any(|t| t == "deferred-feature") {
                 return false;

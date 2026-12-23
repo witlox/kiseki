@@ -143,7 +143,7 @@ strictly greater than the current one; unknown tenant refused) and
 |---|---|---|---|
 | NFS | READ, WRITE, CREATE, REMOVE, RENAME, READDIR, OPEN, CLOSE, LOCK | NFS clients | protocol-gateway.feature, ADR-013 |
 | pNFS-MDS | LAYOUTGET, LAYOUTRETURN, LAYOUTRECALL, GETDEVICEINFO (op 47) | NFSv4.1 clients | pnfs-rfc8435.feature, ADR-038 |
-| pNFS-DS  | READ, WRITE, COMMIT (subset; stateless; on `ds_addr` listener) | NFSv4.1 clients | pnfs-rfc8435.feature, ADR-038 |
+| pNFS-DS  | READ (subset; clients write through the MDS; stateless; on `ds_addr` listener) | NFSv4.1 clients | pnfs-rfc8435.feature, ADR-038 |
 
 `LayoutManagerOps` and `DataServerOps` interfaces: see
 `specs/architecture/data-models/pnfs.rs`. DS is co-located with

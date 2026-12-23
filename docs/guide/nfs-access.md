@@ -28,7 +28,7 @@ another file has the name by then, it is overwritten.
 | Protocol | Status | Notes |
 |----------|--------|-------|
 | NFSv3 | Served | |
-| NFSv4.2 | Served | Sessions, OPEN/CLOSE, LOCK (no LOCKU/LOCKT), pNFS layouts. v4.2 `ALLOCATE`, `COPY`, `DEALLOCATE` and `READ_PLUS` return `NFS4ERR_NOTSUPP` |
+| NFSv4.2 | Served | Sessions, OPEN/CLOSE, LOCK (no LOCKU/LOCKT), pNFS layouts for reading. v4.2 `ALLOCATE`, `COPY`, `DEALLOCATE` and `READ_PLUS` return `NFS4ERR_NOTSUPP` |
 
 ## Transport security
 
@@ -99,7 +99,7 @@ encrypts before writing to the log and chunk store.
 | `truncate`, `ftruncate`, `O_TRUNC` | Yes, stored at once | Yes, stored at once |
 | `chmod` | **Silently ignored**: SETATTR replies OK | **Silently ignored** (reply OK) |
 | `chown`, `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (reply OK) |
-| `fsync`, `fdatasync` | `COMMIT` stores the file and forces it to disk, but not through a pNFS data server | `COMMIT` stores the file and forces it to disk |
+| `fsync`, `fdatasync` | `COMMIT` stores the file and forces it to disk | `COMMIT` stores the file and forces it to disk |
 | `O_CREAT\|O_EXCL` | Yes, on one gateway | The same |
 | POSIX locks (`fcntl`) | `LOCK` only. `LOCKU` and `LOCKT` return `NFS4ERR_OP_ILLEGAL`, so a lock cannot be released or tested | Not checked |
 | Extended attributes | **Not implemented**: no GETXATTR/SETXATTR/LISTXATTRS/REMOVEXATTR | n/a |

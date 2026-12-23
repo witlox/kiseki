@@ -394,15 +394,12 @@ impl<G: GatewayOps> NfsContext<G> {
         let handles = HandleRegistry::new();
         // Register root handle.
         handles.root_handle(namespace_id, tenant_id);
-        let names = mds_layout_manager
-            .as_ref()
-            .map_or_else(Arc::default, |m| Arc::clone(m.names()));
 
         Self {
             gateway,
             handles,
             dir_index: DirectoryIndex::new(),
-            names,
+            names: Arc::default(),
             locks: LockManager::default(),
             sessions: Arc::new(SessionManager::new()),
             layouts: Mutex::new(crate::pnfs::LayoutManager::new(storage_nodes)),
@@ -447,6 +444,8 @@ impl<G: GatewayOps> NfsContext<G> {
         // target-path bytes — Group V #1 saved us from EIO but the
         // link was unusable).
         let is_symlink = self.handles.is_symlink(fh);
+        self.follow(fh, crate::ops::ReadSurface::PosixFloorMet)
+            .await?;
 
         let (ns_id, tenant_id, Some(comp_id)) = self
             .handles
@@ -505,6 +504,66 @@ impl<G: GatewayOps> NfsContext<G> {
             .await
     }
 
+    /// I-V2: a read is answered from the store. What was written through a
+    /// handle of this file is stored first. Whether there was anything.
+    async fn store_written(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
+        if self.unstored(fh).is_none_or(|writes| writes == 0) {
+            return Ok(false);
+        }
+        match self.flush_writes(fh).await {
+            Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::NotFound(_))) => Err(e),
+            Err(e) => {
+                // Dropped. Whoever wrote it sees that on COMMIT, and this
+                // reader gets what is stored.
+                tracing::warn!(error = %e, "nfs: buffered writes not stored");
+                Ok(true)
+            }
+            Ok(_) => Ok(true),
+        }
+    }
+
+    /// Another node or protocol may have replaced the object of an open
+    /// file. The handle leads to what the file holds now, after the read
+    /// floor of `surface`. `false` if `fh` has no name here to follow: then
+    /// nothing was asked.
+    async fn follow(
+        &self,
+        fh: &FileHandle,
+        surface: crate::ops::ReadSurface,
+    ) -> Result<bool, GatewayError> {
+        let Some(name) = self.dir_index.name_for(self.namespace_id, fh) else {
+            return Ok(false);
+        };
+        let Some((ns, tenant, id)) = self.object_now(fh).filter(|_| !self.created_here(fh)) else {
+            return Ok(false);
+        };
+        if !self.gateway.is_current(tenant, ns, id, surface).await? {
+            self.lookup_by_name(&name).await?;
+        }
+        Ok(true)
+    }
+
+    /// The object that a layout of the file names: a data server reads what
+    /// is stored, and only while the object's name leads to it. `None` if
+    /// there is no such object.
+    pub(crate) async fn object_for_layout(
+        &self,
+        fh: &FileHandle,
+    ) -> Result<Option<(NamespaceId, OrgId, CompositionId)>, GatewayError> {
+        use crate::ops::ReadSurface::{Posix, PosixFloorMet};
+        // The COMPOUND met the floor before this operation.
+        let stored = self.store_written(fh).await?;
+        let mut floor = if stored { Posix } else { PosixFloorMet };
+        if self.follow(fh, floor).await? {
+            floor = PosixFloorMet;
+        }
+        let Some((ns, tenant, id)) = self.object_now(fh) else {
+            return Ok(None);
+        };
+        let current = self.gateway.is_current(tenant, ns, id, floor).await?;
+        Ok(current.then_some((ns, tenant, id)))
+    }
+
     async fn read_with_surface(
         &self,
         fh: &FileHandle,
@@ -512,21 +571,13 @@ impl<G: GatewayOps> NfsContext<G> {
         count: u32,
         surface: crate::ops::ReadSurface,
     ) -> Result<NfsReadResponse, GatewayError> {
-        // I-V2: a read is answered from the store. What was written through a
-        // handle of this file is stored first.
         let mut surface = surface;
         let mut at = *fh;
-        if self.unstored(fh).is_some_and(|writes| writes > 0) {
-            match self.flush_writes(fh).await {
-                Ok(_) => {}
-                Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::NotFound(_))) => {
-                    return Err(e)
-                }
-                // Dropped. Whoever wrote it sees that on COMMIT, and this
-                // reader gets what is stored.
-                Err(e) => tracing::warn!(error = %e, "nfs READ: buffered writes not stored"),
-            }
+        if self.store_written(fh).await? {
             surface = crate::ops::ReadSurface::Posix;
+        }
+        if self.follow(fh, surface).await? {
+            surface = crate::ops::ReadSurface::PosixFloorMet;
         }
         // Nothing was stored from here. A data server or another node may have
         // stored the file.
@@ -558,26 +609,13 @@ impl<G: GatewayOps> NfsContext<G> {
         // resolve the comp_id directly from the bytes. The composition
         // still has to exist (otherwise `gateway.read` returns
         // CompositionNotFound and the caller maps it to NFS4ERR_IO).
-        let resolved = match self.handles.lookup(fh) {
-            Some((ns_id, tenant_id, Some(comp_id))) => (ns_id, tenant_id, comp_id),
-            Some((_, _, None)) => {
-                return Err(GatewayError::ProtocolError(
-                    "cannot read a directory".into(),
-                ));
-            }
-            None => {
-                // Registry miss — try the synthetic-fh fallback.
-                if fh.len() == 32 && fh[16..32].iter().all(|&b| b == 0) {
-                    let mut id_bytes = [0u8; 16];
-                    id_bytes.copy_from_slice(&fh[..16]);
-                    let comp_id = CompositionId(uuid::Uuid::from_bytes(id_bytes));
-                    (self.namespace_id, self.tenant_id, comp_id)
-                } else {
-                    return Err(GatewayError::ProtocolError("stale file handle".into()));
-                }
-            }
+        let Some((ns_id, tenant_id, comp_id)) = self.object_now(fh) else {
+            let why = match self.handles.lookup(fh) {
+                Some(_) => "cannot read a directory",
+                None => "stale file handle",
+            };
+            return Err(GatewayError::ProtocolError(why.into()));
         };
-        let (ns_id, tenant_id, comp_id) = resolved;
 
         self.gateway
             .read(NfsReadRequest {
@@ -589,6 +627,19 @@ impl<G: GatewayOps> NfsContext<G> {
                 surface,
             })
             .await
+    }
+
+    /// The object that `fh` leads to; `None` if it is not one of a file. A
+    /// handle that is not known here can be an object's id and zeros.
+    pub(crate) fn object_now(
+        &self,
+        fh: &FileHandle,
+    ) -> Option<(NamespaceId, OrgId, CompositionId)> {
+        match self.handles.lookup(fh) {
+            Some((ns, tenant, id)) => Some((ns, tenant, id?)),
+            None if fh[16..] == [0; 16] => Some((self.namespace_id, self.tenant_id, object_of(fh))),
+            None => None,
+        }
     }
 
     /// Write `data` at `offset`. It is stored by the next
@@ -1072,7 +1123,6 @@ impl<G: GatewayOps> NfsContext<G> {
         // dir_index cache below.
         let _name = self.names.lock(name).await;
         let (fh, resp) = self.write_with_optional_id(data, Some(name), None).await?;
-        self.name_layouts(name, None);
         self.dir_index.insert_stored(
             self.namespace_id,
             name,
@@ -1141,7 +1191,6 @@ impl<G: GatewayOps> NfsContext<G> {
             .lock()
             .lock_or_die("nfs_ops.write_buffers")
             .insert(fh, buffer);
-        self.name_layouts(name, None);
         self.dir_index
             .insert(self.namespace_id, name, fh, placeholder_id, 0);
         (
@@ -1248,8 +1297,6 @@ impl<G: GatewayOps> NfsContext<G> {
         for open in self.dir_index.handles(self.namespace_id, name) {
             self.handles.repoint_file(&open, comp_id);
         }
-        // The file may have had another name here, and its layouts still do.
-        self.name_layouts(name, Some(name));
         let entry = self.dir_index.lookup(self.namespace_id, name);
         Ok(entry.map(|e| (e.file_handle, regular_attrs(&e))))
     }
@@ -1264,8 +1311,7 @@ impl<G: GatewayOps> NfsContext<G> {
         // what other nodes and surfaces did to the name: an S3 PUT, a rename
         // or a delete there never touches this node's `dir_index` (I-V2,
         // I-V3). Only a name kept here alone (`DirEntry::local`), such as an
-        // empty `create`d file, is served when that finds nothing; a pNFS
-        // placeholder is such a file until its DS COMMIT (#127 pNFS half).
+        // empty `create`d file, is served when that finds nothing.
         let mut found: Option<crate::nfs_dir::DirEntry> = None;
         if let Some(entry) = self.dir_index.lookup(self.namespace_id, name) {
             let fileid = u64::from_le_bytes(entry.file_handle[..8].try_into().unwrap_or([0; 8]));
@@ -1470,7 +1516,7 @@ impl<G: GatewayOps> NfsContext<G> {
 
         // Nothing is stored for a directory or a file without data.
         if entry.local && entry.size == 0 || self.handles.is_directory(&fh) {
-            self.forget(name);
+            self.dir_index.remove(self.namespace_id, name);
             return Ok(());
         }
 
@@ -1494,7 +1540,7 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         // Drop the local dir entry before REMOVE returns, so the kernel
         // sees the file gone.
-        self.forget(name);
+        self.dir_index.remove(self.namespace_id, name);
         if let Err(e) = deleted {
             tracing::warn!(
                 error = %e,
@@ -1535,7 +1581,7 @@ impl<G: GatewayOps> NfsContext<G> {
             if there.flatten() != Some(known.composition_id) {
                 return Err(missing());
             }
-            self.renamed(old_name, new_name);
+            self.dir_index.rename(self.namespace_id, old_name, new_name);
             return Ok(());
         };
         let entry = known.ok_or_else(missing)?;
@@ -1555,45 +1601,15 @@ impl<G: GatewayOps> NfsContext<G> {
             self.gateway
                 .rename(self.tenant_id, ns, id, old_name, new_name)
                 .await?;
-        } else if !from_dir && !self.has_layout(&source_fh) {
+        } else if !from_dir {
             // What a file without data or a symlink replaces must not come
-            // back. With a pNFS layout there may be data already that this
-            // node has not seen: its DS COMMIT replaces the target.
+            // back.
             self.gateway
                 .delete_name(self.tenant_id, ns, new_name)
                 .await?;
         }
-        self.renamed(old_name, new_name);
-        Ok(())
-    }
-
-    /// The log has the rename: `dir_index` follows, and so do the pNFS
-    /// layouts, after which a DS COMMIT names what it stores.
-    fn renamed(&self, old_name: &str, new_name: &str) {
-        self.name_layouts(new_name, None);
         self.dir_index.rename(self.namespace_id, old_name, new_name);
-        self.name_layouts(new_name, Some(new_name));
-    }
-
-    /// The file `name` is gone, and a write through a handle or a layout that
-    /// is still open does not bring it back.
-    fn forget(&self, name: &str) {
-        self.name_layouts(name, None);
-        self.dir_index.remove(self.namespace_id, name);
-    }
-
-    /// Give every pNFS layout of the file `name` another name, or none.
-    fn name_layouts(&self, name: &str, now: Option<&str>) {
-        if let Some(mgr) = &self.mds_layout_manager {
-            for fh in self.dir_index.handles(self.namespace_id, name) {
-                mgr.rename_layout(object_of(&fh), now);
-            }
-        }
-    }
-
-    fn has_layout(&self, fh: &FileHandle) -> bool {
-        let mgr = self.mds_layout_manager.as_ref();
-        mgr.is_some_and(|m| m.composition_name(object_of(fh)).is_some())
+        Ok(())
     }
 
     /// Set file attributes (mode, size). Returns updated attrs.
@@ -1620,7 +1636,6 @@ impl<G: GatewayOps> NfsContext<G> {
         fh[..16].copy_from_slice(dir_uuid.as_bytes());
         fh[16] = 0xFE; // marker for subdirectory
 
-        self.name_layouts(name, None);
         self.dir_index.insert(
             self.namespace_id,
             name,
@@ -1691,7 +1706,6 @@ impl<G: GatewayOps> NfsContext<G> {
         let _ = self
             .handles
             .symlink_handle(self.namespace_id, self.tenant_id, resp.composition_id);
-        self.name_layouts(name, None);
         self.dir_index.insert(
             self.namespace_id,
             name,
@@ -1812,7 +1826,7 @@ pub(crate) fn new_write_verifier() -> WriteVerifier {
     verifier
 }
 
-/// The object a handle was made for, which its layouts are filed under.
+/// The object a handle was made for.
 fn object_of(fh: &FileHandle) -> CompositionId {
     let mut id = [0u8; 16];
     id.copy_from_slice(&fh[..16]);
@@ -2060,13 +2074,9 @@ mod tests {
         assert_eq!(attrs.size, 2048);
     }
 
-    /// #127 (pNFS half) read-side guard. The kernel pNFS write path leaves
-    /// a size-0 placeholder in `dir_index` (from `create_pending_named` at
-    /// OPEN) while the real bytes + name are committed into the replicated
-    /// store by the DS COMMIT (never written back to that entry). A
-    /// `lookup_by_name` that returned the stale placeholder reported size 0
-    /// → the kernel saw an empty file and never read. The fix defers a
-    /// size-0 regular `dir_index` hit to the replicated name index.
+    /// #127: a file that is created and not written has size 0 in
+    /// `dir_index`. Once another node has stored it, a LOOKUP has to answer
+    /// from the replicated index.
     #[tokio::test(flavor = "multi_thread")]
     async fn size0_placeholder_lookup_defers_to_committed_comp() {
         let ctx = ctx();
@@ -2085,9 +2095,7 @@ mod tests {
         assert_eq!(before.1.size, 0, "uncommitted file reads as empty");
         assert_eq!(before.1.file_type, FileType::Regular);
 
-        // Simulate the DS COMMIT: a NAMED composition minted in the store
-        // via the Create-delta name path, WITHOUT touching dir_index —
-        // exactly what op_commit_ds now does (name carried on the layout).
+        // Another node stores it: `dir_index` here does not learn of that.
         let data = vec![b'Z'; 4096];
         let resp = ctx
             .gateway
