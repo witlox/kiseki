@@ -290,6 +290,35 @@ fn tenant_key_error(e: kiseki_composition::sealing::DeltaCodecError) -> GatewayE
     }
 }
 
+/// Whether an append refused with `e` may succeed if it is tried again.
+fn append_retriable(e: &kiseki_log::error::LogError) -> bool {
+    use kiseki_log::error::LogError as E;
+    matches!(
+        e,
+        E::ShardSplitting(_)
+            | E::LeaderUnavailable(_)
+            | E::ForwardToLeader { .. }
+            | E::QuorumLost(_)
+            | E::Unavailable
+            | E::ShardBusy { .. }
+            | E::MaintenanceMode(_)
+            | E::TenantKeyUnavailable(_)
+    )
+}
+
+/// A write whose delta the log refused. A surface keeps the client's data,
+/// or says "not done", only for an error it can tell is retriable, so the
+/// refusal keeps its kind.
+fn append_error(what: &str, e: &kiseki_log::error::LogError) -> GatewayError {
+    match e {
+        kiseki_log::error::LogError::TenantShredded(_) => {
+            tenant_key_error(kiseki_composition::sealing::DeltaCodecError::TenantShredded)
+        }
+        e if append_retriable(e) => GatewayError::ServiceUnavailable(format!("{what}: {e}")),
+        e => GatewayError::Upstream(format!("{what}: {e}")),
+    }
+}
+
 /// A composition error from an operation on object names (I-L7): a key
 /// that is missing or shredded keeps its own meaning, and is not an answer
 /// about the object.
@@ -1411,7 +1440,7 @@ impl InMemoryGateway {
         // Phase 1: lock store, finalize, gather everything we need
         // for the Raft emit + name bind, drop the lock before any
         // await on Raft consensus (ADR-032).
-        let (comp_id, log, emit_params, new_chunks_sized) = {
+        let (comp_id, log, emit_params, new_chunks_sized, replaced) = {
             let comps = self.compositions.as_ref();
             let comp_id = comps.finalize_multipart(upload_id).map_err(|e| {
                 tracing::warn!(error = %e, "complete_multipart: finalize_multipart failed");
@@ -1446,7 +1475,11 @@ impl InMemoryGateway {
             // Bind the URL key locally so the leader resolves
             // GET-by-key immediately; followers get the same binding
             // via the Raft delta's `name` field.
+            let mut replaced = None;
             if let (Some(n), Some(key)) = (name, name_key.as_ref()) {
+                replaced = comps
+                    .lookup_by_name(comp.namespace_id, n, key.as_ref())
+                    .map_err(|e| name_error(&e))?;
                 comps
                     .bind_name(comp.namespace_id, n, comp_id, key.as_ref())
                     .map_err(|e| {
@@ -1455,7 +1488,7 @@ impl InMemoryGateway {
                     })?;
             }
             let log = comps.log();
-            (comp_id, log, params, new_chunks_sized)
+            (comp_id, log, params, new_chunks_sized, replaced)
         };
         tracing::debug!(
             comp_id = %comp_id.0,
@@ -1556,17 +1589,16 @@ impl InMemoryGateway {
                 idempotency_key: None,
                 append,
             };
-            log.put_intent_and_fan(shard_id, intent)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(
-                        comp_id = %comp_id.0,
-                        shard_id = %shard_id.0,
-                        error = %e,
-                        "complete_multipart: put_intent_and_fan failed — write rejected",
-                    );
-                    GatewayError::Upstream(format!("multipart intent quorum: {e}"))
-                })?;
+            if let Err(e) = log.put_intent_and_fan(shard_id, intent).await {
+                tracing::warn!(
+                    comp_id = %comp_id.0,
+                    shard_id = %shard_id.0,
+                    error = %e,
+                    "complete_multipart: put_intent_and_fan failed — write rejected",
+                );
+                self.undo_completion(upload_id, comp_id, replaced, name.zip(name_key.as_deref()));
+                return Err(append_error("multipart intent quorum", &e));
+            }
             tracing::debug!(
                 comp_id = %comp_id.0,
                 shard_id = %shard_id.0,
@@ -1577,6 +1609,37 @@ impl InMemoryGateway {
         // gone through; before, the multipart map was never pruned.
         self.compositions.as_ref().retire_multipart(upload_id);
         Ok(comp_id)
+    }
+
+    /// Take back a completion whose intent was refused: the object goes,
+    /// `replaced` holds its name again, and the client can retry or abort
+    /// the upload.
+    fn undo_completion(
+        &self,
+        upload_id: &str,
+        comp_id: kiseki_common::ids::CompositionId,
+        replaced: Option<kiseki_common::ids::CompositionId>,
+        name: Option<(&str, &dyn kiseki_composition::naming::NameKey)>,
+    ) {
+        let ns_id = self.compositions.multipart_namespace(upload_id);
+        let mut undone = self.compositions.undo_finalize(upload_id, comp_id);
+        if let (Ok(()), Some(ns_id), Some(replaced), Some((name, key))) =
+            (&undone, ns_id, replaced, name)
+        {
+            // Unless another write has taken the name meanwhile.
+            undone = match self.compositions.lookup_by_name(ns_id, name, key) {
+                Ok(None) => self.compositions.bind_name(ns_id, name, replaced, key),
+                Ok(Some(_)) => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
+        if let Err(e) = undone {
+            tracing::error!(
+                comp_id = %comp_id.0,
+                error = %e,
+                "complete_multipart: a refused completion was not fully taken back",
+            );
+        }
     }
 
     /// Abort a multipart upload.
@@ -3026,7 +3089,8 @@ impl GatewayOps for InMemoryGateway {
         Ok(hex)
     }
 
-    #[tracing::instrument(skip(self), fields(upload_id = upload_id, has_name = name.is_some()))]
+    // `name` is skipped: no object name in a span (I-L7).
+    #[tracing::instrument(skip(self, name), fields(upload_id = upload_id, has_name = name.is_some()))]
     async fn complete_multipart(
         &self,
         upload_id: &str,
@@ -3171,7 +3235,7 @@ impl GatewayOps for InMemoryGateway {
             .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "gateway delete: delete delta emit failed");
-                GatewayError::Upstream(format!("delete delta emit: {e}"))
+                append_error("delete delta emit", &e)
             })?;
             tracing::debug!("gateway delete: delete delta committed");
         }
@@ -4398,7 +4462,7 @@ impl InMemoryGateway {
                     let inner_started = std::time::Instant::now();
                     log.put_intent_and_fan(shard_id, intent)
                         .await
-                        .map_err(|e| GatewayError::Upstream(format!("intent quorum: {e}")))?;
+                        .map_err(|e| append_error("intent quorum", &e))?;
                     Ok::<std::time::Duration, GatewayError>(inner_started.elapsed())
                 };
 
@@ -4571,18 +4635,7 @@ impl InMemoryGateway {
                     // (I-WA1, I-WA2). Only retriable errors produce a
                     // signal; permanent errors (KeyOutOfRange, etc.)
                     // are surfaced via their own typed paths above.
-                    let detail = e.to_string();
-                    let is_retriable = matches!(
-                        e,
-                        kiseki_log::error::LogError::ShardSplitting(_)
-                            | kiseki_log::error::LogError::LeaderUnavailable(_)
-                            | kiseki_log::error::LogError::ForwardToLeader { .. }
-                            | kiseki_log::error::LogError::QuorumLost(_)
-                            | kiseki_log::error::LogError::Unavailable
-                            | kiseki_log::error::LogError::ShardBusy { .. }
-                            | kiseki_log::error::LogError::MaintenanceMode(_)
-                    );
-                    if is_retriable {
+                    if append_retriable(&e) {
                         // Use the tenant id as the workload key — production
                         // deployments will swap this for the workflow_ref
                         // once ADR-021 hint headers reach the data path.
@@ -4593,9 +4646,7 @@ impl InMemoryGateway {
                             100,
                         );
                     }
-                    return Err(GatewayError::Upstream(format!(
-                        "delta emission failed: {detail}"
-                    )));
+                    return Err(append_error("delta emission failed", &e));
                 }
             }
         }

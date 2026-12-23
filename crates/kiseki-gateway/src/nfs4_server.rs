@@ -94,6 +94,8 @@ pub mod nfs4_status {
     pub const NFS4_OK: u32 = 0;
     pub const NFS4ERR_NOENT: u32 = 2;
     pub const NFS4ERR_IO: u32 = 5;
+    /// RFC 8881 §15.1.1.6: an error with no more specific status.
+    pub const NFS4ERR_SERVERFAULT: u32 = 10006;
     /// RFC 8881 §15.1.1.3: the server cannot answer now; retry later.
     /// I-V3 answers it when a POSIX read floor is not yet reached.
     pub const NFS4ERR_DELAY: u32 = 10008;
@@ -2114,7 +2116,8 @@ async fn op_close<G: GatewayOps>(
                     w.write_u32(status);
                     return (status, w.into_bytes());
                 }
-                flush_failed = Some(status);
+                // RFC 8881 §15.2 allows CLOSE no NFS4ERR_IO.
+                flush_failed = Some(nfs4_status::NFS4ERR_SERVERFAULT);
             }
         }
         // Drop the per-fh buffer + flushed-length state so the
@@ -4516,7 +4519,7 @@ mod tests {
         keys.set(SHREDDED);
         let args = args.into_bytes();
         let (status, _) = op_close(&mut XdrReader::new(&args), &ctx, &sessions, &mut state).await;
-        assert_eq!(status, nfs4_status::NFS4ERR_IO);
+        assert_eq!(status, nfs4_status::NFS4ERR_SERVERFAULT);
         assert!(!sessions.close_file(&sid), "the open is gone");
     }
 }

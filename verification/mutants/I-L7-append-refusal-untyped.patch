@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -314,7 +314,6 @@
+         kiseki_log::error::LogError::TenantShredded(_) => {
+             tenant_key_error(kiseki_composition::sealing::DeltaCodecError::TenantShredded)
+         }
+-        e if append_retriable(e) => GatewayError::ServiceUnavailable(format!("{what}: {e}")),
+         e => GatewayError::Upstream(format!("{what}: {e}")),
+     }
+ }

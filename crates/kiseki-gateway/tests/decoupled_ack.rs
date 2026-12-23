@@ -67,6 +67,9 @@ struct DecoupledSpyLog {
     /// I-CS2: run once, on the next `read_index` (a delta applied while
     /// the read confirms a shard).
     on_index: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The tenant key every append is refused for, as `SealedLog` refuses
+    /// one whose key ran out after the gateway had checked it.
+    keyless: AtomicBool,
 }
 
 impl DecoupledSpyLog {
@@ -74,6 +77,14 @@ impl DecoupledSpyLog {
         let s = Self::default();
         s.intent_ok.store(ok, Ordering::SeqCst);
         s
+    }
+
+    fn sync_append(&self) -> Result<SequenceNumber, LogError> {
+        self.sync_calls.fetch_add(1, Ordering::SeqCst);
+        if self.keyless.load(Ordering::SeqCst) {
+            return Err(LogError::TenantKeyUnavailable(test_tenant()));
+        }
+        Ok(SequenceNumber(1))
     }
 }
 
@@ -113,32 +124,28 @@ impl LogOps for DecoupledSpyLog {
     }
 
     async fn append_delta(&self, _req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
-        self.sync_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(SequenceNumber(1))
+        self.sync_append()
     }
 
     async fn append_delta_with_forwarding(
         &self,
         _req: AppendDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.sync_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(SequenceNumber(1))
+        self.sync_append()
     }
 
     async fn append_chunk_and_delta(
         &self,
         _req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.sync_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(SequenceNumber(1))
+        self.sync_append()
     }
 
     async fn append_chunk_and_delta_with_forwarding(
         &self,
         _req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.sync_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(SequenceNumber(1))
+        self.sync_append()
     }
 
     async fn read_deltas(
@@ -1166,4 +1173,69 @@ async fn failed_fan_discards_volatile_row() {
         0,
         "nothing may have been written through to storage"
     );
+}
+
+/// A write the log refused for a reason that passes says so: a surface
+/// keeps the client's data and asks for a retry only then. NFS `CLOSE`
+/// would drop the buffered file and `REMOVE` report success otherwise.
+#[tokio::test]
+async fn an_append_refused_for_a_missing_key_is_retriable() {
+    use kiseki_gateway::GatewayError::ServiceUnavailable;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let stored = gw
+        .write(write_req(WriteSurface::Nfs, b"kept".to_vec()))
+        .await
+        .unwrap()
+        .composition_id;
+
+    log.keyless.store(true, Ordering::SeqCst);
+    let write = gw
+        .write(write_req(WriteSurface::Nfs, b"new".to_vec()))
+        .await;
+    assert!(matches!(write, Err(ServiceUnavailable(_))), "{write:?}");
+    let delete = gw.delete(test_tenant(), test_namespace(), stored).await;
+    assert!(matches!(delete, Err(ServiceUnavailable(_))), "{delete:?}");
+
+    log.intent_ok.store(false, Ordering::SeqCst);
+    let put = gw.write(write_req(WriteSurface::S3, b"new".to_vec())).await;
+    assert!(matches!(put, Err(ServiceUnavailable(_))), "{put:?}");
+}
+
+/// A completion the log refused leaves no object, gives the name back, and
+/// can be tried again; the retry creates the object the first try named.
+#[tokio::test]
+async fn a_refused_multipart_completion_can_be_retried() {
+    use kiseki_gateway::GatewayError::ServiceUnavailable;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let before = gw
+        .write(write_req(WriteSurface::Nfs, b"before".to_vec()))
+        .await
+        .unwrap()
+        .composition_id;
+    let upload = gw.start_multipart(ns).await.unwrap();
+    gw.upload_part(&upload, 1, b"part").await.unwrap();
+
+    log.intent_ok.store(false, Ordering::SeqCst);
+    let refused = gw.complete_multipart(&upload, Some("obj")).await;
+    assert!(matches!(refused, Err(ServiceUnavailable(_))), "{refused:?}");
+    let held = gw.lookup_object_by_name(tenant, ns, "obj").await.unwrap();
+    assert_eq!(held, Some(before), "the name's earlier object is back");
+    assert_eq!(gw.list(tenant, ns).await.unwrap().len(), 1);
+
+    log.intent_ok.store(true, Ordering::SeqCst);
+    let made = gw.complete_multipart(&upload, Some("obj")).await.unwrap();
+    let held = gw.lookup_object_by_name(tenant, ns, "obj").await.unwrap();
+    assert_eq!(held, Some(made));
+    let ids: Vec<String> = log
+        .intents
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|i| format!("{:?}", i.append.delta.hashed_key))
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1], "both tries are the same object");
 }

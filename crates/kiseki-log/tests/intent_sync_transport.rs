@@ -244,6 +244,23 @@ fn gather_pending_preserves_appends_over_the_wire() {
     }
 }
 
+/// I-L7: an unsealed intent in a peer's store does not reach the leader's log
+/// by being asked for, any more than by being pushed. The peer that holds it
+/// counts as one that did not answer.
+#[test]
+fn an_unsealed_intent_is_not_gathered() {
+    let (node_b, addr_b) = spawn_node(2);
+    let mut unsealed = rich_intent(seq(1, 0, 2), None);
+    unsealed.append.delta.payload = b"patients/jane-doe".to_vec();
+    let b_store = node_b.intent_store(test_shard()).unwrap();
+    b_store.put(unsealed).unwrap();
+
+    let gatherer = TransportIntentGatherer::new(test_shard(), vec![(NodeId(2), addr_b)], None);
+    let gathered = make_runtime().block_on(gatherer.gather_pending());
+    let taken = gathered.map_or(0, |peers| peers.iter().map(|(_, i)| i.len()).sum::<usize>());
+    assert_eq!(taken, 0);
+}
+
 /// An unreachable peer (an addr with no listener) is omitted from the recovery
 /// gather — not an error, not a fabricated entry. The reachable peer answers.
 #[test]

@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1596,7 +1596,6 @@
+                     error = %e,
+                     "complete_multipart: put_intent_and_fan failed — write rejected",
+                 );
+-                self.undo_completion(upload_id, comp_id, replaced, name.zip(name_key.as_deref()));
+                 return Err(append_error("multipart intent quorum", &e));
+             }
+             tracing::debug!(

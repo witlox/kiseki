@@ -197,11 +197,15 @@ impl WireIntent {
     ///
     /// # Errors
     /// [`IntentError::Codec`] if `append_proto` is not a valid
-    /// [`ProtoChunkAppendReq`] or a field is malformed.
+    /// [`ProtoChunkAppendReq`], a field is malformed, or the payload is not
+    /// sealed (I-L7): whether a peer pushed the intent or was asked for it,
+    /// it goes no further.
     fn into_intent(self) -> Result<WriteIntent, IntentError> {
         let proto = ProtoChunkAppendReq::decode(self.append_proto.as_slice())
             .map_err(|e| IntentError::Codec(format!("WireIntent proto decode: {e}")))?;
         let append = proto_to_append_chunk_and_delta(proto).map_err(IntentError::Codec)?;
+        crate::grpc::require_sealed(&append.delta.payload)
+            .map_err(|e| IntentError::Codec(e.into()))?;
         Ok(WriteIntent {
             perspective_seq: PerspectiveSeq(self.seq),
             idempotency_key: self.idem,
@@ -316,14 +320,7 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                         // legitimate per-PUT condition.)
                         let mut intents = Vec::with_capacity(wires.len());
                         for w in wires {
-                            // I-L7: an unsealed payload is refused like one that
-                            // does not decode, and is never stored.
-                            let intent = w.into_intent().and_then(|i| {
-                                crate::grpc::require_sealed(&i.append.delta.payload)
-                                    .map_err(|e| IntentError::Codec(e.into()))?;
-                                Ok(i)
-                            });
-                            match intent {
+                            match w.into_intent() {
                                 Ok(i) => intents.push(i),
                                 Err(e) => {
                                     tracing::warn!(error = %e, tag = %tag, "IntentSync intent_put append decode failed");

@@ -16362,10 +16362,46 @@ that forges a header (D41). Mutants: `I-L7-log-takes-unsealed`,
   this machine): 100,000 names in 168 ms with every name opened, 54 ms for the
   rows alone.
 
-**I-L7: UNBUILT to WIRED (2026-12-23), subject to the adversary review.**
-`run-mutant.sh I-L7` fails all three scenarios. Obligations: 17 ENFORCED,
+**I-L7: UNBUILT to WIRED (2026-12-23).** `run-mutant.sh I-L7` fails. Obligations: 17 ENFORCED,
 17 WIRED, 11 UNBUILT. Not ENFORCED: no kernel decides whether a payload is
 sealed. The scenario run in CI is 51250016194.
+
+**Adversary reviews of I-L7 (2026-12-23): nothing Critical or High; WIRED
+stands.** Two reviewers, one on confidentiality and one on correctness.
+Fixed before merge:
+- An append refused for a missing key or a lost quorum reached the surfaces as a
+  final error. NFS CLOSE then dropped the file's data, REMOVE answered OK for a
+  file that was still there, and a multipart upload could not be completed any
+  more. `append_error` now keeps a refusal's kind on all four paths, and a
+  refused completion is taken back: the row goes, the name returns to the object
+  that held it, the upload is open again, and a retry with the same parts creates
+  the same object. Mutants `I-L7-append-refusal-untyped`,
+  `I-L7-refused-completion-stays`.
+- The leader took an unsealed intent when it asked a peer for it. The check moved
+  into the decoder, which push and pull share.
+- `complete_multipart` recorded the object's name in its tracing span.
+- `I-L7.patch` broke reading a name too, so two scenarios failed before their
+  scan. It now fails at the scan.
+- NFSv4 CLOSE answers `SERVERFAULT`, not `IO`, which RFC 8881 does not allow it.
+
+Owed from these reviews:
+- A name-key mismatch stops a shard's hydrator for good, for every tenant on it,
+  and is reported as a missing key. Reachable without a control plane when two
+  tenants create one bucket at the same time, because a later `NamespaceCreate`
+  replaces the owner. Default: the first owner stays, and the mismatch gets its
+  own skip reason and alarm.
+- `require_sealed` does not look at `inline_payloads`. Default: require the
+  chunk envelope form there.
+- One name row that does not open makes the whole listing answer "retry" for ever.
+- A failed synchronous overwrite, or a rename whose source is taken meanwhile,
+  loses the older binding of the target name on this node.
+- `pnfs_ds_server.rs` COMMIT answers `IO` for a missing key; READ there answers
+  DELAY.
+- NFS write buffers outlive a shred, and those of a client that never returns are
+  never freed: there is no lease expiry in `nfs4_server.rs`.
+- `TenantKeyCache` has neither a negative cache nor a single flight: with the
+  keyserver down every NFS request makes its own call.
+- The device scan counts a file it cannot open as clean.
 
 **Owed, found by these scenarios; the server of slice 2 does the same
 (2026-12-23).**

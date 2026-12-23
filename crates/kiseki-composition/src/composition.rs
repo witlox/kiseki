@@ -1368,6 +1368,19 @@ impl CompositionStore {
         chunk_plaintext_lens: Vec<u32>,
         size: u64,
     ) -> Result<CompositionId, CompositionError> {
+        let id = CompositionId(uuid::Uuid::new_v4());
+        self.create_as(id, namespace_id, chunks, chunk_plaintext_lens, size)
+    }
+
+    /// [`Self::create_with_lens`] under a chosen id.
+    fn create_as(
+        &self,
+        id: CompositionId,
+        namespace_id: NamespaceId,
+        chunks: Vec<ChunkRef>,
+        chunk_plaintext_lens: Vec<u32>,
+        size: u64,
+    ) -> Result<CompositionId, CompositionError> {
         if chunk_plaintext_lens.len() != chunks.len() {
             return Err(CompositionError::InvalidArgument(format!(
                 "chunk_plaintext_lens length {} != chunks length {}",
@@ -1386,7 +1399,6 @@ impl CompositionStore {
             (ns.tenant_id, ns.shard_id)
         };
 
-        let id = CompositionId(uuid::Uuid::new_v4());
         let has_inline_data = chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD;
         let comp = Composition {
             id,
@@ -2061,6 +2073,29 @@ impl CompositionStore {
         self.multiparts.lock().get(upload_id).map(|(_, ns)| *ns)
     }
 
+    /// Take back [`CompositionOps::finalize_multipart`] after the log refused
+    /// the object: its row and name binding go, and the upload is open again
+    /// for a retry or an abort. No delete marker, even in a versioned
+    /// namespace: the object never existed.
+    ///
+    /// # Errors
+    /// On backend failure; the upload then stays finalized.
+    pub fn undo_finalize(
+        &self,
+        upload_id: &str,
+        id: CompositionId,
+    ) -> Result<(), CompositionError> {
+        {
+            let _g = self.id_locks[id_shard(id)].lock();
+            self.storage.remove(id)?;
+            self.read_cache.lock().pop(&id);
+        }
+        if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+            upload.reopen();
+        }
+        Ok(())
+    }
+
     /// Drop a finalized upload once its completion has gone through
     /// (#374 item 1: the multipart map was never pruned). An upload in
     /// any other state is left alone.
@@ -2412,7 +2447,7 @@ impl CompositionOps for CompositionStore {
         // Drop the multipart-state lock before calling self.create_with_lens
         // (which takes the storage lock) to keep the critical sections
         // disjoint.
-        let (chunks, chunk_plaintext_lens, size, ns_id) = {
+        let (id, chunks, chunk_plaintext_lens, size, ns_id) = {
             let mut multiparts = self.multiparts.lock();
             let (upload, ns_id) = multiparts
                 .get_mut(upload_id)
@@ -2440,7 +2475,10 @@ impl CompositionOps for CompositionStore {
                 .map(|p| u32::try_from(p.size).unwrap_or(u32::MAX))
                 .collect();
             let size = upload.total_size();
-            (chunks, lens, size, *ns_id)
+            let id = *upload
+                .object
+                .get_or_insert_with(|| CompositionId(uuid::Uuid::new_v4()));
+            (id, chunks, lens, size, *ns_id)
         };
 
         // Create the composition now that it's visible (I-L5). The upload
@@ -2448,7 +2486,7 @@ impl CompositionOps for CompositionStore {
         // cannot race the create; if the create fails it reopens (#374
         // item 1). On success it stays until the caller, which still
         // reads its parts, retires it (`retire_multipart`).
-        let created = self.create_with_lens(ns_id, chunks, chunk_plaintext_lens, size);
+        let created = self.create_as(id, ns_id, chunks, chunk_plaintext_lens, size);
         if created.is_err() {
             if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
                 upload.reopen();
