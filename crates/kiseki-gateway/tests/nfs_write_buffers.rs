@@ -29,6 +29,7 @@ use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
 use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
 use kiseki_gateway::nfs_ops::{CreateHow, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
+use kiseki_gateway::ops::GatewayOps as _;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::MemShardStore;
@@ -211,11 +212,15 @@ impl Client<'_> {
 
     /// Open `name` and create it if need be. The status, and the handle.
     async fn create(&self, name: &str, how: Create) -> (u32, Option<Fh>) {
+        let root = self.ctx().handles.root_handle(NS, TENANT);
+        self.create_in(&root, name, how).await
+    }
+
+    async fn create_in(&self, dir: &Fh, name: &str, how: Create) -> (u32, Option<Fh>) {
         match self {
             Client::V3(ctx) => {
-                let root = ctx.handles.root_handle(NS, TENANT);
                 let body = args(|w| {
-                    w.write_opaque(&root);
+                    w.write_opaque(dir);
                     w.write_string(name);
                     w.write_u32(u32::from(matches!(how, Create::Guarded)));
                     (0..3).for_each(|_| w.write_bool(false)); // mode, uid, gid
@@ -258,11 +263,12 @@ impl Client<'_> {
                     w.write_u32(0); // CLAIM_NULL
                     w.write_string(name);
                 });
-                let ops = [(24, Vec::new()), (18, open), (10, Vec::new())];
+                let dir = args(|w| w.write_opaque(dir));
+                let ops = [(22, dir), (18, open), (10, Vec::new())];
                 let reply = Self::v4(ctx, s, &ops).await;
                 let status = u32::from_be_bytes(reply[..4].try_into().unwrap());
                 if status == OK {
-                    // After the COMPOUND header and PUTROOTFH: OPEN and its
+                    // After the COMPOUND header and PUTFH: OPEN and its
                     // status, stateid, change_info4, rflags, attrset.
                     let size_set = matches!(how, Create::Unchecked(Some(_)));
                     let set: &[u8] = if size_set {
@@ -891,6 +897,450 @@ async fn a_directory_or_a_symlink_is_not_opened_as_a_file() {
             assert_eq!(v3.create(name, Create::Unchecked(size)).await.0, EXIST);
             assert_eq!(v4.create(name, Create::Unchecked(size)).await.0, status4);
         }
+    }
+}
+
+/// Names in directories, over both protocol versions.
+mod directories {
+    use super::*;
+
+    const NOENT: u32 = 2;
+    const XDEV: u32 = 18;
+    const NOTDIR: u32 = 20;
+    const INVAL: u32 = 22;
+    const NAMETOOLONG: u32 = 63;
+    const NOTEMPTY: u32 = 66;
+    const STALE: u32 = 70;
+
+    impl Client<'_> {
+        fn root(&self) -> Fh {
+            self.ctx().handles.root_handle(NS, TENANT)
+        }
+
+        /// An op on `name` in `dir`; `then` is what follows the name.
+        async fn named(
+            &self,
+            [v3, v4]: [u32; 2],
+            dir: &Fh,
+            name: &str,
+            before: &[u32],
+            then: &[u32],
+        ) -> (u32, Vec<u8>) {
+            let words = |w: &mut XdrWriter, words: &[u32]| {
+                for word in words {
+                    w.write_u32(*word);
+                }
+            };
+            let reply = match self {
+                Client::V3(ctx) => {
+                    let body = args(|w| {
+                        w.write_opaque(dir);
+                        w.write_string(name);
+                        words(w, then);
+                    });
+                    Self::v3(ctx, v3, body).await
+                }
+                Client::V4(ctx, s) => {
+                    let op = args(|w| {
+                        words(w, before);
+                        w.write_string(name);
+                        // createattrs: none
+                        words(w, &then[..then.len().min(2)]);
+                    });
+                    let ops = [(22, args(|w| w.write_opaque(dir))), (v4, op), (10, vec![])];
+                    Self::v4(ctx, s, &ops).await
+                }
+            };
+            (XdrReader::new(&reply).read_u32().unwrap(), reply)
+        }
+
+        /// The handle in the reply to a CREATE, a MKDIR or a LOOKUP.
+        fn handle(&self, reply: &[u8]) -> Fh {
+            let at = match self {
+                // LOOKUP has no "handle follows".
+                Client::V3(_) if reply[4..8] == [0, 0, 0, 32] => 8,
+                Client::V3(_) => 12,
+                Client::V4(..) => reply.len() - 32,
+            };
+            reply[at..at + 32].try_into().unwrap()
+        }
+
+        async fn mkdir(&self, dir: &Fh, name: &str) -> Result<Fh, u32> {
+            let (status, reply) = self.named([9, 6], dir, name, &[2], &[0; 6]).await;
+            (status == OK).then(|| self.handle(&reply)).ok_or(status)
+        }
+
+        async fn lookup(&self, dir: &Fh, name: &str) -> Result<Fh, u32> {
+            let (status, reply) = self.named([3, 15], dir, name, &[], &[]).await;
+            (status == OK).then(|| self.handle(&reply)).ok_or(status)
+        }
+
+        /// Store a file.
+        async fn file(&self, dir: &Fh, name: &str, data: &[u8]) -> Result<Fh, u32> {
+            let (status, file) = self.create_in(dir, name, Create::Unchecked(None)).await;
+            let file = file.ok_or(status)?;
+            self.store(&file, 0, data).await;
+            Ok(file)
+        }
+
+        async fn symlink(&self, dir: &Fh, name: &str, target: &str) -> u32 {
+            match self {
+                Client::V3(ctx) => {
+                    let body = args(|w| {
+                        w.write_opaque(dir);
+                        w.write_string(name);
+                        w.write_opaque_fixed(&[0; 24]); // attributes: none
+                        w.write_string(target);
+                    });
+                    let reply = Self::v3(ctx, 10, body).await;
+                    XdrReader::new(&reply).read_u32().unwrap()
+                }
+                Client::V4(ctx, s) => {
+                    let op = args(|w| {
+                        w.write_u32(5); // NF4LNK
+                        w.write_string(target);
+                        w.write_string(name);
+                        w.write_opaque_fixed(&[0; 8]);
+                    });
+                    let reply = Self::on(ctx, s, dir, 6, op).await;
+                    XdrReader::new(&reply).read_u32().unwrap()
+                }
+            }
+        }
+
+        async fn remove(&self, dir: &Fh, name: &str) -> u32 {
+            self.gone([12, 28], dir, name).await
+        }
+
+        async fn rmdir(&self, dir: &Fh, name: &str) -> u32 {
+            self.gone([13, 28], dir, name).await
+        }
+
+        async fn gone(&self, code: [u32; 2], dir: &Fh, name: &str) -> u32 {
+            self.named(code, dir, name, &[], &[]).await.0
+        }
+
+        async fn rename(&self, from: (&Fh, &str), to: (&Fh, &str)) -> u32 {
+            let reply = match self {
+                Client::V3(ctx) => {
+                    let body = args(|w| {
+                        for (dir, name) in [from, to] {
+                            w.write_opaque(dir);
+                            w.write_string(name);
+                        }
+                    });
+                    Self::v3(ctx, 14, body).await
+                }
+                Client::V4(ctx, s) => {
+                    let put = |fh: &Fh| (22, args(|w| w.write_opaque(fh)));
+                    let names = args(|w| {
+                        w.write_string(from.1);
+                        w.write_string(to.1);
+                    });
+                    let ops = [put(from.0), (32, vec![]), put(to.0), (29, names)];
+                    Self::v4(ctx, s, &ops).await
+                }
+            };
+            XdrReader::new(&reply).read_u32().unwrap()
+        }
+
+        /// What a file has, by its name; the status if it cannot be found.
+        async fn at(&self, dir: &Fh, name: &str) -> Result<String, u32> {
+            let file = self.lookup(dir, name).await?;
+            let data = self.ctx().read(&file, 0, 64).await.unwrap().data;
+            Ok(String::from_utf8(data).unwrap())
+        }
+
+        async fn list(&self, dir: &Fh) -> Vec<String> {
+            let entries = self.ctx().readdir(dir).await.unwrap();
+            let mut names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// `a/x`, `b/x` and `x` are three files, and each is where it was put.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_of_one_name_in_two_directories_are_two_files() {
+        for v in [0, 1] {
+            let ctx = node(&gateway());
+            let c = &Client::both(&ctx)[v];
+            let root = c.root();
+            let a = c.mkdir(&root, "a").await.unwrap();
+            let b = c.mkdir(&root, "b").await.unwrap();
+            let deep = c.mkdir(&a, "b").await.unwrap();
+            let all = [(&root, "root"), (&a, "a"), (&b, "b"), (&deep, "a/b")];
+            for (dir, data) in all {
+                c.file(dir, "x", data.as_bytes()).await.unwrap();
+            }
+            for (dir, data) in all {
+                assert_eq!(c.at(dir, "x").await.unwrap(), data);
+            }
+            // Version 4 opens what is there with OPEN, too.
+            if let Client::V4(ctx, s) = c {
+                for (dir, data) in all {
+                    let open = args(|w| {
+                        for word in [0, 1, 0, 0, 1] {
+                            w.write_u32(word);
+                        }
+                        w.write_opaque(b"owner");
+                        w.write_u32(0); // OPEN4_NOCREATE
+                        w.write_u32(0); // CLAIM_NULL
+                        w.write_string("x");
+                    });
+                    let dir = args(|w| w.write_opaque(dir));
+                    let reply = Client::v4(ctx, s, &[(22, dir), (18, open), (10, vec![])]).await;
+                    let file = c.handle(&reply);
+                    assert_eq!(ctx.read(&file, 0, 64).await.unwrap().data, data.as_bytes());
+                }
+            }
+            for dir in [&a, &b] {
+                assert_eq!(c.symlink(dir, "link", "x").await, OK);
+                assert_eq!(c.remove(dir, "link").await, OK);
+            }
+            assert_eq!(c.list(&root).await, ["a", "b", "x"]);
+            assert_eq!(c.list(&a).await, ["b", "x"]);
+            assert_eq!(c.list(&deep).await, ["x"]);
+
+            assert_eq!(c.remove(&a, "x").await, OK);
+            assert_eq!(c.at(&a, "x").await, Err(NOENT));
+            assert_eq!(c.rename((&b, "x"), (&a, "y")).await, OK);
+            assert_eq!(c.at(&a, "y").await.unwrap(), "b");
+            assert_eq!(c.at(&b, "x").await, Err(NOENT));
+            assert_eq!(c.at(&root, "x").await.unwrap(), "root");
+            assert_eq!(c.at(&deep, "x").await.unwrap(), "a/b");
+        }
+    }
+
+    /// A client lists the directory it asks for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_lists_the_directory_it_names() {
+        let ctx = node(&gateway());
+        let clients = Client::both(&ctx);
+        let root = clients[0].root();
+        let dir = clients[0].mkdir(&root, "directory").await.unwrap();
+        clients[0].file(&dir, "inside", b"data").await.unwrap();
+        clients[0].file(&root, "outside", b"data").await.unwrap();
+        let has =
+            |reply: &[u8], name: &str| reply.windows(name.len()).any(|w| w == name.as_bytes());
+        for (dir, inside) in [(&root, false), (&dir, true)] {
+            // READDIR and READDIRPLUS, from the start.
+            let v3 = |more: &'static [u32]| {
+                args(|w| {
+                    w.write_opaque(dir);
+                    for word in more {
+                        w.write_u32(*word);
+                    }
+                })
+            };
+            let v4 = args(|w| {
+                for word in [0, 0, 0, 0, 4096, 4096, 0] {
+                    w.write_u32(word);
+                }
+            });
+            let Client::V4(ctx, session) = &clients[1] else {
+                unreachable!()
+            };
+            let ops = [(22, args(|w| w.write_opaque(dir))), (26, v4)];
+            let replies = [
+                Client::v3(ctx, 16, v3(&[0, 0, 0, 0, 4096])).await,
+                Client::v3(ctx, 17, v3(&[0, 0, 0, 0, 4096, 4096])).await,
+                Client::v4(ctx, session, &ops).await,
+            ];
+            for (i, reply) in replies.iter().enumerate() {
+                assert_eq!(has(reply, "inside"), inside, "{i}");
+                assert_eq!(has(reply, "outside"), !inside, "{i}");
+            }
+        }
+    }
+
+    /// Whichever comes first, a file is never in a directory that is gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_is_not_made_in_a_directory_that_goes() {
+        let ctx = node(&gateway());
+        let [v3, _] = Client::both(&ctx);
+        let root = v3.root();
+        let (mut made, mut gone) = (0, 0);
+        for i in 0..200 {
+            let name = format!("d{i}");
+            let dir = v3.mkdir(&root, &name).await.unwrap();
+            let (file, removed) = tokio::join!(
+                async {
+                    if i % 2 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    v3.file(&dir, "x", b"data").await
+                },
+                v3.rmdir(&root, &name),
+            );
+            match (file, removed) {
+                (Ok(_), NOTEMPTY) => {
+                    made += 1;
+                    assert_eq!(v3.at(&dir, "x").await.unwrap(), "data");
+                }
+                (Err(STALE), OK) => gone += 1,
+                (file, removed) => panic!("{} and {removed}", file.is_ok()),
+            }
+        }
+        assert_eq!(made + gone, 200);
+    }
+
+    /// A name in the log is the whole path, as an S3 key is. Another node
+    /// finds the file once it has the directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_in_a_directory_has_its_path_as_its_key() {
+        let gw = gateway();
+        let ctx = node(&gw);
+        let [v3, _] = Client::both(&ctx);
+        let dir = v3.mkdir(&v3.root(), "a").await.unwrap();
+        v3.file(&dir, "x", b"data").await.unwrap();
+        let named = gw.lookup_object_by_name(TENANT, NS, "a/x").await.unwrap();
+        assert!(named.is_some());
+        let there = node(&gw);
+        let [v3, _] = Client::both(&there);
+        assert_eq!(v3.list(&v3.root()).await, [""; 0]);
+        let dir = v3.mkdir(&v3.root(), "a").await.unwrap();
+        assert_eq!(v3.at(&dir, "x").await.unwrap(), "data");
+    }
+
+    /// Nothing is removed, replaced or moved along with a directory unseen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_directory_with_something_in_it_stays() {
+        for v in [0, 1] {
+            let ctx = node(&gateway());
+            let c = &Client::both(&ctx)[v];
+            let root = c.root();
+            let full = c.mkdir(&root, "full").await.unwrap();
+            c.file(&full, "x", b"data").await.unwrap();
+            let empty = c.mkdir(&root, "empty").await.unwrap();
+            c.file(&root, "file", b"file").await.unwrap();
+
+            assert_eq!(c.rmdir(&root, "full").await, NOTEMPTY);
+            assert_eq!(c.remove(&root, "full").await, NOTEMPTY);
+            // `mv` copies on this one.
+            assert_eq!(c.rename((&root, "full"), (&root, "new")).await, XDEV);
+            assert_eq!(c.rename((&root, "empty"), (&root, "full")).await, NOTEMPTY);
+            assert_eq!(c.rename((&root, "empty"), (&empty, "in")).await, INVAL);
+            for name in ["full", "file"] {
+                assert_eq!(c.mkdir(&root, name).await, Err(EXIST));
+            }
+            assert_eq!(c.rmdir(&root, "nothing").await, NOENT);
+            if v == 0 {
+                assert_eq!(c.rmdir(&root, "file").await, NOTDIR);
+            }
+            assert_eq!(c.at(&full, "x").await.unwrap(), "data");
+            assert_eq!(c.at(&root, "file").await.unwrap(), "file");
+
+            // Without data in it, too: such a file is in this node's index.
+            let made = c.named([8, 6], &empty, "new", &[1], &[0; 7]).await.0;
+            assert_eq!((made, c.rmdir(&root, "empty").await), (OK, NOTEMPTY));
+            assert_eq!(c.remove(&empty, "new").await, OK);
+            assert_eq!(c.rmdir(&root, "empty").await, OK);
+        }
+    }
+
+    /// A handle leads to its directory, under whatever name it has now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_directory_handle_follows_its_directory() {
+        for v in [0, 1] {
+            let ctx = node(&gateway());
+            let c = &Client::both(&ctx)[v];
+            let root = c.root();
+            let dir = c.mkdir(&root, "old").await.unwrap();
+            assert_eq!(c.rename((&root, "old"), (&root, "new")).await, OK);
+            let other = c.mkdir(&root, "old").await.unwrap();
+            assert_ne!(dir, other);
+            c.file(&dir, "x", b"moved").await.unwrap();
+            assert_eq!(c.list(&other).await, [""; 0]);
+            let new = c.lookup(&root, "new").await.unwrap();
+            assert_eq!(c.at(&new, "x").await.unwrap(), "moved");
+
+            assert_eq!(c.rmdir(&root, "old").await, OK);
+            assert_eq!(c.file(&other, "x", b"").await, Err(STALE));
+            assert_eq!(c.mkdir(&other, "d").await, Err(STALE));
+            assert_eq!(c.lookup(&other, "x").await, Err(STALE));
+            assert!(ctx.getattr(&other).await.is_err());
+            if let Client::V4(ctx, s) = c {
+                // As chmod: no size, stateid and attributes all zero.
+                let mode = args(|w| w.write_opaque_fixed(&[0; 24]));
+                let reply = Client::on(ctx, s, &other, 34, mode).await;
+                assert_eq!(XdrReader::new(&reply).read_u32().unwrap(), STALE);
+            }
+        }
+    }
+
+    /// What cannot be a name, and what is no directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_is_one_component_in_a_directory() {
+        for v in [0, 1] {
+            let ctx = node(&gateway());
+            let c = &Client::both(&ctx)[v];
+            let root = c.root();
+            for name in ["", ".", "..", "a/b"] {
+                assert_eq!(c.mkdir(&root, name).await, Err(INVAL), "{name:?}");
+            }
+            let long = "n".repeat(256);
+            assert_eq!(c.mkdir(&root, &long).await, Err(NAMETOOLONG));
+            c.mkdir(&root, &long[1..]).await.unwrap();
+            let file = c.file(&root, "file", b"data").await.unwrap();
+            assert_eq!(c.file(&file, "x", b"").await, Err(NOTDIR));
+            // Clients that never look `default` up name files from here.
+            let pseudo = ctx.handles.pseudo_root_handle();
+            assert_eq!(c.at(&pseudo, "file").await.unwrap(), "data");
+        }
+    }
+
+    /// An S3 key can have parts that are no names. A client would refuse the
+    /// whole listing for one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_has_only_what_can_be_opened() {
+        let gw = gateway();
+        let ctx = node(&gw);
+        for key in ["ok", "a/b", "/x", "..", "dir/"] {
+            ctx.write_named(key, b"data".to_vec()).await.unwrap();
+        }
+        let [v3, _] = Client::both(&ctx);
+        assert_eq!(v3.list(&v3.root()).await, ["ok"]);
+        let there = node(&gw);
+        let [v3, _] = Client::both(&there);
+        assert_eq!(v3.list(&v3.root()).await, ["ok"]);
+    }
+
+    /// What was just moved into a directory keeps it, also while this node's
+    /// store has not applied the rename.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_directory_stays_for_a_file_that_was_just_moved_in() {
+        let ctx = node(&gateway());
+        ctx.mkdir("d").await.unwrap();
+        ctx.write_named("x", b"data".to_vec()).await.unwrap();
+        ctx.posix_read_floor().await.unwrap();
+        ctx.rename_file("x", "d/x").await.unwrap();
+        let refused = ctx.rename_file("d", "e").await;
+        assert!(matches!(refused, Err(GatewayError::CrossShardRename)));
+        ctx.rename_file("d/x", "d/y").await.unwrap();
+        let refused = ctx.rmdir("d").await;
+        assert!(matches!(refused, Err(GatewayError::DirectoryNotEmpty)));
+    }
+
+    /// OPEN of the current handle cannot create: it gives no name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_without_a_name_is_not_created() {
+        let ctx = node(&gateway());
+        let [c, v4] = Client::both(&ctx);
+        let Client::V4(_, session) = &v4 else {
+            unreachable!()
+        };
+        let open = args(|w| {
+            for word in [0, 3, 0, 0, 1] {
+                w.write_u32(word);
+            }
+            w.write_opaque(b"owner");
+            w.write_opaque_fixed(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            w.write_u32(4); // CLAIM_FH
+        });
+        let reply = Client::on(&ctx, session, &c.root(), 18, open).await;
+        assert_eq!(XdrReader::new(&reply).read_u32().unwrap(), INVAL);
+        assert_eq!(ctx.dir_index.count(NS), 0);
     }
 }
 

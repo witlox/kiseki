@@ -667,7 +667,12 @@ async fn then_subsequent_lookup_noent(w: &mut KisekiWorld, name: String) {
 
 #[then(regex = r#"^READDIR returns entries including "([^"]*)" and "([^"]*)"$"#)]
 async fn then_readdir_includes(w: &mut KisekiWorld, a: String, b: String) {
-    let entries = w.legacy.nfs_ctx.readdir().await.expect("answered");
+    let entries = w
+        .legacy
+        .nfs_ctx
+        .readdir(&w.legacy.nfs_ctx.handles.pseudo_root_handle())
+        .await
+        .expect("answered");
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert!(
         names.contains(&a.as_str()),

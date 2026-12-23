@@ -1,8 +1,8 @@
 //! NFS directory index — maps filenames to composition IDs within a namespace.
 //!
 //! Provides the lookup layer needed for NFS LOOKUP, READDIR, and CREATE
-//! operations. Each namespace has its own directory tree (flat for MVP,
-//! hierarchical later).
+//! operations. A name is the path from the namespace root, `a/x`, as an S3
+//! key is.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use kiseki_common::locks::LockOrDie;
 /// A directory entry mapping a name to a file handle and composition.
 #[derive(Clone, Debug)]
 pub struct DirEntry {
-    /// Human-readable filename.
+    /// The path from the namespace root.
     pub name: String,
     /// NFS file handle (32 bytes).
     pub file_handle: FileHandle,
@@ -34,23 +34,38 @@ pub struct DirEntry {
 type FileId = u64;
 
 /// One lock per name in use. Whoever changes what a name leads to holds it
-/// from before the log until `dir_index` follows, so on this node the two
-/// change in the same order.
+/// alone from before the log until `dir_index` follows, so on this node the
+/// two change in the same order. It shares the lock of the directory, which is
+/// then neither removed nor renamed meanwhile.
 #[derive(Default)]
 pub(crate) struct NameLocks {
-    held: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    held: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
 }
 
 /// A locked name; dropping it unlocks.
-pub(crate) struct NameGuard<'a> {
+struct NameGuard<'a> {
     locks: &'a NameLocks,
     name: String,
-    lock: Option<Arc<tokio::sync::Mutex<()>>>,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    lock: Option<Arc<tokio::sync::RwLock<()>>>,
+    guard: Option<Held>,
+}
+
+#[allow(dead_code)] // held, not read
+enum Held {
+    Alone(tokio::sync::OwnedRwLockWriteGuard<()>),
+    Shared(tokio::sync::OwnedRwLockReadGuard<()>),
+}
+
+/// Locked names and their directories.
+pub(crate) struct NamesLocked<'a>(#[allow(dead_code)] Vec<NameGuard<'a>>);
+
+/// The directory a path is in; `None` for the namespace root.
+pub(crate) fn parent_of(path: &str) -> Option<&str> {
+    path.rsplit_once('/').map(|(dir, _)| dir)
 }
 
 impl NameLocks {
-    pub(crate) async fn lock(&self, name: &str) -> NameGuard<'_> {
+    async fn one(&self, name: &str, alone: bool) -> NameGuard<'_> {
         let lock = {
             let mut held = self.held.lock().lock_or_die("nfs_dir.names");
             Arc::clone(held.entry(name.to_owned()).or_default())
@@ -62,8 +77,30 @@ impl NameLocks {
             lock: Some(Arc::clone(&lock)),
             guard: None,
         };
-        guard.guard = Some(lock.lock_owned().await);
+        guard.guard = Some(if alone {
+            Held::Alone(lock.write_owned().await)
+        } else {
+            Held::Shared(lock.read_owned().await)
+        });
         guard
+    }
+
+    /// Lock names. Everybody takes them in the same order.
+    async fn all(&self, names: &[&str]) -> NamesLocked<'_> {
+        let mut wanted = std::collections::BTreeMap::new();
+        for dir in names.iter().filter_map(|name| parent_of(name)) {
+            wanted.insert(dir, false);
+        }
+        wanted.extend(names.iter().map(|name| (*name, true)));
+        let mut locked = Vec::with_capacity(wanted.len());
+        for (name, alone) in wanted {
+            locked.push(self.one(name, alone).await);
+        }
+        NamesLocked(locked)
+    }
+
+    pub(crate) async fn lock(&self, name: &str) -> NamesLocked<'_> {
+        self.all(&[name]).await
     }
 
     /// Lock the name that `name_now` gives, which may change while this waits.
@@ -71,7 +108,7 @@ impl NameLocks {
     pub(crate) async fn lock_current(
         &self,
         name_now: impl Fn() -> Option<String>,
-    ) -> Option<(String, NameGuard<'_>)> {
+    ) -> Option<(String, NamesLocked<'_>)> {
         loop {
             let name = name_now()?;
             let guard = self.lock(&name).await;
@@ -81,13 +118,9 @@ impl NameLocks {
         }
     }
 
-    /// Lock two names, always in the same order.
-    pub(crate) async fn lock_both(&self, a: &str, b: &str) -> [Option<NameGuard<'_>>; 2] {
-        let first = self.lock(a.min(b)).await;
-        if a == b {
-            return [Some(first), None];
-        }
-        [Some(first), Some(self.lock(a.max(b)).await)]
+    /// Lock two names.
+    pub(crate) async fn lock_both(&self, a: &str, b: &str) -> NamesLocked<'_> {
+        self.all(&[a, b]).await
     }
 }
 
@@ -490,7 +523,25 @@ mod tests {
         drop(both);
         waiter.await.unwrap();
         assert_eq!(*order.lock().unwrap(), ["first", "second"]);
-        assert!(locks.lock_both("a", "a").await[1].is_none());
+        assert_eq!(locks.lock_both("a", "a").await.0.len(), 1);
+        assert_eq!(locks.held.lock().unwrap().len(), 0);
+    }
+
+    /// Files are made in a directory side by side, but not while it goes.
+    #[tokio::test]
+    async fn a_directory_is_locked_while_a_name_in_it_is() {
+        let locks = NameLocks::default();
+        let soon = std::time::Duration::from_millis(20);
+        let file = locks.lock("d/x").await;
+        let sibling = tokio::time::timeout(soon, locks.lock("d/y")).await;
+        assert!(sibling.is_ok());
+        drop(sibling);
+        for (from, to) in [("d", "d"), ("d", "e"), ("e", "d")] {
+            let moved = tokio::time::timeout(soon, locks.lock_both(from, to));
+            assert!(moved.await.is_err(), "{from} {to}");
+        }
+        drop(file);
+        locks.lock("d").await;
         assert_eq!(locks.held.lock().unwrap().len(), 0);
     }
 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_dir.rs b/crates/kiseki-gateway/src/nfs_dir.rs
+--- a/crates/kiseki-gateway/src/nfs_dir.rs
++++ b/crates/kiseki-gateway/src/nfs_dir.rs
+@@ -89,7 +89,7 @@
+     async fn all(&self, names: &[&str]) -> NamesLocked<'_> {
+         let mut wanted = std::collections::BTreeMap::new();
+         for dir in names.iter().filter_map(|name| parent_of(name)) {
+-            wanted.insert(dir, false);
++            let _ = dir; // MUTANT
+         }
+         wanted.extend(names.iter().map(|name| (*name, true)));
+         let mut locked = Vec::with_capacity(wanted.len());

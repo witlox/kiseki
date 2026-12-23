@@ -824,7 +824,7 @@ async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
             got => panic!("LOOKUP {name} answered without a confirmation: {got:?}"),
         }
     }
-    match ctx.readdir().await {
+    match ctx.readdir(&ctx.handles.pseudo_root_handle()).await {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         got => panic!(
             "READDIR answered without a confirmation: {:?}",
@@ -836,7 +836,13 @@ async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
     assert_eq!(reply(2).await[0], 0, "SETATTR once confirmed");
     let (_, attrs) = ctx.lookup_by_name("obj").await.unwrap().expect("found");
     assert_eq!(attrs.size, 64);
-    assert_eq!(ctx.readdir().await.unwrap().len(), 1);
+    assert_eq!(
+        ctx.readdir(&ctx.handles.pseudo_root_handle())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(ctx.lookup_by_name("nosuchfile").await.unwrap().is_none());
 }
 
@@ -1734,7 +1740,13 @@ async fn a_slow_write_delays_no_listing_and_no_getattr() {
     }
     let reads = async {
         let size = nfs.getattr(&fh).await.unwrap().size;
-        (size, nfs.readdir().await.unwrap().len())
+        (
+            size,
+            nfs.readdir(&nfs.handles.pseudo_root_handle())
+                .await
+                .unwrap()
+                .len(),
+        )
     };
     let quick = std::time::Duration::from_millis(500);
     let (size, listed) = tokio::time::timeout(quick, reads).await.expect("no wait");
@@ -1989,7 +2001,7 @@ mod nfs_names {
         apply_rename(&log, &gw).await;
 
         assert_eq!(size(&a, "old").await, None);
-        let mut names: Vec<_> = a.readdir().await.unwrap();
+        let mut names: Vec<_> = a.readdir(&a.handles.pseudo_root_handle()).await.unwrap();
         names.sort_by(|x, y| x.name.cmp(&y.name));
         let names: Vec<_> = names.into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["new", "other"]);

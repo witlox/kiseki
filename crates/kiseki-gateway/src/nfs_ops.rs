@@ -11,7 +11,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use crate::error::GatewayError;
 use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, NfsWriteResponse};
 use crate::nfs4_server::SessionManager;
-use crate::nfs_dir::DirectoryIndex;
+use crate::nfs_dir::{parent_of, DirectoryIndex};
 use crate::nfs_lock::LockManager;
 use crate::ops::GatewayOps;
 use kiseki_common::locks::LockOrDie;
@@ -422,6 +422,7 @@ impl<G: GatewayOps> NfsContext<G> {
         // to NFS3ERR_IO — kernel ext4 dentry cache marked the new
         // entry as `??????????` and `mkdir(1)` returned non-zero.
         if self.handles.is_directory(fh) {
+            self.directory(fh)?;
             return Ok(NfsAttrs {
                 file_type: FileType::Directory,
                 size: 4096,
@@ -961,7 +962,7 @@ impl<G: GatewayOps> NfsContext<G> {
     async fn lock_file(
         &self,
         fh: &FileHandle,
-    ) -> (Option<String>, Option<crate::nfs_dir::NameGuard<'_>>) {
+    ) -> (Option<String>, Option<crate::nfs_dir::NamesLocked<'_>>) {
         if let Some((name, guard)) = self.lock_name_of(fh).await {
             return (Some(name), Some(guard));
         }
@@ -974,7 +975,7 @@ impl<G: GatewayOps> NfsContext<G> {
     pub(crate) async fn lock_name_of(
         &self,
         fh: &FileHandle,
-    ) -> Option<(String, crate::nfs_dir::NameGuard<'_>)> {
+    ) -> Option<(String, crate::nfs_dir::NamesLocked<'_>)> {
         let name_now = || self.dir_index.name_for(self.namespace_id, fh);
         self.names.lock_current(name_now).await
     }
@@ -1068,9 +1069,11 @@ impl<G: GatewayOps> NfsContext<G> {
     /// one, or if it is no file.
     pub async fn open_or_create(
         &self,
-        name: &str,
+        name: impl Into<Place> + Send,
         how: CreateHow,
     ) -> Result<FileHandle, GatewayError> {
+        let at = name.into();
+        let name = &*at;
         let exists = || GatewayError::AlreadyExists(name.to_owned());
         let size = match how {
             CreateHow::Unchecked { size } => size,
@@ -1078,6 +1081,7 @@ impl<G: GatewayOps> NfsContext<G> {
         };
         let (fh, new) = {
             let _name = self.names.lock(name).await;
+            self.check_parent(&at)?;
             match (self.lookup_locked(name).await?, how) {
                 (None, _) => {
                     let (fh, _) = self.create_locked(name, how);
@@ -1407,7 +1411,9 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// [`GatewayError::ServiceUnavailable`] when this node cannot answer
     /// yet; a listing without the replicated names would be a wrong one.
-    pub async fn readdir(&self) -> Result<Vec<ReadDirEntry>, GatewayError> {
+    pub async fn readdir(&self, dir: &[u8]) -> Result<Vec<ReadDirEntry>, GatewayError> {
+        let dir = FileHandle::try_from(dir).map_err(|_| gone())?;
+        let dir = self.directory(&dir)?;
         let mut entries: Vec<ReadDirEntry> = Vec::new();
 
         // NFS-CREATE'd files (named via dir_index). Their backing
@@ -1427,11 +1433,13 @@ impl<G: GatewayOps> NfsContext<G> {
                 stored_here.insert(dir_entry.composition_id, fileid);
                 continue;
             }
-            seen_names.insert(dir_entry.name.clone());
-            entries.push(ReadDirEntry {
-                fileid,
-                name: dir_entry.name,
-            });
+            if let Some(name) = name_in(&dir, &dir_entry.name) {
+                entries.push(ReadDirEntry {
+                    fileid,
+                    name: name.to_owned(),
+                });
+            }
+            seen_names.insert(dir_entry.name);
         }
 
         // #127: replicated named entries — files created on OTHER nodes
@@ -1449,12 +1457,14 @@ impl<G: GatewayOps> NfsContext<G> {
                     continue;
                 }
                 named_comp_ids.insert(comp_id);
-                seen_names.insert(name.clone());
+                let Some(name) = name_in(&dir, &name) else {
+                    continue;
+                };
                 let own =
                     u64::from_le_bytes(comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8]));
                 entries.push(ReadDirEntry {
                     fileid: stored_here.get(&comp_id).copied().unwrap_or(own),
-                    name,
+                    name: name.to_owned(),
                 });
             }
         }
@@ -1463,6 +1473,9 @@ impl<G: GatewayOps> NfsContext<G> {
         // namespace (S3-PUT'd objects have no dir_index entry but
         // are visible to NFS as files named by their UUID). Skip
         // any composition that's already surfaced via a named entry.
+        if !dir.is_empty() {
+            return Ok(entries);
+        }
         if let Some(comps) = answered(self.gateway.list(self.tenant_id, self.namespace_id).await)? {
             for (comp_id, _size) in comps {
                 if named_comp_ids.contains(&comp_id) {
@@ -1492,19 +1505,26 @@ impl<G: GatewayOps> NfsContext<G> {
     /// Decrementing chunk refcounts is necessary but not sufficient —
     /// the runtime's periodic GC task (see `runtime.rs`) is what
     /// actually frees the device extents once `refcount == 0`.
-    pub async fn remove_file(&self, name: &str) -> Result<(), GatewayError> {
+    pub async fn remove_file(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
+        let at = name.into();
+        let name = &*at;
         // What the name leads to now, whoever stored, renamed or deleted it:
         // the id this node knew the name by may have another name since.
         // I-V3, I-L7: a store that cannot answer is not "absent".
         let missing = || GatewayError::NotFound("file not found".into());
         let _name = self.names.lock(name).await;
+        self.check_parent(&at)?;
         let (fh, _) = self.lookup_locked(name).await?.ok_or_else(missing)?;
         let entry = self.dir_index.lookup(self.namespace_id, name);
         let entry = entry.ok_or_else(missing)?;
         let composition_id = entry.composition_id;
 
         // Nothing is stored for a directory or a file without data.
-        if entry.local && entry.size == 0 || self.handles.is_directory(&fh) {
+        let is_dir = self.handles.is_directory(&fh);
+        if is_dir {
+            self.check_empty(name).await?;
+        }
+        if entry.local && entry.size == 0 || is_dir {
             self.dir_index.remove(self.namespace_id, name);
             return Ok(());
         }
@@ -1550,10 +1570,18 @@ impl<G: GatewayOps> NfsContext<G> {
     /// retry (I-L7). The log may have the rename all the same, where only the
     /// answer was lost: the retry then finds the file under its new name and
     /// is done, unless a LOOKUP of the new name came first.
-    pub async fn rename_file(&self, old_name: &str, new_name: &str) -> Result<(), GatewayError> {
+    pub async fn rename_file(
+        &self,
+        old_name: impl Into<Place> + Send,
+        new_name: impl Into<Place> + Send,
+    ) -> Result<(), GatewayError> {
+        let (from, to) = (old_name.into(), new_name.into());
+        let (old_name, new_name) = (&*from, &*to);
         let ns = self.namespace_id;
         let missing = || GatewayError::NotFound("source file not found".into());
         let _names = self.names.lock_both(old_name, new_name).await;
+        self.check_parent(&from)?;
+        self.check_parent(&to)?;
         // Buffered data becomes an object under the old name first.
         for fh in self.dir_index.handles(ns, old_name) {
             self.flush_locked(&fh, Some(old_name.to_owned())).await?;
@@ -1580,10 +1608,25 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
         let from_dir = self.handles.is_directory(&source_fh);
-        if target.is_some_and(|(fh, _)| self.handles.is_directory(&fh) != from_dir) {
+        let replaces = target.map(|(fh, _)| self.handles.is_directory(&fh));
+        if replaces.is_some_and(|dir| dir != from_dir) {
             return Err(GatewayError::AlreadyExists(
                 "a directory and a file cannot replace each other".into(),
             ));
+        }
+        if from_dir {
+            if is_below(old_name, new_name) {
+                return Err(GatewayError::InvalidArgument("into itself".into()));
+            }
+            if replaces.is_some() {
+                self.check_empty(new_name).await?;
+            }
+            // Each name in it has its own entry in the log, so they cannot
+            // move at once yet. `mv` copies on this answer.
+            self.check_empty(old_name).await.map_err(|e| match e {
+                GatewayError::DirectoryNotEmpty => GatewayError::CrossShardRename,
+                e => e,
+            })?;
         }
         if !entry.local {
             let id = entry.composition_id;
@@ -1616,13 +1659,99 @@ impl<G: GatewayOps> NfsContext<G> {
         self.getattr(fh).await
     }
 
+    /// The path of a directory from the namespace root, empty for the root.
+    ///
+    /// # Errors
+    /// `NotFound` for a handle whose directory is gone, or that this server
+    /// did not make; `NotADirectory` for one of something else.
+    fn directory(&self, fh: &FileHandle) -> Result<String, GatewayError> {
+        let root = self.handles.root_handle(self.namespace_id, self.tenant_id);
+        // The pseudo-root has the names of the root, and `default` besides.
+        if *fh == root || *fh == self.handles.pseudo_root_handle() {
+            return Ok(String::new());
+        }
+        if !self.handles.is_directory(fh) {
+            return Err(match self.handles.lookup(fh) {
+                Some(_) => GatewayError::NotADirectory,
+                None => gone(),
+            });
+        }
+        let path = self.dir_index.name_for(self.namespace_id, fh);
+        path.ok_or_else(gone)
+    }
+
+    /// The path of `name` in a directory: what the file is called in the log.
+    ///
+    /// # Errors
+    /// As [`Self::directory`]; `InvalidArgument` or `NameTooLong` for what
+    /// cannot be a name.
+    pub(crate) fn path_in(&self, dir: &[u8], name: &str) -> Result<Place, GatewayError> {
+        let fh = FileHandle::try_from(dir).map_err(|_| gone())?;
+        let dir = self.directory(&fh)?;
+        if !is_name(name) {
+            return Err(GatewayError::InvalidArgument("not a name".into()));
+        }
+        if name.len() > MAX_NAME_BYTES {
+            return Err(GatewayError::NameTooLong);
+        }
+        Ok(Place {
+            path: within(&dir, name),
+            dir: Some(fh),
+        })
+    }
+
+    /// The directory of a name is still there and is the one the client named:
+    /// between finding its path and locking the name, another one can have come
+    /// in its place. The caller has locked the name, so it stays.
+    fn check_parent(&self, at: &Place) -> Result<(), GatewayError> {
+        let Some(dir) = &at.dir else {
+            return Ok(());
+        };
+        if self.directory(dir)? != parent_of(at).unwrap_or_default() {
+            // The client sends it again, and then this finds the new path.
+            let moved = "the directory was renamed meanwhile";
+            return Err(GatewayError::ServiceUnavailable(moved.into()));
+        }
+        Ok(())
+    }
+
+    /// Refuse a directory with names in it, on any node.
+    async fn check_empty(&self, path: &str) -> Result<(), GatewayError> {
+        // A rename or a flush into it may have ended after this request's own
+        // barrier, and this node's store may not have it yet.
+        self.posix_read_floor().await?;
+        let inside = |name: &str| is_below(path, name);
+        let here = self.dir_index.list(self.namespace_id);
+        if here.iter().any(|e| e.local && inside(&e.name)) {
+            return Err(GatewayError::DirectoryNotEmpty);
+        }
+        let names = self.gateway.list_names(self.tenant_id, self.namespace_id);
+        let stored = answered(names.await)?.unwrap_or_default();
+        let Some((name, ..)) = stored.iter().find(|(name, ..)| inside(name)) else {
+            return Ok(());
+        };
+        if name[path.len() + 1..].contains('/') {
+            tracing::info!("a directory that lists as empty has objects of deeper paths in it");
+        }
+        Err(GatewayError::DirectoryNotEmpty)
+    }
+
     /// Create a directory. Returns handle + attrs.
-    pub async fn mkdir(&self, name: &str) -> Result<(FileHandle, NfsAttrs), GatewayError> {
+    pub async fn mkdir(
+        &self,
+        name: impl Into<Place> + Send,
+    ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
+        let at = name.into();
+        let name = &*at;
         let _name = self.names.lock(name).await;
-        // Use UUID v5 (deterministic hash of namespace + name) to avoid collisions.
-        let dir_uuid = uuid::Uuid::new_v5(&self.namespace_id.0, name.as_bytes());
+        self.check_parent(&at)?;
+        if self.lookup_locked(name).await?.is_some() {
+            return Err(GatewayError::AlreadyExists(name.to_owned()));
+        }
+        // Not made from the name: a directory that is renamed keeps its
+        // handle, and its old name is free for another one.
         let mut fh = [0u8; 32];
-        fh[..16].copy_from_slice(dir_uuid.as_bytes());
+        fh[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         fh[16] = 0xFE; // marker for subdirectory
 
         self.dir_index.insert(
@@ -1657,13 +1786,19 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     /// Remove a directory by name.
-    pub async fn rmdir(&self, name: &str) -> Result<(), GatewayError> {
+    pub async fn rmdir(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
+        let at = name.into();
+        let name = &*at;
         let _name = self.names.lock(name).await;
-        if self.dir_index.remove(self.namespace_id, name) {
-            Ok(())
-        } else {
-            Err(GatewayError::ProtocolError("directory not found".into()))
+        self.check_parent(&at)?;
+        let missing = || GatewayError::NotFound("directory not found".into());
+        let (fh, _) = self.lookup_locked(name).await?.ok_or_else(missing)?;
+        if !self.handles.is_directory(&fh) {
+            return Err(GatewayError::NotADirectory);
         }
+        self.check_empty(name).await?;
+        self.dir_index.remove(self.namespace_id, name);
+        Ok(())
     }
 
     /// Check access permissions. Returns allowed access bits.
@@ -1684,10 +1819,16 @@ impl<G: GatewayOps> NfsContext<G> {
     /// non-symlink to return INVAL).
     pub async fn symlink(
         &self,
-        name: &str,
+        name: impl Into<Place> + Send,
         target: &str,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
+        let at = name.into();
+        let name = &*at;
         let _name = self.names.lock(name).await;
+        self.check_parent(&at)?;
+        if self.lookup_locked(name).await?.is_some() {
+            return Err(GatewayError::AlreadyExists(name.to_owned()));
+        }
         // `self.write` calls `handles.file_handle(...)` which registers
         // the new fh as `File`. Re-register the same fh as `Symlink`
         // so the entry reflects the actual file type.
@@ -1768,6 +1909,75 @@ impl WriteBuffer {
         }
         Ok(())
     }
+}
+
+/// A name in a directory.
+#[derive(Clone, Debug)]
+pub struct Place {
+    /// The path from the namespace root.
+    path: String,
+    /// The directory a client named; by now it may have another path.
+    dir: Option<FileHandle>,
+}
+
+impl std::ops::Deref for Place {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.path
+    }
+}
+
+impl From<&Place> for Place {
+    fn from(place: &Place) -> Self {
+        place.clone()
+    }
+}
+
+impl From<&str> for Place {
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            dir: None,
+        }
+    }
+}
+
+impl From<&String> for Place {
+    fn from(path: &String) -> Self {
+        path.as_str().into()
+    }
+}
+
+/// The longest component of a path, as PATHCONF and `FATTR4_MAXNAME` say.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// Whether this can be the name of an entry in a directory.
+fn is_name(name: &str) -> bool {
+    !(matches!(name, "" | "." | "..") || name.contains(['/', '\0']))
+}
+
+/// The path of `name` in the directory `dir`.
+fn within(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        return name.to_owned();
+    }
+    format!("{dir}/{name}")
+}
+
+/// What `path` is called in the directory `dir`, if it is right in there and
+/// is something NFS can name: an S3 key may be anything.
+fn name_in<'a>(dir: &str, path: &'a str) -> Option<&'a str> {
+    let name = match dir {
+        "" => path,
+        dir => path.strip_prefix(dir)?.strip_prefix('/')?,
+    };
+    (is_name(name) && name.len() <= MAX_NAME_BYTES).then_some(name)
+}
+
+/// Whether `path` is somewhere below the directory `dir`.
+fn is_below(dir: &str, path: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn gone() -> GatewayError {
@@ -2253,7 +2463,7 @@ mod tests {
         // READDIR on node B surfaces the name too (not just node A's
         // dir_index).
         let names: Vec<String> = nodes[1]
-            .readdir()
+            .readdir(&nodes[1].handles.pseudo_root_handle())
             .await
             .expect("answered")
             .into_iter()
@@ -2263,5 +2473,49 @@ mod tests {
             names.iter().any(|n| n == "shared.txt"),
             "#127: cross-node READDIR must list the replicated name; got {names:?}",
         );
+    }
+
+    /// A server finds the directory first and makes the name after that. The
+    /// directory can go in between.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_name_is_made_in_a_directory_that_went_meanwhile() {
+        let ctx = context_over(std::sync::Arc::new(gateway()));
+        let (dir, _) = ctx.mkdir("d").await.unwrap();
+        ctx.create_pending_named("file").await.unwrap();
+        let path = ctx.path_in(&dir, "x").unwrap();
+        ctx.rmdir("d").await.unwrap();
+        let gone = |failed: Option<GatewayError>| matches!(failed, Some(GatewayError::NotFound(_)));
+        let made = ctx
+            .open_or_create(&path, CreateHow::Unchecked { size: None })
+            .await;
+        assert!(gone(made.err()));
+        assert!(gone(ctx.mkdir(&path).await.err()));
+        assert!(gone(ctx.symlink(&path, "file").await.err()));
+        assert!(gone(ctx.rename_file("file", &path).await.err()));
+    }
+
+    /// The same, and another directory has the old name by then. The client
+    /// is told to ask again, and then reaches the one it meant.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_is_not_looked_for_in_the_directory_that_came_instead() {
+        let ctx = context_over(std::sync::Arc::new(gateway()));
+        let (dir, _) = ctx.mkdir("d").await.unwrap();
+        let path = ctx.path_in(&dir, "x").unwrap();
+        ctx.rename_file("d", "e").await.unwrap();
+        ctx.mkdir("d").await.unwrap();
+        ctx.create_pending_named("d/x").await.unwrap();
+        ctx.create_pending_named("file").await.unwrap();
+        let again = |failed: Option<GatewayError>| {
+            matches!(failed, Some(GatewayError::ServiceUnavailable(_)))
+        };
+        let unchecked = CreateHow::Unchecked { size: None };
+        assert!(again(ctx.open_or_create(&path, unchecked).await.err()));
+        assert!(again(ctx.remove_file(&path).await.err()));
+        assert!(again(ctx.rmdir(&path).await.err()));
+        assert!(again(ctx.mkdir(&path).await.err()));
+        assert!(again(ctx.symlink(&path, "file").await.err()));
+        assert!(again(ctx.rename_file(&path, "other").await.err()));
+        assert!(again(ctx.rename_file("file", &path).await.err()));
+        assert_eq!(&*ctx.path_in(&dir, "x").unwrap(), "e/x");
     }
 }

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use crate::nfs_ops::{CreateHow, FileHandle, NfsContext};
+use crate::nfs_ops::{CreateHow, FileHandle, NfsContext, Place};
 use crate::nfs_xdr::{encode_reply_accepted, RpcCallHeader, XdrReader, XdrWriter};
 use crate::ops::GatewayOps;
 use kiseki_common::locks::LockOrDie;
@@ -102,11 +102,14 @@ pub mod nfs4_status {
     /// I-V3 answers it when a POSIX read floor is not yet reached.
     pub const NFS4ERR_DELAY: u32 = 10008;
     pub const NFS4ERR_SYMLINK: u32 = 10029;
+    pub const NFS4ERR_NOTDIR: u32 = 20;
     pub const NFS4ERR_ISDIR: u32 = 21;
     pub const NFS4ERR_INVAL: u32 = 22;
     pub const NFS4ERR_FBIG: u32 = 27;
     pub const NFS4ERR_NOSPC: u32 = 28;
     pub const NFS4ERR_ROFS: u32 = 30;
+    pub const NFS4ERR_NAMETOOLONG: u32 = 63;
+    pub const NFS4ERR_NOTEMPTY: u32 = 66;
     pub const NFS4ERR_STALE: u32 = 70;
     pub const NFS4ERR_NOTSUPP: u32 = 10004;
     pub const NFS4ERR_BADHANDLE: u32 = 10001;
@@ -371,8 +374,37 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         }
         E::AlreadyExists(_) => nfs4_status::NFS4ERR_EXIST,
         E::CrossShardRename => nfs4_status::NFS4ERR_XDEV,
+        E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,
+        E::DirectoryNotEmpty => nfs4_status::NFS4ERR_NOTEMPTY,
+        E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,
         _ => io_or_retry(e),
     }
+}
+
+/// The path of `name` in the directory `dir`, or the status that says why
+/// there is none.
+fn path_in<G: GatewayOps>(
+    ctx: &NfsContext<G>,
+    dir: Option<FileHandle>,
+    name: &str,
+) -> Result<Place, u32> {
+    let dir = dir.ok_or(nfs4_status::NFS4ERR_NOFILEHANDLE)?;
+    ctx.path_in(&dir, name).map_err(|e| path_failure(&e))
+}
+
+/// The status of a directory and a name in it that lead nowhere.
+fn path_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+        crate::error::GatewayError::InvalidArgument(_) => nfs4_status::NFS4ERR_INVAL,
+        e => absent_or_retry(e),
+    }
+}
+
+/// The result of an op that is only its status.
+fn failed(mut w: XdrWriter, status: u32) -> (u32, Vec<u8>) {
+    w.write_u32(status);
+    (status, w.into_bytes())
 }
 
 /// The status of a question about an open file that failed: the file may be
@@ -394,6 +426,7 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::AlreadyExists(_) => nfs4_status::NFS4ERR_EXIST,
         E::InsufficientStorage(_) => nfs4_status::NFS4ERR_NOSPC,
         E::ReadOnlyNamespace => nfs4_status::NFS4ERR_ROFS,
+        E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,
         _ => io_or_retry(e),
     }
 }
@@ -404,7 +437,8 @@ fn failure_on<G: GatewayOps>(
     fh: &FileHandle,
     e: &crate::error::GatewayError,
 ) -> u32 {
-    if ctx.handles.is_directory(fh) {
+    let gone = matches!(e, crate::error::GatewayError::NotFound(_));
+    if ctx.handles.is_directory(fh) && !gone {
         return nfs4_status::NFS4ERR_ISDIR;
     }
     write_failure(e)
@@ -589,8 +623,8 @@ async fn process_op<G: GatewayOps>(
         op::LOCK => op_lock(reader, sessions, state).await,
         op::READ => op_read(reader, ctx, state).await,
         op::WRITE => op_write(reader, ctx, sessions, state).await,
-        op::REMOVE => op_remove(reader, ctx).await,
-        op::RENAME => op_rename(reader, ctx).await,
+        op::REMOVE => op_remove(reader, ctx, state).await,
+        op::RENAME => op_rename(reader, ctx, state).await,
         op::LINK => op_link(reader),
         op::READDIR => op_readdir(reader, ctx, state).await,
         op::READLINK => op_readlink(ctx, state).await,
@@ -2041,13 +2075,25 @@ async fn op_open<G: GatewayOps>(
         w.write_u32(WND4_NOT_WANTED);
     };
 
+    let path = if claim_is_fh {
+        if open_type == 1 {
+            // Nothing says what the new file is called.
+            return failed(w, nfs4_status::NFS4ERR_INVAL);
+        }
+        Place::from("")
+    } else {
+        match path_in(ctx, state.current_fh, &name) {
+            Ok(path) => path,
+            Err(status) => return failed(w, status),
+        }
+    };
     let status = if open_type == 1 {
         // CREATE: reserve a pending file handle (no gateway.write
         // until the actual data arrives via WRITE+COMMIT). Same
         // optimisation as NFSv3 reply_create — the wasted empty
         // composition was ~22% of CPU on the PUT path.
         tracing::debug!(name = %name, "nfs4 op_open: CREATE path");
-        match ctx.open_or_create(&name, how).await {
+        match ctx.open_or_create(&path, how).await {
             Ok(fh) => {
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
@@ -2066,7 +2112,7 @@ async fn op_open<G: GatewayOps>(
                 );
                 // RFC 8881 §18.16.4: what is there is not a file.
                 let there = match &how {
-                    CreateHow::Unchecked { .. } => ctx.dir_index.lookup(ctx.namespace_id, &name),
+                    CreateHow::Unchecked { .. } => ctx.dir_index.lookup(ctx.namespace_id, &path),
                     _ => None,
                 };
                 let status = match there.map(|entry| entry.file_handle) {
@@ -2103,7 +2149,7 @@ async fn op_open<G: GatewayOps>(
     } else {
         // NOCREATE: open existing file by name.
         tracing::debug!(name = %name, "nfs4 op_open: NOCREATE (lookup) path");
-        match ctx.lookup_by_name(&name).await {
+        match ctx.lookup_by_name(&path).await {
             Ok(Some((fh, _attrs))) => {
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
@@ -2271,7 +2317,12 @@ async fn op_lookup<G: GatewayOps>(
         return (nfs4_status::NFS4_OK, w.into_bytes());
     }
 
-    let status = match ctx.lookup_by_name(&name).await {
+    let path = match path_in(ctx, state.current_fh, &name) {
+        Ok(path) => path,
+        Err(status) => return failed(w, status),
+    };
+
+    let status = match ctx.lookup_by_name(&path).await {
         Ok(Some((fh, _attrs))) => {
             state.current_fh = Some(fh);
             w.write_u32(nfs4_status::NFS4_OK);
@@ -2294,13 +2345,19 @@ async fn op_lookup<G: GatewayOps>(
 async fn op_remove<G: GatewayOps>(
     reader: &mut XdrReader<'_>,
     ctx: &NfsContext<G>,
+    state: &CompoundState,
 ) -> (u32, Vec<u8>) {
     let name = reader.read_string().unwrap_or_default();
 
     let mut w = XdrWriter::new();
     w.write_u32(op::REMOVE);
 
-    let status = match ctx.remove_file(&name).await {
+    let path = match path_in(ctx, state.current_fh, &name) {
+        Ok(path) => path,
+        Err(status) => return failed(w, status),
+    };
+
+    let status = match ctx.remove_file(&path).await {
         Ok(()) => {
             w.write_u32(nfs4_status::NFS4_OK);
             // change_info4 cinfo { bool atomic; uint64 before; uint64 after; }
@@ -2345,17 +2402,12 @@ async fn op_readdir<G: GatewayOps>(
     // RFC 8881 §18.26.4: READDIR with no current filehandle is
     // NFS4ERR_NOFILEHANDLE. Distinct from NFS4ERR_BADHANDLE (handle
     // malformed) and NFS4ERR_NOTDIR (handle is a regular file).
-    if state.current_fh.is_none() {
-        w.write_u32(nfs4_status::NFS4ERR_NOFILEHANDLE);
-        return (nfs4_status::NFS4ERR_NOFILEHANDLE, w.into_bytes());
-    }
-    let entries = match ctx.readdir().await {
+    let Some(dir) = state.current_fh else {
+        return failed(w, nfs4_status::NFS4ERR_NOFILEHANDLE);
+    };
+    let entries = match ctx.readdir(&dir).await {
         Ok(entries) => entries,
-        Err(e) => {
-            let status = absent_or_retry(&e);
-            w.write_u32(status);
-            return (status, w.into_bytes());
-        }
+        Err(e) => return failed(w, path_failure(&e)),
     };
     w.write_u32(nfs4_status::NFS4_OK);
     w.write_opaque_fixed(&[0u8; 8]); // cookieverf
@@ -2463,9 +2515,11 @@ async fn op_setattr<G: GatewayOps>(
     (status, w.into_bytes())
 }
 
+/// RFC 8881 §18.26: from the saved filehandle's directory to the current one's.
 async fn op_rename<G: GatewayOps>(
     reader: &mut XdrReader<'_>,
     ctx: &NfsContext<G>,
+    state: &CompoundState,
 ) -> (u32, Vec<u8>) {
     let old_name = reader.read_string().unwrap_or_default();
     let new_name = reader.read_string().unwrap_or_default();
@@ -2473,7 +2527,16 @@ async fn op_rename<G: GatewayOps>(
     let mut w = XdrWriter::new();
     w.write_u32(op::RENAME);
 
-    let status = match ctx.rename_file(&old_name, &new_name).await {
+    let from = match path_in(ctx, state.saved_fh, &old_name) {
+        Ok(path) => path,
+        Err(status) => return failed(w, status),
+    };
+    let to = match path_in(ctx, state.current_fh, &new_name) {
+        Ok(path) => path,
+        Err(status) => return failed(w, status),
+    };
+
+    let status = match ctx.rename_file(&from, &to).await {
         Ok(()) => {
             w.write_u32(nfs4_status::NFS4_OK);
             // RENAME4resok: source_cinfo (change_info4) + target_cinfo
@@ -2489,7 +2552,10 @@ async fn op_rename<G: GatewayOps>(
             nfs4_status::NFS4_OK
         }
         Err(e) => {
-            let status = absent_or_retry(&e);
+            let status = match e {
+                crate::error::GatewayError::InvalidArgument(_) => nfs4_status::NFS4ERR_INVAL,
+                e => absent_or_retry(&e),
+            };
             w.write_u32(status);
             status
         }
@@ -2584,31 +2650,37 @@ async fn op_create<G: GatewayOps>(
         w.write_u32(0); // count
     };
 
+    let path = match path_in(ctx, state.current_fh, &name) {
+        Ok(path) => path,
+        Err(status) => return failed(w, status),
+    };
+
     let status = match obj_type {
         2 => {
             // Directory
-            match ctx.mkdir(&name).await {
-                Ok((fh, _)) => {
-                    state.current_fh = Some(fh);
-                    write_create_resok(&mut w);
-                    nfs4_status::NFS4_OK
-                }
-                Err(_) => {
-                    w.write_u32(nfs4_status::NFS4ERR_IO);
-                    nfs4_status::NFS4ERR_IO
-                }
-            }
-        }
-        5 => {
-            // Symlink (NF4LNK) — closes #53.
-            match ctx.symlink(&name, &linkdata).await {
+            match ctx.mkdir(&path).await {
                 Ok((fh, _)) => {
                     state.current_fh = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
                 Err(e) => {
-                    let status = io_or_retry(&e);
+                    let status = write_failure(&e);
+                    w.write_u32(status);
+                    status
+                }
+            }
+        }
+        5 => {
+            // Symlink (NF4LNK) — closes #53.
+            match ctx.symlink(&path, &linkdata).await {
+                Ok((fh, _)) => {
+                    state.current_fh = Some(fh);
+                    write_create_resok(&mut w);
+                    nfs4_status::NFS4_OK
+                }
+                Err(e) => {
+                    let status = write_failure(&e);
                     w.write_u32(status);
                     status
                 }
@@ -2617,15 +2689,16 @@ async fn op_create<G: GatewayOps>(
         _ => {
             // Regular file or unsupported — pending fh (no
             // composition until first WRITE+COMMIT).
-            match ctx.open_or_create(&name, CreateHow::Guarded).await {
+            match ctx.open_or_create(&path, CreateHow::Guarded).await {
                 Ok(fh) => {
                     state.current_fh = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
-                Err(_) => {
-                    w.write_u32(nfs4_status::NFS4ERR_IO);
-                    nfs4_status::NFS4ERR_IO
+                Err(e) => {
+                    let status = write_failure(&e);
+                    w.write_u32(status);
+                    status
                 }
             }
         }
@@ -4217,7 +4290,12 @@ mod tests {
         w.write_string(name); // REMOVE4args: component4 target
         let bytes = w.into_bytes();
         let mut reader = XdrReader::new(&bytes);
-        let (status, body) = op_remove(&mut reader, &ctx).await;
+        let state = CompoundState {
+            current_fh: Some(ctx.handles.pseudo_root_handle()),
+            saved_fh: Some(ctx.handles.pseudo_root_handle()),
+            current_stateid: None,
+        };
+        let (status, body) = op_remove(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
 
         // Decode REMOVE4res: opcode + status + change_info4 (20 bytes).
@@ -4259,7 +4337,12 @@ mod tests {
         w.write_string(new_name); // newname
         let bytes = w.into_bytes();
         let mut reader = XdrReader::new(&bytes);
-        let (status, body) = op_rename(&mut reader, &ctx).await;
+        let state = CompoundState {
+            current_fh: Some(ctx.handles.pseudo_root_handle()),
+            saved_fh: Some(ctx.handles.pseudo_root_handle()),
+            current_stateid: None,
+        };
+        let (status, body) = op_rename(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
 
         // RENAME4res: opcode + status + source_cinfo (20) + target_cinfo (20).

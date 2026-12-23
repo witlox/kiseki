@@ -36,6 +36,12 @@ POSIX support via FUSE with explicit compatibility matrix.
 | O_DIRECT | Bypasses client cache but still goes through FUSE |
 | flock (advisory) | Best-effort; not guaranteed across gateway failover |
 
+#### Renaming a directory with something in it is not built (ist, 2026-12-24)
+
+It is refused with `EXDEV`, on which `mv` copies and removes. Each name below the
+directory is an entry of its own in the log, so they do not move at once yet. An
+empty directory and a file are renamed atomically.
+
 #### Hard links are not built (ist, 2026-12-23)
 
 The row above is the target, and it stands. The NFS server refuses LINK with

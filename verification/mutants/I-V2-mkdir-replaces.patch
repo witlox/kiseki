@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1745,9 +1745,7 @@
+         let name = &*at;
+         let _name = self.names.lock(name).await;
+         self.check_parent(&at)?;
+-        if self.lookup_locked(name).await?.is_some() {
+-            return Err(GatewayError::AlreadyExists(name.to_owned()));
+-        }
++        // MUTANT
+         // Not made from the name: a directory that is renamed keeps its
+         // handle, and its old name is free for another one.
+         let mut fh = [0u8; 32];

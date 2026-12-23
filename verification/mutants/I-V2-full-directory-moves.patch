@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1611,10 +1611,7 @@
+             }
+             // Each name in it has its own entry in the log, so they cannot
+             // move at once yet. `mv` copies on this answer.
+-            self.check_empty(old_name).await.map_err(|e| match e {
+-                GatewayError::DirectoryNotEmpty => GatewayError::CrossShardRename,
+-                e => e,
+-            })?;
++            // MUTANT: what is in it stays behind.
+         }
+         if !entry.local {
+             let id = entry.composition_id;

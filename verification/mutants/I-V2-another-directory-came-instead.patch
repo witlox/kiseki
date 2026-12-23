@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1707,7 +1707,7 @@
+         let Some(dir) = &at.dir else {
+             return Ok(());
+         };
+-        if self.directory(dir)? != parent_of(at).unwrap_or_default() {
++        if self.directory(dir)?.is_empty() && parent_of(at).is_some() { // MUTANT
+             // The client sends it again, and then this finds the new path.
+             let moved = "the directory was renamed meanwhile";
+             return Err(GatewayError::ServiceUnavailable(moved.into()));

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1884,7 +1884,7 @@
+ 
+ /// Whether this can be the name of an entry in a directory.
+ fn is_name(name: &str) -> bool {
+-    !(matches!(name, "" | "." | "..") || name.contains(['/', '\0']))
++    !(matches!(name, "" | "." | "..") || name.contains('\0'))
+ }
+ 
+ /// The path of `name` in the directory `dir`.

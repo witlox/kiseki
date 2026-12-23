@@ -99,6 +99,18 @@ pub enum GatewayError {
     #[error("file too large")]
     FileTooLarge,
 
+    /// A name was asked for in something that is no directory.
+    #[error("not a directory")]
+    NotADirectory,
+
+    /// The directory still has names in it.
+    #[error("directory not empty")]
+    DirectoryNotEmpty,
+
+    /// A component of a path is longer than [`crate::nfs_ops::MAX_NAME_BYTES`].
+    #[error("name too long")]
+    NameTooLong,
+
     /// I-L8: a rename that more than one shard would have to agree on. The
     /// client copies and deletes instead, as POSIX callers do on `EXDEV`.
     #[error("cross-shard rename (EXDEV)")]
