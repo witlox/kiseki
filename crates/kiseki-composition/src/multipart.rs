@@ -23,7 +23,7 @@ pub struct MultipartUpload {
     pub upload_id: String,
     /// Current state.
     pub state: MultipartState,
-    /// Parts uploaded so far (ordered by part number).
+    /// Parts uploaded so far, in the order of their numbers, each number once.
     pub parts: Vec<MultipartPart>,
     /// The object the completion creates, once one was tried. A retry with
     /// the same parts creates the same object, so a first attempt that
@@ -57,12 +57,18 @@ impl MultipartUpload {
         }
     }
 
-    /// Add a part. Only allowed in `InProgress` state.
+    /// Add a part, or replace the one with its number: parts arrive in any
+    /// order, and again when an answer is lost. Only allowed in `InProgress`
+    /// state.
     pub fn add_part(&mut self, part: MultipartPart) -> bool {
         if self.state != MultipartState::InProgress {
             return false;
         }
-        self.parts.push(part);
+        let number = part.part_number;
+        match self.parts.binary_search_by_key(&number, |p| p.part_number) {
+            Ok(at) => self.parts[at] = part,
+            Err(at) => self.parts.insert(at, part),
+        }
         self.object = None;
         true
     }

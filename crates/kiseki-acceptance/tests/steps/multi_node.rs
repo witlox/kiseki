@@ -3685,7 +3685,7 @@ async fn then_s3_get_keyed_on_node(
 }
 
 #[when(
-    regex = r#"^a client multipart-uploads "([^"]*)" to key "([^"]*)" in (\d+) parts on node-(\d+)$"#
+    regex = r#"^a client multipart-uploads "([^"]*)" to key "([^"]*)" in (\d+) parts, last to first and the last twice, on node-(\d+)$"#
 )]
 async fn when_multipart_to_key_on_node(
     w: &mut KisekiWorld,
@@ -3721,14 +3721,9 @@ async fn when_multipart_to_key_on_node(
 
     // Split body into `parts` slices — last takes the remainder.
     let chunk = body.len() / parts;
-    let mut offset = 0usize;
-    for i in 1..=parts {
-        let end = if i == parts {
-            body.len()
-        } else {
-            offset + chunk
-        };
-        let part_body = &body[offset..end];
+    for i in std::iter::once(parts).chain((1..=parts).rev()) {
+        let end = if i == parts { body.len() } else { i * chunk };
+        let part_body = &body[(i - 1) * chunk..end];
         let resp = node
             .http
             .put(format!("{url}?partNumber={i}&uploadId={upload_id}"))
@@ -3741,7 +3736,6 @@ async fn when_multipart_to_key_on_node(
             "UploadPart {i} on node-{node_id}: {}",
             resp.status(),
         );
-        offset = end;
     }
 
     // CompleteMultipartUpload — POST /<bucket>/<key>?uploadId=...

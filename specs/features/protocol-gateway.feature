@@ -147,11 +147,13 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
   # to followers via the Raft Create-delta (payload's `name` field +
   # the per-chunk `new_chunks` list). Without that, a GET-by-key on
   # a follower would 404 (no name binding) or `ChunkLost` (no
-  # cluster_chunk_state seed for the multipart's chunks).
+  # cluster_chunk_state seed for the multipart's chunks). Clients send parts
+  # side by side and repeat one whose answer is lost: the object has each part
+  # once, in the order of their numbers.
   @integration @multi-node
   Scenario: 6-node cluster — multipart upload by key resolves on followers
     Given a 6-node kiseki cluster
-    When a client multipart-uploads "leader-mp-payload" to key "mp/multi.bin" in 3 parts on node-1
+    When a client multipart-uploads "leader-mp-payload" to key "mp/multi.bin" in 3 parts, last to first and the last twice, on node-1
     Then a S3 GET for key "mp/multi.bin" on node-2 returns "leader-mp-payload"
     And a S3 GET for key "mp/multi.bin" on node-3 returns "leader-mp-payload"
 
