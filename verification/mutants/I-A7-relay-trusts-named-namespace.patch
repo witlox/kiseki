@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2685,7 +2685,10 @@
+             ..
+         } => {
+             let tenant = match (state.split_owner(*source).await, log) {
+-                (ShardOwner::Mapped(ns), _) => state.namespace_tenant(&ns).await,
++                (ShardOwner::Mapped(_), _) => match cmd { // MUTANT: the one it names
++                    C::RecordSplit { namespace_id, .. } => state.namespace_tenant(namespace_id).await,
++                    _ => None,
++                },
+                 (_, Some(log)) => log.shard_health(*source).await.ok().map(|h| h.tenant_id),
+                 _ => None,
+             };

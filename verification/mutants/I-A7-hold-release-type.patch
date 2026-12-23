@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
 --- a/crates/kiseki-server/src/control_audit.rs
 +++ b/crates/kiseki-server/src/control_audit.rs
-@@ -67,7 +67,7 @@
-                 None => (None, String::new()),
+@@ -73,7 +73,7 @@
+                 None => String::new(),
              };
              (
 -                AuditEventType::PolicyChange,
 +                AuditEventType::AdminAction, // MUTANT: release is not a policy change
-                 tenant,
+                 // In the trail its hold was set in (review F3).
+                 *tenant,
                  format!("ReleaseRetentionHold {hold_id}{on}: {outcome}"),
-             )

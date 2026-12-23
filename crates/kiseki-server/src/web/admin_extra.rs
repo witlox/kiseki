@@ -635,7 +635,14 @@ async fn api_create_sharded_namespace(
     let submitted =
         crate::control_audit::topology_change_audited(recorder, leads, ADMIN_ACTOR, action, {
             let control = Arc::clone(cluster_control_store);
-            move || async move { control.submit(cmd).await }
+            move || async move {
+                let response = control.submit(cmd).await?;
+                // Lost to a creation since the check above: not ours to
+                // record as applied, or to answer 201 with our shard ids.
+                crate::storage_admin::refused_by_control_plane("CreateNamespace", &response)
+                    .map_err(|s| std::io::Error::other(s.message().to_owned()))?;
+                Ok(response)
+            }
         })
         .await;
     match submitted {
@@ -693,7 +700,7 @@ async fn api_create_sharded_namespace(
             // leader-only, so this node hosts a (follower) replica of
             // every shard and `shard_health` sees each leader once the
             // assigned leader's `AppendEntries` arrives. 30 s upper
-            // bound matches `ControlPlaneProvisioner::provision`.
+            // bound matches `first_touch::WRITABLE_WAIT`.
             if let Some(log) = state.log_store.as_ref() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 for s in &shards {
@@ -736,6 +743,8 @@ async fn api_create_sharded_namespace(
             // to retry against the leader.
             let code = if msg.contains("forward request to") {
                 StatusCode::MISDIRECTED_REQUEST
+            } else if msg.contains("already exists") {
+                StatusCode::CONFLICT
             } else if msg.starts_with("audit log:") || msg.starts_with("an earlier action") {
                 // Route (a): not recorded, so not attempted.
                 StatusCode::SERVICE_UNAVAILABLE
@@ -899,7 +908,7 @@ async fn change_namespace_policy(
     .await
 }
 
-/// An organization, project or workload the admin routes create: the
+/// An organization, project, workload or namespace the admin routes create: the
 /// record names its id and the policy it starts with.
 fn tenancy_creation(
     rpc: &'static str,
@@ -2422,15 +2431,20 @@ async fn api_create_namespace(
         compliance_tags: vec![],
         read_only: false,
     };
-    match namespaces.create(ns) {
+    let action = tenancy_creation("CreateNamespace", &namespace_id, &ns.org_id, "");
+    let namespaces = Arc::clone(namespaces);
+    let created = admin_change_audited(&state, action, move || async move {
+        namespaces
+            .create(ns)
+            .map_err(|e| tonic::Status::already_exists(e.to_string()))
+    })
+    .await;
+    match created {
         Ok(()) => (
             axum::http::StatusCode::CREATED,
             axum::Json(serde_json::json!({"namespace_id": namespace_id})),
         ),
-        Err(e) => (
-            axum::http::StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(refused) => refused,
     }
 }
 
@@ -4556,6 +4570,77 @@ mod tests {
             n.iter().filter(|d| d.starts_with(rpc)).count()
         };
         assert_eq!((of("CreateOrganization"), of("CreateProject")), (2, 2));
+    }
+
+    /// A namespace created over HTTP, and one that maintenance mode refuses,
+    /// are both in the tenant's trail (I-A7).
+    #[tokio::test]
+    async fn a_namespace_creation_or_refusal_is_recorded() {
+        use axum::http::StatusCode;
+        use kiseki_common::ids::{OrgId, SequenceNumber};
+        let owner = OrgId(uuid::Uuid::from_u128(7));
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let tenants = Arc::new(TenantStore::new());
+        let namespaces = Arc::new(kiseki_control::namespace::NamespaceStore::new());
+        let quota = kiseki_common::tenancy::Quota {
+            capacity_bytes: 0,
+            iops: 0,
+            metadata_ops_per_sec: 0,
+        };
+        let org_id = owner.0.to_string();
+        tenants
+            .create_org(kiseki_control::tenant::Organization {
+                id: org_id.clone(),
+                name: "o".into(),
+                compliance_tags: vec![],
+                dedup_policy: kiseki_common::tenancy::DedupPolicy::TenantIsolated,
+                compression_enabled: false,
+                quota,
+            })
+            .unwrap();
+        tenants
+            .create_project(kiseki_control::tenant::Project {
+                id: "p".into(),
+                org_id: org_id.clone(),
+                name: "p".into(),
+                compliance_tags: vec![],
+                quota,
+            })
+            .unwrap();
+        tenants
+            .create_workload(kiseki_control::tenant::Workload {
+                id: "w".into(),
+                org_id,
+                project_id: "p".into(),
+                name: "w".into(),
+                quota,
+            })
+            .unwrap();
+        let mut state = drain_state(Arc::clone(&audit) as AuditHandle).await;
+        state.tenants = Some(tenants);
+        state.namespaces = Some(Arc::clone(&namespaces));
+        let create = || async {
+            let body = CreateNamespaceBody {
+                workload_id: "w".into(),
+                name: "n".into(),
+            };
+            let r = api_create_namespace(State(state.clone()), axum::Json(body)).await;
+            r.into_response().status()
+        };
+        assert_eq!(create().await, StatusCode::CREATED);
+        namespaces.set_read_only(true);
+        assert_eq!(create().await, StatusCode::CONFLICT);
+        let trail = audit.query(&AuditQuery {
+            tenant_id: Some(owner),
+            from: SequenceNumber(0),
+            limit: 20,
+            event_type: None,
+        });
+        let n = trail
+            .iter()
+            .filter(|e| e.description.starts_with("CreateNamespace"))
+            .count();
+        assert_eq!(n, 4, "both, requested and answered: {trail:?}");
     }
 
     async fn tenant_audit_query(state: UiState) -> axum::http::StatusCode {

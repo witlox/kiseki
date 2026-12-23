@@ -168,6 +168,10 @@ jobs:
         run: python3 verification/lemma-obligations.py
       - name: Check restated kernel predicates match their Anneal unit specs byte for byte
         run: python3 verification/kernel-bridge-sync.py
+      - name: Check the I-A7 event classes nothing produces still have no producer
+        run: |
+          python3 verification/absent-producers.py --self-test
+          python3 verification/absent-producers.py
 
   # Third toolchain-free gate, and the one that fails fastest on the most
   # common mistake in the enforcement-parity work: an Anneal unit compiles

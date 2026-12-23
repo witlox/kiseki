@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -655,7 +655,7 @@
+         };
+         // I-A7, route (a): recorded before the hold is set.
+         let action = ControlAuditAction::SetRetentionHold {
+-            tenant: self.hold_owner(&**registry, &hold.scope).await,
++            tenant: None, // MUTANT
+             hold: hold.clone(),
+         };
+         let registry = Arc::clone(registry);

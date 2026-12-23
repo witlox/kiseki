@@ -114,6 +114,8 @@ The hydrator emits exactly three transient skips (`hydrator.rs`):
   that bucket stalls that follower for good. Both steps are in F (F5
   control-plane outage, F1 crash-recover). This is an implementer defect,
   not a model case. Traced, not reproduced.
+  **Closed 2026-12-23** (I-A7 blocker 1): the fallback is gone. A first touch
+  the control plane or the audit log cannot take is refused, retryably.
 - **A namespace that was never created cannot be acknowledged.**
   `comps.create` fails with `NamespaceNotFound` before the emit and the ack.
   No namespace delete exists.

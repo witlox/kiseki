@@ -170,6 +170,10 @@ pub const MAPPED_SPLITS_WIRED: bool = false;
 /// split it is implicit, with the full key range.
 pub const BOOTSTRAP_SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
 
+/// The namespace every cluster starts with, and its tenant. It is in no
+/// shard map until something splits or creates it there.
+const BOOTSTRAP_NAMESPACE: (&str, OrgId) = ("default", OrgId(uuid::Uuid::from_u128(1)));
+
 /// The implicit bootstrap root: the full key range, as the log store's
 /// default shard has.
 fn bootstrap_root() -> ShardSnapshot {
@@ -263,7 +267,10 @@ impl StateMachineInner {
         let r = self.apply_command(cmd);
         let dispatch = !matches!(
             r,
-            ControlResponse::PolicyRejected { .. } | ControlResponse::SplitRejected { .. }
+            ControlResponse::PolicyRejected { .. }
+                | ControlResponse::SplitRejected { .. }
+                // Its shards are not in the map; they get no Raft group.
+                | ControlResponse::NamespaceExists { .. }
         );
         (r, dispatch)
     }
@@ -431,13 +438,10 @@ impl StateMachineInner {
                 fidelity,
             } => {
                 if self.namespaces.contains_key(namespace_id) {
-                    // Idempotent on replay: ignore re-creation. The
-                    // count returned matches what's already in the
-                    // map so admin RPCs see a stable response.
-                    let existing_count = u32::try_from(self.namespaces[namespace_id].shards.len())
-                        .unwrap_or(u32::MAX);
-                    return ControlResponse::NamespaceCreated {
-                        shard_count: existing_count,
+                    // Changes nothing, and says so: the proposer's record
+                    // must not claim a creation (I-A7).
+                    return ControlResponse::NamespaceExists {
+                        namespace_id: namespace_id.clone(),
                     };
                 }
                 let mut shards: Vec<ShardSnapshot> =
@@ -585,10 +589,19 @@ impl StateMachineInner {
                 ControlResponse::Applied
             }
             ControlCommand::SetRetentionHold { hold_id, record } => {
-                self.retention_holds
+                // The first record stands. The same hold sent again is a
+                // retry; another one under its id changes nothing and says so.
+                let held = self
+                    .retention_holds
                     .entry(hold_id.clone())
                     .or_insert_with(|| record.clone());
-                ControlResponse::Applied
+                if held.same_hold(record) {
+                    ControlResponse::Applied
+                } else {
+                    ControlResponse::HoldExists {
+                        hold_id: hold_id.clone(),
+                    }
+                }
             }
             ControlCommand::ReleaseRetentionHold { hold_id } => {
                 self.retention_holds.remove(hold_id);
@@ -702,6 +715,12 @@ pub struct ControlStateMachine {
 }
 
 impl ControlStateMachine {
+    /// Apply `cmd` with no Raft group.
+    #[cfg(test)]
+    pub(crate) async fn apply_for_tests(&self, cmd: &ControlCommand) -> ControlResponse {
+        self.inner.lock().await.apply_command(cmd)
+    }
+
     /// Build a fresh state machine with no apply hook (tests).
     #[must_use]
     pub fn new() -> Self {
@@ -927,6 +946,24 @@ impl ControlStateMachine {
     /// verdict). The same function apply checks the claim against.
     pub async fn split_owner(&self, source: ShardId) -> ShardOwner {
         self.inner.lock().await.owner_of(source)
+    }
+
+    /// The tenant that owns the namespace `named` by its id or, as S3 does,
+    /// by the bucket name the id is derived from (I-A7: whose trail an action
+    /// on it belongs in). `None` if the control plane knows no such namespace.
+    pub async fn namespace_tenant(&self, named: &str) -> Option<OrgId> {
+        let id = uuid::Uuid::parse_str(named)
+            .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, named.as_bytes()));
+        let inner = self.inner.lock().await;
+        if let Some(ns) = [named, &id.to_string()]
+            .iter()
+            .find_map(|n| inner.namespaces.get(*n))
+        {
+            return Some(ns.tenant_id);
+        }
+        let (name, tenant) = BOOTSTRAP_NAMESPACE;
+        let bootstrap = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, name.as_bytes());
+        (id == bootstrap).then_some(tenant)
     }
 
     /// Get a single namespace's shard map. `None` if the namespace
@@ -1269,11 +1306,26 @@ mod tests {
             hold_id: "h1".into(),
             record: rec("a"),
         });
-        // Idempotent: a replayed set keeps the first record.
-        inner.apply_command(&ControlCommand::SetRetentionHold {
+        // Idempotent: a retry, later by the clock, keeps the first record.
+        let retry = inner.apply_command(&ControlCommand::SetRetentionHold {
+            hold_id: "h1".into(),
+            record: RetentionHoldRecord {
+                at_ms: 8,
+                ..rec("a")
+            },
+        });
+        assert_eq!(retry, ControlResponse::Applied);
+        // Another hold under the same id is refused, not reported as set.
+        let other = inner.apply_command(&ControlCommand::SetRetentionHold {
             hold_id: "h1".into(),
             record: rec("b"),
         });
+        assert_eq!(
+            other,
+            ControlResponse::HoldExists {
+                hold_id: "h1".into()
+            }
+        );
         assert_eq!(inner.retention_holds.len(), 1);
         assert_eq!(inner.retention_holds["h1"], rec("a"));
         inner.apply_command(&ControlCommand::ReleaseRetentionHold {
@@ -1499,7 +1551,14 @@ mod tests {
         // openraft replays committed entries on snapshot install
         // followed by tail catch-up, and any non-idempotent apply
         // would diverge replicas.
-        assert_eq!(resp2, ControlResponse::NamespaceCreated { shard_count: 1 });
+        assert_eq!(
+            resp2,
+            ControlResponse::NamespaceExists { namespace_id: ns() }
+        );
+        assert!(
+            !sm.apply_outcome(&cmd).1,
+            "no Raft group for a loser's shard"
+        );
         assert_eq!(sm.namespaces[&ns()].version, 1);
         assert_eq!(sm.namespaces[&ns()].shards.len(), 1);
     }

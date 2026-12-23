@@ -572,6 +572,15 @@ impl NamespaceShardMapStore {
             .contains_key(namespace_id)
     }
 
+    /// The tenant that owns the namespace, if it is in the store.
+    pub fn namespace_tenant(&self, namespace_id: &str) -> Option<OrgId> {
+        self.maps
+            .read()
+            .lock_or_die("shard_topology.unknown")
+            .get(namespace_id)
+            .map(|m| m.tenant_id)
+    }
+
     /// Create an alias: lookups for `alias` resolve to `target`.
     pub fn alias(&self, alias: &str, target: &str) {
         let maps = self.maps.read().lock_or_die("shard_topology.unknown");

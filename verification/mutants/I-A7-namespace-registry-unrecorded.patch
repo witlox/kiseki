@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -473,8 +473,8 @@
+         };
+         // Maintenance mode refuses here: the refusal is the recorded outcome.
+         let namespaces = Arc::clone(&self.namespaces);
+-        self.recorded("namespace", actor, action, move || namespaces.create(ns))
+-            .await?;
++        let _ = (actor, action);
++        namespaces.create(ns).map_err(|e| to_status(&e))?;
+         // Retrieve to get auto-assigned shard_id.
+         let created = self.namespaces.get(&id).map_err(|e| to_status(&e))?;
+         Ok(Response::new(pb::CreateNamespaceResponse {

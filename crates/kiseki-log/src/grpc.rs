@@ -98,19 +98,7 @@ fn to_status(e: &LogError) -> Status {
 
 #[allow(clippy::result_large_err)]
 fn proto_op_to_domain(op: i32) -> Result<crate::delta::OperationType, Status> {
-    match op {
-        1 => Ok(crate::delta::OperationType::Create),
-        2 => Ok(crate::delta::OperationType::Update),
-        3 => Ok(crate::delta::OperationType::Delete),
-        4 => Ok(crate::delta::OperationType::Rename),
-        5 => Ok(crate::delta::OperationType::SetAttribute),
-        6 => Ok(crate::delta::OperationType::Finalize),
-        7 => Ok(crate::delta::OperationType::NamespaceCreate),
-        8 => Ok(crate::delta::OperationType::MigrateChunkLocations),
-        _ => Err(Status::invalid_argument(format!(
-            "unknown operation type: {op}"
-        ))),
-    }
+    proto_op_to_domain_str(op).map_err(Status::invalid_argument)
 }
 
 /// Convert a Rust `AppendChunkAndDeltaRequest` to its proto form for
@@ -236,8 +224,10 @@ pub fn proto_to_append_chunk_and_delta(
     })
 }
 
-/// `proto_op_to_domain` with a `String` error, for the tonic-free
-/// [`proto_to_append_chunk_and_delta`] decode path.
+/// The operation of a delta another node sent, here or in a write intent.
+/// It carries clients' writes. A `NamespaceCreate` sets a namespace's owner and
+/// policy on every node, so a node certificate that could send one would change
+/// both with no record (I-A7, D41). No forwarding path sends it.
 fn proto_op_to_domain_str(op: i32) -> Result<crate::delta::OperationType, String> {
     match op {
         1 => Ok(crate::delta::OperationType::Create),
@@ -246,7 +236,11 @@ fn proto_op_to_domain_str(op: i32) -> Result<crate::delta::OperationType, String
         4 => Ok(crate::delta::OperationType::Rename),
         5 => Ok(crate::delta::OperationType::SetAttribute),
         6 => Ok(crate::delta::OperationType::Finalize),
-        7 => Ok(crate::delta::OperationType::NamespaceCreate),
+        7 => Err(
+            "a NamespaceCreate delta is appended only by the node that decides it, which \
+             records it (I-A7)"
+                .into(),
+        ),
         8 => Ok(crate::delta::OperationType::MigrateChunkLocations),
         _ => Err(format!("unknown operation type: {op}")),
     }
@@ -648,4 +642,50 @@ fn chunk_ref_from_proto(
         ChunkId(bytes),
         c.wrapped_secret,
     ))
+}
+
+#[cfg(test)]
+mod remote_operation_tests {
+    use super::*;
+    use crate::delta::OperationType;
+
+    #[test]
+    fn a_remote_node_cannot_append_a_namespace_creation() {
+        let creation = domain_op_to_proto(OperationType::NamespaceCreate);
+        let refused = proto_op_to_domain(creation).unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused:?}");
+        assert!(refused.message().contains("I-A7"), "{refused:?}");
+        // The other two ways in: a forwarded append and a write intent.
+        let mut sent = kiseki_proto::v1::AppendChunkAndDeltaRequest {
+            shard_id: Some(kiseki_proto::v1::ShardId {
+                value: uuid::Uuid::from_u128(1).to_string(),
+            }),
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: uuid::Uuid::from_u128(1).to_string(),
+            }),
+            operation: domain_op_to_proto(OperationType::Create),
+            timestamp: Some(kiseki_proto::v1::DeltaTimestamp {
+                hlc: Some(kiseki_proto::v1::HybridLogicalClock::default()),
+                wall: Some(kiseki_proto::v1::WallTime::default()),
+                quality: 1,
+            }),
+            hashed_key: vec![0; 32],
+            ..Default::default()
+        };
+        proto_to_append_chunk_and_delta(sent.clone()).unwrap();
+        sent.operation = creation;
+        let refused = proto_to_append_chunk_and_delta(sent).unwrap_err();
+        assert!(refused.contains("I-A7"), "{refused}");
+        for op in [
+            OperationType::Create,
+            OperationType::Update,
+            OperationType::Delete,
+            OperationType::Rename,
+            OperationType::SetAttribute,
+            OperationType::Finalize,
+            OperationType::MigrateChunkLocations,
+        ] {
+            assert_eq!(proto_op_to_domain(domain_op_to_proto(op)).unwrap(), op);
+        }
+    }
 }

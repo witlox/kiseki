@@ -5,7 +5,7 @@
 //! single bootstrap shard at startup — fine when every namespace lived
 //! on that one shard, but the ADR-033 §4 / §1 multi-shard topology
 //! puts each tenant namespace on its own per-namespace shard (created
-//! at first-touch by `ControlPlaneProvisioner`). Without a hydrator
+//! at first-touch by `ControlPlaneNamespaces`). Without a hydrator
 //! polling those shards, followers would never install the
 //! composition rows for objects PUT through their per-shard Raft log,
 //! so cross-node S3 GET in fresh tenant buckets returned 404.

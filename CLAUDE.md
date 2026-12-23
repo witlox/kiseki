@@ -119,7 +119,8 @@ an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
 Kernel coverage is **140/159** referenced from production (19 orphaned,
-19 allowlisted, 9 wrapper-only, 28 test-only; 2026-12-22, after
+19 allowlisted, 8 wrapper-only, 27 test-only, re-measured 2026-12-23; the
+changes below are as of 2026-12-22, after
 `effective_staleness_ms` gained its production caller
 `await_object_read_floor` (test-only 29 → 28), and before that the new
 `posix_read_floor_met` gained its caller `await_posix_read_floor`; before,
@@ -226,7 +227,7 @@ Re-run on real hardware still pending. See
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
 work recorded through Phase 23f; Phase 24, pulling code and tests to
 the theorem lemma by lemma, opened 2026-12-15 and closed 2026-12-17;
-Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 17 ENFORCED, 15 WIRED, 13 UNBUILT of 45 (2026-12-22: I-V1 WIRED → ENFORCED (the same round and kernel keep the boundary at or below every replica's view; new bridge `bridge_I_V1_members`); I-L4 WIRED → ENFORCED (the watermark round gathers learners as well as voters, so pruning never passes a learner's hydrator; new bridge `bridge_I_L4_members` from the round's kernel); I-T1 UNBUILT → WIRED → ENFORCED (the gateway's tenant-ownership checks call the verified kernel; S3, NFS and pNFS DS refuse another tenant's certificate at the handshake; a cross-tenant scenario over native and S3 kills both mutants); I-V3 WIRED → ENFORCED (the drain seals a voter before removing it, FUSE rides POSIX verbs, FUSE over HTTP refused); I-CS2 WIRED → ENFORCED (control-plane, bootstrap-shard and own-shard confirmation close the unknown-namespace finding); before that, I-CS2 UNBUILT → WIRED (the object read floor, D27b as an architect default; ENFORCED withheld on an adversary finding); I-V3 UNBUILT → WIRED (the POSIX read barrier); 2026-12-21: I-T3 UNBUILT → WIRED (#503), I-V1 UNBUILT → WIRED (views are log consumers), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-N3 WIRED → ENFORCED through the drain unit's `voter_removal_keeps_floor`, I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
+Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 17 ENFORCED, 16 WIRED, 12 UNBUILT of 45 (2026-12-23: I-A7 UNBUILT → WIRED (every produced event class is recorded before it happens, the control-plane leader's relay of a forwarded command included; classes nothing produces are gated); 2026-12-22: I-V1 WIRED → ENFORCED (the same round and kernel keep the boundary at or below every replica's view; new bridge `bridge_I_V1_members`); I-L4 WIRED → ENFORCED (the watermark round gathers learners as well as voters, so pruning never passes a learner's hydrator; new bridge `bridge_I_L4_members` from the round's kernel); I-T1 UNBUILT → WIRED → ENFORCED (the gateway's tenant-ownership checks call the verified kernel; S3, NFS and pNFS DS refuse another tenant's certificate at the handshake; a cross-tenant scenario over native and S3 kills both mutants); I-V3 WIRED → ENFORCED (the drain seals a voter before removing it, FUSE rides POSIX verbs, FUSE over HTTP refused); I-CS2 WIRED → ENFORCED (control-plane, bootstrap-shard and own-shard confirmation close the unknown-namespace finding); before that, I-CS2 UNBUILT → WIRED (the object read floor, D27b as an architect default; ENFORCED withheld on an adversary finding); I-V3 UNBUILT → WIRED (the POSIX read barrier); 2026-12-21: I-T3 UNBUILT → WIRED (#503), I-V1 UNBUILT → WIRED (views are log consumers), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-N3 WIRED → ENFORCED through the drain unit's `voter_removal_keeps_floor`, I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
@@ -315,22 +316,24 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 ## Pre-commit
 
 Run `make` before committing. `make verify` is an alias for `check`
-and runs **fifteen** targets, not four: `rust-fmt-check`, `rust-clippy`,
-`test-fast`, `arch-check`, plus **eleven** Python gates —
+and runs **sixteen** targets, not four: `rust-fmt-check`, `rust-clippy`,
+`test-fast`, `arch-check`, plus **twelve** Python gates —
 `kernel-coverage`, `invariant-attribution`, `unit-source-integrity`,
 `unbound-steps`, `self-witnessing-steps`, `adr-impl-refs` (ADRs must not
 cite implementation that does not exist), `adr-mirror`
 (`docs/decisions/adr/` must be a byte-exact copy of
 `specs/architecture/adr/`; fix with `make docs-sync`), `theorem-sync`,
 `lemma-index`, `lemma-obligations` (one evidence row per safety lemma,
-no verdict above its evidence; Phase 24) and `kernel-bridge-sync` (a
+no verdict above its evidence; Phase 24), `absent-producers` (the I-A7
+event classes nothing produces still have no producer) and
+`kernel-bridge-sync` (a
 kernel predicate restated in a bridge is byte-identical to its Anneal
 unit's `Spec.lean`; Phase 24 — the fast pre-check; the binding check is
 `verify.sh`'s Lean link step, which proves each restatement equal to the
 unit's own definition by `rfl`). Derive the list
 from the `check:` line rather than trusting this count.
 
-Nine of the eleven are regex heuristics over source text — strictly weaker
+Ten of the twelve are regex heuristics over source text — strictly weaker
 than the proofs they police, and the only thing connecting the proofs to
 shipped code. `adr-mirror` and `kernel-bridge-sync` are the exceptions:
 they compare bytes, so they are exact. It exists because the two ADR trees are hand-maintained copies and

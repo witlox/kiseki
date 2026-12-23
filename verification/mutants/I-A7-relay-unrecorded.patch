@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2032,8 +2032,8 @@
+             let cmd = cmd
+                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
+                 .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;
+-            self.record_relay(&ctrl.state(), fabric_id.as_deref(), &cmd)
+-                .await?;
++            // MUTANT: a forwarded command is proposed with no record of it
++            let _ = self.record_relay(&ctrl.state(), fabric_id.as_deref(), &cmd);
+             let submitted = if req.get_ref().wait_for_voters {
+                 ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
+                     .await

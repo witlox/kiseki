@@ -1,0 +1,20 @@
+diff --git a/crates/kiseki-control/src/control_audit.rs b/crates/kiseki-control/src/control_audit.rs
+--- a/crates/kiseki-control/src/control_audit.rs
++++ b/crates/kiseki-control/src/control_audit.rs
+@@ -231,15 +231,7 @@
+     let place = place(&actor).await?;
+     let work = async move {
+         let _place = place;
+-        recorder
+-            .commit(&actor, &action, &AuditPhase::Requested)
+-            .await
+-            .map_err(|e| {
+-                Status::unavailable(format!(
+-                    "audit log: {}; {action:?} not attempted",
+-                    e.message()
+-                ))
+-            })?;
++        // MUTANT: the action runs with no record before it
+         let result = tokio::time::timeout(EFFECT_LIMIT, effect())
+             .await
+             .unwrap_or_else(|_| {

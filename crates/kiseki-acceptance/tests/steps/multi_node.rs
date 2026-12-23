@@ -1622,11 +1622,11 @@ pub(crate) async fn composition_chunks_any_node(
     }
 }
 
-/// `GET /admin/chunk/{chunk_id}` on `node`, returning the parsed body
+/// `GET /admin/test/chunk/{chunk_id}` on `node`, returning the parsed body
 /// (or an empty `Value::Null` on error — callers handle missing
 /// fields gracefully).
 pub(crate) async fn inspect_chunk(node: &NodeHandle, chunk_id_hex: &str) -> serde_json::Value {
-    let url = node.admin_url(&format!("admin/chunk/{chunk_id_hex}"));
+    let url = node.admin_url(&format!("admin/test/chunk/{chunk_id_hex}"));
     match node.http.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
             resp.json().await.unwrap_or(serde_json::Value::Null)

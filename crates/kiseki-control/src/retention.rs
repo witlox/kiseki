@@ -59,6 +59,16 @@ pub trait RetentionHoldRegistry: Send + Sync {
     async fn hold_scope(&self, _hold_id: &str) -> Option<DurableHoldScope> {
         None
     }
+
+    /// The tenant whose data `scope` is, in whose trail the hold is recorded
+    /// (`theorem.md` §4 (A), export). `None` for a namespace this node does
+    /// not know: a scope is free text, and any hold stops all reclaim.
+    async fn hold_tenant(&self, scope: &DurableHoldScope) -> Option<kiseki_common::ids::OrgId> {
+        match scope {
+            DurableHoldScope::Org(org) => Some(*org),
+            DurableHoldScope::Namespace(_) => None,
+        }
+    }
 }
 
 /// A retention hold on a namespace.

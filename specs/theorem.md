@@ -361,6 +361,26 @@ invariants mention are not in the table, and so (A) does not cover them.
 
 Adding either kind back is a spec change (D13b).
 
+**What a policy-enforcement denial is (G44).** A refusal of a request that is
+authenticated, authorized and well formed, made because of a policy an
+administrator set for a tenant, a namespace or the cluster: a quota, a
+compliance tag, a retention hold, a residency rule, a namespace's read-only
+flag, a tenant's required `workflow_ref`. Four refusals are not one:
+- **A failed identity or authorization check.** Nothing was enforced against a
+  permitted request. On the native path `I-NG7` records it as a security
+  failure.
+- **An operational state:** maintenance mode (`I-O6`), an election, a lost
+  quorum, a drain. The refusal is retriable and says when to come back, not
+  what is allowed. Entering and leaving maintenance is recorded as the
+  administrator's act.
+- **A resource limit:** a full pool, or the native stream cap, which `I-NG7`
+  records.
+- **An internal step that waits,** such as chunk reclamation under a retention
+  hold. No request was refused.
+
+A **policy change** is one an administrator makes to a running cluster. The
+profile a node is started with is configuration (`I-O10`), not such a change.
+
 This resolves the catalogue's long-deferred "audit event enumeration"
 item. It is a **spec** enumeration; which of these the code emits is
 ADR-057's and its escalation's concern, not this file's.

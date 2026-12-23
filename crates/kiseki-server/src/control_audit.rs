@@ -28,10 +28,9 @@ impl ControlAuditLog {
 
 /// The event an action's record is: type, tenant and description.
 ///
-/// An org-scoped hold is attributed to the org, so the record lands in
-/// that tenant's shard and its export. A namespace-scoped hold is
-/// system-scoped with the namespace named: which tenant owns a namespace
-/// is not resolved here (architect interim, 2026-12-21).
+/// A hold is attributed to the tenant whose data it is on, so the record
+/// lands in that tenant's shard and its export. One on a namespace the
+/// control plane does not know is system-scoped, with the name given.
 #[allow(
     clippy::too_many_lines,
     reason = "one exhaustive match: a new action must be mapped here"
@@ -49,30 +48,34 @@ pub(crate) fn describe(
         AuditPhase::Refused(why) => format!("failed, outcome unconfirmed: {why}"),
     };
     match action {
-        ControlAuditAction::SetRetentionHold(h) => {
-            let (tenant, scope) = match &h.scope {
-                DurableHoldScope::Org(org) => (Some(*org), format!("org {}", org.0)),
-                DurableHoldScope::Namespace(ns) => (None, format!("namespace {ns}")),
+        ControlAuditAction::SetRetentionHold { hold: h, tenant } => {
+            let scope = match &h.scope {
+                DurableHoldScope::Org(org) => format!("org {}", org.0),
+                DurableHoldScope::Namespace(ns) => format!("namespace {ns}"),
             };
             (
                 AuditEventType::PolicyChange,
-                tenant,
+                *tenant,
                 format!(
                     "SetRetentionHold {} on {scope} (ttl {}s, reason {:?}): {outcome}",
                     h.hold_id, h.ttl_seconds, h.reason
                 ),
             )
         }
-        ControlAuditAction::ReleaseRetentionHold { hold_id, scope } => {
-            // In the trail its hold was set in (review F3).
-            let (tenant, on) = match scope {
-                Some(DurableHoldScope::Org(org)) => (Some(*org), format!(" on org {}", org.0)),
-                Some(DurableHoldScope::Namespace(ns)) => (None, format!(" on namespace {ns}")),
-                None => (None, String::new()),
+        ControlAuditAction::ReleaseRetentionHold {
+            hold_id,
+            scope,
+            tenant,
+        } => {
+            let on = match scope {
+                Some(DurableHoldScope::Org(org)) => format!(" on org {}", org.0),
+                Some(DurableHoldScope::Namespace(ns)) => format!(" on namespace {ns}"),
+                None => String::new(),
             };
             (
                 AuditEventType::PolicyChange,
-                tenant,
+                // In the trail its hold was set in (review F3).
+                *tenant,
                 format!("ReleaseRetentionHold {hold_id}{on}: {outcome}"),
             )
         }
@@ -489,12 +492,15 @@ mod tests {
         let audit = Arc::new(AuditLog::new());
         let log = ControlAuditLog::new(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>, 1);
         let org = OrgId(uuid::Uuid::from_u128(7));
-        let action = ControlAuditAction::SetRetentionHold(DurableHold {
-            hold_id: "lit-1".into(),
-            scope: DurableHoldScope::Org(org),
-            ttl_seconds: 0,
-            reason: "case 7".into(),
-        });
+        let action = ControlAuditAction::SetRetentionHold {
+            hold: DurableHold {
+                hold_id: "lit-1".into(),
+                scope: DurableHoldScope::Org(org),
+                ttl_seconds: 0,
+                reason: "case 7".into(),
+            },
+            tenant: Some(org),
+        };
         log.commit("CN=ops-alice", &action, &AuditPhase::Requested)
             .await
             .expect("committed");
@@ -521,23 +527,27 @@ mod tests {
     #[test]
     fn each_hold_action_is_described() {
         let org = OrgId(uuid::Uuid::from_u128(7));
-        let ns_set = ControlAuditAction::SetRetentionHold(DurableHold {
-            hold_id: "h".into(),
-            scope: DurableHoldScope::Namespace("trials".into()),
-            ttl_seconds: 5,
-            reason: "r".into(),
-        });
+        let ns_set = ControlAuditAction::SetRetentionHold {
+            hold: DurableHold {
+                hold_id: "h".into(),
+                scope: DurableHoldScope::Namespace("trials".into()),
+                ttl_seconds: 5,
+                reason: "r".into(),
+            },
+            tenant: Some(org),
+        };
         assert_eq!(
             describe(&ns_set, &AuditPhase::Requested),
             (
                 AuditEventType::PolicyChange,
-                None,
+                Some(org),
                 "SetRetentionHold h on namespace trials (ttl 5s, reason \"r\"): requested".into()
             )
         );
         let release = ControlAuditAction::ReleaseRetentionHold {
             hold_id: "h".into(),
             scope: Some(DurableHoldScope::Org(org)),
+            tenant: Some(org),
         };
         assert_eq!(
             describe(&release, &AuditPhase::Applied),
@@ -557,6 +567,7 @@ mod tests {
         let unknown = ControlAuditAction::ReleaseRetentionHold {
             hold_id: "h".into(),
             scope: None,
+            tenant: None,
         };
         assert_eq!(
             describe(&unknown, &AuditPhase::Requested),
@@ -578,6 +589,7 @@ mod tests {
         let action = ControlAuditAction::ReleaseRetentionHold {
             hold_id: "lit-1".into(),
             scope: None,
+            tenant: None,
         };
         let err = log
             .commit("x", &action, &AuditPhase::Requested)

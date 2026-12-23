@@ -29,9 +29,11 @@
   Each native op is an `emit` event; the audit log grows by
   `List.replicate n (single …)` where `n` is the module's own count
   (`auditEvents`, `leaseAuditEvents`). A dispatched data-plane op is class
-  `dataPlane`; an op rejected at the proto boundary is a policy-enforcement
-  denial, class `policy` (`theorem.md` §4 (A) table); every lease op is
-  class `lease`.
+  `dataPlane`; an op rejected at the proto boundary is class `policy`; every
+  lease op is class `lease`. `policy` is wider here than `theorem.md` §4 (A)
+  defines it (G44): the module does not say why an op was rejected, so failed
+  identity checks are in it too. Every rejection is recorded, so the denials
+  among them are.
 
   Proved: `I_NG7` for every trace; `Recorded _ .policy` — the second
   conjunct of `I_A7` — for every trace; `I_NG23` for every trace. A
@@ -267,8 +269,9 @@ inductive NOp where
   | lease (id : Nat) (ten : TenantId) (l : LeaseOp)
   | idle
 
-/-- A dispatched op is a data-plane event; a proto-boundary rejection is a
-    policy-enforcement denial (`theorem.md` §4 (A)). -/
+/-- A dispatched op is a data-plane event. A proto-boundary rejection counts
+    as `policy`, whatever its reason: wider than a policy-enforcement denial
+    (`theorem.md` §4 (A), G44). -/
 def clsOf : OpOutcome → Cls
   | .dispatched => .dataPlane
   | .rejectedAtProto => .policy

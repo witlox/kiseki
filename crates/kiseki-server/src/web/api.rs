@@ -30,7 +30,7 @@ pub struct UiState {
     /// leader endpoint surfaces the hydrator's halt flag from here so
     /// load balancers can route around a halted node.
     pub compositions: Option<Arc<kiseki_composition::composition::CompositionStore>>,
-    /// Local chunk store — `/admin/chunk/{id}` reports per-node fragment
+    /// Local chunk store — `/admin/test/chunk/{id}` reports per-node fragment
     /// presence by calling `list_fragments` on this handle. Operators
     /// use the endpoint to debug placement / GC / under-replication.
     pub local_chunk_store: Option<Arc<dyn kiseki_chunk::AsyncChunkOps>>,
@@ -199,7 +199,6 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         .route("/ui/api/ops/maintenance", post(ops_maintenance))
         .route("/ui/api/ops/backup", post(ops_backup))
         .route("/ui/api/ops/scrub", post(ops_scrub))
-        .route("/admin/chunk/{chunk_id}", get(admin_inspect_chunk))
         .route(
             "/admin/composition/{composition_id}",
             get(admin_inspect_composition),
@@ -216,6 +215,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         //                                                  Raft leadership (run on its leader)
         //   GET  /admin/test/control/leader              — the control-plane leader
         //   GET  /admin/test/composition/{id}            — an object record, unapproved
+        //   GET  /admin/test/chunk/{id}                  — a chunk on this node
         //   DELETE /admin/test/chunk/{id}/fragment/{idx} — drop a single
         //                                                  local fragment file
         //   POST /admin/test/shard/{id}/advance-watermark/{pos} — drive the
@@ -245,6 +245,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
             post(admin_test_transfer_leader),
         )
         .route("/admin/test/control/leader", get(admin_test_control_leader))
+        .route("/admin/test/chunk/{chunk_id}", get(admin_test_chunk))
         .route(
             "/admin/test/composition/{composition_id}",
             get(admin_test_composition),
@@ -757,22 +758,26 @@ async fn shard_leader(
     }
 }
 
-/// `GET /admin/chunk/{chunk_id}` — debug a single chunk's cluster
-/// state and per-node fragment presence.
+/// `GET /admin/test/chunk/{chunk_id}` — a single chunk's cluster state and
+/// per-node fragment presence, for the test harness. A tenant's data, and a
+/// chunk id does not say whose, so no production route serves it (I-A7).
 ///
 /// `chunk_id` is the 64-hex-char content-addressed chunk identifier
 /// (the 32-byte HMAC). Returns the row this node holds in
 /// `cluster_chunk_state` (refcount + placement + tombstone bit) and
 /// the indices of fragments present in the local chunk store.
-/// Operators (and the BDD acceptance suite) query each node and merge
+/// The BDD acceptance suite queries each node and merges
 /// the results to reason about replication and GC. Read-only; reads
 /// the *local* Raft state-machine view — followers may report a
 /// slightly stale `cluster_chunk_state` while their hydrator catches
 /// up.
-async fn admin_inspect_chunk(
+async fn admin_test_chunk(
     State(state): State<UiState>,
     axum::extract::Path(chunk_id_str): axum::extract::Path<String>,
 ) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
     let Some(chunk_id) = parse_chunk_id_hex(&chunk_id_str) else {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -844,9 +849,7 @@ async fn admin_inspect_chunk(
 }
 
 /// `GET /admin/composition/{composition_id}` — return the chunk-id
-/// list for a given composition. Used by tooling to chain into
-/// `/admin/chunk/{chunk_id}` (operators rarely have a chunk id at
-/// hand; they have the S3 etag, which is the composition id).
+/// list for a given composition.
 ///
 /// A tenant's object record: I-A7, see [`super::tenant_reads`].
 async fn admin_inspect_composition(
@@ -1605,6 +1608,25 @@ mod ui_router_auth_tests {
         let router = ui_router(ui_state_with_audit(false), auth_tier_open());
         let got = status_of(router, get_req("/admin/audit/query?local_only=true", None)).await;
         assert_eq!(got, StatusCode::OK);
+    }
+
+    /// I-A7: what a chunk id tells (size, refcount, age) is tenant data. No
+    /// production route serves it, and the harness's needs the test knobs.
+    #[tokio::test]
+    async fn a_chunk_is_not_inspected_without_the_test_knobs() {
+        let id = "ab".repeat(32);
+        for (route, want) in [
+            ("/admin/chunk", StatusCode::NOT_FOUND),
+            ("/admin/test/chunk", StatusCode::FORBIDDEN),
+        ] {
+            let open = AuthConfig {
+                cluster_info_public: true,
+                ..auth_tier_open()
+            };
+            let router = ui_router(minimal_ui_state(), open);
+            let got = status_of(router, get_req(&format!("{route}/{id}"), None)).await;
+            assert_eq!(got, want, "{route}");
+        }
     }
 
     #[tokio::test]

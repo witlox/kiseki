@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-log/src/grpc.rs b/crates/kiseki-log/src/grpc.rs
+--- a/crates/kiseki-log/src/grpc.rs
++++ b/crates/kiseki-log/src/grpc.rs
+@@ -236,11 +236,7 @@
+         4 => Ok(crate::delta::OperationType::Rename),
+         5 => Ok(crate::delta::OperationType::SetAttribute),
+         6 => Ok(crate::delta::OperationType::Finalize),
+-        7 => Err(
+-            "a NamespaceCreate delta is appended only by the node that decides it, which \
+-             records it (I-A7)"
+-                .into(),
+-        ),
++        7 => Ok(crate::delta::OperationType::NamespaceCreate), // MUTANT
+         8 => Ok(crate::delta::OperationType::MigrateChunkLocations),
+         _ => Err(format!("unknown operation type: {op}")),
+     }

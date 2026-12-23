@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3235,7 +3235,7 @@
+         if active_nodes.is_empty() {
+             active_nodes.push(kiseki_common::ids::NodeId(cfg.node_id));
+         }
+-        gw.set_namespace_provisioner(Arc::new(crate::first_touch::ControlPlaneNamespaces {
++        drop(Arc::new(crate::first_touch::ControlPlaneNamespaces { // MUTANT: not wired
+             control: Arc::clone(control),
+             registry: Arc::clone(registry),
+             audit: namespace_audit,

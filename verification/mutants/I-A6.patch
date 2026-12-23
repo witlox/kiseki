@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1206,7 +1206,7 @@
+@@ -1239,7 +1239,7 @@
                  .into_iter()
                  .map(|(name, before, after)| format!("SetTuningParams {name}: {before} -> {after}"))
                  .collect();
@@ -9,8 +9,8 @@ diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/sr
 +            if let Some(audit) = self.audit.as_ref().filter(|_| false) { // MUTANT (I-A6): no tuning records
                  for line in &planned {
                      audit
-                         .append_committed(self.admin_record(&admin, format!("{line}: requested")))
-@@ -1219,7 +1219,7 @@
+                         .append_committed(self.admin_record(
+@@ -1256,7 +1256,7 @@
                  }
              }
              let result = tuning.set(params).await;

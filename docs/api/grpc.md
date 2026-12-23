@@ -99,8 +99,7 @@ organization, project or workload is created. Compliance tags can be set
 only when an organization or project is created. No RPC sets a
 namespace's tags.
 
-Every RPC above that changes something, except `CreateNamespace`, is
-recorded in the audit log first, and refused if it cannot be (I-A7). A caller
+Every RPC above that changes something is recorded in the audit log first, and refused if it cannot be (I-A7). A caller
 has one such change in progress at a time on a node. Its next one waits, and
 is refused after 10 seconds. A change that has not answered in 20 seconds
 returns `DEADLINE_EXCEEDED` and may still take effect.

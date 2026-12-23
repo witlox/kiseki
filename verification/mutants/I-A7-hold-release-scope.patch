@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
 --- a/crates/kiseki-server/src/control_audit.rs
 +++ b/crates/kiseki-server/src/control_audit.rs
-@@ -62,7 +62,7 @@
-         ControlAuditAction::ReleaseRetentionHold { hold_id, scope } => {
-             // In the trail its hold was set in (review F3).
-             let (tenant, on) = match scope {
--                Some(DurableHoldScope::Org(org)) => (Some(*org), format!(" on org {}", org.0)),
-+                Some(DurableHoldScope::Org(org)) => (None, format!(" on org {}", org.0)), // MUTANT: release not in the tenant trail
-                 Some(DurableHoldScope::Namespace(ns)) => (None, format!(" on namespace {ns}")),
-                 None => (None, String::new()),
+@@ -74,8 +74,7 @@
              };
+             (
+                 AuditEventType::PolicyChange,
+-                // In the trail its hold was set in (review F3).
+-                *tenant,
++                tenant.and(None), // MUTANT: release not in the tenant trail
+                 format!("ReleaseRetentionHold {hold_id}{on}: {outcome}"),
+             )
+         }

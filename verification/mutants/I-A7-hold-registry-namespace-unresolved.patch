@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -178,7 +178,7 @@
+         }
+         match scope {
+             crate::retention::DurableHoldScope::Namespace(ns) => {
+-                org_id_of(&self.namespaces.get(ns).ok()?.org_id)
++                org_id_of(&self.namespaces.get(ns).ok()?.org_id).filter(|_| false) // MUTANT
+             }
+             crate::retention::DurableHoldScope::Org(org) => Some(*org),
+         }

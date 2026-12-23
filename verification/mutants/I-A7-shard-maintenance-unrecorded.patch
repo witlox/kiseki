@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2038,8 +2038,9 @@
-                 m.set(shard, r.enabled);
-                 Ok(())
+@@ -2063,8 +2063,9 @@
+                 Some(log) => log.shard_health(shard).await.ok().map(|i| i.tenant_id),
+                 None => None,
              };
--            self.audited(&admin, action, set, |()| String::new())
+-            self.audited(&admin, tenant, action, set, |()| String::new())
 -                .await?;
-+            let _ = (&admin, action);
++            let _ = (&admin, tenant, action);
 +            let done: Result<(), Status> = set.await;
 +            done?;
              // committed_at_log_index = 0 — node-local mutation;

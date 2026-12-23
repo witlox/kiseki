@@ -1201,25 +1201,19 @@ async fn when_admin_create_sharded_ns(w: &mut KisekiWorld, shards: u32) {
 }
 
 /// I-A7: S3 `CreateBucket` of a fresh bucket, which provisions its
-/// namespace through the gateway's first touch. Sent to the node that
-/// accepted the admin namespace create, the control-plane leader: on a
-/// follower the provisioner refuses and the gateway falls back to a local
-/// single-shard namespace, which proposes no `CreateNamespace`.
-#[when("a client creates a new S3 bucket on the control-plane leader")]
-async fn when_create_new_bucket_on_leader(w: &mut KisekiWorld) {
+/// namespace through the gateway's first touch. Sent to a control-plane
+/// follower, which records it and forwards the command to the leader. Before
+/// 2026-12-23 a follower made a local namespace instead, with no record.
+#[when("a client creates a new S3 bucket on a control-plane follower")]
+async fn when_create_new_bucket_on_follower(w: &mut KisekiWorld) {
     let bucket = format!("ia7-{}", uuid::Uuid::new_v4().simple());
-    let leader_port: u16 = w
-        .cluster
-        .name_index_state
-        .get("ns99_leader_port")
-        .and_then(|p| p.parse().ok())
-        .expect("the admin namespace step recorded the leader's port");
     let (base, http) = {
         let g = cluster(w);
+        let leader = control_leader(g).await;
         let n = g
-            .nodes()
-            .find(|n| n.ports.metrics == leader_port)
-            .expect("one node has the leader's port");
+            .running_nodes()
+            .find(|n| n.node_id != leader)
+            .expect("a node other than the control-plane leader");
         (n.s3_base.clone(), n.http.clone())
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -1831,7 +1825,7 @@ async fn then_chunks_evacuated(w: &mut KisekiWorld, width: u32, drained: u64) {
     for c in &chunks {
         let mut held = std::collections::BTreeSet::new();
         for node in guard.nodes().filter(|n| n.node_id != drained) {
-            let v = get_json(node, &format!("admin/chunk/{c}")).await;
+            let v = get_json(node, &format!("admin/test/chunk/{c}")).await;
             // Fragment 0 may be stored as the whole chunk (PutFragment
             // writes index 0 through `write_chunk`), so it is read from
             // `fragment0_bytes`: what `GetFragment(0)` serves. Not
@@ -3451,22 +3445,41 @@ async fn then_both_forwarded_acked(w: &mut KisekiWorld) {
 /// outcome after, through the replicated audit log, so every replica holds
 /// all four records, in order, as policy changes by an authenticated admin.
 #[then(
-    regex = r#"^every node's audit log records retention hold "([^"]+)" placed and released as policy changes$"#
+    regex = r#"^every node's audit log records retention hold "([^"]+)" placed and released as policy changes in the owning tenant's trail$"#
 )]
 async fn then_hold_recorded_everywhere(w: &mut KisekiWorld, hold_id: String) {
     let expected = [
         format!("SetRetentionHold {hold_id} on namespace default (ttl 0s"),
         format!("ReleaseRetentionHold {hold_id} on namespace default: requested"),
         format!("ReleaseRetentionHold {hold_id} on namespace default: applied"),
+        format!("relayed: SetRetentionHold(id={hold_id})"),
+        format!("relayed: ReleaseRetentionHold(id={hold_id})"),
     ];
+    // The bootstrap tenant owns "default".
+    let owner = uuid::Uuid::from_u128(1).to_string();
     let guard = cluster(w);
     for node in guard.running_nodes() {
-        let events = audit_events_on_node_once(node, |ev| {
-            expected
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let events = loop {
+            let ev = tenant_audit_events_on_node(node, &owner).await;
+            let all = expected
                 .iter()
-                .all(|needle| audit_event_naming(ev, needle).is_some())
-        })
-        .await;
+                .all(|needle| audit_event_naming(&ev, needle).is_some());
+            if all || std::time::Instant::now() >= deadline {
+                break ev;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        for relay in &expected[3..] {
+            let e = audit_event_naming(&events, relay)
+                .unwrap_or_else(|| panic!("node-{}: no {relay:?}: {events:#?}", node.node_id));
+            let actor = e.get("actor").and_then(serde_json::Value::as_str);
+            assert!(
+                actor.is_some_and(|a| a.starts_with("fabric/")),
+                "node-{}: a relay names the forwarding node: {e}",
+                node.node_id
+            );
+        }
         let holds: Vec<&serde_json::Value> = events
             .iter()
             .filter(|e| {
@@ -3588,7 +3601,7 @@ async fn nodes_holding_chunks_by_id(w: &KisekiWorld) -> (Vec<String>, Vec<u64>) 
     for node in guard.nodes() {
         let mut has = false;
         for c in &chunks {
-            let v = get_json(node, &format!("admin/chunk/{c}")).await;
+            let v = get_json(node, &format!("admin/test/chunk/{c}")).await;
             let local = v
                 .get("has_chunk_local")
                 .and_then(serde_json::Value::as_bool)

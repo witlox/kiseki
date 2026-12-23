@@ -273,7 +273,7 @@ impl StorageAdminGrpc {
     where
         Fut: std::future::Future<Output = Result<T, Status>>,
     {
-        self.audited(admin, action, effect, detail).await
+        self.audited(admin, None, action, effect, detail).await
     }
 
     /// I-D2: run a device state transition a cluster admin caused under
@@ -288,7 +288,8 @@ impl StorageAdminGrpc {
     where
         Fut: std::future::Future<Output = Result<T, Status>>,
     {
-        self.audited(admin, action, effect, |_| String::new()).await
+        self.audited(admin, None, action, effect, |_| String::new())
+            .await
     }
 
     /// An immediate-class admin action under audit (`theorem.md` §4 (A)
@@ -303,10 +304,12 @@ impl StorageAdminGrpc {
     ///    already happened, and the trail shows the request with no
     ///    outcome.
     ///
-    /// Without an audit store wired (tests, tools) the effect just runs.
+    /// The records go in `tenant`'s trail, if the action is on one tenant's
+    /// data. Without an audit store wired (tests, tools) the effect just runs.
     async fn audited<T, Fut>(
         &self,
         admin: &str,
+        tenant: Option<kiseki_common::ids::OrgId>,
         action: String,
         effect: Fut,
         detail: impl FnOnce(&T) -> String,
@@ -318,7 +321,7 @@ impl StorageAdminGrpc {
             return effect.await;
         };
         audit
-            .append_committed(self.admin_record(admin, format!("{action}: requested")))
+            .append_committed(self.admin_record(admin, tenant, format!("{action}: requested")))
             .await
             .map_err(|e| Status::unavailable(format!("audit log: {e}; {action} not attempted")))?;
         let result = effect.await;
@@ -330,7 +333,7 @@ impl StorageAdminGrpc {
             Err(status) => format!("{action}: refused: {}", status.message()),
         };
         if let Err(e) = audit
-            .append_committed(self.admin_record(admin, outcome))
+            .append_committed(self.admin_record(admin, tenant, outcome))
             .await
         {
             tracing::warn!(
@@ -342,9 +345,51 @@ impl StorageAdminGrpc {
         result
     }
 
-    /// An `AdminAction` event for `actor`, system-scoped, timestamp left
-    /// for the store to fill.
-    fn admin_record(&self, actor: &str, description: String) -> kiseki_audit::event::AuditEvent {
+    /// D41 step 4 (I-A7, route (a)): the leader's own record of a command a
+    /// storage node forwards, committed before it is proposed. The node that
+    /// took the request records it as well; this one stands when that node
+    /// did not, and names the node by its certificate. It claims no outcome.
+    async fn record_relay(
+        &self,
+        state: &crate::cluster_control::ControlStateMachine,
+        fabric_id: Option<&str>,
+        cmd: &crate::cluster_control::ControlCommand,
+    ) -> Result<(), Status> {
+        let Some(audit) = self.audit.as_ref() else {
+            return if self.production {
+                Err(Status::unavailable(format!(
+                    "SubmitControlCommand: no audit log; {cmd} not proposed"
+                )))
+            } else {
+                Ok(())
+            };
+        };
+        let actor = fabric_id.map_or_else(
+            || "unauthenticated (no TLS)".to_owned(),
+            |id| format!("{}/{id}", kiseki_transport::roles::ROLE_FABRIC),
+        );
+        let (event_type, tenant, what) = relayed(state, self.log_store.as_deref(), cmd).await;
+        audit
+            .append_committed(kiseki_audit::event::AuditEvent {
+                event_type,
+                ..self.admin_record(&actor, tenant, format!("relayed: {what}: requested"))
+            })
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "SubmitControlCommand: audit log: {e}; {cmd} not proposed"
+                ))
+            })
+    }
+
+    /// An `AdminAction` event for `actor`, in `tenant`'s trail or the system
+    /// one, timestamp left for the store to fill.
+    fn admin_record(
+        &self,
+        actor: &str,
+        tenant: Option<kiseki_common::ids::OrgId>,
+        description: String,
+    ) -> kiseki_audit::event::AuditEvent {
         kiseki_audit::event::AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
             timestamp: kiseki_common::time::DeltaTimestamp {
@@ -360,7 +405,7 @@ impl StorageAdminGrpc {
                 quality: kiseki_common::time::ClockQuality::Ntp,
             },
             event_type: kiseki_audit::event::AuditEventType::AdminAction,
-            tenant_id: None,
+            tenant_id: tenant,
             actor: actor.to_owned(),
             description,
             origin_node: None,
@@ -1234,7 +1279,11 @@ impl StorageAdminService for StorageAdminGrpc {
             if let Some(audit) = self.audit.as_ref() {
                 for line in &planned {
                     audit
-                        .append_committed(self.admin_record(&admin, format!("{line}: requested")))
+                        .append_committed(self.admin_record(
+                            &admin,
+                            None,
+                            format!("{line}: requested"),
+                        ))
                         .await
                         .map_err(|e| {
                             Status::unavailable(format!(
@@ -1262,7 +1311,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 };
                 for line in outcomes {
                     if let Err(e) = audit
-                        .append_committed(self.admin_record(&admin, line))
+                        .append_committed(self.admin_record(&admin, None, line))
                         .await
                     {
                         tracing::warn!(error = %e, "audit: tuning outcome record failed");
@@ -1534,12 +1583,22 @@ impl StorageAdminService for StorageAdminGrpc {
             }
             let shard = parse_shard_id(&r.shard_id)?;
             let new_shard = ShardId(uuid::Uuid::new_v4());
+            let source = |e| {
+                if matches!(e, kiseki_log::error::LogError::ShardNotFound(_)) {
+                    Status::not_found(format!("shard {} not found", r.shard_id))
+                } else {
+                    Status::internal(format!("split: read source: {e}"))
+                }
+            };
+            // The shard's tenant, whose trail the split belongs in.
+            let tenant = log.shard_health(shard).await.map_err(source)?.tenant_id;
             // I-A7 (shard topology changes), route (a), owner decision
             // 2026-12-21 (R1 rev 4): the request is committed before
             // `RecordSplit` carries the change, and the outcome after. A split
             // the audit log cannot record is not attempted.
             self.audited(
                 &admin,
+                Some(tenant),
                 // The new shard is named up front: a failure after
                 // `RecordSplit` commits is recorded as refused, and the trail
                 // must still identify the shard that now exists in topology.
@@ -1555,13 +1614,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     // the control-plane step — there's no cluster to
                     // coordinate across. The legacy `LogOps::split_shard` is
                     // self-contained for those.
-                    let source_info = log.shard_health(shard).await.map_err(|e| {
-                        if matches!(e, kiseki_log::error::LogError::ShardNotFound(_)) {
-                            Status::not_found(format!("shard {} not found", r.shard_id))
-                        } else {
-                            Status::internal(format!("split: read source: {e}"))
-                        }
-                    })?;
+                    let source_info = log.shard_health(shard).await.map_err(source)?;
                     // I-L6 split point via the full-width `(start + end) / 2`
                     // (tested in `auto_split.rs`; no Lean or Anneal unit covers it,
                     // though this comment claimed one until 2026-12-21). The per-byte form this replaces
@@ -1975,9 +2028,12 @@ impl StorageAdminService for StorageAdminGrpc {
                     "SubmitControlCommand: this node is not the control-plane leader",
                 ));
             }
+            first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
             let cmd = cmd
                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
                 .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;
+            self.record_relay(&ctrl.state(), fabric_id.as_deref(), &cmd)
+                .await?;
             let submitted = if req.get_ref().wait_for_voters {
                 ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
                     .await
@@ -2041,7 +2097,12 @@ impl StorageAdminService for StorageAdminGrpc {
                 m.set(shard, r.enabled);
                 Ok(())
             };
-            self.audited(&admin, action, set, |()| String::new())
+            // In the trail of the tenant whose shard it is.
+            let tenant = match self.log_store.as_ref() {
+                Some(log) => log.shard_health(shard).await.ok().map(|i| i.tenant_id),
+                None => None,
+            };
+            self.audited(&admin, tenant, action, set, |()| String::new())
                 .await?;
             // committed_at_log_index = 0 — node-local mutation;
             // W5 will replicate via Raft for cluster-wide effect.
@@ -2511,8 +2572,9 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
     match cmd {
         // `SplitShard` on a source leader that does not lead the control
         // plane; retention holds, access requests and their answers taken
-        // by a follower.
+        // by a follower; a gateway's first touch (`first_touch_shape`).
         C::RecordSplit { .. }
+        | C::CreateNamespace { .. }
         | C::SetRetentionHold { .. }
         | C::ReleaseRetentionHold { .. }
         | C::RecordAccessRequest { .. }
@@ -2521,8 +2583,7 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
         C::RecordMerge { .. } => merge_wired,
         // Proposed locally by the node that decides them, or (placement
         // policy, workload params, retire) by nothing in production.
-        C::CreateNamespace { .. }
-        | C::RetireShard { .. }
+        C::RetireShard { .. }
         | C::UpsertNodeInventory { .. }
         | C::SetPlacementPolicy { .. }
         | C::SetWorkloadParams { .. }
@@ -2574,8 +2635,143 @@ pub(crate) fn refused_by_control_plane(
         | R::AccessRejected { reason } => Err(Status::failed_precondition(format!(
             "{op}: refused by the control plane: {reason}"
         ))),
+        R::NamespaceExists { namespace_id } => Err(Status::already_exists(format!(
+            "{op}: namespace {namespace_id} already exists"
+        ))),
+        R::HoldExists { hold_id } => Err(Status::already_exists(format!(
+            "{op}: another hold has the id {hold_id:?}; nothing was changed"
+        ))),
         _ => Ok(()),
     }
+}
+
+/// What the record of a forwarded command is: type, the tenant whose trail it
+/// goes in, and what it does. A split is its shard's owner's, whatever
+/// namespace the command names.
+async fn relayed(
+    state: &crate::cluster_control::ControlStateMachine,
+    log: Option<&(dyn kiseki_log::LogOps + Send + Sync)>,
+    cmd: &crate::cluster_control::ControlCommand,
+) -> (
+    kiseki_audit::event::AuditEventType,
+    Option<kiseki_common::ids::OrgId>,
+    String,
+) {
+    use crate::cluster_control::commands::RetentionHoldScope as Scope;
+    use crate::cluster_control::state_machine::ShardOwner;
+    use crate::cluster_control::ControlCommand as C;
+    use kiseki_audit::event::AuditEventType::{AdminAction, PolicyChange};
+    let org = |id: &str| {
+        uuid::Uuid::parse_str(id)
+            .ok()
+            .map(kiseki_common::ids::OrgId)
+    };
+    let held = |scope: Option<Scope>| async move {
+        match scope {
+            Some(Scope::Org(o)) => Some(o),
+            Some(Scope::Namespace(ns)) => state.namespace_tenant(&ns).await,
+            None => None,
+        }
+    };
+    match cmd {
+        C::RecordSplit {
+            source_shard_id: source,
+            new_shard_id: new,
+            ..
+        }
+        | C::RecordMerge {
+            surviving_shard_id: source,
+            retired_shard_id: new,
+            ..
+        } => {
+            let tenant = match (state.split_owner(*source).await, log) {
+                (ShardOwner::Mapped(ns), _) => state.namespace_tenant(&ns).await,
+                (_, Some(log)) => log.shard_health(*source).await.ok().map(|h| h.tenant_id),
+                _ => None,
+            };
+            let what = format!("{cmd}: shards {} and {}", source.0, new.0);
+            (AdminAction, tenant, what)
+        }
+        C::CreateNamespace { tenant_id, .. } => (AdminAction, Some(*tenant_id), cmd.to_string()),
+        C::SetRetentionHold { record, .. } => (
+            PolicyChange,
+            held(Some(record.scope.clone())).await,
+            format!("{cmd} on {:?}, reason {:?}", record.scope, record.reason),
+        ),
+        C::ReleaseRetentionHold { hold_id } => {
+            let scope = state.retention_hold(hold_id).await.map(|h| h.scope);
+            (PolicyChange, held(scope).await, cmd.to_string())
+        }
+        C::RecordAccessRequest { request } => (
+            AdminAction,
+            org(&request.tenant_id),
+            format!(
+                "{cmd} by {:?} for {:?} {:?}, {:?}, {} h",
+                request.requester_id,
+                request.scope,
+                request.scope_target,
+                request.access_level,
+                request.duration_hours
+            ),
+        ),
+        C::AnswerAccessRequest { request_id, .. } => {
+            let asked = state.access_request(request_id).await;
+            let tenant = asked.and_then(|r| org(&r.tenant_id));
+            (AdminAction, tenant, cmd.to_string())
+        }
+        // Not forwardable.
+        _ => (AdminAction, None, cmd.to_string()),
+    }
+}
+
+/// I-A7: a forwarded `CreateNamespace` is a gateway's first touch and nothing
+/// more: one new shard over the whole key range, placed on voters, with no
+/// policy. A storage node cannot choose a layout or a policy this way, or
+/// put a shard that is in use into a second map.
+async fn first_touch_shape(
+    state: &crate::cluster_control::ControlStateMachine,
+    voters: &[(u64, String)],
+    cmd: &crate::cluster_control::ControlCommand,
+) -> Result<(), Status> {
+    use crate::cluster_control::ControlCommand as C;
+    let C::CreateNamespace {
+        namespace_id,
+        shards,
+        fidelity,
+        ..
+    } = cmd
+    else {
+        return Ok(());
+    };
+    // Apply answers `NamespaceExists` and changes nothing. A forward sent
+    // again after its first reply was lost ends here.
+    if state.namespace(namespace_id).await.is_some() {
+        return Ok(());
+    }
+    let denied = |why: &str| {
+        Err(Status::permission_denied(format!(
+            "SubmitControlCommand: a forwarded CreateNamespace {why}"
+        )))
+    };
+    let [shard] = shards.as_slice() else {
+        return denied("has one shard");
+    };
+    if shard.range_start != [0; 32] || shard.range_end != [0xff; 32] {
+        return denied("covers the whole key range");
+    }
+    if *fidelity != crate::cluster_control::NamespaceFidelity::default() {
+        return denied("carries no policy");
+    }
+    let is_voter = |n: &kiseki_common::ids::NodeId| voters.iter().any(|(id, _)| *id == n.0);
+    if !is_voter(&shard.leader_node) || !shard.members.iter().all(is_voter) {
+        return denied("is placed on voters");
+    }
+    if state.split_owner(shard.shard_id).await
+        != crate::cluster_control::state_machine::ShardOwner::Unknown
+    {
+        return denied("names a new shard");
+    }
+    Ok(())
 }
 
 /// Who may propose `cmd` through `SubmitControlCommand` (D41, owner
@@ -4448,13 +4644,22 @@ mod tests {
         };
         let (grpc, store) = fixture_with_maintenance();
         let shard = grpc.bootstrap_shard;
+        let owner = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
+        let log = Arc::new(kiseki_log::MemShardStore::new());
+        log.create_shard(
+            shard,
+            owner,
+            kiseki_common::ids::NodeId(0),
+            kiseki_log::shard::ShardConfig::default(),
+        );
+        let grpc = grpc.with_log_store(log);
         let audit = Arc::new(kiseki_audit::store::AuditLog::new());
         let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
         grpc.set_shard_maintenance(set(shard)).await.expect("ok");
         assert!(store.is_in_maintenance(shard));
         let trail: Vec<(String, String)> = audit
             .query(&kiseki_audit::store::AuditQuery {
-                tenant_id: None,
+                tenant_id: Some(owner),
                 from: kiseki_common::ids::SequenceNumber(0),
                 limit: 100,
                 event_type: None,
@@ -5724,7 +5929,16 @@ mod tests {
     #[tokio::test]
     async fn a_split_is_recorded_before_and_after() {
         use kiseki_audit::store::AuditOps;
-        let (grpc, shard) = fixture_with_log();
+        let (grpc, _) = fixture_with_log();
+        // In the trail of the tenant whose shard it is.
+        let owner = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
+        let shard = ShardId(uuid::Uuid::from_u128(43));
+        grpc.log_store.as_ref().expect("log").create_shard(
+            shard,
+            owner,
+            kiseki_common::ids::NodeId(0),
+            kiseki_log::shard::ShardConfig::default(),
+        );
         let audit = Arc::new(kiseki_audit::store::AuditLog::new());
         let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
         let mut req = Request::new(pb::SplitShardRequest {
@@ -5736,7 +5950,7 @@ mod tests {
         let r = grpc.split_shard(req).await.expect("split").into_inner();
         let trail: Vec<(String, String)> = audit
             .query(&kiseki_audit::store::AuditQuery {
-                tenant_id: None,
+                tenant_id: Some(owner),
                 from: kiseki_common::ids::SequenceNumber(0),
                 limit: 100,
                 event_type: None,
@@ -5960,6 +6174,241 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
     }
 
+    /// The same at the handler. Sent again, a creation that committed is
+    /// answered as one that exists, not as a misshapen one.
+    #[tokio::test]
+    async fn submit_control_command_admits_only_a_first_touch() {
+        use crate::cluster_control::commands::{NamespaceFidelity, ShardRecord};
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let peers = std::collections::BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let ctrl = crate::cluster_control::OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &listener.registry(),
+            Arc::new(crate::cluster_control::NoopApplyHook),
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("control store");
+        while ctrl.raft().current_leader().await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ctrl = Arc::new(ctrl);
+        let grpc_with = |audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>| StorageAdminGrpc {
+            self_node_id: 1,
+            cluster_control: Some(Arc::clone(&ctrl)),
+            audit: Some(audit),
+            ..StorageAdminGrpc::for_tests()
+        };
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let grpc = grpc_with(Arc::clone(&audit) as _);
+        let forward = |shards: &[u128]| {
+            Request::new(pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(&C::CreateNamespace {
+                    namespace_id: "ns".into(),
+                    tenant_id: OrgId(uuid::Uuid::nil()),
+                    shards: shards
+                        .iter()
+                        .map(|n| ShardRecord {
+                            shard_id: ShardId(uuid::Uuid::from_u128(*n)),
+                            range_start: [0; 32],
+                            range_end: [0xff; 32],
+                            leader_node: NodeId(1),
+                            members: vec![NodeId(1)],
+                        })
+                        .collect(),
+                    fidelity: NamespaceFidelity::default(),
+                })
+                .unwrap(),
+                wait_for_voters: false,
+            })
+        };
+        let err = grpc
+            .submit_control_command(forward(&[50, 51]))
+            .await
+            .expect_err("two shards");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+        assert!(ctrl.state().namespace("ns").await.is_none());
+        // D41 step 4: what the leader cannot record it does not propose.
+        let err = grpc_with(Arc::new(kiseki_audit::testing::RefusingAudit))
+            .submit_control_command(forward(&[50]))
+            .await
+            .expect_err("unrecorded");
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        assert!(ctrl.state().namespace("ns").await.is_none());
+        grpc.submit_control_command(forward(&[50]))
+            .await
+            .expect("a first touch");
+        let seen = kiseki_audit::AuditOps::query(
+            &*audit,
+            &kiseki_audit::store::AuditQuery {
+                tenant_id: Some(OrgId(uuid::Uuid::nil())),
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 10,
+                event_type: None,
+            },
+        );
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0]
+            .description
+            .starts_with("relayed: CreateNamespace(ns=ns"));
+        let err = grpc
+            .submit_control_command(forward(&[50]))
+            .await
+            .expect_err("sent again");
+        assert_eq!(err.code(), tonic::Code::AlreadyExists, "{err:?}");
+    }
+
+    /// D41 step 4: a relay record goes in the trail of the tenant the command
+    /// is about, looked up here and not taken from the command.
+    #[tokio::test]
+    async fn a_relayed_command_is_recorded_for_the_tenant_it_is_about() {
+        use crate::cluster_control::commands::{
+            NamespaceFidelity, RetentionHoldRecord, RetentionHoldScope, ShardRecord,
+        };
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_audit::event::AuditEventType::{AdminAction, PolicyChange};
+        use kiseki_common::ids::{NodeId, OrgId};
+        let owner = OrgId(uuid::Uuid::from_u128(7));
+        let shard = ShardId(uuid::Uuid::from_u128(50));
+        let state = crate::cluster_control::ControlStateMachine::new();
+        let hold = |id: &str, ns: &str| C::SetRetentionHold {
+            hold_id: id.into(),
+            record: RetentionHoldRecord {
+                scope: RetentionHoldScope::Namespace(ns.into()),
+                at_ms: 1,
+                ttl_seconds: 0,
+                reason: "case 7".into(),
+            },
+        };
+        let ns = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"trials").to_string();
+        let asked = kiseki_control::iam::AccessRequest::new(
+            "r1",
+            "CN=ops",
+            &owner.0.to_string(),
+            kiseki_control::iam::AccessScope::Tenant,
+            "",
+            kiseki_control::iam::AccessLevel::ReadOnly,
+            1,
+        );
+        for cmd in [
+            C::CreateNamespace {
+                namespace_id: ns,
+                tenant_id: owner,
+                shards: vec![ShardRecord {
+                    shard_id: shard,
+                    range_start: [0; 32],
+                    range_end: [0xff; 32],
+                    leader_node: NodeId(1),
+                    members: vec![NodeId(1)],
+                }],
+                fidelity: NamespaceFidelity::default(),
+            },
+            hold("h1", "trials"),
+            C::RecordAccessRequest {
+                request: asked.clone(),
+            },
+        ] {
+            state.apply_for_tests(&cmd).await;
+        }
+        let split = C::RecordSplit {
+            // Not the shard's namespace.
+            namespace_id: "somebody-elses".into(),
+            source_shard_id: shard,
+            new_shard_id: ShardId(uuid::Uuid::from_u128(51)),
+            midpoint: [0x80; 32],
+            new_leader: NodeId(1),
+            new_members: vec![],
+        };
+        let answer = C::AnswerAccessRequest {
+            request_id: "r1".into(),
+            approve: true,
+            at_ms: 1,
+        };
+        let release = |id: &str| C::ReleaseRetentionHold { hold_id: id.into() };
+        for (cmd, event, tenant) in [
+            (split, AdminAction, Some(owner)),
+            (hold("h2", "trials"), PolicyChange, Some(owner)),
+            (hold("h2", "nowhere"), PolicyChange, None),
+            (release("h1"), PolicyChange, Some(owner)),
+            (release("h9"), PolicyChange, None),
+            (
+                C::RecordAccessRequest { request: asked },
+                AdminAction,
+                Some(owner),
+            ),
+            (answer, AdminAction, Some(owner)),
+        ] {
+            let (e, t, what) = relayed(&state, None, &cmd).await;
+            assert_eq!((e, t), (event, tenant), "{what}");
+        }
+    }
+
+    /// A storage node may forward a gateway's first touch, not a namespace
+    /// with a layout or policy of its choosing, nor one over a used shard.
+    #[tokio::test]
+    async fn a_forwarded_namespace_creation_is_only_a_first_touch() {
+        use crate::cluster_control::commands::{NamespaceFidelity, ShardRecord};
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let state = crate::cluster_control::ControlStateMachine::new();
+        let voters = [(1, "a:1".to_owned()), (2, "b:1".to_owned())];
+        let shard = |n: u128| ShardRecord {
+            shard_id: ShardId(uuid::Uuid::from_u128(n)),
+            range_start: [0; 32],
+            range_end: [0xff; 32],
+            leader_node: NodeId(2),
+            members: vec![NodeId(1), NodeId(2)],
+        };
+        let create = |shards: Vec<ShardRecord>, fidelity| C::CreateNamespace {
+            namespace_id: "ns".into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards,
+            fidelity,
+        };
+        let plain = NamespaceFidelity::default;
+        first_touch_shape(&state, &voters, &create(vec![shard(50)], plain()))
+            .await
+            .expect("a first touch");
+        let half = ShardRecord {
+            range_end: [0x7f; 32],
+            ..shard(50)
+        };
+        let elsewhere = ShardRecord {
+            leader_node: NodeId(3),
+            ..shard(50)
+        };
+        let on_a_stranger = ShardRecord {
+            members: vec![NodeId(1), NodeId(3)],
+            ..shard(50)
+        };
+        let read_only = NamespaceFidelity {
+            read_only: true,
+            ..plain()
+        };
+        for (why, cmd) in [
+            ("no shard", create(vec![], plain())),
+            ("two shards", create(vec![shard(50), shard(51)], plain())),
+            ("half the range", create(vec![half], plain())),
+            ("an unknown leader", create(vec![elsewhere], plain())),
+            ("an unknown member", create(vec![on_a_stranger], plain())),
+            ("a policy", create(vec![shard(50)], read_only)),
+            // The bootstrap shard is in use from the start.
+            ("a used shard", create(vec![shard(1)], plain())),
+        ] {
+            let err = first_touch_shape(&state, &voters, &cmd)
+                .await
+                .expect_err(why);
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{why}: {err:?}");
+        }
+    }
+
     /// The classification itself, for every command (review: a table, so
     /// a re-admitted bypass or a refused forward fails here, not only in
     /// Tier 2). The `match` being exhaustive forces a new command to be
@@ -5988,8 +6437,8 @@ mod tests {
                     shards: Vec::new(),
                     fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
                 },
-                false,
-                false,
+                true,
+                true,
             ),
             (
                 C::RecordSplit {

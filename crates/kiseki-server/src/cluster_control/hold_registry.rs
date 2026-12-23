@@ -80,6 +80,7 @@ impl ControlRaftRegistry {
             .await
             .map(|_| ())
             .map_err(|s| match reach {
+                _ if s.code() == tonic::Code::AlreadyExists => s,
                 // Apply refused it on every replica: a definite answer.
                 Reach::Majority if s.code() == tonic::Code::FailedPrecondition => s,
                 _ => unconfirmed(
@@ -88,6 +89,18 @@ impl ControlRaftRegistry {
                     reach,
                 ),
             })
+    }
+
+    /// I-A7: a gateway's first touch of a namespace. A majority is enough:
+    /// a node that lags confirms an unknown namespace with the control plane
+    /// before it answers a read (I-CS2), and one that is down must not stop
+    /// every other node from creating buckets.
+    ///
+    /// # Errors
+    /// `ALREADY_EXISTS` if somebody created it before; `UNAVAILABLE` if it is
+    /// not confirmed.
+    pub(crate) async fn create_namespace(&self, cmd: ControlCommand) -> Result<(), Status> {
+        self.submit("CreateNamespace", cmd, Reach::Majority).await
     }
 
     async fn submit(&self, op: &str, cmd: ControlCommand, reach: Reach) -> Result<(), Status> {
@@ -131,6 +144,7 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             "not confirmed",
             "Ask again; the tenant may then see two requests",
         ),
+        Reach::Majority if op == "CreateNamespace" => ("not confirmed", "Retry"),
         Reach::Majority => ("not confirmed", "Give the same answer again"),
     };
     Status::unavailable(format!(
@@ -213,5 +227,12 @@ impl RetentionHoldRegistry for ControlRaftRegistry {
                 RetentionHoldScope::Org(o) => DurableHoldScope::Org(o),
                 RetentionHoldScope::Namespace(n) => DurableHoldScope::Namespace(n),
             })
+    }
+
+    async fn hold_tenant(&self, scope: &DurableHoldScope) -> Option<kiseki_common::ids::OrgId> {
+        match scope {
+            DurableHoldScope::Org(org) => Some(*org),
+            DurableHoldScope::Namespace(ns) => self.store.state().namespace_tenant(ns).await,
+        }
     }
 }

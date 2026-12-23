@@ -25,6 +25,7 @@ mod config;
 pub(crate) mod control_audit;
 pub(crate) mod drain_driver;
 pub(crate) mod event_streams;
+pub(crate) mod first_touch;
 mod integrity;
 pub(crate) mod master_key;
 pub(crate) mod metrics;

@@ -1027,7 +1027,7 @@ impl ChunkOps for PersistentChunkStore {
 
     /// Enumerate every chunk whose envelope metadata is currently
     /// loaded for this node. Used by the orphan-fragment scrub and by
-    /// `/admin/chunk/{id}` to answer "is this chunk present locally?".
+    /// `/admin/test/chunk/{id}` to answer "is this chunk present locally?".
     fn list_chunk_ids(&self) -> Vec<ChunkId> {
         let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
         chunks.keys().copied().collect()

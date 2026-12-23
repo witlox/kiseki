@@ -37,7 +37,7 @@
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
         kernel-coverage invariant-attribution unit-source-integrity \
-        unbound-steps self-witnessing-steps adr-impl-refs adr-mirror docs-sync check-tools bdd-tmpdir
+        unbound-steps self-witnessing-steps adr-impl-refs adr-mirror absent-producers docs-sync check-tools bdd-tmpdir
 
 SHELL := /bin/bash
 
@@ -218,6 +218,10 @@ kernel-coverage: ## Gate: every Anneal-verified kernel fn is reachable from prod
 	python3 verification/kernel-coverage.py --self-test
 	python3 verification/kernel-coverage.py
 
+absent-producers: ## Gate: the I-A7 event classes nothing produces still have no producer
+	python3 verification/absent-producers.py --self-test
+	python3 verification/absent-producers.py
+
 invariant-attribution: ## Gate: every invariant ID verification/README.md claims is actually in that unit's Spec.lean or target .rs
 	@# The README is the index of what the proof suite covers, and
 	@# CLAUDE.md's family-coverage figure is computed from it. A row
@@ -365,7 +369,7 @@ adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# baselined entry that no longer misses also fails.
 	python3 verification/adr-impl-refs.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index lemma-obligations kernel-bridge-sync ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index lemma-obligations kernel-bridge-sync absent-producers ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1853,7 +1853,7 @@
+         // The map may name an owner before this node's store has it.
+         let mapped = self.mapped_tenant(namespace_id);
+         let known = self.compositions.namespace(namespace_id);
+-        let owner = known.as_ref().map(|ns| ns.tenant_id).or(mapped);
++        let owner = known.as_ref().map(|ns| ns.tenant_id) /* MUTANT */;
+         if owner.is_some_and(|o| !same_tenant(o, tenant_id)) {
+             return Err(GatewayError::PreconditionFailed(
+                 "the namespace name is taken".into(),

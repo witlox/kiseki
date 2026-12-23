@@ -26,6 +26,11 @@ pub enum ControlResponse {
         /// Final shard count after apply.
         shard_count: u32,
     },
+    /// `CreateNamespace` changed nothing: somebody created it before.
+    NamespaceExists {
+        /// Which one.
+        namespace_id: String,
+    },
     /// `RecordSplit` was applied; the namespace map now contains the
     /// new shard. The id is echoed back so the admin RPC can return
     /// it to the caller (the same id that was supplied in the
@@ -52,6 +57,11 @@ pub enum ControlResponse {
         /// Why the split was refused.
         reason: String,
     },
+    /// `SetRetentionHold` changed nothing: another hold has the id.
+    HoldExists {
+        /// The id.
+        hold_id: String,
+    },
     /// `RecordAccessRequest` or `AnswerAccessRequest` changed nothing: too
     /// many waiting, no such request, or it was answered otherwise.
     AccessRejected {
@@ -67,6 +77,10 @@ impl std::fmt::Display for ControlResponse {
             Self::NamespaceCreated { shard_count } => {
                 write!(f, "NamespaceCreated(shards={shard_count})")
             }
+            Self::NamespaceExists { namespace_id } => {
+                write!(f, "NamespaceExists({namespace_id})")
+            }
+            Self::HoldExists { hold_id } => write!(f, "HoldExists({hold_id})"),
             Self::SplitRecorded { new_shard_id } => {
                 write!(f, "SplitRecorded(new={:?})", new_shard_id.0)
             }

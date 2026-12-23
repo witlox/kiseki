@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -436,9 +436,7 @@
+                 if self.namespaces.contains_key(namespace_id) {
+                     // Changes nothing, and says so: the proposer's record
+                     // must not claim a creation (I-A7).
+-                    return ControlResponse::NamespaceExists {
+-                        namespace_id: namespace_id.clone(),
+-                    };
++                    return ControlResponse::NamespaceCreated { shard_count: 1 }; // MUTANT
+                 }
+                 let mut shards: Vec<ShardSnapshot> =
+                     shards.iter().map(shard_record_to_snapshot).collect();
