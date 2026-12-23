@@ -732,6 +732,7 @@ fn map_gateway_error(e: GatewayError) -> Status {
         GatewayError::ReadOnlyNamespace => Status::failed_precondition("namespace is read-only"),
         GatewayError::AlreadyExists(m) => Status::already_exists(m),
         GatewayError::CrossShardRename => Status::failed_precondition("EXDEV"),
+        GatewayError::FileTooLarge => Status::out_of_range("EFBIG"),
         GatewayError::InsufficientStorage(m) => Status::resource_exhausted(m),
         GatewayError::ServiceUnavailable(m) => Status::unavailable(m),
         GatewayError::PreconditionFailed(m) | GatewayError::TenantShredded(m) => {

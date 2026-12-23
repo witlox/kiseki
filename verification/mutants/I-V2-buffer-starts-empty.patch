@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -717,7 +717,7 @@
+         if size > MAX_FILE_BYTES {
+             return Err(GatewayError::FileTooLarge);
+         }
+-        if !keep || size == 0 {
++        if !keep || size != 0 {
+             return Ok(Vec::new());
+         }
+         let mut file = Vec::new();

@@ -14,18 +14,20 @@ composition store. This page describes what the gateway
 today. Where that falls short of ADR-013 (POSIX semantics scope), the gap
 is labelled "Specified, not built".
 
-> **Warning** — over NFSv4, written data is durable only after `CLOSE`.
-> The gateway buffers WRITE data in memory and replies `FILE_SYNC`
-> (telling the client the data is stable), and `COMMIT` is a no-op, so
-> `fsync(2)` on an NFSv4 mount does **not** force the data to storage. A
-> gateway crash before `CLOSE` loses those writes. Recorded in
-> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+WRITE data is collected in the gateway's memory and stored as one new object
+when the client sends `COMMIT` (`fsync(2)`) or `CLOSE`, or asks for a stable
+write (`O_SYNC`). Until then the gateway answers `UNSTABLE`, and the client
+keeps its copy. The answer carries a verifier that changes when the gateway
+starts again or drops data it could not store, which tells the client to send
+uncommitted data once more. If the file was removed or renamed on another
+gateway in the meantime, `COMMIT` answers `ESTALE` and nothing is stored. If
+another file has the name by then, it is overwritten.
 
 ## Protocol Support
 
 | Protocol | Status | Notes |
 |----------|--------|-------|
-| NFSv3 | Served | WRITE replies `UNSTABLE`; `COMMIT` flushes the buffered writes for the handle |
+| NFSv3 | Served | |
 | NFSv4.2 | Served | Sessions, OPEN/CLOSE, LOCK (no LOCKU/LOCKT), pNFS layouts. v4.2 `ALLOCATE`, `COPY`, `DEALLOCATE` and `READ_PLUS` return `NFS4ERR_NOTSUPP` |
 
 ## Transport security
@@ -88,32 +90,33 @@ encrypts before writing to the log and chunk store.
 
 | Operation | NFSv4 | NFSv3 |
 |-----------|-------|-------|
-| `open`, `close`, `read`, `write` | Yes. Data is buffered and committed on `CLOSE` (see warning) | Yes. Data is buffered and committed on `COMMIT` |
+| `open`, `close`, `read`, `write` | Yes. Stored on `COMMIT`, `CLOSE` or a stable WRITE. A file can be up to 4 GiB − 1 | Yes. Stored on `COMMIT` or a stable WRITE. The same limit |
 | `create`, `unlink`, `mkdir`, `rmdir` | Yes | Yes |
 | `rename` | Yes (by name) | Yes |
 | `symlink`, `readlink` | Yes | Yes |
 | Hard links | Refused: `NFS4ERR_NOTSUPP` | Refused: `NFS3ERR_NOTSUPP` |
 | `readdir` | Yes | `READDIR`, `READDIRPLUS` |
-| `chmod` | **Silently ignored**: SETATTR discards every attribute and replies OK | Mode is applied |
-| `chown`, `truncate`, `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (uid/gid/size/times are parsed and dropped; reply OK) |
-| `fsync`, `fdatasync` | **No effect**: `COMMIT` is a no-op | `COMMIT` flushes buffered writes to the gateway |
+| `truncate`, `ftruncate`, `O_TRUNC` | Yes, stored at once | Yes, stored at once |
+| `chmod` | **Silently ignored**: SETATTR replies OK | **Silently ignored** (reply OK) |
+| `chown`, `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (reply OK) |
+| `fsync`, `fdatasync` | `COMMIT` stores the file and forces it to disk, but not through a pNFS data server | `COMMIT` stores the file and forces it to disk |
+| `O_CREAT\|O_EXCL` | Yes, on one gateway | The same |
 | POSIX locks (`fcntl`) | `LOCK` only. `LOCKU` and `LOCKT` return `NFS4ERR_OP_ILLEGAL`, so a lock cannot be released or tested | Not checked |
 | Extended attributes | **Not implemented**: no GETXATTR/SETXATTR/LISTXATTRS/REMOVEXATTR | n/a |
 | `mknod` | n/a | `NFS3ERR_NOTSUPP` |
 
-NFSv4 SETATTR, LOCKU and COMMIT are recorded in the escalation linked
-above (§2).
+NFSv4 SETATTR and LOCKU are recorded in
+[`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)
+(§2).
 
 ### Specified, not built (ADR-013)
 
 | Operation | Specified behaviour |
 |-----------|-----------|
-| `fsync`, `fdatasync` | Flush to durable before returning |
 | `chmod`, `chown` | Stored in delta attributes |
-| `truncate`, `ftruncate` | Composition resize |
 | Extended attributes | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
 | POSIX file locks (`fcntl`) | Per-gateway lock state, lost on gateway failover |
-| `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta |
+| `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta, across gateways |
 | `rename` across namespaces | `EXDEV` |
 | hard links | Not built yet; refused with `NFS4ERR_NOTSUPP` / `NFS3ERR_NOTSUPP` |
 | Sparse files | Holes tracked in the composition; zero-fill on read |
@@ -138,8 +141,11 @@ namespaces as a top-level directory, matching the S3 bucket mapping.
 
 ## Performance Considerations
 
-- **Write path** — writes are buffered per file handle in the gateway and
-  written as one composition on `CLOSE` (NFSv4) or `COMMIT` (NFSv3).
+- **Write path** — writes are buffered per file in the gateway and written
+  as one composition on `COMMIT`, `CLOSE` or a stable WRITE. **Each of these
+  writes the whole file again**, and the first WRITE after it reads the whole
+  file. A program that calls `fsync` after every small write to a large file,
+  or uses `O_SYNC` or `O_DIRECT`, is slow. The buffers have no common limit.
 
 - **Large files** — the gateway splits payloads into chunks of at most
   64 MiB (`MAX_PLAINTEXT_PER_CHUNK`). Content-defined chunking (Rabin
@@ -148,8 +154,8 @@ namespaces as a top-level directory, matching the S3 bucket mapping.
 
 ## Limitations Summary
 
-1. **NFSv4 durability is on CLOSE**, not on fsync/COMMIT (see warning).
-2. **NFSv4 SETATTR is a no-op**: chmod, chown and truncate report success
+1. **A file over NFS is at most 4 GiB − 1**; a longer write is `EFBIG`.
+2. **NFSv4 SETATTR changes the size only**: chmod and chown report success
    and change nothing.
 3. **No unlock over NFSv4**: LOCKU and LOCKT are not implemented.
 4. **No Kerberos**: AUTH_SYS only.

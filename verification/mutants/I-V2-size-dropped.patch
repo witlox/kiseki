@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1461,7 +1461,7 @@
+         _mode: Option<u32>,
+         size: Option<u64>,
+     ) -> Result<NfsAttrs, GatewayError> {
+-        if let Some(size) = size {
++        if let Some(size) = size.filter(|_| false) {
+             self.set_size(fh, size).await?;
+         }
+         // In-memory store: attrs are computed, not stored.

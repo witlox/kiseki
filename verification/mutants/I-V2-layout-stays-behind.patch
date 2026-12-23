@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -900,7 +900,6 @@
-         self.dir_index
-             .adopt(self.namespace_id, name, fh, comp_id, size);
+@@ -1237,7 +1237,6 @@
+             self.handles.repoint_file(&open, comp_id);
+         }
          // The file may have had another name here, and its layouts still do.
 -        self.name_layouts(name, Some(name));
          let entry = self.dir_index.lookup(self.namespace_id, name);

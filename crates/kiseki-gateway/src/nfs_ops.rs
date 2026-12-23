@@ -50,6 +50,8 @@ pub struct NfsAttrs {
     pub uid: u32,
     pub gid: u32,
     pub fileid: u64,
+    /// Another number whenever the file holds something else.
+    pub change: u64,
 }
 
 /// File handle registry — maps handles to namespace/composition IDs.
@@ -310,6 +312,7 @@ pub struct NfsContext<G: GatewayOps> {
     /// increasing offsets; the buffer accumulates all writes and
     /// flushes to a single composition on CLOSE or COMMIT.
     pub write_buffers: Mutex<HashMap<FileHandle, WriteBuffer>>,
+    write_verifier: Mutex<WriteVerifier>,
 }
 
 /// The answer in `result`, or `None` where the gateway says there is
@@ -407,6 +410,7 @@ impl<G: GatewayOps> NfsContext<G> {
             tenant_id,
             namespace_id,
             write_buffers: Mutex::new(HashMap::new()),
+            write_verifier: Mutex::new(new_write_verifier()),
         }
     }
 
@@ -428,7 +432,8 @@ impl<G: GatewayOps> NfsContext<G> {
                 nlink: 2,
                 uid: 0,
                 gid: 0,
-                fileid: u64::from_le_bytes(fh[..8].try_into().unwrap_or([0; 8])),
+                fileid: number(fh),
+                change: number(fh),
             });
         }
 
@@ -470,7 +475,9 @@ impl<G: GatewayOps> NfsContext<G> {
             nlink: 1,
             uid: 0,
             gid: 0,
-            fileid: u64::from_le_bytes(comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8])),
+            // The handle stays when a flush gives the file a new object.
+            fileid: number(fh),
+            change: number(comp_id.0.as_bytes()),
         })
     }
 
@@ -505,30 +512,41 @@ impl<G: GatewayOps> NfsContext<G> {
         count: u32,
         surface: crate::ops::ReadSurface,
     ) -> Result<NfsReadResponse, GatewayError> {
-        // Buffer-served path: a CREATE-via-`create_pending_named`
-        // pre-populates write_buffers, and a WRITE before the
-        // post-COMMIT flush leaves data sitting there. Serve from
-        // the buffer in either case rather than going to the
-        // gateway — for CREATE-only the composition doesn't exist
-        // yet; for WRITE-pending-COMMIT the in-buffer data is
-        // newer than what the gateway holds.
-        {
-            let buffers = self
-                .write_buffers
-                .lock()
-                .lock_or_die("nfs_ops.write_buffers");
-            if let Some(buf) = buffers.get(fh).map(|b| &b.data) {
-                let off = usize::try_from(offset).unwrap_or(usize::MAX);
-                let end = off.saturating_add(count as usize).min(buf.len());
-                let slice = if off < buf.len() {
-                    buf[off..end].to_vec()
-                } else {
-                    Vec::new()
-                };
-                let eof = end >= buf.len();
-                return Ok(NfsReadResponse { data: slice, eof });
+        // I-V2: a read is answered from the store. What was written through a
+        // handle of this file is stored first.
+        let mut surface = surface;
+        let mut at = *fh;
+        if self.unstored(fh).is_some_and(|writes| writes > 0) {
+            match self.flush_writes(fh).await {
+                Ok(_) => {}
+                Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::NotFound(_))) => {
+                    return Err(e)
+                }
+                // Dropped. Whoever wrote it sees that on COMMIT, and this
+                // reader gets what is stored.
+                Err(e) => tracing::warn!(error = %e, "nfs READ: buffered writes not stored"),
+            }
+            surface = crate::ops::ReadSurface::Posix;
+        }
+        // Nothing was stored from here. A data server or another node may have
+        // stored the file.
+        if self.created_here(fh) {
+            let name = self.dir_index.name_for(self.namespace_id, fh);
+            let there = match name {
+                Some(name) => self.lookup_by_name(&name).await?,
+                None => None,
+            };
+            match there {
+                Some((now, attrs)) if attrs.size > 0 => at = now,
+                _ => {
+                    return Ok(NfsReadResponse {
+                        data: Vec::new(),
+                        eof: true,
+                    })
+                }
             }
         }
+        let fh = &at;
 
         // Group II partial (2026-05-15): an NFS client may PUTFH a
         // synthetic `[comp_id 16][zeros 16]` handle that this server's
@@ -573,57 +591,343 @@ impl<G: GatewayOps> NfsContext<G> {
             .await
     }
 
-    /// Buffer a write at the given offset for the given file handle.
-    /// Data is accumulated and flushed on `flush_writes`.
-    pub fn buffer_write(&self, fh: &FileHandle, offset: u64, data: &[u8]) {
-        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.unknown");
-        let buffer = buffers.entry(*fh).or_default();
-        buffer.writes += 1;
-        let buf = &mut buffer.data;
-        let off = usize::try_from(offset).unwrap_or(usize::MAX);
-        let end = off.saturating_add(data.len());
-        if buf.len() < end {
-            buf.resize(end, 0);
+    /// Write `data` at `offset`. It is stored by the next
+    /// [`Self::flush_writes`]; a file has one buffer, whichever of its handles
+    /// is written through.
+    ///
+    /// # Errors
+    /// [`GatewayError::FileTooLarge`] past [`MAX_FILE_BYTES`], and
+    /// [`GatewayError::NotFound`] when the file is gone.
+    pub async fn buffer_write(
+        &self,
+        fh: &FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), GatewayError> {
+        let end = end_of(offset, data)?;
+        if data.is_empty() {
+            return Ok(());
         }
-        buf[off..end].copy_from_slice(data);
+        self.edit(fh, |file| put_at(file, end, data)).await
     }
 
-    /// Flush buffered writes for a file handle. Creates a new
-    /// composition with the accumulated data, updates the file handle
-    /// and directory index. Returns the new file handle.
+    /// WRITE: [`Self::buffer_write`], or stored before the answer if the
+    /// client asks for that (`stable` is not 0, RFC 8881 §18.32.3). Returns
+    /// how it was committed, `UNSTABLE` or `FILE_SYNC`.
+    pub(crate) async fn write_at(
+        &self,
+        fh: &FileHandle,
+        offset: u64,
+        data: &[u8],
+        stable: u32,
+    ) -> Result<u32, GatewayError> {
+        if stable == 0 {
+            self.buffer_write(fh, offset, data).await?;
+            return Ok(0);
+        }
+        let end = end_of(offset, data)?;
+        if data.is_empty() {
+            self.commit_writes(fh).await?;
+        } else {
+            self.edit_stored(fh, true, |file| put_at(file, end, data))
+                .await?;
+        }
+        Ok(2)
+    }
+
+    /// COMMIT: store what was written to the file, on disk.
     ///
-    /// Closes #50: pre-fix this function took (removed) the buffer and
-    /// wrote it under the placeholder id from `fh`. The second call
-    /// would build a fresh buffer (zero-padded prefix for the already-
-    /// flushed range + new data at the tail) and re-submit under the
-    /// SAME placeholder id — which hit `mem_gateway`'s `create_at`
-    /// idempotency no-op and silently dropped the new data. Tracked
-    /// by `nfs_ops::tests::sustained_writes_with_per_write_flush_concatenate`.
+    /// # Errors
+    /// The data is not safe. [`GatewayError::ServiceUnavailable`]: ask again.
+    /// After any other error it is dropped, see [`Self::flush_writes`].
+    pub async fn commit_writes(&self, fh: &FileHandle) -> Result<(), GatewayError> {
+        self.flush_writes(fh).await?;
+        self.gateway.fsync_pending().await
+    }
+
+    /// Cut the file off at `size`, or fill it with zeros up to there, and
+    /// store it: the client sends no COMMIT after this.
+    pub async fn set_size(&self, fh: &FileHandle, size: u64) -> Result<(), GatewayError> {
+        if size > MAX_FILE_BYTES {
+            return Err(GatewayError::FileTooLarge);
+        }
+        let len = usize::try_from(size).map_err(|_| GatewayError::FileTooLarge)?;
+        self.edit_stored(fh, size > 0, |file| file.resize(len, 0))
+            .await
+    }
+
+    /// Change the file's buffer, which starts as what the file holds now.
+    async fn edit(
+        &self,
+        fh: &FileHandle,
+        change: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), GatewayError> {
+        let write = |buffer: &mut WriteBuffer| {
+            change(&mut buffer.data);
+            buffer.writes += 1;
+        };
+        let has_writes = |b: &&mut WriteBuffer| b.writes > 0;
+        {
+            let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.edit");
+            let key = self.buffer_key(&buffers, fh);
+            if let Some(buffer) = buffers.get_mut(&key).filter(has_writes) {
+                write(buffer);
+                return Ok(());
+            }
+        }
+        // A flush takes the same lock, so none comes between what is loaded
+        // here and the buffer it goes into.
+        let (name, _file) = self.lock_file(fh).await;
+        let loaded = match self.buffered(fh) {
+            Some(buffer) => {
+                buffer.check_name(name.as_deref())?;
+                Vec::new() // not used
+            }
+            None => self.contents(fh, name.as_deref(), true).await?,
+        };
+        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.edit");
+        let key = self.buffer_key(&buffers, fh);
+        let buffer = buffers.entry(key).or_default();
+        if buffer.writes == 0 {
+            buffer.data = loaded;
+            buffer.named = name.is_some();
+            if let Some(name) = &name {
+                // Another node may have stored it since it was created here.
+                buffer.created = self.kept_here(name);
+            }
+        }
+        write(buffer);
+        Ok(())
+    }
+
+    /// Change the file, starting from nothing unless `keep`, and store it on
+    /// disk before this returns. If it cannot be stored nothing of the change is
+    /// left, and what was in the buffer before still is. If only the disk
+    /// fails, the change is made and the error says that it may not last.
+    async fn edit_stored(
+        &self,
+        fh: &FileHandle,
+        keep: bool,
+        change: impl Fn(&mut Vec<u8>),
+    ) -> Result<(), GatewayError> {
+        {
+            let (name, _file) = self.lock_file(fh).await;
+            let buffer = self.buffered(fh);
+            let writes = buffer.as_ref().map(|b| b.writes);
+            let mut file = match buffer {
+                Some(buffer) => {
+                    self.check_there(name.as_deref(), &buffer).await?;
+                    buffer.data
+                }
+                None => self.contents(fh, name.as_deref(), keep).await?,
+            };
+            change(&mut file);
+            self.store_locked(fh, name.as_deref(), file).await?;
+            // Written while the file was stored, so not in it.
+            self.stored(fh, writes, |buffer| change(&mut buffer.data));
+        }
+        self.gateway.fsync_pending().await
+    }
+
+    /// What the file `fh` leads to holds, for a caller that has locked it;
+    /// nothing unless `keep`, but it has to be there.
+    async fn contents(
+        &self,
+        fh: &FileHandle,
+        name: Option<&str>,
+        keep: bool,
+    ) -> Result<Vec<u8>, GatewayError> {
+        // The last one to store the file may have been another node.
+        self.posix_read_floor().await?;
+        let at = match name {
+            Some(name) => self.lookup_locked(name).await?.ok_or_else(gone)?.0,
+            None => *fh,
+        };
+        if self.handles.is_directory(&at) || self.handles.is_symlink(&at) {
+            return Err(GatewayError::InvalidArgument("not a file".into()));
+        }
+        let Some((ns_id, tenant_id, Some(id))) = self.handles.lookup(&at) else {
+            return Err(gone());
+        };
+        let stored = answered(self.gateway.object_size(tenant_id, ns_id, id).await)?;
+        let size = match stored.flatten() {
+            Some(size) => size,
+            // Nothing was stored for it yet.
+            None if name.is_some_and(|n| self.kept_here(n)) => 0,
+            None => return Err(gone()),
+        };
+        if size > MAX_FILE_BYTES {
+            return Err(GatewayError::FileTooLarge);
+        }
+        if !keep || size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut file = Vec::new();
+        while (file.len() as u64) < size {
+            let offset = file.len() as u64;
+            let part = self.gateway.read(NfsReadRequest {
+                tenant_id,
+                namespace_id: ns_id,
+                composition_id: id,
+                offset,
+                count: u32::try_from(size - offset).unwrap_or(u32::MAX),
+                surface: crate::ops::ReadSurface::PosixFloorMet,
+            });
+            let part = part.await?.data;
+            if part.is_empty() {
+                // Storing what came so far would cut the file off.
+                return Err(GatewayError::Upstream("the file ended early".into()));
+            }
+            file.extend_from_slice(&part);
+        }
+        Ok(file)
+    }
+
+    /// `name` was created here and nothing is stored for it yet.
+    fn kept_here(&self, name: &str) -> bool {
+        let entry = self.dir_index.lookup(self.namespace_id, name);
+        entry.is_some_and(|e| e.local)
+    }
+
+    /// The handle under which the buffer of the file of `fh` is kept.
+    fn buffer_key(
+        &self,
+        buffers: &HashMap<FileHandle, WriteBuffer>,
+        fh: &FileHandle,
+    ) -> FileHandle {
+        let written = |h: &&FileHandle| buffers.get(*h).is_some_and(|b| b.writes > 0);
+        if written(&fh) {
+            return *fh;
+        }
+        let name = self.dir_index.name_for(self.namespace_id, fh);
+        let all = name.map(|n| self.dir_index.handles(self.namespace_id, &n));
+        let all = all.unwrap_or_default();
+        *all.iter().find(written).unwrap_or(fh)
+    }
+
+    /// How many writes to the file of `fh` are not stored yet. `Some(0)`: it
+    /// was created here, and nothing was written.
+    fn unstored(&self, fh: &FileHandle) -> Option<u64> {
+        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.buffered");
+        buffers
+            .get(&self.buffer_key(&buffers, fh))
+            .map(|b| b.writes)
+    }
+
+    /// The file of `fh` was created here, and nothing was stored from here.
+    fn created_here(&self, fh: &FileHandle) -> bool {
+        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.buffered");
+        let buffer = buffers.get(&self.buffer_key(&buffers, fh));
+        buffer.is_some_and(|b| b.created)
+    }
+
+    /// What was written to the file of `fh` and is not stored yet.
+    fn buffered(&self, fh: &FileHandle) -> Option<WriteBuffer> {
+        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.buffered");
+        // The clone releases the lock before a (potentially long) store.
+        let buffer = buffers.get(&self.buffer_key(&buffers, fh))?;
+        (buffer.writes > 0).then(|| buffer.clone())
+    }
+
+    /// The file was stored, with the first `writes` writes of its buffer in
+    /// it. If there are more, the buffer stays and `rest` runs on it.
+    fn stored(&self, fh: &FileHandle, writes: Option<u64>, rest: impl FnOnce(&mut WriteBuffer)) {
+        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.stored");
+        let key = self.buffer_key(&buffers, fh);
+        match buffers.get_mut(&key) {
+            Some(buffer) if buffer.writes > writes.unwrap_or(0) => {
+                buffer.created = false;
+                rest(buffer);
+            }
+            _ => {
+                buffers.remove(&key);
+            }
+        }
+    }
+
+    /// Drop what was written and cannot be stored. Every client that wrote
+    /// some of it sees another verifier on its COMMIT, and sends it again.
+    fn drop_writes(&self, fh: &FileHandle) {
+        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.drop");
+        // Before the data goes: a COMMIT that finds none reads this next.
+        *self
+            .write_verifier
+            .lock()
+            .lock_or_die("nfs_ops.write_verifier") = new_write_verifier();
+        let key = self.buffer_key(&buffers, fh);
+        match buffers.get_mut(&key).filter(|b| b.created) {
+            Some(buffer) => {
+                buffer.data = Vec::new();
+                buffer.writes = 0;
+            }
+            None => {
+                buffers.remove(&key);
+            }
+        }
+    }
+
+    /// The verifier for WRITE and COMMIT. A WRITE reads it before it writes
+    /// and a COMMIT after it stored, so that data that is dropped in between
+    /// is noticed.
+    pub(crate) fn write_verifier(&self) -> WriteVerifier {
+        *self
+            .write_verifier
+            .lock()
+            .lock_or_die("nfs_ops.write_verifier")
+    }
+
+    /// The file of `buffer` is still there under its name, on every node. It
+    /// must not come back by being stored.
+    async fn check_there(
+        &self,
+        name: Option<&str>,
+        buffer: &WriteBuffer,
+    ) -> Result<(), GatewayError> {
+        buffer.check_name(name)?;
+        let Some(name) = name else {
+            return Ok(());
+        };
+        // Once another node's file was found under the name, it is the one
+        // that has to be there.
+        if buffer.created && self.kept_here(name) {
+            return Ok(());
+        }
+        self.posix_read_floor().await?;
+        let there = self.lookup_locked(name).await?;
+        there.map(|_| ()).ok_or_else(gone)
+    }
+
+    /// Store what was written to the file since it was last stored, as a new
+    /// object with all of the file in it. Returns its handle, or `None` if
+    /// there was nothing to store.
     ///
-    /// New shape:
-    /// 1. Read (don't remove) the buffer. If empty or unchanged since
-    ///    the previous flush, return `Ok(None)` — no work, no Raft
-    ///    entry. This is the per-COMMIT idempotence that collapses the
-    ///    2026-05-16 GCP "hydrator backlog from useless deltas" load.
-    /// 2. On growth: allocate a FRESH composition id (not the
-    ///    placeholder) for the 2nd+ flush. The first flush still uses
-    ///    the placeholder so cross-protocol GET-by-placeholder-UUID
-    ///    (Group V #1) keeps working.
-    /// 3. Write the FULL cumulative buffer to gateway under that id.
-    /// 4. Update dir_index + handles.repoint_file at the new id.
-    /// 5. Record the new flushed length so subsequent equal-length
-    ///    calls go through the early-skip path.
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`]: the data is kept, ask again. After
+    /// any other error it is dropped: the clients are told by this error or by
+    /// a new verifier, and a file is not kept from being read by data that
+    /// cannot be stored. [`GatewayError::NotFound`]: the file is gone.
     pub async fn flush_writes(
         &self,
         fh: &FileHandle,
     ) -> Result<Option<(FileHandle, NfsWriteResponse)>, GatewayError> {
-        if self.unflushed(fh).is_none() {
+        if self.unstored(fh).unwrap_or(0) == 0 {
             return Ok(None);
         }
-        match self.lock_name_of(fh).await {
-            Some((name, _name)) => self.flush_locked(fh, Some(name)).await,
-            None => self.flush_locked(fh, None).await,
+        let (name, _file) = self.lock_file(fh).await;
+        self.flush_locked(fh, name).await
+    }
+
+    /// The file that `fh` leads to, locked, and its name if it has one.
+    async fn lock_file(
+        &self,
+        fh: &FileHandle,
+    ) -> (Option<String>, Option<crate::nfs_dir::NameGuard<'_>>) {
+        if let Some((name, guard)) = self.lock_name_of(fh).await {
+            return (Some(name), Some(guard));
         }
+        // No name has a NUL in it.
+        let nameless = format!("\0{}", object_of(fh).0);
+        (None, Some(self.names.lock(&nameless).await))
     }
 
     /// The name `fh` leads to, locked.
@@ -635,15 +939,6 @@ impl<G: GatewayOps> NfsContext<G> {
         self.names.lock_current(name_now).await
     }
 
-    /// The buffer of `fh`, if anything was written to it since the last flush.
-    fn unflushed(&self, fh: &FileHandle) -> Option<WriteBuffer> {
-        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.unknown");
-        // Empty: a pending CREATE. The clone releases the lock before the
-        // (potentially long) gateway.write.
-        let unflushed = |b: &&WriteBuffer| !b.data.is_empty() && b.writes != b.flushed;
-        buffers.get(fh).filter(unflushed).cloned()
-    }
-
     /// [`Self::flush_writes`] for a caller that has locked `name`, the name
     /// `fh` leads to.
     async fn flush_locked(
@@ -651,10 +946,31 @@ impl<G: GatewayOps> NfsContext<G> {
         fh: &FileHandle,
         name: Option<String>,
     ) -> Result<Option<(FileHandle, NfsWriteResponse)>, GatewayError> {
-        let Some(buffer) = self.unflushed(fh) else {
+        let Some(buffer) = self.buffered(fh) else {
             return Ok(None);
         };
-        let data = buffer.data;
+        let writes = Some(buffer.writes);
+        let stored = match self.check_there(name.as_deref(), &buffer).await {
+            Ok(()) => self.store_locked(fh, name.as_deref(), buffer.data).await,
+            Err(e) => Err(e),
+        };
+        match &stored {
+            Ok(_) => self.stored(fh, writes, |_| {}),
+            Err(GatewayError::ServiceUnavailable(_)) => {}
+            Err(_) => self.drop_writes(fh),
+        }
+        stored.map(Some)
+    }
+
+    /// Store `data` as the file `fh` leads to, for a caller that has locked
+    /// it. Its handles lead to the new object afterwards.
+    async fn store_locked(
+        &self,
+        fh: &FileHandle,
+        name: Option<&str>,
+        data: Vec<u8>,
+    ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
+        let size = data.len() as u64;
         // #127: a named file takes the NAME path (`create_with_name`):
         // it binds the name in the LOCAL store AND rides the Create
         // delta's name field so the hydrator replicates it to every
@@ -665,8 +981,7 @@ impl<G: GatewayOps> NfsContext<G> {
         // keeps the placeholder-override path (Group V #1) + the
         // fresh-id-on-growth idempotency.
         let (new_fh, resp) = if name.is_some() {
-            self.write_with_optional_id(data, name.as_deref(), None)
-                .await?
+            self.write_with_optional_id(data, name, None).await?
         } else {
             // A write to an id that exists already does nothing.
             let made_for = object_of(fh);
@@ -675,7 +990,7 @@ impl<G: GatewayOps> NfsContext<G> {
                     .object_size(self.tenant_id, self.namespace_id, made_for)
                     .await,
             )?;
-            let target_id = if buffer.flushed == 0 && stored.flatten().is_none() {
+            let target_id = if stored.flatten().is_none() {
                 made_for
             } else {
                 CompositionId(uuid::Uuid::new_v4())
@@ -689,40 +1004,61 @@ impl<G: GatewayOps> NfsContext<G> {
         // older compositions become orphans and get GC'd by the chunk-
         // store cleaner. This is the explicit "compositions are
         // mutable until close" semantic for NFS-buffered writes.
-        if name.is_some() {
-            self.dir_index.update(
-                self.namespace_id,
-                fh,
-                new_fh,
-                resp.composition_id,
-                u64::from(resp.count),
-            );
-        }
         self.handles.repoint_file(fh, resp.composition_id);
-
-        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.unknown");
-        if let Some(now) = buffers.get_mut(fh) {
-            // What was written while the flush was on its way is not in it.
-            now.flushed = buffer.writes;
+        if let Some(name) = name {
+            self.dir_index
+                .update(self.namespace_id, fh, new_fh, resp.composition_id, size);
+            // Every handle of the file reads what is stored now.
+            for same in self.dir_index.handles(self.namespace_id, name) {
+                self.handles.repoint_file(&same, resp.composition_id);
+            }
         }
-
-        Ok(Some((new_fh, resp)))
+        Ok((new_fh, resp))
     }
 
-    /// Release per-fh write state after the final flush.
+    fn created_by(&self, fh: &FileHandle) -> Option<[u8; 8]> {
+        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.create");
+        buffers.get(fh)?.created_by
+    }
+
+    /// Open the file `name`, and create it if it is not there.
     ///
-    /// Called from NFSv4 `op_close` and NFSv3 `reply_commit` (the
-    /// "I'm done writing" signal) — both paths run `flush_writes`
-    /// first, then this. Frees the buffered Vec so the in-memory
-    /// footprint of long-running NFS clients doesn't grow unbounded
-    /// with the number of files they've ever opened.
-    ///
-    /// Safe to call when `fh` was never written to (idempotent).
-    pub fn release_buffer(&self, fh: &FileHandle) {
-        self.write_buffers
-            .lock()
-            .lock_or_die("nfs_ops.write_buffers")
-            .remove(fh);
+    /// # Errors
+    /// [`GatewayError::AlreadyExists`] if it is there and `how` wants a new
+    /// one, or if it is no file.
+    pub async fn open_or_create(
+        &self,
+        name: &str,
+        how: CreateHow,
+    ) -> Result<FileHandle, GatewayError> {
+        let exists = || GatewayError::AlreadyExists(name.to_owned());
+        let size = match how {
+            CreateHow::Unchecked { size } => size,
+            CreateHow::Guarded | CreateHow::Exclusive(_) => None,
+        };
+        let (fh, new) = {
+            let _name = self.names.lock(name).await;
+            match (self.lookup_locked(name).await?, how) {
+                (None, _) => {
+                    let (fh, _) = self.create_locked(name, how);
+                    (fh, true)
+                }
+                (Some((fh, attrs)), CreateHow::Unchecked { .. })
+                    if attrs.file_type == FileType::Regular =>
+                {
+                    (fh, false)
+                }
+                // The client asks again, because it had no answer.
+                (Some((fh, _)), CreateHow::Exclusive(by)) if self.created_by(&fh) == Some(by) => {
+                    (fh, false)
+                }
+                (Some(_), _) => return Err(exists()),
+            }
+        };
+        if let Some(size) = size.filter(|s| !new || *s > 0) {
+            self.set_size(&fh, size).await?;
+        }
+        Ok(fh)
     }
 
     /// Write to create a new named file (NFS CREATE).
@@ -748,7 +1084,8 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     /// Reserve a "pending" file handle for a freshly created NFS file
-    /// without actually creating a composition in the gateway.
+    /// without actually creating a composition in the gateway. For a name
+    /// that is not there: [`Self::open_or_create`] looks first.
     ///
     /// Why: NFSv3 CREATE issues an empty file. The previous design
     /// called `gateway.write([])` to materialise an empty
@@ -760,13 +1097,10 @@ impl<G: GatewayOps> NfsContext<G> {
     ///
     /// New design — pending fh: synthesize the handle from a fresh
     /// UUID, register it in the handle registry, insert in
-    /// `dir_index` with size 0, and pre-populate `write_buffers`
-    /// with an empty `Vec` so [`Self::read`] knows to serve from
-    /// the buffer (returning 0 bytes on an unwritten file) rather
-    /// than calling `gateway.read()` on a composition that doesn't
-    /// exist yet. When the first WRITE arrives, [`Self::buffer_write`]
-    /// extends that Vec; [`Self::flush_writes`] then does the
-    /// single `gateway.write(data)` and replaces the dir_index
+    /// `dir_index` with size 0, and put a buffer without writes in
+    /// `write_buffers`, so that [`Self::read`] does not ask the gateway
+    /// for a composition that doesn't exist yet. [`Self::flush_writes`]
+    /// does the single `gateway.write(data)` and replaces the dir_index
     /// entry with the real composition.
     ///
     /// Crash semantics: identical to eventual-durability mode for
@@ -780,6 +1114,10 @@ impl<G: GatewayOps> NfsContext<G> {
         name: &str,
     ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
         let _name = self.names.lock(name).await;
+        Ok(self.create_locked(name, CreateHow::Guarded))
+    }
+
+    fn create_locked(&self, name: &str, how: CreateHow) -> (FileHandle, NfsWriteResponse) {
         // Mint a fresh composition_id locally — never bound to a
         // real composition row. The `[comp_id 16][zeros 16]` layout
         // matches what `HandleRegistry::file_handle` produces for
@@ -788,24 +1126,31 @@ impl<G: GatewayOps> NfsContext<G> {
         let fh = self
             .handles
             .file_handle(self.namespace_id, self.tenant_id, placeholder_id);
-        // Pre-populate write_buffers with an empty Vec — both
-        // signals "this fh is buffer-served" to `read` AND gives
-        // `buffer_write` a starting point so the entry().or_default()
-        // fast path skips a HashMap insertion on the first write.
+        // A buffer without writes: nothing is stored for this handle yet.
+        let created_by = match how {
+            CreateHow::Exclusive(by) => Some(by),
+            _ => None,
+        };
+        let buffer = WriteBuffer {
+            created_by,
+            created: true,
+            named: true,
+            ..WriteBuffer::default()
+        };
         self.write_buffers
             .lock()
             .lock_or_die("nfs_ops.write_buffers")
-            .insert(fh, WriteBuffer::default());
+            .insert(fh, buffer);
         self.name_layouts(name, None);
         self.dir_index
             .insert(self.namespace_id, name, fh, placeholder_id, 0);
-        Ok((
+        (
             fh,
             NfsWriteResponse {
                 count: 0,
                 composition_id: placeholder_id,
             },
-        ))
+        )
     }
 
     /// Write to create a new file (NFS CREATE + WRITE).
@@ -899,6 +1244,10 @@ impl<G: GatewayOps> NfsContext<G> {
             .file_handle(self.namespace_id, self.tenant_id, comp_id);
         self.dir_index
             .adopt(self.namespace_id, name, fh, comp_id, size);
+        // A handle that is open on the name reads what is stored now.
+        for open in self.dir_index.handles(self.namespace_id, name) {
+            self.handles.repoint_file(&open, comp_id);
+        }
         // The file may have had another name here, and its layouts still do.
         self.name_layouts(name, Some(name));
         let entry = self.dir_index.lookup(self.namespace_id, name);
@@ -938,6 +1287,7 @@ impl<G: GatewayOps> NfsContext<G> {
                     uid: 0,
                     gid: 0,
                     fileid,
+                    change: fileid,
                 };
                 return Ok(Resolved::Answer(Some((entry.file_handle, attrs))));
             }
@@ -991,9 +1341,8 @@ impl<G: GatewayOps> NfsContext<G> {
                     nlink: 1,
                     uid: 0,
                     gid: 0,
-                    fileid: u64::from_le_bytes(
-                        comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8]),
-                    ),
+                    fileid: number(&fh),
+                    change: number(comp_id.0.as_bytes()),
                 };
                 return Ok(Resolved::Answer(Some((fh, attrs))));
             }
@@ -1252,7 +1601,11 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         fh: &FileHandle,
         _mode: Option<u32>,
+        size: Option<u64>,
     ) -> Result<NfsAttrs, GatewayError> {
+        if let Some(size) = size {
+            self.set_size(fh, size).await?;
+        }
         // In-memory store: attrs are computed, not stored.
         // Return current attrs (mode update is advisory for now).
         self.getattr(fh).await
@@ -1293,7 +1646,8 @@ impl<G: GatewayOps> NfsContext<G> {
                 nlink: 2,
                 uid: 0,
                 gid: 0,
-                fileid: u64::from_le_bytes(fh[..8].try_into().unwrap_or([0; 8])),
+                fileid: number(&fh),
+                change: number(&fh),
             },
         ))
     }
@@ -1354,7 +1708,8 @@ impl<G: GatewayOps> NfsContext<G> {
                 nlink: 1,
                 uid: 0,
                 gid: 0,
-                fileid: u64::from_le_bytes(fh[..8].try_into().unwrap_or([0; 8])),
+                fileid: number(&fh),
+                change: number(&fh),
             },
         ))
     }
@@ -1377,11 +1732,6 @@ impl<G: GatewayOps> NfsContext<G> {
         String::from_utf8(resp.data)
             .map_err(|_| GatewayError::ProtocolError("invalid symlink target".into()))
     }
-
-    /// Commit (fsync). No-op for in-memory; would flush fjall for persistent.
-    pub fn commit(&self) -> Result<(), GatewayError> {
-        Ok(())
-    }
 }
 
 /// Directory entry for READDIR response.
@@ -1390,13 +1740,76 @@ pub struct ReadDirEntry {
     pub name: String,
 }
 
-/// What a client wrote to a file and the server holds until it is flushed.
+/// What a client wrote to a file and the server holds until it is stored.
 #[derive(Clone, Default)]
 pub struct WriteBuffer {
+    /// The whole file, once something was written.
     data: Vec<u8>,
-    /// How many writes are in it, and how many were when it was last flushed.
+    /// How many writes are in it. None: the file was created and nothing is
+    /// stored for it.
     writes: u64,
-    flushed: u64,
+    /// The file was created here, and nothing is stored for it yet.
+    created: bool,
+    /// The file has a name.
+    named: bool,
+    /// The verifier of the exclusive create that made the file.
+    created_by: Option<[u8; 8]>,
+}
+
+impl WriteBuffer {
+    /// `name` is the name the file has now. One that had a name and has none
+    /// was removed or replaced.
+    fn check_name(&self, name: Option<&str>) -> Result<(), GatewayError> {
+        if self.named && name.is_none() {
+            return Err(gone());
+        }
+        Ok(())
+    }
+}
+
+fn gone() -> GatewayError {
+    GatewayError::NotFound("the file is gone".into())
+}
+
+/// Where `data` ends when it is written at `offset`.
+fn end_of(offset: u64, data: &[u8]) -> Result<usize, GatewayError> {
+    let end = offset.checked_add(data.len() as u64);
+    let end = end.filter(|e| *e <= MAX_FILE_BYTES);
+    end.and_then(|e| usize::try_from(e).ok())
+        .ok_or(GatewayError::FileTooLarge)
+}
+
+fn put_at(file: &mut Vec<u8>, end: usize, data: &[u8]) {
+    if file.len() < end {
+        file.resize(end, 0);
+    }
+    file[end - data.len()..end].copy_from_slice(data);
+}
+
+/// The largest file this server takes. A file is written as one object from
+/// memory, and the gateway counts its bytes in 32 bits.
+pub const MAX_FILE_BYTES: u64 = u32::MAX as u64;
+
+/// What to do if the file to create is there (RFC 1813 §3.3.8, RFC 8881
+/// §18.16.3).
+#[derive(Clone, Copy, Debug)]
+pub enum CreateHow {
+    /// Open it, and set its size if there is one.
+    Unchecked { size: Option<u64> },
+    /// Refuse.
+    Guarded,
+    /// Refuse, unless it was created with the same verifier.
+    Exclusive([u8; 8]),
+}
+
+/// What WRITE and COMMIT answer, so that a client sees that this server was
+/// started again and has lost what was not committed.
+pub(crate) type WriteVerifier = [u8; 8];
+
+pub(crate) fn new_write_verifier() -> WriteVerifier {
+    let mut verifier = [0; 8];
+    verifier.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
+    verifier
 }
 
 /// The object a handle was made for, which its layouts are filed under.
@@ -1424,8 +1837,13 @@ fn regular_attrs(entry: &crate::nfs_dir::DirEntry) -> NfsAttrs {
         nlink: 1,
         uid: 0,
         gid: 0,
-        fileid: u64::from_le_bytes(entry.file_handle[..8].try_into().unwrap_or([0; 8])),
+        fileid: number(&entry.file_handle),
+        change: number(entry.composition_id.0.as_bytes()),
     }
+}
+
+fn number(id: &[u8]) -> u64 {
+    u64::from_le_bytes(id[..8].try_into().unwrap_or([0; 8]))
 }
 
 #[cfg(test)]
@@ -1494,7 +1912,7 @@ mod tests {
         let writer = context_over(std::sync::Arc::clone(&gw));
         let (fh, _) = writer.create_pending_named("f").await.unwrap();
         for (offset, data) in [(0, b"one "), (4, b"two "), (8, b"more")] {
-            writer.buffer_write(&fh, offset, data);
+            writer.buffer_write(&fh, offset, data).await.unwrap();
             writer.flush_writes(&fh).await.unwrap();
         }
         let here = writer.lookup_by_name("f").await.unwrap().unwrap().1.size;
@@ -1547,11 +1965,11 @@ mod tests {
         let gw = std::sync::Arc::new(gateway());
         let before = context_over(std::sync::Arc::clone(&gw));
         let (fh, _) = before.create_pending_named("log").await.unwrap();
-        before.buffer_write(&fh, 0, b"one ");
+        before.buffer_write(&fh, 0, b"one ").await.unwrap();
         before.flush_writes(&fh).await.unwrap();
-        before.buffer_write(&fh, 4, b"two ");
+        before.buffer_write(&fh, 4, b"two ").await.unwrap();
         before.rename_file("log", "log.1").await.unwrap();
-        before.buffer_write(&fh, 8, b"three");
+        before.buffer_write(&fh, 8, b"three").await.unwrap();
         before.flush_writes(&fh).await.unwrap();
 
         let after = context_over(gw);
@@ -1726,13 +2144,13 @@ mod tests {
         let b = vec![b'B'; CHUNK];
         let c = vec![b'C'; CHUNK];
 
-        ctx.buffer_write(&fh, 0, &a);
+        ctx.buffer_write(&fh, 0, &a).await.unwrap();
         ctx.flush_writes(&fh).await.expect("flush 1");
 
-        ctx.buffer_write(&fh, CHUNK as u64, &b);
+        ctx.buffer_write(&fh, CHUNK as u64, &b).await.unwrap();
         ctx.flush_writes(&fh).await.expect("flush 2");
 
-        ctx.buffer_write(&fh, (CHUNK as u64) * 2, &c);
+        ctx.buffer_write(&fh, (CHUNK as u64) * 2, &c).await.unwrap();
         ctx.flush_writes(&fh).await.expect("flush 3");
 
         // Read the entire file back.

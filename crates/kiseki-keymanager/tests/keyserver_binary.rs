@@ -517,6 +517,25 @@ fn a_production_keyserver_without_an_audit_address_refuses_to_start() {
     assert!(out.contains("KISEKI_KEYSERVER_AUDIT_ADDRS"), "{out}");
 }
 
+/// A member of a group of three whose Raft address is taken stops, and says
+/// which address it is.
+#[test]
+fn a_keyserver_that_cannot_listen_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let mut env = tls_env(dir.path(), &ca, &cert, &key);
+    let [two, three] = [free_port(), free_port()];
+    let peers = format!("1={addr},2=127.0.0.1:{two},3=127.0.0.1:{three}");
+    env.push(("KISEKI_KEYSERVER_PEERS".into(), peers));
+    let data = dir.path().join("data");
+    exits_nonzero(spawn(&data, free_port(), &env), "with its address taken");
+    let out = output_of(&data);
+    assert!(out.contains(&addr), "{out}");
+}
+
 #[test]
 fn keyserver_refuses_to_start_without_tls_material() {
     let dir = tempfile::tempdir().unwrap();

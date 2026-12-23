@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -624,8 +624,7 @@
+         if data.is_empty() {
+             self.commit_writes(fh).await?;
+         } else {
+-            self.edit_stored(fh, true, |file| put_at(file, end, data))
+-                .await?;
++            self.buffer_write(fh, offset, data).await?;
+         }
+         Ok(2)
+     }

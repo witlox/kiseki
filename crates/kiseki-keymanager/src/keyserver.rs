@@ -94,6 +94,9 @@ pub enum KeyserverError {
     /// The key group refused to start.
     #[error("key group: {0}")]
     KeyGroup(#[from] crate::error::KeyManagerError),
+    /// This member's Raft address cannot be listened on.
+    #[error("keyserver Raft listener: {0}")]
+    Listen(String),
     /// The gRPC server failed.
     #[error("keyserver gRPC: {0}")]
     Serve(String),
@@ -293,10 +296,12 @@ async fn start_groups(
 ) -> Result<(OpenRaftKeyStore, TenantKeyGroup, Option<ListenerTask>), KeyserverError> {
     let multi = config.peers.len() > 1;
     let (registry, raft_listener) = if multi {
-        let listener = kiseki_raft::RaftRpcListener::new(
-            config.peers[&config.node_id].clone(),
-            Some(Arc::clone(&tls.server)),
-        );
+        let addr = &config.peers[&config.node_id];
+        let server = Some(Arc::clone(&tls.server));
+        let listener = kiseki_raft::RaftRpcListener::new(addr.clone(), server)
+            .bind()
+            .await
+            .map_err(|e| KeyserverError::Listen(format!("{addr}: {e}")))?;
         let registry = listener.registry();
         (Some(registry), Some(tokio::spawn(listener.run())))
     } else {

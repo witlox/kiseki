@@ -500,7 +500,7 @@ mod nfs_tests {
     async fn nfs3_setattr_returns_attrs() {
         let ctx = setup_nfs_ctx();
         let root_fh = ctx.handles.root_handle(test_namespace(), test_tenant());
-        let attrs = ctx.setattr(&root_fh, Some(0o700)).await.unwrap();
+        let attrs = ctx.setattr(&root_fh, Some(0o700), None).await.unwrap();
         // setattr is advisory — returns current attrs.
         assert_eq!(attrs.file_type, FileType::Directory);
     }
@@ -521,12 +521,6 @@ mod nfs_tests {
 
         let target = ctx.readlink(&fh).await.unwrap();
         assert_eq!(target, "/target/path");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn nfs3_commit_is_noop() {
-        let ctx = setup_nfs_ctx();
-        ctx.commit().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

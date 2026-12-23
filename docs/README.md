@@ -22,9 +22,7 @@ soll, the gap is tracked in `specs/escalations/`, as summarised below.
 > per node, not Raft-replicated, and is "bootstrapped with a fixed key"
 > per the code's own comment; crypto-shred has no production caller;
 > certificate revocation (`KISEKI_CRL_PATH`) is checked by the storage
-> node's TLS listeners but not by the keyserver's gRPC listener (#339);
-> NFSv4 WRITE replies `FILE_SYNC` while buffering, so NFSv4 data is
-> durable only after CLOSE. Do not expose the S3 or Raft ports to untrusted
+> node's TLS listeners but not by the keyserver's gRPC listener (#339). Do not expose the S3 or Raft ports to untrusted
 > networks.
 
 ## Key Features

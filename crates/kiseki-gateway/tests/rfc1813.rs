@@ -430,12 +430,7 @@ async fn s3_3_7_write_at_offset_zero_returns_ok_and_count() {
         "RFC 1813 §3.3.7: count4 MUST equal bytes written"
     );
     let committed = r.read_u32().unwrap();
-    assert_eq!(
-        committed, 0,
-        "#130: WRITE MUST reply UNSTABLE (0), not the requested FILE_SYNC — \
-         the data is buffered until COMMIT, so claiming FILE_SYNC makes the \
-         kernel skip COMMIT and the buffer never flushes (silent data loss)"
-    );
+    assert_eq!(committed, 2, "FILE_SYNC: stored before the answer");
 }
 
 // ===========================================================================

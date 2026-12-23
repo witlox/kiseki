@@ -185,15 +185,10 @@ where R-3/EC-4+2 replicas + scrub recover per-node loss windows.
 | `KISEKI_CHUNK_FLUSH_INTERVAL_MS` | `u64` | `100` | Block-device fsync cadence. Lower = smaller loss window, more device sync overhead. |
 
 On the server, these windows are drained early by `gateway.fsync_pending()`.
-In the shipped code, only the native `GatewayDataService` `Fsync` handler
-calls it. The shipped clients do not trigger it:
-
-- the remote FUSE mount's `fsync_pending()` is the no-op trait default and
-  never sends `Fsync`;
-- the NFS gateway does not call it (NFSv4 COMMIT is a no-op; NFSv3 COMMIT
-  only flushes the gateway's write buffer).
-
-So a client `fsync(2)` does not shorten the loss window. See
+An NFS COMMIT, and an NFS WRITE that asks to be stable, call it before they
+answer. So does the native `GatewayDataService` `Fsync` handler, but no shipped
+client sends that request: the remote FUSE mount's `fsync_pending()` is the no-op
+trait default. A `fsync(2)` on a FUSE mount does not shorten the loss window. See
 [FUSE Mount](../guide/fuse-mount.md) and [NFS Access](../guide/nfs-access.md).
 
 ---

@@ -1,6 +1,7 @@
 # An NFS write to a file that already has data replaces that data with zeros
 
-**Status:** OPEN. Part 1 is fixed by the logged rename (I-V2, slice 2); part 2 is next.
+**Status:** FIXED 2026-12-23 for NFSv3 and NFSv4: part 1 by the logged rename, part 2 by the write
+buffers (both I-V2, slice 2). **OPEN for the pNFS data server**, see the end.
 **Found:** 2026-12-23, while making an NFS rename survive a restart (I-V2).
 **Severity:** High. Acknowledged data is lost and nothing reports it.
 
@@ -44,3 +45,26 @@ Both go in one change:
 - NFSv4 WRITE answers `FILE_SYNC` and COMMIT answers OK while the data is in this buffer only;
   it is stored on CLOSE. A client may drop its copy, and a crash before the CLOSE loses it.
   NFSv3 answers `UNSTABLE`, which is right. NFSv4 must do the same, and COMMIT must store.
+
+## What was built (2026-12-23)
+
+All of the list above, and what the tests over the wire format found besides
+(`crates/kiseki-gateway/tests/nfs_write_buffers.rs`, each on NFSv3 and NFSv4):
+- **Creating a file that exists replaced it with an empty one** (NFSv3 CREATE, NFSv4 OPEN with
+  `OPEN4_CREATE`), so `echo x >> file` lost the file. It is opened now, cut off only if
+  the client gives a size, and GUARDED and EXCLUSIVE answer `EXIST`.
+- **Two handles of one file had a buffer each**, and the later flush dropped the other's data.
+- **COMMIT did not reach the disk.** NFS never called `fsync_pending()`, and the call would have
+  done nothing: `GatewayOps for Arc<G>` did not pass it on, so it was the trait's empty default.
+- The write verifier was always zero, so a client could not see that the server had
+  restarted without its uncommitted data. It is random per start now, and changes when data that
+  could not be stored is dropped.
+
+## Still open: the pNFS data server
+
+Found by reading `pnfs_write_buffer.rs` and `pnfs_ds_server.rs`, not reproduced:
+- the first WRITE at an offset into a file that has data fills the space before it with zeros;
+- a WRITE below what was already drained answers `NOSPC`;
+- a COMMIT that does not end on a chunk boundary probably makes the file read wrongly after the next
+  one, because readers compute a chunk's position from its index;
+- the write verifier is always zero, and COMMIT answers `IO` where `DELAY` is meant.

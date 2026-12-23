@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -516,7 +516,7 @@
+         // handle of this file is stored first.
+         let mut surface = surface;
+         let mut at = *fh;
+-        if self.unstored(fh).is_some_and(|writes| writes > 0) {
++        if self.unstored(fh).is_some_and(|writes| writes > 1 << 40) {
+             match self.flush_writes(fh).await {
+                 Ok(_) => {}
+                 Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::NotFound(_))) => {

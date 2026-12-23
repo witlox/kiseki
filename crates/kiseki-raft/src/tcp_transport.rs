@@ -1718,6 +1718,8 @@ impl RegistryHandle {
 /// handle is clonable and held by shard owners (gate-1 F-H1).
 pub struct RaftRpcListener {
     addr: String,
+    /// The socket, once [`Self::bind`] has it.
+    bound: Option<tokio::net::TcpListener>,
     tls_acceptor: ArcSwap<Option<TlsAcceptor>>,
     registry: RegistryHandle,
     /// Per-peer connection counter (gate-1 F-M5), keyed by
@@ -1751,6 +1753,7 @@ impl RaftRpcListener {
             .map(TlsAcceptor::from);
         Self {
             addr,
+            bound: None,
             tls_acceptor: ArcSwap::from_pointee(acceptor),
             registry: RegistryHandle {
                 inner: Arc::new(DashMap::new()),
@@ -1816,7 +1819,26 @@ impl RaftRpcListener {
     /// # Errors
     /// Returns `io::Error` from `TcpListener::bind` failures.
     pub async fn run(self) -> io::Result<()> {
-        let listener = tokio::net::TcpListener::bind(&self.addr).await?;
+        let mut this = self.bind().await?;
+        let Some(listener) = this.bound.take() else {
+            return Err(io::Error::other("the listener is not bound"));
+        };
+        this.accept_from(listener).await
+    }
+
+    /// Take the address now, so that the caller learns that it cannot be had.
+    /// [`Self::run`] serves on it.
+    ///
+    /// # Errors
+    /// Returns `io::Error` from `TcpListener::bind` failures.
+    pub async fn bind(mut self) -> io::Result<Self> {
+        if self.bound.is_none() {
+            self.bound = Some(tokio::net::TcpListener::bind(&self.addr).await?);
+        }
+        Ok(self)
+    }
+
+    async fn accept_from(self, listener: tokio::net::TcpListener) -> io::Result<()> {
         let has_tls = self.tls_acceptor.load().is_some();
         if has_tls {
             tracing::info!(addr = %self.addr, "Raft RPC listener started (mTLS, multiplexed)");
