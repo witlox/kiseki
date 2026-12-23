@@ -16614,11 +16614,11 @@ was shown by a test that fails, on a snapshot of the change.
 | N7 | A waiting read uses up the hydrator's retry budget, a count, in 0.6 s instead of 10 s | fix now: at most one retry counts per poll interval |
 
 *Done (2026-12-23), each with the review's failing case as a permanent test:*
-- With a log, only the hydrator stores a row. `publish_pending` is gone, so slice 2 no
+- With a log, the write path stores no row; the hydrator does. `publish_pending` is gone, so slice 2 no
   longer owes that part for synchronous creates; deletes and renames remain.
 - A held row records when its write was acknowledged. A read waits only for
   acknowledged rows, and for at most 60 s after that. An older one also gives up its
-  slot when the overlay is full. This bounds every leak, also ones nobody has found.
+  slot when the overlay is full. This bounds what a leaked row costs a *read*.
 - NFS `GETATTR` asks for one object's size instead of listing the namespace.
 - *Architect default, question 3 of the review:* when the wait runs out, a read still
   answers from the store. It does not answer 503. The owner's ruling of 2026-12-15
@@ -16633,6 +16633,36 @@ was shown by a test that fails, on a snapshot of the change.
   one shard that pick the same key would lose the second write. *Design:* derive one
   identity from tenant, namespace, key and content, and use it as both the intent key
   and the composition id.
+
+**Second review of slice 1 (#535, 2026-12-23): refused again, on three points.** N1, N2
+(on the node) and N4 to N7 hold. All three are fixed here:
+
+- *N3 was not closed.* A row whose delta never comes still decided conditional writes,
+  after the 60 s too: `If-None-Match: *` answered 412 for a deleted name. A conditional
+  write has met the shard leader's barrier, which covers every write acknowledged before
+  it began. So a row older than that and still held does not count.
+- *New in slice 1:* at the cap every refused create searched all 65,536 rows under the
+  locks the hydrator needs (64 refused writers: 5.5 million drains/s down to about 40).
+  Now one search per second.
+- *Text:* "bounds every leak" and "only the hydrator stores a row" were too strong.
+
+*Owed, by its numbers:* (3) and (4) a retried multipart completion, and two deletes of
+one object through two nodes: late-intents escalation, items 7 to 9; (5)
+`set_content_type` reads and writes a whole row outside the hydrator's batch, and can
+bring back a row deleted meanwhile, reachable by id only; (6) a deduplicated retry makes
+listings wait 1 s for up to 60 s, which goes with the I-L16 item; (7) a row evicted at
+the cap loses its Content-Type; (8) a refused second flush drops the row of the first;
+(9) a waiting read makes every shard's hydrator poll, and a halted one then logs an error
+200 times a second; pNFS COMMIT answers IO, not DELAY, when the overlay is full. The cap
+is per node, so one stalled shard makes creates on all shards answer 503: a cap per shard
+is owed.
+
+*Full scenario run on the first push (51303025789): 428 of 429.* "Advisory channel
+outage does not affect data path" allows 100 ms for a write and a read. The test
+world's hydrator loop slept 20 ms between polls and heeded no signal. Measured under
+load: 18 ms median and 32 ms at most, against 0.7 ms and 1.1 ms once the loop is paced
+as `HydratorRegistry` paces it. The failure itself was not reproduced; a stall of about
+70 ms on the runner is enough to explain it.
 
 **Slice 2, owed before ENFORCED: a prefix has no gaps.** Found while writing the row.
 - A node removes a deleted row as soon as its Delete has committed. Entries from other

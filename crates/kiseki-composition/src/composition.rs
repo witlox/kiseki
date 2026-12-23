@@ -912,6 +912,8 @@ pub struct CompositionStore {
     /// refused with `PendingFull`, which the client retries: a durable row
     /// would show a write that is not in the log (I-V2).
     pending_max: usize,
+    /// When a full overlay was last searched for expired rows.
+    evicted_at: parking_lot::Mutex<Option<std::time::Instant>>,
     /// Counter: creates refused at the cap (`pending_overflows()`).
     pending_overflows: std::sync::atomic::AtomicU64,
 }
@@ -938,7 +940,19 @@ impl Held {
     fn awaited(&self) -> bool {
         self.accepted.is_some() && !self.expired()
     }
+
+    /// Whether this row's delta should have been applied by now, given that
+    /// every write acknowledged before `barrier` has been. If it is still
+    /// held, its delta never entered the log.
+    fn overdue(&self, barrier: std::time::Instant) -> bool {
+        self.accepted.is_some_and(|t| t < barrier)
+    }
 }
+
+/// How often a full overlay is searched for expired rows. The search visits
+/// every row under the locks the hydrator needs to make room, so refused
+/// creates must not each start one.
+const EVICT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Volatile overlay name bindings (P4 #226), indexed both ways.
 ///
@@ -969,11 +983,6 @@ impl PendingNames {
         self.refused(id);
         self.by_name.entry(key).or_default().push(id);
         self.by_id.insert(id, key);
-    }
-
-    /// The newest bind of `key`.
-    fn newest(&self, key: &PendingKey) -> Option<CompositionId> {
-        self.by_name.get(key)?.last().copied()
     }
 
     /// `id` will not happen: only its own bind goes.
@@ -1123,6 +1132,7 @@ impl CompositionStore {
             pending_names: parking_lot::RwLock::new(PendingNames::default()),
             name_checks: parking_lot::Mutex::new(HashMap::new()),
             pending_max: pending_max_capacity(),
+            evicted_at: parking_lot::Mutex::new(None),
             pending_overflows: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1748,7 +1758,7 @@ impl CompositionStore {
     /// Put `comp` in the overlay, unless that is at its cap.
     fn hold(&self, comp: Composition) -> Result<(), CompositionError> {
         let mut pend = self.pending.write();
-        if pend.len() >= self.pending_max {
+        if pend.len() >= self.pending_max && self.may_evict() {
             let mut names = self.pending_names.write();
             pend.retain(|id, h| {
                 if h.expired() {
@@ -1768,6 +1778,15 @@ impl CompositionStore {
         };
         pend.insert(held.row.id, held);
         Ok(())
+    }
+
+    fn may_evict(&self) -> bool {
+        let mut last = self.evicted_at.lock();
+        let due = last.is_none_or(|t| t.elapsed() >= EVICT_INTERVAL);
+        if due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
     }
 
     /// The write of held row `id` is acknowledged, so its delta is in the
@@ -1916,7 +1935,9 @@ impl CompositionStore {
     ///
     /// The existing-binding check is `pending_names` ∪
     /// `storage.name_lookup` (a pending bind is strictly newer, so it
-    /// wins for the conditional evaluation).
+    /// wins for the conditional evaluation). A condition comes with the time
+    /// its caller began the read barrier it has met: a row acknowledged
+    /// before that and still held will never be stored, and does not count.
     ///
     /// # Errors
     ///
@@ -1929,7 +1950,7 @@ impl CompositionStore {
         &self,
         namespace_id: NamespaceId,
         name: &str,
-        cond: Option<&dyn ConditionalCheck>,
+        cond: Option<(&dyn ConditionalCheck, std::time::Instant)>,
         chunks: Vec<ChunkRef>,
         size: u64,
         key: &dyn NameKey,
@@ -1969,7 +1990,7 @@ impl CompositionStore {
         let name = self.seal_name(namespace_id, name, key)?;
         let _g = self.name_locks[name_shard(&name.token)].lock();
         let pending_key = (namespace_id, name.token);
-        let pending_existing = self.pending_names.read().newest(&pending_key);
+        let pending_existing = cond.and_then(|(_, barrier)| self.held_since(&pending_key, barrier));
         // #226 100k attempt — LAZY durable lookup. The storage
         // name_lookup is a point read against a growing fjall
         // keyspace ON THE ACK PATH of every named PUT, yet its result
@@ -1987,7 +2008,7 @@ impl CompositionStore {
         // pending ∪ storage with pending (strictly newer) winning —
         // conditional semantics unchanged from the durable path.
         let existing = pending_existing.or(storage_existing);
-        if let Some(cond) = cond {
+        if let Some((cond, _)) = cond {
             cond.check(existing)
                 .map_err(CompositionError::PreconditionFailed)?;
         }
@@ -1995,6 +2016,17 @@ impl CompositionStore {
         self.hold(comp)?;
         self.pending_names.write().bind(pending_key, id);
         Ok(id)
+    }
+
+    /// The newest held bind of `key` that a barrier begun at `barrier` does
+    /// not cover. One that it covers and that is still held never entered the
+    /// log, so a condition must not be judged on it.
+    fn held_since(&self, key: &PendingKey, barrier: std::time::Instant) -> Option<CompositionId> {
+        let ids = self.pending_names.read().by_name.get(key)?.clone();
+        let pend = self.pending.read();
+        ids.into_iter()
+            .rev()
+            .find(|id| pend.get(id).is_some_and(|h| !h.overdue(barrier)))
     }
 
     /// Drop a volatile-created row + its name bindings — the rollback
@@ -4348,6 +4380,10 @@ mod tests {
             let second = store.create_volatile(test_ns(), vec![], 0).unwrap();
             let long_ago = std::time::Instant::now().checked_sub(HELD_WAIT_MAX);
             store.pending.write().get_mut(&second).unwrap().accepted = long_ago;
+            // Refused creates do not each search the whole overlay.
+            let early = store.create_volatile(test_ns(), vec![], 0);
+            assert!(matches!(early, Err(CompositionError::PendingFull)));
+            *store.evicted_at.lock() = long_ago;
             store.create_volatile(test_ns(), vec![], 0).unwrap();
             assert!(store.get_written(second).is_err());
         }
@@ -4365,7 +4401,7 @@ mod tests {
             let res = store.create_with_name_volatile(
                 test_ns(),
                 "k",
-                Some(&IfNoneMatchStar),
+                Some((&IfNoneMatchStar, std::time::Instant::now())),
                 vec![],
                 0,
                 &key(),

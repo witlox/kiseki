@@ -69,13 +69,13 @@ impl HydrationSignal {
     }
 
     /// Something a read may wait for has changed.
-    pub(crate) fn notify_applied(&self) {
+    pub fn notify_applied(&self) {
         self.applied.notify_waiters();
     }
 
     /// A hydrator's pause after a poll that found nothing: `interval`, cut
     /// short while a read waits.
-    pub(crate) async fn idle(&self, interval: Duration) {
+    pub async fn idle(&self, interval: Duration) {
         let wanted = self.wanted.notified();
         tokio::pin!(wanted);
         wanted.as_mut().enable();

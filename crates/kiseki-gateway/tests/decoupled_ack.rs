@@ -23,7 +23,9 @@ use kiseki_composition::namespace::Namespace;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadSurface, WriteRequest, WriteSurface};
+use kiseki_gateway::ops::{
+    GatewayOps, ReadRequest, ReadSurface, WriteConditional, WriteRequest, WriteSurface,
+};
 use kiseki_log::error::LogError;
 use kiseki_log::intent::WriteIntent;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
@@ -908,9 +910,11 @@ async fn a_conditional_write_is_not_judged_on_a_store_behind_the_log() {
     }
     log.barrier.store(5, Ordering::SeqCst);
     // An unconditional write reads nothing, so it does not wait.
-    gw.write(write_req(WriteSurface::S3, vec![2; 64]))
+    let put = gw
+        .write(write_req(WriteSurface::S3, vec![2; 64]))
         .await
         .expect("an unconditional write is not gated");
+    incorporated(&log, &gw, put.composition_id).await;
     // At the barrier the condition is judged on what is there.
     log.barrier.store(0, Ordering::SeqCst);
     match gw.write(conditional(WriteConditional::IfNoneMatch)).await {
@@ -1614,4 +1618,29 @@ async fn a_slow_write_delays_no_listing_and_no_getattr() {
     assert_eq!(size, u64::from(wrote.count));
     assert!(listed > 0);
     stuck.abort();
+}
+
+/// A row that was acknowledged but whose delta never enters the log (a native
+/// retry the intent store took for a duplicate) must not decide a condition:
+/// the barrier the conditional write has met covers it.
+#[tokio::test]
+async fn a_condition_is_not_judged_on_a_write_that_never_entered_the_log() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let put = |conditional| {
+        let mut req = write_req(WriteSurface::S3, vec![1; 64]);
+        req.conditional = conditional;
+        gw.write(req)
+    };
+    let logged = put(None).await.unwrap().composition_id;
+    let lost = put(None).await.unwrap().composition_id;
+    incorporated(&log, &gw, logged).await;
+
+    let on_lost = put(Some(WriteConditional::IfMatch(lost))).await;
+    assert!(matches!(on_lost, Err(GatewayError::PreconditionFailed(_))));
+    let made = put(Some(WriteConditional::IfMatch(logged))).await.unwrap();
+    incorporated(&log, &gw, made.composition_id).await;
+    assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+    put(Some(WriteConditional::IfNoneMatch)).await.unwrap();
 }

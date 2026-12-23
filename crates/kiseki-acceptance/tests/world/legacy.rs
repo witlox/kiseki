@@ -101,10 +101,16 @@ impl LegacyState {
             shard,
         )
         .with_name_keys(Arc::clone(&self.tenant_keys) as _);
+        // Paced as `HydratorRegistry` paces it: a waiting read cuts the
+        // pause short, and hears of what was applied.
+        let store = self.gateway.compositions_handle();
         self.hydrators.push(tokio::spawn(async move {
             loop {
                 if hydrator.poll(log.as_ref()).await == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let pause = std::time::Duration::from_millis(20);
+                    store.hydration().idle(pause).await;
+                } else {
+                    store.hydration().notify_applied();
                 }
             }
         }));

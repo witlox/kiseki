@@ -3926,6 +3926,7 @@ impl InMemoryGateway {
         // object that exists. This does not serialize two conditional
         // writes racing on different nodes; see
         // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
+        let barrier = std::time::Instant::now();
         if req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? {
             // Confirmed unknown: the answer `create` gives without a condition.
             return Err(GatewayError::NamespaceNotFound(
@@ -4289,8 +4290,9 @@ impl InMemoryGateway {
         let held = log.is_some();
         let volatile_created =
             req.surface.is_async_ack_eligible() && log.is_some() && req.comp_id_override.is_none();
-        // Minted before the create, so that writes of one name on this node
-        // get their seqs in the order of their binds.
+        // Minted before the create, outside its lock: two concurrent writes
+        // of one name can bind here in the other order than their seqs. The
+        // log's order decides; until then a read may wait for the wrong one.
         let pre_minted_seq = if volatile_created {
             Some(self.next_perspective_seq())
         } else {
@@ -4368,7 +4370,7 @@ impl InMemoryGateway {
                             comps.create_with_name_volatile(
                                 req.namespace_id,
                                 name,
-                                check_ref,
+                                check_ref.map(|check| (check, barrier)),
                                 chunk_ids.clone(),
                                 final_bytes_written,
                                 name_key.as_ref(),
