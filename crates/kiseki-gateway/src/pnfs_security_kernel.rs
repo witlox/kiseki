@@ -62,19 +62,17 @@ pub const fn effective_nfs_layout_ttl_secs(
     }
 }
 
-/// `I-PN7`: Strict RFC 8881 / RFC 8435 pNFS Data Server opcode allowlist:
-/// `COMMIT (5)`, `GETATTR (9)`, `PUTFH (22)`, `READ (25)`, `WRITE (38)`,
-/// `EXCHANGE_ID (42)`, `CREATE_SESSION (43)`, `DESTROY_SESSION (44)`,
-/// `SEQUENCE (53)`, `DESTROY_CLIENTID (57)`, `RECLAIM_COMPLETE (58)`.
-/// All MDS-only opcodes (`OPEN`, `CREATE`, `REMOVE`, `RENAME`, `LAYOUTGET`, etc.)
-/// return `false` (`NFS4ERR_NOTSUPP`).
+/// `I-PN7`: the operations a pNFS Data Server answers:
+/// `GETATTR (9)`, `PUTFH (22)`, `READ (25)`, `EXCHANGE_ID (42)`,
+/// `CREATE_SESSION (43)`, `DESTROY_SESSION (44)`, `SEQUENCE (53)`,
+/// `DESTROY_CLIENTID (57)`, `RECLAIM_COMPLETE (58)`.
+/// Every other one gets `NFS4ERR_NOTSUPP`, `WRITE` and `COMMIT` included:
+/// clients write through the MDS (ADR-038 rev 4).
 #[must_use]
 pub const fn is_allowed_ds_opcode(opcode: u32) -> bool {
-    opcode == 5
-        || opcode == 9
+    opcode == 9
         || opcode == 22
         || opcode == 25
-        || opcode == 38
         || opcode == 42
         || opcode == 43
         || opcode == 44
