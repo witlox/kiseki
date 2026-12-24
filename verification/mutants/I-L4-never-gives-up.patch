@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/member_watch.rs b/crates/kiseki-log/src/member_watch.rs
+index beedc44a..acff2d0b 100644
+--- a/crates/kiseki-log/src/member_watch.rs
++++ b/crates/kiseki-log/src/member_watch.rs
+@@ -159,7 +159,7 @@ impl MemberWatch {
+     fn gave_up_on(&self, id: u64, now: Instant) -> bool {
+         self.wait
+             .zip(self.heard.get(&id))
+-            .is_some_and(|(wait, heard)| now.saturating_duration_since(*heard) >= wait)
++            .is_some_and(|(_, _)| false)
+     }
+ }
+ 

@@ -1,21 +1,19 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index dd7f823c..f2011e30 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1837,15 +1837,15 @@
-     if positions.is_empty() {
-         return None;
-     }
--    let mut min = u64::MAX;
-+    let mut min = 0;
-     for p in positions {
--        min = min.min((*p)?);
-+        min = min.max((*p)?);
-     }
-     // I-X3: the verified kernel admits the boundary against every voter
-     // (forward only, never past a voter's applied position).
+@@ -1878,12 +1878,12 @@ fn spawn_watermark_round(
+ /// The proposal is their `min`, so the boundary never outruns the slowest
+ /// of them, and only a strictly-forward move is proposed.
+ fn watermark_advance_decision(positions: &[u64], current: u64) -> Option<u64> {
+-    let min = *positions.iter().min()?;
++    let min = *positions.iter().max()?; // MUTANT: the fastest member
+     // I-X3: the verified kernel admits the boundary against every position
+     // (forward only, never past it).
      positions
          .iter()
--        .all(|p| p.is_some_and(|p| crate::shard_kernel::watermark_admits(min, current, p)))
-+        .any(|p| p.is_some_and(|p| crate::shard_kernel::watermark_admits(min, current, p)))
+-        .all(|p| crate::shard_kernel::watermark_admits(min, current, *p))
++        .any(|p| crate::shard_kernel::watermark_admits(min, current, *p))
          .then_some(min)
  }
  

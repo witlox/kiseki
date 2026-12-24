@@ -19,6 +19,11 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 12** (2026-12-24, GH #540, owner decision): §D6.2. A member that
+  was unreachable for `KISEKI_PRUNE_MEMBER_WAIT_S` is pruned past and needs
+  a base when it returns. Architect defaults: the base also carries the
+  namespaces the shard's log recorded, learners donate it as well as
+  voters, and the member says which position it needs.
 - **rev 11** (2026-12-24, I-V2, architect default): §D1.1. A row keeps the
   `hashed_key` of its object's Create, by which later deltas about the
   object are routed (ADR-033 §6). Record version 4 and store layout 6; an
@@ -527,8 +532,9 @@ by the retained deltas up to `p`.
 Rev 6 records the construction:
 
 - **Trigger and channel (D1).** A hydrator halted on positive gap
-  evidence pulls the base from one of the shard's other voters over the
-  Raft aux transport, paged. A donor whose own hydrator for the shard is
+  evidence pulls the base from one of the shard's other members over the
+  Raft aux transport, paged; a learner donates too (rev 12). It names the
+  position it needs, and a donor whose base ends before it is passed over. A donor whose own hydrator for the shard is
   halted refuses. The donor serves every page from one consistent read.
 - **Acceptance.** The receiver installs only a base that is ahead of its
   own position (never regress) and whose `p + 1` reaches the log's
@@ -541,11 +547,26 @@ Rev 6 records the construction:
   multipart complete) is attributed when that delta is applied (amended
   2026-12-23: it was left without an owner, and so out of every base the
   node donated).
+- **Namespaces (rev 12).** The base carries the namespaces the shard's log
+  recorded (§D11), whose deltas are pruned like any other.
 - **Layout (D4).** A store written before attribution is refused at
   open; the operator wipes it and the node pulls its bases.
 - **Limits.** Donor and receiver each hold one base in memory during a
   pull. The pull uses the same transport security as the watermark
   gather.
+
+- **When a member needs it (amended 2026-12-24, GH #540).** A member that
+  lost its store, and one that was unreachable for
+  `KISEKI_PRUNE_MEMBER_WAIT_S` (default 24 h): after that the leader's
+  watermark round prunes without it (I-L4). It is left out only if it
+  neither answered the round nor acknowledged Raft traffic for that long,
+  counted by the current leader, and only while a majority of the voters
+  have reported a position and no change of voters is under way. The
+  leader may be unable to reach a member that still reaches the leader, so
+  the boundary then also stays at or below the log's tip of 20 s ago: a
+  node answers object reads on one confirmation for at most 10 s, whatever
+  staleness a namespace prefers, so what such a member still answers from
+  is not behind the boundary.
 
 Views are not part of the truth. They are rebuilt from the base and the
 retained suffix (`I-V1`); a bundle may carry them only as an

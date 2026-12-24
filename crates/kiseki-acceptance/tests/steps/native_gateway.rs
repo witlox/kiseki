@@ -145,13 +145,27 @@ async fn register_namespace_via_s3(
     let port = node.ports.s3_http;
     let http = tenant_https(harness, tenant_id)?;
     let url = format!("https://localhost:{port}/{bucket}");
-    let resp = http
-        .put(&url)
-        .send()
-        .await
-        .map_err(|e| format!("PUT bucket: {e}"))?;
-    if !resp.status().is_success() && resp.status().as_u16() != 409 {
-        return Err(format!("bucket create returned {}", resp.status()));
+    // A 503 asks the client to try again, which a cluster that has just
+    // started may answer. Each reason is printed: a refusal that never ends
+    // has to be found, not waited out.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let resp = http
+            .put(&url)
+            .send()
+            .await
+            .map_err(|e| format!("PUT bucket: {e}"))?;
+        let status = resp.status();
+        if status.is_success() || status.as_u16() == 409 {
+            break;
+        }
+        let why = resp.text().await.unwrap_or_default();
+        let refused = format!("bucket create returned {status}: {why}");
+        if status.as_u16() != 503 || std::time::Instant::now() >= deadline {
+            return Err(refused);
+        }
+        eprintln!("{refused}; trying again");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     // Mirror the gateway's `namespace_from_bucket` derivation: the
     // S3 server uses Uuid::new_v5(NAMESPACE_DNS, bucket_name).

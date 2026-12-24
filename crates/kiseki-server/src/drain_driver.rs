@@ -100,6 +100,34 @@ pub(crate) fn plan(view: &MembershipView, draining: &BTreeSet<u64>, rf: usize) -
         .map_or(DrainStep::Idle, DrainStep::Promote)
 }
 
+/// [`plan`], held to the shard's base (GH #540). `holders` are the members
+/// that have applied everything the log no longer has.
+///
+/// - A learner that holds no base is not promoted, however caught up its
+///   Raft log is.
+/// - A voter is not removed unless a majority of the voters left hold the
+///   base. Pruning past a member asks the same at the moment it happens.
+pub(crate) fn plan_keeping_base(
+    view: &MembershipView,
+    draining: &BTreeSet<u64>,
+    rf: usize,
+    holders: &BTreeSet<u64>,
+) -> DrainStep {
+    let mut view = view.clone();
+    view.matched.retain(|n, _| holders.contains(n));
+    match plan(&view, draining, rf) {
+        DrainStep::Remove(n) if view.voters.remove(&n) => {
+            let holding = view.voters.intersection(holders).count();
+            if holding * 2 > view.voters.len() {
+                DrainStep::Remove(n)
+            } else {
+                DrainStep::Idle
+            }
+        }
+        step => step,
+    }
+}
+
 /// Run the driver on `store`'s runtime until the process exits.
 pub(crate) fn spawn(store: Arc<RaftShardStore>) {
     let handle = store.raft_runtime_handle();
@@ -114,7 +142,19 @@ pub(crate) fn spawn(store: Arc<RaftShardStore>) {
                 let Some(view) = store.membership_view(shard) else {
                     continue;
                 };
-                let step = plan(&view, &draining, DRAIN_RF);
+                let mut step = plan(&view, &draining, DRAIN_RF);
+                if matches!(step, DrainStep::Promote(_) | DrainStep::Remove(_)) {
+                    let members: Vec<u64> = view.voters.union(&view.learners).copied().collect();
+                    let Ok(holders) = store.base_holders(shard, &members).await else {
+                        continue;
+                    };
+                    let wanted = step;
+                    step = plan_keeping_base(&view, &draining, DRAIN_RF, &holders);
+                    if step == DrainStep::Idle {
+                        tracing::warn!(shard_id = %shard.0, ?wanted, ?holders,
+                            "drain step waits: too few members would hold the shard's base");
+                    }
+                }
                 let res = match step {
                     DrainStep::Idle => continue,
                     DrainStep::TransferLeader(to) => store.transfer_leader(shard, to).await,
@@ -619,6 +659,30 @@ mod tests {
 
     fn set(ids: &[u64]) -> BTreeSet<u64> {
         ids.iter().copied().collect()
+    }
+
+    /// GH #540: a member that pruning did not wait for can have the whole
+    /// Raft log and still lack the base.
+    #[test]
+    fn a_drain_keeps_the_base_with_a_majority_of_the_voters() {
+        let step = |v: &MembershipView, draining: &[u64], holders: &[u64]| {
+            plan_keeping_base(v, &set(draining), 3, &set(holders))
+        };
+        // Learners 4 and 5 are caught up in Raft; only 5 holds the base.
+        let v = view(1, &[1, 2, 3], &[4, 5], &[(4, 10), (5, 10)]);
+        assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::Promote(4));
+        assert_eq!(step(&v, &[2], &[1, 2, 3, 5]), DrainStep::Promote(5));
+        assert_eq!(step(&v, &[2], &[1, 2, 3]), DrainStep::Idle);
+        // Every node votes, 4 and 5 were left out: without 1 and 2 the base
+        // would be with 3 alone.
+        let v = view(3, &[1, 2, 3, 4, 5], &[], &[]);
+        assert_eq!(step(&v, &[1, 2], &[1, 2, 3]), DrainStep::Idle);
+        assert_eq!(step(&v, &[1, 2], &[1, 2, 3, 4]), DrainStep::Remove(1));
+        // The voter that lacks the base can go, and so can a learner.
+        let v = view(1, &[1, 2, 3, 4], &[], &[]);
+        assert_eq!(step(&v, &[3], &[1, 2]), DrainStep::Remove(3));
+        let v = view(1, &[1, 2, 3], &[4], &[]);
+        assert_eq!(step(&v, &[4], &[]), DrainStep::Remove(4));
     }
 
     /// I-N3: promote before remove, and only a caught-up learner.

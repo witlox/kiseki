@@ -3845,12 +3845,15 @@ pub async fn run_main(
                     })
                 });
             let peers_of = Arc::clone(shard_store);
-            registry = registry.with_base_fetch(Arc::new(move |shard| {
+            registry = registry.with_base_fetch(Arc::new(move |shard, at_least| {
                 let call = Arc::clone(&call);
                 let peers = peers_of.shard_peer_addrs(shard);
                 Box::pin(async move {
                     let peers = peers.map_err(|e| e.to_string())?;
-                    kiseki_composition::base_transfer::pull_shard_base(shard, &peers, &call).await
+                    kiseki_composition::base_transfer::pull_shard_base(
+                        shard, at_least, &peers, &call,
+                    )
+                    .await
                 })
             }));
         }

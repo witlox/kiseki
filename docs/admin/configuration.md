@@ -39,6 +39,7 @@ all interfaces or a specific IP to restrict to one network.
 | `KISEKI_NODE_ID` | `0` | Unique integer identifier for this node within the cluster. Must be stable across restarts. Required for a cluster: the node runs the multi-node Raft path only when `KISEKI_NODE_ID > 0` **and** `KISEKI_RAFT_PEERS` lists more than one peer; otherwise it silently starts as a single-node deployment. |
 | `KISEKI_RAFT_PEERS` | (empty) | Comma-separated list of `id=host:port` pairs for all Raft voters. Example: `1=node1:9300,2=node2:9300,3=node3:9300`. Must be identical on every node. A malformed entry (no `=`, or a non-integer id), a repeated id, or a host that is neither a host name nor an IPv4 address stops the node at startup. With more than one voter, a voter listed by IP address, or two voters sharing a host, is refused under the production profile and logged as a warning under `dev` and `test` (D32a: a node's identity is its FQDN). |
 | `KISEKI_BOOTSTRAP` | `false` | When `true`, the node creates an initial shard on first start. Set to `true` on exactly one node during initial cluster formation, then set back to `false`. |
+| `KISEKI_PRUNE_MEMBER_WAIT_S` | `86400` | How long, in seconds, a shard keeps its log for a member that cannot be reached. After that the log is pruned without it, as long as a majority of the shard's voters have the data, and the member takes the shard's records from a peer when it comes back. **Known gap:** the bytes of small objects (stored inline) written while it was away are not among them, if it was away long enough to catch up by a Raft snapshot; the other members keep them. `0` waits for ever, and the logs then grow until the node returns or is drained. A member that can be reached is always waited for, and so is one that `KISEKI_RAFT_PEERS` of the leader does not list: drain a node before you take it out of that list. Set the wait well above the time a restart takes; one left out too early only has more to transfer. Set it alike on every node; the shard's leader applies its own value, counting from when it last heard from the member, so a change of leader starts the wait again. The counter `kiseki_log_prune_member_left_out_total` and a warning name the members left out. |
 
 ---
 
@@ -312,6 +313,7 @@ KISEKI_RAFT_ADDR=0.0.0.0:9300
 KISEKI_NODE_ID=1
 KISEKI_RAFT_PEERS=1=node1:9300,2=node2:9300,3=node3:9300
 KISEKI_BOOTSTRAP=false
+KISEKI_PRUNE_MEMBER_WAIT_S=86400
 
 # Storage
 KISEKI_DATA_DIR=/var/lib/kiseki

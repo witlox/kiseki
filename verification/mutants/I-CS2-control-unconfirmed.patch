@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index bd081734..cbbecbd1 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2140,8 +2140,7 @@
+@@ -2394,8 +2394,7 @@ impl InMemoryGateway {
              .clone();
          if let Some(control) = control {
-             let bound = bound_of(self.compositions.namespace(namespace_id).as_ref());
+             let bound = read_bound_ms(self.compositions.namespace(namespace_id).as_ref());
 -            self.confirm_control(control.as_ref(), bound, margin, deadline)
 -                .await?;
 +            let _ = (control, bound); // MUTANT: control plane not confirmed

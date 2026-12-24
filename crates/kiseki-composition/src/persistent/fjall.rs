@@ -988,12 +988,7 @@ impl CompositionStorage for FjallStorage {
     fn namespaces(&self) -> Result<Vec<Namespace>, PersistentStoreError> {
         let mut out = Vec::new();
         for entry in self.meta.prefix(meta_keys::NAMESPACE_PREFIX) {
-            let (_, v) = entry.into_inner()?;
-            out.push(
-                crate::composition::decode_namespace_create_payload(&v).ok_or_else(|| {
-                    PersistentStoreError::Decode("undecodable namespace record".into())
-                })?,
-            );
+            out.push(namespace_from_bytes(&entry.into_inner()?.1)?);
         }
         Ok(out)
     }
@@ -1039,12 +1034,20 @@ impl CompositionStorage for FjallStorage {
                 }
             }
         }
+        let mut namespaces = Vec::new();
+        for entry in snap.prefix(&self.meta, meta_keys::NAMESPACE_PREFIX) {
+            let ns = namespace_from_bytes(&entry.into_inner()?.1)?;
+            if ns.shard_id == shard_id {
+                namespaces.push(ns);
+            }
+        }
         Ok(ShardBase {
             shard_id,
             last_applied,
             compositions,
             names,
             name_checks,
+            namespaces,
         })
     }
 
@@ -1096,6 +1099,13 @@ impl CompositionStorage for FjallStorage {
                 names.place(&mut wb, key, there, &NameRow { id, file, sealed }, seq);
             }
         }
+        for ns in &base.namespaces {
+            wb.insert(
+                &self.meta,
+                meta_keys::namespace(ns.id),
+                crate::composition::encode_namespace_create_payload(ns),
+            );
+        }
         wb.insert(
             &self.meta,
             meta_keys::last_applied_seq(shard),
@@ -1139,6 +1149,11 @@ impl CompositionStorage for FjallStorage {
         batch.commit()?;
         self.persist_after_write()
     }
+}
+
+fn namespace_from_bytes(b: &[u8]) -> Result<Namespace, PersistentStoreError> {
+    crate::composition::decode_namespace_create_payload(b)
+        .ok_or_else(|| PersistentStoreError::Decode("undecodable namespace record".into()))
 }
 
 fn check_from_bytes(b: &[u8]) -> Result<[u8; 32], PersistentStoreError> {

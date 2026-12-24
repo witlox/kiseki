@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/member_watch.rs b/crates/kiseki-log/src/member_watch.rs
+index beedc44a..8311ce55 100644
+--- a/crates/kiseki-log/src/member_watch.rs
++++ b/crates/kiseki-log/src/member_watch.rs
+@@ -114,7 +114,7 @@ impl MemberWatch {
+             if *answer != Answer::Silent {
+                 *heard = now;
+             } else if let Some(at) = acked.get(id) {
+-                *heard = (*heard).max(*at);
++                let _ = at;
+             }
+         }
+ 

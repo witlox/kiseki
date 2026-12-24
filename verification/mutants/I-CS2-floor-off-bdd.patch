@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index bd081734..558aa0a6 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2156,7 +2156,7 @@
+@@ -2416,7 +2416,7 @@ impl InMemoryGateway {
              }
          };
-         let bound = bound_of(Some(&ns));
+         let bound = read_bound_ms(Some(&ns));
 -        for shard_id in self.namespace_read_shards(&ns) {
 +        for shard_id in self.namespace_read_shards(&ns).into_iter().take(0) { // MUTANT: shard floors off
              self.confirm_shard(log.as_ref(), shard_id, bound, margin, deadline)

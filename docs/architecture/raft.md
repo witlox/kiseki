@@ -183,7 +183,7 @@ Migrations are rate-limited per shard and capped cluster-wide (I-SF4).
 | Merge | Adjacent underused shards merge (I-L13); total order is preserved across the merged range (I-L14, ADR-034) |
 | Maintenance | Shard set read-only; writes rejected with a retriable error; no new split, merge or GC triggers fire (I-O6) |
 | Compaction | Header-only; tenant-encrypted payloads are carried opaquely (I-L7, I-O2, I-O5) |
-| GC | Only after every consumer, including the audit log and unexpired pins, has passed the delta, **and** the shard base is quorum-durable and obtainable by a joining replica (I-L4, I-A4, I-V4; clause (I)). Matching small-object entries are deleted (I-SF6) |
+| GC | Only after every consumer, including the audit log and unexpired pins, has passed the delta (a member unreachable for `KISEKI_PRUNE_MEMBER_WAIT_S`, 24 h by default, is not waited for), **and** the shard base is quorum-durable and obtainable by a joining replica (I-L4, I-A4, I-V4; clause (I)). Matching small-object entries are deleted (I-SF6) |
 | Retire | After split or merge, only with an empty intent set (I-L16) |
 
 A split or merge changes no state: every key reads the same before and
