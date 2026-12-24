@@ -333,10 +333,9 @@ async fn reply_getattr<G: GatewayOps>(
         }
     };
 
-    // RFC 1813 §2.6: a 32-byte handle that the server has never issued
-    // is NFS3ERR_BADHANDLE, distinct from NFS3ERR_NOENT (the path
-    // component doesn't exist) or NFS3ERR_IO (transient I/O failure).
-    if ctx.handles.lookup(&fh).is_none() {
+    // RFC 1813 §2.6: a handle that no server can have made is
+    // NFS3ERR_BADHANDLE. One that leads to nothing is NFS3ERR_STALE.
+    if ctx.handles.kind(&fh).is_none() {
         w.write_u32(status::NFS3ERR_BADHANDLE);
         return w.into_bytes();
     }
@@ -344,30 +343,7 @@ async fn reply_getattr<G: GatewayOps>(
     match ctx.getattr(&fh).await {
         Ok(attrs) => {
             w.write_u32(status::NFS3_OK);
-            // fattr3: type, mode, nlink, uid, gid, size, used, rdev, fsid, fileid
-            let ftype = match attrs.file_type {
-                crate::nfs_ops::FileType::Regular => 1u32,
-                crate::nfs_ops::FileType::Directory => 2u32,
-                // NF3LNK per RFC 1813 §2.5 — closes the type-propagation
-                // side of the symlink path (#53). Without it the kernel
-                // saw symlinks as regular files and called READ instead
-                // of READLINK.
-                crate::nfs_ops::FileType::Symlink => 5u32,
-            };
-            w.write_u32(ftype);
-            w.write_u32(attrs.mode);
-            w.write_u32(attrs.nlink);
-            w.write_u32(attrs.uid);
-            w.write_u32(attrs.gid);
-            w.write_u64(attrs.size); // size
-            w.write_u64(attrs.size); // used
-            w.write_u64(0); // rdev
-            w.write_u64(1); // fsid
-            w.write_u64(attrs.fileid);
-            // atime, mtime, ctime (3 x nfstime3 = 3 x 2 x u32)
-            for _ in 0..6 {
-                w.write_u32(0);
-            }
+            write_fattr3(&mut w, &attrs);
         }
         Err(e) => {
             w.write_u32(open_failure(&e));
@@ -400,10 +376,8 @@ async fn reply_read<G: GatewayOps>(
     let offset = reader.read_u64().unwrap_or(0);
     let count = reader.read_u32().unwrap_or(0);
 
-    // RFC 1813 §2.6 + §3.3.6: never-issued handle → NFS3ERR_BADHANDLE,
-    // not NFS3ERR_IO. NFS3ERR_IO is reserved for transient I/O faults
-    // on a recognized handle.
-    if ctx.handles.lookup(&fh).is_none() {
+    // As in GETATTR.
+    if ctx.handles.kind(&fh).is_none() {
         w.write_u32(status::NFS3ERR_BADHANDLE);
         return w.into_bytes();
     }
@@ -449,10 +423,8 @@ async fn reply_write<G: GatewayOps>(
         return w.into_bytes();
     };
 
-    // RFC 1813 §2.6 + §3.3.7: the supplied file handle MUST be one
-    // we issued (CREATE returned it). Reject unknown handles before
-    // touching any data path.
-    if ctx.handles.lookup(&fh).is_none() {
+    // As in GETATTR.
+    if ctx.handles.kind(&fh).is_none() {
         w.write_u32(status::NFS3ERR_BADHANDLE);
         return w.into_bytes();
     }
@@ -1061,7 +1033,7 @@ async fn reply_pathconf<G: GatewayOps>(
         arr.copy_from_slice(&fh_bytes);
         arr
     } else {
-        ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)
+        ctx.handles.root_handle()
     };
 
     w.write_u32(status::NFS3_OK);
@@ -1081,36 +1053,39 @@ async fn reply_pathconf<G: GatewayOps>(
     // post_op_attr = TRUE + fattr3.
     w.write_bool(true);
     let attrs = attrs.unwrap_or(crate::nfs_ops::NfsAttrs {
-        file_type: crate::nfs_ops::FileType::Directory,
-        size: 4096,
-        mode: 0o755,
-        nlink: 2,
-        uid: 0,
-        gid: 0,
         fileid: 1,
         change: 1,
+        ..crate::nfs_ops::directory_attrs(&ctx.handles.root_handle())
     });
-    let ftype = match attrs.file_type {
-        crate::nfs_ops::FileType::Regular => 1u32,
-        crate::nfs_ops::FileType::Directory => 2u32,
-        crate::nfs_ops::FileType::Symlink => 5u32,
-    };
-    w.write_u32(ftype);
+    write_fattr3(&mut w, &attrs);
+
+    write_pathconf_limits(&mut w);
+    w.into_bytes()
+}
+
+fn write_fattr3(w: &mut XdrWriter, attrs: &crate::nfs_ops::NfsAttrs) {
+    w.write_u32(match attrs.file_type {
+        crate::nfs_ops::FileType::Regular => 1,
+        crate::nfs_ops::FileType::Directory => 2,
+        // NF3LNK per RFC 1813 §2.5. Without it the kernel calls READ on a
+        // symlink instead of READLINK (#53).
+        crate::nfs_ops::FileType::Symlink => 5,
+    });
     w.write_u32(attrs.mode);
     w.write_u32(attrs.nlink);
     w.write_u32(attrs.uid);
     w.write_u32(attrs.gid);
     w.write_u64(attrs.size);
     w.write_u64(attrs.size); // used
-    w.write_u64(0); // rdev (specdata3)
+    w.write_u64(0); // rdev
     w.write_u64(1); // fsid
     w.write_u64(attrs.fileid);
-    for _ in 0..6 {
-        w.write_u32(0); // atime, mtime, ctime
+    // atime, mtime, ctime. `nfstime3` counts seconds in 32 bits.
+    let seconds = u32::try_from(attrs.modified.as_secs()).unwrap_or(u32::MAX);
+    for _ in 0..3 {
+        w.write_u32(seconds);
+        w.write_u32(attrs.modified.subsec_nanos());
     }
-
-    write_pathconf_limits(&mut w);
-    w.into_bytes()
 }
 
 fn write_pathconf_limits(w: &mut XdrWriter) {
@@ -1240,7 +1215,7 @@ mod tests {
         let header = make_header(proc::CREATE);
         let mut body = XdrWriter::new();
         // dir_fh (root handle — 32 bytes)
-        let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root_fh = ctx.handles.root_handle();
         body.write_opaque(&root_fh);
         body.write_string("testfile.txt");
         let body_bytes = body.into_bytes();
@@ -1299,7 +1274,7 @@ mod tests {
         // CREATE persist.txt
         let header = make_header(proc::CREATE);
         let mut body = XdrWriter::new();
-        let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root_fh = ctx.handles.root_handle();
         body.write_opaque(&root_fh);
         body.write_string("persist.txt");
         let bb = body.into_bytes();
@@ -1425,7 +1400,7 @@ mod tests {
         let ctx = test_ctx();
         let header = make_header(proc::CREATE);
         let mut body = XdrWriter::new();
-        body.write_opaque(&ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id));
+        body.write_opaque(&ctx.handles.root_handle());
         body.write_string("newfile.txt");
         let body_bytes = body.into_bytes();
         let mut reader = XdrReader::new(&body_bytes);
@@ -1450,7 +1425,7 @@ mod tests {
         let ctx = test_ctx();
         let header = make_header(proc::LOOKUP);
         let mut body = XdrWriter::new();
-        body.write_opaque(&ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id));
+        body.write_opaque(&ctx.handles.root_handle());
         body.write_string("nonexistent.txt");
         let body_bytes = body.into_bytes();
         let mut reader = XdrReader::new(&body_bytes);
@@ -1471,7 +1446,7 @@ mod tests {
         let ctx = test_ctx();
         let header = make_header(proc::REMOVE);
         let mut body = XdrWriter::new();
-        body.write_opaque(&ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id));
+        body.write_opaque(&ctx.handles.root_handle());
         body.write_string("nosuchfile.txt");
         let body_bytes = body.into_bytes();
         let mut reader = XdrReader::new(&body_bytes);
@@ -1543,44 +1518,38 @@ mod tests {
         assert!(ffiles > 0, "free files should be reported");
     }
 
-    // ---------- MKDIR registers handle in registry (regression) ----------
+    // ---------- the handle of a MKDIR (regression) ----------
 
     /// Pre-2026-05-07 bug (observed on the GCP `compact` perf run):
-    /// `mkdir` minted a 32-byte handle and returned it in the
-    /// `post_op_fh3` of the MKDIR reply, but never registered it in
-    /// `HandleRegistry::handles`. Every follow-up op that ran a
-    /// handle lookup (kernel issued GETATTR on the new fh to verify
-    /// the directory) hit the missing-handle path and returned
+    /// the handle in the MKDIR reply was in no table of handles.
+    /// Every follow-up op (the kernel's GETATTR on the new fh)
+    /// found nothing and returned
     /// `NFS3ERR_BADHANDLE` (10001) — Linux NFS errno mapping
     /// surfaced this as errno 521 to userspace.
     ///
     /// This test checks the contract directly: after `mkdir` returns,
-    /// (a) the handle resolves via `handles.lookup`, (b) it reports
+    /// (a) the handle is one of this server, (b) it reports
     /// as a directory, and (c) `lookup_by_name` for the same name
     /// returns the same fh with `FileType::Directory`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn mkdir_registers_handle_so_followup_ops_dont_badhandle() {
+    async fn the_handle_of_a_mkdir_can_be_used() {
         let ctx = test_ctx();
         let (fh, attrs) = ctx.mkdir("perf").await.expect("mkdir must succeed");
 
-        // Bug regression: handle MUST resolve via the registry.
         assert!(
-            ctx.handles.lookup(&fh).is_some(),
-            "mkdir must register the new fh in HandleRegistry::handles \
-             — pre-fix the registry was empty for this fh and follow-up \
-             GETATTR returned NFS3ERR_BADHANDLE (kernel errno 521).",
+            ctx.handles.kind(&fh).is_some(),
+            "GETATTR on it would return NFS3ERR_BADHANDLE (kernel errno 521)",
         );
         assert!(
             ctx.handles.is_directory(&fh),
-            "the registered handle must be classified as a directory",
+            "the handle must be a directory's",
         );
         assert!(matches!(
             attrs.file_type,
             crate::nfs_ops::FileType::Directory,
         ));
 
-        // lookup_by_name must agree on the type — pre-fix it always
-        // returned `FileType::Regular` for any dir_index hit.
+        // lookup_by_name must agree on the type.
         let (looked_fh, looked_attrs) = ctx
             .lookup_by_name("perf")
             .await
@@ -1668,7 +1637,7 @@ mod tests {
         // Root handle MUST be permission-granting; otherwise no client
         // can mount or readdir.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_u32(0x3F); // ACCESS3_{READ|LOOKUP|MODIFY|EXTEND|DELETE|EXECUTE}
@@ -1719,7 +1688,7 @@ mod tests {
         // The reply MUST include `linkmax`, `name_max`, `no_trunc`,
         // `chown_restricted`, `case_insensitive`, `case_preserving`.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         let bytes = body.into_bytes();
@@ -1752,7 +1721,7 @@ mod tests {
         // on close even with no dirty pages.
         let ctx = test_ctx();
         // CREATE a file first.
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("commit-probe.bin");
@@ -1788,7 +1757,7 @@ mod tests {
         // RFC 1813 §3.3.2: SETATTR with all-unset sattr3 fields is a
         // no-op metadata refresh. MUST return OK with a wcc_data.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         // sattr3: all six fields unset (set_to flag = false)
@@ -1810,7 +1779,7 @@ mod tests {
         // RFC 1813 §3.3.13: after RMDIR succeeds, a subsequent LOOKUP
         // of the same name MUST return NFS3ERR_NOENT.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         // MKDIR a directory.
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
@@ -1859,7 +1828,7 @@ mod tests {
         // Subsequent LOOKUP of `from_name` returns NOENT; LOOKUP of
         // `to_name` returns the moved file's handle.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         // CREATE source file.
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
@@ -1905,7 +1874,7 @@ mod tests {
         // construct one (SYMLINK below covers that), so verify the
         // error path here.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("notalink.bin");
@@ -1942,7 +1911,7 @@ mod tests {
         // RFC 1813 §3.3.10: SYMLINK creates a symlink. Subsequent
         // READLINK on the returned fh MUST return the original target.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("mylink");
@@ -1974,7 +1943,7 @@ mod tests {
         // Kiseki has no device-file model; MKNOD MUST return NOTSUPP
         // rather than silently dropping the request.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("devnode");
@@ -1998,7 +1967,7 @@ mod tests {
         // RFC 1813 §3.3.15 allows NFS3ERR_NOTSUPP. The file keeps its one
         // name, and the new one leads nowhere.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("orig.bin");
@@ -2033,7 +2002,7 @@ mod tests {
         // attrs + fh per entry. After CREATEing a file, the entry MUST
         // appear in the listing.
         let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut body = XdrWriter::new();
         body.write_opaque(&root);
         body.write_string("readme.txt");
@@ -2074,7 +2043,9 @@ mod tests {
     async fn a_name_without_its_key_is_not_a_missing_file() {
         use kiseki_composition::sealing::DeltaCodecError;
         let (ctx, keys) = crate::test_keys::nfs_ctx();
-        ctx.write_named("known", b"x".to_vec()).await.unwrap();
+        let (open, _) = ctx.write_named("known", b"x".to_vec()).await.unwrap();
+        ctx.buffer_write(&open, 0, b"in clear").await.unwrap();
+        let verifier = ctx.write_verifier();
         let one = |name: &str| {
             let mut w = XdrWriter::new();
             w.write_opaque(&[0; 32]);
@@ -2122,7 +2093,9 @@ mod tests {
                 assert!(ctx.lookup_by_name("new").await.unwrap().is_none());
             }
         }
-        // The shred also ends the names this node kept in memory.
-        assert_eq!(ctx.dir_index.count(ctx.namespace_id), 0);
+        // The shred also ends what was written and not stored. Its client is
+        // told.
+        assert!(!ctx.holds_clear_text());
+        assert_ne!(ctx.write_verifier(), verifier);
     }
 }

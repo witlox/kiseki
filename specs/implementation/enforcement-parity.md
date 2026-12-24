@@ -16767,7 +16767,7 @@ held from before the log until `dir_index` follows; a rename holds both names. W
 behind, so the shard leader's barrier is met before either is believed. Also fixed: the
 pNFS layout of a replaced or removed file kept the name, so its DS COMMIT took the name back; a
 file with a pNFS layout no longer deletes the target of its rename. Mutants, each failing a named
-test: `I-V2-names-not-locked`, `I-V2-older-object-adopted`,
+test: `I-V2-names-not-locked`, `I-V2-older-object-adopted` (gone with step A3),
 `I-V2-replaced-layout-keeps-its-name`, `I-V2-layout-file-deletes-its-target`.
 
 The lock is this node's. Two nodes that change one name at once are ordered by the log alone.
@@ -17385,3 +17385,158 @@ whose answer was lost.
 - *Rejected: a flush as an Update of the same row.* It would make the row's id the file's identity and step B unnecessary. But S3's ETag is the
   composition id and `If-Match` compares it (`s3_server.rs`), so an object's content would change under an unchanged ETag. A row stays a snapshot.
 - *Cost:* one more commit per created file, and a flush waits until this node has applied it. Not measured yet.
+
+**Step A3, built (2026-12-24).** *Lemma:* I-V2, stays WIRED. *Unit or bridge:* none moved.
+- *CREATE is in the log.* `create_locked` logs a Create (file, `Absent`, a verifier) and answers once this node has applied it. `local` of
+  `dir_index`, `created_here`, `kept_here` and `OpenFile::Empty` are gone, and so is the check before a flush that the file is still there:
+  the log judges that.
+- *A flush names the object it replaces* (`WriteRequest::replaces`, `NameCondition::Replaces`). Its data goes to the file's name at that point
+  of the log, so a rename on another node is followed; before, the client got `STALE`. Refused, the gateway looks again who has the name, up to
+  four times, and then answers "ask again" and keeps the data.
+- *Every CREATE has a verifier*, a random one if the client gave none. If another node wrote to the file before its creator had the answer,
+  the creator still learns that the file is its own.
+- *A handle this server does not know* is looked up by its object in the log before a write. GETATTR on an object that is gone says `STALE`; it said
+  size 0, which a client takes for an empty file.
+- *An empty file has no pNFS layout*, as before: there is nothing to read.
+- *Removed:* the base-composition chain of `WriteRequest` (#146). Nothing had set it since DS writes ended (ADR-038 rev 4).
+- *Found while building:* a flush that is applied twice bound the name in its payload again, although the file had another name by then. It
+  now keeps the name the file has (`a_flush_follows_its_file`).
+
+*Adversary review of A3 (2026-12-24): FIX FIRST, seven findings, all fixed with a test and a mutant each.*
+1. High, a regression of this step: a flush no longer met the leader's barrier, so an S3 PUT acknowledged just before it, and logged after it, took
+   the name from it. `lock_file` meets the floor now (`I-V2-write-behind-the-log`). A WRITE into a buffer that is there does not pay for it.
+2. High, with several shards: a flush went to the shard of the new id, and replicas could judge it before they had the old object, for good.
+   Refused with `NOTSUPP`, as every NFS name is there (`I-V2-flush-across-shards`).
+3. High, older: after a log rotation on another node, a LOOKUP of the old name here moved the open handle to the new file, and its writes went
+   there. The handle now follows its object to the name that has in the log (`I-V2-rotated-log-overwritten`).
+4. High, new with the wait: a flush without an answer was stored again by the client's retry, over what others had made of it since. The buffer
+   remembers what was sent, and the retry asks first whether it is there (`I-V2-repeated-flush-stored-twice`).
+5. Medium, a regression: after a crypto-shred the buffered data stayed in memory. The shred verdict clears all buffers and changes the write
+   verifier (`I-V2-shredded-writes-stay`).
+6. Low: a file cut to nothing has size 0 and a chunk. Only a predecessor without chunks is removed (`I-V2-empty-file-loses-its-chunk`).
+7. Low, nothing produces it today: an `Absent` Create applied twice took the name from who has it now (`I-V2-repeated-create-takes-a-name`).
+- *Found with 3:* a rename whose answer was lost, repeated after somebody had looked up either name, was answered "not found". `dir_index` remembers
+  the name a file had, once (`I-V2-repeated-rename-not-found`).
+
+- *One barrier less.* A lookup met the barrier again where `dir_index` and the store differed, because a flush through this node could have ended
+  before its store had it. That cannot be any more, so it is gone, and `I-V2-older-object-adopted` with it. Four mutants of the removed
+  "created here" state went too: `-commit-behind-the-log`, `-created-file-stays-empty`, `-created-here-stays-created`, `-seen-file-comes-back`.
+
+*Scenario:* "What is made over NFS without a byte in it is on every node and outlasts a restart", the scenario of step A2 with an empty file added.
+
+*Left for step B, file identity:* a handle leads to a file only while its first object is there or this server knows it. After a restart, or on
+another node, the handle of a file that was written to since is `STALE`, and NFSv3 refuses every file handle it did not give out itself. The same
+if another node renamed the file *and* stored it before this node looked. A flush whose answer was lost, of a file that was then removed and made
+again by others, replaces the new one.
+
+*Owed:* the chunks of a refused flush are never released (as those of every refused write); a flush copies the file once more, because it may
+have to send it again; the cost of a CREATE (one commit and one wait) and of a flush (one wait) is not measured; the first WRITE and every flush of a file ask the leader once more. In a namespace with several shards NFS can create and
+store nothing: names have no order across shards (I-L8).
+
+*Second look at A3 (2026-12-24, at `478bbea2`): FIX FIRST again, four findings.* The seven fixes hold for the plain cases.
+1. High: after two log rotations on another node, an open handle loses its file, and an acknowledged COMMIT stores under an object without a name.
+2. High impact, narrow window: a handle that follows its file onto a name whose lock a flush holds mixes two files.
+3. Medium: a stable WRITE, a size change or a truncating OPEN whose answer was lost is repeated over newer data (`edit_stored` remembers nothing).
+4. Low: a rename used as a claim can be answered "done" to a client that never made it.
+
+*Architect default:* A3 is not merged by itself, and these are not patched one by one. 1 and 2 have the cause that every review since A1 met again: a
+node keeps in memory, by name, which handles belong to one file, and guesses when names move elsewhere. Step B removes that. It is built on A3
+now, and both go in one PR.
+
+*Checks of A3 alone, at `478bbea2`:* `make` rc=0 (3353 and 140 tests, 252 smoke scenarios); `lemma:I-V2` 3/3 locally; the full scenario run is
+51502347798: green, the slow unit tests and the full suite.
+
+**Step B, design (2026-12-24, architect defaults): the log says which file an object is a version of.** *Lemma:* I-V2, I-V3. *Unit or bridge:* none yet.
+*Adversary review of the draft: CHANGE FIRST, eight points, all taken in below (R1–R8).*
+- *A file is named by the id of its first object.* The name row says which file has the name, beside the object it leads to now: (object, file).
+- *A Create that takes a name takes over the file that had it*, be it a flush or an S3 PUT. A bind that loses by its perspective sequence changes
+  nothing. An object that has a name takes its file along when it moves, and the file it replaces ends. A delete ends a file.
+- *R1: where no row is there,* a new object starts a file under its own id. One that was applied before (a repeated multipart completion, whose first
+  file may live elsewhere) starts one under an id made of its own and the log position. An empty predecessor goes without an `Unbind`, or its
+  successor would find no file to go on with.
+- *R8: a Create in a namespace with several shards* says that it starts a file of its own. Shards have no common order, so nodes would disagree about
+  whose file it goes on with, and a later merge would make that last. A handle there ends with the next overwrite, as today.
+- *From file to name:* `names_rev` while the first object is current, else a new partition `files`. *R6:* one call reads file, name row and object as of
+  one instant. The base transfer carries the file with each name.
+- *A handle is the file's id:* the same on every node, after a restart, a flush and a rename. It leads to the file's current object or it is `STALE`.
+  No table of handles is kept. Namespace and tenant are the server's own, so a made-up handle reaches nothing that a LOOKUP would not.
+- *An object without a name* (LOOKUP of an object's id) gets a handle with a mark of its own, which leads to that object only and refuses writes.
+- *A flush is "the next version of file F"* (`Continues(F)` in place of `Replaces(X)`): F's name in this namespace leads to a file, and the new object gets
+  it. Otherwise it is refused, `STALE`. Of two nodes that flush one file the later in the log wins. *R5:* the floor before every flush stays. A
+  flush without an answer is sent again with the same bytes and the same id until there is one; what was written since is stored after that.
+  A stable WRITE and a size change go through the buffer, so they are covered too. A size change without a buffer, repeated: owed.
+- *R3: a rename says old name, file and new name,* and moves the file only while the old name leads to it. Two clients that claim by renaming cannot
+  both succeed.
+- *R2: REMOVE is of the file:* the Delete says name and file. The gateway waits until it is applied, and gives up the references of the object it saw
+  only if that object's row is gone. A file that lives elsewhere by then: `NOENT`, for it was renamed away before.
+- *Every node remembers the outcome of conditional changes*, by an id that the change carries (the last 8192, in memory), so a gateway that waited for
+  its change does not have to guess from what it finds. After a restart: "ask again". (The draft said "by shard and position". An answer can be lost before
+  the sender has a position, and a repetition gets another one.)
+- *R4: a row has the time of its Create* (`Node::at_ms`, from the delta, so every node agrees), and NFS serves it as mtime and ctime, with the fraction
+  of a millisecond taken from the object's id. The handle and the inode number no longer change with an overwrite, and NFSv3 answered zero for all
+  times: a client would have kept its cached pages. The change attribute of NFSv4 goes by the object's id already.
+- *R7: `kiseki-client`'s NFS backends* read an object's id out of the handle. It is the file's now. They read by file, and by object where that fails.
+- *What goes:* `DirectoryIndex` and all it keeps, `HandleRegistry` for files, `repoint_file`, `adopt`, `follow`, the former names, the loop around a
+  flush, NFSv3's refusal of handles from elsewhere. *What stays:* the write buffers, by file; one lock per file; the name locks for CREATE,
+  REMOVE and RENAME; a rename without an answer, so that its repetition can be told from another client's.
+- *Cost:* a GETATTR, READ or first WRITE looks up file, name and object in the local store. The first overwrite of a name writes one small row more.
+  REMOVE and rename wait for this node to apply them; rename does already.
+- *Format:* store layout 5, base transfer 3, new Rename and Delete payloads. There are no installs, so stores are made anew.
+
+**Step B, built (2026-12-24).** *Lemma:* I-V2, stays WIRED. *Unit or bridge:* none moved. `DirectoryIndex`, `HandleRegistry` and all their guessing
+are gone; `nfs_ops.rs` keeps the write buffers by file, and the changes of names that had no answer.
+
+*Decisions taken while building (architect defaults):*
+- *A change carries its own id* (`NamedChange::id`; of a create or a flush the object's). A repetition is sent under the same id. If both get into the log
+  the second does nothing, and the outcome is "made" if either was.
+- *Rename and remove are one gateway call* (`change_name`). A REMOVE marks the object as an S3 DELETE does, so of two deletes on one node one gives up
+  the chunk references. If the hydrator is first they leak, as before. Two deletes on two nodes can still release twice (older, owed under I-C2).
+- *A rename, REMOVE or RMDIR whose answer was lost* is answered "done" when the client asks again on the same node within a minute, once. Two clients that claim a file by
+  renaming it cannot both have it. This covers part of the owed "retries whose answer was late"; MKDIR's is still owed.
+- *A stable WRITE or a new size that is repeated* is recognised by the edit that the flush was made for. Another change of the file first settles what was
+  sent, and then starts from what is stored by then.
+- *After a definite error the whole buffer of the file is dropped*, and the write verifier changes. Before, a refused stable WRITE left the writes of
+  others in the buffer. They are told now, and send them again.
+- *A rename does not store what is buffered.* It is stored under the new name later, as the file goes on.
+- *An object's own handle* (LOOKUP of an id) can be read; a write gets `EROFS`, and ACCESS says so.
+- *Directories have the wall clock as their time*, over NFSv3 too, since their row does not say when a name in them changed.
+- *`kiseki-client`'s NFS backends answer a write with the file's id.* Only NFS can read by it. S3 finds the file by its name, so the backends use the name that
+  the caller gives (they made one up), and the two cross-protocol scenarios read by name.
+- *Left, very narrow:* a file emptied by a flush that is in the log twice, with a flush of another node in between, could come back empty.
+
+*Format:* as designed. *Mutants:* see the I-V2 row. Those of the removed name index and handle table went with it.
+
+*Adversary review of the code (2026-12-24, by reading): FIX FIRST, seven findings.* No divergence between nodes, no crossing of tenants, no deadlock; R1–R8 hold
+in the log. All seven are about a client that had no answer and asks again.
+1. Medium–high, fixed: a rename or REMOVE that the server knew was made was made again on whatever had the name since, and took another client's stored file.
+   *Architect default:* for a minute the same request is the repetition and is answered "done", once. If it was a new request, a file stays that should have
+   gone; the other mistake loses acknowledged data. A test asserted the opposite and is changed (`I-V2-made-change-made-again`).
+2. Medium, fixed: a node that did not judge the change (it installed a shard base) or forgot the outcome (8192 changes later) answered "gone" for a rename that
+   was made. It asks the file now: the new name, or no file, means done; else "ask again" (`I-V2-forgotten-rename-is-gone`, `-forgotten-removal-is-gone`).
+3. Low–medium, a regression, fixed: REMOVE of a named S3 object was refused in a namespace with several shards. It goes by the object there
+   (`I-V2-removal-refused-across-shards`).
+4. Low, owed under I-C2 with the other leaks: a REMOVE whose wait ran out never gives up its chunk references, and its repetition does not either.
+5. Low, fixed: changes without an answer were remembered for good, so hours later another client got a false "done". A minute now, and the oldest goes first
+   when there are 4096 (`I-V2-repetition-never-ends`).
+6. Low, kept (*architect default*): a stable change equal to one that had no answer is taken for its repetition although another client wrote in between. The
+   proposed fix would make it again over that write, whose client may have been told it is stored. A truncation without effect is the smaller harm. The window
+   ends with the next COMMIT, CLOSE or READ.
+7. Low, nothing produces it, recorded: an `Absent` Create that is in the log a second time, after its empty object went and its file moved on, starts a second
+   file under the same id, and the two store backends then keep different `files` rows. Whoever makes a create repeatable under its id must refuse that first.
+
+*Mutants (2026-12-24):* 73 for this step, all killed; 38 older ones on the changed files were run again and are still killed. The run found six places
+that no test guarded, now covered: a made-up handle of a file in another namespace, a layout of an object without a name, a read through the handle of a
+replaced file whose first object is still stored, an exclusive CREATE asked of two nodes, a write by an object's own handle, and a rename that this node came
+past without judging it. 21 mutants of the removed name index and handle table are gone.
+
+*Checks:* `make` rc=0; `lemma:I-V2` 4/4 locally, among them the new scenario "A file handle leads to its file on every node, whatever happened to it since";
+the full scenario run and the slow unit tests are green (run 51509953135, before the last tests were added). `make verify-lean` not run: no kernel or bridge
+moved. *Lemma counter: unchanged, 16 / 20 / 9.*
+
+*Found on the way, owed:* the lemma gate checks that a cited file exists and not what is on the cited line. Two rows (I-L5, I-V3) cited lines that had moved
+long ago; both are corrected. The gate should at least compare the line with the symbol that the row names.
+
+*Next, I-V2 to ENFORCED:* a kernel for "the hydrator goes from n to n + 1 and no further", called for every delta. Today a gap is looked for at the first
+delta of a poll only, so one inside the window would pass. The bridge exists for the protocol model (`hydrator_views_I_V2`). What may keep the lemma WIRED is
+the entry that the hydrator skips for good (undecryptable, on the owed list): the view is then not the fold of the log.
+

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -466,7 +466,7 @@
+         match self.handles.kind(fh) {
+             Some(HandleKind::File(file)) => Ok(file),
+             // Which file it is a version of is not known, if of any.
+-            Some(HandleKind::Object(_)) => Err(GatewayError::ReadOnlyNamespace),
++            Some(HandleKind::Object(file)) => Ok(file), // MUTANT
+             Some(_) => Err(GatewayError::InvalidArgument("not a file".into())),
+             None => Err(gone()),
+         }

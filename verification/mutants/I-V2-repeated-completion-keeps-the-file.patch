@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1305,7 +1305,7 @@
+     };
+     // An object that was there before may have started a file that is elsewhere
+     // by now. It starts another one, under an id that no object has.
+-    let own = if there {
++    let own = if false { // MUTANT
+         CompositionId(uuid::Uuid::from_u128(
+             comp_id.0.as_u128() ^ u128::from(at.0),
+         ))

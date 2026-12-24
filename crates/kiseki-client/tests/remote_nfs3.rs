@@ -60,13 +60,32 @@ async fn a_file_is_written_read_and_removed() {
         })
         .await
         .unwrap();
-    let read = ReadRequest {
+    let read = |composition_id| ReadRequest {
         tenant_id: TENANT,
         namespace_id: NS,
-        composition_id: written.composition_id,
+        composition_id,
         offset: 0,
-        length: 4,
+        length: 9,
         surface: ReadSurface::Posix,
     };
-    assert_eq!(client.read(read).await.unwrap().data, b"data");
+    let data = async |id| client.read(read(id)).await.unwrap().data;
+    assert_eq!(data(written.composition_id).await, b"data");
+
+    // A file keeps its id when it is overwritten, over whatever protocol. S3
+    // answers with the object's id, which reads that object.
+    let named = |data: &[u8]| WriteRequest {
+        tenant_id: TENANT,
+        namespace_id: NS,
+        data: data.to_vec(),
+        name: Some("name".into()),
+        ..WriteRequest::default()
+    };
+    let file = client.write(named(b"longer")).await.unwrap().composition_id;
+    let again = client.write(named(b"nfs")).await.unwrap().composition_id;
+    assert_eq!(again, file);
+    assert_eq!(data(file).await, b"nfs");
+    let object = gw.write(named(b"other")).await.unwrap().composition_id;
+    assert_ne!(object, file);
+    assert_eq!(data(object).await, b"other");
+    assert_eq!(data(file).await, b"other");
 }

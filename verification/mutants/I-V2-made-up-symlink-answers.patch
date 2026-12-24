@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -302,8 +302,7 @@
+         let now = match self.handles.kind(fh) {
+             Some(HandleKind::Symlink(id)) => {
+                 let now = self.node(id).await?;
+-                now.filter(|n| matches!(n.kind, NodeKind::Symlink(_)))
+-                    .ok_or_else(gone)?
++                now.ok_or_else(gone)? // MUTANT
+             }
+             // A client does not read a file whose size is 0, so that is the
+             // answer only for one that is empty.

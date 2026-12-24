@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -593,7 +593,7 @@
+         let sent = self.buffers().get(&file).and_then(|b| b.sent.clone());
+         let again = sent
+             .as_ref()
+-            .is_some_and(|s| s.edit.as_ref() == Some(&edit));
++            .is_some_and(|s| s.edit.as_ref() == Some(&edit) && false); // MUTANT
+         if !again {
+             if sent.is_some() {
+                 // If the log has it already, others may have stored the file

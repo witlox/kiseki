@@ -59,6 +59,7 @@ async fn nfs_write_read_roundtrip() {
             data: data.clone(),
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .unwrap();
@@ -103,6 +104,7 @@ async fn concurrent_nfs_writes_no_deadlock() {
                         data,
                         comp_id_override: None,
                         name: None,
+                        continues: None,
                     }))
                     .unwrap();
                 assert!(resp.count > 0, "write returned 0 bytes");
@@ -136,6 +138,7 @@ async fn concurrent_nfs_mixed_read_write() {
                 data: vec![i; 2048],
                 comp_id_override: None,
                 name: None,
+                continues: None,
             })
             .await
             .unwrap();
@@ -158,6 +161,7 @@ async fn concurrent_nfs_mixed_read_write() {
                     data,
                     comp_id_override: None,
                     name: None,
+                    continues: None,
                 }))
                 .unwrap();
             }

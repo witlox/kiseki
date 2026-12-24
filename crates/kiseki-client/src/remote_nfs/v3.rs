@@ -18,6 +18,7 @@ use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 
 use super::transport::RpcTransport;
+use super::{file_of, handles_of};
 
 type MultipartBuffer = std::sync::Mutex<HashMap<String, Vec<(u32, Vec<u8>)>>>;
 
@@ -25,7 +26,6 @@ const NFS_PROGRAM: u32 = 100_003;
 const NFS3_VERSION: u32 = 3;
 
 // NFSv3 procedures (RFC 1813 §3)
-const NFSPROC3_LOOKUP: u32 = 3;
 const NFSPROC3_READ: u32 = 6;
 const NFSPROC3_WRITE: u32 = 7;
 const NFSPROC3_COMMIT: u32 = 21;
@@ -33,6 +33,7 @@ const NFSPROC3_CREATE: u32 = 8;
 const NFSPROC3_REMOVE: u32 = 12;
 
 const NFS3_OK: u32 = 0;
+const NFS3ERR_STALE: u32 = 70;
 
 /// `NFSv3` client. Stateless — each operation is a single RPC.
 pub struct Nfs3Client {
@@ -142,7 +143,7 @@ fn xdr_err(e: &std::io::Error) -> GatewayError {
 
 #[async_trait::async_trait]
 impl GatewayOps for Nfs3Client {
-    #[allow(clippy::too_many_lines)] // CREATE+WRITE+COMMIT+LOOKUP wire choreography, single-purpose
+    #[allow(clippy::too_many_lines)] // CREATE+WRITE+COMMIT wire choreography, single-purpose
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
         let root_fh = self.ensure_root_fh()?;
         let mut guard = self.ensure_transport().await?;
@@ -150,16 +151,27 @@ impl GatewayOps for Nfs3Client {
             .as_mut()
             .expect("transport not initialized — call connect() first");
 
-        let filename = uuid::Uuid::new_v4().to_string();
+        // Whoever reads this over another protocol does so by the name.
+        let emptied = req.name.is_some();
+        let filename = req
+            .name
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         // CREATE — mode UNCHECKED (0)
         let mut args = XdrWriter::new();
         args.write_opaque(&root_fh); // dir handle
         args.write_string(&filename); // name
         args.write_u32(0); // createmode = UNCHECKED
-                           // sattr3 (all unset)
-        for _ in 0..6 {
-            args.write_u32(0); // mode, uid, gid, size, atime, mtime — all "don't set"
+        for _ in 0..3 {
+            args.write_u32(0); // mode, uid, gid: don't set
+        }
+        args.write_bool(emptied);
+        if emptied {
+            args.write_u64(0); // what the name has is replaced
+        }
+        for _ in 0..2 {
+            args.write_u32(0); // atime, mtime: don't set
         }
         let reply = t.call(
             NFS_PROGRAM,
@@ -208,8 +220,7 @@ impl GatewayOps for Nfs3Client {
         }
 
         // COMMIT (RFC 1813 §3.3.21) — required after WRITE so the
-        // server's per-fh buffer is flushed and the placeholder
-        // composition is materialized. Without this, a follow-up GET
+        // server's per-fh buffer is stored. Without this, a follow-up GET
         // (NFS or cross-protocol via S3) on the returned
         // composition_id sees 404 until the next periodic flush.
         //
@@ -236,65 +247,9 @@ impl GatewayOps for Nfs3Client {
             )));
         }
 
-        // Post-COMMIT LOOKUP to recover the **real** composition_id.
-        //
-        // The CREATE-returned fh's first 16 bytes are the *placeholder*
-        // UUID minted by `nfs_ops::create_pending_named`. After
-        // COMMIT triggers `flush_writes`, the server's `HandleRegistry`
-        // repoints the placeholder fh's `HandleEntry` to the real
-        // composition_id, but the original fh BYTES are unchanged
-        // (the placeholder lives in `fh[..16]` forever). Same-handle
-        // NFS reads still work via the registry indirection, but
-        // **cross-protocol GET-by-UUID** (S3 / native) needs the
-        // real composition_id since they bypass the fh registry and
-        // look the composition up directly in the composition store.
-        //
-        // The fix is one extra LOOKUP RPC against the parent directory
-        // for the filename used at CREATE. `flush_writes` updates
-        // `dir_index` (`nfs_ops::flush_writes` §"Update dir_index to
-        // point at the latest composition") so the post-COMMIT
-        // LOOKUP returns a fresh fh whose first 16 bytes ARE the
-        // real composition_id. Cost: 1 extra RPC per PUT (3 → 4) on
-        // a path that's traditionally followed by a GET anyway —
-        // bringing us back to the natural NFS round-trip count and
-        // making cross-protocol PUT-then-GET correct (#127 follow-up).
-        let mut args = XdrWriter::new();
-        args.write_opaque(&root_fh);
-        args.write_string(&filename);
-        let reply = t.call(
-            NFS_PROGRAM,
-            NFS3_VERSION,
-            NFSPROC3_LOOKUP,
-            &args.into_bytes(),
-        )?;
-        let mut r = XdrReader::new(&reply);
-        let lookup_status = r.read_u32().map_err(|e| xdr_err(&e))?;
-        let composition_id = if lookup_status == NFS3_OK {
-            let fh_real = r.read_opaque().map_err(|e| xdr_err(&e))?;
-            if fh_real.len() >= 16 {
-                let mut bytes = [0u8; 16];
-                bytes.copy_from_slice(&fh_real[..16]);
-                CompositionId(uuid::Uuid::from_bytes(bytes))
-            } else {
-                // Defensive: malformed reply → fall back to the
-                // placeholder. Cross-protocol GET will still 404 in
-                // this rare case, but the NFS round-trip stays
-                // useful so the caller can at least retry.
-                let mut bytes = [0u8; 16];
-                bytes.copy_from_slice(&file_fh[..16]);
-                CompositionId(uuid::Uuid::from_bytes(bytes))
-            }
-        } else if file_fh.len() >= 16 {
-            // LOOKUP NOENT or any other failure — fall back to the
-            // placeholder so single-protocol clients (NFS-only) still
-            // behave as before. Cross-protocol callers see the
-            // pre-fix behavior in that degenerate case.
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&file_fh[..16]);
-            CompositionId(uuid::Uuid::from_bytes(bytes))
-        } else {
-            CompositionId(uuid::Uuid::parse_str(&filename).unwrap_or_else(|_| uuid::Uuid::new_v4()))
-        };
+        // The file's id. Its object has another one, that only the server
+        // knows; over NFS a file is read by its own.
+        let composition_id = file_of(&file_fh)?;
 
         Ok(WriteResponse {
             composition_id,
@@ -303,23 +258,16 @@ impl GatewayOps for Nfs3Client {
     }
 
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
-        // The kiseki NFSv3 server's file-handle layout is
-        // `[composition_id 16][zeros 16]` (see
-        // `nfs_ops::HandleRegistry::file_handle`). The fh registry
-        // is populated when the composition is created and the
-        // pending-fh path repoints the original CREATE fh to the
-        // real composition during `flush_writes`. Either way, a
-        // freshly-constructed `[composition_id 16][zeros 16]` fh
-        // resolves to the right composition server-side — no
-        // LOOKUP RPC required, no client-side fh cache.
-        let mut fh = vec![0u8; 32];
-        fh[..16].copy_from_slice(req.composition_id.0.as_bytes());
-
         let mut guard = self.ensure_transport().await?;
         let t = guard
             .as_mut()
             .expect("transport not initialized — call connect() first");
-        read_with_fh(t, &fh, &req)
+        for fh in handles_of(req.composition_id) {
+            if let Some(read) = read_with_fh(t, &fh, &req)? {
+                return Ok(read);
+            }
+        }
+        Err(GatewayError::NotFound("no such file or object".into()))
     }
 
     async fn list(
@@ -423,10 +371,7 @@ impl GatewayOps for Nfs3Client {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
-                // #146 — multipart-assembled NFSv3 write commits the
-                // full body at once; no pNFS DS chain.
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await?;
         Ok(resp.composition_id)
@@ -459,15 +404,14 @@ impl GatewayOps for Nfs3Client {
     }
 }
 
-/// Issue an `NFSv3` READ for `fh` against `req.offset`/`req.length`.
-/// Shared between the cached-handle fast path and the `LOOKUP+READ`
-/// slow path. The transport guard is held by the caller — this
+/// Issue an `NFSv3` READ for `fh` against `req.offset`/`req.length`;
+/// `None` if the handle leads to nothing. The transport guard is held by the caller — this
 /// helper just drives the wire format and parses the reply.
 fn read_with_fh(
     t: &mut RpcTransport,
     fh: &[u8],
     req: &ReadRequest,
-) -> Result<ReadResponse, GatewayError> {
+) -> Result<Option<ReadResponse>, GatewayError> {
     let mut args = XdrWriter::new();
     args.write_opaque(fh);
     args.write_u64(req.offset);
@@ -476,6 +420,9 @@ fn read_with_fh(
 
     let mut r = XdrReader::new(&reply);
     let status = r.read_u32().map_err(|e| xdr_err(&e))?;
+    if status == NFS3ERR_STALE {
+        return Ok(None);
+    }
     if status != NFS3_OK {
         return Err(GatewayError::ProtocolError(format!(
             "NFSv3 READ failed: status={status}"
@@ -493,11 +440,11 @@ fn read_with_fh(
     let eof = r.read_u32().map_err(|e| xdr_err(&e))? != 0;
     let data = r.read_opaque().map_err(|e| xdr_err(&e))?;
 
-    Ok(ReadResponse {
+    Ok(Some(ReadResponse {
         data,
         eof,
         content_type: None,
-    })
+    }))
 }
 
 #[cfg(test)]

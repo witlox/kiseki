@@ -1,7 +1,7 @@
 //! What a name leads to. An S3 object is a file; NFS also has directories and
 //! symlinks. They are rows without chunks (I-V2, ADR-013).
 
-use kiseki_common::ids::CompositionId;
+use kiseki_common::ids::{CompositionId, NamespaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::naming::SealedAttribute;
@@ -29,6 +29,11 @@ pub enum NameCondition {
     Any,
     /// Nothing has the name.
     Absent,
+    /// The new object is the next version of this file, which is called after
+    /// its first object. It gets the name the file has, whatever the Create
+    /// calls it, and takes over what its predecessor's Create said. A file
+    /// without a name has ended.
+    Continues(CompositionId),
 }
 
 /// POSIX attributes. Nothing sets them yet (ADR-013); the format has them so
@@ -56,6 +61,26 @@ pub struct NodeCreate {
     pub verifier: Option<[u8; 8]>,
     /// Attributes a client set.
     pub posix: Option<PosixAttrs>,
+    /// It starts a file of its own, also where its name is taken. Said where
+    /// the namespace has several shards: they have no common order, so nodes
+    /// would disagree about whose file it goes on with.
+    pub starts_file: bool,
+}
+
+/// A Rename's payload, and a Delete's that is by name: it holds only while
+/// `name` leads to `file`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedChange {
+    /// Its own. Sent again after an answer that was lost, it says the same.
+    pub id: uuid::Uuid,
+    /// Namespace of the names.
+    pub namespace_id: NamespaceId,
+    /// Which file.
+    pub file: CompositionId,
+    /// The name it has.
+    pub name: String,
+    /// The name it gets. None: it is removed.
+    pub to: Option<String>,
 }
 
 /// The same in the row.
@@ -67,6 +92,9 @@ pub struct Node {
     pub verifier: Option<[u8; 8]>,
     /// Attributes a client set.
     pub posix: Option<PosixAttrs>,
+    /// When its Create was written, in milliseconds since 1970. From the
+    /// delta, so every node says the same.
+    pub at_ms: u64,
 }
 
 impl Node {
@@ -98,21 +126,7 @@ impl Node {
             },
             verifier: create.verifier,
             posix: create.posix,
+            at_ms: 0,
         })
-    }
-}
-
-/// A name leads to `now` when the log reaches a Create of `id`: whether the
-/// Create may have it.
-#[must_use]
-pub(crate) fn admits(
-    condition: NameCondition,
-    now: Option<CompositionId>,
-    id: CompositionId,
-) -> bool {
-    match condition {
-        NameCondition::Any => true,
-        // Applied before, and again after a restart.
-        NameCondition::Absent => now.is_none_or(|now| now == id),
     }
 }

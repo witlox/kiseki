@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use kiseki_common::ids::{CompositionId, NamespaceId, SequenceNumber, ShardId};
 use kiseki_log::intent::PerspectiveSeq;
 
+use super::encoding::NameRow;
 use super::error::PersistentStoreError;
 use crate::composition::Composition;
 use crate::namespace::Namespace;
@@ -220,51 +221,32 @@ pub trait CompositionStorage: Send + Sync {
     /// vice versa).
     ///
     /// Caller MUST guarantee `comp.id` is freshly minted (never
-    /// previously bound to a name); the backend is allowed to skip
-    /// the reverse-name pre-flight read on that basis. The forward
-    /// `(ns, name)` cascade-replace check still runs because the
-    /// caller may not have pre-validated the binding (S3 PUT-
-    /// overwrite without `If-None-Match`).
+    /// previously bound to a name); the backend skips the read of its
+    /// name on that basis.
     ///
-    /// Atomic create-then-name. Stores `comp` AND binds `(ns, name)`
-    /// → `comp.id` in a single backend batch — one journal-mutex
-    /// acquisition + one fsync instead of two. The persistent
-    /// backend MUST commit both atomically (no observable state
-    /// where the composition exists but the name is missing, or
-    /// vice versa).
-    ///
-    /// `prior_id` is the existing `(ns, name) → comp_id` binding
-    /// observed by the caller under the storage lock (or `None`
-    /// when no binding exists). The backend uses this to drive the
-    /// overwrite-replace cascade (drop the stale reverse for the
-    /// old `comp_id`) without paying its own pre-flight read.
-    /// Callers that don't already hold the lookup result pass
-    /// whatever they have; the persistent backend may do its own
-    /// lookup if `prior_id` is unreliable, but the
-    /// gateway-driven path always supplies it from the same
-    /// storage-critical-section that drives this call.
-    ///
-    /// Caller MUST guarantee `comp.id` is freshly minted (never
-    /// previously bound to a name). The forward `(ns, name)`
-    /// cascade-replace check uses `prior_id`; the reverse-name
-    /// pre-flight on `comp.id` is skipped on that basis.
-    ///
-    /// Default implementation: sequential `put` + `name_insert`,
-    /// ignoring `prior_id` (in-memory backends do their cascade
-    /// inside `name_insert` anyway, where the lookup is O(1) and
-    /// not worth bypassing). Persistent backends override to fold
-    /// both into one batch and consume `prior_id`.
+    /// Default implementation: sequential `put` + `name_insert`.
     fn put_with_name(
         &self,
         comp: Composition,
         ns: NamespaceId,
         name: SealedName,
-        _prior_id: Option<CompositionId>,
     ) -> Result<(), PersistentStoreError> {
         let id = comp.id;
         self.put(comp)?;
         self.name_insert(ns, name, id)
     }
+
+    /// Where `file` is now, as of one instant. A file is called after its
+    /// first object, and what takes its name is its next version; a rename
+    /// takes it along. `None`: it never was, or it ended with its name.
+    fn file_lookup(&self, file: CompositionId) -> Result<Option<FileNow>, PersistentStoreError>;
+
+    /// What has `name`: the object and the file it is a version of.
+    fn file_named(
+        &self,
+        ns: NamespaceId,
+        name: &NameToken,
+    ) -> Result<Option<(CompositionId, CompositionId)>, PersistentStoreError>;
 
     /// Unbind `name` in `ns`. Returns `true` if a binding existed.
     ///
@@ -306,13 +288,13 @@ pub trait CompositionStorage: Send + Sync {
         Ok(removed)
     }
 
-    /// Every `(name, composition_id)` binding in a namespace, in no useful
+    /// Every `(name, object, file)` binding in a namespace, in no useful
     /// order: the store cannot read the names, so whoever opens them sorts
     /// and filters.
     fn name_list(
         &self,
         ns: NamespaceId,
-    ) -> Result<Vec<(SealedName, CompositionId)>, PersistentStoreError>;
+    ) -> Result<Vec<(SealedName, CompositionId, CompositionId)>, PersistentStoreError>;
 
     // -- Hydrator meta state (ADR-040 §D5, §D5.1, §D6.3, I-CP1, I-CP6) --
 
@@ -404,10 +386,11 @@ pub trait CompositionStorage: Send + Sync {
 }
 
 /// One name binding carried by a [`ShardBase`]:
-/// `(namespace, name, composition, perspective seq stamp)`.
+/// `(namespace, name, composition, its file, perspective seq stamp)`.
 pub type BaseName = (
     NamespaceId,
     SealedName,
+    CompositionId,
     CompositionId,
     Option<PerspectiveSeq>,
 );
@@ -430,6 +413,47 @@ pub struct ShardBase {
     pub name_checks: Vec<(NamespaceId, [u8; 32])>,
 }
 
+/// Which file an object belongs to when it takes a name (I-V2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRule {
+    /// The one that has the name. If none has, it starts this one.
+    GoesOn(CompositionId),
+    /// It starts this one, and the one that has the name ends.
+    Starts(CompositionId),
+}
+
+impl FileRule {
+    /// The file of `id` once it has the name. `moved` is the file it brings
+    /// along from another name, and `there` the object and file that have the
+    /// name now. Every backend and the hydrator ask here, or replicas diverge.
+    pub(crate) fn decide(
+        self,
+        id: CompositionId,
+        moved: Option<CompositionId>,
+        there: Option<(CompositionId, CompositionId)>,
+    ) -> CompositionId {
+        match (moved, there) {
+            (Some(file), _) => file,
+            (None, Some((object, file))) if object == id => file,
+            (None, there) => match self {
+                Self::GoesOn(own) => there.map_or(own, |(_, file)| file),
+                Self::Starts(own) => own,
+            },
+        }
+    }
+}
+
+/// What [`CompositionStorage::file_lookup`] finds.
+#[derive(Debug, Clone)]
+pub struct FileNow {
+    /// Namespace of the name.
+    pub ns: NamespaceId,
+    /// The file's name.
+    pub name: SealedName,
+    /// The object that has it.
+    pub object: Composition,
+}
+
 /// One change to the name index, from one delta.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NameOp {
@@ -439,6 +463,9 @@ pub enum NameOp {
     /// `seq` is the ingress [`PerspectiveSeq`] from the payload (ADR-047
     /// MF-1 / MF-9). `Some` engages the per-name LWW guard
     /// ([`lww_accepts_bind`]); `None` (sync surfaces) binds unconditionally.
+    ///
+    /// An object that has a name takes its file along to the new one, and the
+    /// file that was there ends. For one without a name `file` says.
     Bind {
         /// Namespace of the name.
         ns: NamespaceId,
@@ -446,6 +473,8 @@ pub enum NameOp {
         name: SealedName,
         /// The composition it resolves to.
         id: CompositionId,
+        /// Which file an object without a name becomes a version of.
+        file: FileRule,
         /// Ingress sequence, if the write was asynchronous.
         seq: Option<PerspectiveSeq>,
     },
@@ -534,6 +563,100 @@ impl HydrationBatch {
 
 type NameRowKey = (NamespaceId, NameToken);
 
+/// The file an object starts where no log says it: its own, or a new one if
+/// that is `elsewhere`.
+pub(super) fn own_file(id: CompositionId, elsewhere: bool) -> CompositionId {
+    if elsewhere {
+        return CompositionId(uuid::Uuid::new_v4());
+    }
+    id
+}
+
+/// The name index in memory: one row per name, and what leads to it.
+#[derive(Default)]
+struct NameMaps {
+    /// Name → its object, its file and the sealed name.
+    rows: HashMap<NameRowKey, NameRow>,
+    /// Object → its name. One without a name has no entry.
+    of: HashMap<CompositionId, NameRowKey>,
+    /// File → its name, if another than its first object has it now.
+    files: HashMap<CompositionId, NameRowKey>,
+    /// ADR-047 MF-1: per-name perspective-seq stamp for the LWW guard. None:
+    /// a write without one bound the name last.
+    seqs: HashMap<NameRowKey, PerspectiveSeq>,
+}
+
+impl NameMaps {
+    /// Bind `name` to `id`, by the rules of [`NameOp::Bind`]. Every backend
+    /// decides alike, or replicas diverge.
+    fn bind(
+        &mut self,
+        ns: NamespaceId,
+        name: SealedName,
+        id: CompositionId,
+        file: FileRule,
+        seq: Option<PerspectiveSeq>,
+    ) -> bool {
+        let key = (ns, name.token);
+        if !lww_accepts_bind(self.seqs.get(&key).copied(), seq) {
+            return false;
+        }
+        let there = self.rows.get(&key).map(|row| (row.id, row.file));
+        let moved = self.of.get(&id).filter(|old| **old != key).copied();
+        let moved_row = moved.and_then(|old| self.rows.remove(&old));
+        let file = file.decide(id, moved_row.map(|row| row.file), there);
+        if let Some(old) = moved {
+            self.seqs.remove(&old);
+        }
+        self.place(ns, name, id, file, seq);
+        true
+    }
+
+    /// Write the row, over whatever has the name.
+    fn place(
+        &mut self,
+        ns: NamespaceId,
+        name: SealedName,
+        id: CompositionId,
+        file: CompositionId,
+        seq: Option<PerspectiveSeq>,
+    ) {
+        let key = (ns, name.token);
+        let sealed = name.sealed;
+        if let Some(replaced) = self.rows.insert(key, NameRow { id, file, sealed }) {
+            self.of.remove(&replaced.id);
+            self.files.remove(&replaced.file);
+        }
+        self.of.insert(id, key);
+        if file == id {
+            self.files.remove(&file);
+        } else {
+            self.files.insert(file, key);
+        }
+        match seq {
+            Some(seq) => self.seqs.insert(key, seq),
+            None => self.seqs.remove(&key),
+        };
+    }
+
+    fn unbind(&mut self, key: &NameRowKey) -> bool {
+        self.seqs.remove(key);
+        let Some(row) = self.rows.remove(key) else {
+            return false;
+        };
+        self.of.remove(&row.id);
+        self.files.remove(&row.file);
+        true
+    }
+
+    /// Drop the name that `id` holds, if it still holds one.
+    fn unbind_object(&mut self, id: CompositionId) {
+        if let Some(key) = self.of.get(&id).copied() {
+            self.unbind(&key);
+        }
+    }
+}
+
 /// In-memory `CompositionStorage` for tests and single-node clusters.
 ///
 /// All fields use interior mutability so the `CompositionStorage`
@@ -543,27 +666,9 @@ type NameRowKey = (NamespaceId, NameToken);
 /// `parking_lot::Mutex` here).
 pub struct MemoryStorage {
     compositions: parking_lot::Mutex<HashMap<CompositionId, Composition>>,
-    /// Name index forward: (`namespace_id`, token) → `composition_id` and
-    /// the sealed name.
-    /// Maintained alongside the composition table; persisted as part
-    /// of `apply_hydration_batch` on the leader and updated atomically
-    /// with the underlying composition mutations on followers via
-    /// `name_ops`.
-    names: parking_lot::Mutex<HashMap<NameRowKey, (CompositionId, Vec<u8>)>>,
+    names: parking_lot::Mutex<NameMaps>,
     /// Set with the first directory, in any namespace.
     directories: std::sync::atomic::AtomicBool,
-    /// Name index reverse: `composition_id` → (`namespace_id`, name). Used
-    /// by Delete deltas to find what to unbind. A composition without
-    /// a name (NFS path, internal use) has no entry here.
-    names_reverse: parking_lot::Mutex<HashMap<CompositionId, NameRowKey>>,
-    /// ADR-047 MF-1: per-name perspective-seq stamp for the LWW
-    /// guard. `Some(_)` = the binding was last touched by an async
-    /// (decoupled-ack) write at that seq; absent = the binding was
-    /// sync-bound (or the stamp was cleared by a sync overwrite).
-    /// Lives in its own map so a sync write that goes through
-    /// `name_insert` keeps the existing fast path (clears the seq
-    /// via `name_seq_record(None)`).
-    name_seqs: parking_lot::Mutex<HashMap<NameRowKey, PerspectiveSeq>>,
     /// Per-namespace key check (I-L7).
     name_checks: parking_lot::Mutex<HashMap<NamespaceId, [u8; 32]>>,
     /// Per-shard last-applied sequence. Multi-shard hydrators write
@@ -584,7 +689,7 @@ impl std::fmt::Debug for MemoryStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryStorage")
             .field("compositions_len", &self.compositions.lock().len())
-            .field("names_len", &self.names.lock().len())
+            .field("names_len", &self.names.lock().rows.len())
             .finish_non_exhaustive()
     }
 }
@@ -595,10 +700,8 @@ impl MemoryStorage {
     pub fn new() -> Self {
         Self {
             compositions: parking_lot::Mutex::new(HashMap::new()),
-            names: parking_lot::Mutex::new(HashMap::new()),
+            names: parking_lot::Mutex::new(NameMaps::default()),
             directories: std::sync::atomic::AtomicBool::new(false),
-            names_reverse: parking_lot::Mutex::new(HashMap::new()),
-            name_seqs: parking_lot::Mutex::new(HashMap::new()),
             name_checks: parking_lot::Mutex::new(HashMap::new()),
             last_applied_seq: parking_lot::Mutex::new(HashMap::new()),
             stuck_state: parking_lot::Mutex::new(HashMap::new()),
@@ -656,13 +759,8 @@ impl CompositionStorage for MemoryStorage {
     fn remove(&self, id: CompositionId) -> Result<bool, PersistentStoreError> {
         // Drop the name binding when the composition goes away —
         // otherwise a future PUT to the same key would resolve to a
-        // dangling composition_id. The reverse map AND the per-name
-        // seq stamp stay consistent.
-        let key = self.names_reverse.lock().remove(&id);
-        if let Some(key) = key {
-            self.names.lock().remove(&key);
-            self.name_seqs.lock().remove(&key);
-        }
+        // dangling composition_id.
+        self.names.lock().unbind_object(id);
         Ok(self.compositions.lock().remove(&id).is_some())
     }
 
@@ -684,22 +782,47 @@ impl CompositionStorage for MemoryStorage {
         ns: NamespaceId,
         name: &NameToken,
     ) -> Result<Option<CompositionId>, PersistentStoreError> {
-        Ok(self.names.lock().get(&(ns, *name)).map(|(id, _)| *id))
+        Ok(self.names.lock().rows.get(&(ns, *name)).map(|row| row.id))
     }
 
     fn name_for(
         &self,
         id: CompositionId,
     ) -> Result<Option<(NamespaceId, SealedName)>, PersistentStoreError> {
-        // Forward before reverse, as every writer locks them.
         let names = self.names.lock();
-        let Some(&(ns, token)) = self.names_reverse.lock().get(&id) else {
+        let Some((ns, token)) = names.of.get(&id).copied() else {
             return Ok(None);
         };
-        Ok(names.get(&(ns, token)).map(|(_, sealed)| {
-            let sealed = sealed.clone();
+        Ok(names.rows.get(&(ns, token)).map(|row| {
+            let sealed = row.sealed.clone();
             (ns, SealedName { token, sealed })
         }))
+    }
+
+    fn file_lookup(&self, file: CompositionId) -> Result<Option<FileNow>, PersistentStoreError> {
+        let compositions = self.compositions.lock();
+        let names = self.names.lock();
+        let Some((ns, token)) = names.files.get(&file).or_else(|| names.of.get(&file)) else {
+            return Ok(None);
+        };
+        let row = names.rows.get(&(*ns, *token));
+        Ok(row.filter(|row| row.file == file).and_then(|row| {
+            let (token, sealed) = (*token, row.sealed.clone());
+            Some(FileNow {
+                ns: *ns,
+                name: SealedName { token, sealed },
+                object: compositions.get(&row.id)?.clone(),
+            })
+        }))
+    }
+
+    fn file_named(
+        &self,
+        ns: NamespaceId,
+        name: &NameToken,
+    ) -> Result<Option<(CompositionId, CompositionId)>, PersistentStoreError> {
+        let names = self.names.lock();
+        Ok(names.rows.get(&(ns, *name)).map(|row| (row.id, row.file)))
     }
 
     fn name_insert(
@@ -708,10 +831,8 @@ impl CompositionStorage for MemoryStorage {
         name: SealedName,
         id: CompositionId,
     ) -> Result<(), PersistentStoreError> {
-        // Overwrite-replace: if name already binds to a different
-        // composition, drop the old reverse entry. If id already has a
-        // name, drop its old forward entry. Caller is responsible for
-        // pre-flight conditional checks (If-None-Match etc.).
+        // Caller is responsible for pre-flight conditional checks
+        // (If-None-Match etc.).
         //
         // **Cross-surface seq contract (ADR-047 MF-9):** this is the
         // sync-surface path — unconditional bind + clear the stored
@@ -719,22 +840,8 @@ impl CompositionStorage for MemoryStorage {
         // `Some(seq)` wins LWW; `None` is treated as `-∞` against
         // any incoming async seq).
         let mut names = self.names.lock();
-        let mut names_reverse = self.names_reverse.lock();
-        let mut name_seqs = self.name_seqs.lock();
-        let key = (ns, name.token);
-        if let Some((old_id, _)) = names.insert(key, (id, name.sealed)) {
-            if old_id != id {
-                names_reverse.remove(&old_id);
-            }
-        }
-        if let Some(old_key) = names_reverse.insert(id, key) {
-            if old_key != key {
-                names.remove(&old_key);
-                name_seqs.remove(&old_key);
-            }
-        }
-        // Sync write: clear the seq stamp.
-        name_seqs.remove(&key);
+        let file = FileRule::GoesOn(own_file(id, names.files.contains_key(&id)));
+        names.bind(ns, name, id, file, None);
         Ok(())
     }
 
@@ -743,7 +850,7 @@ impl CompositionStorage for MemoryStorage {
         ns: NamespaceId,
         name: &NameToken,
     ) -> Result<Option<PerspectiveSeq>, PersistentStoreError> {
-        Ok(self.name_seqs.lock().get(&(ns, *name)).copied())
+        Ok(self.names.lock().seqs.get(&(ns, *name)).copied())
     }
 
     fn name_seq_record(
@@ -752,7 +859,7 @@ impl CompositionStorage for MemoryStorage {
         name: NameToken,
         seq: Option<PerspectiveSeq>,
     ) -> Result<(), PersistentStoreError> {
-        let mut name_seqs = self.name_seqs.lock();
+        let name_seqs = &mut self.names.lock().seqs;
         let key = (ns, name);
         match seq {
             Some(s) => {
@@ -766,32 +873,22 @@ impl CompositionStorage for MemoryStorage {
     }
 
     fn name_remove(&self, ns: NamespaceId, name: &NameToken) -> Result<bool, PersistentStoreError> {
-        let key = (ns, *name);
-        let mut names = self.names.lock();
-        let mut names_reverse = self.names_reverse.lock();
-        let mut name_seqs = self.name_seqs.lock();
-        // Sync unbind: clear the seq stamp unconditionally.
-        name_seqs.remove(&key);
-        if let Some((id, _)) = names.remove(&key) {
-            names_reverse.remove(&id);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(self.names.lock().unbind(&(ns, *name)))
     }
 
     fn name_list(
         &self,
         ns: NamespaceId,
-    ) -> Result<Vec<(SealedName, CompositionId)>, PersistentStoreError> {
+    ) -> Result<Vec<(SealedName, CompositionId, CompositionId)>, PersistentStoreError> {
         Ok(self
             .names
             .lock()
+            .rows
             .iter()
             .filter(|((n, _), _)| *n == ns)
-            .map(|(&(_, token), (id, sealed))| {
-                let sealed = sealed.clone();
-                (SealedName { token, sealed }, *id)
+            .map(|(&(_, token), row)| {
+                let sealed = row.sealed.clone();
+                (SealedName { token, sealed }, row.id, row.file)
             })
             .collect())
     }
@@ -828,8 +925,6 @@ impl CompositionStorage for MemoryStorage {
     fn apply_hydration_batch(&self, batch: HydrationBatch) -> Result<(), PersistentStoreError> {
         let mut compositions = self.compositions.lock();
         let mut names = self.names.lock();
-        let mut names_reverse = self.names_reverse.lock();
-        let mut name_seqs = self.name_seqs.lock();
         let mut owner = self.owner.lock();
         for comp in batch.puts {
             self.note(&comp);
@@ -843,53 +938,20 @@ impl CompositionStorage for MemoryStorage {
             owner.remove(&id);
             compositions.remove(&id);
         }
-        // ADR-047 MF-1 / MF-9 — per-name LWW guard. For each insert,
-        // bind iff `lww_accepts_bind(stored_seq, incoming_seq)`. The
-        // sync-surface case (`incoming = None`) binds unconditionally
-        // AND clears the stored seq (`-∞` stamp); async (`Some(seq)`)
-        // updates the stamp on accept.
         for op in batch.name_ops {
-            let (ns, name, id, incoming_seq) = match op {
-                NameOp::Bind { ns, name, id, seq } => (ns, name, id, seq),
-                NameOp::Unbind(id) => {
-                    if let Some(key) = names_reverse.remove(&id) {
-                        names.remove(&key);
-                        name_seqs.remove(&key);
+            match op {
+                NameOp::Bind {
+                    ns,
+                    name,
+                    id,
+                    file,
+                    seq,
+                } => {
+                    if !names.bind(ns, name, id, file, seq) {
+                        tracing::debug!(comp_id = %id.0, incoming = ?seq, "name-bind: skipped");
                     }
-                    continue;
                 }
-            };
-            let key = (ns, name.token);
-            let stored = name_seqs.get(&key).copied();
-            if !lww_accepts_bind(stored, incoming_seq) {
-                tracing::debug!(
-                    ns = %ns.0,
-                    comp_id = %id.0,
-                    stored = ?stored,
-                    incoming = ?incoming_seq,
-                    "name-bind: skipped (LWW guard: incoming seq < stored)",
-                );
-                continue;
-            }
-            // Overwrite-replace cascade (matches `name_insert`).
-            if let Some((old_id, _)) = names.insert(key, (id, name.sealed)) {
-                if old_id != id {
-                    names_reverse.remove(&old_id);
-                }
-            }
-            if let Some(old_key) = names_reverse.insert(id, key) {
-                if old_key != key {
-                    names.remove(&old_key);
-                    name_seqs.remove(&old_key);
-                }
-            }
-            match incoming_seq {
-                Some(s) => {
-                    name_seqs.insert(key, s);
-                }
-                None => {
-                    name_seqs.remove(&key);
-                }
+                NameOp::Unbind(id) => names.unbind_object(id),
             }
         }
         self.last_applied_seq
@@ -915,9 +977,7 @@ impl CompositionStorage for MemoryStorage {
         // Hold every lock the hydrator's apply takes, so the read is one
         // instant.
         let compositions = self.compositions.lock();
-        let names_forward = self.names.lock();
-        let names_reverse = self.names_reverse.lock();
-        let name_seqs = self.name_seqs.lock();
+        let held = self.names.lock();
         let owner = self.owner.lock();
         let last_applied = self.last_applied_seq.lock().get(&shard_id).copied();
         let mut comps: Vec<Composition> = owner
@@ -929,11 +989,11 @@ impl CompositionStorage for MemoryStorage {
         let names: Vec<BaseName> = comps
             .iter()
             .filter_map(|c| {
-                let key = *names_reverse.get(&c.id)?;
-                let sealed = names_forward.get(&key)?.1.clone();
-                let token = key.1;
-                let seq = name_seqs.get(&key).copied();
-                Some((key.0, SealedName { token, sealed }, c.id, seq))
+                let key = *held.of.get(&c.id)?;
+                let row = held.rows.get(&key)?;
+                let (token, sealed) = (key.1, row.sealed.clone());
+                let seq = held.seqs.get(&key).copied();
+                Some((key.0, SealedName { token, sealed }, c.id, row.file, seq))
             })
             .collect();
         let checks = self.name_checks.lock();
@@ -954,8 +1014,6 @@ impl CompositionStorage for MemoryStorage {
     fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError> {
         let mut compositions = self.compositions.lock();
         let mut names = self.names.lock();
-        let mut names_reverse = self.names_reverse.lock();
-        let mut name_seqs = self.name_seqs.lock();
         let mut owner = self.owner.lock();
         let mut checks = self.name_checks.lock();
         for (ns, check) in &base.name_checks {
@@ -973,10 +1031,7 @@ impl CompositionStorage for MemoryStorage {
         for id in shard_rows {
             owner.remove(&id);
             compositions.remove(&id);
-            if let Some(key) = names_reverse.remove(&id) {
-                names.remove(&key);
-                name_seqs.remove(&key);
-            }
+            names.unbind_object(id);
         }
         let mut installed = std::collections::HashSet::new();
         for comp in base.compositions {
@@ -988,21 +1043,10 @@ impl CompositionStorage for MemoryStorage {
             installed.insert(comp.id);
             compositions.insert(comp.id, comp);
         }
-        for (ns, name, id, seq) in base.names {
-            if !installed.contains(&id) {
-                continue;
+        for (ns, name, id, file, seq) in base.names {
+            if installed.contains(&id) {
+                names.place(ns, name, id, file, seq);
             }
-            let key = (ns, name.token);
-            if let Some((prev, _)) = names.insert(key, (id, name.sealed)) {
-                if prev != id {
-                    names_reverse.remove(&prev);
-                }
-            }
-            names_reverse.insert(id, key);
-            match seq {
-                Some(s) => name_seqs.insert(key, s),
-                None => name_seqs.remove(&key),
-            };
         }
         self.last_applied_seq
             .lock()
@@ -1183,6 +1227,7 @@ mod lww_guard_tests {
             removes: Vec::new(),
             owned: Vec::new(),
             name_ops: vec![NameOp::Bind {
+                file: FileRule::GoesOn(id(2)),
                 ns,
                 name: sealed(ns, "k"),
                 id: id(2),

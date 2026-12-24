@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1289,7 +1289,7 @@
+@@ -1487,7 +1487,7 @@
          }
          // A directory or a symlink exists only by its name.
          if !gone.node.is_file() {
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-compositi
 +            let _ = gone.id; // MUTANT
          }
      }
-     // The store drops the name the object had.
+     // The store drops the name the object had, and its file goes along.

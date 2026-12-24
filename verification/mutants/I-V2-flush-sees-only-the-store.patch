@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -338,7 +338,7 @@
+         ns: NamespaceId,
+         file: CompositionId,
+     ) -> Result<Option<(Option<SealedName>, Node)>, PersistentStoreError> {
+-        self.names.catch_up(store, &self.name_ops)?;
++        // MUTANT
+         let Some((in_ns, name, object)) = self.names.file(store, file)? else {
+             return Ok(None);
+         };

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1557,7 +1557,7 @@
+ /// When this version of the file was written. Two versions of one millisecond
+ /// have different times too: the rest comes from the object's id.
+ fn modified(now: &FileNow) -> Duration {
+-    if now.at_ms == 0 {
++    if true { // MUTANT
+         // Not known, for an object without a name.
+         return time_now();
+     }

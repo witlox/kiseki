@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -350,7 +350,6 @@
+             // The row alone: its successor finds the file by the name.
+             self.puts.remove(&object);
+             self.owned.remove(&object);
+-            self.removes.insert(object);
+         }
+         Ok(Some((Some(name), row.node)))
+     }

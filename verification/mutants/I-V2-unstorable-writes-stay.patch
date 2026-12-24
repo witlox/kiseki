@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -933,7 +933,7 @@
-         match &stored {
-             Ok(_) => self.stored(fh, writes, |_| {}),
-             Err(GatewayError::ServiceUnavailable(_)) => {}
--            Err(_) => self.drop_writes(fh),
-+            Err(_) => {}
+@@ -682,7 +682,7 @@
+     /// After any other error it is dropped, and every client that wrote some
+     /// of it sees another verifier on its COMMIT, and sends it again.
+     fn keep_or_drop<T>(&self, file: CompositionId, stored: &Result<T, GatewayError>) {
+-        if matches!(stored, Ok(_) | Err(GatewayError::ServiceUnavailable(_))) {
++        if matches!(stored, Ok(_) | Err(_)) { // MUTANT
+             return;
          }
-         stored.map(Some)
-     }
+         let mut buffers = self.buffers();

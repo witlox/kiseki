@@ -24,7 +24,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::tenancy::DedupPolicy;
 use kiseki_composition::composition::{CompositionOps, CompositionStore, ConditionalCheck};
 use kiseki_composition::naming::{NameKey, NameKeySource as _};
-use kiseki_composition::node::{Node, NodeCreate, NodeKind};
+use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
 /// Pre-resolved children of the put-phase `HistogramVec` — one
 /// `prometheus::Histogram` per fixed write-path phase label, so the
@@ -242,7 +242,10 @@ use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_view::view::{ViewOps, ViewStore};
 
 use crate::error::GatewayError;
-use crate::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
+use crate::ops::{
+    FileNow, FileRef, GatewayOps, ListedFile, ReadRequest, ReadResponse, ReadSurface, WriteRequest,
+    WriteResponse,
+};
 use kiseki_common::locks::LockOrDie;
 
 /// First-touch namespace provisioner (ADR-033 §1 + §4).
@@ -1651,6 +1654,8 @@ impl InMemoryGateway {
                 &emit_params.5,
                 Some(seq),
             );
+            let async_comp_payload =
+                self.own_file_if_sharded(emit_params.1, emit_params.2, name, async_comp_payload)?;
             let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
                 shard_id,
                 emit_params.1,
@@ -2161,6 +2166,11 @@ fn gateway_read_retry_budget() -> std::time::Duration {
             .unwrap_or(1000);
         std::time::Duration::from_millis(ms)
     })
+}
+
+/// The log cannot judge a name of a namespace with several shards.
+fn one_shard_only() -> GatewayError {
+    GatewayError::OperationNotSupported("NFS names need the namespace in one shard".into())
 }
 
 /// How long a change that is in the log waits for this node to apply it, to
@@ -2870,14 +2880,13 @@ impl InMemoryGateway {
         Ok(id.map(|id| (id, file)))
     }
 
-    /// Every name whose row is `wanted`, in order.
+    /// Every name with its row, in order, directories and symlinks included.
     async fn named_rows(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         prefix: Option<&str>,
-        wanted: fn(&Node) -> bool,
-    ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
+    ) -> Result<Vec<(ListedFile, kiseki_composition::Composition)>, GatewayError> {
         // I-CS2: a listing reports absence too; it meets the object floor.
         let confirmed = self.await_object_read_floor(namespace_id).await?;
         let comps = self.compositions.as_ref();
@@ -2886,26 +2895,124 @@ impl InMemoryGateway {
         };
         self.await_incorporated(&comps.pending_in(namespace_id))
             .await?;
-        let pairs = comps
+        let names = comps
             .list_names(namespace_id, prefix, key.as_ref())
             .map_err(|e| {
                 tracing::warn!(error = %e, "gateway named_rows: list_names failed");
                 name_error(&e)
             })?;
-        if !pairs.is_empty() && !confirmed {
+        if !names.is_empty() && !confirmed {
             return Err(unconfirmed_namespace(namespace_id));
         }
-        let mut out = Vec::with_capacity(pairs.len());
-        for (name, comp_id) in pairs {
+        let mut out = Vec::with_capacity(names.len());
+        for (name, object, file) in names {
             // Pull the composition for size + tenant filter.
-            if let Ok(comp) = comps.get(comp_id) {
-                if same_tenant(comp.tenant_id, tenant_id) && wanted(&comp.node) {
-                    out.push((name, comp_id, comp.size));
+            if let Ok(comp) = comps.get(object) {
+                if same_tenant(comp.tenant_id, tenant_id) {
+                    out.push((ListedFile { name, file, object }, comp));
                 }
             }
         }
         tracing::debug!(returned = out.len(), "gateway named_rows: done");
         Ok(out)
+    }
+
+    /// What `which` leads to in this node's store.
+    fn find_file(
+        &self,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+        key: &dyn NameKey,
+    ) -> Result<Option<FoundFile>, GatewayError> {
+        let failed =
+            |e: kiseki_composition::persistent::PersistentStoreError| composition_error(&e.into());
+        let comps = self.compositions.as_ref();
+        let name = match which {
+            FileRef::Id(file) => {
+                let now = comps.with_storage_locked(|s| s.file_lookup(file));
+                let Some(now) = now.map_err(failed)?.filter(|now| now.ns == namespace_id) else {
+                    return Ok(None);
+                };
+                let name = key.open(&now.name).map_err(|e| name_error(&e.into()))?;
+                let object = now.object;
+                return Ok(Some(FoundFile { file, name, object }));
+            }
+            FileRef::Name(name) => name,
+        };
+        let token = key.token(namespace_id, name);
+        for _ in 0..FIND_TRIES {
+            let there = comps.with_storage_locked(|s| s.file_named(namespace_id, &token));
+            let Some((id, file)) = there.map_err(failed)? else {
+                return Ok(None);
+            };
+            match comps.get(id) {
+                Ok(object) => {
+                    let name = name.to_owned();
+                    return Ok(Some(FoundFile { file, name, object }));
+                }
+                // Replaced or removed since the line above.
+                Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {}
+                Err(e) => return Err(composition_error(&e)),
+            }
+        }
+        Err(GatewayError::ServiceUnavailable(
+            "the name keeps changing".into(),
+        ))
+    }
+
+    /// The payload of a Create that takes a name from whatever has it. Shards
+    /// have no common order, so with several of them nodes would disagree about
+    /// whose file it goes on with: it starts one of its own.
+    fn own_file_if_sharded(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        name: Option<&str>,
+        mut payload: Vec<u8>,
+    ) -> Result<Vec<u8>, GatewayError> {
+        if name.is_some() && self.shards_of(tenant_id, namespace_id) > 1 {
+            kiseki_composition::starts_file(&mut payload).map_err(|e| name_error(&e))?;
+        }
+        Ok(payload)
+    }
+
+    /// Why the log refused to make `change`.
+    async fn change_refused(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        change: &NamedChange,
+        key: &dyn NameKey,
+    ) -> Result<GatewayError, GatewayError> {
+        let ns = change.namespace_id;
+        let now = self.find_file(ns, FileRef::Id(change.file), key)?;
+        match (&change.to, now) {
+            (Some(to), Some(now)) if now.name == change.name => {
+                self.name_refused(tenant_id, ns, to).await
+            }
+            // Removed, or renamed by somebody else.
+            _ => Ok(composition_missing(change.file)),
+        }
+    }
+
+    /// Give up the references of an object that a delete removed, on the shard
+    /// that counted them.
+    async fn release_references(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        counted: Option<(&SharedLog, kiseki_common::ids::ShardId)>,
+        released: &[kiseki_common::ids::ChunkId],
+    ) {
+        for chunk_id in released {
+            match counted {
+                Some((log, shard)) if log.counts_chunk_references() => {
+                    self.decrement_cluster_refcount(log.as_ref(), shard, tenant_id, *chunk_id)
+                        .await;
+                }
+                _ => {
+                    let _ = self.chunks.decrement_refcount(chunk_id).await;
+                }
+            }
+        }
     }
 
     /// Delete an object once [`Self::await_delete_floor`] was met.
@@ -2985,22 +3092,25 @@ impl InMemoryGateway {
         // this node's says that a chunk is unused. A log that counts no
         // references leaves it to the chunk store's own count.
         if let kiseki_composition::DeleteResult::Removed(ref released) = delete_result {
-            for chunk_id in released {
-                match logged {
-                    Some((ref log, shard, _)) if log.counts_chunk_references() => {
-                        self.decrement_cluster_refcount(log.as_ref(), shard, tenant_id, *chunk_id)
-                            .await;
-                    }
-                    _ => {
-                        let _ = self.chunks.decrement_refcount(chunk_id).await;
-                    }
-                }
-            }
+            let counted = logged.as_ref().map(|(log, shard, _)| (log, *shard));
+            self.release_references(tenant_id, counted, released).await;
         }
 
         Ok(())
     }
 }
+
+/// What [`InMemoryGateway::find_file`] finds.
+struct FoundFile {
+    file: CompositionId,
+    name: String,
+    object: kiseki_composition::Composition,
+}
+
+/// How often a lookup by name looks again when the object it found is gone.
+const FIND_TRIES: usize = 8;
+
+type SharedLog = Arc<dyn kiseki_log::traits::LogOps + Send + Sync>;
 
 /// I-V1 (D5): the refusal for something found under a namespace no read
 /// floor could confirm, because this node does not know the namespace.
@@ -3671,28 +3781,6 @@ impl GatewayOps for InMemoryGateway {
         Ok(row.filter(|r| r.node.is_file()).map(|r| r.size))
     }
 
-    async fn node(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        id: kiseki_common::ids::CompositionId,
-    ) -> Result<Option<crate::ops::NodeInfo>, GatewayError> {
-        let Some(row) = self.row(tenant_id, namespace_id, id).await? else {
-            return Ok(None);
-        };
-        let kind = match row.node.kind {
-            NodeKind::File => NodeKind::File,
-            NodeKind::Directory => NodeKind::Directory,
-            NodeKind::Symlink(target) => {
-                let key = self.tenant_name_key(tenant_id).await?;
-                let target = key.open_attribute(id, &target).map_err(tenant_key_error)?;
-                NodeKind::Symlink(target)
-            }
-        };
-        let size = row.size;
-        Ok(Some(crate::ops::NodeInfo { kind, size }))
-    }
-
     async fn create_node(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
@@ -3703,9 +3791,7 @@ impl GatewayOps for InMemoryGateway {
         // Who has the name is judged by the log, and names have no order
         // across shards (I-L8).
         if self.shards_of(tenant_id, namespace_id) > 1 {
-            return Err(GatewayError::OperationNotSupported(
-                "directories and symlinks need the namespace in one shard".into(),
-            ));
+            return Err(one_shard_only());
         }
         if let Some(meta) = self.namespace_meta.read().get(&namespace_id) {
             if meta.read_only {
@@ -3756,58 +3842,10 @@ impl GatewayOps for InMemoryGateway {
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
         self.await_applied(shard, deadline, "I-V2: create", || async { Ok(seq) })
             .await?;
-        if self.has_row(id)? {
+        if self.outcome(id.0) == Some(true) || self.has_row(id)? {
             return Ok(id);
         }
         Err(self.name_refused(tenant_id, namespace_id, name).await?)
-    }
-
-    async fn delete_node(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        id: kiseki_common::ids::CompositionId,
-        name: &str,
-    ) -> Result<(), GatewayError> {
-        let confirmed = self.await_delete_floor(namespace_id).await?;
-        let row = self.owned_object(tenant_id, namespace_id, id, confirmed)?;
-        if row.node.is_file() {
-            return Err(composition_missing(id));
-        }
-        let moved = || GatewayError::ServiceUnavailable("the name changed meanwhile".into());
-        let Some(log) = self.compositions.log() else {
-            let named = self.named_row(tenant_id, namespace_id, name).await?;
-            if named.map(|(id, _)| id) != Some(id) {
-                return Err(moved());
-            }
-            let deleted = self.compositions.delete(id);
-            return deleted.map(|_| ()).map_err(|e| composition_error(&e));
-        };
-        // Another node may rename it before this is in the log, so the log
-        // judges the name. It has no chunks to give up.
-        let hashed_key = kiseki_composition::composition_hash_key(namespace_id, id);
-        let shard = self.write_shard(tenant_id, namespace_id, row.shard_id, &hashed_key);
-        let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
-            log.as_ref(),
-            self.forwarder.as_deref(),
-            shard,
-            tenant_id,
-            kiseki_log::delta::OperationType::Delete,
-            hashed_key,
-            Vec::new(),
-            kiseki_composition::encode_named_delete_payload(id, namespace_id, name),
-            Vec::new(),
-            Vec::new(),
-        )
-        .await
-        .map_err(|e| append_error("delete delta emit", &e))?;
-        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
-        self.await_applied(shard, deadline, "I-V2: delete", || async { Ok(seq) })
-            .await?;
-        if self.has_row(id)? {
-            return Err(moved());
-        }
-        Ok(())
     }
 
     #[tracing::instrument(skip(self), fields(namespace_id = %namespace_id.0))]
@@ -3993,16 +4031,6 @@ impl GatewayOps for InMemoryGateway {
         Ok(named.filter(|(_, file)| *file).map(|(id, _)| id))
     }
 
-    async fn lookup_node(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        name: &str,
-    ) -> Result<Option<kiseki_common::ids::CompositionId>, GatewayError> {
-        let named = self.named_row(tenant_id, namespace_id, name).await?;
-        Ok(named.map(|(id, _)| id))
-    }
-
     async fn delete_by_name(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
@@ -4024,89 +4052,176 @@ impl GatewayOps for InMemoryGateway {
         Ok(true)
     }
 
-    // I-L7: no object name in a span; spans reach the node's logs.
-    #[tracing::instrument(
-        skip(self, old_name, new_name),
-        fields(
-            tenant_id = %tenant_id.0,
-            namespace_id = %namespace_id.0,
-            composition_id = %composition_id.0,
-        ),
-    )]
-    async fn rename_object(
+    async fn file_now(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
-        composition_id: kiseki_common::ids::CompositionId,
-        old_name: &str,
-        new_name: &str,
+        which: FileRef<'_>,
+        surface: ReadSurface,
+    ) -> Result<Option<FileNow>, GatewayError> {
+        if surface == ReadSurface::Posix {
+            self.posix_read_floor(namespace_id).await?;
+        }
+        let confirmed = self.await_object_read_floor(namespace_id).await?;
+        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+            return Ok(None);
+        };
+        let find = || self.find_file(namespace_id, which, key.as_ref());
+        let mut found = find()?;
+        let name = match which {
+            FileRef::Name(name) => Some(name),
+            FileRef::Id(_) => found.as_ref().map(|f| f.name.as_str()),
+        };
+        // As every reader finds it: a write or a delete that this node has
+        // acknowledged and not applied yet changes what is there.
+        if let Some(name) = name {
+            let comps = self.compositions.as_ref();
+            let writes = comps.pending_named(namespace_id, name, key.as_ref());
+            if !writes.is_empty() {
+                self.await_incorporated(&writes).await?;
+                found = find()?;
+            }
+            let object = found.as_ref().map(|f| f.object.id);
+            if let Some(object) = object.filter(|id| comps.awaits_delete(*id)) {
+                self.await_incorporated(&[object]).await?;
+                found = find()?;
+            }
+        }
+        let Some(FoundFile { file, name, object }) =
+            found.filter(|f| same_tenant(f.object.tenant_id, tenant_id))
+        else {
+            return Ok(None);
+        };
+        if !confirmed {
+            return Err(unconfirmed_namespace(namespace_id));
+        }
+        let kind = match object.node.kind {
+            NodeKind::File => NodeKind::File,
+            NodeKind::Directory => NodeKind::Directory,
+            NodeKind::Symlink(target) => {
+                let target = key.open_attribute(object.id, &target);
+                NodeKind::Symlink(target.map_err(tenant_key_error)?)
+            }
+        };
+        Ok(Some(FileNow {
+            file,
+            name,
+            object: object.id,
+            kind,
+            size: object.size,
+            verifier: object.node.verifier,
+            at_ms: object.node.at_ms,
+        }))
+    }
+
+    // I-L7: no object name in a span; spans reach the node's logs.
+    #[tracing::instrument(skip(self, change), fields(file = %change.file.0))]
+    async fn change_name(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        change: NamedChange,
     ) -> Result<(), GatewayError> {
+        let ns = change.namespace_id;
         // I-L8: names have no order across shards. Nodes that apply two shards
         // in a different order would keep different files on the new name.
-        if self.shards_of(tenant_id, namespace_id) > 1 {
+        let one_shard = self.shards_of(tenant_id, ns) <= 1;
+        if !one_shard && change.to.is_some() {
             return Err(GatewayError::CrossShardRename);
         }
-        // As a delete: a write acknowledged before the rename must be in the
-        // log before it, or that write takes the new name back.
-        let confirmed = self.await_delete_floor(namespace_id).await?;
-        let comp = self.owned_object(tenant_id, namespace_id, composition_id, confirmed)?;
+        // As a delete: a write acknowledged before this must be in the log
+        // before it, or that write takes the new name back.
+        let confirmed = self.await_delete_floor(ns).await?;
+        if self.outcome(change.id) == Some(true) {
+            return Ok(());
+        }
+        let Some(key) = self.name_key(tenant_id, ns).await? else {
+            return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+        };
+        let found = self.find_file(ns, FileRef::Id(change.file), key.as_ref())?;
+        let found = found.filter(|f| f.name == change.name);
+        let object = found
+            .ok_or_else(|| composition_missing(change.file))?
+            .object;
+        if !one_shard {
+            // The name and the object may be in different ones, so the log
+            // cannot judge this. The object goes, as for an S3 DELETE.
+            return self
+                .delete_confirmed(tenant_id, ns, object.id, confirmed)
+                .await;
+        }
+        let object = self.owned_object(tenant_id, ns, object.id, confirmed)?;
         let Some(log) = self.compositions.log() else {
-            let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
-                return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
-            };
             let comps = self.compositions.as_ref();
-            comps
-                .unbind_name(namespace_id, old_name, key.as_ref())
-                .and_then(|_| comps.bind_name(namespace_id, new_name, composition_id, key.as_ref()))
-                .map_err(|e| name_error(&e))?;
+            if let Some(to) = &change.to {
+                let moved = comps.bind_name(ns, to, object.id, key.as_ref());
+                return moved.map_err(|e| name_error(&e));
+            }
+            let removed = comps.delete(object.id).map_err(|e| composition_error(&e))?;
+            if let kiseki_composition::DeleteResult::Removed(released) = removed {
+                self.release_references(tenant_id, None, &released).await;
+            }
             return Ok(());
         };
-        // The key of the object's Create, so the rename follows it in one shard.
-        let hashed_key = kiseki_composition::composition_hash_key(namespace_id, composition_id);
-        let shard = self.write_shard(tenant_id, namespace_id, comp.shard_id, &hashed_key);
+        // The key of the object's Create, so this follows it in one shard.
+        let hashed_key = kiseki_composition::composition_hash_key(ns, object.id);
+        let shard = self.write_shard(tenant_id, ns, object.shard_id, &hashed_key);
+        let operation = match change.to {
+            Some(_) => kiseki_log::delta::OperationType::Rename,
+            None => kiseki_log::delta::OperationType::Delete,
+        };
+        let payload = kiseki_composition::encode_named_change(&change);
         let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
             log.as_ref(),
             self.forwarder.as_deref(),
             shard,
             tenant_id,
-            kiseki_log::delta::OperationType::Rename,
+            operation,
             hashed_key,
             Vec::new(),
-            kiseki_composition::encode_composition_rename_payload(
-                composition_id,
-                namespace_id,
-                new_name,
-            ),
+            payload.map_err(|e| name_error(&e))?,
             Vec::new(),
             Vec::new(),
         )
         .await
         .map_err(|e| {
-            tracing::warn!(error = %e, "gateway rename: delta emit failed");
-            append_error("rename delta emit", &e)
+            tracing::warn!(error = %e, "gateway change_name: delta emit failed");
+            append_error("named change emit", &e)
         })?;
-        // A directory and a file do not replace each other, and only the log
-        // knows what had the name by then.
-        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
-        self.await_applied(shard, deadline, "I-V2: rename", || async { Ok(seq) })
-            .await?;
-        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
-            return Err(composition_missing(composition_id));
+        // The mark says who gives up the references, if two delete it.
+        let marked = match change.to {
+            Some(_) => None,
+            None => self.compositions.mark_deleted(object.id, shard, seq).ok(),
         };
-        let now = self.compositions.name_for(composition_id, key.as_ref());
-        let now = now.map_err(|e| name_error(&e))?;
-        match now {
-            Some((_, name)) if name == new_name => Ok(()),
-            Some((_, name)) if name == old_name => {
-                Err(self.name_refused(tenant_id, namespace_id, new_name).await?)
+        // The log judges it: by then the file may have another name, or
+        // something else the new one.
+        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+        self.await_applied(shard, deadline, "I-V2: named change", || async { Ok(seq) })
+            .await?;
+        match self.outcome(change.id) {
+            Some(true) => {}
+            Some(false) => {
+                let refused = self.change_refused(tenant_id, &change, key.as_ref());
+                return Err(refused.await?);
             }
-            // Removed, renamed or replaced by another node, before this rename
-            // or after it. "Done" would be wrong if it was before.
-            _ if !self.has_row(composition_id)? => Err(composition_missing(composition_id)),
-            _ => Err(GatewayError::ServiceUnavailable(
-                "the name changed meanwhile".into(),
-            )),
+            None => {
+                return Err(GatewayError::ServiceUnavailable(
+                    "this node does not know the outcome".into(),
+                ))
+            }
         }
+        // A flush may have been first in the log, and then this removed what
+        // that stored. The references of the object above went with its row.
+        if let Some(kiseki_composition::DeleteResult::Removed(released)) = marked {
+            if !self.has_row(object.id)? {
+                self.release_references(tenant_id, Some((&log, shard)), &released)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
+        self.compositions.hydration().outcome(change)
     }
 
     #[tracing::instrument(skip(self, prefix), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
@@ -4116,17 +4231,18 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         prefix: Option<&str>,
     ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
-        self.named_rows(tenant_id, namespace_id, prefix, Node::is_file)
-            .await
+        let rows = self.named_rows(tenant_id, namespace_id, prefix).await?;
+        let files = rows.into_iter().filter(|(_, row)| row.node.is_file());
+        Ok(files.map(|(f, row)| (f.name, f.object, row.size)).collect())
     }
 
-    async fn list_nodes(
+    async fn list_files(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
-        self.named_rows(tenant_id, namespace_id, None, |_| true)
-            .await
+    ) -> Result<Vec<ListedFile>, GatewayError> {
+        let rows = self.named_rows(tenant_id, namespace_id, None).await?;
+        Ok(rows.into_iter().map(|(file, _)| file).collect())
     }
 }
 
@@ -4363,6 +4479,11 @@ impl InMemoryGateway {
             counter.with_label_values(&[label]).inc();
         }
 
+        // As in `create_node`: the log judges it, and names have no order
+        // across shards (I-L8). Replicas would decide differently.
+        if req.continues.is_some() && self.shards_of(req.tenant_id, req.namespace_id) > 1 {
+            return Err(one_shard_only());
+        }
         // POSIX/NFS read-only namespace gate (POSIX.1-2024 EROFS,
         // NFS3ERR_ROFS, NFSv4 NFS4ERR_ROFS). Performed before any
         // crypto/storage work so the rejection is cheap and uniform.
@@ -4389,7 +4510,9 @@ impl InMemoryGateway {
         // The same for a name that may be a directory's, on any node.
         let barrier = std::time::Instant::now();
         let judged = req.conditional.is_some()
-            || (req.name.is_some() && self.may_have_directories(req.namespace_id)?);
+            || (req.name.is_some()
+                && req.continues.is_none()
+                && self.may_have_directories(req.namespace_id)?);
         if judged && !self.await_posix_read_floor(req.namespace_id).await? {
             // Confirmed unknown: the answer `create` gives without a condition.
             return Err(GatewayError::NamespaceNotFound(
@@ -4465,7 +4588,9 @@ impl InMemoryGateway {
         // I-L7: and no name key, no write, before any chunk is stored. The
         // namespace's owner is `req.tenant_id` (checked above).
         let named = match (req.name.as_deref(), req.comp_id_override) {
-            (Some(name), None) => Some((name, self.tenant_name_key(req.tenant_id).await?)),
+            (Some(name), None) if req.continues.is_none() => {
+                Some((name, self.tenant_name_key(req.tenant_id).await?))
+            }
             _ => None,
         };
         // Each piece's secret wrapped under the tenant KEK, parallel to
@@ -4679,51 +4804,12 @@ impl InMemoryGateway {
         }
         let new_chunk_ids: Vec<kiseki_common::ids::ChunkId> = landed.iter().map(|l| l.id).collect();
 
-        // #146 — pNFS DS COMMIT chain: when `base_composition_id` is
-        // set, the new composition is `base.chunks ++ new_chunk_ids`
-        // and the total size is `base_bytes + req.data.len()`. The
-        // base composition's chunks already live in the chunk store
-        // (refcounted via the prior CompositionCreate delta); the
-        // chain just references them. This is what makes COMMIT
-        // drain safe — the next composition still contains every
-        // byte ever written through this fh, because the prior
-        // bytes ride along as the chunk prefix. F-1 (sustained NFS
-        // writes > buffer cap) and any "write > 256 MiB into a
-        // single file via pNFS" workload exercises this path; S3 /
-        // FUSE / NFSv3 callers pass `None` and take the
-        // pre-existing legacy path.
         // GH #332: each reference carries its chunk's wrapped secret.
-        let new_chunk_refs: Vec<kiseki_common::ids::ChunkRef> = new_chunk_ids
+        let chunk_ids: Vec<kiseki_common::ids::ChunkRef> = new_chunk_ids
             .iter()
             .zip(wrapped_secrets)
             .map(|(c, w)| kiseki_common::ids::ChunkRef::new(*c, w))
             .collect();
-        let (chunk_ids, final_bytes_written) = if let Some(base_id) = req.base_composition_id {
-            // The writer's own earlier flush, maybe not applied here yet.
-            let base = self.compositions.get_written(base_id).map_err(|e| {
-                tracing::warn!(
-                    base_composition_id = ?base_id,
-                    error = %e,
-                    "gateway write: base composition lookup failed (#146 chain)"
-                );
-                GatewayError::Upstream(format!("base composition lookup ({base_id:?}): {e}"))
-            })?;
-            let mut combined = base.chunks.clone();
-            combined.extend(new_chunk_refs.iter().cloned());
-            let total = req.base_bytes.saturating_add(bytes_written);
-            tracing::debug!(
-                base_composition_id = ?base_id,
-                base_chunks = base.chunks.len(),
-                new_chunks = new_chunk_ids.len(),
-                base_bytes = req.base_bytes,
-                delta_bytes = bytes_written,
-                total_bytes = total,
-                "gateway write: #146 chain — prepending base chunks"
-            );
-            (combined, total)
-        } else {
-            (new_chunk_refs, bytes_written)
-        };
 
         // Create composition (sync, fast) — lock released before Raft.
         // Log emission happens after lock release to avoid holding the
@@ -4740,8 +4826,8 @@ impl InMemoryGateway {
         // log there is no delta and no hydrator, so the row is stored here.
         let log = self.compositions.log();
         let held = log.is_some();
-        let volatile_created =
-            req.surface.is_async_ack_eligible() && log.is_some() && req.comp_id_override.is_none();
+        let decoupled = req.surface.is_async_ack_eligible() && req.continues.is_none();
+        let volatile_created = decoupled && log.is_some() && req.comp_id_override.is_none();
         // Minted before the create, outside its lock: two concurrent writes
         // of one name can bind here in the other order than their seqs. The
         // log's order decides; until then a read may wait for the wrong one.
@@ -4783,6 +4869,20 @@ impl InMemoryGateway {
                 // until the log has the write; without one there is nothing
                 // to wait for and the row is stored.
                 match (&named, req.comp_id_override) {
+                    // The log gives it its name.
+                    (_, id) if req.continues.is_some() => {
+                        let id = id.unwrap_or_else(|| {
+                            kiseki_common::ids::CompositionId(uuid::Uuid::new_v4())
+                        });
+                        let (ns, chunks) = (req.namespace_id, chunk_ids.clone());
+                        match req.continues {
+                            Some(file) if !held => {
+                                comps.continue_file(id, ns, file, chunks, bytes_written)
+                            }
+                            _ => comps.hold_at(id, ns, chunks, bytes_written),
+                        }
+                        .map(|()| id)
+                    }
                     // Cross-protocol comp-id pin (Group V #1). The NFS
                     // flush-on-COMMIT path supplies the placeholder UUID it
                     // returned to the client at CREATE time so the resulting
@@ -4797,7 +4897,7 @@ impl InMemoryGateway {
                             target_id,
                             req.namespace_id,
                             chunk_ids.clone(),
-                            final_bytes_written,
+                            bytes_written,
                         )
                         .map(|()| target_id),
                     (_, Some(target_id)) => comps
@@ -4805,7 +4905,7 @@ impl InMemoryGateway {
                             target_id,
                             req.namespace_id,
                             chunk_ids.clone(),
-                            final_bytes_written,
+                            bytes_written,
                         )
                         .map(|()| target_id),
                     (Some((name, name_key)), None) => {
@@ -4824,7 +4924,7 @@ impl InMemoryGateway {
                                 name,
                                 check_ref.map(|check| (check, barrier)),
                                 chunk_ids.clone(),
-                                final_bytes_written,
+                                bytes_written,
                                 name_key.as_ref(),
                             )
                         } else {
@@ -4833,7 +4933,7 @@ impl InMemoryGateway {
                                 name,
                                 check_ref,
                                 chunk_ids.clone(),
-                                final_bytes_written,
+                                bytes_written,
                                 name_key.as_ref(),
                             )
                         }
@@ -4844,10 +4944,10 @@ impl InMemoryGateway {
                             comps.create_volatile(
                                 req.namespace_id,
                                 chunk_ids.clone(),
-                                final_bytes_written,
+                                bytes_written,
                             )
                         } else {
-                            comps.create(req.namespace_id, chunk_ids.clone(), final_bytes_written)
+                            comps.create(req.namespace_id, chunk_ids.clone(), bytes_written)
                         }
                     }
                 }
@@ -4968,20 +5068,35 @@ impl InMemoryGateway {
             // asynchronous decoupled-ack producer re-encodes with
             // `Some(seq)` inside its branch so the hydrator-side
             // LWW guard engages on followers.
-            let comp_payload = kiseki_composition::encode_composition_create_payload(
-                comp_id,
-                emit_params.2,
-                // #146 — for the chain case, the composition's size
-                // is base_bytes + new bytes. Non-chain callers pass
-                // `base_bytes = 0` so this equals `bytes_written`.
-                final_bytes_written,
-                req.name.as_deref(),
-                // Regular PUTs always follow the MAX_PLAINTEXT_PER_CHUNK
-                // grid; readers derive per-chunk offsets via index math
-                // (no per-chunk lens needed in the delta).
-                &[],
-                None,
-            );
+            let comp_payload = if let Some(file) = req.continues {
+                let node = NodeCreate {
+                    condition: NameCondition::Continues(file),
+                    ..NodeCreate::default()
+                };
+                let name = req.name.as_deref().unwrap_or_default();
+                kiseki_composition::encode_flush_payload(
+                    comp_id,
+                    emit_params.2,
+                    name,
+                    bytes_written,
+                    &node,
+                )
+                .map_err(|e| name_error(&e))?
+            } else {
+                let payload = kiseki_composition::encode_composition_create_payload(
+                    comp_id,
+                    emit_params.2,
+                    bytes_written,
+                    req.name.as_deref(),
+                    // Regular PUTs always follow the MAX_PLAINTEXT_PER_CHUNK
+                    // grid; readers derive per-chunk offsets via index math
+                    // (no per-chunk lens needed in the delta).
+                    &[],
+                    None,
+                );
+                let name = req.name.as_deref();
+                self.own_file_if_sharded(req.tenant_id, req.namespace_id, name, payload)?
+            };
             tracing::debug!(
                 comp_id = %comp_id.0,
                 shard_id = %shard_id.0,
@@ -5005,7 +5120,7 @@ impl InMemoryGateway {
             // shortfall, non-durable, single-node) the error propagates
             // to the client — NO synchronous fallback. The legacy fall-
             // back lost data when min_acks couldn't be satisfied.
-            if req.surface.is_async_ack_eligible() {
+            if decoupled {
                 // P4 (#226): reuse the seq minted before the volatile
                 // create so the pending name binding, the Create
                 // payload, and the intent all carry the same value.
@@ -5020,16 +5135,18 @@ impl InMemoryGateway {
                     kiseki_composition::encode_composition_create_payload(
                         comp_id,
                         emit_params.2,
-                        // #146 — see sync branch above. S3 / Native
-                        // callers don't chain (`base_composition_id`
-                        // is None) so this is equivalent to
-                        // `bytes_written` for them.
-                        final_bytes_written,
+                        bytes_written,
                         req.name.as_deref(),
                         &[],
                         Some(seq),
                     )
                 });
+                let async_comp_payload = self.own_file_if_sharded(
+                    req.tenant_id,
+                    req.namespace_id,
+                    req.name.as_deref(),
+                    async_comp_payload,
+                )?;
                 // ADR-047 hot-path timer (gw.build_append) — covers
                 // the AppendChunkAndDeltaRequest construction including
                 // the chunk-refs / new-chunks copies it folds in.
@@ -5196,7 +5313,7 @@ impl InMemoryGateway {
                         held_row.accept();
                         return Ok(WriteResponse {
                             composition_id: comp_id,
-                            bytes_written: final_bytes_written,
+                            bytes_written,
                         });
                     }
                     Err(e) => {
@@ -5277,7 +5394,17 @@ impl InMemoryGateway {
                         &pool,
                     )
                     .await?;
-                    held_row.accept();
+                    if let Some(file) = req.continues {
+                        // Whether the file still had a name is judged by the log.
+                        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+                        self.await_applied(shard_id, deadline, "I-V2: flush", || async { Ok(seq) })
+                            .await?;
+                        if !(self.outcome(comp_id.0) == Some(true) || self.has_row(comp_id)?) {
+                            return Err(composition_missing(file));
+                        }
+                    } else {
+                        held_row.accept();
+                    }
                 }
                 Err(kiseki_log::error::LogError::KeyOutOfRange(sid)) => {
                     tracing::warn!(
@@ -5367,15 +5494,12 @@ impl InMemoryGateway {
         tracing::debug!(
             comp_id = %comp_id.0,
             delta_bytes = bytes_written,
-            total_bytes = final_bytes_written,
+            total_bytes = bytes_written,
             "gateway write: success",
         );
         Ok(WriteResponse {
             composition_id: comp_id,
-            // #146 — for chained writes, return the full composition
-            // size; for non-chained writes `final_bytes_written ==
-            // bytes_written` so callers see no behavior change.
-            bytes_written: final_bytes_written,
+            bytes_written,
         })
     }
 }
@@ -5749,7 +5873,14 @@ mod chunking_tests {
         gw.set_shard_map(map);
         assert!(gw.shards_of(tenant, namespace) > 1);
         let id = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
-        let refused = gw.rename_object(tenant, namespace, id, "a", "b").await;
+        let change = |to| NamedChange {
+            id: uuid::Uuid::from_u128(8),
+            namespace_id: namespace,
+            file: id,
+            name: "a".into(),
+            to,
+        };
+        let refused = gw.change_name(tenant, change(Some("b".into()))).await;
         assert!(matches!(refused, Err(GatewayError::CrossShardRename)));
         let node = NodeCreate::default();
         let refused = gw.create_node(tenant, namespace, "d", node).await;
@@ -5757,6 +5888,33 @@ mod chunking_tests {
             refused,
             Err(GatewayError::OperationNotSupported(_))
         ));
+        // A flush too: its file may be in another shard.
+        let write = |continues| crate::ops::WriteRequest {
+            tenant_id: tenant,
+            namespace_id: namespace,
+            data: b"data".to_vec(),
+            name: Some("a".into()),
+            conditional: None,
+            workflow_ref: None,
+            idempotency_key: None,
+            forwarded_from_node: None,
+            comp_id_override: None,
+            tier: None,
+            surface: crate::ops::WriteSurface::Nfs,
+            continues,
+        };
+        let refused = gw.write(write(Some(id))).await;
+        assert!(matches!(
+            refused,
+            Err(GatewayError::OperationNotSupported(_))
+        ));
+        // What S3 stored there can be removed.
+        let put = gw.write(write(None)).await.unwrap().composition_id;
+        let mut removal = change(None);
+        removal.file = put;
+        gw.change_name(tenant, removal).await.unwrap();
+        let left = gw.list_files(tenant, namespace).await.unwrap();
+        assert_eq!(left.len(), 0);
     }
 
     /// Another tenant's namespace is not one's own to have created.
@@ -5821,8 +5979,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .expect("write must succeed");
@@ -5872,8 +6029,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -5915,8 +6071,7 @@ mod chunking_tests {
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         }
     }
 
@@ -6005,8 +6160,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -6058,8 +6212,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -6104,8 +6257,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -6156,8 +6308,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -6197,8 +6348,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -6237,8 +6387,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -6277,8 +6426,7 @@ mod chunking_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .unwrap();
@@ -6465,8 +6613,7 @@ mod inline_ack_path_tests {
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         }
     }
 
@@ -6631,8 +6778,7 @@ mod phase_duration_tests {
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .expect("write must succeed");

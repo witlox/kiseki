@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -401,7 +401,7 @@
+             name: String::new(),
+             object,
+             kind: NodeKind::File,
+-            size: size.flatten().ok_or_else(gone)?,
++            size: size.flatten().unwrap_or(0), // MUTANT
+             verifier: None,
+             at_ms: 0,
+         })

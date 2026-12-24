@@ -19,7 +19,8 @@ use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::error::CompositionError;
 use kiseki_composition::naming::{NameKey as _, NameKeySource};
 use kiseki_composition::persistent::{
-    CompositionStorage, FjallStorage, HydrationBatch, MemoryStorage, NameOp, PersistentStoreError,
+    CompositionStorage, FileRule, FjallStorage, HydrationBatch, MemoryStorage, NameOp,
+    PersistentStoreError,
 };
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_composition::{
@@ -312,6 +313,7 @@ fn measure_listing_a_hundred_thousand_names() {
             ns: NS,
             name: common::name_key::sealed(NS, &name),
             id: CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1)),
+            file: FileRule::GoesOn(CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1))),
             seq: None,
         });
     }

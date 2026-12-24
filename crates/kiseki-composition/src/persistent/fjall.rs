@@ -50,18 +50,21 @@ use kiseki_common::time::HybridLogicalClock;
 use kiseki_log::intent::PerspectiveSeq;
 
 use super::error::PersistentStoreError;
-use super::storage::{lww_accepts_bind, CompositionStorage, HydrationBatch, NameOp, ShardBase};
+use super::storage::{
+    lww_accepts_bind, own_file, CompositionStorage, FileNow, FileRule, HydrationBatch, NameOp,
+    ShardBase,
+};
 use crate::composition::Composition;
 use crate::namespace::Namespace;
 use crate::naming::{NameToken, SealedName};
 
 use super::encoding::{
     decode_composition, decode_name_key, decode_name_row, decode_stuck_state, encode_composition,
-    encode_name_row, encode_stuck_state, name_key, COMPOSITION_RECORD_SCHEMA_VERSION,
+    encode_name_row, encode_stuck_state, name_key, NameRow, COMPOSITION_RECORD_SCHEMA_VERSION,
 };
 
 // Each fjall keyspace is its own physical LSM-tree (column-family
-// equivalent). We split into five so writes to disjoint axes don't
+// equivalent). We split so writes to disjoint axes don't
 // share a memtable / flush trigger. KS_NAME_SEQS is the ADR-047
 // MF-1 per-name perspective-seq stamp used by the LWW guard at
 // hydration apply time.
@@ -69,6 +72,8 @@ const KS_COMPS: &str = "comps";
 const KS_NAMES: &str = "names";
 const KS_NAMES_REV: &str = "names_rev";
 const KS_NAME_SEQS: &str = "name_seqs";
+/// File → name key, if another than its first object has the name now.
+const KS_FILES: &str = "files";
 const KS_META: &str = "meta";
 /// ADR-040 §D6.2 row attribution, forward: `shard(16) || comp(16)` → empty.
 /// Prefix-scanned by shard to export or replace a shard base.
@@ -78,9 +83,10 @@ const KS_OWNER_REV: &str = "owner_rev";
 
 /// Store layout this binary writes and requires. 2 = per-shard row
 /// attribution (ADR-040 §D6.2); 3 = names and attributes sealed (I-L7);
-/// 4 = a row says whether it is a file, a directory or a symlink (I-V2).
+/// 4 = a row says whether it is a file, a directory or a symlink (I-V2);
+/// 5 = a name row says which file has the name (I-V2).
 /// A store without the stamp is layout 1.
-pub const STORE_LAYOUT: u8 = 4;
+pub const STORE_LAYOUT: u8 = 5;
 
 fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);
@@ -261,6 +267,7 @@ pub struct FjallStorage {
     /// stamp) and async writes (which set it) stay off the names
     /// memtable's hot path.
     name_seqs: Keyspace,
+    files: Keyspace,
     meta: Keyspace,
     owner: Keyspace,
     owner_rev: Keyspace,
@@ -319,7 +326,132 @@ impl<'a> StagedKeys<'a> {
     }
 }
 
+/// The name index as a write batch in progress will leave it. A batch cannot
+/// be read back, and one may bind a name twice.
+struct StagedNames<'a> {
+    rows: StagedKeys<'a>,
+    /// Object → name key.
+    of: StagedKeys<'a>,
+    files: StagedKeys<'a>,
+    seqs: StagedKeys<'a>,
+}
+
+impl StagedNames<'_> {
+    fn row(&self, key: &[u8]) -> Result<Option<NameRow>, PersistentStoreError> {
+        self.rows
+            .get(key)?
+            .map(|row| decode_name_row(&row))
+            .transpose()
+    }
+
+    /// `id` is new: nothing is read to find out whether it has a name.
+    fn is_new(&mut self, id: CompositionId) {
+        self.of.staged.insert(id.0.as_bytes().to_vec(), None);
+    }
+
+    /// Bind `name` to `id`, by the rules of [`NameOp::Bind`]. Every backend
+    /// decides alike, or replicas diverge.
+    fn bind(
+        &mut self,
+        wb: &mut fjall::OwnedWriteBatch,
+        ns: NamespaceId,
+        name: SealedName,
+        id: CompositionId,
+        file: FileRule,
+        seq: Option<PerspectiveSeq>,
+    ) -> Result<bool, PersistentStoreError> {
+        let key = name_key(ns, &name.token);
+        if seq.is_some() {
+            let stored = self.seqs.get(&key)?;
+            let stored = stored.map(|s| decode_name_seq(&s)).transpose()?;
+            if !lww_accepts_bind(stored, seq) {
+                return Ok(false);
+            }
+        }
+        let there = self.row(&key)?;
+        let moved = self.of.get(id.0.as_bytes())?.filter(|old| *old != key);
+        let moved_row = match &moved {
+            Some(old) => self.row(old)?,
+            None => None,
+        };
+        let held = there.as_ref().map(|row| (row.id, row.file));
+        let file = file.decide(id, moved_row.map(|row| row.file), held);
+        if let Some(old) = moved {
+            self.rows.remove(wb, old.clone());
+            self.seqs.remove(wb, old);
+        }
+        let sealed = name.sealed;
+        self.place(wb, key, there, &NameRow { id, file, sealed }, seq);
+        Ok(true)
+    }
+
+    /// Write `row`, over the one that is `there`.
+    fn place(
+        &mut self,
+        wb: &mut fjall::OwnedWriteBatch,
+        key: Vec<u8>,
+        there: Option<NameRow>,
+        row: &NameRow,
+        seq: Option<PerspectiveSeq>,
+    ) {
+        let (id, file) = (row.id.0.as_bytes().to_vec(), row.file.0.as_bytes().to_vec());
+        if let Some(there) = there {
+            if there.id != row.id {
+                self.of.remove(wb, there.id.0.as_bytes().to_vec());
+            }
+            if there.file != row.file || row.file == row.id {
+                self.files.remove(wb, there.file.0.as_bytes().to_vec());
+            }
+        }
+        if row.file != row.id {
+            self.files.insert(wb, file, key.clone());
+        }
+        self.of.insert(wb, id, key.clone());
+        self.rows.insert(wb, key.clone(), encode_name_row(row));
+        match seq {
+            Some(s) => self.seqs.insert(wb, key, encode_name_seq(s).to_vec()),
+            None => self.seqs.remove(wb, key),
+        }
+    }
+
+    fn unbind(
+        &mut self,
+        wb: &mut fjall::OwnedWriteBatch,
+        key: Vec<u8>,
+    ) -> Result<bool, PersistentStoreError> {
+        let row = self.row(&key)?;
+        if let Some(row) = &row {
+            self.of.remove(wb, row.id.0.as_bytes().to_vec());
+            self.files.remove(wb, row.file.0.as_bytes().to_vec());
+        }
+        self.rows.remove(wb, key.clone());
+        self.seqs.remove(wb, key);
+        Ok(row.is_some())
+    }
+
+    /// Drop the name that `id` holds, if it still holds one.
+    fn unbind_object(
+        &mut self,
+        wb: &mut fjall::OwnedWriteBatch,
+        id: CompositionId,
+    ) -> Result<(), PersistentStoreError> {
+        if let Some(key) = self.of.get(id.0.as_bytes())? {
+            self.unbind(wb, key)?;
+        }
+        Ok(())
+    }
+}
+
 impl FjallStorage {
+    fn staged_names(&self) -> StagedNames<'_> {
+        StagedNames {
+            rows: StagedKeys::over(&self.names),
+            of: StagedKeys::over(&self.names_rev),
+            files: StagedKeys::over(&self.files),
+            seqs: StagedKeys::over(&self.name_seqs),
+        }
+    }
+
     /// Record (or, with `None`, clear) which log shard last wrote `id`,
     /// inside the caller's batch (ADR-040 §D6.2).
     fn note_directory(&self, wb: &mut fjall::OwnedWriteBatch, comp: &Composition) {
@@ -360,14 +492,6 @@ impl FjallStorage {
         Ok(())
     }
 
-    /// The composition the name at `key` is bound to.
-    fn bound_id(&self, key: &[u8]) -> Result<Option<CompositionId>, PersistentStoreError> {
-        match self.names.get(key)? {
-            None => Ok(None),
-            Some(row) => Ok(Some(decode_name_row(&row)?.0)),
-        }
-    }
-
     /// Open or create a fjall database at `path`.
     pub fn open(path: &Path) -> Result<Self, PersistentStoreError> {
         let db = Database::builder(path).open()?;
@@ -375,6 +499,7 @@ impl FjallStorage {
         let names = db.keyspace(KS_NAMES, KeyspaceCreateOptions::default)?;
         let names_rev = db.keyspace(KS_NAMES_REV, KeyspaceCreateOptions::default)?;
         let name_seqs = db.keyspace(KS_NAME_SEQS, KeyspaceCreateOptions::default)?;
+        let files = db.keyspace(KS_FILES, KeyspaceCreateOptions::default)?;
         let meta = db.keyspace(KS_META, KeyspaceCreateOptions::default)?;
         let owner = db.keyspace(KS_OWNER, KeyspaceCreateOptions::default)?;
         let owner_rev = db.keyspace(KS_OWNER_REV, KeyspaceCreateOptions::default)?;
@@ -397,7 +522,8 @@ impl FjallStorage {
             // Refuse an older layout (D4): before 2, rows have no owner, so
             // a shard base exported from them would be silently
             // incomplete; before 3, names lie in clear (I-L7); before 4,
-            // the rows have record version 2, which this binary cannot read.
+            // the rows have record version 2, which this binary cannot read;
+            // before 5, a name row has no file.
             let layout = meta
                 .get(meta_keys::LAYOUT)?
                 .and_then(|l| l.first().copied())
@@ -423,6 +549,7 @@ impl FjallStorage {
             names,
             names_rev,
             name_seqs,
+            files,
             meta,
             owner,
             owner_rev,
@@ -557,15 +684,10 @@ impl CompositionStorage for FjallStorage {
         // PUT-by-name doesn't resolve to a dangling composition_id
         // and the LWW seq state stays consistent with the binding.
         let existed = self.comps.get(id.0.as_bytes())?.is_some();
-        let prior_name = self.names_rev.get(id.0.as_bytes())?.map(|s| s.to_vec());
 
         let mut batch = self.db.batch();
         batch.remove(&self.comps, id.0.as_bytes().to_vec());
-        if let Some(ref name_key_bytes) = prior_name {
-            batch.remove(&self.names, name_key_bytes.clone());
-            batch.remove(&self.names_rev, id.0.as_bytes().to_vec());
-            batch.remove(&self.name_seqs, name_key_bytes.clone());
-        }
+        self.staged_names().unbind_object(&mut batch, id)?;
         batch.commit()?;
         self.persist_after_write()?;
         Ok(existed)
@@ -596,7 +718,7 @@ impl CompositionStorage for FjallStorage {
         let key = name_key(ns, name);
         match self.names.get(&key)? {
             None => Ok(None),
-            Some(row) => Ok(Some(decode_name_row(&row)?.0)),
+            Some(row) => Ok(Some(decode_name_row(&row)?.id)),
         }
     }
 
@@ -612,8 +734,46 @@ impl CompositionStorage for FjallStorage {
         let Some(row) = self.names.get(&key)? else {
             return Ok(None);
         };
-        let sealed = decode_name_row(&row)?.1.to_vec();
+        let sealed = decode_name_row(&row)?.sealed;
         Ok(Some((ns, SealedName { token, sealed })))
+    }
+
+    fn file_lookup(&self, file: CompositionId) -> Result<Option<FileNow>, PersistentStoreError> {
+        use fjall::Readable as _;
+        // One instant: a rename in between would look like the file's end.
+        let snap = self.db.snapshot();
+        let mut key = snap.get(&self.files, file.0.as_bytes())?;
+        if key.is_none() {
+            key = snap.get(&self.names_rev, file.0.as_bytes())?;
+        }
+        let Some(key) = key else { return Ok(None) };
+        let Some(row) = snap.get(&self.names, key.as_ref())? else {
+            return Ok(None);
+        };
+        let row = decode_name_row(&row)?;
+        if row.file != file {
+            return Ok(None);
+        }
+        let Some(object) = snap.get(&self.comps, row.id.0.as_bytes())? else {
+            return Ok(None);
+        };
+        let (ns, token) = decode_name_key(&key)?;
+        let sealed = row.sealed;
+        Ok(Some(FileNow {
+            ns,
+            name: SealedName { token, sealed },
+            object: decode_composition(&object)?,
+        }))
+    }
+
+    fn file_named(
+        &self,
+        ns: NamespaceId,
+        name: &NameToken,
+    ) -> Result<Option<(CompositionId, CompositionId)>, PersistentStoreError> {
+        let row = self.names.get(name_key(ns, name))?;
+        let row = row.map(|row| decode_name_row(&row)).transpose()?;
+        Ok(row.map(|row| (row.id, row.file)))
     }
 
     fn name_insert(
@@ -622,42 +782,17 @@ impl CompositionStorage for FjallStorage {
         name: SealedName,
         id: CompositionId,
     ) -> Result<(), PersistentStoreError> {
-        let new_key = name_key(ns, &name.token);
-        let id_bytes = id.0.as_bytes();
-
-        // Overwrite-replace semantics matching redb: if the new
-        // (ns,name) was bound to a different id, drop that id's
-        // reverse entry; if id had a different prior name, drop
-        // the old forward entry. Pre-flight conditional checks are
-        // the caller's job.
+        // Pre-flight conditional checks are the caller's job.
         //
         // **Cross-surface seq contract (ADR-047 MF-9):** plain
         // `name_insert` is the sync-surface path — clears any
         // stored perspective-seq stamp for this name (so the next
         // async write with `Some(seq)` wins LWW).
-        let prev_id = self.bound_id(&new_key)?;
-        let old_rev_for_id = self.names_rev.get(id_bytes)?.map(|s| s.to_vec());
-
         let mut batch = self.db.batch();
-        if let Some(prev) = prev_id {
-            if prev != id {
-                batch.remove(&self.names_rev, prev.0.as_bytes().to_vec());
-            }
-        }
-        if let Some(old_rev) = old_rev_for_id {
-            if old_rev != new_key {
-                batch.remove(&self.names, old_rev.clone());
-                batch.remove(&self.name_seqs, old_rev);
-            }
-        }
-        batch.insert(
-            &self.names,
-            new_key.clone(),
-            encode_name_row(id, &name.sealed),
-        );
-        batch.insert(&self.names_rev, id_bytes.to_vec(), new_key.clone());
-        // Sync write: clear the seq stamp (treat sync as -∞).
-        batch.remove(&self.name_seqs, new_key);
+        let elsewhere = self.files.contains_key(id.0.as_bytes())?;
+        let file = FileRule::GoesOn(own_file(id, elsewhere));
+        self.staged_names()
+            .bind(&mut batch, ns, name, id, file, None)?;
         batch.commit()?;
         self.persist_after_write()
     }
@@ -692,17 +827,8 @@ impl CompositionStorage for FjallStorage {
 
     fn name_remove(&self, ns: NamespaceId, name: &NameToken) -> Result<bool, PersistentStoreError> {
         let key = name_key(ns, name);
-        let existed_id = self.bound_id(&key)?;
         let mut batch = self.db.batch();
-        // Sync unbind: clear the seq stamp unconditionally.
-        batch.remove(&self.name_seqs, key.clone());
-        let removed = if let Some(id) = existed_id {
-            batch.remove(&self.names, key);
-            batch.remove(&self.names_rev, id.0.as_bytes().to_vec());
-            true
-        } else {
-            false
-        };
+        let removed = self.staged_names().unbind(&mut batch, key)?;
         batch.commit()?;
         self.persist_after_write()?;
         Ok(removed)
@@ -711,14 +837,13 @@ impl CompositionStorage for FjallStorage {
     fn name_list(
         &self,
         ns: NamespaceId,
-    ) -> Result<Vec<(SealedName, CompositionId)>, PersistentStoreError> {
+    ) -> Result<Vec<(SealedName, CompositionId, CompositionId)>, PersistentStoreError> {
         let mut out = Vec::new();
         for entry in self.names.prefix(ns.0.as_bytes()) {
             let (k, v) = entry.into_inner()?;
             let (_, token) = decode_name_key(&k)?;
-            let (id, sealed) = decode_name_row(&v)?;
-            let sealed = sealed.to_vec();
-            out.push((SealedName { token, sealed }, id));
+            let NameRow { id, file, sealed } = decode_name_row(&v)?;
+            out.push((SealedName { token, sealed }, id, file));
         }
         Ok(out)
     }
@@ -788,68 +913,28 @@ impl CompositionStorage for FjallStorage {
         for id in batch.owned {
             self.attribute(&mut wb, id, Some(batch.shard_id))?;
         }
-        // A write batch cannot be read back, so what this batch has already
-        // done to a name is kept beside it: one tick may bind a name twice.
-        let mut names = StagedKeys::over(&self.names);
-        let mut names_rev = StagedKeys::over(&self.names_rev);
-        let mut name_seqs = StagedKeys::over(&self.name_seqs);
+        let mut names = self.staged_names();
         for id in batch.removes {
             self.attribute(&mut wb, id, None)?;
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
         }
-        // ADR-047 MF-1 / MF-9 — per-name LWW guard. For each insert,
-        // bind iff `lww_accepts_bind(stored, incoming)`. Sync surface
-        // (`incoming = None`) binds unconditionally AND clears the
-        // stored seq; async (`Some(seq)`) records the new seq on
-        // accept. The stored seq includes this batch's earlier binds: an
-        // older write can follow a newer one in the log (the leader's
-        // intent pull), and nothing re-applies a batch.
+        // The stored seq includes this batch's earlier binds: an older write
+        // can follow a newer one in the log (the leader's intent pull), and
+        // nothing re-applies a batch.
         for op in batch.name_ops {
-            let (ns, name, id, incoming_seq) = match op {
-                NameOp::Bind { ns, name, id, seq } => (ns, name, id, seq),
-                NameOp::Unbind(id) => {
-                    let id_bytes = id.0.as_bytes();
-                    if let Some(key) = names_rev.get(id_bytes)? {
-                        names.remove(&mut wb, key.clone());
-                        names_rev.remove(&mut wb, id_bytes.to_vec());
-                        name_seqs.remove(&mut wb, key);
+            match op {
+                NameOp::Bind {
+                    ns,
+                    name,
+                    id,
+                    file,
+                    seq,
+                } => {
+                    if !names.bind(&mut wb, ns, name, id, file, seq)? {
+                        tracing::debug!(comp_id = %id.0, incoming = ?seq, "name-bind: skipped");
                     }
-                    continue;
                 }
-            };
-            let new_key = name_key(ns, &name.token);
-            let id_bytes = id.0.as_bytes();
-            let stored = match name_seqs.get(&new_key)? {
-                Some(bytes) => Some(decode_name_seq(&bytes)?),
-                None => None,
-            };
-            if !lww_accepts_bind(stored, incoming_seq) {
-                tracing::debug!(
-                    ns = %ns.0,
-                    comp_id = %id.0,
-                    stored = ?stored,
-                    incoming = ?incoming_seq,
-                    "name-bind: skipped (LWW guard: incoming seq < stored)",
-                );
-                continue;
-            }
-            if let Some(row) = names.get(&new_key)? {
-                let prev = decode_name_row(&row)?.0;
-                if prev != id {
-                    names_rev.remove(&mut wb, prev.0.as_bytes().to_vec());
-                }
-            }
-            if let Some(old) = names_rev.get(id_bytes)? {
-                if old != new_key {
-                    names.remove(&mut wb, old.clone());
-                    name_seqs.remove(&mut wb, old);
-                }
-            }
-            names.insert(&mut wb, new_key.clone(), encode_name_row(id, &name.sealed));
-            names_rev.insert(&mut wb, id_bytes.to_vec(), new_key.clone());
-            match incoming_seq {
-                Some(s) => name_seqs.insert(&mut wb, new_key, encode_name_seq(s).to_vec()),
-                None => name_seqs.remove(&mut wb, new_key),
+                NameOp::Unbind(id) => names.unbind_object(&mut wb, id)?,
             }
         }
 
@@ -940,12 +1025,12 @@ impl CompositionStorage for FjallStorage {
                 let Some(row) = snap.get(&self.names, nk.as_ref())? else {
                     continue;
                 };
-                let sealed = decode_name_row(&row)?.1.to_vec();
+                let NameRow { file, sealed, .. } = decode_name_row(&row)?;
                 let seq = match snap.get(&self.name_seqs, nk.as_ref())? {
                     Some(v) => Some(decode_name_seq(v.as_ref())?),
                     None => None,
                 };
-                names.push((ns, SealedName { token, sealed }, id, seq));
+                names.push((ns, SealedName { token, sealed }, id, file, seq));
                 if !name_checks.iter().any(|(n, _)| *n == ns) {
                     if let Some(c) = snap.get(&self.meta, meta_keys::name_check(ns))? {
                         name_checks.push((ns, check_from_bytes(&c)?));
@@ -972,17 +1057,14 @@ impl CompositionStorage for FjallStorage {
             wb.insert(&self.meta, meta_keys::name_check(*ns), check.to_vec());
         }
         // Drop the shard's current rows and their name bindings.
+        let mut names = self.staged_names();
         for entry in self.owner.prefix(shard.0.as_bytes()) {
             let key = entry.key()?;
             let id = comp_from_bytes(&key[16..])?;
             wb.remove(&self.owner, key.to_vec());
             wb.remove(&self.owner_rev, id.0.as_bytes().to_vec());
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
-            if let Some(nk) = self.names_rev.get(id.0.as_bytes())? {
-                wb.remove(&self.names, nk.to_vec());
-                wb.remove(&self.name_seqs, nk.to_vec());
-                wb.remove(&self.names_rev, id.0.as_bytes().to_vec());
-            }
+            names.unbind_object(&mut wb, id)?;
         }
         let mut installed = std::collections::HashSet::new();
         for comp in &base.compositions {
@@ -1005,21 +1087,12 @@ impl CompositionStorage for FjallStorage {
             );
             installed.insert(comp.id);
         }
-        for (ns, name, id, seq) in &base.names {
-            if !installed.contains(id) {
-                continue;
-            }
-            let nk = name_key(*ns, &name.token);
-            if let Some(prev) = self.bound_id(&nk)? {
-                if prev != *id {
-                    wb.remove(&self.names_rev, prev.0.as_bytes().to_vec());
-                }
-            }
-            wb.insert(&self.names, nk.clone(), encode_name_row(*id, &name.sealed));
-            wb.insert(&self.names_rev, id.0.as_bytes().to_vec(), nk.clone());
-            match seq {
-                Some(s) => wb.insert(&self.name_seqs, nk, encode_name_seq(*s).to_vec()),
-                None => wb.remove(&self.name_seqs, nk),
+        for (ns, name, id, file, seq) in base.names {
+            if installed.contains(&id) {
+                let key = name_key(ns, &name.token);
+                let there = names.row(&key)?;
+                let sealed = name.sealed;
+                names.place(&mut wb, key, there, &NameRow { id, file, sealed }, seq);
             }
         }
         wb.insert(
@@ -1043,53 +1116,25 @@ impl CompositionStorage for FjallStorage {
         comp: Composition,
         ns: NamespaceId,
         name: SealedName,
-        prior_id: Option<CompositionId>,
     ) -> Result<(), PersistentStoreError> {
-        // One `WriteBatch` covers the composition row + the forward
-        // name binding + the reverse name binding atomically. Cuts
-        // the gateway PUT path's fjall journal-mutex acquisitions
-        // from 4 (two `commit` + two `persist`) to 1 — the rev-2
+        // One `WriteBatch` covers the composition row and the name binding
+        // atomically. Cuts the gateway PUT path's fjall journal-mutex
+        // acquisitions from 4 (two `commit` + two `persist`) to 1 — the rev-2
         // hot bottleneck on the in-process-persistent floor.
-        //
-        // **Skipped read** vs a `put` + `name_insert` pair: the
-        // reverse-name pre-flight on `comp.id`. Caller guarantees
-        // freshly-minted comp_id, so the reverse entry is `None`.
-        //
-        // **Forward cascade** uses `prior_id` when supplied (the
-        // gateway path holds the storage lock across its own
-        // lookup + this call so the binding state is consistent),
-        // falling back to a fresh fjall.get only when the caller
-        // didn't have the result handy.
-        let id = comp.id;
-        let id_bytes = id.0.as_bytes();
-        let new_key = name_key(ns, &name.token);
-        let comp_bytes = encode_composition(&comp)?;
-
-        // Resolve the forward cascade: prefer caller-supplied
-        // prior_id, fall back to a fjall.get.
-        let prev_id = match prior_id {
-            Some(id) => Some(id),
-            None => self.bound_id(&new_key)?,
-        };
-
         let mut batch = self.db.batch();
         self.note_directory(&mut batch, &comp);
-        batch.insert(&self.comps, id_bytes.to_vec(), comp_bytes);
-        if let Some(prev) = prev_id {
-            if prev != id {
-                batch.remove(&self.names_rev, prev.0.as_bytes().to_vec());
-            }
-        }
         batch.insert(
-            &self.names,
-            new_key.clone(),
-            encode_name_row(id, &name.sealed),
+            &self.comps,
+            comp.id.0.as_bytes().to_vec(),
+            encode_composition(&comp)?,
         );
-        batch.insert(&self.names_rev, id_bytes.to_vec(), new_key.clone());
-        // Sync surface (gateway create_with_name): clear the
+        let mut names = self.staged_names();
+        names.is_new(comp.id);
+        // Sync surface (gateway create_with_name): clears the
         // perspective-seq stamp (ADR-047 MF-9). Async producers
         // call name_insert_with_seq instead.
-        batch.remove(&self.name_seqs, new_key);
+        let file = FileRule::GoesOn(comp.id);
+        names.bind(&mut batch, ns, name, comp.id, file, None)?;
         batch.commit()?;
         self.persist_after_write()
     }
@@ -1126,6 +1171,7 @@ mod tests {
         names
             .into_iter()
             .map(|(ns, name, id, seq)| NameOp::Bind {
+                file: FileRule::GoesOn(id),
                 ns,
                 name: sealed(ns, &name),
                 id,
@@ -1187,6 +1233,7 @@ mod tests {
                     ["a", "b"][k / 2 % 2],
                 ),
                 id,
+                file: FileRule::GoesOn(id),
                 seq: [None, Some(seq(5)), Some(seq(10))][k / 4],
             }
         };
@@ -1468,7 +1515,11 @@ mod tests {
                     wb.insert(
                         &split.names,
                         new_key.clone(),
-                        encode_name_row(*id, &name.sealed),
+                        encode_name_row(&NameRow {
+                            id: *id,
+                            file: *id,
+                            sealed: name.sealed,
+                        }),
                     );
                     wb.insert(&split.names_rev, id_bytes.to_vec(), new_key.clone());
                     wb.insert(
@@ -1609,7 +1660,7 @@ mod tests {
         let (ops0, fsy0) = (store.write_ops.load(Relaxed), store.fsyncs.load(Relaxed));
         let comp_a = make_comp(1);
         store
-            .put_with_name(comp_a.clone(), ns, sealed(ns, "alpha"), None)
+            .put_with_name(comp_a.clone(), ns, sealed(ns, "alpha"))
             .unwrap();
         let a_ops = store.write_ops.load(Relaxed) - ops0;
         let a_fsyncs = store.fsyncs.load(Relaxed) - fsy0;
@@ -1782,7 +1833,7 @@ mod tests {
                             let comp = make_comp((rep * N + i + 1) as u8);
                             scope.spawn(move || {
                                 b.wait();
-                                store.put_with_name(comp, ns, name, None).unwrap();
+                                store.put_with_name(comp, ns, name).unwrap();
                             })
                         })
                         .collect();
@@ -1927,7 +1978,7 @@ mod tests {
             .name_list(ns)
             .unwrap()
             .iter()
-            .map(|(n, _)| crate::naming::NameKey::open(&key(), n).unwrap())
+            .map(|(n, ..)| crate::naming::NameKey::open(&key(), n).unwrap())
             .collect();
         all.sort();
         assert_eq!(all, ["alpha", "alphabet", "beta"]);
@@ -2084,7 +2135,10 @@ mod tests {
         let mut ids: Vec<_> = base.compositions.iter().map(|c| c.id).collect();
         ids.sort_by_key(|i| i.0);
         assert_eq!(ids, vec![c1.id, c2.id]);
-        assert_eq!(base.names, vec![(ns, sealed(ns, "one"), c1.id, None)]);
+        assert_eq!(
+            base.names,
+            vec![(ns, sealed(ns, "one"), c1.id, c1.id, None)]
+        );
 
         // A remove drops the attribution with the row.
         let mut rm = HydrationBatch::advance(a, SequenceNumber(8));
@@ -2126,7 +2180,7 @@ mod tests {
         assert!(has(&received));
         let direct = open(2);
         direct
-            .put_with_name(directory, ns, sealed(ns, "d"), None)
+            .put_with_name(directory, ns, sealed(ns, "d"))
             .unwrap();
         assert!(has(&direct));
         drop((hydrated, received, direct));

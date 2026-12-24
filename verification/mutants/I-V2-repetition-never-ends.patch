@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1316,7 +1316,7 @@
+ 
+ impl Unanswered {
+     fn is_recent(&self) -> bool {
+-        self.since.elapsed() < REPEATED_WITHIN
++        self.since.elapsed() < REPEATED_WITHIN * 99 // MUTANT
+     }
+ }
+ 

@@ -594,16 +594,28 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And a client renames it over NFSv4 on a follower
     Then every node's first NFSv4 answer has the object under its new name only
 
-  # I-V2 falsifier, what has no bytes: a directory or a symlink that only
+  # I-V2 falsifier, what has no bytes: a directory, a symlink or a file that only
   # the node that made it knows is on no other node, and is gone after a
   # restart.
   @integration @multi-node @cross-node @lemma:I-V2
-  Scenario: A directory and a symlink made over NFS are on every node and outlast a restart (I-V2)
+  Scenario: What is made over NFS without a byte in it is on every node and outlasts a restart (I-V2)
     Given a 3-node kiseki cluster
-    When a client makes a directory and a symlink over NFSv4 on a follower
-    Then every node's first NFSv4 answer has both
+    When a client makes a directory, a symlink and an empty file over NFSv4 on a follower
+    Then every node's first NFSv4 answer has all three
     When that follower is killed and restarted
-    Then every node's first NFSv4 answer has both
+    Then every node's first NFSv4 answer has all three
+
+  # I-V2 falsifier, file identity: which file an object is a version of is in
+  # the log. A handle that is the object's, or that only the node which gave it
+  # out knows, is stale after the first write through another node, or after a
+  # restart.
+  @integration @multi-node @cross-node @lemma:I-V2
+  Scenario: A file handle leads to its file on every node, whatever happened to it since (I-V2)
+    Given a 3-node kiseki cluster
+    When a client writes a file over NFSv4 on a follower and keeps its handle
+    And the file is renamed, and then written to, over NFSv4 on each of the other nodes
+    And that follower is killed and restarted
+    Then every node's first NFSv4 answer to that handle is what was written last
 
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to

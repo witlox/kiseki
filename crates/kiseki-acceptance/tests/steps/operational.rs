@@ -1577,9 +1577,7 @@ async fn then_mmap_succeeds(_w: &mut KisekiWorld) {
     // Read-only private mmap is supported for model loading.
     // Verify: NFS read operations work through the gateway.
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let root_fh = nfs_ctx
-        .handles
-        .root_handle(nfs_ctx.namespace_id, nfs_ctx.tenant_id);
+    let root_fh = nfs_ctx.handles.root_handle();
     let attrs = nfs_ctx.getattr(&root_fh).await;
     assert!(
         attrs.is_ok(),
@@ -1611,9 +1609,7 @@ async fn then_useful_for_models(_w: &mut KisekiWorld) {
     // Read-only mmap enables model loading (ML/AI workloads) and
     // read-only data access patterns. Verify the read path is functional.
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let root_fh = nfs_ctx
-        .handles
-        .root_handle(nfs_ctx.namespace_id, nfs_ctx.tenant_id);
+    let root_fh = nfs_ctx.handles.root_handle();
     let readdir = nfs_ctx
         .readdir(&nfs_ctx.handles.pseudo_root_handle())
         .await
@@ -1652,9 +1648,7 @@ async fn then_nfs_detects_loss(_w: &mut KisekiWorld) {
     // NFS gateway detects connection loss when the underlying TCP connection drops.
     // In BDD we verify the NFS context is still functional (ready for reconnection).
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let root_fh = nfs_ctx
-        .handles
-        .root_handle(nfs_ctx.namespace_id, nfs_ctx.tenant_id);
+    let root_fh = nfs_ctx.handles.root_handle();
     // After loss, getattr on the old handle would fail on a real broken connection.
     // The infrastructure for detection exists.
     assert!(
@@ -1668,9 +1662,7 @@ async fn then_nfs_reconnects(_w: &mut KisekiWorld) {
     // Multi-server NFS mount enables automatic reconnection.
     // Verify: NFS context can be re-created (simulates reconnection to another node).
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let root_fh = nfs_ctx
-        .handles
-        .root_handle(nfs_ctx.namespace_id, nfs_ctx.tenant_id);
+    let root_fh = nfs_ctx.handles.root_handle();
     let attrs = nfs_ctx.getattr(&root_fh).await;
     assert!(
         attrs.is_ok(),
@@ -1683,9 +1675,7 @@ async fn then_nfs_resumes(_w: &mut KisekiWorld) {
     // After reconnection, NFS operations resume. Verify the NFS context
     // is still functional (simulates session re-establishment).
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let root_fh = nfs_ctx
-        .handles
-        .root_handle(nfs_ctx.namespace_id, nfs_ctx.tenant_id);
+    let root_fh = nfs_ctx.handles.root_handle();
     let attrs = nfs_ctx.getattr(&root_fh).await;
     assert!(
         attrs.is_ok(),
@@ -2191,9 +2181,7 @@ async fn then_advisory_unhealthy(_w: &mut KisekiWorld) {
 async fn then_data_path_healthy(_w: &mut KisekiWorld) {
     // Data path is independent of advisory (I-WA2).
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let root_fh = nfs_ctx
-        .handles
-        .root_handle(nfs_ctx.namespace_id, nfs_ctx.tenant_id);
+    let root_fh = nfs_ctx.handles.root_handle();
     let attrs = nfs_ctx.getattr(&root_fh).await;
     assert!(
         attrs.is_ok(),

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -853,7 +853,7 @@
+         let now = self.named(name).await?.ok_or_else(moved)?;
+         let is_file = now.kind == NodeKind::File;
+         // An earlier try of the same request made it.
+-        let ours = is_file && now.verifier == Some(verifier);
++        let ours = false && now.verifier == Some(verifier); // MUTANT
+         if ours || (is_file && matches!(how, CreateHow::Unchecked { .. })) {
+             return Ok((now, ours));
+         }

@@ -927,10 +927,7 @@ impl ServerImpl {
                 // ADR-047: a native object write is async-ack-eligible
                 // (bounded-stale per ADR-014); a POSIX one is not.
                 surface,
-                // #146 — native PutObject writes the full body in one
-                // shot; no chain.
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             };
             match self.ops.write_with_forwarding(wreq).await {
                 Ok(r) => r,
@@ -1008,10 +1005,7 @@ impl ServerImpl {
                 // ADR-047: a native object write is async-ack-eligible
                 // (bounded-stale per ADR-014); a POSIX one is not.
                 surface,
-                // #146 — native PutObject writes the full body in one
-                // shot; no chain.
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             };
             self.ops.write(wreq).await.map_err(map_gateway_error)?
         };

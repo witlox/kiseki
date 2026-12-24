@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1293,7 +1293,7 @@
+@@ -1491,7 +1491,7 @@
          }
      }
-     // The store drops the name the object had.
--    staging.bind_name(row.namespace_id, name, row.id, None);
-+    let _ = name; // MUTANT
-     Ok(())
+     // The store drops the name the object had, and its file goes along.
+-    staging.bind_name(ns, to, object, FileRule::GoesOn(object), None);
++    let _ = to; // MUTANT
+     Ok(true)
  }
  

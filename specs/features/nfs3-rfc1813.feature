@@ -44,4 +44,4 @@ Feature: NFSv3 wire protocol compliance (RFC 1813)
   Scenario: NFSv3 write then S3 read — cross-protocol
     Given a running kiseki-server
     When a client writes "nfs3-wrote-this" via NFSv3
-    Then reading the same composition via S3 returns "nfs3-wrote-this"
+    Then reading the same file via S3 returns "nfs3-wrote-this"

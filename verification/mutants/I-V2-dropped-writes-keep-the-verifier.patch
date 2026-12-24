@@ -1,14 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -831,10 +831,6 @@
-     fn drop_writes(&self, fh: &FileHandle) {
-         let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.drop");
-         // Before the data goes: a COMMIT that finds none reads this next.
--        *self
--            .write_verifier
--            .lock()
--            .lock_or_die("nfs_ops.write_verifier") = new_write_verifier();
-         let key = self.buffer_key(&buffers, fh);
-         match buffers.get_mut(&key).filter(|b| b.created) {
-             Some(buffer) => {
+@@ -687,8 +687,7 @@
+         }
+         let mut buffers = self.buffers();
+         if buffers.contains_key(&file) {
+-            // Before the data goes: a COMMIT that finds none reads this next.
+-            self.renew_verifier();
++            // MUTANT
+             buffers.remove(&file);
+         }
+     }

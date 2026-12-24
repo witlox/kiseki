@@ -272,28 +272,12 @@ async fn then_noent(w: &mut KisekiWorld) {
 
 #[given(regex = r#"^a file "([^"]*)" was created with content "([^"]*)"$"#)]
 async fn given_file_with_content(w: &mut KisekiWorld, name: String, content: String) {
-    // Write through gateway using the NFS context's tenant so reads via
-    // nfs_ctx.read() pass the tenant ownership check (I-T1).
-    w.ensure_namespace("default", "shard-bootstrap");
-    let nfs_tenant = w.legacy.nfs_ctx.tenant_id;
-    let resp = w
-        .gateway_write_as("default", content.as_bytes(), nfs_tenant)
-        .await
-        .unwrap();
-    w.last_composition_id = Some(resp.composition_id);
-    // Also register in NFS directory index so lookup_by_name works.
-    let fh = w.legacy.nfs_ctx.handles.file_handle(
-        w.legacy.nfs_ctx.namespace_id,
-        w.legacy.nfs_ctx.tenant_id,
-        resp.composition_id,
-    );
-    w.legacy.nfs_ctx.dir_index.insert(
-        w.legacy.nfs_ctx.namespace_id,
-        &name,
-        fh,
-        resp.composition_id,
-        content.len() as u64,
-    );
+    let written = w
+        .legacy
+        .nfs_ctx
+        .write_named(&name, content.into_bytes())
+        .await;
+    w.last_composition_id = Some(written.unwrap().1.composition_id);
     w.last_read_data = None; // Clear for When step to fill.
 }
 
@@ -1645,25 +1629,12 @@ async fn given_two_sessions(w: &mut KisekiWorld) {
 #[given(regex = r#"^files "([^"]*)" and "([^"]*)" exist$"#)]
 async fn given_files_exist(w: &mut KisekiWorld, a: String, b: String) {
     w.ensure_namespace("default", "shard-default");
-    // Write files via gateway and register in NFS dir_index so readdir() finds them.
-    for name in [&a, &b] {
-        let nfs_tenant = w.legacy.nfs_ctx.tenant_id;
-        let resp = w
-            .gateway_write_as("default", name.as_bytes(), nfs_tenant)
-            .await
-            .unwrap();
-        let fh = w.legacy.nfs_ctx.handles.file_handle(
-            w.legacy.nfs_ctx.namespace_id,
-            w.legacy.nfs_ctx.tenant_id,
-            resp.composition_id,
-        );
-        w.legacy.nfs_ctx.dir_index.insert(
-            w.legacy.nfs_ctx.namespace_id,
-            &name,
-            fh,
-            resp.composition_id,
-            name.len() as u64,
-        );
+    for name in [a, b] {
+        let written = w
+            .legacy
+            .nfs_ctx
+            .write_named(&*name, name.clone().into_bytes());
+        written.await.unwrap();
     }
 }
 

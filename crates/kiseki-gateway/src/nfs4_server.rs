@@ -898,7 +898,7 @@ async fn op_putrootfh<G: GatewayOps>(
     //
     // Side-effect: we also pre-register the namespace root so that a
     // subsequent LOOKUP("default") finds it.
-    let _ = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let _ = ctx.handles.root_handle();
     let fh = ctx.handles.pseudo_root_handle();
     state.current_fh = Some(fh);
 
@@ -1046,14 +1046,10 @@ async fn op_getattr<G: GatewayOps>(
     // sequence: directory type, fileid=1, size=0.
     let attrs = if ctx.handles.is_pseudo_root(&fh) {
         crate::nfs_ops::NfsAttrs {
-            file_type: crate::nfs_ops::FileType::Directory,
-            mode: 0o755,
-            nlink: 2,
-            uid: 0,
-            gid: 0,
             size: 0,
             fileid: 1,
             change: 1,
+            ..crate::nfs_ops::directory_attrs(&fh)
         }
     } else {
         match ctx.getattr(&fh).await {
@@ -1221,22 +1217,10 @@ async fn op_getattr<G: GatewayOps>(
         attr_w.write_string("root@kiseki.local");
         result_word1 |= 1 << fattr4::OWNER_GROUP_W1;
     }
-    // Time attributes (RFC 8881 §3.4.2 — `nfstime4 = i64 seconds + u32 nseconds`).
-    //
-    // 2026-05-04 GCP perf-run finding: without these, the kernel
-    // shows `Jan  1  1970` in `ls -la` for every regular file and
-    // can't reason about cache freshness. We use
-    // `SystemTime::now()` as a placeholder source — every GETATTR
-    // returns "the current wall clock". Per-composition mtime
-    // (so a file's mtime tracks its last write) is plumbed in a
-    // follow-on; until then the wall-clock source still removes
-    // the user-visible 1970 bug AND keeps mtime monotonic so the
-    // kernel doesn't believe stale cached data.
-    let wall_now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let wall_seconds = wall_now.as_secs();
-    let wall_nanos = wall_now.subsec_nanos();
+    // Time attributes (RFC 8881 §3.4.2 — `nfstime4 = i64 seconds + u32 nseconds`):
+    // all three are when the file was last written.
+    let seconds = attrs.modified.as_secs();
+    let nanos = attrs.modified.subsec_nanos();
     let write_nfstime4 = |w: &mut XdrWriter, secs: u64, nsecs: u32| {
         // i64 seconds — split into two u32 words, big-endian.
         #[allow(clippy::cast_possible_wrap)] // dates < year 2038 + far future
@@ -1250,15 +1234,15 @@ async fn op_getattr<G: GatewayOps>(
         w.write_u32(nsecs);
     };
     if want_w1(fattr4::TIME_ACCESS_W1) {
-        write_nfstime4(&mut attr_w, wall_seconds, wall_nanos);
+        write_nfstime4(&mut attr_w, seconds, nanos);
         result_word1 |= 1 << fattr4::TIME_ACCESS_W1;
     }
     if want_w1(fattr4::TIME_METADATA_W1) {
-        write_nfstime4(&mut attr_w, wall_seconds, wall_nanos);
+        write_nfstime4(&mut attr_w, seconds, nanos);
         result_word1 |= 1 << fattr4::TIME_METADATA_W1;
     }
     if want_w1(fattr4::TIME_MODIFY_W1) {
-        write_nfstime4(&mut attr_w, wall_seconds, wall_nanos);
+        write_nfstime4(&mut attr_w, seconds, nanos);
         result_word1 |= 1 << fattr4::TIME_MODIFY_W1;
     }
     if want_w1(fattr4::FS_LAYOUT_TYPES_W1) {
@@ -2132,11 +2116,10 @@ async fn op_open<G: GatewayOps>(
     } else if claim_is_fh {
         // CLAIM_FH — open the current file handle (no name lookup).
         // Linux pNFS issues this after LOOKUP has already set
-        // current_fh. The fh must already be registered with the
-        // handle registry; we just bind a new stateid to it.
+        // current_fh; we just bind a new stateid to it.
         tracing::debug!("nfs4 op_open: CLAIM_FH path");
         match state.current_fh {
-            Some(fh) if ctx.handles.lookup(&fh).is_some() => {
+            Some(fh) if ctx.handles.kind(&fh).is_some() => {
                 let sid = sessions.open_file(fh);
                 state.current_stateid = Some(sid);
                 write_open_resok(&mut w, &sid, 0);
@@ -2316,7 +2299,7 @@ async fn op_lookup<G: GatewayOps>(
             .current_fh
             .is_some_and(|fh| ctx.handles.is_pseudo_root(&fh))
     {
-        let ns_root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let ns_root = ctx.handles.root_handle();
         state.current_fh = Some(ns_root);
         w.write_u32(nfs4_status::NFS4_OK);
         return (nfs4_status::NFS4_OK, w.into_bytes());
@@ -3063,7 +3046,7 @@ mod tests {
     async fn getattr_root_returns_dir_type() {
         let ctx = test_ctx();
         let state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3129,7 +3112,7 @@ mod tests {
     async fn write_returns_ok_with_count_and_file_sync() {
         let ctx = test_ctx();
         let sessions = test_sessions();
-        let (file, _) = ctx.create_pending_named("f").await.unwrap();
+        let file = ctx.open_or_create("f", CreateHow::Guarded).await.unwrap();
         let mut state = CompoundState {
             current_fh: Some(file),
             saved_fh: None,
@@ -3168,7 +3151,7 @@ mod tests {
         // writes (Phase 16a perf regression).
         let ctx = test_ctx();
         let sessions = test_sessions();
-        let (file, _) = ctx.create_pending_named("f").await.unwrap();
+        let file = ctx.open_or_create("f", CreateHow::Guarded).await.unwrap();
         let mut state = CompoundState {
             current_fh: Some(file),
             saved_fh: None,
@@ -3190,15 +3173,15 @@ mod tests {
             state.current_fh, original_fh,
             "WRITE must not rotate current_fh — composition is created on COMMIT/CLOSE",
         );
-        let (flushed_fh, resp) = ctx
+        let resp = ctx
             .flush_writes(&original_fh.unwrap())
             .await
             .expect("flush_writes infallible on buffered data")
             .expect("flush should produce a new composition");
         assert_ne!(
-            Some(flushed_fh),
-            original_fh,
-            "flush_writes is the path that mints a new composition handle",
+            crate::nfs_ops::file_handle(resp.composition_id),
+            file,
+            "flush_writes is what makes another composition of the file",
         );
         assert_eq!(
             resp.count, 9,
@@ -3213,7 +3196,7 @@ mod tests {
         let ctx = test_ctx();
         let sessions = test_sessions();
         let mut state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3255,7 +3238,7 @@ mod tests {
             .unwrap();
 
         let mut state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3287,7 +3270,7 @@ mod tests {
         let ctx = test_ctx();
         let sessions = test_sessions();
         let mut state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3685,7 +3668,7 @@ mod tests {
     async fn readdir_response_omits_dot_and_dotdot() {
         let ctx = test_ctx();
         let state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3735,7 +3718,7 @@ mod tests {
     async fn getattr_advertises_time_modify_in_supported_attrs() {
         let ctx = test_ctx();
         let state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3801,7 +3784,7 @@ mod tests {
     async fn getattr_returns_nonzero_time_modify_when_requested() {
         let ctx = test_ctx();
         let state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -3861,7 +3844,7 @@ mod tests {
     async fn readdir_emits_each_entry_at_most_once() {
         let ctx = test_ctx();
         let state = CompoundState {
-            current_fh: Some(ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id)),
+            current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
         };
@@ -4204,7 +4187,7 @@ mod tests {
         // Anchor at the namespace root so the symlink lands in
         // a known directory; the dispatcher does this naturally via
         // PUTROOTFH but the test calls op_create directly.
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+        let root = ctx.handles.root_handle();
         let mut state = CompoundState {
             current_fh: Some(root),
             saved_fh: None,
@@ -4522,7 +4505,7 @@ mod tests {
     async fn close_reports_a_write_it_could_not_store() {
         let (ctx, keys) = crate::test_keys::nfs_ctx();
         let sessions = SessionManager::new();
-        let (fh, _) = ctx.create_pending_named("f").await.unwrap();
+        let fh = ctx.open_or_create("f", CreateHow::Guarded).await.unwrap();
         ctx.buffer_write(&fh, 0, b"payload").await.unwrap();
         let sid = sessions.open_file(fh);
         let mut args = XdrWriter::new();
@@ -4546,7 +4529,7 @@ mod tests {
         assert_eq!(ctx.read(&fh, 0, 64).await.unwrap().data, b"payload");
 
         // A final failure is reported too, and ends the open.
-        let (fh, _) = ctx.create_pending_named("g").await.unwrap();
+        let fh = ctx.open_or_create("g", CreateHow::Guarded).await.unwrap();
         ctx.buffer_write(&fh, 0, b"lost").await.unwrap();
         let sid = sessions.open_file(fh);
         let mut args = XdrWriter::new();

@@ -222,8 +222,7 @@ impl Driver for S3Driver {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::S3,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .map_err(|e| format!("s3 put: {e}"))?;
@@ -293,8 +292,7 @@ impl Driver for Nfs3Driver {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .map_err(|e| format!("nfs3 put: {e}"))?;
@@ -364,8 +362,7 @@ impl Driver for Nfs4Driver {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .map_err(|e| format!("nfs4 put: {e}"))?;
@@ -559,22 +556,21 @@ impl PnfsDriver {
             .as_mut()
             .expect("transport not initialized — call connect() first");
 
-        // SEQUENCE + PUTROOTFH + LOOKUP + LAYOUTGET.
+        // SEQUENCE + PUTFH + LAYOUTGET.
         let seq = sess.sequence;
         sess.sequence += 1;
         let mut body = XdrWriter::new();
         body.write_u32(0);
         body.write_u32(1);
-        body.write_u32(4);
+        body.write_u32(3);
         body.write_u32(op::SEQUENCE);
         body.write_opaque_fixed(&sess.session_id);
         body.write_u32(seq);
         body.write_u32(0);
         body.write_u32(0);
         body.write_u32(0);
-        body.write_u32(op::PUTROOTFH);
-        body.write_u32(op::LOOKUP);
-        body.write_string(&comp_id.0.to_string());
+        body.write_u32(op::PUTFH);
+        body.write_opaque(&kiseki_gateway::nfs_ops::file_handle(comp_id));
         body.write_u32(op::LAYOUTGET);
         body.write_bool(false);
         body.write_u32(4); // FF
@@ -698,8 +694,7 @@ impl Driver for PnfsDriver {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .map_err(|e| format!("pnfs put: {e}"))?;
@@ -843,8 +838,7 @@ impl Driver for FuseDriver {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Fuse,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .map_err(|e| format!("fuse gateway write: {e}"))?;
@@ -973,17 +967,11 @@ fn parse_layoutget_first(reply: &[u8]) -> Result<([u8; 16], Vec<u8>), String> {
     for _ in 0..5 {
         let _ = r.read_u32();
     }
-    // PUTROOTFH
+    // PUTFH
     let _ = r.read_u32();
-    let st = r.read_u32().map_err(|e| format!("putrootfh: {e}"))?;
+    let st = r.read_u32().map_err(|e| format!("putfh: {e}"))?;
     if st != 0 {
-        return Err(format!("PUTROOTFH failed: {st}"));
-    }
-    // LOOKUP
-    let _ = r.read_u32();
-    let st = r.read_u32().map_err(|e| format!("lookup: {e}"))?;
-    if st != 0 {
-        return Err(format!("LOOKUP failed: {st}"));
+        return Err(format!("PUTFH failed: {st}"));
     }
     // LAYOUTGET
     let _ = r.read_u32();
@@ -1138,8 +1126,7 @@ impl Driver for InProcessDriver {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Native,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .map_err(|e| format!("in-process put: {e}"))?;
@@ -1461,8 +1448,7 @@ impl Driver for InProcessPersistentDriver {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Native,
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await
             .map_err(|e| format!("in-process-persistent put: {e}"))?;

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -245,8 +245,7 @@
+         let mut buffers = self.buffers();
+         if !buffers.is_empty() {
+             tracing::info!("NFS: tenant shredded; what its clients wrote is gone");
+-            self.renew_verifier();
+-            buffers.clear();
++            self.renew_verifier(); // MUTANT
+         }
+     }
+ 

@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
 --- a/crates/kiseki-composition/src/persistent/fjall.rs
 +++ b/crates/kiseki-composition/src/persistent/fjall.rs
-@@ -795,7 +795,7 @@
-             };
-             let new_key = name_key(ns, &name.token);
-             let id_bytes = id.0.as_bytes();
--            let stored = match name_seqs.get(&new_key)? {
-+            let stored = match self.name_seqs.get(&new_key)?.map(|s| s.to_vec()) { // MUTANT: guard reads the state before the batch
-                 Some(bytes) => Some(decode_name_seq(&bytes)?),
-                 None => None,
-             };
+@@ -362,7 +362,7 @@
+     ) -> Result<bool, PersistentStoreError> {
+         let key = name_key(ns, &name.token);
+         if seq.is_some() {
+-            let stored = self.seqs.get(&key)?;
++            let stored = self.seqs.keyspace.get(&key)?.map(|s| s.to_vec()); // MUTANT: guard reads the state before the batch
+             let stored = stored.map(|s| decode_name_seq(&s)).transpose()?;
+             if !lww_accepts_bind(stored, seq) {
+                 return Ok(false);

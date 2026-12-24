@@ -19,6 +19,7 @@ use kiseki_chunk_cluster::ec::EcStrategy;
 use kiseki_common::ids::{ChunkId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
+use kiseki_composition::node::NamedChange;
 use kiseki_composition::HydratorRegistry;
 use kiseki_crypto::envelope::Envelope;
 use kiseki_crypto::keys::SystemMasterKey;
@@ -29,7 +30,7 @@ use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
 use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
 use kiseki_gateway::nfs_ops::{CreateHow, FileType, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
-use kiseki_gateway::ops::{GatewayOps as _, ReadRequest, ReadSurface};
+use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadRequest, ReadSurface};
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::MemShardStore;
@@ -118,6 +119,23 @@ fn gateway_over(chunks: Arc<dyn AsyncChunkOps>) -> Arc<InMemoryGateway> {
 /// The gateway of one server. Servers that share the log each have their own
 /// store, which is behind until its hydrator follows.
 fn gateway_on(log: &Arc<MemShardStore>, chunks: Arc<dyn AsyncChunkOps>) -> Arc<InMemoryGateway> {
+    let gw = gateway_behind(log, chunks);
+    follow(&gw, log);
+    gw
+}
+
+/// The hydrator of `gw`'s store follows the log from here on.
+fn follow(gw: &Arc<InMemoryGateway>, log: &Arc<MemShardStore>) {
+    HydratorRegistry::new(gw.compositions_handle(), Arc::clone(log) as _, None)
+        .with_name_keys(hydrate::tenant_keys())
+        .register(SHARD);
+}
+
+/// [`gateway_on`] without a hydrator.
+fn gateway_behind(
+    log: &Arc<MemShardStore>,
+    chunks: Arc<dyn AsyncChunkOps>,
+) -> Arc<InMemoryGateway> {
     // As in the server: every write goes through a log, and the hydrator
     // applies it.
     let store = CompositionStore::new().with_log(Arc::clone(log) as Arc<dyn LogOps + Send + Sync>);
@@ -134,9 +152,6 @@ fn gateway_on(log: &Arc<MemShardStore>, chunks: Arc<dyn AsyncChunkOps>) -> Arc<I
     });
     let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
     let gw = InMemoryGateway::new(store, chunks, key).with_tenant_keys(hydrate::tenant_keys());
-    HydratorRegistry::new(gw.compositions_handle(), Arc::clone(log) as _, None)
-        .with_name_keys(hydrate::tenant_keys())
-        .register(SHARD);
     Arc::new(gw)
 }
 
@@ -212,7 +227,7 @@ impl Client<'_> {
 
     /// Open `name` and create it if need be. The status, and the handle.
     async fn create(&self, name: &str, how: Create) -> (u32, Option<Fh>) {
-        let root = self.ctx().handles.root_handle(NS, TENANT);
+        let root = self.ctx().handles.root_handle();
         self.create_in(&root, name, how).await
     }
 
@@ -367,7 +382,8 @@ impl Client<'_> {
 
     fn status_and_tail(reply: &[u8], tail: usize) -> (u32, Vec<u8>) {
         let status = u32::from_be_bytes(reply[..4].try_into().unwrap());
-        (status, reply[reply.len() - tail..].to_vec())
+        // An error is a shorter reply.
+        (status, reply[reply.len().saturating_sub(tail)..].to_vec())
     }
 
     /// Write and COMMIT.
@@ -379,6 +395,7 @@ impl Client<'_> {
     /// What another node reads under `name`.
     async fn elsewhere(&self, gw: &Arc<InMemoryGateway>, name: &str) -> Option<Vec<u8>> {
         let other = node(gw);
+        other.posix_read_floor().await.unwrap(); // as every request does
         let (fh, attrs) = other.lookup_by_name(name).await.unwrap()?;
         let read = other.read(&fh, 0, 1 << 20).await.unwrap().data;
         assert_eq!(attrs.size, read.len() as u64);
@@ -406,16 +423,16 @@ async fn a_write_keeps_the_rest_of_the_file() {
     }
 }
 
-/// Two handles of one file: neither write is lost, in either order.
+/// A file that is opened twice: neither write is lost, in either order.
 #[tokio::test(flavor = "multi_thread")]
-async fn two_handles_of_a_file_write_into_one_buffer() {
+async fn whoever_opens_a_file_writes_into_one_buffer() {
     let gw = gateway();
     for (i, c) in Client::both(&node(&gw)).iter().enumerate() {
         let name = format!("f{i}");
         let fh = c.open(&name).await;
         c.store(&fh, 0, b"........").await;
         let (found, _) = c.ctx().lookup_by_name(&name).await.unwrap().unwrap();
-        assert_ne!(found, fh);
+        assert_eq!(found, fh);
         assert_eq!(c.write(&fh, 0, b"aa").await.0, OK);
         assert_eq!(c.write(&found, 4, b"bb").await.0, OK);
         assert_eq!(c.commit(&fh).await.0, OK);
@@ -550,7 +567,7 @@ async fn commit_stores_what_write_left_unstable() {
         let (status, tail) = c.write(&fh, 0, b"data").await;
         assert_eq!(status, OK);
         assert_eq!(tail[..4], [0; 4], "committed: UNSTABLE");
-        assert_eq!(c.elsewhere(&gw, &name).await, None);
+        assert_eq!(c.elsewhere(&gw, &name).await.unwrap(), b"");
         let (status, verifier) = c.commit(&fh).await;
         assert_eq!(status, OK);
         assert_eq!(verifier, tail[4..], "one server, one verifier");
@@ -668,7 +685,7 @@ async fn a_stored_file_leaves_no_buffer() {
     for (i, c) in Client::both(&node(&gw)).iter().enumerate() {
         let fh = c.open(&format!("f{i}")).await;
         c.store(&fh, 0, b"data").await;
-        assert!(c.ctx().write_buffers.lock().unwrap().is_empty());
+        assert!(!c.ctx().holds_clear_text());
     }
 }
 
@@ -716,22 +733,31 @@ async fn a_refused_change_does_not_happen_later() {
     }
 }
 
-/// A stable write or a new size that is refused leaves what others wrote
-/// before it and did not commit yet.
+/// A stable write or a new size that is refused takes along what others wrote
+/// before it and did not commit yet. They are told, and write it again.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_change_leaves_the_writes_before_it() {
+async fn a_refused_change_tells_who_wrote_before_it() {
     let (gw, full) = gateway_with_disk(false);
     for (i, c) in Client::both(&node(&gw)).iter().enumerate() {
-        let name = format!("f{i}");
-        let fh = c.open(&name).await;
-        let mine = format!("mine{i}").into_bytes();
-        let (_, told) = c.write(&fh, 0, &mine).await;
-        full.store(true, SeqCst);
-        assert_ne!(c.set_size(&fh, 1).await, OK);
-        assert_ne!(c.write_as(&fh, 0, b"M", 2).await.0, OK);
-        full.store(false, SeqCst);
-        assert_eq!(c.commit(&fh).await, (OK, told[4..].to_vec()));
-        assert_eq!(c.elsewhere(&gw, &name).await.unwrap(), mine);
+        for size in [true, false] {
+            let name = format!("f{i}{size}");
+            let fh = c.open(&name).await;
+            let mine = format!("mine{i}{size}").into_bytes();
+            let (_, told) = c.write(&fh, 0, &mine).await;
+            full.store(true, SeqCst);
+            if size {
+                assert_ne!(c.set_size(&fh, 1).await, OK);
+            } else {
+                assert_ne!(c.write_as(&fh, 0, b"M", 2).await.0, OK);
+            }
+            full.store(false, SeqCst);
+            let (status, verifier) = c.commit(&fh).await;
+            assert_eq!(status, OK);
+            assert_ne!(verifier, told[4..], "the client has to send it again");
+            assert_eq!(c.elsewhere(&gw, &name).await.unwrap(), b"");
+            c.store(&fh, 0, &mine).await;
+            assert_eq!(c.elsewhere(&gw, &name).await.unwrap(), mine);
+        }
     }
 }
 
@@ -787,8 +813,9 @@ async fn a_client_sees_that_its_writes_were_dropped() {
     }
 }
 
-/// A file that was removed or renamed before its writes were stored does not
-/// come back. The client is told that it is gone.
+/// A file that was removed before its writes were stored does not come back,
+/// and the client is told that it is gone. The writes to one that was renamed
+/// are stored under its new name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_does_not_bring_back_a_file_that_is_gone() {
     let gw = gateway();
@@ -802,15 +829,21 @@ async fn a_commit_does_not_bring_back_a_file_that_is_gone() {
                 let other = node(&gw);
                 let by = if here { c.ctx() } else { &other };
                 if rename {
-                    if here {
-                        continue; // it takes the writes along
-                    }
                     by.rename_file(&name, &format!("{name}.new")).await.unwrap();
                 } else {
                     by.remove_file(&name).await.unwrap();
                 }
-                assert_eq!(c.commit(&fh).await.0, STALE, "{name}");
+                let new = c.elsewhere(&gw, &format!("{name}.new")).await;
+                assert_eq!(new.is_some(), rename);
+                let status = if rename { OK } else { STALE };
+                assert_eq!(c.commit(&fh).await.0, status, "{name}");
                 assert_eq!(c.elsewhere(&gw, &name).await, None);
+                if rename {
+                    let stored = [b"late", &name.as_bytes()[4..]].concat();
+                    let new = format!("{name}.new");
+                    assert_eq!(c.elsewhere(&gw, &new).await.unwrap(), stored);
+                    assert_eq!(c.ctx().read(&fh, 0, 99).await.unwrap().data, stored);
+                }
             }
         }
     }
@@ -914,7 +947,7 @@ mod directories {
 
     impl Client<'_> {
         fn root(&self) -> Fh {
-            self.ctx().handles.root_handle(NS, TENANT)
+            self.ctx().handles.root_handle()
         }
 
         /// An op on `name` in `dir`; `then` is what follows the name.
@@ -1249,16 +1282,146 @@ mod directories {
         }
     }
 
+    /// I-V2: so is a file that nothing was written to yet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whatever_was_created_is_there_on_every_node() {
+        for v in [0, 1] {
+            let [here, there] = two_servers().map(|gw| node(&gw));
+            let (here, there) = (&Client::both(&here)[v], &Client::both(&there)[v]);
+            let root = here.root();
+            let dir = here.mkdir(&root, "d").await.unwrap();
+            let make = |name: &'static str| here.create_in(&dir, name, Create::Guarded);
+            let x = make("x").await.1.unwrap();
+            assert_eq!(there.lookup(&dir, "x").await, Ok(x));
+            assert_eq!(there.list(&dir).await, ["x"]);
+            assert_eq!(there.at(&dir, "x").await.unwrap(), "");
+            assert_eq!(there.rmdir(&root, "d").await, NOTEMPTY);
+            let taken = there.create_in(&dir, "x", Create::Guarded).await;
+            assert_eq!(taken.0, EXIST);
+
+            // Its handle is good on every node.
+            assert_eq!(there.rename((&dir, "x"), (&root, "y")).await, OK);
+            here.ctx().posix_read_floor().await.unwrap();
+            assert_eq!(here.ctx().getattr(&x).await.unwrap().size, 0);
+            there.store(&x, 0, b"theirs").await;
+            assert_eq!(here.at(&root, "y").await.unwrap(), "theirs");
+            here.store(&x, 6, b" and ours").await;
+            assert_eq!(there.at(&root, "y").await.unwrap(), "theirs and ours");
+            assert_eq!(here.list(&dir).await, [""; 0]);
+
+            // One that nobody has used there before.
+            let z = make("z").await.1.unwrap();
+            there.store(&z, 0, b"data").await;
+            assert_eq!(here.at(&dir, "z").await.unwrap(), "data");
+            // Its object is another one now, and it is the same file.
+            let w = make("w").await.1.unwrap();
+            there.ctx().posix_read_floor().await.unwrap();
+            let before = there.ctx().getattr(&w).await.unwrap();
+            here.store(&w, 0, b"data").await;
+            there.ctx().posix_read_floor().await.unwrap();
+            let now = there.ctx().getattr(&w).await.unwrap();
+            assert_eq!((before.size, now.size), (0, 4));
+            assert_eq!(before.fileid, now.fileid);
+            assert_ne!(before.change, now.change);
+            // A client takes what it has cached for old when the time is
+            // another one, and every node says the same.
+            assert!(before.modified < now.modified);
+            let same = here.ctx().getattr(&w).await.unwrap();
+            assert_eq!(same.modified, now.modified);
+
+            assert_eq!(there.remove(&dir, "w").await, OK);
+            assert_eq!(there.remove(&dir, "z").await, OK);
+            assert_eq!(here.rmdir(&root, "d").await, OK);
+        }
+    }
+
+    /// The verifier of an exclusive create is in the log: its client can
+    /// repeat it on another node, and after the file was written to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_exclusive_create_is_repeated_on_another_node() {
+        let [here, there] = two_servers().map(|gw| node(&gw));
+        let by = |v| CreateHow::Exclusive([v; 8]);
+        let fh = here.open_or_create("f", by(1)).await.unwrap();
+        there.posix_read_floor().await.unwrap();
+        assert_eq!(there.open_or_create("f", by(1)).await.unwrap(), fh);
+        Client::V3(&here).store(&fh, 0, b"data").await;
+        there.posix_read_floor().await.unwrap();
+        assert!(there.open_or_create("f", by(1)).await.is_ok());
+        let other = there.open_or_create("f", by(2)).await;
+        assert!(matches!(other, Err(GatewayError::AlreadyExists(_))));
+    }
+
+    /// A client of another node finds a new file and writes to it before its
+    /// creator has the answer. The file is the creator's all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_another_node_wrote_to_was_created_here() {
+        let log = Arc::new(MemShardStore::new());
+        log.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default());
+        let chunks: Arc<dyn AsyncChunkOps> = kiseki_chunk::arc_async(ChunkStore::new());
+        let there = node(&gateway_on(&log, Arc::clone(&chunks)));
+        // Up to date, but it does not see its own change yet.
+        let slow = gateway_behind(&log, chunks);
+        let creating = {
+            let here = node(&slow);
+            tokio::spawn(async move {
+                let fh = here.open_or_create("f", CreateHow::Guarded).await?;
+                here.read(&fh, 0, 99).await.map(|r| r.data)
+            })
+        };
+        let fh = loop {
+            there.posix_read_floor().await.unwrap();
+            if let Some((fh, _)) = there.lookup_by_name("f").await.unwrap() {
+                break fh;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        Client::V3(&there).store(&fh, 0, b"theirs").await;
+        follow(&slow, &log);
+        assert_eq!(creating.await.unwrap().unwrap(), b"theirs");
+    }
+
+    /// Two nodes store the same file at the same time. Both succeed, the file
+    /// is what one of them wrote, and no name is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_nodes_store_one_file() {
+        let [here, there] = two_servers().map(|gw| Arc::new(node(&gw)));
+        for i in 0..20 {
+            let name = format!("f{i}");
+            let fh = here.open_or_create(&*name, CreateHow::Guarded).await;
+            let fh = fh.unwrap();
+            there.posix_read_floor().await.unwrap();
+            there.lookup_by_name(&name).await.unwrap().unwrap();
+            let store = |ctx: &Arc<Ctx>, data: &'static [u8]| {
+                let ctx = Arc::clone(ctx);
+                tokio::spawn(async move { Client::V3(&ctx).store(&fh, 0, data).await })
+            };
+            let (a, b) = tokio::join!(store(&here, b"one"), store(&there, b"two"));
+            a.unwrap();
+            b.unwrap();
+            for ctx in [&here, &there] {
+                ctx.posix_read_floor().await.unwrap();
+                let (at, _) = ctx.lookup_by_name(&name).await.unwrap().unwrap();
+                let data = ctx.read(&at, 0, 99).await.unwrap().data;
+                assert!(data == b"one" || data == b"two", "{data:?}");
+            }
+        }
+    }
+
     /// Of all who make one name at the same moment one succeeds, whatever node
     /// they ask: the order of the log decides.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn one_of_two_nodes_makes_a_name() {
         let [here, there] = two_servers().map(|gw| Arc::new(node(&gw)));
-        for i in 0..20 {
-            let name = format!("d{i}");
+        for i in 0..40 {
+            let (name, file) = (format!("d{i}"), i % 2 == 0);
             let ask = |ctx: &Arc<Ctx>| {
                 let (ctx, name) = (Arc::clone(ctx), name.clone());
-                tokio::spawn(async move { ctx.mkdir(&*name).await.map(|(fh, _)| fh) })
+                tokio::spawn(async move {
+                    if file {
+                        return ctx.open_or_create(&*name, CreateHow::Guarded).await;
+                    }
+                    ctx.mkdir(&*name).await.map(|(fh, _)| fh)
+                })
             };
             let (a, b) = tokio::join!(ask(&here), ask(&there));
             let (a, b) = (a.unwrap(), b.unwrap());
@@ -1286,17 +1449,27 @@ mod directories {
         // The gateway is asked past the check that NFS makes first.
         let f = here.lookup_object_by_name(TENANT, NS, "f").await;
         let f = f.unwrap().unwrap();
+        let change = |file, name: &str, to: Option<&str>| {
+            let change = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                namespace_id: NS,
+                file,
+                name: name.into(),
+                to: to.map(str::to_owned),
+            };
+            here.change_name(TENANT, change)
+        };
         for (what, from, to) in [(f, "f", "d"), (id(&d), "d", "f")] {
-            let refused = here.rename_object(TENANT, NS, what, from, to).await;
+            let refused = change(what, from, Some(to)).await;
             assert!(
                 matches!(refused, Err(GatewayError::AlreadyExists(_))),
                 "{refused:?}"
             );
         }
         b.rename_file("d", "e").await.unwrap();
-        let refused = here.delete_node(TENANT, NS, id(&d), "d").await;
+        let refused = change(id(&d), "d", None).await;
         assert!(
-            matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+            matches!(refused, Err(GatewayError::NotFound(_))),
             "{refused:?}"
         );
         for ctx in [&a, &b] {
@@ -1304,16 +1477,15 @@ mod directories {
             assert_eq!(ctx.lookup_by_name("e").await.unwrap().unwrap().0, d);
             assert!(ctx.lookup_by_name("f").await.unwrap().is_some());
         }
-        here.delete_node(TENANT, NS, id(&d), "e").await.unwrap();
+        change(id(&d), "e", None).await.unwrap();
         assert!(a.lookup_by_name("e").await.unwrap().is_none());
 
-        // "f" is "g" by now: the first is refused for a directory that has the
-        // name, and must not be called done.
+        // "f" is "g" by now, and must not be called done.
         b.rename_file("f", "g").await.unwrap();
         b.mkdir("h").await.unwrap();
-        let refused = here.rename_object(TENANT, NS, f, "f", "h").await;
+        let refused = change(f, "f", Some("h")).await;
         assert!(
-            matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+            matches!(refused, Err(GatewayError::NotFound(_))),
             "{refused:?}"
         );
     }
@@ -1385,7 +1557,9 @@ mod directories {
         assert_eq!(listed.len(), 1);
         assert_eq!(gw.list(TENANT, NS).await.unwrap().len(), 1);
         for name in ["d", "l"] {
-            let id = gw.lookup_node(TENANT, NS, name).await.unwrap().unwrap();
+            let surface = ReadSurface::PosixFloorMet;
+            let there = gw.file_now(TENANT, NS, FileRef::Name(name), surface);
+            let id = there.await.unwrap().unwrap().file;
             let named = gw.lookup_object_by_name(TENANT, NS, name).await;
             assert_eq!(named.unwrap(), None);
             assert_eq!(gw.object_size(TENANT, NS, id).await.unwrap(), None);
@@ -1555,7 +1729,7 @@ mod directories {
         });
         let reply = Client::on(&ctx, session, &c.root(), 18, open).await;
         assert_eq!(XdrReader::new(&reply).read_u32().unwrap(), INVAL);
-        assert_eq!(ctx.dir_index.count(NS), 0);
+        assert_eq!(c.list(&c.root()).await, [""; 0]);
     }
 }
 

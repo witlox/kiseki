@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1285,7 +1285,7 @@
+     } = row;
+     let there = staging.view(store, comp_id).is_some();
+     let at = delta.header.sequence;
+-    if there && condition != NameCondition::Any {
++    if false && there { // MUTANT
+         // Applied before. The file may have a later version or another name by
+         // now, and what has this one may be another's.
+         staging.owned.insert(comp_id);

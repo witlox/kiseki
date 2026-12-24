@@ -406,11 +406,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             // ADR-047: FUSE is POSIX close-to-open (ADR-013) — NEVER
             // decoupled; always synchronous.
             surface: WriteSurface::Fuse,
-            // #146 — FUSE writes the full dirty buffer in one shot;
-            // no pNFS-style chain (FUSE has its own per-inode dirty
-            // tracking in `self.dirty`).
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
     }
 
@@ -515,11 +511,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             // ADR-047: FUSE is POSIX close-to-open (ADR-013) — NEVER
             // decoupled; always synchronous.
             surface: WriteSurface::Fuse,
-            // #146 — FUSE writes the full dirty buffer in one shot;
-            // no pNFS-style chain (FUSE has its own per-inode dirty
-            // tracking in `self.dirty`).
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
     }
 
@@ -1530,7 +1522,7 @@ mod tests {
     //
     // Pre-fix the second flush in `flush_take_buffer` + gateway.write
     // pipeline hit the same `create_at` idempotency no-op as #50:
-    // because `create_pending_named` issued a placeholder composition
+    // because the NFS CREATE of that time issued a placeholder composition
     // id and the first gateway.write committed under that id, the
     // fsync-time write tried to re-commit under the same id and got
     // a silent no-op. The post-cache-drop read pulled the empty

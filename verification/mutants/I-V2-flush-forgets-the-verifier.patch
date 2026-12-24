@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -352,7 +352,7 @@
+             self.owned.remove(&object);
+             self.removes.insert(object);
+         }
+-        Ok(Some((Some(name), row.node)))
++        Ok(Some((Some(name), Node::default()))) // MUTANT
+     }
+ 
+     /// Stage a name bind for the hydration batch.

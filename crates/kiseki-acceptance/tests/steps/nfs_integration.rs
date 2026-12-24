@@ -432,6 +432,10 @@ async fn then_nfs_read_matches(w: &mut KisekiWorld) {
 
 // --- Cross-protocol: NFS WRITE → S3 GET ---
 
+/// What the NFS client writes. S3 finds it by this key: an id that NFS answers
+/// is the file's, and S3's ids are those of objects.
+const NFS_FILE: &str = "written-over-nfs";
+
 #[given(regex = r#"^a file created via NFSv4 OPEN\+WRITE with payload "([^"]*)"$"#)]
 async fn given_nfs_write_cross(w: &mut KisekiWorld, payload: String) {
     use kiseki_client::remote_nfs::v4::Nfs4Client;
@@ -447,7 +451,7 @@ async fn given_nfs_write_cross(w: &mut KisekiWorld, payload: String) {
             tenant_id: OrgId(uuid::Uuid::from_u128(0)),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(0)),
             data: payload.into_bytes(),
-            name: None,
+            name: Some(NFS_FILE.into()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -456,8 +460,7 @@ async fn given_nfs_write_cross(w: &mut KisekiWorld, payload: String) {
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::Nfs,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
         .await
     {
@@ -471,12 +474,7 @@ async fn given_nfs_write_cross(w: &mut KisekiWorld, payload: String) {
 
 #[when("a client reads the object via S3 GET")]
 async fn when_s3_get_cross(w: &mut KisekiWorld) {
-    let etag = w
-        .server()
-        .last_etag
-        .clone()
-        .expect("need composition_id from NFS WRITE");
-    let url = w.server().s3_url(&format!("default/{}", etag));
+    let url = w.server().s3_url(&format!("default/{NFS_FILE}"));
     let resp = w
         .server()
         .http
@@ -563,7 +561,7 @@ async fn nfs3_write_helper(w: &mut KisekiWorld, data: Vec<u8>) {
             tenant_id: OrgId(uuid::Uuid::from_u128(0)),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(0)),
             data: data.clone(),
-            name: None,
+            name: Some(NFS_FILE.into()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -572,8 +570,7 @@ async fn nfs3_write_helper(w: &mut KisekiWorld, data: Vec<u8>) {
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::Nfs,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
         .await
         .expect("NFSv3 write failed");
@@ -628,10 +625,9 @@ async fn nfs3_read_back(w: &KisekiWorld) -> Vec<u8> {
     resp.data
 }
 
-#[then(regex = r#"^reading the same composition via S3 returns "([^"]*)"$"#)]
+#[then(regex = r#"^reading the same file via S3 returns "([^"]*)"$"#)]
 async fn then_s3_read_after_nfs3(w: &mut KisekiWorld, expected: String) {
-    let etag = w.server().last_etag.clone().expect("need composition_id");
-    let url = w.server().s3_url(&format!("default/{etag}"));
+    let url = w.server().s3_url(&format!("default/{NFS_FILE}"));
     let resp = w
         .server()
         .http

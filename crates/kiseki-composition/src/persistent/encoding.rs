@@ -72,21 +72,37 @@ pub fn decode_name_key(bytes: &[u8]) -> Result<(NamespaceId, NameToken), Persist
     Ok((NamespaceId(uuid::Uuid::from_bytes(*ns)), NameToken(token)))
 }
 
-/// A `names` value: 16-byte composition id || sealed name.
+/// A `names` value: who has the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameRow {
+    /// The object the name leads to.
+    pub id: CompositionId,
+    /// The file it is a version of, called after its first object.
+    pub file: CompositionId,
+    /// The name, sealed.
+    pub sealed: Vec<u8>,
+}
+
+/// 16-byte composition id || 16-byte file || sealed name.
 #[must_use]
-pub fn encode_name_row(id: CompositionId, sealed: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + sealed.len());
-    out.extend_from_slice(id.0.as_bytes());
-    out.extend_from_slice(sealed);
+pub fn encode_name_row(row: &NameRow) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + row.sealed.len());
+    out.extend_from_slice(row.id.0.as_bytes());
+    out.extend_from_slice(row.file.0.as_bytes());
+    out.extend_from_slice(&row.sealed);
     out
 }
 
 /// Inverse of [`encode_name_row`]. The only reader of a `names` value.
-pub fn decode_name_row(bytes: &[u8]) -> Result<(CompositionId, &[u8]), PersistentStoreError> {
-    let (id, sealed) = bytes.split_first_chunk::<16>().ok_or_else(|| {
-        PersistentStoreError::Decode(format!("name row too short: {}", bytes.len()))
-    })?;
-    Ok((CompositionId(uuid::Uuid::from_bytes(*id)), sealed))
+pub fn decode_name_row(bytes: &[u8]) -> Result<NameRow, PersistentStoreError> {
+    let too_short = || PersistentStoreError::Decode(format!("name row too short: {}", bytes.len()));
+    let (id, rest) = bytes.split_first_chunk::<16>().ok_or_else(too_short)?;
+    let (file, sealed) = rest.split_first_chunk::<16>().ok_or_else(too_short)?;
+    Ok(NameRow {
+        id: CompositionId(uuid::Uuid::from_bytes(*id)),
+        file: CompositionId(uuid::Uuid::from_bytes(*file)),
+        sealed: sealed.to_vec(),
+    })
 }
 
 // -- Stuck-state meta value -------------------------------------------

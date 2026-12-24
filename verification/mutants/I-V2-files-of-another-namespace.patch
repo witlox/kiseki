@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2930,7 +2930,7 @@
+         let name = match which {
+             FileRef::Id(file) => {
+                 let now = comps.with_storage_locked(|s| s.file_lookup(file));
+-                let Some(now) = now.map_err(failed)?.filter(|now| now.ns == namespace_id) else {
++                let Some(now) = now.map_err(failed)?.filter(|now| now.ns == namespace_id || true) else {
+                     return Ok(None);
+                 };
+                 let name = key.open(&now.name).map_err(|e| name_error(&e.into()))?;

@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1603,7 +1603,7 @@
+@@ -1103,7 +1103,7 @@
              ));
          }
          if from_dir {
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 +            if false && is_below(old_name, new_name) { // MUTANT
                  return Err(GatewayError::InvalidArgument("into itself".into()));
              }
-             if replaces.is_some() {
+             if target.is_some() {

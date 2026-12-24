@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -477,7 +477,7 @@
-             gid: 0,
-             // The handle stays when a flush gives the file a new object.
-             fileid: number(fh),
--            change: number(comp_id.0.as_bytes()),
-+            change: number(fh),
-         })
+@@ -1533,7 +1533,7 @@
+         uid: 0,
+         gid: 0,
+         fileid: number(fh),
+-        change: number(now.object.0.as_bytes()),
++        change: number(fh), // MUTANT
+         modified: modified(now),
      }
- 
+ }
