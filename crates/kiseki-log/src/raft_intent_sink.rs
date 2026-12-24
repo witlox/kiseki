@@ -3,7 +3,7 @@
 //! Drains committed intents into the log via [`IntentLogAppender::append_intents`]
 //! — one batched [`crate::raft_store::LogCommand::IncorporateIntents`] per
 //! `incorporate` call. PART 8 deletes the global-floor read from this layer;
-//! the SM apply gate (`recent_incorporated` + ancient cutoff) is the
+//! the SM apply gate (the settled floor and set, ADR-047 R3-1) is the
 //! authoritative dedup.
 //!
 //! The async log API is abstracted behind [`IntentLogAppender`] so the sink is

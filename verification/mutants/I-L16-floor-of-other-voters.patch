@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 20b1fb04..863ab795 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -450,7 +450,7 @@ impl ShardSmInner {
+     /// membership than the one the round was counted with.
+     fn settle_floor(&mut self, floor: PerspectiveSeq, membership_index: u64) -> LogResponse {
+         let applied = self.last_membership.log_id().as_ref().map(|id| id.index);
+-        if applied == Some(membership_index) {
++        if applied >= Some(membership_index) {
+             let passed = self.settled.settle(floor);
+             if let Some(all) = &mut self.passed {
+                 all.extend(passed);

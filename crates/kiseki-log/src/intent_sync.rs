@@ -50,15 +50,25 @@ use kiseki_raft::tcp_transport::{rpc_call_aux, DispatchOutcome, ShardDispatch};
 
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
+use crate::round::Views;
 use crate::shard_committer::PeerIntentGatherer;
+use crate::voter::VoterView;
 
-/// Aux tag: "your full pending intent set for this shard" — for election
-/// intent-recovery (gate-1 O2). MUST NOT collide with the Raft tags
+/// Aux tag: "your view of this shard's intents, and first promise this floor"
+/// (ADR-047 R3-2). The request is the floor or nothing, the answer a
+/// [`VoterView`]. MUST NOT collide with the Raft tags
 /// (`append_entries` / `vote` / `full_snapshot`).
 ///
 /// Wire-compat coupling: `kiseki_raft::transport_metrics::op::INTENT_GATHER_PENDING`
 /// MUST equal this string verbatim (the asserts in the tests below catch drift).
 pub const INTENT_GATHER_PENDING_TAG: &str = "intent_gather_pending";
+
+/// Aux tag: "your loss with this number is made good" (ADR-047 R3-3). The
+/// answer says whether the voter has noted it.
+///
+/// Wire-compat coupling: `kiseki_raft::transport_metrics::op::INTENT_RESTORED`
+/// MUST equal this string verbatim.
+pub const INTENT_RESTORED_TAG: &str = "intent_restored";
 
 /// Aux tag: "durably record this fanned intent on your local store" — the
 /// quorum intent-write the producer fans to a shard's voter peers BEFORE the
@@ -218,6 +228,43 @@ impl WireIntent {
     }
 }
 
+/// Wire form of a [`VoterView`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct WireView {
+    pending: Vec<WireIntent>,
+    loss: Option<u64>,
+    promise: Option<PerspectiveSeq>,
+    sealed: bool,
+    wall_ms: u64,
+}
+
+impl From<&VoterView> for WireView {
+    fn from(view: &VoterView) -> Self {
+        Self {
+            pending: view.pending.iter().map(WireIntent::from).collect(),
+            loss: view.loss,
+            promise: view.promise,
+            sealed: view.sealed,
+            wall_ms: view.wall_ms,
+        }
+    }
+}
+
+impl WireView {
+    /// # Errors
+    /// As [`WireIntent::into_intent`].
+    fn into_view(self) -> Result<VoterView, IntentError> {
+        let pending = self.pending.into_iter().map(WireIntent::into_intent);
+        Ok(VoterView {
+            pending: pending.collect::<Result<_, _>>()?,
+            loss: self.loss,
+            promise: self.promise,
+            sealed: self.sealed,
+            wall_ms: self.wall_ms,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Server: the per-shard IntentSync aux dispatcher
 // ---------------------------------------------------------------------------
@@ -255,28 +302,26 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
             let payload = payload.to_vec();
             Box::pin(async move {
                 match tag.as_str() {
-                    INTENT_SEAL_AND_GATHER_TAG => match store.seal_and_pending().await {
-                        Ok(intents) => {
-                            let wire: Vec<WireIntent> =
-                                intents.iter().map(WireIntent::from).collect();
-                            encode_ok(&wire)
+                    INTENT_SEAL_AND_GATHER_TAG => encode_view(&tag, store.seal_and_view().await),
+                    INTENT_GATHER_PENDING_TAG => {
+                        match postcard::from_bytes::<Option<PerspectiveSeq>>(&payload) {
+                            Ok(promise) => encode_view(&tag, store.view(promise).await),
+                            Err(e) => {
+                                tracing::warn!(error = %e, tag = %tag, "IntentSync request decode failed");
+                                DispatchOutcome::ParseError
+                            }
                         }
-                        Err(e) => {
-                            tracing::warn!(error = %e, tag = %tag, "IntentSync seal_and_gather failed");
-                            DispatchOutcome::ParseError
+                    }
+                    INTENT_RESTORED_TAG => {
+                        let Ok(loss) = postcard::from_bytes::<u64>(&payload) else {
+                            return DispatchOutcome::ParseError;
+                        };
+                        let noted = store.restored(loss);
+                        if let Err(e) = &noted {
+                            tracing::warn!(error = %e, tag = %tag, "intent voter record not stored");
                         }
-                    },
-                    INTENT_GATHER_PENDING_TAG => match store.pending() {
-                        Ok(intents) => {
-                            let wire: Vec<WireIntent> =
-                                intents.iter().map(WireIntent::from).collect();
-                            encode_ok(&wire)
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, tag = %tag, "IntentSync gather_pending failed");
-                            DispatchOutcome::ParseError
-                        }
-                    },
+                        encode_ok(&noted.is_ok())
+                    }
                     INTENT_PUT_TAG => {
                         // W12 (2026-06-02): the wire is now a BATCH —
                         // `Vec<WireIntent>` in, `Vec<bool>` out (one bool per
@@ -377,6 +422,17 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
             })
         },
     )
+}
+
+/// A voter that cannot answer truthfully does not answer.
+fn encode_view(tag: &str, view: Result<VoterView, IntentError>) -> DispatchOutcome {
+    match view {
+        Ok(view) => encode_ok(&WireView::from(&view)),
+        Err(e) => {
+            tracing::warn!(error = %e, tag, "IntentSync view failed");
+            DispatchOutcome::ParseError
+        }
+    }
 }
 
 /// Build the FULL per-shard aux dispatcher: the two ADR-047 intent tags
@@ -511,7 +567,7 @@ pub async fn fetch_consumer_positions(
 }
 
 /// Client half of [`INTENT_SEAL_AND_GATHER_TAG`] (I-V3, adversary F2):
-/// seal the intent store of the voter at `addr` and return its pending set.
+/// seal the intent store of the voter at `addr` and return its view.
 ///
 /// # Errors
 /// Any transport fault, non-`Ok` status (a store that cannot be sealed, a
@@ -520,12 +576,30 @@ pub async fn seal_and_gather(
     addr: &str,
     shard_id: ShardId,
     tls_config: Option<&Arc<rustls::ClientConfig>>,
-) -> Result<Vec<WriteIntent>, IntentError> {
-    let wire: Vec<WireIntent> =
-        rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, tls_config, &())
-            .await
-            .map_err(|e| IntentError::Fjall(format!("seal_and_gather {addr}: {e}")))?;
-    wire.into_iter().map(WireIntent::into_intent).collect()
+) -> Result<VoterView, IntentError> {
+    let wire: WireView = rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, tls_config, &())
+        .await
+        .map_err(|e| IntentError::Fjall(format!("seal_and_gather {addr}: {e}")))?;
+    wire.into_view()
+}
+
+/// Client half of [`INTENT_RESTORED_TAG`]: tell the voter at `addr` that its
+/// loss number `loss` is made good.
+///
+/// # Errors
+/// It did not answer, or could not note it. The next round tells it again.
+pub(crate) async fn tell_restored(
+    addr: &str,
+    shard_id: ShardId,
+    loss: u64,
+) -> Result<(), IntentError> {
+    let call = rpc_call_aux::<_, bool>(addr, shard_id, INTENT_RESTORED_TAG, None, &loss);
+    match tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await {
+        Ok(Ok(true)) => Ok(()),
+        other => Err(IntentError::Fjall(format!(
+            "intent_restored {addr}: {other:?}"
+        ))),
+    }
 }
 
 /// Client half of [`READ_BARRIER_TAG`] (I-V3): ask the shard leader at
@@ -706,54 +780,43 @@ impl TransportIntentGatherer {
 const INTENT_GATHER_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl PeerIntentGatherer for TransportIntentGatherer {
-    async fn gather_pending(&self) -> Result<Vec<(NodeId, Vec<WriteIntent>)>, IntentError> {
+    async fn gather(&self, promise: Option<PerspectiveSeq>) -> Result<Views, IntentError> {
         // Concurrent, each under its own timeout: a peer that hangs is
         // omitted like one that is down, and costs the round one timeout.
-        let answers =
-            futures::future::join_all(self.current_peers().into_iter().map(|peer| async move {
-                // postcard(Vec<WireIntent>) on the wire.
-                let resp = tokio::time::timeout(
-                    INTENT_GATHER_PEER_TIMEOUT,
-                    rpc_call_aux::<_, Vec<WireIntent>>(
-                        &peer.addr,
-                        self.shard_id,
-                        INTENT_GATHER_PENDING_TAG,
-                        self.tls_config.as_ref(),
-                        &(),
-                    ),
-                )
-                .await;
-                (peer, resp)
-            }))
-            .await;
-        let mut out = Vec::with_capacity(answers.len());
-        for (peer, resp) in answers {
-            match resp {
+        let ask = |peer: Peer| async move {
+            let call = rpc_call_aux::<_, WireView>(
+                &peer.addr,
+                self.shard_id,
+                INTENT_GATHER_PENDING_TAG,
+                self.tls_config.as_ref(),
+                &promise,
+            );
+            let answer = tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await;
+            (peer, answer)
+        };
+        let answers = futures::future::join_all(self.current_peers().into_iter().map(ask)).await;
+        let mut views = Views::new();
+        for (peer, answer) in answers {
+            match answer {
+                // A decode fault of a peer that did answer is a protocol
+                // fault, not an absent peer: the round fails.
                 Ok(Ok(wire)) => {
-                    // A decode fault on an otherwise-reachable peer IS an error
-                    // (a protocol/version bug, not an absent peer): surface it
-                    // so the committer logs + retries rather than silently
-                    // dropping a peer that DID answer.
-                    let intents = wire
-                        .into_iter()
-                        .map(WireIntent::into_intent)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    out.push((peer.node_id, intents));
+                    views.insert(peer.node_id, wire.into_view()?);
                 }
                 Ok(Err(e)) => tracing::debug!(
                     node = peer.node_id.0,
                     addr = %peer.addr,
                     error = %e,
-                    "IntentSync gather_pending: peer unreachable, skipping",
+                    "IntentSync gather: peer unreachable, skipping",
                 ),
                 Err(_) => tracing::debug!(
                     node = peer.node_id.0,
                     addr = %peer.addr,
-                    "IntentSync gather_pending: peer timed out, skipping",
+                    "IntentSync gather: peer timed out, skipping",
                 ),
             }
         }
-        Ok(out)
+        Ok(views)
     }
 }
 
@@ -818,6 +881,11 @@ mod tests {
             INTENT_SEAL_AND_GATHER_TAG,
             kiseki_raft::transport_metrics::op::INTENT_SEAL_AND_GATHER,
             "intent_seal_and_gather tag drift — metric label out of sync"
+        );
+        assert_eq!(
+            INTENT_RESTORED_TAG,
+            kiseki_raft::transport_metrics::op::INTENT_RESTORED,
+            "intent_restored tag drift — metric label out of sync"
         );
     }
 
@@ -918,16 +986,13 @@ mod tests {
         store.put(i2.clone()).unwrap();
         let dispatch = build_intent_dispatcher(store);
 
-        let outcome = dispatch(INTENT_GATHER_PENDING_TAG, &[]).await;
+        let ask = postcard::to_stdvec(&None::<PerspectiveSeq>).unwrap();
+        let outcome = dispatch(INTENT_GATHER_PENDING_TAG, &ask).await;
         let DispatchOutcome::Ok(bytes) = outcome else {
             panic!("expected Ok");
         };
-        let wire: Vec<WireIntent> = postcard::from_bytes(&bytes).unwrap();
-        let decoded: Vec<WriteIntent> = wire
-            .into_iter()
-            .map(WireIntent::into_intent)
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let view: WireView = postcard::from_bytes(&bytes).unwrap();
+        let decoded = view.into_view().unwrap().pending;
 
         assert_eq!(decoded.len(), 2);
         // pending() is ascending by seq.
@@ -996,10 +1061,9 @@ mod tests {
     /// cannot be sealed answers `ParseError`, so its voter is not removed.
     #[tokio::test]
     async fn dispatcher_seal_and_gather_ends_the_replicas_acks() {
-        let store: Arc<dyn IntentStore> = Arc::new(crate::intent_seal::SealableIntentStore::new(
-            Arc::new(InMemIntentStore::new()),
-            None,
-        ));
+        let store: Arc<dyn IntentStore> = Arc::new(
+            crate::intent_seal::SealableIntentStore::volatile(Arc::new(InMemIntentStore::new())),
+        );
         let dispatch = build_intent_dispatcher(Arc::clone(&store));
         let put = |i: &WriteIntent| postcard::to_stdvec(&vec![WireIntent::from(i)]).unwrap();
         let held = rich_intent(seq(9, 1, 2), Some([0xb1u8; 16]));
@@ -1011,8 +1075,13 @@ mod tests {
         let DispatchOutcome::Ok(bytes) = dispatch(INTENT_SEAL_AND_GATHER_TAG, &[]).await else {
             panic!("a sealable store must seal");
         };
-        let view: Vec<WireIntent> = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(view.len(), 1, "the seal returns what the replica held");
+        let view: WireView = postcard::from_bytes(&bytes).unwrap();
+        assert!(view.sealed);
+        assert_eq!(
+            view.pending.len(),
+            1,
+            "the seal returns what the replica held"
+        );
 
         let late = rich_intent(seq(9, 2, 2), Some([0xb2u8; 16]));
         let acked = match dispatch(INTENT_PUT_TAG, &put(&late)).await {
@@ -1031,6 +1100,31 @@ mod tests {
             plain_dispatch(INTENT_SEAL_AND_GATHER_TAG, &[]).await,
             DispatchOutcome::ParseError
         ));
+    }
+
+    /// I-L16: a promise asked for over the wire binds the replica's acks, and
+    /// its answer says so.
+    #[tokio::test]
+    async fn dispatcher_gather_makes_the_replica_promise() {
+        let store: Arc<dyn IntentStore> = Arc::new(
+            crate::intent_seal::SealableIntentStore::volatile(Arc::new(InMemIntentStore::new())),
+        );
+        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let floor = Some(seq(9, 1, 2));
+        let ask = postcard::to_stdvec(&floor).unwrap();
+        let DispatchOutcome::Ok(bytes) = dispatch(INTENT_GATHER_PENDING_TAG, &ask).await else {
+            panic!("expected Ok");
+        };
+        let view: WireView = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(view.promise, floor);
+
+        let batch = [seq(9, 1, 2), seq(9, 2, 2)].map(|s| WireIntent::from(&rich_intent(s, None)));
+        let put = postcard::to_stdvec(&batch.to_vec()).unwrap();
+        let DispatchOutcome::Ok(bytes) = dispatch(INTENT_PUT_TAG, &put).await else {
+            panic!("expected Ok");
+        };
+        let held: Vec<bool> = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(held, [false, true]);
     }
 
     /// A malformed `intent_put` payload degrades to `ParseError` (a non-ack)
@@ -1060,6 +1154,7 @@ mod tests {
         let aux_tags = [
             INTENT_GATHER_PENDING_TAG,
             INTENT_PUT_TAG,
+            INTENT_RESTORED_TAG,
             CONSUMER_POSITIONS_TAG,
         ];
         for raft_tag in ["append_entries", "vote", "full_snapshot"] {
@@ -1187,11 +1282,12 @@ mod tests {
         // The intent arms still work through the composed dispatcher...
         let intent = rich_intent(seq(1, 0, 1), None);
         store.put(intent.clone()).unwrap();
-        let DispatchOutcome::Ok(bytes) = dispatch(INTENT_GATHER_PENDING_TAG, &[]).await else {
+        let ask = postcard::to_stdvec(&None::<PerspectiveSeq>).unwrap();
+        let DispatchOutcome::Ok(bytes) = dispatch(INTENT_GATHER_PENDING_TAG, &ask).await else {
             panic!("expected Ok from intent arm");
         };
-        let wire: Vec<WireIntent> = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(wire.len(), 1);
+        let view: WireView = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(view.pending.len(), 1);
         // ...and unknown tags still fall through.
         assert!(matches!(
             dispatch("not_an_aux_tag", &[]).await,

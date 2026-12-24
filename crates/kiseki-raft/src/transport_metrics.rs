@@ -70,6 +70,10 @@ pub mod op {
     /// leader sealing a voter's intent store before removing it. MUST equal
     /// `kiseki_log::intent_sync::INTENT_SEAL_AND_GATHER_TAG`.
     pub const INTENT_SEAL_AND_GATHER: &str = "intent_seal_and_gather";
+    /// ADR-047 R3-3 aux tag `intent_restored`: a leader telling a voter that
+    /// what it lost is in the log. MUST equal
+    /// `kiseki_log::intent_sync::INTENT_RESTORED_TAG`.
+    pub const INTENT_RESTORED: &str = "intent_restored";
     /// Unknown / unrecognized tag.
     pub const UNKNOWN: &str = "unknown";
 }

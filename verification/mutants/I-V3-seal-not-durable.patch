@@ -1,11 +1,13 @@
 diff --git a/crates/kiseki-log/src/intent_seal.rs b/crates/kiseki-log/src/intent_seal.rs
+index 1e719a6b..4fb74ae0 100644
 --- a/crates/kiseki-log/src/intent_seal.rs
 +++ b/crates/kiseki-log/src/intent_seal.rs
-@@ -63,6 +63,7 @@
-         let Some(marker) = &self.marker else {
-             return Ok(());
-         };
-+        if true { let _ = marker; return Ok(()); } // MUTANT: seal not persisted
-         let io = |e: std::io::Error| IntentError::Fjall(format!("intent seal marker: {e}"));
-         let f = std::fs::File::create(marker).map_err(io)?;
-         f.sync_all().map_err(io)?;
+@@ -102,7 +102,7 @@ impl SealableIntentStore {
+     }
+ 
+     fn persist_marker(&self) -> Result<(), IntentError> {
+-        if let Some(marker) = &self.marker {
++        if let Some(marker) = self.marker.as_ref().filter(|_| false) {
+             kiseki_common::durable_file::replace(marker, &[])?;
+         }
+         Ok(())

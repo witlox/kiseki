@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index 191e2144..4914b375 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -106,7 +106,7 @@ pub(crate) fn barred(
+     let mut seqs: Vec<PerspectiveSeq> = of_voters.map(|(_, seq)| *seq).collect();
+     seqs.sort_unstable_by(|a, b| b.cmp(a));
+     let quorum = min_acks.max(voters.len() / 2 + 1);
+-    seqs.get(voters.len().saturating_sub(quorum)).copied()
++    seqs.get(voters.len().saturating_sub(quorum) * 0).copied()
+ }
+ 
+ /// One gather, and what the leader knew when it began.

@@ -169,6 +169,14 @@ impl LogOps for InstrumentedLogOps {
         self.inner.put_intent_and_fan(shard_id, intent).await
     }
 
+    async fn await_intent_room(&self, shard_id: ShardId) {
+        self.inner.await_intent_room(shard_id).await;
+    }
+
+    fn settled_ms(&self) -> u64 {
+        self.inner.settled_ms()
+    }
+
     #[tracing::instrument(level = "debug", skip(self, req), fields(shard_id = %req.shard_id.0, from = req.from.0, to = req.to.0))]
     async fn read_deltas(&self, req: ReadDeltasRequest) -> Result<Vec<Delta>, LogError> {
         let shard = req.shard_id.0.to_string();

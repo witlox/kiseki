@@ -13,7 +13,7 @@
 //! these tests populate a peer's store and drive node A's
 //! `TransportIntentGatherer` across the wire, asserting:
 //!
-//! - **round-trip fidelity** — `gather_pending` returns the peer's intents
+//! - **round-trip fidelity** — `gather` returns the peer's intents
 //!   keyed by the peer's `NodeId`, and each decoded `WriteIntent.append`
 //!   equals the original through the proto round-trip (chunk_refs / payload /
 //!   operation / new_chunks), with perspective_seq + idempotency_key intact.
@@ -195,7 +195,7 @@ fn answers_as_us(node_id: u64, addr: &str) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if rt
-            .block_on(gatherer.gather_pending())
+            .block_on(gatherer.gather(None))
             .is_ok_and(|p| p.len() == 1)
         {
             return true;
@@ -205,11 +205,11 @@ fn answers_as_us(node_id: u64, addr: &str) -> bool {
     false
 }
 
-/// gather_pending round-trip: node B holds rich intents; node A's gatherer
+/// Gather round-trip: node B holds rich intents; node A's gatherer
 /// (pointed at B over the wire) returns them keyed by B's NodeId, and each
 /// decoded append equals the original through the proto round-trip.
 #[test]
-fn gather_pending_preserves_appends_over_the_wire() {
+fn a_gather_preserves_appends_over_the_wire() {
     // Node A only needs its listener up to host the shard locally; the gatherer
     // is constructed directly with B as the peer.
     let (_node_a, _addr_a) = spawn_node(1);
@@ -228,11 +228,10 @@ fn gather_pending_preserves_appends_over_the_wire() {
     let gatherer = TransportIntentGatherer::new(test_shard(), vec![(NodeId(2), addr_b)], None);
 
     let rt = make_runtime();
-    let result = rt.block_on(gatherer.gather_pending()).unwrap();
+    let result = rt.block_on(gatherer.gather(None)).unwrap();
 
     assert_eq!(result.len(), 1, "one reachable peer");
-    let (node, intents) = &result[0];
-    assert_eq!(*node, NodeId(2), "keyed by B's NodeId");
+    let intents = &result[&NodeId(2)].pending;
     assert_eq!(intents.len(), 3, "all three intents");
 
     // pending() is ascending by seq; assert each append survived exactly.
@@ -256,8 +255,10 @@ fn an_unsealed_intent_is_not_gathered() {
     b_store.put(unsealed).unwrap();
 
     let gatherer = TransportIntentGatherer::new(test_shard(), vec![(NodeId(2), addr_b)], None);
-    let gathered = make_runtime().block_on(gatherer.gather_pending());
-    let taken = gathered.map_or(0, |peers| peers.iter().map(|(_, i)| i.len()).sum::<usize>());
+    let gathered = make_runtime().block_on(gatherer.gather(None));
+    let taken = gathered.map_or(0, |peers| {
+        peers.values().map(|v| v.pending.len()).sum::<usize>()
+    });
     assert_eq!(taken, 0);
 }
 
@@ -282,14 +283,13 @@ fn unreachable_peer_is_skipped() {
     );
     let rt = make_runtime();
 
-    let pending = rt.block_on(gatherer.gather_pending()).unwrap();
+    let pending = rt.block_on(gatherer.gather(None)).unwrap();
     assert_eq!(
         pending.len(),
         1,
-        "only the reachable peer in gather_pending; dead peer omitted"
+        "only the reachable peer answers; dead peer omitted"
     );
-    assert_eq!(pending[0].0, NodeId(2));
-    assert_eq!(pending[0].1.len(), 1, "B's one intent");
+    assert_eq!(pending[&NodeId(2)].pending.len(), 1, "B's one intent");
 }
 
 /// Two reachable peers B and C → one entry each, correctly keyed by NodeId.
@@ -317,12 +317,12 @@ fn two_peers_keyed_distinctly() {
     assert_eq!(gatherer.peer_count(), 2);
 
     let rt = make_runtime();
-    let pending = rt.block_on(gatherer.gather_pending()).unwrap();
+    let pending = rt.block_on(gatherer.gather(None)).unwrap();
     assert_eq!(pending.len(), 2, "one entry per distinct peer");
 
     let by_node: BTreeMap<u64, usize> = pending
         .iter()
-        .map(|(n, intents)| (n.0, intents.len()))
+        .map(|(n, view)| (n.0, view.pending.len()))
         .collect();
     assert_eq!(by_node.get(&2), Some(&1), "B keyed with its 1 intent");
     assert_eq!(by_node.get(&3), Some(&2), "C keyed with its 2 intents");

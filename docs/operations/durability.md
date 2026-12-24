@@ -244,6 +244,22 @@ within the flush window — the documented I-L5 whole-cluster
 correlated-loss case. Any single-node power loss is recovered from
 the surviving intent replicas (intent-recovery on election).
 
+**A node that comes back from a power loss** may lack intents it had
+acknowledged. It knows this from the machine's boot id, and does not
+vouch for the shard's writes until the leader has had an answer from
+every voter and the log has everything they held (a few seconds, no
+action needed). While it is in that state **and** another voter is
+away, a 3-voter shard keeps taking writes, but reads that must see the
+latest write (NFS, FUSE, an S3 request with `x-kiseki-perspective`)
+and deletes are refused. Bring back the missing voter. If that takes long, the leader logs `the settled floor does not move`,
+and at 2 million writes in that state the shard refuses new S3 and
+native writes. A node that is stopped with SIGTERM before a reboot is
+not in this state.
+
+**After restoring a node's data directory from a backup,** delete the
+file `starts` in it before the first start. It counts the node's
+starts, so that a node never orders two writes at the same position.
+
 **Verification:** the discriminating test is a simultaneous hard
 kill of `min_acks` nodes' power (not a single-node kill — `min_acks`
 replication already covers that regardless of this knob).

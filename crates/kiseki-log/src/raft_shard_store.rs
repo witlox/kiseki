@@ -8,9 +8,10 @@
 //! Phase I2: multi-node Raft consensus with in-memory Raft log
 //! (`MemLogStore`). Durability via Raft replication to majority.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,14 +19,18 @@ use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 
 use crate::delta::Delta;
 use crate::error::LogError;
-use crate::intent::{FjallIntentStore, InMemIntentStore, IntentStore, WriteIntent};
+use crate::intent::{
+    FjallIntentStore, InMemIntentStore, IntentError, IntentStore, PerspectiveSeq, WriteIntent,
+};
 use crate::intent_sync::{
     build_shard_aux_dispatcher, fetch_consumer_positions, TransportIntentGatherer,
 };
 use crate::member_watch::{Answer, MemberWatch, Round, Voters};
+use crate::raft::openraft_store::SettledHere;
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::raft::OpenRaftLogStore;
 use crate::raft_intent_sink::RaftLogIncorporationSink;
+use crate::round::{barred, next_floor, Gathered, Settling, Views, LAG_MS};
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
 use crate::shard_committer::{PeerIntentGatherer, ShardCommitter};
 use crate::traits::{
@@ -181,6 +186,17 @@ pub struct RaftShardStore {
     /// #342 / ADR-035 §2: nodes being drained, from the control plane.
     /// Never added as learners; the drain driver moves their voter slots.
     draining: SharedDraining,
+    /// The time the settled floors of this node's shards have reached
+    /// ([`LogOps::settled_ms`]).
+    settled_ms: Arc<AtomicU64>,
+}
+
+/// `KISEKI_INTENT_FLUSH_INTERVAL_MS`; `0` syncs every write.
+fn intent_flush_interval_ms() -> u64 {
+    std::env::var("KISEKI_INTENT_FLUSH_INTERVAL_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_INTENT_FLUSH_INTERVAL_MS)
 }
 
 /// The node-local copy of the control plane's draining set (#342).
@@ -206,8 +222,38 @@ struct ShardAckPath {
     coalescer: crate::intent_fan_coalescer::IntentFanCoalescer,
     /// Acked-but-unincorporated backlog, written by this shard's committer
     /// drain tick and read by the ack gate. Shared with the drain.
-    backlog: Arc<std::sync::atomic::AtomicU64>,
+    backlog: Arc<AtomicU64>,
+    floor: Arc<FloorSignals>,
 }
+
+/// What a shard's supervisor tells the ack path about ADR-047 R3-2.
+#[derive(Default)]
+struct FloorSignals {
+    /// The shard's `min_acks`, once it is applied here. 0 before, and nothing
+    /// is acknowledged then.
+    min_acks: AtomicUsize,
+    /// How many sequences the log holds above the floor.
+    above: AtomicU64,
+}
+
+/// A drain leaves a shard at least this many voters.
+pub const DRAINED_VOTERS: usize = 3;
+
+/// The `min_acks` of a new shard with `voters` voters, for good. A majority of
+/// more than [`DRAINED_VOTERS`] could be out of reach after a drain.
+fn shard_min_acks(configured: usize, voters: usize) -> usize {
+    configured.max(voters.min(DRAINED_VOTERS) / 2 + 1)
+}
+
+/// Sequences above the floor at which the leader alarms: the floor does not
+/// move, because too few voters that lost nothing answer.
+const ABOVE_ALARM: usize = 500_000;
+
+/// Sequences above the floor at which no intent is taken any more.
+const ABOVE_MAX: u64 = 2_000_000;
+
+/// How long an intent waits for a new shard to have its `min_acks`.
+const MIN_ACKS_WAIT: Duration = Duration::from_secs(5);
 
 type IntentFanCoalescerMap = Mutex<HashMap<ShardId, ShardAckPath>>;
 
@@ -266,6 +312,7 @@ impl RaftShardStore {
             read_recovery: Arc::new(Mutex::new(HashMap::new())),
             durable_intent_shards: Mutex::new(HashSet::new()),
             intent_backlog_limit: crate::committer_pipeline::intent_backlog_limit_from_env(),
+            settled_ms: Arc::default(),
             min_acks,
             committers: Mutex::new(HashMap::new()),
             node_id,
@@ -744,48 +791,46 @@ impl RaftShardStore {
             .precheck_append(&intent.append.delta.hashed_key)
             .await?;
 
-        // #261 ACK BACKPRESSURE. Park here, BEFORE the write is accepted,
-        // while this shard's acked-but-unincorporated backlog is over the
-        // limit. `committer_pipeline`'s header states the gap this closes:
-        // "the ack path has no backpressure — PUT op/s can numerically
-        // exceed the committer's ceiling, which is unbounded acked-but-
-        // unincorporated backlog, not honest throughput."
-        //
-        // Placed AFTER the durability guard and BEFORE submission on
-        // purpose. Gating a write that is about to be refused would add
-        // latency to a refusal, and gating after submission would throttle
-        // something already accepted — the point is to not promise
-        // visibility the committer cannot deliver.
-        //
-        // It waits; it never fails. See ACK_BACKPRESSURE_MAX_WAIT.
-        // W12 (2026-06-02): route through the per-shard intent-fan
-        // coalescer. The coalescer owns the local `put_batch` + the fan,
-        // amortising both across up to `KISEKI_INTENT_FAN_BATCH_MAX`
-        // concurrent submissions. The submitter just sends + awaits a
-        // oneshot.
-        //
-        // ONE acquisition yields the coalescer AND the #261 backlog signal
-        // (see `ShardAckPath`) — the gate below adds no lock traffic.
-        let ack_path = {
-            self.intent_fan_coalescers
-                .lock()
-                .lock_or_die("raft_shard_store.intent_fan_coalescers")
-                .get(&shard_id)
-                .cloned()
+        // W12: the per-shard coalescer owns the local `put_batch` and the
+        // fan, both shared by the PUTs of one batch.
+        let ack_path = self.ack_path(shard_id)?;
+        if ack_path.floor.above.load(Ordering::Acquire) >= ABOVE_MAX {
+            tracing::error!(shard_id = %shard_id.0, "intent refused: the settled floor does not move");
+            return Err(LogError::Unavailable);
         }
-        .ok_or(LogError::ShardNotFound(shard_id))?;
+        let began = std::time::Instant::now();
+        while ack_path.floor.min_acks.load(Ordering::Acquire) == 0 {
+            if began.elapsed() >= MIN_ACKS_WAIT {
+                return Err(LogError::Unavailable);
+            }
+            tokio::time::sleep(COMMITTER_INTERVAL).await;
+        }
+        ack_path.coalescer.submit(intent).await
+    }
 
-        // #261 ACK BACKPRESSURE: park while this shard's acked-but-
-        // unincorporated backlog is over the limit, BEFORE submitting.
-        // `committer_pipeline`'s header states the gap this closes: "the ack
-        // path has no backpressure — PUT op/s can numerically exceed the
-        // committer's ceiling, which is unbounded acked-but-unincorporated
-        // backlog, not honest throughput."
-        //
-        // After the durability guard (gating a write about to be refused
-        // would only slow the refusal) and before submission (gating after
-        // would throttle something already accepted). It waits; it never
-        // fails — see ACK_BACKPRESSURE_MAX_WAIT.
+    /// ONE acquisition yields the coalescer and the signals of the shard's
+    /// supervisor (see [`ShardAckPath`]).
+    fn ack_path(&self, shard_id: ShardId) -> Result<ShardAckPath, LogError> {
+        self.intent_fan_coalescers
+            .lock()
+            .lock_or_die("raft_shard_store.intent_fan_coalescers")
+            .get(&shard_id)
+            .cloned()
+            .ok_or(LogError::ShardNotFound(shard_id))
+    }
+
+    /// #261 ACK BACKPRESSURE: wait while this shard's acknowledged but not
+    /// incorporated backlog is over the limit. Without it PUTs can outrun the
+    /// committer without bound. It waits and never fails, see
+    /// `ACK_BACKPRESSURE_MAX_WAIT`.
+    ///
+    /// The caller waits *before* it gives the write its sequence (ADR-047
+    /// R3-4): one that waited under its sequence could find the floor above
+    /// it.
+    async fn await_backlog(&self, shard_id: ShardId) {
+        let Ok(ack_path) = self.ack_path(shard_id) else {
+            return;
+        };
         crate::committer_pipeline::await_backlog_headroom(
             &ack_path.backlog,
             self.intent_backlog_limit,
@@ -793,8 +838,20 @@ impl RaftShardStore {
             crate::committer_pipeline::ACK_BACKPRESSURE_MAX_WAIT,
         )
         .await;
+    }
 
-        ack_path.coalescer.submit(intent).await
+    /// ADR-047 R3-3: acknowledge no intent any more, and note for each shard
+    /// that everything acknowledged is on disk, so that a reboot of the
+    /// machine is not taken for a loss. The committers go on: this node leads
+    /// its shards until the process ends, and the other voters still
+    /// acknowledge writes.
+    pub fn stop_acks(&self) {
+        let stores = self.intent_stores.lock();
+        for (shard_id, store) in stores.lock_or_die("raft_shard_store.intent_stores").iter() {
+            if let Err(e) = store.stop() {
+                tracing::warn!(shard_id = %shard_id.0, error = %e, "intent store not stopped cleanly");
+            }
+        }
     }
 
     /// Stop every spawned per-shard committer task cleanly: signal shutdown on
@@ -809,14 +866,17 @@ impl RaftShardStore {
                 .lock_or_die("raft_shard_store.committers");
             guard.drain().collect()
         };
-        for (shard_id, handle) in handles {
+        for (_, handle) in &handles {
             // Best-effort: a closed channel (receiver already gone) just means
             // the loop already exited.
             let _ = handle.shutdown.send(true);
+        }
+        for (shard_id, handle) in handles {
             if handle.join.join().is_err() {
                 tracing::warn!(shard_id = %shard_id.0, "shard committer thread panicked on shutdown");
             }
         }
+        self.stop_acks();
     }
 
     /// Stop and join a single shard's committer supervisor, removing it from the
@@ -1030,58 +1090,75 @@ impl RaftShardStore {
         // the shard is intentionally non-durable; the supervisor below
         // simply does not spawn and `put_intent_and_fan` refuses with
         // `LogError::Unavailable`.
-        let (intent_store, intent_store_durable): (Arc<dyn IntentStore>, bool) =
-            match &self.data_dir {
-                Some(dir) => {
-                    // ADR-049 phase 5a continued: prefer the
-                    // pointer-resolved intent-store base when set
-                    // via `with_intent_store_base` — that's the
-                    // fast-tier mount the resolver picked. Falls
-                    // back to `data_dir`-relative when no override
-                    // exists (first boot / dev / CI).
-                    let base = self.intent_store_base.as_ref().unwrap_or(dir);
-                    let path = base.join(shard_id.0.to_string()).join("intents");
-                    if let Some(parent) = path.parent() {
-                        // Ensure the parent exists; the resolved
-                        // mount may not have the kiseki/intent-store
-                        // subdir created yet on first boot at that
-                        // mount.
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let store = Arc::new(FjallIntentStore::open(&path).unwrap_or_else(|e| {
-                        panic!(
-                            "durable IntentStore open failed for shard {} at {}: {} \
+        let (intent_store, intent_store_durable): (Arc<dyn IntentStore>, bool) = match &self
+            .data_dir
+        {
+            Some(dir) => {
+                // ADR-049 phase 5a continued: prefer the
+                // pointer-resolved intent-store base when set
+                // via `with_intent_store_base` — that's the
+                // fast-tier mount the resolver picked. Falls
+                // back to `data_dir`-relative when no override
+                // exists (first boot / dev / CI).
+                let base = self.intent_store_base.as_ref().unwrap_or(dir);
+                let path = base.join(shard_id.0.to_string()).join("intents");
+                if let Some(parent) = path.parent() {
+                    // Ensure the parent exists; the resolved
+                    // mount may not have the kiseki/intent-store
+                    // subdir created yet on first boot at that
+                    // mount.
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let intents = Arc::new(FjallIntentStore::open(&path).unwrap_or_else(|e| {
+                    panic!(
+                        "durable IntentStore open failed for shard {} at {}: {} \
                              (ADR-047 F-P5b-rpc-1: cannot host a shard whose intent \
                               store is non-durable — decoupled-ack is the write path)",
-                            shard_id.0,
-                            path.display(),
-                            e,
-                        )
-                    }));
-                    // Group commit is THE default (#212, ADR-047 rev-2 O4 /
-                    // I-L5): the ack durability point is page-cache on
-                    // `min_acks` replicas; the periodic flusher bounds the
-                    // power-loss window. `KISEKI_INTENT_FLUSH_INTERVAL_MS=0`
-                    // opts back into strict per-write fsync.
-                    self.spawn_intent_flusher(&store);
-                    // I-V3 (adversary F2): sealable before this voter's
-                    // removal; the seal marker sits beside the store.
-                    let marker = path.with_extension("sealed");
-                    let store: Arc<dyn IntentStore> = Arc::new(
-                        crate::intent_seal::SealableIntentStore::new(store, Some(marker)),
-                    );
-                    (store, true)
+                        shard_id.0,
+                        path.display(),
+                        e,
+                    )
+                }));
+                let synced_puts = intent_flush_interval_ms() == 0;
+                intents.set_sync_per_write(synced_puts);
+                let new_log = {
+                    let (rt, log) = (self.rt.handle().clone(), Arc::clone(&store));
+                    std::thread::spawn(move || rt.block_on(log.is_new())).join()
+                };
+                let opening = crate::voter::Opening {
+                    boot: crate::voter::boot_id(),
+                    new_log: matches!(new_log, Ok(Ok(true))),
+                    synced_puts,
+                };
+                let intents: Arc<dyn IntentStore> = Arc::new(
+                    crate::intent_seal::SealableIntentStore::open(
+                        intents,
+                        &path,
+                        opening,
+                        Arc::clone(&self.settled_ms),
+                    )
+                    .unwrap_or_else(|e| panic!("intent voter record of shard {}: {e}", shard_id.0)),
+                );
+                if let Some(loss) = intents.loss() {
+                    tracing::warn!(shard_id = %shard_id.0, loss, "this voter may have lost intents; it does not vouch for them until the others have answered");
                 }
-                // `data_dir = None` (in-memory test cluster) is volatile, so it is
-                // NOT durable for decoupled-ack purposes.
-                None => (
-                    Arc::new(crate::intent_seal::SealableIntentStore::new(
-                        Arc::new(InMemIntentStore::new()),
-                        None,
-                    )) as Arc<dyn IntentStore>,
-                    false,
-                ),
-            };
+                // Group commit is THE default (#212, ADR-047 rev-2 O4 /
+                // I-L5): the ack durability point is page-cache on
+                // `min_acks` replicas; the periodic flusher bounds the
+                // power-loss window. `KISEKI_INTENT_FLUSH_INTERVAL_MS=0`
+                // opts back into strict per-write fsync.
+                self.spawn_intent_flusher(&intents);
+                (intents, true)
+            }
+            // `data_dir = None` (in-memory test cluster) is volatile, so it is
+            // NOT durable for decoupled-ack purposes.
+            None => (
+                Arc::new(crate::intent_seal::SealableIntentStore::volatile(Arc::new(
+                    InMemIntentStore::new(),
+                ))) as Arc<dyn IntentStore>,
+                false,
+            ),
+        };
         self.intent_stores
             .lock()
             .lock_or_die("raft_shard_store.intent_stores")
@@ -1110,16 +1187,17 @@ impl RaftShardStore {
         // The supervisor runs on EVERY node hosting the shard: it drains the
         // log only while this node is the Raft leader (running recover() once
         // on becoming leader), and self-prunes the local intent store on every
-        // node (leader or follower) keyed on the SM's recent_incorporated
-        // snapshot (PART 8 §T) — removing exactly the intents this replica
+        // node (leader or follower) keyed on what its SM has settled
+        // (ADR-047 R3-5) — removing exactly the intents this replica
         // has already applied.
         if intent_store_durable {
-            let backlog = self.spawn_supervisor(shard_id, &store, Arc::clone(&intent_store));
+            let (backlog, floor) =
+                self.spawn_supervisor(shard_id, &store, Arc::clone(&intent_store));
             // W12 (2026-06-02): producer-side intent-fan coalescer. Same
             // F-P5b-rpc-1 gate as the supervisor — only durable intent
             // stores get batching (a non-durable store refuses
             // `put_intent_and_fan` outright in the public API).
-            self.spawn_intent_fan_coalescer(shard_id, &store, intent_store, backlog);
+            self.spawn_intent_fan_coalescer(shard_id, &store, intent_store, backlog, floor);
         }
     }
 
@@ -1135,18 +1213,14 @@ impl RaftShardStore {
     /// requirements (the I-L5 escape hatch). POSIX `fsync(2)` stays
     /// exact either way: the gateway's `fsync_pending` hook chain calls
     /// [`RaftShardStore::flush_intent_stores`].
-    fn spawn_intent_flusher(&self, store: &Arc<FjallIntentStore>) {
-        let ms = std::env::var("KISEKI_INTENT_FLUSH_INTERVAL_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_INTENT_FLUSH_INTERVAL_MS);
+    fn spawn_intent_flusher(&self, store: &Arc<dyn IntentStore>) {
+        let ms = intent_flush_interval_ms();
         if ms == 0 {
             tracing::info!(
                 "intent store: strict per-write fsync (KISEKI_INTENT_FLUSH_INTERVAL_MS=0)"
             );
             return;
         }
-        store.set_sync_per_write(false);
         tracing::info!(
             interval_ms = ms,
             "intent store: group commit (page-cache per write + periodic fsync, #212)"
@@ -1212,41 +1286,35 @@ impl RaftShardStore {
         shard_id: ShardId,
         store: &Arc<OpenRaftLogStore>,
         intent_store: Arc<dyn IntentStore>,
-        backlog: Arc<std::sync::atomic::AtomicU64>,
+        backlog: Arc<AtomicU64>,
+        floor: Arc<FloorSignals>,
     ) {
         let resolver_store = Arc::clone(store);
         let resolver_peers = self.peers.clone();
         let local = self.node_id;
-        let resolver: crate::intent_fan_coalescer::PeerLeaderResolver = Arc::new(move || {
-            let peers: Vec<(NodeId, String)> = resolver_store
-                .voter_ids()
-                .into_iter()
-                .filter(|id| *id != local)
-                .filter_map(|id| {
-                    resolver_peers
-                        .get(&id)
-                        .map(|addr| (NodeId(id), addr.clone()))
-                })
-                .collect();
-            let leader_id = resolver_store.current_leader_id();
-            (peers, leader_id)
-        });
-        let voter_store = Arc::clone(store);
-        let local_is_voter: crate::intent_fan_coalescer::LocalVoterFn = Arc::new(move || {
-            // Before membership is initialized there are no voters yet;
-            // keep the pre-D28g reading (local counts) rather than refuse.
-            let voters = voter_store.voter_ids();
-            voters.is_empty() || voters.contains(&local)
+        let resolver: crate::intent_fan_coalescer::QuorumResolver = Arc::new(move || {
+            let (store, peers) = (Arc::clone(&resolver_store), resolver_peers.clone());
+            Box::pin(async move {
+                let terms = store.terms().await;
+                let others = terms.voters.ids.iter().filter(|id| **id != local);
+                crate::intent_fan_coalescer::Quorum {
+                    voters: terms.voters.ids.len(),
+                    local_is_voter: terms.voters.ids.contains(&local),
+                    peers: others
+                        .filter_map(|id| Some((NodeId(*id), peers.get(id)?.clone())))
+                        .collect(),
+                    leader: store.current_leader_id(),
+                    min_acks: terms.min_acks,
+                    floor: terms.floor,
+                }
+            })
         });
         let coalescer = crate::intent_fan_coalescer::spawn(
             self.rt.handle(),
             crate::intent_fan_coalescer::CoalescerConfig {
                 shard_id,
-                local_node: NodeId(self.node_id),
                 store: intent_store,
                 resolver,
-                local_is_voter: Some(local_is_voter),
-                min_acks: self.min_acks,
                 cap_max: crate::intent_fan_coalescer::batch_max_from_env(),
                 cap_timeout: crate::intent_fan_coalescer::batch_timeout_from_env(),
                 peer_rpc_timeout: INTENT_FAN_PEER_TIMEOUT,
@@ -1256,7 +1324,14 @@ impl RaftShardStore {
         self.intent_fan_coalescers
             .lock()
             .lock_or_die("raft_shard_store.intent_fan_coalescers")
-            .insert(shard_id, ShardAckPath { coalescer, backlog });
+            .insert(
+                shard_id,
+                ShardAckPath {
+                    coalescer,
+                    backlog,
+                    floor,
+                },
+            );
     }
 
     /// Spawn the per-shard committer **supervisor** (ADR-047 `LeaderSink`, MF-2 +
@@ -1283,8 +1358,8 @@ impl RaftShardStore {
     /// - **On losing leadership**: stop draining (idle). A deposed leader's
     ///   `client_write` is fenced by openraft anyway; we simply stop trying.
     /// - **On every node, every tick (MF-5 follower self-prune)**: prune the
-    ///   local intent store keyed on the SM's `recent_incorporated` snapshot
-    ///   (PART 8 §T) — exactly the seqs this replica has applied. Once a seq is
+    ///   local intent store keyed on what its SM has settled
+    ///   (ADR-047 R3-5) — exactly the seqs this replica has applied. Once a seq is
     ///   incorporated and replicated to this node, its intent copy is redundant
     ///   — pruning is safe everywhere and bounds follower-store growth under
     ///   sustained load.
@@ -1297,11 +1372,11 @@ impl RaftShardStore {
         shard_id: ShardId,
         store: &Arc<OpenRaftLogStore>,
         intent_store: Arc<dyn IntentStore>,
-    ) -> Arc<std::sync::atomic::AtomicU64> {
+    ) -> (Arc<AtomicU64>, Arc<FloorSignals>) {
         // D28g: the shard's voters, not every node (a learner holds no
         // intents the recovery gather counts).
         let cluster_size = self.voter_peers(shard_id).len().max(1);
-        let min_acks = self.min_acks;
+        let min_acks = shard_min_acks(self.min_acks, cluster_size);
         // The supervisor spawns at create_shard time — BEFORE membership is
         // initialized — so a static peer snapshot would be empty forever. Build
         // a LIVE-resolving gatherer: each gather re-reads the shard's voter set
@@ -1322,18 +1397,22 @@ impl RaftShardStore {
                 .collect()
         });
         let gatherer = TransportIntentGatherer::with_resolver(shard_id, resolver, None);
-        // I-V3 review: the recovery threshold follows the live voter set too
-        // (RF+1 while a drain promotes a learner), never below the placed count.
-        let live_store = Arc::clone(store);
-        let live_voters: crate::shard_committer::LiveClusterSize =
-            Arc::new(move || live_store.voter_ids().len());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         // #261: the cell this shard's drain publishes its backlog into.
         // Created HERE, before the supervisor thread is spawned, because
         // inside that `move` closure `self` is gone. Returned to the caller,
         // which hands it to the coalescer registration so the ack gate and
         // the drain share one cell.
-        let backlog_signal = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let backlog_signal = Arc::new(AtomicU64::new(0));
+        let signals = Arc::new(FloorSignals::default());
+        let rounds = FloorRounds {
+            local: NodeId(self.node_id),
+            peers: self.peers.clone(),
+            new_min_acks: min_acks,
+            signals: Arc::clone(&signals),
+            settled_ms: Arc::clone(&self.settled_ms),
+            ..FloorRounds::default()
+        };
         // The drain thread takes one handle; the other is returned to the
         // caller for the ack gate. Same cell, two owners — that sharing IS
         // the mechanism.
@@ -1380,13 +1459,7 @@ impl RaftShardStore {
                         },
                         raft_handle.clone(),
                     );
-                    let committer = ShardCommitter::new(
-                        Arc::clone(&intent_store),
-                        sink,
-                        cluster_size,
-                        min_acks,
-                    )
-                    .with_live_cluster_size(live_voters);
+                    let committer = ShardCommitter::new(Arc::clone(&intent_store), sink);
                     // GH #230 — the pipelined drain (depth >= 1). `None`
                     // keeps the legacy serial `drain_local` path.
                     let pipelined = (pipeline_depth >= 1).then(|| {
@@ -1407,6 +1480,7 @@ impl RaftShardStore {
                         prune_store,
                         watermark,
                         read_recovery,
+                        rounds,
                         COMMITTER_INTERVAL,
                         shutdown_rx,
                     )
@@ -1425,13 +1499,25 @@ impl RaftShardStore {
                 },
             );
         tracing::info!(shard_id = %shard_id.0, cluster_size, min_acks, "LeaderSink committer supervisor spawned (ADR-047)");
-        backlog_signal
+        (backlog_signal, signals)
     }
 
     /// #342: `shard_id`'s membership view, if hosted here.
     #[must_use]
     pub fn membership_view(&self, shard_id: ShardId) -> Option<crate::raft::MembershipView> {
         self.get_shard(shard_id).ok().map(|s| s.membership_view())
+    }
+
+    /// How many copies an acknowledged write of `shard_id` has: `None` as long
+    /// as that is not known here, 0 for a shard that takes no intents. With
+    /// fewer voters than this the shard takes no writes.
+    #[must_use]
+    pub fn shard_min_acks(&self, shard_id: ShardId) -> Option<usize> {
+        let Ok(ack_path) = self.ack_path(shard_id) else {
+            return Some(0);
+        };
+        let min_acks = ack_path.floor.min_acks.load(Ordering::Acquire);
+        (min_acks > 0).then_some(min_acks)
     }
 
     /// Nothing up to `upto`, as [`Self::payloads_owed`] gave it, is missing.
@@ -1558,14 +1644,6 @@ impl RaftShardStore {
     /// [`LogError`] when the shard is unknown or the change is refused.
     pub async fn promote_learner(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
         self.get_shard(shard_id)?.promote_learner(node).await
-    }
-
-    /// #342: remove `node` from `shard_id` entirely (leader only).
-    ///
-    /// # Errors
-    /// [`LogError`] when the shard is unknown or the change is refused.
-    pub async fn remove_member(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
-        self.get_shard(shard_id)?.remove_member(node).await
     }
 
     /// I-V3 (adversary F2): remove `node` from `shard_id` (leader only),
@@ -1903,8 +1981,7 @@ const WATERMARK_GATHER_PEER_TIMEOUT: Duration = Duration::from_secs(3);
 const WATERMARK_SKIP_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// I-L2 (ADR-047 Finding D) — default time between the leader's intent
-/// pulls. Well inside the 60 s dedup window, past which recovery takes a
-/// gathered intent for ancient and drops it.
+/// pulls, and so between two moves of the settled floor (R3-2).
 const INTENT_PULL_DEFAULT_INTERVAL_MS: u64 = 5_000;
 
 /// `KISEKI_INTENT_PULL_INTERVAL_MS`, else the default. A duration, not a
@@ -2333,7 +2410,7 @@ struct ReadRecovery {
     /// their removal, by node id. Every recovery round adds them to its
     /// gather (a sealed voter's set only shrinks, by incorporation) until
     /// the removal is made, so a failed round cannot lose one.
-    sealed_views: Mutex<HashMap<NodeId, Vec<WriteIntent>>>,
+    sealed_views: Mutex<Views>,
 }
 
 /// I-V3 (adversary F2): add to a recovery gather the view of every voter
@@ -2344,78 +2421,217 @@ struct ReadRecovery {
 /// Only a node that is still a voter counts (adversary F-A): a parked entry
 /// can outlive its node's removal, and a non-voter's view counted toward
 /// the threshold would let a round miss an intent acked on the voters.
-fn add_sealed_views(
-    peers: &mut Vec<(NodeId, Vec<WriteIntent>)>,
-    sealed: &HashMap<NodeId, Vec<WriteIntent>>,
-    voters: &[u64],
-) {
+fn add_sealed_views(views: &mut Views, sealed: &Views, voters: &BTreeSet<u64>) {
     for (node, view) in sealed {
-        if voters.contains(&node.0) && !peers.iter().any(|(n, _)| n == node) {
-            peers.push((*node, view.clone()));
+        if voters.contains(&node.0) {
+            views.entry(*node).or_insert_with(|| view.clone());
         }
     }
 }
 
-/// What a [`PeerIntentGatherer`] answers.
-type PeerViews = Result<Vec<(NodeId, Vec<WriteIntent>)>, crate::intent::IntentError>;
-
-/// The views a recovery round restores from, and whether an intent was
-/// dropped as ancient.
-///
-/// PART 8 §6 — recovery dedup. Drops a gathered intent whose seq is in the
-/// SM's recent set (already incorporated on this node), or that predates
-/// every entry of that set once the window has evicted. Reads the set after
-/// the gather, so it reflects the applied log.
-async fn recovery_views(
-    shard_id: ShardId,
-    mut peers: Vec<(NodeId, Vec<WriteIntent>)>,
+/// Ask every voter for its view, this node included, and wait for those that
+/// answer. `begin` has what the leader knows before.
+async fn gather_views<G: PeerIntentGatherer>(
+    gatherer: &G,
+    local: NodeId,
+    intents: &dyn IntentStore,
     read_recovery: &ReadRecovery,
-    store: &OpenRaftLogStore,
-) -> (Vec<(NodeId, Vec<WriteIntent>)>, bool) {
+    mut begin: Gathered,
+) -> Result<Gathered, IntentError> {
+    let (own, peers) = tokio::join!(intents.view(begin.asked), gatherer.gather(begin.asked));
+    begin.views = peers?;
+    match own {
+        Ok(own) => drop(begin.views.insert(local, own)),
+        // As a voter that did not answer.
+        Err(e) => tracing::warn!(error = %e, "this node's own intents left out of a round"),
+    }
     // I-V3 (adversary F2): a voter sealed for removal counts with the view
     // it gave at its seal.
-    add_sealed_views(
-        &mut peers,
-        &read_recovery
-            .sealed_views
-            .lock()
-            .lock_or_die("raft_shard_store.sealed_views"),
-        &store.voter_ids(),
-    );
-    let recent = store.recent_incorporated_snapshot().await;
-    let cutoff = store.ancient_cutoff_log_index().await;
-    // A gathered intent carries no log index to compare with the cutoff, so
-    // "ancient" is a heuristic for Finding Q's partition-recovery case: the
-    // window has evicted, and the seq predates all of it.
-    let oldest_recent = (cutoff > 0)
-        .then(|| recent.iter().map(|h| h.physical_ms).min())
-        .flatten();
-    // An intent it drops may be an acked write never incorporated (an orphan
-    // older than the window), hence the alarm and the returned flag.
-    let mut ancient = std::collections::BTreeSet::new();
-    for (_, set) in &mut peers {
-        set.retain(|intent| {
-            let seq = intent.perspective_seq.0;
-            if recent.contains(&seq) {
-                return false;
+    let sealed = read_recovery.sealed_views.lock();
+    let sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
+    add_sealed_views(&mut begin.views, &sealed, &begin.voters.ids);
+    Ok(begin)
+}
+
+/// Drop from `views` what this replica's log has settled: there is nothing to
+/// restore.
+async fn unsettled(mut views: Views, store: &OpenRaftLogStore) -> Views {
+    let open = |settled: &crate::settled::Settled| {
+        for view in views.values_mut() {
+            view.pending.retain(|i| !settled.covers(i.perspective_seq));
+        }
+    };
+    store.with_settled(open).await;
+    views
+}
+
+fn lost_counter() -> &'static prometheus::IntCounter {
+    static C: std::sync::OnceLock<prometheus::IntCounter> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        prometheus::register_int_counter!(
+            "kiseki_log_intent_settled_unseen_total",
+            "Intents this node held that the settled floor passed though the log never had them"
+        )
+        .expect("kiseki-log: failed to register settled_unseen counter")
+    })
+}
+
+/// A shard's settled floor, seen from its supervisor (ADR-047 R3-2). All but
+/// the first five fields is what a leader has learned; it ends with its
+/// leadership.
+#[derive(Default)]
+struct FloorRounds {
+    local: NodeId,
+    peers: BTreeMap<u64, String>,
+    /// The `min_acks` to propose if the shard has none.
+    new_min_acks: usize,
+    signals: Arc<FloorSignals>,
+    settled_ms: Arc<AtomicU64>,
+
+    clocks: BTreeMap<NodeId, u64>,
+    losses: BTreeMap<NodeId, u64>,
+    promises: BTreeMap<NodeId, PerspectiveSeq>,
+    settling: Settling,
+    proposal: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl FloorRounds {
+    /// Every node, every tick: drop the intents that this replica's log has
+    /// settled (R3-5), and pass on how far the floor is.
+    async fn prune(
+        &self,
+        shard_id: ShardId,
+        store: &OpenRaftLogStore,
+        intents: &dyn IntentStore,
+    ) -> Result<SettledHere, IntentError> {
+        let here = store.settled_of(intents.pending_seqs()?).await;
+        if here.never_in_the_log > 0 {
+            lost_counter().inc_by(u64::try_from(here.never_in_the_log).unwrap_or(u64::MAX));
+            tracing::error!(
+                shard_id = %shard_id.0,
+                intents = here.never_in_the_log,
+                "the settled floor passed intents the log never had; if one of them was acknowledged, it is lost",
+            );
+        }
+        intents.settled(here.floor);
+        if !here.gone.is_empty() {
+            intents.remove_seqs(&here.gone)?;
+        }
+        if let Some(floor) = here.floor {
+            let reached = floor.0.physical_ms.saturating_add(LAG_MS);
+            self.settled_ms.fetch_max(reached, Ordering::AcqRel);
+        }
+        let above = u64::try_from(here.above).unwrap_or(u64::MAX);
+        self.signals.above.store(above, Ordering::Release);
+        let min_acks = here.min_acks.unwrap_or(0);
+        self.signals.min_acks.store(min_acks, Ordering::Release);
+        Ok(here)
+    }
+
+    /// What the next gather asks for. Nothing, if there is nothing to settle
+    /// or the last round is not finished.
+    fn begin(&self, store: &OpenRaftLogStore, here: &SettledHere, idle: bool) -> Gathered {
+        let voters = store.voters();
+        let promised = self.promises.values().max().copied();
+        let work = !idle || here.above > 0 || promised > here.floor;
+        let barred = barred(&self.promises, &voters.ids, here.min_acks.unwrap_or(0));
+        let asked = (work && !voters.joint && self.settling.is_done())
+            .then(|| next_floor(&self.clocks, &voters.ids, here.floor, barred))
+            .flatten();
+        Gathered {
+            voters,
+            asked,
+            losses: self.losses.clone(),
+            views: Views::new(),
+        }
+    }
+
+    /// Keep what the answers say of the voters themselves.
+    fn learn(&mut self, views: &Views) {
+        self.clocks = views.iter().map(|(n, v)| (*n, v.wall_ms)).collect();
+        self.losses = views
+            .iter()
+            .filter_map(|(n, v)| Some((*n, v.loss?)))
+            .collect();
+        self.promises = views
+            .iter()
+            .filter_map(|(n, v)| Some((*n, v.promise?)))
+            .collect();
+    }
+
+    /// Leader, every tick: propose the floor and tell the voters their loss
+    /// is made good, once the log has what the answers held.
+    async fn settle(
+        &mut self,
+        shard_id: ShardId,
+        store: &Arc<OpenRaftLogStore>,
+        intents: &dyn IntentStore,
+    ) {
+        if self.settling.is_done() {
+            return;
+        }
+        let settling = &mut self.settling;
+        let due =
+            |log: &crate::settled::Settled| (settling.floor_due(log), settling.losses_due(log));
+        let (floor, losses) = store.with_settled(due).await;
+        if let Some((floor, membership)) = floor {
+            let store = Arc::clone(store);
+            self.propose(async move {
+                if let Err(e) = store.settle_floor(floor, membership).await {
+                    tracing::debug!(shard_id = %shard_id.0, error = %e, "floor not settled; the next round tries again");
+                }
+            });
+        }
+        for (node, loss) in losses {
+            tracing::info!(shard_id = %shard_id.0, node = node.0, loss, "the log has what this voter may have lost");
+            if node == self.local {
+                if let Err(e) = intents.restored(loss) {
+                    tracing::warn!(shard_id = %shard_id.0, error = %e, "intent voter record not stored");
+                }
+            } else if let Some(addr) = self.peers.get(&node.0).cloned() {
+                tokio::spawn(async move {
+                    if let Err(e) = crate::intent_sync::tell_restored(&addr, shard_id, loss).await {
+                        tracing::debug!(shard_id = %shard_id.0, error = %e, "the next round tells it again");
+                    }
+                });
             }
-            if oldest_recent.is_some_and(|min| seq.physical_ms < min.saturating_sub(1)) {
-                ancient.insert(intent.perspective_seq);
-                return false;
+        }
+    }
+
+    /// Leader of a shard without a `min_acks`: propose one, unless it has
+    /// fewer voters than that. Then it takes no writes, as it could not once
+    /// the value is set, but `KISEKI_MIN_ACKS` can still be corrected. A voter
+    /// that is about to leave does not count.
+    fn propose_min_acks(&mut self, store: &Arc<OpenRaftLogStore>, draining: &BTreeSet<u64>) {
+        if !store.voters().can_give(self.new_min_acks, draining) {
+            return;
+        }
+        let (store, min_acks) = (Arc::clone(store), self.new_min_acks);
+        self.propose(async move {
+            if let Err(e) = store.set_min_acks(min_acks).await {
+                tracing::debug!(error = %e, "min_acks not set; trying again");
             }
-            true
         });
     }
-    if let Some(oldest) = ancient.first() {
-        tracing::warn!(
-            shard_id = %shard_id.0,
-            dropped = ancient.len(),
-            ?oldest,
-            cutoff,
-            "LeaderSink: recovery dropped ancient intents (Finding Q alarm)",
-        );
+
+    /// Run `proposal` beside the loop, one at a time.
+    fn propose(&mut self, proposal: impl Future<Output = ()> + Send + 'static) {
+        if self
+            .proposal
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+        {
+            self.proposal = Some(tokio::spawn(proposal));
+        }
     }
-    (peers, !ancient.is_empty())
+
+    /// Leadership is lost.
+    fn forget(&mut self) {
+        self.clocks.clear();
+        self.losses.clear();
+        self.promises.clear();
+        self.settling = Settling::default();
+    }
 }
 
 /// I-V3: the per-shard [`ReadRecovery`] map (durable shards only).
@@ -2515,21 +2731,16 @@ async fn gather_positions(
 /// Runs on a dedicated thread (the threading contract — drives a synchronous
 /// [`RaftLogIncorporationSink`] that `block_on`s the async log). Each tick:
 ///
-/// 1. **Per-intent self-prune (every node, PART 8 §T):** snapshot the SM's
-///    `recent_incorporated_seqs`; for each seq in the snapshot, call
-///    [`IntentStore::remove_seq`] on the local store. Bounded by the
-///    snapshot size. The SM owns the dedup set (replicated, snapshot-included);
-///    the supervisor reads it off-band and prunes only intents *known to be
-///    applied on this replica*. Preserves the Raft/store fault isolation that
-///    a per-apply prune would lose (Finding T).
+/// 1. **Self-prune (every node):** drop the local intents that this replica's
+///    state machine has settled ([`FloorRounds::prune`]).
 /// 2. **Leadership transition + post-promotion wait-for-current (§W):** read
 ///    `is_leader()`. On the false→true edge, BEFORE running `recover()`, poll
 ///    `applied_log_index >= committed_log_index` for up to
-///    [`POST_PROMOTION_WAIT_MAX`] so the recent-set covers everything in the
+///    [`POST_PROMOTION_WAIT_MAX`] so that what is settled covers the whole
 ///    log before draining gates new appends. On the true→false edge, stop
 ///    draining (idle until re-elected).
-/// 3. **Election recovery + recovery dedup:** gather + `recover()` (filtered to
-///    drop already-incorporated and ancient intents on the way in — see §6).
+/// 3. **Election recovery:** gather the voters' views and restore what the
+///    log does not have.
 /// 4. **Drain (leader only, after recovery succeeded):** the GH #230 pipelined
 ///    [`crate::committer_pipeline::PipelinedCommitter::drain_tick`] — submits
 ///    pending intents in `DRAIN_BATCH_CAP` rounds, keeping up to
@@ -2542,7 +2753,9 @@ async fn gather_positions(
 /// 5. **Intent pull (leader only, every `KISEKI_INTENT_PULL_INTERVAL_MS`):**
 ///    the election-recovery gather again, in steady state (I-L2, ADR-047
 ///    Finding D). An ack needs `min_acks` replicas, not the leader; without
-///    this, a write the leader missed waits for the next election.
+///    this, a write the leader missed waits for the next election. The same
+///    gather asks for the next settled floor, and [`FloorRounds::settle`]
+///    proposes it once the log has what the answers held (ADR-047 R3-2).
 /// 6. **Watermark-advance round (leader only, every
 ///    `watermark.every_ticks` ticks — P3 / I-L4):** gather every
 ///    voter's node-local `hydrator` position and propose `min` as ONE
@@ -2563,6 +2776,7 @@ async fn run_supervisor_loop<S, G, A>(
     prune_store: Arc<dyn IntentStore>,
     watermark: WatermarkAdvanceCtx,
     read_recovery: Arc<ReadRecovery>,
+    mut rounds: FloorRounds,
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
@@ -2584,31 +2798,23 @@ async fn run_supervisor_loop<S, G, A>(
     let gatherer = Arc::new(gatherer);
     let pull_interval = intent_pull_interval();
     let mut last_pull = std::time::Instant::now();
-    let mut pull: Option<tokio::task::JoinHandle<PeerViews>> = None;
+    let mut pull: Option<tokio::task::JoinHandle<Result<Gathered, IntentError>>> = None;
 
     loop {
         tick = tick.wrapping_add(1);
-        // --- (1) Per-intent self-prune on every node (PART 8 §T) ----------
-        // Snapshot the SM's recent_incorporated set and remove exactly those
-        // local intents. Only intents already replicated AND applied on this
-        // node disappear; everything else stays for recovery to re-derive.
-        //
-        // W7 (2026-06-02): batched. The 2026-06-02 GCP profile showed the
-        // per-element `remove_seq` loop saturating every storage-node core
-        // (71.75% CPU in `FjallIntentStore::remove_seq`). Each call paid one
-        // fjall `get` + one batch commit; most snapshot entries were no-ops
-        // because the local prune had already caught up. `remove_seqs`
-        // collapses the whole snapshot to one mutex + one batch commit.
-        let snapshot = leadership_store.recent_incorporated_snapshot().await;
-        if !snapshot.is_empty() {
-            let seqs: Vec<crate::intent::PerspectiveSeq> = snapshot
-                .iter()
-                .map(|s| crate::intent::PerspectiveSeq(*s))
-                .collect();
-            if let Err(e) = prune_store.remove_seqs(&seqs) {
-                tracing::debug!(shard_id = %shard_id.0, error = %e, "per-intent self-prune failed; retry next tick");
+        // --- (1) Self-prune on every node ---------------------------------
+        // `None` when the store cannot be read: no round then.
+        let here = match rounds
+            .prune(shard_id, &leadership_store, &*prune_store)
+            .await
+        {
+            Ok(here) => Some(here),
+            Err(e) => {
+                tracing::warn!(shard_id = %shard_id.0, error = %e, "intent self-prune failed; retry next tick");
+                None
             }
-        }
+        };
+        let min_acks = here.as_ref().and_then(|h| h.min_acks);
 
         // --- (2) Leadership transition ------------------------------------
         let is_leader = leadership_store.is_leader();
@@ -2616,7 +2822,7 @@ async fn run_supervisor_loop<S, G, A>(
             recovered_this_term = false;
             tracing::info!(shard_id = %shard_id.0, "LeaderSink: became shard leader — waiting for applied catch-up");
             // §W — bounded wait for the SM to apply the inherited log so the
-            // recent_incorporated set covers it before we gate new appends.
+            // settled set covers it before we gate new appends.
             let start = std::time::Instant::now();
             loop {
                 let applied_idx = leadership_store.applied_log_index();
@@ -2648,10 +2854,31 @@ async fn run_supervisor_loop<S, G, A>(
             if let Some(p) = pull.take() {
                 p.abort();
             }
+            rounds.forget();
         }
         was_leader = is_leader;
 
-        if is_leader {
+        if let (true, Some(here), None) = (is_leader, &here, min_acks) {
+            if tick % 200 == 0 {
+                tracing::warn!(shard_id = %shard_id.0, floor = ?here.floor, min_acks = rounds.new_min_acks,
+                    "the shard has no min_acks yet; with fewer voters than KISEKI_MIN_ACKS, not counting draining ones, it takes no S3 or native writes, and refuses deletes and reads that must see the latest write");
+            }
+            let draining = watermark.draining.read().map_or_else(
+                |poisoned| poisoned.into_inner().clone(),
+                |draining| draining.clone(),
+            );
+            rounds.propose_min_acks(&leadership_store, &draining);
+        }
+        if let (true, Some(here), Some(min_acks)) = (is_leader, here, min_acks) {
+            if here.above >= ABOVE_ALARM && tick % 200 == 0 {
+                tracing::error!(
+                    shard_id = %shard_id.0,
+                    above = here.above,
+                    losses = ?rounds.losses,
+                    answered = ?rounds.clocks.keys(),
+                    "the settled floor does not move: a voter is away and another one may have lost intents; bring back the missing voter",
+                );
+            }
             // (2a) Election recovery — once per term, retried until it lands.
             // I-V3: also on demand, when a read barrier has asked for a
             // round newer than the last one served. `wanted` is read before
@@ -2665,33 +2892,35 @@ async fn run_supervisor_loop<S, G, A>(
                     .done
                     .load(std::sync::atomic::Ordering::Acquire);
             if !recovered_this_term || barrier_waiting {
-                match gatherer.gather_pending().await {
-                    Ok(peers) => {
-                        let (filtered, dropped_ancient) =
-                            recovery_views(shard_id, peers, &read_recovery, &leadership_store)
-                                .await;
-                        match committer.recover(&filtered) {
+                let begin = Gathered {
+                    voters: leadership_store.voters(),
+                    ..Gathered::default()
+                };
+                match gather_views(
+                    &*gatherer,
+                    rounds.local,
+                    &*prune_store,
+                    &read_recovery,
+                    begin,
+                )
+                .await
+                {
+                    Ok(answers) => {
+                        rounds.learn(&answers.views);
+                        let views = unsettled(answers.views, &leadership_store).await;
+                        match committer.recover(&views, &answers.voters.ids, min_acks) {
                             Ok(restored) => {
                                 recovered_this_term = true;
-                                if dropped_ancient {
-                                    tracing::warn!(
-                                        shard_id = %shard_id.0,
-                                        "I-V3: recovery round dropped an ancient intent; it does not serve POSIX read barriers",
-                                    );
-                                } else {
-                                    read_recovery
-                                        .done
-                                        .fetch_max(wanted, std::sync::atomic::Ordering::AcqRel);
-                                }
+                                read_recovery.done.fetch_max(wanted, Ordering::AcqRel);
                                 tracing::info!(
                                     shard_id = %shard_id.0,
                                     restored,
                                     "LeaderSink: election recovery complete — resuming drain",
                                 );
                             }
-                            Err(crate::intent::IntentError::InsufficientQuorum { have, need }) => {
+                            Err(IntentError::InsufficientQuorum { have, need }) => {
                                 tracing::warn!(
-                                    shard_id = %shard_id.0, have, need,
+                                    shard_id = %shard_id.0, have, need, losses = ?rounds.losses,
                                     "LeaderSink: recovery gather below threshold — retrying, NOT draining",
                                 );
                             }
@@ -2701,7 +2930,7 @@ async fn run_supervisor_loop<S, G, A>(
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: recovery peer gather failed — retrying");
+                        tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: recovery gather failed — retrying");
                     }
                 }
             }
@@ -2711,7 +2940,7 @@ async fn run_supervisor_loop<S, G, A>(
             if recovered_this_term {
                 let landed = match pull.take_if(|p| p.is_finished()) {
                     Some(done) => match done.await {
-                        Ok(Ok(peers)) => Some(peers),
+                        Ok(Ok(answers)) => Some(answers),
                         Ok(Err(e)) => {
                             tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: intent pull failed; retrying");
                             None
@@ -2723,9 +2952,12 @@ async fn run_supervisor_loop<S, G, A>(
                     },
                     None => None,
                 };
-                if let Some(peers) = landed {
-                    let (views, _) =
-                        recovery_views(shard_id, peers, &read_recovery, &leadership_store).await;
+                if let Some(answers) = landed {
+                    rounds.learn(&answers.views);
+                    if rounds.settling.is_done() {
+                        rounds.settling = Settling::of(&answers, min_acks);
+                    }
+                    let views = unsettled(answers.views, &leadership_store).await;
                     match committer.restore_available(&views) {
                         Ok(0) => {}
                         Ok(restored) => tracing::info!(
@@ -2740,9 +2972,17 @@ async fn run_supervisor_loop<S, G, A>(
                 }
                 if pull.is_none() && last_pull.elapsed() >= pull_interval {
                     last_pull = std::time::Instant::now();
-                    let gatherer = Arc::clone(&gatherer);
-                    pull = Some(tokio::spawn(async move { gatherer.gather_pending().await }));
+                    let idle = prune_store.pending_len().is_ok_and(|n| n == 0);
+                    let begin = rounds.begin(&leadership_store, &here, idle);
+                    let (gatherer, intents) = (Arc::clone(&gatherer), Arc::clone(&prune_store));
+                    let (local, recovery) = (rounds.local, Arc::clone(&read_recovery));
+                    pull = Some(tokio::spawn(async move {
+                        gather_views(&*gatherer, local, &*intents, &recovery, begin).await
+                    }));
                 }
+                rounds
+                    .settle(shard_id, &leadership_store, &*prune_store)
+                    .await;
             }
 
             // (2b/3) Steady-state drain — only after recovery for this term.
@@ -2858,6 +3098,14 @@ impl LogOps for RaftShardStore {
         intent: WriteIntent,
     ) -> Result<(), LogError> {
         RaftShardStore::put_intent_and_fan(self, shard_id, intent).await
+    }
+
+    async fn await_intent_room(&self, shard_id: ShardId) {
+        self.await_backlog(shard_id).await;
+    }
+
+    fn settled_ms(&self) -> u64 {
+        self.settled_ms.load(Ordering::Acquire)
     }
 
     #[tracing::instrument(skip(self, req), fields(shard_id = %req.shard_id.0, tenant_id = %req.tenant_id.0, op = ?req.operation))]
@@ -3436,6 +3684,7 @@ async fn redistribute_upper_half(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::voter::VoterView;
 
     fn shard(low: u128) -> ShardId {
         ShardId(uuid::Uuid::from_u128(low))
@@ -3449,29 +3698,71 @@ mod tests {
     /// when the gather did not reach it, and never twice.
     #[test]
     fn a_round_counts_a_sealed_voters_view_once() {
-        let held = crate::intent::test_intent(7);
-        let mut sealed = HashMap::new();
-        sealed.insert(NodeId(3), vec![held.clone()]);
+        let view = |pending| VoterView {
+            pending,
+            ..VoterView::default()
+        };
+        let sealed = Views::from([(NodeId(3), view(vec![crate::intent::test_intent(7)]))]);
+        let held = |mut views: Views, voters: [u64; 3]| {
+            add_sealed_views(&mut views, &sealed, &voters.into());
+            views
+                .iter()
+                .map(|(n, v)| (n.0, v.pending.len()))
+                .collect::<Vec<_>>()
+        };
+        let two = Views::from([(NodeId(2), view(Vec::new()))]);
+        assert_eq!(held(two.clone(), [1, 2, 3]), [(2, 0), (3, 1)]);
+        let reached = Views::from([(NodeId(3), view(Vec::new()))]);
+        assert_eq!(held(reached, [1, 2, 3]), [(3, 0)], "counted as reached");
+        // Adversary F-A: once node 3 is no longer a voter, its parked view
+        // must not count, or two views could meet the threshold while missing
+        // an intent acked on the two remaining peers.
+        assert_eq!(held(two, [1, 2, 4]), [(2, 0)]);
+    }
 
-        let mut peers = vec![(NodeId(2), Vec::new())];
-        add_sealed_views(&mut peers, &sealed, &[1, 2, 3]);
-        assert_eq!(peers.len(), 2, "the sealed voter's view was not counted");
-        assert!(peers
-            .iter()
-            .any(|(n, v)| *n == NodeId(3)
-                && v.iter().any(|i| i.perspective_seq == held.perspective_seq)));
+    /// A drain can take a shard down to three voters, and `min_acks` stays.
+    #[test]
+    fn min_acks_is_never_more_than_a_drained_shard_can_give() {
+        let of = |configured, voters| shard_min_acks(configured, voters);
+        assert_eq!([1, 2, 3, 5, 7].map(|n| of(2, n)), [2, 2, 2, 2, 2]);
+        assert_eq!([1, 2, 3, 5, 7].map(|n| of(1, n)), [1, 2, 2, 2, 2]);
+        assert_eq!([3, 5].map(|n| of(4, n)), [4, 4], "as configured");
+    }
 
-        let mut reached = vec![(NodeId(3), Vec::new())];
-        add_sealed_views(&mut reached, &sealed, &[1, 2, 3]);
-        assert_eq!(reached.len(), 1, "a reached voter was counted twice");
+    struct Answers(Views);
 
-        // Adversary F-A: once node 3 is no longer a voter (removed, though
-        // the parked entry outlived the removal), its view must not count
-        // toward the threshold, or two views could meet it while missing an
-        // intent acked on the two remaining peers.
-        let mut after = vec![(NodeId(2), Vec::new())];
-        add_sealed_views(&mut after, &sealed, &[1, 2, 4]);
-        assert_eq!(after.len(), 1, "a removed voter's parked view was counted");
+    impl PeerIntentGatherer for Answers {
+        async fn gather(&self, _promise: Option<PerspectiveSeq>) -> Result<Views, IntentError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A leader that cannot store its own promise goes on with the answers of
+    /// the others.
+    #[tokio::test]
+    async fn a_round_goes_on_without_the_leaders_own_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = crate::intent_seal::SealableIntentStore::open(
+            Arc::new(crate::intent::InMemIntentStore::new()),
+            &dir.path().join("intents"),
+            crate::voter::Opening {
+                boot: [1; 16],
+                new_log: true,
+                synced_puts: false,
+            },
+            Arc::default(),
+        )
+        .unwrap();
+        drop(dir);
+        let others = Answers(Views::from([(NodeId(2), VoterView::default())]));
+        let begin = Gathered {
+            asked: Some(crate::intent::test_intent(7).perspective_seq),
+            ..Gathered::default()
+        };
+        let recovery = ReadRecovery::default();
+        let round = gather_views(&others, NodeId(1), &own, &recovery, begin);
+        let views = round.await.unwrap().views;
+        assert_eq!(views.into_keys().collect::<Vec<_>>(), [NodeId(2)]);
     }
 
     /// I-L4: the watermark round runs beside the supervisor's committer

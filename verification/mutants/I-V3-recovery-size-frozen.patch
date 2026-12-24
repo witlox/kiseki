@@ -1,12 +1,13 @@
-diff --git a/crates/kiseki-log/src/shard_committer.rs b/crates/kiseki-log/src/shard_committer.rs
---- a/crates/kiseki-log/src/shard_committer.rs
-+++ b/crates/kiseki-log/src/shard_committer.rs
-@@ -117,7 +117,7 @@
-     /// The cluster size the recovery threshold is computed from now.
-     fn effective_cluster_size(&self) -> usize {
-         let live = self.live_cluster_size.as_ref().map_or(0, |f| f());
--        self.cluster_size.max(live)
-+        let _ = live; self.cluster_size // MUTANT: threshold frozen at spawn
-     }
- 
-     /// Run one steady-state drain-all pass (`LeaderSink` — leader-only).
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index f05be71d..e2d07eab 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -52,7 +52,7 @@ pub fn require_overlap(
+     min_acks: usize,
+ ) -> Result<(), IntentError> {
+     let of_voters = || views.iter().filter(|(node, _)| voters.contains(&node.0));
+-    let need = overlap(voters.len(), min_acks);
++    let need = overlap(voters.len().min(3), min_acks);
+     let have = of_voters().filter(|(_, v)| v.loss.is_none()).count();
+     let all = !voters.is_empty() && of_voters().count() == voters.len();
+     if have >= need || all {

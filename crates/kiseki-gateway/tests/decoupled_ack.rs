@@ -93,6 +93,9 @@ struct DecoupledSpyLog {
     hung: AtomicBool,
     /// Where synchronous appends go, for a gateway with a hydrator behind it.
     behind: std::sync::OnceLock<Arc<kiseki_log::MemShardStore>>,
+    /// What the shards have settled, now and once there is room for an intent.
+    settled_ms: AtomicU64,
+    settled_after_wait: AtomicU64,
     /// The small objects another member of the shard has the bytes of.
     elsewhere: Mutex<Vec<(kiseki_common::ids::ChunkId, Vec<u8>)>>,
 }
@@ -169,6 +172,15 @@ impl LogOps for DecoupledSpyLog {
             return log.read_index(shard_id).await;
         }
         Ok(SequenceNumber(self.index.load(Ordering::SeqCst)))
+    }
+
+    async fn await_intent_room(&self, _shard_id: ShardId) {
+        let settled = self.settled_after_wait.load(Ordering::SeqCst);
+        self.settled_ms.fetch_max(settled, Ordering::SeqCst);
+    }
+
+    fn settled_ms(&self) -> u64 {
+        self.settled_ms.load(Ordering::SeqCst)
     }
 
     async fn put_intent_and_fan(
@@ -689,6 +701,47 @@ async fn the_control_plane_is_asked_after_each_presented_sequence() {
     }
     let asked = control.asked.load(Ordering::SeqCst) - 50;
     assert!(asked <= 5, "200 waiting reads asked {asked} times");
+}
+
+/// Seals nothing.
+struct NoCodec;
+
+#[async_trait::async_trait]
+impl kiseki_composition::sealing::DeltaPayloadCodec for NoCodec {
+    async fn seal(&self, _: OrgId, plain: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        Ok(plain.to_vec())
+    }
+
+    async fn open(&self, _: OrgId, sealed: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        Ok(sealed.to_vec())
+    }
+}
+
+/// I-L16, ADR-047 R3-4: a sequence that the shards have settled is refused.
+/// So a node counts from what they have settled when its clock is behind that,
+/// and a write that had to wait gets its sequence after the wait. The server
+/// has the log in both wrappers.
+#[tokio::test]
+async fn a_write_is_sequenced_after_what_is_settled() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let metrics = kiseki_log::metrics::LogMetrics::register(&prometheus::Registry::new());
+    let metered = kiseki_log::instrumented::InstrumentedLogOps::new(
+        Arc::clone(&log) as Arc<dyn LogOps>,
+        Arc::new(metrics.unwrap()),
+    );
+    let sealed = kiseki_composition::sealing::SealedLog::new(Arc::new(metered), Arc::new(NoCodec));
+    let gw = setup(Arc::new(sealed));
+    let ahead = gw.perspective_now().unwrap().0.physical_ms + 3_600_000;
+    log.settled_after_wait.store(ahead, Ordering::SeqCst);
+    gw.write(write_req(WriteSurface::S3, vec![1; 64]))
+        .await
+        .unwrap();
+    let written = log.intents.lock().unwrap()[0].perspective_seq;
+    assert!(written.0.physical_ms >= ahead, "{written} of {ahead}");
+    // Another node's clock may be as far ahead of what is settled.
+    let mut presented = written;
+    presented.0.physical_ms += 2_000;
+    gw.observe_perspective(presented).unwrap();
 }
 
 /// I-V5, ADR-047 §1: a write that presents a sequence is ordered after it,

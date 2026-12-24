@@ -152,10 +152,13 @@ snapshot says nothing about what is in the log, and its old entries would be dec
 ### R3-2. The round that moves the floor
 The shard leader runs it with its periodic intent pull (5 s), when the shard has pending intents, a non-empty `S`,
 or a voter whose promise is above `F`, and only while its applied membership is not joint. `N` is the number of
-voters. `a` is the shard's `min_acks`: part of its replicated state, set when the shard is created and never changed.
-The leader and every ingress node use that value, not their environment.
+voters. `a` is the shard's `min_acks`: part of its replicated state, set once and never changed. The shard's first
+leader proposes max(its own `KISEKI_MIN_ACKS`, a majority of the voters the shard is placed on, but of 3 at most), once
+the shard has that many voters, and the first value in the log stays. (A majority of more than 3 could not be reached
+any more after a drain, which leaves 3 voters. The drain in turn leaves at least `a`.) From then on the leader and every ingress node use that value, not their environment.
 1. The leader picks `F'` = (the highest value that the wall clocks of a majority of the voters have reached, as they
-   reported them with the last pull) − `lag` (10 s). Every pull brings the wall clocks back, also when no floor moves, so
+   reported them with the last pull) − `lag` (10 s), or, if that is more, the
+   highest sequence that so many voters have promised to refuse that the others are too few to acknowledge it. Every pull brings the wall clocks back, also when no floor moves, so
    a new leader has them after its first one. If `F' ≤ F` there is no round.
 2. Each voter raises its **promise** to `max(promise, F', its own applied F)` and syncs it, and only then reads its
    pending set and returns it. Both happen under the lock that a put takes.
@@ -169,7 +172,7 @@ The leader and every ingress node use that value, not their environment.
 An ingress node never acknowledges with fewer than `a` copies, nor with fewer than a majority of the voters it has
 applied (`intent_quorum_met`, as today), and with none as long as it has not applied the shard's `a`. So a shard with
 fewer voters than `a` acknowledges no intents, and a set `A` has `a` members however old the ingress node's view is.
-`a` is at least a majority of the voters the shard is meant to have; one created with `a = 1` does not grow. The view
+`a` is at least 2 for a shard with more than one voter; one created with `a = 1` does not grow. The view
 that a sealed voter gave counts as its answer if it was complete then: it acknowledges nothing afterwards.
 
 **Why it is safe.** Let `s ≤ F'` be acknowledged by a set `A` of at least `a` voters. `a + T > N`, so some complete `v` is
@@ -180,7 +183,7 @@ before `F'`.
 ### R3-3. What a voter may answer
 - **An acknowledgement says that this intent is stored.** One the store did not keep is no copy. (Built 2026-12-24.)
 - **The promise is checked on the acknowledging path only, and before anything else,** also before "this sequence is
-  here already". Restores by recovery, pull and seal are exempt from this and from the skew check: a
+  here already". A voter also refuses what is at or below the floor it has applied. That needs no write of its own. Restores by recovery, pull and seal are exempt from this and from the skew check: a
   new leader must be able to take an intent below its own promise.
 - **The answer is per intent and carries the promise,** so one old intent does not refuse the puts sent with it.
 - **A voter refuses a sequence more than 20 s ahead of max(its wall clock, the highest applied `F + lag` of any shard on
@@ -198,7 +201,8 @@ before `F'`.
   lost its disk and does not vote (last point). A new store beside an older Raft log lost its intents: incomplete.
 - **It is complete again** once a round has had answers from every other voter, and **every** intent in those answers,
   also those above `F'`, is in the log. The leader then tells it so, naming the number it answered under. Under any
-  other number the voter ignores the message.
+  other number the voter ignores the message. The leader must have known the number *before* it asked: a voter that
+  rebooted while the others were answering lost what it acknowledged after they had answered.
 - **Election recovery and read barriers count complete voters too,** the same `T`, or all `N`. Otherwise one voter
   that lost power and one that is cut off hide an acknowledged write from a barrier
   (`specs/escalations/2026-12-24-a-barrier-counts-a-voter-that-lost-its-last-writes.md`).
@@ -207,7 +211,7 @@ before `F'`.
 
 ### R3-4. What an ingress node may count
 - It counts a voter only if the voter is in its last **applied** membership, and only for `s` above the floor in that
-  same applied state. Today it reads the voters from Raft's metrics, which can be ahead of what is applied. A voter
+  same applied state, not from Raft's metrics, which can be ahead of what is applied. A voter
   added after the round promised nothing, so without this rule two new voters could acknowledge an old `s`.
 - A removed voter is sealed and gathered first. Built for the drain (I-V3, F2). The unsealed `remove_member` becomes
   private.
@@ -247,8 +251,10 @@ smaller `s`. `I-L16` asks for the order of the intents incorporated together, an
 ### R3-8. Retiring a shard
 Merge is refused today. **Split is not:** it moves the upper half of a shard that holds only namespace creations, and
 an intent acknowledged just before it can be incorporated on the wrong side. A split first seals the voters, gathers
-and incorporates what they hold, moves the range, and then unseals. Until that is built (#338, `I-L17`)
-`SplitShard` is refused, as merge is.
+and incorporates what they hold, moves the range, and then unseals. That is not built (#338, `I-L17`), and until it is,
+`I-L16` stays below ENFORCED. `SplitShard` is not refused in the meantime, as an earlier version of this section had it:
+it would take away what `I-L15` is tested with, for a gap that is there today, that only a shard without data has, and
+that no installation can meet.
 
 ### Costs and limits
 - One synced promise per voter, round and shard, only when there is something to settle. Puts wait for that sync.
@@ -258,7 +264,8 @@ and incorporates what they hold, moves the range, and then unseals. Until that i
   `N = 3, a = 2` this happens with one voter gone and another back from a power loss: both acknowledge writes, and the
   second cannot become complete without the first. With `a = 1`, or 5 voters and `a = 2`, one or two voters away are
   enough. At 500,000 entries the leader alarms. At 2,000,000 the ingress refuses new intents (503), which is 100 s at
-  20,000 writes/s. It never forgets an entry. The way out is to bring back or replace the missing voter.
+  20,000 writes/s. It never forgets an entry. The way out is to bring back the missing voter. One that is dead cannot be
+  replaced yet (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`).
 - With `N = 3, a = 2`, a voter that is gone and another back from a power loss also stop barriers and election recovery
   until the first is back: POSIX reads and reads with a token answer unavailable. After a leader change nothing is
   incorporated until then either.
@@ -281,7 +288,7 @@ and incorporates what they hold, moves the range, and then unseals. Until that i
   the time in which it can.
 
 ### Slices
-0: a sequence is used once. A: `F`, `S`, promise, round, prune, ingress rules, `SplitShard` refused. B: multipart
+0: a sequence is used once. A: `F`, `S`, promise, round, prune, ingress rules. B: multipart
 completion and abort. C: order check, kernel, Lean unit, bridge. D (with `I-L17`): split.
 
 **Reviews:** gate 1 twice (2026-12-24). The first broke the draft in five ways, among them an identity derived from the

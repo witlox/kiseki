@@ -17917,3 +17917,56 @@ write per sequence, so the second was acknowledged and dropped.
   `specs/escalations/2026-12-24-a-barrier-counts-a-voter-that-lost-its-last-writes.md`. Slice A closes it. The two
   verdicts stay, because the gate is about kernel, caller, mutant and scenario, but the gap is noted in both rows.
 - *For slice B:* a completion that is sent again must carry the same bytes, because a store compares them.
+
+#### `I-L16`, slice A: the settled floor (2026-12-24)
+
+**Built** (ADR-047 R3-1 to R3-5). Verdict: UNBUILT, unchanged; slices B, C and D are missing.
+- The shard's state machine keeps a floor and the exact set of the sequences above it. An incorporation of a sequence
+  that it has, or that is at or below the floor, does nothing. The 60 s window, the ancient cutoff and the recovery
+  filter are gone, and with them items 2 and 4 of the late-and-stale escalation.
+- The leader's 5 s pull moves the floor: voters promise durably, the log takes what they held, and only then is the
+  floor proposed, bound to the membership it was counted with.
+- Each voter keeps a record beside its intent store: boot id, clean stop, promise, and a number for its last loss. A
+  voter that may have lost acknowledged intents is not counted by recovery, barriers and rounds, until the log has what
+  all voters held.
+- Acknowledgements are counted per intent, against the voters, the floor and the `min_acks` of one applied state.
+- The gateway waits for the backlog before it mints a sequence, and counts from what the shards have settled if its own
+  clock is behind that. The server stops its shards on SIGTERM.
+
+**The gap in `I-V3` and `I-V5` is closed** (`2026-12-24-a-barrier-counts-a-voter-that-lost-its-last-writes.md`). The
+cluster test failed with the old way of counting: a barrier was answered and missed an acknowledged write.
+
+**Tests:** `crates/kiseki-log/tests/settled_floor.rs` (five, on real nodes), `a_write_is_sequenced_after_what_is_settled`
+(through both wrappers the server uses), and unit tests in `settled.rs`, `round.rs`, `voter.rs`, `intent_seal.rs`,
+`intent_fan_coalescer.rs`, `state_machine.rs`. **Mutants:** 31 new (`I-L16-*`, `I-V3-*`, two of `I-N3-*`) and 12 older ones
+renewed, all killed.
+
+**Architect defaults, beyond what gate 1 saw:**
+- A loss is made good only if the leader knew of it before it asked. Else a voter that reboots during the gather is
+  cleared for a loss that the answers do not cover.
+- A voter also refuses what is at or below the floor it has applied.
+- A new intent store beside a new Raft log is complete.
+- The shard's `min_acks` is max(`KISEKI_MIN_ACKS` of its first leader, 2 if it has more than one voter), set once the
+  shard has that many voters. A drain leaves it at least that many.
+- `SplitShard` is **not** refused, against the first text of R3-8: `I-L15` rests on its scenario and mutant, only a shard
+  without data splits, and the gap is older than this slice. Slice D closes it; `I-L16` stays below ENFORCED until then.
+
+*Not tested:* that the server stops its shards on SIGTERM (read by review; without it a reboot counts as a loss, which
+repairs itself); that an ingress node reads the voters from its applied state rather than from Raft's metrics.
+
+**Gate 2 (adversary, 2026-12-24): must fix first; fixed.** No execution was found in which an acknowledged write is lost,
+entered twice or missed by a barrier, apart from the open case of a voter that lost its disk.
+1. *High.* `min_acks` was a majority of all placed voters. The bootstrap shard is placed on every node, so a drain from
+   7 nodes to 3 would have stopped its writes for good. Reproduced with 5 voters
+   (`a_shard_that_shrank_to_three_voters_takes_writes_with_one_down`, red first).
+2. *Medium.* SIGTERM ended the committers while the node still led its shards. It now stops only the acknowledgements
+   (`stop_acks`; `a_stopping_leader_still_incorporates_what_the_others_acknowledge`).
+3. *Medium, open.* A dead voter cannot be removed, and with a second one back from a power loss the shard is stuck:
+   `specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`. **Next item after this slice** (its part without loss).
+4. *Low.* Two durable files shared one temporary name; a floor promised ahead of the clocks was not asked for again (the
+   first fix let one voter's promise move the whole cluster; now only promises that already stop the shard count); a
+   leader that could not store its own promise ended the round; the alarm for a passed intent claimed a loss. Fixed.
+
+*Not covered:* the drain's admission check (I-N4) does not know a shard's `min_acks`; with `KISEKI_MIN_ACKS` above 3 a
+drain can be accepted and then wait for a voter that no node can become.
+

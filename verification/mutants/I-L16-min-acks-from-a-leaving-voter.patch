@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index 191e2144..fc157ae1 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -32,7 +32,7 @@ pub struct Voters {
+ impl Voters {
+     /// Whether `min_acks` of them stay once the `draining` nodes are gone.
+     pub(crate) fn can_give(&self, min_acks: usize, draining: &BTreeSet<u64>) -> bool {
+-        !self.joint && self.ids.difference(draining).count() >= min_acks
++        !self.joint && self.ids.union(draining).count() >= min_acks
+     }
+ }
+ 

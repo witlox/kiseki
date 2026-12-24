@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
-index 357cb3d8..46626409 100644
+index 19de5db2..1aaabeb4 100644
 --- a/crates/kiseki-log/src/intent_fan_coalescer.rs
 +++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
-@@ -371,7 +371,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
-     let put_res =
-         kiseki_tracing::hot_span!("pif.local_put", { cfg.store.submit_batch(intents).await });
-     let refused = match put_res {
--        Ok(outcomes) => (!outcomes.iter().all(|o| o.is_held()))
-+        Ok(outcomes) => (false && !outcomes.iter().all(|o| o.is_held()))
-             .then(|| "the store holds another intent under a key of this batch".to_owned()),
-         Err(e) => Some(e.to_string()),
-     };
+@@ -410,7 +410,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
+     match put {
+         Ok(outcomes) => {
+             if quorum.local_is_voter {
+-                let held: Vec<bool> = outcomes.iter().map(|o| o.is_held()).collect();
++                let held: Vec<bool> = outcomes.iter().map(|_| true).collect();
+                 count.answered(&held);
+             }
+         }

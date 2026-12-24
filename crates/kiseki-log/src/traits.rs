@@ -227,6 +227,21 @@ pub trait LogOps: Send + Sync {
         Ok(false)
     }
 
+    /// Wait until the shard can take another intent (#261 backpressure). It
+    /// never fails, and waits a bounded time. Call it before the write gets
+    /// its sequence: one that waits under it can find the settled floor above
+    /// it (ADR-047 R3-4).
+    async fn await_intent_room(&self, shard_id: ShardId) {
+        let _ = shard_id;
+    }
+
+    /// The wall-clock time that the settled floors of this node's shards have
+    /// reached (ADR-047 R3-4), `0` without one. A node whose clock is behind
+    /// it must count from it, or its writes would be refused.
+    fn settled_ms(&self) -> u64 {
+        0
+    }
+
     /// ADR-047 decoupled-ack: durably record `intent` on a quorum so the
     /// gateway can fast-ack a write BEFORE the synchronous Raft round.
     ///

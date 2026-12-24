@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
+index f783033e..2284bb10 100644
+--- a/crates/kiseki-log/src/voter.rs
++++ b/crates/kiseki-log/src/voter.rs
+@@ -148,7 +148,7 @@ impl Voter {
+     pub(crate) fn accepts(&self, seq: PerspectiveSeq, now_ms: u64) -> bool {
+         !self.broken
+             && Some(seq) > self.record.promise.max(self.floor)
+-            && seq.0.physical_ms <= now_ms.saturating_add(MAX_AHEAD_MS)
++            && seq.0.physical_ms <= u64::MAX - now_ms.min(1)
+     }
+ 
+     /// The last loss, if it is not made good.

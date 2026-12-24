@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-common/src/durable_file.rs b/crates/kiseki-common/src/durable_file.rs
+index 033eff6c..45b0933b 100644
+--- a/crates/kiseki-common/src/durable_file.rs
++++ b/crates/kiseki-common/src/durable_file.rs
+@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
+ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+     let mut new = path.as_os_str().to_owned();
+     new.push(".new");
+-    let new = PathBuf::from(new);
++    let new = PathBuf::from(new).with_extension("").with_extension("new");
+     let mut file = std::fs::File::create(&new)?;
+     file.write_all(bytes)?;
+     file.sync_all()?;

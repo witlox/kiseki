@@ -276,9 +276,12 @@ fn ack_gate_engages_on_a_real_shard_and_only_that_shard() {
             for i in 0..WAVE {
                 let s = std::sync::Arc::clone(&store);
                 let ms = 10_000 + w * WAVE + i;
-                set.spawn(
-                    async move { s.put_intent_and_fan(loaded, intent_for(loaded, ms)).await },
-                );
+                // As the gateway does: wait for room, then take the sequence
+                // (ADR-047 R3-4). The put itself does not wait.
+                set.spawn(async move {
+                    s.await_intent_room(loaded).await;
+                    s.put_intent_and_fan(loaded, intent_for(loaded, ms)).await
+                });
             }
             let mut e = 0usize;
             while let Some(j) = set.join_next().await {
@@ -315,7 +318,7 @@ fn ack_gate_engages_on_a_real_shard_and_only_that_shard() {
     // 1. IT WAITS, IT NEVER FAILS — the whole stance of #261.
     assert_eq!(total_errors, 0, "the gate must delay acks, never fail them");
 
-    // 2. The gate engaged on a REAL shard through `put_intent_and_fan` —
+    // 2. The gate engaged on a REAL shard through `await_intent_room` —
     //    the witness the unit tests cannot provide.
     assert!(
         parked > 0.0,

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index b83fa14c..b912c55e 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -242,7 +242,7 @@ pub const DRAINED_VOTERS: usize = 3;
+ /// The `min_acks` of a new shard with `voters` voters, for good. A majority of
+ /// more than [`DRAINED_VOTERS`] could be out of reach after a drain.
+ fn shard_min_acks(configured: usize, voters: usize) -> usize {
+-    configured.max(voters.min(DRAINED_VOTERS) / 2 + 1)
++    configured.max(voters / 2 + 1)
+ }
+ 
+ /// Sequences above the floor at which the leader alarms: the floor does not

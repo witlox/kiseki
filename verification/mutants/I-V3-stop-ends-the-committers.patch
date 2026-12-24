@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index b83fa14c..532492bc 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -846,6 +846,11 @@ impl RaftShardStore {
+     /// its shards until the process ends, and the other voters still
+     /// acknowledge writes.
+     pub fn stop_acks(&self) {
++        let committers = self.committers.lock().lock_or_die("raft_shard_store.committers");
++        for handle in committers.values() {
++            let _ = handle.shutdown.send(true);
++        }
++        drop(committers);
+         let stores = self.intent_stores.lock();
+         for (shard_id, store) in stores.lock_or_die("raft_shard_store.intent_stores").iter() {
+             if let Err(e) = store.stop() {

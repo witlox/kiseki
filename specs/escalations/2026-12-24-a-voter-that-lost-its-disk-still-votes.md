@@ -26,6 +26,12 @@ Raft requires a voter to keep its log and its vote. The same holds for the
 control plane's group, the audit group and the keyserver's (I-K21's test
 restores a member that lost its disk, and lets it vote again).
 
+**Since ADR-047 Rev-3 slice A** such a node also counts as complete for intents,
+because its Raft log is as new as its intent store. A write that is acknowledged
+with nodes 1 and 3 and not in the log yet, while node 1 is away and node 3 comes
+back with an empty disk, is then passed by the settled floor, and dropped when
+node 1 returns. Before, node 1 brought it back.
+
 ## Default (architect, the owner may reverse)
 
 - A node that finds a group's store empty, and was not told that the group is

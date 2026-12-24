@@ -10,6 +10,10 @@ three-node cluster) and its default is built, on the I-V5 branch. Item 6 was
 added. Items 2 to 6 are open and not built. The second review of #535 added items
 7 to 9 (all older than that PR), and that PR closes item 5.
 
+**2026-12-24:** items 2 and 4 are closed by ADR-047 Rev-3 (R3-1 to R3-5): the log knows for good which sequences it has,
+nothing is dropped for its age, and no old intent blocks a barrier. Items 7 and 8 have a design there (R3-6), not built.
+Items 3, 6 and 9 are open.
+
 ## 1. A delete can be undone by an earlier write that lands after it
 
 - A `Delete` delta is written synchronously and carries no perspective seq.

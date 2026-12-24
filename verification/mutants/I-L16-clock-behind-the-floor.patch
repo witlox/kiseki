@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index cd77a5ab..e0e61cc9 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -971,7 +971,7 @@ impl InMemoryGateway {
+     /// is behind.
+     fn ingress_ms(&self) -> u64 {
+         let settled = self.compositions.log().map_or(0, |log| log.settled_ms());
+-        wall_clock_ms().max(settled)
++        wall_clock_ms().max(settled.min(1))
+     }
+ 
+     /// Mint the next ingress total-order [`kiseki_log::intent::PerspectiveSeq`]

@@ -25,12 +25,40 @@ use super::state_machine::{ShardSmInner, ShardStateMachine};
 use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::Delta;
 use crate::error::LogError;
+use crate::intent::PerspectiveSeq;
 use crate::raft_store::LogCommand;
+use crate::round::Voters;
+use crate::settled::Settled;
 use crate::shard::{ShardInfo, ShardState};
 use crate::traits::{AppendDeltaRequest, ReadDeltasRequest};
 use kiseki_common::locks::LockOrDie;
 
 type C = LogTypeConfig;
+
+/// See [`OpenRaftLogStore::settled_of`].
+pub(crate) struct SettledHere {
+    /// The pending intents that are in the log or ruled out.
+    pub gone: Vec<PerspectiveSeq>,
+    /// How many of them the floor passed though the log never had them. An
+    /// acknowledged one among them is lost (ADR-047 R3-1).
+    pub never_in_the_log: usize,
+    pub floor: Option<PerspectiveSeq>,
+    /// How many sequences are held above the floor.
+    pub above: usize,
+    pub min_acks: Option<usize>,
+}
+
+/// See [`OpenRaftLogStore::terms`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Terms {
+    pub voters: Voters,
+    pub floor: Option<PerspectiveSeq>,
+    pub min_acks: Option<usize>,
+}
+
+fn min_acks_of(inner: &ShardSmInner) -> Option<usize> {
+    Some(usize::try_from(inner.min_acks?).unwrap_or(usize::MAX))
+}
 
 /// OpenRaft-backed log store for a single shard.
 ///
@@ -431,6 +459,13 @@ impl OpenRaftLogStore {
             .collect()
     }
 
+    /// The voters of the newest membership in this node's log, applied or not:
+    /// a leader counts by them.
+    pub(crate) fn voters(&self) -> Voters {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        Voters::of(&metrics.membership_config)
+    }
+
     /// D28g stage 1: on the leader, add every configured peer that is in
     /// neither the voter nor the learner set as a learner (non-blocking).
     /// Shards have 3 placed voters (ADR-026); learners keep the full log on
@@ -810,9 +845,8 @@ impl OpenRaftLogStore {
     /// the Raft log as a single [`LogCommand::IncorporateIntents`] command.
     ///
     /// Replaces the per-intent `append_intent` (Finding U). Each item runs
-    /// through the per-item SM gate (recent set + ancient cutoff); items
-    /// already in the recent set are no-ops, items below the cutoff are
-    /// refused-with-alarm. Atomicity is preserved across the batch — the
+    /// through the per-item SM gate (ADR-047 R3-1): an item whose sequence
+    /// the log has, or that is at or below the settled floor, is a no-op. Atomicity is preserved across the batch — the
     /// whole apply runs under one SM-lock-held block.
     ///
     /// # Errors
@@ -1238,23 +1272,73 @@ impl OpenRaftLogStore {
         SequenceNumber(inner.tip)
     }
 
-    /// ADR-047 PART 8 §T — snapshot the perspective-seqs currently in the SM's
-    /// recent-incorporated set. The supervisor calls this each tick and
-    /// per-intent-prunes the local store so only intents *known to be applied
-    /// on this replica* are removed.
-    pub async fn recent_incorporated_snapshot(
-        &self,
-    ) -> std::collections::HashSet<kiseki_common::time::HybridLogicalClock> {
-        let inner = self.state.lock().await;
-        inner.recent_incorporated_snapshot()
+    /// Look at what the state machine has settled (ADR-047 R3-1).
+    pub(crate) async fn with_settled<T>(&self, look: impl FnOnce(&Settled) -> T) -> T {
+        look(&self.state.lock().await.settled)
     }
 
-    /// ADR-047 PART 8 — the SM's ancient cutoff log-index. Recovery uses this
-    /// to filter out re-gathered intents whose intent-store residency is
-    /// suspiciously old (Finding Q).
-    pub async fn ancient_cutoff_log_index(&self) -> u64 {
+    /// Which of the `pending` intents this replica's log has settled.
+    pub(crate) async fn settled_of(&self, pending: Vec<PerspectiveSeq>) -> SettledHere {
+        let mut inner = self.state.lock().await;
+        let passed = inner.take_passed();
+        let settled = &inner.settled;
+        let lost = |seq: &&PerspectiveSeq| {
+            settled.is_below(**seq) && passed.as_ref().is_some_and(|p| !p.contains(*seq))
+        };
+        SettledHere {
+            never_in_the_log: pending.iter().filter(lost).count(),
+            floor: settled.floor(),
+            above: settled.len_above(),
+            min_acks: min_acks_of(&inner),
+            gone: pending.into_iter().filter(|s| settled.covers(*s)).collect(),
+        }
+    }
+
+    /// What an acknowledgement is counted by, all of one applied state
+    /// (ADR-047 R3-4).
+    pub(crate) async fn terms(&self) -> Terms {
         let inner = self.state.lock().await;
-        inner.ancient_cutoff_log_index
+        Terms {
+            voters: inner.applied_voters(),
+            floor: inner.settled.floor(),
+            min_acks: min_acks_of(&inner),
+        }
+    }
+
+    /// Whether this node's Raft log of the shard is new: it has neither voted
+    /// nor stored an entry.
+    pub(crate) async fn is_new(&self) -> Result<bool, LogError> {
+        let started = self.raft.is_initialized().await;
+        started.map(|s| !s).map_err(|_| LogError::Unavailable)
+    }
+
+    /// Commit [`LogCommand::SettleFloor`].
+    pub(crate) async fn settle_floor(
+        &self,
+        floor: PerspectiveSeq,
+        membership_index: u64,
+    ) -> Result<(), LogError> {
+        self.commit(LogCommand::SettleFloor {
+            floor: floor.0,
+            membership_index,
+        })
+        .await
+    }
+
+    /// Commit [`LogCommand::SetMinAcks`].
+    pub(crate) async fn set_min_acks(&self, min_acks: usize) -> Result<(), LogError> {
+        let min_acks = u32::try_from(min_acks).unwrap_or(u32::MAX);
+        self.commit(LogCommand::SetMinAcks { min_acks }).await
+    }
+
+    async fn commit(&self, command: LogCommand) -> Result<(), LogError> {
+        use openraft::error::ClientWriteError::ForwardToLeader;
+        use openraft::errors::RaftError::APIError;
+        let done = self.raft.client_write(command).await;
+        done.map(|_| ()).map_err(|e| match e {
+            APIError(ForwardToLeader(_)) => LogError::LeaderUnavailable(self.shard_id),
+            _ => LogError::Unavailable,
+        })
     }
 
     /// PART 8 §W — the SM's last-applied Raft log index. Used by the
@@ -1444,26 +1528,11 @@ impl OpenRaftLogStore {
         consumer: &str,
         position: SequenceNumber,
     ) -> Result<(), LogError> {
-        self.raft
-            .client_write(LogCommand::AdvanceWatermark {
-                consumer: consumer.to_owned(),
-                position: position.0,
-            })
-            .await
-            .map_err(|e| {
-                if matches!(
-                    e,
-                    openraft::errors::RaftError::APIError(
-                        openraft::error::ClientWriteError::ForwardToLeader(_)
-                    )
-                ) {
-                    LogError::LeaderUnavailable(self.shard_id)
-                } else {
-                    LogError::Unavailable
-                }
-            })?;
-
-        Ok(())
+        self.commit(LogCommand::AdvanceWatermark {
+            consumer: consumer.to_owned(),
+            position: position.0,
+        })
+        .await
     }
 
     /// Register a consumer watermark (delegates to `advance_watermark`

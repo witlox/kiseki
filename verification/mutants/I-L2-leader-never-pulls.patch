@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index eaef1b77..24b3a983 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2514,7 +2514,7 @@
+@@ -2917,7 +2917,7 @@ async fn run_supervisor_loop<S, G, A>(
                          }
                      }
                  }
 -                if pull.is_none() && last_pull.elapsed() >= pull_interval {
-+                if false && pull.is_none() && last_pull.elapsed() >= pull_interval { // MUTANT: no steady-state pull
++                if pull.is_none() && tick == 0 && last_pull.elapsed() >= pull_interval {
                      last_pull = std::time::Instant::now();
-                     let gatherer = Arc::clone(&gatherer);
-                     pull = Some(tokio::spawn(async move { gatherer.gather_pending().await }));
+                     let idle = prune_store.pending_len().is_ok_and(|n| n == 0);
+                     let begin = rounds.begin(&leadership_store, &here, idle);
