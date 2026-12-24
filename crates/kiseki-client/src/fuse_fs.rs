@@ -521,8 +521,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             self.lose_writes(ino);
             return Err(libc_eio());
         };
-        self.flush_apply_response(ino, &resp);
-        Ok(())
+        self.flush_apply_response(ino, &resp)
     }
 
     /// Phase 1 of the daemon-orchestrated flush: pop the dirty
@@ -558,18 +557,43 @@ impl<G: GatewayOps> KisekiFuse<G> {
 
     /// Phase 3 of the daemon-orchestrated flush: persist the
     /// gateway's `composition_id` onto the inode (under exclusive
-    /// lock). No-op if the inode is gone or not a file (e.g. it was
-    /// unlinked between take-buffer and apply).
-    pub(crate) fn flush_apply_response(&mut self, ino: Ino, resp: &WriteResponse) {
+    /// lock).
+    ///
+    /// # Errors
+    /// `EIO` if a wipe came between the gateway's answer and this: it gave
+    /// the write up as lost and told the open handles, so it stays lost.
+    pub(crate) fn flush_apply_response(
+        &mut self,
+        ino: Ino,
+        resp: &WriteResponse,
+    ) -> Result<(), i32> {
+        // No write came in between: the daemon holds them back.
+        self.stored_size.remove(&ino).ok_or(libc_eio())?;
         if let Some(InodeEntry::File { composition_id, .. }) = self.inodes.get_mut(&ino) {
             *composition_id = resp.composition_id;
         }
-        if self.dirty.contains_key(&ino) {
-            // Written to while this was being sent.
-            self.stored_size.insert(ino, resp.bytes_written);
-        } else {
-            self.stored_size.remove(&ino);
+        Ok(())
+    }
+
+    /// Drop a file's content, as `O_TRUNC` does. Stored with the next flush.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn empty(&mut self, ino: Ino) -> Result<(), i32> {
+        use zeroize::Zeroize as _;
+        self.gate.check()?;
+        let size = match self.inodes.get_mut(&ino) {
+            Some(InodeEntry::File { size, .. }) => size,
+            Some(_) => return Err(libc_eisdir()),
+            None => return Err(libc_enoent()),
+        };
+        if *size == 0 {
+            return Ok(());
         }
+        self.stored_size.entry(ino).or_insert(*size);
+        *size = 0;
+        if let Some(mut old) = self.dirty.insert(ino, Vec::new()) {
+            old.zeroize();
+        }
+        Ok(())
     }
 
     /// POSIX `fsync(2)` semantics: drain the dirty buffer through
@@ -896,6 +920,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         // Remove any existing entry at new_name (overwrite semantics).
         if let Some(old_ino) = self.children.remove(&(new_parent, new_name.to_owned())) {
             self.inodes.remove(&old_ino);
+            self.lose_writes(old_ino);
         }
         self.children.insert((new_parent, new_name.to_owned()), ino);
         Ok(())
@@ -1005,6 +1030,21 @@ mod tests {
 
     fn test_namespace() -> NamespaceId {
         NamespaceId(uuid::Uuid::from_u128(200))
+    }
+
+    /// The gateway has stored the write, but a wipe gives it up before the
+    /// mount notes that: the file is what it was, and the flush fails.
+    #[test]
+    fn a_wipe_before_the_answer_is_noted_loses_the_write() {
+        let mut fs = setup_fuse();
+        let ino = fs.create("f", b"old".to_vec()).unwrap();
+        fs.write(ino, 0, b"longer than old").unwrap();
+        let req = fs.flush_take_buffer(ino).unwrap();
+        let resp = fs.block_gateway(fs.gateway.write(req)).unwrap().unwrap();
+        fs.wipe(false);
+        assert_eq!(fs.flush_apply_response(ino, &resp), Err(libc_eio()));
+        assert_eq!(fs.getattr(ino).unwrap().size, 3);
+        assert_eq!(fs.read(ino, 0, 64).unwrap(), b"old");
     }
 
     fn setup_fuse() -> KisekiFuse<InMemoryGateway> {

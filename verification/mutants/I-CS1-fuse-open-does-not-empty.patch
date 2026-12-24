@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
+index f1ff334c..71b2c035 100644
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -376,7 +376,6 @@ impl<G: GatewayOps> FuseDaemon<G> {
+     fn open_handle(&self, ino: u64, flags: i32) -> Result<u64, i32> {
+         if flags & libc::O_TRUNC != 0 {
+             let mut fs = self.settled_mut(ino);
+-            fs.empty(ino)?;
+             return Ok(fs.handle());
+         }
+         let fs = self.inner.read().lock_or_die("fuse_daemon.inner.read.open");
