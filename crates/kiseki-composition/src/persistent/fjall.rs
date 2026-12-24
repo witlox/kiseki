@@ -1860,7 +1860,21 @@ mod tests {
         let isolated: Vec<Arc<FjallStorage>> = (0..N)
             .map(|i| Arc::new(FjallStorage::open(&root.join(format!("iso-{i}"))).unwrap()))
             .collect();
+        // What one barrier costs here, without a store around it.
+        let barrier_ms = || {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(root.join("barrier")).unwrap();
+            (0..20)
+                .map(|_| {
+                    file.write_all(&[7; 512]).unwrap();
+                    let start = Instant::now();
+                    file.sync_data().unwrap();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::MAX, f64::min)
+        };
         let mut ratio = 0.0;
+        let mut parallel_ms = f64::MAX;
         for attempt in 0..ATTEMPTS {
             let shared_ms = run(&shared, "shared", attempt);
             let isolated_ms = run(&isolated, "iso", attempt);
@@ -1878,9 +1892,20 @@ mod tests {
             println!("  ratio            : {ratio:8.2}x   (ideal serialization = {N}x)");
             println!();
 
+            parallel_ms = parallel_ms.min(isolated_ms);
             if ratio > 2.0 && ratio < 3.0 * N as f64 {
                 break;
             }
+        }
+        // N barriers in a row cannot take twice the parallel arm's time where
+        // a barrier is nearly free (CI's virtual disk: 0.5 ms for the arm).
+        let barriers_ms = barrier_ms() * N as f64;
+        if ratio <= 2.0 && barriers_ms <= 2.0 * parallel_ms {
+            println!(
+                "not measurable on this disk: {N} barriers take {barriers_ms:.2} ms, \
+                 the parallel arm {parallel_ms:.2} ms"
+            );
+            return;
         }
 
         assert!(
