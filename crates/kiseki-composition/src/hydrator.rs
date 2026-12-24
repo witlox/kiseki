@@ -41,6 +41,7 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, SequenceNumber, ShardId};
 use kiseki_log::delta::{Delta, OperationType};
+use kiseki_log::shard_kernel::hydrator_admits;
 use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
 use crate::composition::{
@@ -243,20 +244,10 @@ impl Staging {
     }
 
     /// Current view of a composition, considering in-batch staging
-    /// over the durable storage state.
-    fn view(&self, store: &CompositionStore, id: CompositionId) -> Option<Composition> {
-        if self.removes.contains(&id) {
-            return None;
-        }
-        if let Some(comp) = self.puts.get(&id) {
-            return Some(comp.clone());
-        }
-        store.with_storage_locked(|s| s.get(id).ok().flatten())
-    }
-
-    /// [`Self::view`], for a delta that would do something else without the
-    /// row: a read that failed is not a row that is gone.
-    fn try_view(
+    /// over the durable storage state. A read that failed is not a row that
+    /// is gone: a delta judged by it would do something else here than on
+    /// the other nodes (I-V2).
+    fn view(
         &self,
         store: &CompositionStore,
         id: CompositionId,
@@ -342,7 +333,7 @@ impl Staging {
         let Some((in_ns, name, object)) = self.names.file(store, file)? else {
             return Ok(None);
         };
-        let row = self.try_view(store, object)?;
+        let row = self.view(store, object)?;
         let Some(row) = row.filter(|row| in_ns == ns && row.node.is_file()) else {
             return Ok(None);
         };
@@ -457,6 +448,8 @@ pub struct CompositionHydrator {
     /// Shard this hydrator is bound to. One hydrator instance polls
     /// exactly one shard; the registry spawns N instances for N shards.
     shard_id: ShardId,
+    /// Whether the two below were read from the store.
+    position_known: bool,
     /// Cache of the durable `last_applied_seq` for `shard_id` so most
     /// polls don't pay a backend read for the meta key. Refreshed on
     /// apply.
@@ -507,19 +500,12 @@ impl CompositionHydrator {
     /// in-memory caches.
     #[must_use]
     pub fn new(compositions: Arc<CompositionStore>, shard_id: ShardId) -> Self {
-        let (last_applied_cache, halted_cache) = compositions.with_storage_locked(|s| {
-            (
-                s.last_applied_seq(shard_id).unwrap_or(SequenceNumber(0)),
-                // Per-shard halt read (I-CP5b, issue #87 PR-2). Was a
-                // node-global flag before the amendment.
-                s.halted(shard_id).unwrap_or(false),
-            )
-        });
-        Self {
+        let mut hydrator = Self {
             compositions,
             shard_id,
-            last_applied_cache,
-            halted_cache,
+            position_known: false,
+            last_applied_cache: SequenceNumber(0),
+            halted_cache: false,
             transient_retry_threshold: read_transient_retry_threshold(),
             retry_interval: std::time::Duration::ZERO,
             last_retry: None,
@@ -529,7 +515,34 @@ impl CompositionHydrator {
             names: None,
             base_fetch: None,
             last_base_pull: None,
+        };
+        hydrator.read_position();
+        hydrator
+    }
+
+    /// Read where the store is and whether it is halted (per shard, I-CP5b).
+    /// Until that has worked nothing is applied: 0 in place of a position
+    /// that could not be read would apply the log again from its start.
+    fn read_position(&mut self) -> bool {
+        if !self.position_known {
+            let shard = self.shard_id;
+            let read = self
+                .compositions
+                .with_storage_locked(|s| Ok((s.last_applied_seq(shard)?, s.halted(shard)?)));
+            match read {
+                Ok((applied, halted)) => {
+                    self.last_applied_cache = applied;
+                    self.halted_cache = halted;
+                    self.position_known = true;
+                }
+                Err::<_, PersistentStoreError>(e) => tracing::error!(
+                    shard = %shard.0,
+                    error = %e,
+                    "composition hydrator: cannot read the store's position; not applying",
+                ),
+            }
         }
+        self.position_known
     }
 
     /// ADR-040 §D6.2: when halted on a pruned log, pull the shard base
@@ -662,27 +675,33 @@ impl CompositionHydrator {
         let namespace = staging.namespace(store, namespace_id);
         let condition = create.as_ref().map(|c| c.condition).unwrap_or_default();
         let starts_file = create.as_ref().is_some_and(|c| c.starts_file);
+        let mut create = create.unwrap_or_default();
+        let content_type = create.content_type.take();
         let mut node = Node::default();
-        let name = match name {
-            None => None,
-            Some(name) => {
+        let (name, content_type) = match (name, content_type) {
+            (None, None) => (None, None),
+            (name, content_type) => {
                 // The row's own tenant if the namespace is not registered.
-                let Some(tenant) = namespace
-                    .map(|n| n.0)
-                    .or_else(|| staging.view(store, id).map(|c| c.tenant_id))
-                else {
+                let tenant = if let Some(n) = namespace {
+                    Some(n.0)
+                } else {
+                    let row = staging.view(store, id);
+                    row.map_err(|e| lookup_failed(&e))?.map(|c| c.tenant_id)
+                };
+                let Some(tenant) = tenant else {
                     return Err(DeltaOutcome::TransientSkip {
                         reason: "namespace_not_registered",
                     });
                 };
                 let key = self.name_key(tenant).await?;
-                let sealed = store.seal_name(namespace_id, &name, key.as_ref());
-                let target = |t: &str| key.seal_attribute(id, t);
-                match sealed.and_then(|name| {
-                    node = Node::of(create.unwrap_or_default(), target)?;
-                    Ok(name)
+                let name = name.map(|n| store.seal_name(namespace_id, &n, key.as_ref()));
+                let attribute = |t: &str| key.seal_attribute(id, t);
+                let content_type = content_type.as_deref().map(attribute);
+                match name.transpose().and_then(|name| {
+                    node = Node::of(create, attribute)?;
+                    Ok((name, content_type.transpose()?))
                 }) {
-                    Ok(name) => Some(name),
+                    Ok(sealed) => sealed,
                     Err(e) => {
                         tracing::warn!(
                             shard = %self.shard_id.0,
@@ -702,6 +721,7 @@ impl CompositionHydrator {
             namespace,
             size,
             name,
+            content_type,
             chunk_plaintext_lens,
             perspective_seq,
             node,
@@ -768,8 +788,9 @@ impl CompositionHydrator {
     /// Open `delta`'s payload when the hydrator will decode it. `Ok(None)`:
     /// use `delta` as stored (no codec, or an operation the hydrator does
     /// not decode). `Err`: the outcome for a payload that cannot be
-    /// opened (I-CP6): an unavailable key stalls, a shredded tenant or an
-    /// unsealed or unauthenticated payload is a permanent skip.
+    /// opened (I-CP6): an unavailable key or a payload that does not
+    /// authenticate stalls, a shredded tenant or an unsealed payload is a
+    /// permanent skip.
     async fn open_payload(&self, delta: &Delta) -> Result<Option<Delta>, DeltaOutcome> {
         let Some(codec) = self.codec.as_ref() else {
             return Ok(None);
@@ -800,11 +821,15 @@ impl CompositionHydrator {
             Err(DeltaCodecError::TenantShredded) => Err(DeltaOutcome::PermanentSkip {
                 reason: skip_reason::TENANT_SHREDDED,
             }),
-            Err(DeltaCodecError::NotSealed | DeltaCodecError::Undecryptable) => {
-                Err(DeltaOutcome::PermanentSkip {
-                    reason: skip_reason::UNSEALED_OR_UNDECRYPTABLE,
-                })
-            }
+            // Every node sees the same bytes.
+            Err(DeltaCodecError::NotSealed) => Err(DeltaOutcome::PermanentSkip {
+                reason: skip_reason::UNSEALED,
+            }),
+            // Other nodes may have the right key: passing it would lose an
+            // acknowledged write here.
+            Err(DeltaCodecError::Undecryptable) => Err(DeltaOutcome::TransientSkip {
+                reason: skip_reason::UNDECRYPTABLE,
+            }),
         }
     }
 
@@ -854,6 +879,9 @@ impl CompositionHydrator {
     #[allow(clippy::too_many_lines)]
     pub async fn poll<L: LogOps + ?Sized>(&mut self, log: &L) -> u64 {
         let shard_id = self.shard_id;
+        if !self.read_position() {
+            return 0;
+        }
         // Cheap cache check; the durable flag was read into halted_cache
         // either at boot or by the prior poll's commit.
         if self.halted_cache {
@@ -943,6 +971,17 @@ impl CompositionHydrator {
 
         for delta in &deltas {
             if stop_at_first_transient {
+                break;
+            }
+            // I-V2: the store is the fold of the log without a gap. What
+            // comes before one is stored, and the next poll starts at it.
+            if !hydrator_admits(last_applied_in_batch.0, delta.header.sequence.0) {
+                tracing::error!(
+                    shard = %shard_id.0,
+                    applied = last_applied_in_batch.0,
+                    next = delta.header.sequence.0,
+                    "composition hydrator: the log's answer has a gap; not applying past it",
+                );
                 break;
             }
             let outcome = match self.open_payload(delta).await {
@@ -1249,6 +1288,7 @@ struct CreateRow {
     namespace: Option<(kiseki_common::ids::OrgId, ShardId)>,
     size: u64,
     name: Option<SealedName>,
+    content_type: Option<crate::naming::SealedAttribute>,
     chunk_plaintext_lens: Option<Vec<u32>>,
     perspective_seq: Option<PerspectiveSeq>,
     node: Node,
@@ -1277,13 +1317,17 @@ fn stage_create(
         namespace,
         size,
         name,
+        content_type,
         chunk_plaintext_lens,
         perspective_seq,
         node,
         condition,
         starts_file,
     } = row;
-    let there = staging.view(store, comp_id).is_some();
+    let there = match staging.view(store, comp_id) {
+        Ok(row) => row.is_some(),
+        Err(e) => return lookup_failed(&e),
+    };
     let at = delta.header.sequence;
     if there && condition != NameCondition::Any {
         // Applied before. The file may have a later version or another name by
@@ -1358,7 +1402,7 @@ fn stage_create(
         version: 1,
         size,
         has_inline_data,
-        content_type: None,
+        content_type,
         // Per-chunk plaintext lens ride along in the create-delta
         // payload when the producer carried them (currently only
         // S3 multipart `complete_multipart`, where parts have
@@ -1396,7 +1440,11 @@ fn stage_update(
         };
     };
     let chunks = delta.header.chunk_refs.clone();
-    let Some(mut comp) = staging.view(store, comp_id) else {
+    let row = match staging.view(store, comp_id) {
+        Ok(row) => row,
+        Err(e) => return lookup_failed(&e),
+    };
+    let Some(mut comp) = row else {
         // Either no prior Create on this node, or a prior Delete in
         // the same batch killed it. Transient: a future poll with the
         // Create's delta replicated will let this Update go through.
@@ -1433,9 +1481,9 @@ fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> Delt
 }
 
 fn lookup_failed(e: &PersistentStoreError) -> DeltaOutcome {
-    tracing::warn!(error = %e, "composition hydrator: cannot look up a name; will retry");
+    tracing::warn!(error = %e, "composition hydrator: cannot read the store; will retry");
     DeltaOutcome::TransientSkip {
-        reason: "name_lookup",
+        reason: "store_read",
     }
 }
 
@@ -1472,11 +1520,11 @@ fn try_change(
         staging.remove(object);
         return Ok(true);
     };
-    let Some(moved) = staging.try_view(store, object)? else {
+    let Some(moved) = staging.view(store, object)? else {
         return Ok(false);
     };
     let replaced = match staging.name_now(store, ns, &to.token)? {
-        Some((id, _)) if id != object => staging.try_view(store, id)?,
+        Some((id, _)) if id != object => staging.view(store, id)?,
         _ => None,
     };
     if let Some(gone) = replaced {
@@ -1523,7 +1571,11 @@ fn stage_migrate_chunk_locations(
     };
     // Apply against the staged-or-durable view; the same composition
     // can appear in an earlier Create + this Migrate in one batch.
-    let Some(mut comp) = staging.view(store, decoded.composition_id) else {
+    let row = match staging.view(store, decoded.composition_id) {
+        Ok(row) => row,
+        Err(e) => return lookup_failed(&e),
+    };
+    let Some(mut comp) = row else {
         return DeltaOutcome::PermanentSkip {
             reason: "migrate_chunk_locations_unknown_composition",
         };
@@ -2765,6 +2817,16 @@ mod tests {
     struct HaltWriteFails {
         inner: crate::persistent::MemoryStorage,
         fail_halt: Arc<std::sync::atomic::AtomicBool>,
+        fail_reads: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl HaltWriteFails {
+        fn may_read(&self) -> Result<(), crate::persistent::PersistentStoreError> {
+            if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected: read fails").into());
+            }
+            Ok(())
+        }
     }
 
     impl crate::persistent::CompositionStorage for HaltWriteFails {
@@ -2793,6 +2855,7 @@ mod tests {
             &self,
             id: CompositionId,
         ) -> Result<Option<Composition>, crate::persistent::PersistentStoreError> {
+            self.may_read()?;
             self.inner.get(id)
         }
         fn count(&self) -> Result<u64, crate::persistent::PersistentStoreError> {
@@ -2901,6 +2964,7 @@ mod tests {
             shard_id: ShardId,
         ) -> Result<kiseki_common::ids::SequenceNumber, crate::persistent::PersistentStoreError>
         {
+            self.may_read()?;
             self.inner.last_applied_seq(shard_id)
         }
         fn stuck_state(
@@ -2934,6 +2998,57 @@ mod tests {
         }
     }
 
+    /// @lemma I-V2. A node whose disk fails a read must not pass over an entry
+    /// that the other nodes apply, nor take its position for the log's start.
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_decides_nothing() {
+        let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail = |on| fail_reads.store(on, std::sync::atomic::Ordering::SeqCst);
+        let store = CompositionStore::with_storage(Box::new(HaltWriteFails {
+            inner: crate::persistent::MemoryStorage::new(),
+            fail_halt: Arc::default(),
+            fail_reads: Arc::clone(&fail_reads),
+        }));
+        for ns in fresh_store_with_default_ns().list_namespaces() {
+            store.add_namespace(ns);
+        }
+        let store = Arc::new(store);
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = CompositionId(uuid::Uuid::from_u128(7));
+        let mut migrate = build_delta_at_seq(
+            2,
+            crate::composition::encode_migrate_chunk_locations_payload(
+                id,
+                "cold",
+                kiseki_common::SlabId(uuid::Uuid::from_u128(9)),
+                &[],
+            ),
+        );
+        migrate.header.operation = OperationType::MigrateChunkLocations;
+        let create = build_delta_at_seq(1, enc_create(id, ns_id, 1));
+        let log = shard_log(vec![create, migrate], 1, 2);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        hydrator.batch_window = 1;
+        assert_eq!(hydrator.poll(&log).await, 1);
+
+        fail(true);
+        assert_eq!(hydrator.poll(&log).await, 0);
+        assert_eq!(hydrator.last_applied().0, 1, "passed over an entry");
+        let mut restarted =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        assert_eq!(
+            restarted.poll(&log).await,
+            0,
+            "applied from the start again"
+        );
+
+        fail(false);
+        assert_eq!(restarted.poll(&log).await, 1);
+        assert_eq!(restarted.last_applied().0, 2);
+    }
+
     /// #374 item 2: a halt that did not reach storage must not be taken
     /// as halted. Before, `enter_halt_mode` discarded the write's result
     /// and set `halted_cache` anyway, so a restart came back un-halted.
@@ -2944,6 +3059,7 @@ mod tests {
         let store = CompositionStore::with_storage(Box::new(HaltWriteFails {
             inner: crate::persistent::MemoryStorage::new(),
             fail_halt: Arc::clone(&fail_halt),
+            fail_reads: Arc::default(),
         }));
         let base = fresh_store_with_default_ns();
         for ns in base.list_namespaces() {
@@ -2977,6 +3093,26 @@ mod tests {
         assert_eq!(hydrator.poll(&log).await, 0, "still a gap: nothing applied");
         assert!(hydrator.halted(), "the retried halt is durable");
         assert!(store.with_storage_locked(|s| s.halted(shard).unwrap()));
+    }
+
+    /// @lemma I-V2. A gap further on in the log's answer is a gap too: what is
+    /// before it is stored, nothing after it, and the next poll halts there.
+    #[tokio::test]
+    async fn a_gap_inside_the_window_is_not_passed() {
+        let store = fresh_store_with_default_ns();
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u64| CompositionId(uuid::Uuid::from_u128(u128::from(n)));
+        let at = |n| build_delta_at_seq(n, enc_create(id(n), ns_id, 1));
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let log = shard_log(vec![at(1), at(2), at(4)], 1, 4);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        assert_eq!(hydrator.poll(&log).await, 2);
+        assert_eq!(hydrator.last_applied().0, 2);
+        assert!(store.get(id(2)).is_ok());
+        assert!(store.get(id(4)).is_err(), "applied past a gap");
+        assert_eq!(hydrator.poll(&log).await, 0);
+        assert!(hydrator.halted());
     }
 
     #[tokio::test]
@@ -3746,7 +3882,11 @@ mod tests {
             });
             let mut payload =
                 encode_composition_create_payload(id(c), ns_id, 1, Some("n"), &[], Some(seq));
-            crate::composition::starts_file(&mut payload).unwrap();
+            let node = crate::node::NodeCreate {
+                starts_file: true,
+                ..Default::default()
+            };
+            crate::composition::describe_object(&mut payload, &node).unwrap();
             payload
         };
         for order in [[1, 2], [2, 1]] {
@@ -3986,62 +4126,30 @@ mod tests {
         assert_eq!(store.get(newer).unwrap().size, 2);
     }
 
-    /// P4 (#226) adversarial-review BLOCKER regression: S3 `PutObject`
-    /// sets the Content-Type AFTER the write ack, which on the
-    /// volatile path mutates only the overlay row — no delta carries
-    /// `content_type` (it was ingress-local even pre-P4). The
-    /// hydrator's `stage_create` materializes the durable row with
-    /// `content_type: None`, so a drain that simply dropped the
-    /// overlay row would permanently revert the Content-Type to
-    /// `None` after the hydration lag. The drain-time metadata merge
-    /// must write the overlay-held value through to the durable row.
+    /// The Content-Type of an object is in its Create, so every node stores it,
+    /// sealed (I-L7), also for an object without a name.
     #[tokio::test]
-    async fn hydrator_drain_merges_overlay_content_type_into_durable_row() {
+    async fn an_object_has_its_content_type_from_the_log() {
         let store = fresh_store_with_default_ns();
         let (log, shard_id) = fresh_log();
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
-        let seq = kiseki_log::intent::PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
-            physical_ms: 1,
-            logical: 0,
-            node_id: NodeId(7),
-        });
-
-        // Ingress: volatile create at ack, then the post-ack
-        // Content-Type set (the s3.rs put_object shape).
-        let comp_id = store
-            .create_with_name_volatile(ns_id, "obj", None, vec![], 64, &key())
-            .unwrap();
-        store
-            .set_content_type(comp_id, Some("application/json"), &key())
-            .unwrap();
-
-        // The Create delta the async committer incorporates — it does
-        // NOT carry the content type.
-        let payload =
-            encode_composition_create_payload(comp_id, ns_id, 64, Some("obj"), &[], Some(seq));
-        append_create(&log, shard_id, payload, vec![]).await;
-
+        let id = |n| CompositionId(uuid::Uuid::from_u128(n));
+        let node = crate::node::NodeCreate {
+            content_type: Some("application/json".into()),
+            ..Default::default()
+        };
+        for (n, name) in [(1, Some("obj")), (2, None)] {
+            let mut payload = encode_composition_create_payload(id(n), ns_id, 64, name, &[], None);
+            crate::composition::describe_object(&mut payload, &node).unwrap();
+            append_create(&log, shard_id, payload, vec![]).await;
+        }
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
-        assert_eq!(hydrator.poll(&log).await, 1);
-
-        // Overlay drained...
-        assert_eq!(store.pending_len(), 0, "apply must drain the overlay row");
-        // ...and the DURABLE row (raw storage — what every read after
-        // the hydration lag serves) carries the merged Content-Type.
-        let durable = store
-            .with_storage_locked(|s| s.get(comp_id).unwrap())
-            .expect("durable row materialized");
-        assert_eq!(
-            opened(&durable).as_deref(),
-            Some("application/json"),
-            "Content-Type set within the hydration lag reverted to None at drain",
-        );
-        // Read path agrees post-drain.
-        assert_eq!(
-            content_type(&store, comp_id).as_deref(),
-            Some("application/json"),
-        );
+        assert_eq!(hydrator.poll(&log).await, 2);
+        for n in [1, 2] {
+            let stored = content_type(&store, id(n));
+            assert_eq!(stored.as_deref(), Some("application/json"));
+        }
     }
 
     // ADR-040 §D6.2 (#370): a hydrator halted on a pruned log pulls the

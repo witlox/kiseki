@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4994,7 +4994,7 @@
+         };
+ 
+         // With a log it is in the object's Create.
+-        if let (None, Some(content_type)) = (&log, req.content_type.as_deref()) {
++        if let (None, Some(content_type)) = (&log, req.content_type.as_deref().filter(|_| false)) { // MUTANT
+             let key = self.tenant_name_key(emit_params.1).await?;
+             self.compositions
+                 .set_content_type(comp_id, content_type, key.as_ref())

@@ -211,6 +211,9 @@ pub struct WriteRequest {
     /// node has applied it. With `comp_id_override` it can be sent again if it
     /// had no answer. `NotFound`: the file has ended, and nothing is stored.
     pub continues: Option<CompositionId>,
+    /// The Content-Type of an S3 object (RFC 6838). It goes into the log with
+    /// the object, so every node answers with it.
+    pub content_type: Option<String>,
 }
 
 /// HTTP-derived conditional check applied to a `WriteRequest` against
@@ -295,19 +298,6 @@ pub trait GatewayOps: Send + Sync {
     /// callers should batch (e.g. only invoke on actual `fsync(2)`,
     /// not on `close(2)`).
     async fn fsync_pending(&self) -> Result<(), GatewayError> {
-        Ok(())
-    }
-
-    /// Attach a Content-Type to a composition (RFC 6838 round-trip via
-    /// composition metadata; survives across gateway instances). Default
-    /// no-op for backends that don't track per-object metadata; the
-    /// in-memory and persistent backends should override.
-    async fn set_object_content_type(
-        &self,
-        composition_id: CompositionId,
-        content_type: Option<String>,
-    ) -> Result<(), GatewayError> {
-        let _ = (composition_id, content_type);
         Ok(())
     }
 
@@ -849,6 +839,7 @@ mod tests {
             tier: None,
             surface: WriteSurface::S3,
             continues: None,
+            content_type: None,
         };
         let cloned = req.clone();
         assert_eq!(
@@ -879,6 +870,7 @@ mod tests {
             tier: None,
             surface: WriteSurface::S3,
             continues: None,
+            content_type: None,
         };
         assert_eq!(req.clone().forwarded_from_node, Some(7));
     }

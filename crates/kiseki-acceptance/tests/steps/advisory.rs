@@ -753,6 +753,7 @@ async fn when_client_reads_writes(w: &mut KisekiWorld, _comp: String) {
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("data-path write must succeed despite advisory outage");

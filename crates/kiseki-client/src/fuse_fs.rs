@@ -407,6 +407,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             // decoupled; always synchronous.
             surface: WriteSurface::Fuse,
             continues: None,
+            content_type: None,
         })
     }
 
@@ -512,6 +513,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             // decoupled; always synchronous.
             surface: WriteSurface::Fuse,
             continues: None,
+            content_type: None,
         })
     }
 

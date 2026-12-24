@@ -54,6 +54,13 @@
   is #343's fix plus, for the scrub's absent-row case, the TTL covering
   the intent window (timing, recorded in the row, not a kernel fact).
 
+  **`I-V2` (2026-12-24), `bridge_I_V2`.** The hydrator applies an entry only
+  if `hydrator_admits(applied, seq)`: the one that follows what its store
+  holds. By induction every view is the fold of its log up to its watermark.
+  That only the hydrator writes a view, and that a read is answered from a
+  view, are hypotheses about the code. Replace the kernel predicate by
+  `True` and the induction fails.
+
   The predicates are restated byte-identical under `kernel-bridge-sync`
   markers. The view-pin ones are imported from `BridgeViewPinKernel`.
 -/
@@ -74,6 +81,10 @@ def u64Max : Nat := 18446744073709551615
 def SatisfiesIL3NextSeq (tip next : Nat) : Prop :=
   (tip < u64Max → next = tip + 1 ∧ tip < next) ∧
   (tip = u64Max → next = u64Max)
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIV2Admits
+def SatisfiesIV2Admits (applied seq : Nat) (admits : Bool) : Prop :=
+  admits = true ↔ seq = applied + 1
 
 -- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesICS1IntentQuorum
 def SatisfiesICS1IntentQuorum (durable minAcks voters : Nat) (met : Bool) : Prop :=
@@ -455,5 +466,171 @@ theorem bridge_I_L3 (E : Exec)
     exact List.prefix_refl _
   · rw [hs, h, apply_at_next_appends st next d hk hlt]
     exact List.prefix_append _ _
+
+/-! ## `I-V2`: a view is the fold of its log up to its watermark
+
+Under D27a = (a) a shard's views are the composition stores of the nodes that
+hold it, each written by that node's hydrator (`hydrator.rs`,
+`CompositionHydrator::poll`). For every entry of the log's answer the hydrator
+asks `hydrator_admits(applied, seq)`, and stops at one that is refused. The
+position and the rows are committed in one batch (`I-CP1`). -/
+
+/-- What one poll does to a store at position `w` with content `σ`: it applies
+    entries of the log, each admitted by the kernel. The entry at sequence
+    `seq` is at place `seq - 1` (`I-L3`, `DeltaStore.abs`). -/
+inductive Applied (L : List Delta) (w : Nat) (σ : State) : Nat → State → Prop
+  | none : Applied L w σ w σ
+  | next {w' : Nat} {σ' : State} (seq : Nat) (d : Delta) :
+      Applied L w σ w' σ' → SatisfiesIV2Admits w' seq true → L[seq - 1]? = some d →
+      Applied L w σ seq (apply σ' d)
+
+/-- A poll takes the fold of a prefix to the fold of a longer one. This is
+    where the kernel is needed: with a gap, `apply σ' d` is not the fold of
+    `L.take seq`. -/
+theorem applied_is_fold (init : State) (L : List Delta) (w w' : Nat) (σ σ' : State)
+    (h : Applied L w σ w' σ') (hw : w ≤ L.length) (hσ : σ = fold init (L.take w)) :
+    w' ≤ L.length ∧ σ' = fold init (L.take w') := by
+  induction h with
+  | none => exact ⟨hw, hσ⟩
+  | next seq d _ hk hd ih =>
+    obtain ⟨_, hc⟩ := ih
+    have hs := hk.mp rfl
+    subst hs
+    rw [Nat.add_sub_cancel] at hd
+    obtain ⟨hlt, _⟩ := List.getElem?_eq_some_iff.mp hd
+    refine ⟨hlt, ?_⟩
+    rw [List.take_add_one, hd, hc]
+    unfold fold
+    rw [List.foldl_append]
+    rfl
+
+/-- **Bridge to `I_V2`** from `hydrator_admits`.
+    - `h3`: committed entries stay (`I-L3`).
+    - `hinit`: the state a shard was created with stays, while a view of it
+      exists.
+    - `hview`: a view is new and empty but for that state, or it comes from a
+      view of the same shard one step earlier by what a poll does. A store
+      that installed a peer's base (ADR-040 §D6.2) comes from that peer's.
+      So nothing but the hydrator writes a view, and an entry that it passes
+      without a change is one that every node passes: it is read here as an
+      entry that changes nothing.
+    - `hread`: a read is answered from a view of the key's shard, at its
+      watermark. In code: from the store, never from a row the node holds
+      until the log has it.
+
+    `hview` and `hread` are premises about the code, not consequences of the
+    kernel; `hread` is most of the lemma's second half. Read with a key that
+    is an object's id: which object a name leads to is decided by more than
+    the entry itself (a name's perspective, a condition, a rename that touches
+    two names), and `apply` has no such entries. So the lookup of a name is
+    not covered. In a namespace with several shards, or with the slab
+    compactor on, `hview` is false in the code (adversary review of
+    2026-12-24, F1 and F2 in `enforcement-parity.md`), which is why the
+    evidence row says WIRED.
+
+    The one entry that nodes may read differently is a shredded
+    tenant's: a node that applied it before the shred keeps rows that nobody
+    can open. The map reads both as the tenant's data being gone, which is
+    `I-K5`'s to show and not proved here. -/
+theorem bridge_I_V2 (E : Exec) (h3 : I_L3 E)
+    (hinit : ∀ t, ∀ Y ∈ (E.sys t).derived,
+      ((E.sys (t + 1)).shards Y.shard).init = ((E.sys t).shards Y.shard).init)
+    (hnew : ∀ X ∈ (E.sys 0).derived,
+      X.w = 0 ∧ X.content = ((E.sys 0).shards X.shard).init)
+    (hview : ∀ t, ∀ X ∈ (E.sys (t + 1)).derived,
+      (X.w = 0 ∧ X.content = ((E.sys (t + 1)).shards X.shard).init) ∨
+      ∃ Y ∈ (E.sys t).derived, Y.shard = X.shard ∧
+        Applied ((E.sys (t + 1)).shards X.shard).log Y.w Y.content X.w X.content)
+    (hread : ∀ t r w v, E.label t = .read r → r.answer = .ok w v →
+      ∃ X ∈ (E.sys t).derived, X.shard = (E.sys t).map r.key ∧ X.w = w ∧
+        v = X.content r.key) :
+    I_V2 E := by
+  have hfresh : ∀ (S : Shard) (X : Derived), X.w = 0 ∧ X.content = S.init →
+      X.w ≤ S.log.length ∧ X.content = S.viewAt X.w := by
+    intro S X h
+    obtain ⟨hw, hc⟩ := h
+    rw [hw, hc]
+    exact ⟨Nat.zero_le _, rfl⟩
+  have hall : ∀ t, ∀ X ∈ (E.sys t).derived,
+      X.w ≤ ((E.sys t).shards X.shard).log.length ∧
+      X.content = ((E.sys t).shards X.shard).viewAt X.w := by
+    intro t
+    induction t with
+    | zero => exact fun X hX => hfresh _ X (hnew X hX)
+    | succ n ih =>
+      intro X hX
+      rcases hview n X hX with h | ⟨Y, hY, hs, happ⟩
+      · exact hfresh _ X h
+      · obtain ⟨hw, hc⟩ := ih Y hY
+        have hi := hinit n Y hY
+        rw [hs] at hw hc hi
+        obtain ⟨more, hlog⟩ := h3 n X.shard
+        have hw' : Y.w ≤ ((E.sys (n + 1)).shards X.shard).log.length := by
+          rw [← hlog, List.length_append]
+          exact Nat.le_trans hw (Nat.le_add_right _ _)
+        refine applied_is_fold _ _ _ _ _ _ happ hw' ?_
+        rw [hc, hi, ← hlog, List.take_append_of_le_length hw]
+        rfl
+  refine ⟨hall, ?_⟩
+  intro t r w v hl ha
+  obtain ⟨X, hX, hs, hw, hv⟩ := hread t r w v hl ha
+  obtain ⟨h1, h2⟩ := hall t X hX
+  rw [hs, hw] at h1 h2
+  exact ⟨h1, by rw [hv, h2]⟩
+
+/-- Non-vacuity: a poll does apply two entries, and the kernel refuses the
+    second one as the first. -/
+theorem witness_applied (σ : State) (d d' : Delta) :
+    Applied [d, d'] 0 σ 2 (apply (apply σ d) d') ∧ ¬ SatisfiesIV2Admits 0 2 true := by
+  refine ⟨?_, ?_⟩
+  · exact .next 2 d' (.next 1 d .none ⟨fun _ => rfl, fun _ => rfl⟩ rfl)
+      ⟨fun _ => rfl, fun _ => rfl⟩ rfl
+  · intro h
+    exact absurd (h.mp rfl) (by decide)
+
+/-! An execution that meets every hypothesis of `bridge_I_V2` with a view
+that moves and a read that it answers. -/
+
+def viewDelta : Delta := ⟨0, (0, 0), 0, 0, 0, [], false⟩
+
+def viewCfg : Cfg := ⟨fun _ => 1, fun _ => Nat.le_refl 1, fun _ => false, fun _ r => r, 0⟩
+
+def viewSys (t : Nat) : Sys :=
+  { now := t, shards := fun _ => { used := true, log := [viewDelta] }, map := fun _ => (0, 0),
+    durable := fun _ => false, holds := [], pins := [],
+    derived := [match t with
+      | 0 => ⟨(0, 0), 0, State.empty⟩
+      | _ + 1 => ⟨(0, 0), 1, apply State.empty viewDelta⟩],
+    sysKeys := [], tenantKey := fun _ => .live, copies := fun _ => 1, cpLog := [], audit := [] }
+
+def viewRead : Read :=
+  ⟨0, (0, 0), 0, .object, none, 0, 0, 0, .ok 1 (some viewDelta)⟩
+
+def viewExec : Exec :=
+  ⟨viewCfg, viewSys, fun t => match t with | 1 => .read viewRead | _ => .noop⟩
+
+theorem witness_I_V2 : I_V2 viewExec := by
+  refine bridge_I_V2 viewExec (fun _ _ => List.prefix_refl _) (fun _ _ _ => rfl) ?_ ?_ ?_
+  · intro X hX
+    cases hX with
+    | head => exact ⟨rfl, rfl⟩
+    | tail _ h => cases h
+  · intro t X hX
+    cases hX with
+    | tail _ h => cases h
+    | head =>
+      right
+      cases t with
+      | zero =>
+        exact ⟨_, .head _, rfl, .next 1 viewDelta .none ⟨fun _ => rfl, fun _ => rfl⟩ rfl⟩
+      | succ t => exact ⟨_, .head _, rfl, .none⟩
+  · intro t r w v hl ha
+    match t with
+    | 0 => cases hl
+    | 1 =>
+      cases hl
+      cases ha
+      exact ⟨_, .head _, rfl, rfl, rfl⟩
+    | t + 2 => cases hl
 
 end Kiseki.Theorem.BridgeLogShardKernel

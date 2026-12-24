@@ -82,6 +82,7 @@ async fn build_gateway_with_cache_disabled() -> (Arc<InMemoryGateway>, Compositi
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("warm-put");

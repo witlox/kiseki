@@ -145,9 +145,11 @@ impl GatewayOps for RemoteHttpGateway {
         let key = uuid::Uuid::new_v4().to_string();
         let url = format!("{}/{}/{}", self.base_url, ns, key);
 
-        let resp = self
-            .client
-            .put(&url)
+        let mut put = self.client.put(&url);
+        if let Some(content_type) = &req.content_type {
+            put = put.header("content-type", content_type);
+        }
+        let resp = put
             .body(req.data.clone())
             .send()
             .await
@@ -332,19 +334,6 @@ impl GatewayOps for RemoteHttpGateway {
                 resp.status()
             )));
         }
-        Ok(())
-    }
-
-    async fn set_object_content_type(
-        &self,
-        _composition_id: CompositionId,
-        _content_type: Option<String>,
-    ) -> Result<(), GatewayError> {
-        // The S3 server does not expose a dedicated endpoint for
-        // updating Content-Type after initial PUT. Content-Type is set
-        // at write time via the Content-Type header on PutObject.
-        // This is a no-op on the remote HTTP path; the trait's default
-        // would suffice but we override to make the intent explicit.
         Ok(())
     }
 

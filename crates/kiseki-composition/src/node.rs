@@ -65,6 +65,8 @@ pub struct NodeCreate {
     /// the namespace has several shards: they have no common order, so nodes
     /// would disagree about whose file it goes on with.
     pub starts_file: bool,
+    /// The Content-Type of an S3 object.
+    pub content_type: Option<String>,
 }
 
 /// A Rename's payload, and a Delete's that is by name: it holds only while

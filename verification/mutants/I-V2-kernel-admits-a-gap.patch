@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/shard_kernel.rs b/crates/kiseki-log/src/shard_kernel.rs
+--- a/crates/kiseki-log/src/shard_kernel.rs
++++ b/crates/kiseki-log/src/shard_kernel.rs
+@@ -117,7 +117,7 @@
+     if seq <= applied {
+         false
+     } else {
+-        (seq - applied) == 1
++        (seq - applied) >= 1 // MUTANT
+     }
+ }
+ 

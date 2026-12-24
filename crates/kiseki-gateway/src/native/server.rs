@@ -928,6 +928,7 @@ impl ServerImpl {
                 // (bounded-stale per ADR-014); a POSIX one is not.
                 surface,
                 continues: None,
+                content_type: None,
             };
             match self.ops.write_with_forwarding(wreq).await {
                 Ok(r) => r,
@@ -1006,6 +1007,7 @@ impl ServerImpl {
                 // (bounded-stale per ADR-014); a POSIX one is not.
                 surface,
                 continues: None,
+                content_type: None,
             };
             self.ops.write(wreq).await.map_err(map_gateway_error)?
         };

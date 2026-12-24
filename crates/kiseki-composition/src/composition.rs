@@ -607,17 +607,12 @@ pub fn encode_flush_payload(
     Ok(out)
 }
 
-/// Say in the Create payload of an S3 object that it starts a file of its own
-/// (`NodeCreate::starts_file`).
+/// Say in the Create payload of an S3 object what `node` says of it.
 ///
 /// # Errors
 /// `CompositionError::Storage` if that cannot be encoded.
-pub fn starts_file(payload: &mut Vec<u8>) -> Result<(), CompositionError> {
-    let node = NodeCreate {
-        starts_file: true,
-        ..NodeCreate::default()
-    };
-    let node = postcard::to_stdvec(&node).map_err(crate::persistent::PersistentStoreError::from)?;
+pub fn describe_object(payload: &mut Vec<u8>, node: &NodeCreate) -> Result<(), CompositionError> {
+    let node = postcard::to_stdvec(node).map_err(crate::persistent::PersistentStoreError::from)?;
     payload.extend_from_slice(&node);
     Ok(())
 }
@@ -1380,34 +1375,21 @@ impl CompositionStore {
         Ok(self.storage.list_in_namespace(ns_id)?)
     }
 
-    /// Attach a Content-Type to an existing composition (RFC 6838
-    /// round-trip). Returns `Err(CompositionNotFound)` if the
-    /// composition doesn't exist. Idempotent: overwrites any prior
-    /// value.
+    /// Attach a Content-Type (RFC 6838), sealed under the composition's own key
+    /// (I-L7). Only for a store without a log: with one it is in the object's
+    /// Create, and only the hydrator stores it (I-V2).
     ///
     /// # Errors
-    ///
-    /// Returns `CompositionError::CompositionNotFound` if `id` is
-    /// not in the store; `CompositionError::Storage` on backend
-    /// failure.
+    /// `CompositionNotFound`; `Storage` on backend failure; `Name` if it cannot
+    /// be sealed.
     pub fn set_content_type(
         &self,
         id: CompositionId,
-        content_type: Option<&str>,
+        content_type: &str,
         key: &dyn NameKey,
     ) -> Result<(), CompositionError> {
-        let content_type = content_type
-            .map(|v| key.seal_attribute(id, v))
-            .transpose()?;
+        let content_type = Some(key.seal_attribute(id, content_type)?);
         let _g = self.id_locks[id_shard(id)].lock();
-        // P4 (#226): metadata ops on a fresh (volatile) row mutate the
-        // overlay in place — the durable backend doesn't have the row
-        // yet and a storage-only read would 404 within the hydration
-        // lag window.
-        if let Some(Held { row: comp, .. }) = self.pending.write().get_mut(&id) {
-            comp.content_type = content_type;
-            return Ok(());
-        }
         let mut comp = self
             .storage
             .get(id)?
@@ -2339,92 +2321,15 @@ impl CompositionStore {
     /// semantics as [`Self::discard_volatile`]: a newer pending bind
     /// on the same name survives.
     ///
-    /// Pre-P4-parity metadata merge (#226 adversarial blocker):
-    /// before the overlay row drops, ingress-local metadata it holds
-    /// (`content_type` — see [`Self::merge_drained_overlay_metadata`])
-    /// is written through to the freshly-materialized durable row.
-    /// Without the merge, a Content-Type set within the hydration lag
-    /// window would permanently revert to `None` here — no delta
-    /// carries it.
-    ///
-    /// Locking: takes the per-id shard lock (same order as
-    /// `set_content_type`: id-lock → `pending` → storage →
-    /// `read_cache`), so a concurrent `set_content_type` either
-    /// mutates the overlay before we remove it (we merge its value)
-    /// or misses the overlay after we release and takes the durable
-    /// path itself (its newer value wins). Safe to call from inside
-    /// the hydrator's `with_storage_locked` closure — that closure is
-    /// lock-free post-Mutex-removal (the storage round-trip in the
-    /// merge cannot deadlock against it), and the hydrator holds no
-    /// id-shard locks.
+    /// Called from the hydrator's `with_storage_locked`; it holds no per-id
+    /// lock there.
     pub fn drain_pending(&self, id: CompositionId) {
         let _g = self.id_locks[id_shard(id)].lock();
-        let overlay = self.pending.write().remove(&id);
+        self.pending.write().remove(&id);
         self.pending_names.write().stored(id);
-        if let Some(overlay) = overlay {
-            self.merge_drained_overlay_metadata(&overlay.row);
-        }
         // A `get` may have cached the row it read before the batch.
         self.read_cache.lock().pop(&id);
         self.unmark_deleted(id);
-    }
-
-    /// Pre-P4-parity (#226): write ingress-local overlay metadata
-    /// through to the freshly-durable row at drain time.
-    ///
-    /// `content_type` is the only production field today. No delta
-    /// carries it — it was ingress-local even pre-P4 (S3 `PutObject`
-    /// calls `set_object_content_type` AFTER the write ack), so the
-    /// row `stage_create` materializes always has `content_type:
-    /// None` and the overlay row holds the only copy. Pre-P4 the row
-    /// was durable at ack, `set_content_type` wrote storage directly,
-    /// and `stage_create`'s skip-on-exists preserved it; this merge
-    /// restores that parity on the volatile path.
-    ///
-    /// The other overlay-mutating arms need no merge: `update` /
-    /// `delete` convergence rides the Update / Delete deltas the
-    /// callers emit (sequence order beats the Create), and per the P4
-    /// review `update` / `rename` have no production emitters against
-    /// a volatile row today. A future overlay-only (delta-less) field
-    /// joins this merge by extending the comparison below.
-    ///
-    /// Caller must hold the per-id shard lock for `overlay.id`.
-    fn merge_drained_overlay_metadata(&self, overlay: &Composition) {
-        let Some(ct) = overlay.content_type.as_ref() else {
-            // Nothing ingress-local to merge — zero storage I/O on
-            // the common (no Content-Type) drain.
-            return;
-        };
-        let id = overlay.id;
-        match self.storage.get(id) {
-            Ok(Some(mut durable)) => {
-                if durable.content_type.as_ref() == Some(ct) {
-                    // Already merged (replayed drain) — no extra write.
-                    return;
-                }
-                durable.content_type = Some(ct.clone());
-                match self.storage.put(durable) {
-                    // Same publish discipline as `set_content_type`:
-                    // drop the cache entry under the id-shard lock.
-                    Ok(()) => {
-                        self.read_cache.lock().pop(&id);
-                    }
-                    Err(e) => tracing::warn!(
-                        comp_id = %id.0, error = %e,
-                        "drain_pending: content-type merge write failed — \
-                         Content-Type reverts to the durable value",
-                    ),
-                }
-            }
-            // The batch that drained this id also removed the row
-            // (Delete in the same poll) — nothing to merge onto.
-            Ok(None) => {}
-            Err(e) => tracing::warn!(
-                comp_id = %id.0, error = %e,
-                "drain_pending: content-type merge read failed — \
-                 Content-Type reverts to the durable value",
-            ),
-        }
     }
 
     /// Volatile-overlay size (gauge — rows currently pending durable
@@ -2879,11 +2784,6 @@ pub fn composition_hash_key(ns: NamespaceId, comp: CompositionId) -> [u8; 32] {
 mod tests {
     use super::*;
     use crate::naming::testing::{key, token};
-
-    /// The Content-Type of `id`, opened.
-    fn content_type(store: &CompositionStore, id: CompositionId) -> Option<String> {
-        opened(&store.get(id).unwrap())
-    }
 
     /// The Content-Type of `comp`, opened.
     fn opened(comp: &Composition) -> Option<String> {
@@ -4172,7 +4072,7 @@ mod tests {
         assert_eq!(v1.content_type, None);
 
         store
-            .set_content_type(id, Some("application/json"), &key())
+            .set_content_type(id, "application/json", &key())
             .unwrap();
 
         let after = store.get(id).unwrap();
@@ -4455,6 +4355,7 @@ mod tests {
                 mtime_ms: 3,
             }),
             starts_file: true,
+            content_type: Some("text/plain".into()),
         };
         let bytes = encode_node_create_payload(comp_id, ns_id, "a/link", &node).unwrap();
         let decoded = decode_composition_create_payload(&bytes).unwrap();
@@ -4819,21 +4720,6 @@ mod tests {
         }
 
         #[test]
-        fn set_content_type_sees_pending_row() {
-            let store = setup();
-            let id = store.create_volatile(test_ns(), vec![], 0).unwrap();
-
-            store
-                .set_content_type(id, Some("text/plain"), &key())
-                .unwrap();
-            assert_eq!(
-                opened(&store.get_written(id).unwrap()).as_deref(),
-                Some("text/plain")
-            );
-            assert!(store.with_storage_locked(|s| s.get(id).unwrap()).is_none());
-        }
-
-        #[test]
         fn delete_sees_pending_row_and_drops_names() {
             let store = setup();
             let id = store
@@ -4878,305 +4764,6 @@ mod tests {
             ));
             let res = store.rename(id, NamespaceId(uuid::Uuid::from_u128(20)));
             assert!(matches!(res, Err(CompositionError::CrossShardRename(_, _))));
-        }
-
-        /// Storage wrapper counting reads + writes — pins the
-        /// drain-time merge's storage-I/O contract: zero I/O on the
-        /// common no-Content-Type drain, exactly one get + one put on
-        /// a merge, get-only when the durable row already carries the
-        /// identical value.
-        struct CountingStorage {
-            inner: crate::persistent::MemoryStorage,
-            gets: Arc<std::sync::atomic::AtomicU64>,
-            puts: Arc<std::sync::atomic::AtomicU64>,
-        }
-
-        impl CountingStorage {
-            fn new() -> (
-                Self,
-                Arc<std::sync::atomic::AtomicU64>,
-                Arc<std::sync::atomic::AtomicU64>,
-            ) {
-                let gets = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let puts = Arc::new(std::sync::atomic::AtomicU64::new(0));
-                (
-                    Self {
-                        inner: crate::persistent::MemoryStorage::new(),
-                        gets: Arc::clone(&gets),
-                        puts: Arc::clone(&puts),
-                    },
-                    gets,
-                    puts,
-                )
-            }
-        }
-
-        impl crate::persistent::CompositionStorage for CountingStorage {
-            fn may_have_directories(
-                &self,
-                ns: NamespaceId,
-            ) -> Result<bool, crate::persistent::PersistentStoreError> {
-                self.inner.may_have_directories(ns)
-            }
-            fn export_shard_base(
-                &self,
-                shard_id: kiseki_common::ids::ShardId,
-            ) -> Result<crate::persistent::ShardBase, crate::persistent::PersistentStoreError>
-            {
-                self.inner.export_shard_base(shard_id)
-            }
-            fn install_shard_base(
-                &self,
-                base: crate::persistent::ShardBase,
-            ) -> Result<(), crate::persistent::PersistentStoreError> {
-                self.inner.install_shard_base(base)
-            }
-            fn namespaces(
-                &self,
-            ) -> Result<Vec<Namespace>, crate::persistent::PersistentStoreError> {
-                self.inner.namespaces()
-            }
-            fn get(
-                &self,
-                id: CompositionId,
-            ) -> Result<Option<Composition>, crate::persistent::PersistentStoreError> {
-                self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.inner.get(id)
-            }
-            fn count(&self) -> Result<u64, crate::persistent::PersistentStoreError> {
-                self.inner.count()
-            }
-            fn list_in_namespace(
-                &self,
-                ns: NamespaceId,
-            ) -> Result<Vec<Composition>, crate::persistent::PersistentStoreError> {
-                self.inner.list_in_namespace(ns)
-            }
-            fn put(
-                &self,
-                comp: Composition,
-            ) -> Result<(), crate::persistent::PersistentStoreError> {
-                self.puts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.inner.put(comp)
-            }
-            fn remove(
-                &self,
-                id: CompositionId,
-            ) -> Result<bool, crate::persistent::PersistentStoreError> {
-                self.inner.remove(id)
-            }
-            fn name_check(
-                &self,
-                ns: NamespaceId,
-            ) -> Result<Option<[u8; 32]>, crate::persistent::PersistentStoreError> {
-                self.inner.name_check(ns)
-            }
-            fn name_check_record(
-                &self,
-                ns: NamespaceId,
-                check: [u8; 32],
-            ) -> Result<(), crate::persistent::PersistentStoreError> {
-                self.inner.name_check_record(ns, check)
-            }
-            fn name_lookup(
-                &self,
-                ns: NamespaceId,
-                name: &crate::naming::NameToken,
-            ) -> Result<Option<CompositionId>, crate::persistent::PersistentStoreError>
-            {
-                self.inner.name_lookup(ns, name)
-            }
-            fn name_for(
-                &self,
-                id: CompositionId,
-            ) -> Result<
-                Option<(NamespaceId, crate::naming::SealedName)>,
-                crate::persistent::PersistentStoreError,
-            > {
-                self.inner.name_for(id)
-            }
-            fn file_lookup(
-                &self,
-                file: CompositionId,
-            ) -> Result<Option<crate::persistent::FileNow>, crate::persistent::PersistentStoreError>
-            {
-                self.inner.file_lookup(file)
-            }
-            fn file_named(
-                &self,
-                ns: NamespaceId,
-                name: &crate::naming::NameToken,
-            ) -> Result<
-                Option<(CompositionId, CompositionId)>,
-                crate::persistent::PersistentStoreError,
-            > {
-                self.inner.file_named(ns, name)
-            }
-            fn name_insert(
-                &self,
-                ns: NamespaceId,
-                name: crate::naming::SealedName,
-                id: CompositionId,
-            ) -> Result<(), crate::persistent::PersistentStoreError> {
-                self.inner.name_insert(ns, name, id)
-            }
-            fn name_seq_lookup(
-                &self,
-                ns: NamespaceId,
-                name: &crate::naming::NameToken,
-            ) -> Result<
-                Option<kiseki_log::intent::PerspectiveSeq>,
-                crate::persistent::PersistentStoreError,
-            > {
-                self.inner.name_seq_lookup(ns, name)
-            }
-            fn name_seq_record(
-                &self,
-                ns: NamespaceId,
-                name: crate::naming::NameToken,
-                seq: Option<kiseki_log::intent::PerspectiveSeq>,
-            ) -> Result<(), crate::persistent::PersistentStoreError> {
-                self.inner.name_seq_record(ns, name, seq)
-            }
-            fn name_remove(
-                &self,
-                ns: NamespaceId,
-                name: &crate::naming::NameToken,
-            ) -> Result<bool, crate::persistent::PersistentStoreError> {
-                self.inner.name_remove(ns, name)
-            }
-            fn name_list(
-                &self,
-                ns: NamespaceId,
-            ) -> Result<
-                Vec<(crate::naming::SealedName, CompositionId, CompositionId)>,
-                crate::persistent::PersistentStoreError,
-            > {
-                self.inner.name_list(ns)
-            }
-            fn last_applied_seq(
-                &self,
-                shard_id: ShardId,
-            ) -> Result<kiseki_common::ids::SequenceNumber, crate::persistent::PersistentStoreError>
-            {
-                self.inner.last_applied_seq(shard_id)
-            }
-            fn stuck_state(
-                &self,
-                shard_id: ShardId,
-            ) -> Result<
-                Option<(kiseki_common::ids::SequenceNumber, u32)>,
-                crate::persistent::PersistentStoreError,
-            > {
-                self.inner.stuck_state(shard_id)
-            }
-            fn halted(
-                &self,
-                shard_id: ShardId,
-            ) -> Result<bool, crate::persistent::PersistentStoreError> {
-                self.inner.halted(shard_id)
-            }
-            fn halted_any(&self) -> Result<bool, crate::persistent::PersistentStoreError> {
-                self.inner.halted_any()
-            }
-            fn apply_hydration_batch(
-                &self,
-                batch: crate::persistent::HydrationBatch,
-            ) -> Result<(), crate::persistent::PersistentStoreError> {
-                self.inner.apply_hydration_batch(batch)
-            }
-        }
-
-        fn counting_store() -> (
-            CompositionStore,
-            Arc<std::sync::atomic::AtomicU64>,
-            Arc<std::sync::atomic::AtomicU64>,
-        ) {
-            let (storage, gets, puts) = CountingStorage::new();
-            let store = CompositionStore::with_storage(Box::new(storage));
-            store.add_namespace(make_ns(10, test_tenant(), test_shard()));
-            (store, gets, puts)
-        }
-
-        /// The common drain (no Content-Type ever set) must do ZERO
-        /// storage I/O — the merge fast path returns before touching
-        /// the backend.
-        #[test]
-        fn drain_without_content_type_does_no_storage_io() {
-            let (store, gets, puts) = counting_store();
-            let id = store.create_volatile(test_ns(), vec![], 0).unwrap();
-
-            let (g0, p0) = (
-                gets.load(std::sync::atomic::Ordering::Relaxed),
-                puts.load(std::sync::atomic::Ordering::Relaxed),
-            );
-            store.drain_pending(id);
-            assert_eq!(store.pending_len(), 0, "drain must drop the overlay row");
-            assert_eq!(
-                (
-                    gets.load(std::sync::atomic::Ordering::Relaxed),
-                    puts.load(std::sync::atomic::Ordering::Relaxed),
-                ),
-                (g0, p0),
-                "no-Content-Type drain must not touch storage",
-            );
-        }
-
-        /// A drain that merges does exactly one storage read + one
-        /// storage write; a drain whose durable row already carries
-        /// the identical Content-Type reads but does not write.
-        #[test]
-        fn drain_merge_storage_io_is_one_get_one_put() {
-            let (store, gets, puts) = counting_store();
-            let id = store.create_volatile(test_ns(), vec![], 0).unwrap();
-            store
-                .set_content_type(id, Some("application/json"), &key())
-                .unwrap();
-            // Materialize the durable row the way stage_create does:
-            // raw storage put with content_type: None.
-            let mut durable = store.get_written(id).unwrap();
-            durable.content_type = None;
-            store.with_storage_locked(|s| s.put(durable)).unwrap();
-
-            let (g0, p0) = (
-                gets.load(std::sync::atomic::Ordering::Relaxed),
-                puts.load(std::sync::atomic::Ordering::Relaxed),
-            );
-            store.drain_pending(id);
-            assert_eq!(
-                (
-                    gets.load(std::sync::atomic::Ordering::Relaxed),
-                    puts.load(std::sync::atomic::Ordering::Relaxed),
-                ),
-                (g0 + 1, p0 + 1),
-                "merging drain must do exactly one get + one put",
-            );
-            assert_eq!(
-                content_type(&store, id).as_deref(),
-                Some("application/json"),
-            );
-
-            // Identical-value case: durable row already carries the
-            // CT (defensive replay shape) — read, but no write.
-            let id2 = store.create_volatile(test_ns(), vec![], 0).unwrap();
-            store
-                .set_content_type(id2, Some("text/csv"), &key())
-                .unwrap();
-            let durable2 = store.get_written(id2).unwrap(); // CT already set
-            store.with_storage_locked(|s| s.put(durable2)).unwrap();
-            let (g1, p1) = (
-                gets.load(std::sync::atomic::Ordering::Relaxed),
-                puts.load(std::sync::atomic::Ordering::Relaxed),
-            );
-            store.drain_pending(id2);
-            assert_eq!(
-                (
-                    gets.load(std::sync::atomic::Ordering::Relaxed),
-                    puts.load(std::sync::atomic::Ordering::Relaxed),
-                ),
-                (g1 + 1, p1),
-                "identical-value drain must read once and skip the write",
-            );
         }
     }
 }

@@ -146,6 +146,7 @@ impl<G: GatewayOps> NfsGateway<G> {
                 // decoupled; always takes the synchronous commit path.
                 surface: crate::ops::WriteSurface::Nfs,
                 continues: req.continues,
+                content_type: None,
             })
             .await?;
 

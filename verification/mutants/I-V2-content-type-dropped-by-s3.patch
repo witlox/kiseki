@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/s3.rs b/crates/kiseki-gateway/src/s3.rs
+--- a/crates/kiseki-gateway/src/s3.rs
++++ b/crates/kiseki-gateway/src/s3.rs
+@@ -172,7 +172,7 @@
+                 // semantics, bounded-stale per ADR-014).
+                 surface: crate::ops::WriteSurface::S3,
+                 continues: None,
+-                content_type: req.content_type,
++                content_type: None, // MUTANT
+             })
+             .await?;
+ 

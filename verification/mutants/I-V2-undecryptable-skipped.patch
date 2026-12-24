@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -812,7 +812,7 @@
+             }),
+             // Other nodes may have the right key: passing it would lose an
+             // acknowledged write here.
+-            Err(DeltaCodecError::Undecryptable) => Err(DeltaOutcome::TransientSkip {
++            Err(DeltaCodecError::Undecryptable) => Err(DeltaOutcome::PermanentSkip { // MUTANT
+                 reason: skip_reason::UNDECRYPTABLE,
+             }),
+         }

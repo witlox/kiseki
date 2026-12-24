@@ -19,6 +19,12 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 10** (2026-12-24, I-V2, architect default): §D1.1, §D5.1 and the
+  I-CP6 restatement. An object's Content-Type is part of its Create delta;
+  before, it was set in the row of the node that took the write, after the
+  answer, and no other node had it. A payload that does not authenticate
+  under this node's keys stalls the hydrator like a missing key. Every
+  delta must follow the one before it, not only the first of a poll.
 - **rev 9** (2026-12-24, I-V2, architect default): §D1.1. A row says what
   it is, a file, a directory or a symlink, and can carry a verifier, mode,
   uid, gid and mtime. A sealed symlink target lies in it. Record version 3
@@ -290,7 +296,8 @@ them in clear either.
   ends them. The store never holds a key; each operation brings one. A
   check value per namespace, stored with its first name, tells a wrong key
   from an unknown name.
-- **Content type.** Sealed under a key of its composition.
+- **Content type.** It travels in the Create delta (rev 10). In the row it is
+  sealed under a key of its composition.
 - **Listing.** Tokens have no useful order, so a listing opens every name
   of the namespace and filters by prefix after that.
 - **Hydration.** A delta that carries a name or needs one is applied only
@@ -901,7 +908,8 @@ the implementation lands, then `Confirmed`):
   `D` if and only if one of:
   (a) the apply method returned `Ok` (state mutation succeeded);
   (b) `D` is structurally un-applyable (bad payload length, unknown
-       OperationType, decode error) — this is a *permanent skip*,
+       OperationType, decode error, a payload that is not sealed) or
+       its tenant was crypto-shredded — this is a *permanent skip*,
        advances + warns + emits
        `kiseki_composition_hydrator_skip_total{reason}`;
   (c) `D` is intentionally a no-op for the hydrator
@@ -909,7 +917,8 @@ the implementation lands, then `Confirmed`):
 
   A *transient skip* (e.g. `update_at` returning
   `CompositionNotFound`, `create_at` returning
-  `NamespaceNotFound`) does **not** advance — the hydrator
+  `NamespaceNotFound`, a key that is not available, a payload that does
+  not authenticate under this node's keys) does **not** advance — the hydrator
   retries on the next poll. After
   `KISEKI_HYDRATOR_TRANSIENT_RETRIES` consecutive transient skips
   (default 100, ≈ 10 s at 100 ms poll), the hydrator alarms via

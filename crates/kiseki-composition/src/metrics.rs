@@ -43,8 +43,11 @@ pub mod skip_reason {
     pub const TENANT_KEY_UNAVAILABLE: &str = "tenant_key_unavailable";
     /// The tenant was crypto-shredded; its payloads are unreadable.
     pub const TENANT_SHREDDED: &str = "tenant_shredded";
-    /// The payload is not sealed, or did not authenticate (I-K3).
-    pub const UNSEALED_OR_UNDECRYPTABLE: &str = "unsealed_or_undecryptable";
+    /// The payload is not sealed (I-K3).
+    pub const UNSEALED: &str = "unsealed";
+    /// The payload did not authenticate under this node's keys (transient:
+    /// another node may read it).
+    pub const UNDECRYPTABLE: &str = "undecryptable";
 }
 
 /// Decode-error kinds for `kiseki_composition_decode_errors_total`.
