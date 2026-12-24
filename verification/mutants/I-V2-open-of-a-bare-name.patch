@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2149,7 +2149,7 @@
+     } else {
+         // NOCREATE: open existing file by name.
+         tracing::debug!(name = %name, "nfs4 op_open: NOCREATE (lookup) path");
+-        match ctx.lookup_by_name(&path).await {
++        match ctx.lookup_by_name(&name).await { // MUTANT
+             Ok(Some((fh, _attrs))) => {
+                 let sid = sessions.open_file(fh);
+                 state.current_fh = Some(fh);

@@ -442,7 +442,12 @@ async fn then_maps_identity(w: &mut KisekiWorld) {
 #[then("the NFS session is established")]
 async fn then_nfs_session(w: &mut KisekiWorld) {
     // NFS session: gateway can serve NFS operations after authentication.
-    let entries = w.legacy.nfs_ctx.readdir().await.expect("answered");
+    let entries = w
+        .legacy
+        .nfs_ctx
+        .readdir(&w.legacy.nfs_ctx.handles.pseudo_root_handle())
+        .await
+        .expect("answered");
     // Successful readdir means the NFS session is established.
     assert!(w.last_error.is_none());
 }

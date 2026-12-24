@@ -424,7 +424,10 @@ mod nfs_tests {
         ctx.write_named("a.txt", b"aaa".to_vec()).await.unwrap();
         ctx.write_named("b.txt", b"bbb".to_vec()).await.unwrap();
 
-        let entries = ctx.readdir().await.expect("answered");
+        let entries = ctx
+            .readdir(&ctx.handles.pseudo_root_handle())
+            .await
+            .expect("answered");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         // 2026-05-04: `readdir()` no longer emits `.` / `..`. The
         // Linux NFS client (v3 and v4) synthesizes them locally
@@ -485,13 +488,19 @@ mod nfs_tests {
         assert_eq!(attrs.mode, 0o755);
 
         // Should appear in readdir.
-        let entries = ctx.readdir().await.expect("answered");
+        let entries = ctx
+            .readdir(&ctx.handles.pseudo_root_handle())
+            .await
+            .expect("answered");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"subdir"));
 
         // Remove it.
         ctx.rmdir("subdir").await.unwrap();
-        let entries = ctx.readdir().await.expect("answered");
+        let entries = ctx
+            .readdir(&ctx.handles.pseudo_root_handle())
+            .await
+            .expect("answered");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(!names.contains(&"subdir"));
     }

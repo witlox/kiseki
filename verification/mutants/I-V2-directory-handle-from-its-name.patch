@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1724,7 +1724,7 @@
+         // Not made from the name: a directory that is renamed keeps its
+         // handle, and its old name is free for another one.
+         let mut fh = [0u8; 32];
+-        fh[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
++        fh[..16].copy_from_slice(uuid::Uuid::new_v5(&self.namespace_id.0, name.as_bytes()).as_bytes()); // MUTANT
+         fh[16] = 0xFE; // marker for subdirectory
+ 
+         self.dir_index.insert(

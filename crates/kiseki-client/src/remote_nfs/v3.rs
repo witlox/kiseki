@@ -13,6 +13,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
+use kiseki_gateway::nfs3_mount::{proc, MOUNT3_PROGRAM, MOUNT3_VERSION};
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 
@@ -24,14 +25,12 @@ const NFS_PROGRAM: u32 = 100_003;
 const NFS3_VERSION: u32 = 3;
 
 // NFSv3 procedures (RFC 1813 §3)
-const NFSPROC3_NULL: u32 = 0;
 const NFSPROC3_LOOKUP: u32 = 3;
 const NFSPROC3_READ: u32 = 6;
 const NFSPROC3_WRITE: u32 = 7;
 const NFSPROC3_COMMIT: u32 = 21;
 const NFSPROC3_CREATE: u32 = 8;
 const NFSPROC3_REMOVE: u32 = 12;
-const NFSPROC3_FSINFO: u32 = 19;
 
 const NFS3_OK: u32 = 0;
 
@@ -100,7 +99,7 @@ impl Nfs3Client {
         Ok(guard)
     }
 
-    async fn ensure_root_fh(&self) -> Result<Vec<u8>, GatewayError> {
+    fn ensure_root_fh(&self) -> Result<Vec<u8>, GatewayError> {
         {
             let fh = self
                 .root_fh
@@ -110,44 +109,30 @@ impl Nfs3Client {
                 return Ok(h.clone());
             }
         }
-        // Get root handle via FSINFO with a synthetic root handle.
-        // Kiseki's NFSv3 uses a well-known root handle format.
-        let mut guard = self.ensure_transport().await?;
-        let t = guard
-            .as_mut()
-            .expect("transport not initialized — call connect() first");
-
-        // NULL first — verify server is alive
-        let _ = t.call(NFS_PROGRAM, NFS3_VERSION, NFSPROC3_NULL, &[])?;
-
-        // FSINFO with empty handle to get root
+        // MOUNT has a connection of its own: the server takes a connection's
+        // protocol from its first message.
         let mut args = XdrWriter::new();
-        // The root handle is a 16-byte handle that Kiseki recognizes.
-        // Use the bootstrap namespace/tenant UUID format.
-        let bootstrap_handle = vec![0u8; 16]; // Kiseki maps all-zero to root
-        args.write_opaque(&bootstrap_handle);
-        let reply = t.call(
-            NFS_PROGRAM,
-            NFS3_VERSION,
-            NFSPROC3_FSINFO,
+        args.write_string("/");
+        let reply = RpcTransport::connect(self.addr)?.call(
+            MOUNT3_PROGRAM,
+            MOUNT3_VERSION,
+            proc::MNT,
             &args.into_bytes(),
         )?;
-
         let mut r = XdrReader::new(&reply);
         let status = r.read_u32().map_err(|e| xdr_err(&e))?;
-        if status != NFS3_OK {
+        if status != 0 {
             return Err(GatewayError::ProtocolError(format!(
-                "FSINFO failed: status={status}"
+                "MOUNT failed: status={status}"
             )));
         }
-        // post_op_attr follows — we need the handle from it.
-        // For now, store the bootstrap handle as root.
+        let root = r.read_opaque().map_err(|e| xdr_err(&e))?;
         let mut fh = self
             .root_fh
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?;
-        *fh = Some(bootstrap_handle.clone());
-        Ok(bootstrap_handle)
+        *fh = Some(root.clone());
+        Ok(root)
     }
 }
 
@@ -159,7 +144,7 @@ fn xdr_err(e: &std::io::Error) -> GatewayError {
 impl GatewayOps for Nfs3Client {
     #[allow(clippy::too_many_lines)] // CREATE+WRITE+COMMIT+LOOKUP wire choreography, single-purpose
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
-        let root_fh = self.ensure_root_fh().await?;
+        let root_fh = self.ensure_root_fh()?;
         let mut guard = self.ensure_transport().await?;
         let t = guard
             .as_mut()
@@ -351,7 +336,7 @@ impl GatewayOps for Nfs3Client {
         _namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
-        let root_fh = self.ensure_root_fh().await?;
+        let root_fh = self.ensure_root_fh()?;
         let mut guard = self.ensure_transport().await?;
         let t = guard
             .as_mut()

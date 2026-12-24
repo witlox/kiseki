@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2400,7 +2400,7 @@
+     let Some(dir) = state.current_fh else {
+         return failed(w, nfs4_status::NFS4ERR_NOFILEHANDLE);
+     };
+-    let entries = match ctx.readdir(&dir).await {
++    let entries = match ctx.readdir(&{ let _ = dir; ctx.handles.pseudo_root_handle() }).await { // MUTANT
+         Ok(entries) => entries,
+         Err(e) => return failed(w, path_failure(&e)),
+     };

@@ -2472,13 +2472,31 @@ async fn when_drop_local_fragment(w: &mut KisekiWorld, node_id: u64) {
         "no chunks found for composition {etag} — PUT must run before drop",
     );
     let node = guard.node(node_id);
+    // A put sent again can bring the copy back, so look until it stays away.
     for chunk_id_hex in &chunks {
-        for fragment_index in 0u32..=15 {
-            let url = node.admin_url(&format!(
-                "admin/test/chunk/{chunk_id_hex}/fragment/{fragment_index}"
-            ));
-            let _ = node.http.delete(&url).send().await;
+        let mut absent = 0;
+        for _ in 0..50 {
+            let info = inspect_chunk(node, chunk_id_hex).await;
+            let fragments = info["fragments_local"].as_array().map_or(0, Vec::len);
+            if info["has_chunk_local"] == false && fragments == 0 {
+                absent += 1;
+                if absent == 5 {
+                    break;
+                }
+            } else {
+                absent = 0;
+                for fragment_index in 0u32..=15 {
+                    let url = node.admin_url(&format!(
+                        "admin/test/chunk/{chunk_id_hex}/fragment/{fragment_index}"
+                    ));
+                    let dropped = node.http.delete(&url).send().await;
+                    let status = dropped.expect("drop answered").status();
+                    assert!(status.is_success(), "drop on node-{node_id}: {status}");
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        assert_eq!(absent, 5, "node-{node_id} still has chunk {chunk_id_hex}");
     }
     // Snapshot fabric-GET baselines so the matching `node-N issued
     // at least 1 fabric GetFragment` assertion measures only the

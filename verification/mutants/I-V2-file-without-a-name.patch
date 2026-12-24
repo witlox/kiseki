@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2076,7 +2076,7 @@
+     };
+ 
+     let path = if claim_is_fh {
+-        if open_type == 1 {
++        if false && open_type == 1 { // MUTANT
+             // Nothing says what the new file is called.
+             return failed(w, nfs4_status::NFS4ERR_INVAL);
+         }

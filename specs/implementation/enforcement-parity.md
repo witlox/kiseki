@@ -17196,3 +17196,92 @@ promises other clients no more than that, and the writer has it in its cache.
 covers the shards this node knows, so for up to 5 s after a split a replacement on the new shard could be missed; all
 POSIX reads share this. `base_composition_id` and `base_bytes` of a write have no caller left in production.
 
+
+### I-V2: files, directories and symlinks are in the log (opened 2026-12-23, `parity/i-v2-files-in-the-log`)
+
+**Found, both with a failing test:**
+- **High, silent data loss.** The NFS server ignores the directory a client names. CREATE (v3) drops the handle, and LOOKUP,
+  REMOVE, RENAME, READDIR, MKDIR and OPEN never look at it. `a/x`, `b/x` and `x` are one file, and what is written to one
+  replaces the others. Test: `files_of_one_name_in_two_directories_are_two_files`: three files, written differently,
+  all read back as the last one. No step before this caused it.
+- **High.** MKDIR, SYMLINK and the CREATE of a file nothing is written to yet are answered OK and are in no log. No other
+  node has them and a restart loses them. ADR-013 says a symlink is "stored as inline data in delta", so
+  the code is wrong and not the spec. Test: `whatever_was_created_is_there_on_every_node`.
+
+Both break I-V2 as stated: a read answers for a key with a state the log never had.
+
+*Design, step A (architect defaults, 2026-12-23; the owner may reverse any):*
+1. **A name in the log is the path from the namespace root**, `a/x`, as an S3 key is. A name inside a directory is that
+   directory's present path, a slash, and the name. An empty name, `.`, `..` and a name with a slash are refused (`INVAL`).
+   A handle that is not a directory is refused (`NOTDIR`), and one of a removed directory is `STALE`.
+2. **A row says what it is:** file, directory or symlink. The kind is in the Create delta and in the stored row. A directory is a row
+   without bytes; a symlink's bytes are its target. A directory's handle is its row's id with a marker, so it means the
+   same on every node and after a restart.
+3. **CREATE, MKDIR and SYMLINK answer once the log has them.** This costs one commit per CREATE, which the pending handle was
+   made to save. ADR-013 says NFS is synchronous, and an acknowledged file that a restart loses is worse.
+4. **CREATE and MKDIR over a taken name are judged by the log's order,** as `If-None-Match: *` is for S3.
+5. **READDIR lists one level.** It reads all names of the namespace, as today.
+6. **RMDIR of a directory with something in it is `NOTEMPTY`.** A create on another node at the same moment can leave a file without a
+   directory: S3 still has it, and NFS has it again after a MKDIR. *Accepted.*
+7. **Renaming a directory with something in it is `XDEV`** for now, so `mv` copies. In one shard it can become one delta later.
+8. **S3 and native listings show files only.** *Accepted:* a key `a/x` from S3 is not reachable over NFS until someone makes
+   the directory `a`. Today READDIR lists it as one name with a slash, which clients refuse.
+
+*Adversary review of this design (`557092b7`, by reading): change first.* Adopted, architect defaults:
+- **Order.** A1: the full path is the name, directories still in memory; no format changes. It closes the data loss alone.
+  A2: one format change, MKDIR and SYMLINK in the log. A3: the empty CREATE. B: file identity.
+- **Point 4 was wrong and would have lost data.** `If-None-Match: *` is judged in the receiving node's store, not in the log
+  (#544). An empty Create that lands after another node's stored file would replace it. A Create carries its condition,
+  "absent" or "still object X", and the hydrator judges it when it applies it; the gateway looks who has the name
+  after its own entry is applied. This needs the one shard NFS has, and is refused with more.
+- A flush names the object it replaces, and applying it removes that row. Otherwise each created file leaves an empty,
+  nameless row that listings show.
+- The exclusive verifier goes in the Create and in the row, so a retry on any node finds its own file. MKDIR and GUARDED retries: owed.
+- A prefix with names below it is a directory. Components NFS cannot express are left out of READDIR and logged by RMDIR.
+- By the row's kind: S3 GET, HEAD and DELETE of a non-file answer as absent; a PUT over a directory is refused; layouts and
+  data servers refuse non-files.
+- A create holds its directory's name lock shared; RMDIR and a directory's rename hold it alone. Across nodes the orphan is accepted.
+- The pseudo-root has the root's path, except for LOOKUP of `default`.
+- A2 also reserves mode, uid, gid and mtime in the format, so it changes once. Owed there: an index by parent directory (a READDIR
+  reads every name of the namespace), and a change value for directories (a client caches a listing for too long).
+- Point 7 needs a dated note in ADR-013, which promises an atomic rename.
+
+*Step B, after it:* a file identity in the log, so a handle survives a rename together with a replacement (see "Left" above).
+
+*Owed, found on the way:* the FUSE client over an embedded gateway stores its files without a name (`fuse_fs.rs`,
+`name: None`). Names and directories live in the mount only, so another mount does not see them.
+
+**Step A1 built (2026-12-24).** The NFS server honours the directory a client names, in versions 3 and 4: LOOKUP, CREATE,
+OPEN, MKDIR, SYMLINK, REMOVE, RMDIR, RENAME, READDIR and READDIRPLUS. A name in the log is its full path.
+- *Fixed with it:* MKDIR and SYMLINK replaced whatever had the name, now `EXIST`. RMDIR removed files and full directories, now
+  `NOTDIR` and `NOTEMPTY`. A directory's handle was made from its name, so after `mv old new; mkdir old` two directories had one
+  handle. Failures of MKDIR and RMDIR were all `IO` or `NOENT`.
+- *Lock:* a name is locked alone and its directory shared, so a file is never made in a directory that is being removed
+  or renamed on this node.
+- *Tests:* module `directories` in `nfs_write_buffers.rs`, over both versions; `a_directory_is_locked_while_a_name_in_it_is`;
+  `no_name_is_made_in_a_directory_that_went_meanwhile`. A race of 200 creates against 200 RMDIRs never reached the window
+  (both lock mutants survived it), so the last two decide it without luck.
+- *Mutants, all killed:* `I-V2-nfs-ignores-the-directory`, `-directory-not-locked`, `-full-directory-goes`, `-full-directory-moves`,
+  `-directory-into-itself`, `-new-name-in-a-gone-directory`, `-directory-handle-from-its-name`, `-removed-directory-still-answers`,
+  `-mkdir-replaces`, `-name-of-two-components`, `-v4-lists-the-root`; regenerated: `-create-replaces-a-file`, `-names-not-locked`.
+  Removed: `I-PN1-legacy-write-offset` (data servers take no writes since #566) and `I-V1-delete-unfloored` (the same rule is
+  tested by `I-V5-delete-unfloored`).
+- *Adversary review of the code (`7c43eeef`, by reading): seven findings, all fixed.*
+  - High: our own NFSv3 client sent 16 zero bytes as the root directory, which worked because the server did not look. It now
+    asks for the root with MOUNT. Test: `remote_nfs3.rs`, over TCP.
+  - High: RMDIR trusted this node's store, which may not have a rename into the directory yet, so an acknowledged `d/x` could lose its
+    directory. It meets the read floor under its lock now (mutant `I-V2-rmdir-on-a-store-behind-the-log`).
+  - Medium: the path is found before the lock. If the directory was renamed and another one made in its place, the operation
+    hit the new one. It is refused with a retry now (mutant `I-V2-another-directory-came-instead`).
+  - Medium: no test sent OPEN in a subdirectory (mutants `I-V2-open-ignores-the-directory`, `I-V2-open-of-a-bare-name`).
+  - Low: OPEN with CREATE and CLAIM_FH made a file without a name, now `INVAL` (mutant `I-V2-file-without-a-name`); SETATTR on a removed
+    directory is `STALE`; a listing test compared against an empty server.
+- *Existing data:* files that were made in a directory before this step are in the log under their bare name, so they show in the
+  root. There is no installation to migrate.
+- *Limit until A2:* directories are still in this node's memory. After a restart, or on another node, `a` must be made again before
+  `a/x` is reachable over NFS. Its bytes are in the log and S3 reads them.
+- *Left for A2:* `whatever_was_created_is_there_on_every_node` still fails and is not in this step.
+
+*A step of the chunk scenarios did not check what it claims.* "node-2's local fragment for the chunk is dropped" ignored the answer
+to its requests. In CI run 51447981918 the copy was there again, or still, and the read needed no other node. Which of the two is
+not known. The step now drops until the copy stays away for half a second, and fails otherwise.

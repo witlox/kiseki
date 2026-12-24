@@ -1360,9 +1360,20 @@ async fn when_multipart_named_marker(w: &mut KisekiWorld) {
 /// An `NFSv3` call whose arguments are `names`, each in the root directory.
 /// Returns the procedure's status.
 fn il7_nfs3(w: &KisekiWorld, procedure: u32, names: &[&str]) -> u32 {
-    let mut args = kiseki_gateway::nfs_xdr::XdrWriter::new();
+    use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
+    // MOUNT gives the root's handle, as to a real client.
+    let mut export = XdrWriter::new();
+    export.write_string("/default");
+    let mounted = w
+        .server()
+        .nfs_rpc_call(100_005, 3, 1, &export.into_bytes())
+        .expect("MOUNT call");
+    let mut mounted = XdrReader::new(&mounted);
+    assert_eq!(mounted.read_u32().unwrap(), 0, "MOUNT");
+    let root = mounted.read_opaque().unwrap();
+    let mut args = XdrWriter::new();
     for name in names {
-        args.write_opaque(&[0; 32]);
+        args.write_opaque(&root);
         args.write_string(name);
     }
     let reply = w

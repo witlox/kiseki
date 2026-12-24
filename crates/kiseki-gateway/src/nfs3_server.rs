@@ -75,6 +75,7 @@ mod status {
     pub const NFS3ERR_NOSPC: u32 = 28;
     pub const NFS3ERR_ROFS: u32 = 30;
     pub const NFS3ERR_STALE: u32 = 70;
+    pub const NFS3ERR_NAMETOOLONG: u32 = 63;
     pub const NFS3ERR_NOTEMPTY: u32 = 66;
     pub const NFS3ERR_NOTSUPP: u32 = 10004;
     pub const NFS3ERR_BADHANDLE: u32 = 10001;
@@ -139,8 +140,35 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         }
         E::AlreadyExists(_) => status::NFS3ERR_EXIST,
         E::CrossShardRename => status::NFS3ERR_XDEV,
+        E::NotADirectory => status::NFS3ERR_NOTDIR,
+        E::DirectoryNotEmpty => status::NFS3ERR_NOTEMPTY,
+        E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
         _ => io_or_retry(e),
     }
+}
+
+/// The status of a directory and a name in it that lead nowhere.
+fn path_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::NotFound(_) => status::NFS3ERR_STALE,
+        crate::error::GatewayError::InvalidArgument(_) => status::NFS3ERR_INVAL,
+        e => absent_or_retry(e),
+    }
+}
+
+/// The status of a rename that failed.
+fn rename_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::InvalidArgument(_) => status::NFS3ERR_INVAL,
+        e => absent_or_retry(e),
+    }
+}
+
+/// A reply that is a status and `absent` attributes that do not follow.
+fn failed(mut w: XdrWriter, status: u32, absent: usize) -> Vec<u8> {
+    w.write_u32(status);
+    (0..absent).for_each(|_| w.write_bool(false));
+    w.into_bytes()
 }
 
 /// The status of a question about an open file that failed: the file may be
@@ -162,6 +190,7 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::AlreadyExists(_) => status::NFS3ERR_EXIST,
         E::InsufficientStorage(_) => status::NFS3ERR_NOSPC,
         E::ReadOnlyNamespace => status::NFS3ERR_ROFS,
+        E::NotADirectory => status::NFS3ERR_NOTDIR,
         _ => io_or_retry(e),
     }
 }
@@ -461,10 +490,15 @@ async fn reply_lookup<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
+    let path = ctx.path_in(&dir, &name);
 
-    match ctx.lookup_by_name(&name).await {
+    let path = match path {
+        Ok(path) => path,
+        Err(e) => return failed(w, path_failure(&e), 1),
+    };
+    match ctx.lookup_by_name(&path).await {
         Ok(Some((fh, _attrs))) => {
             w.write_u32(status::NFS3_OK);
             w.write_opaque(&fh);
@@ -492,8 +526,9 @@ async fn reply_create<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
+    let path = ctx.path_in(&dir, &name);
 
     let how = match reader.read_u32().unwrap_or(0) {
         1 => CreateHow::Guarded,
@@ -511,7 +546,11 @@ async fn reply_create<G: GatewayOps>(
     // following WRITE op's flush_writes call will create the actual
     // composition. Saves the per-PUT cost of a wasted empty
     // composition + Raft delta + fjall journal write.
-    match ctx.open_or_create(&name, how).await {
+    let path = match path {
+        Ok(path) => path,
+        Err(e) => return failed(w, path_failure(&e), 2),
+    };
+    match ctx.open_or_create(&path, how).await {
         Ok(new_fh) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
@@ -538,15 +577,11 @@ async fn reply_readdir<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
 
-    let entries = match ctx.readdir().await {
+    let entries = match ctx.readdir(&dir).await {
         Ok(entries) => entries,
-        Err(e) => {
-            w.write_u32(absent_or_retry(&e));
-            w.write_bool(false); // dir attrs omitted
-            return w.into_bytes();
-        }
+        Err(e) => return failed(w, path_failure(&e), 1),
     };
     w.write_u32(status::NFS3_OK);
     w.write_bool(false); // dir attrs omitted
@@ -572,10 +607,15 @@ async fn reply_remove<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
+    let path = ctx.path_in(&dir, &name);
 
-    match ctx.remove_file(&name).await {
+    let path = match path {
+        Ok(path) => path,
+        Err(e) => return failed(w, path_failure(&e), 2),
+    };
+    match ctx.remove_file(&path).await {
         Ok(()) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(false); // pre wcc
@@ -599,12 +639,20 @@ async fn reply_rename<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _from_dir = reader.read_opaque().unwrap_or_default();
+    let from_dir = reader.read_opaque().unwrap_or_default();
     let from_name = reader.read_string().unwrap_or_default();
-    let _to_dir = reader.read_opaque().unwrap_or_default();
+    let to_dir = reader.read_opaque().unwrap_or_default();
     let to_name = reader.read_string().unwrap_or_default();
 
-    match ctx.rename_file(&from_name, &to_name).await {
+    let paths = ctx
+        .path_in(&from_dir, &from_name)
+        .and_then(|from| Ok((from, ctx.path_in(&to_dir, &to_name)?)));
+    let (from, to) = match paths {
+        Ok(paths) => paths,
+        Err(e) => return failed(w, path_failure(&e), 4),
+    };
+
+    match ctx.rename_file(&from, &to).await {
         Ok(()) => {
             w.write_u32(status::NFS3_OK);
             // from dir wcc + to dir wcc (both absent)
@@ -614,7 +662,7 @@ async fn reply_rename<G: GatewayOps>(
             w.write_bool(false);
         }
         Err(e) => {
-            w.write_u32(absent_or_retry(&e));
+            w.write_u32(rename_failure(&e));
             w.write_bool(false);
             w.write_bool(false);
             w.write_bool(false);
@@ -817,8 +865,9 @@ async fn reply_mkdir<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
+    let path = ctx.path_in(&dir, &name);
     // Skip sattr3 (mode, uid, gid, size, atime, mtime — all optional).
     for _ in 0..6 {
         if reader.read_bool().unwrap_or(false) {
@@ -826,7 +875,11 @@ async fn reply_mkdir<G: GatewayOps>(
         }
     }
 
-    match ctx.mkdir(&name).await {
+    let path = match path {
+        Ok(path) => path,
+        Err(e) => return failed(w, path_failure(&e), 2),
+    };
+    match ctx.mkdir(&path).await {
         Ok((new_fh, _attrs)) => {
             w.write_u32(status::NFS3_OK);
             // post_op_fh3: handle follows = true + handle
@@ -838,8 +891,8 @@ async fn reply_mkdir<G: GatewayOps>(
             w.write_bool(false); // pre
             w.write_bool(false); // post
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
+        Err(e) => {
+            w.write_u32(write_failure(&e));
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
@@ -856,8 +909,9 @@ async fn reply_symlink<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
+    let path = ctx.path_in(&dir, &name);
     // Skip sattr3 (6 optional fields).
     for _ in 0..6 {
         if reader.read_bool().unwrap_or(false) {
@@ -866,7 +920,11 @@ async fn reply_symlink<G: GatewayOps>(
     }
     let target = reader.read_string().unwrap_or_default();
 
-    match ctx.symlink(&name, &target).await {
+    let path = match path {
+        Ok(path) => path,
+        Err(e) => return failed(w, path_failure(&e), 2),
+    };
+    match ctx.symlink(&path, &target).await {
         Ok((new_fh, _attrs)) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
@@ -876,7 +934,7 @@ async fn reply_symlink<G: GatewayOps>(
             w.write_bool(false); // post wcc
         }
         Err(e) => {
-            w.write_u32(io_or_retry(&e));
+            w.write_u32(write_failure(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -904,17 +962,22 @@ async fn reply_rmdir<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
+    let path = ctx.path_in(&dir, &name);
 
-    match ctx.rmdir(&name).await {
+    let path = match path {
+        Ok(path) => path,
+        Err(e) => return failed(w, path_failure(&e), 2),
+    };
+    match ctx.rmdir(&path).await {
         Ok(()) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_NOENT);
+        Err(e) => {
+            w.write_u32(absent_or_retry(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -943,19 +1006,15 @@ async fn reply_readdirplus<G: GatewayOps>(
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
 
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
+    let dir = reader.read_opaque().unwrap_or_default();
     let _cookie = reader.read_u64().unwrap_or(0);
     let _cookieverf = reader.read_opaque_fixed(8).unwrap_or_default();
     let _dircount = reader.read_u32().unwrap_or(0);
     let _maxcount = reader.read_u32().unwrap_or(0);
 
-    let entries = match ctx.readdir().await {
+    let entries = match ctx.readdir(&dir).await {
         Ok(entries) => entries,
-        Err(e) => {
-            w.write_u32(absent_or_retry(&e));
-            w.write_bool(false); // dir attrs omitted
-            return w.into_bytes();
-        }
+        Err(e) => return failed(w, path_failure(&e), 1),
     };
     w.write_u32(status::NFS3_OK);
     w.write_bool(false); // dir attrs omitted
