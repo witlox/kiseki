@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::raft_store::LogCommand;
 
 /// Response from applying a log command through Raft.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LogResponse {
     /// Delta appended with this sequence number.
     Appended(u64),
@@ -26,6 +26,9 @@ pub enum LogResponse {
     /// `I-L16`: the intents of a batch were not in the order of their
     /// sequences. Nothing was changed.
     Disordered,
+    /// `I-L15` at apply time (ADR-033 §3a): the key of an append was no
+    /// longer in the shard's range when its entry came. Nothing was changed.
+    OutOfRange,
 }
 
 impl LogResponse {
@@ -46,6 +49,7 @@ impl LogResponse {
                 .admit_write(shard_id)
                 .err()
                 .unwrap_or(crate::error::LogError::MaintenanceMode(shard_id))),
+            Self::OutOfRange => Err(crate::error::LogError::KeyOutOfRange(shard_id)),
             Self::Ok | Self::DecrementOutcome(_) | Self::Disordered => {
                 Err(crate::error::LogError::Unavailable)
             }
@@ -61,6 +65,7 @@ impl std::fmt::Display for LogResponse {
             Self::DecrementOutcome(tomb) => write!(f, "DecrementOutcome({tomb})"),
             Self::Refused(code) => write!(f, "Refused({code})"),
             Self::Disordered => write!(f, "Disordered"),
+            Self::OutOfRange => write!(f, "OutOfRange"),
         }
     }
 }

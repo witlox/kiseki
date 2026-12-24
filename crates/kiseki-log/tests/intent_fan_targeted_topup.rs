@@ -43,6 +43,9 @@
 #[path = "common/sealed.rs"]
 mod common;
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,24 +60,14 @@ use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
 use kiseki_log::{LogError, RaftShardStore};
 
+use ports::find_ports;
+
 fn test_shard() -> ShardId {
     ShardId(uuid::Uuid::from_u128(0x0228_70b0_u128))
 }
 
 fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0x0228_b07e_u128))
-}
-
-fn find_ports(n: usize) -> Vec<u16> {
-    (0..n)
-        .map(|_| {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        })
-        .collect()
 }
 
 fn make_runtime() -> tokio::runtime::Runtime {

@@ -6050,10 +6050,10 @@ mod halt_mode_tests {
             matches!(result, Err(GatewayError::ServiceUnavailable(_))),
             "expected ServiceUnavailable, got {result:?}"
         );
-        // Halt-mode short-circuit must NOT wait out the 1s budget.
-        // Allow generous slack for CI; the retry interval is 25 ms.
+        // Halt-mode short-circuit must NOT wait out the budget of 1 s. A busy
+        // machine took 130 ms for it (CI, 2026-12-24).
         assert!(
-            elapsed.as_millis() < 100,
+            elapsed < gateway_read_retry_budget() / 2,
             "halt-mode read took {elapsed:?} — should short-circuit",
         );
     }

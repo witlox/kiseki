@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
+index 9f6c7e09..456b720f 100644
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -869,6 +869,9 @@ impl OpenRaftLogStore {
+         // intent checks it (`put_intent_and_fan`).
+         let state = self.state.lock().await.effective_state();
+         state.admit_write(self.shard_id)?;
++        for item in &items {
++            self.precheck_append(crate::delta::OperationType::Create, &item.hashed_key).await?;
++        }
+         if items.is_empty() {
+             // Nothing to do — return the current tip so callers can rely on
+             // a SequenceNumber result.

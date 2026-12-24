@@ -423,6 +423,7 @@ impl RaftTestCluster {
                 .err()
                 .unwrap_or(LogError::MaintenanceMode(self.shard_id))),
             LogResponse::Disordered => Err(LogError::Unavailable),
+            LogResponse::OutOfRange => Err(LogError::KeyOutOfRange(self.shard_id)),
         }
     }
 

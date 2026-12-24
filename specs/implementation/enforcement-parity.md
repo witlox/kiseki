@@ -18110,3 +18110,47 @@ bridge took "in the log" for "in the set", which is false once the floor has pas
 kernel was not used. The premise now says "below the floor or in the set". It also found old figures in three records.
 Owed: a model of the floor and the set in Lean, so that this premise is proven too; a test that the committer keeps its
 intents after `Disordered` (read, not tested); an issue for the NFS flush that is sent twice.
+
+#### Slice D: a split that keeps the state (`I-L17`, D28f, #338, #223): design (2026-12-24)
+
+**D28f is answered** (architect default): ADR-033 §3a. One cut at one position of the source's log; no data moves, because the new
+shard starts on the nodes of the old one. Draft 2 went to the adversary (gate 1): "the idea is right, the protocol loses or doubles
+acknowledged writes in several orders". 20 findings, all taken in. The main ones:
+- abort and cut were in two logs, so an abort could overtake a cut (F1);
+- **a defect of today:** a shard's key range is checked before an append is proposed, never when it is applied (F2). A write that
+  passes the check just before `UpdateShardRange` commits is acknowledged outside the range;
+- a stale key could still reach the source for a row that had moved (F3); the cut had no position that a hydrator sees (F4);
+  a POSIX read with an old map missed what was written in the new shard (F6); reclaim could free a chunk of the new shard (F12).
+
+**Order of building:** D1 the log: range at apply, begin, abort, cut, birth, the voters' note. D2 the rows: move, `refs_in`, deletes
+that wait, reclaim. D3 the control plane, the gateway's wait, the read barriers; then `refuse_data` goes. D4 the bridge, a scenario
+on three nodes with writes during the split, mutants.
+**Owed with it:** the wording of `I-L17` ("one atomic control-plane update") and of `I-O1` ("Needs architect confirmation"), analyst;
+measure the batch at `P` for a large shard, and if it is long, move the rows by the child record in the background (F15);
+not looked at: slab compaction and chunk migration across the cut, pNFS layouts, the native client's map, backup and restore.
+
+**Second look (adversary):** 12 more points, all in the text now. The two high ones: after the cut no voter refused the upper half
+(a node with the old range could have had a write acknowledged there), and the range check at apply would have dropped
+acknowledged intents of today's split. "No third design round": build D1, review the code.
+
+**D0, built (2026-12-24):**
+- an append is refused at apply if its key is no longer in the range (`LogResponse::OutOfRange`; `ShardSmInner::append_refusal`);
+- an entry about a namespace is not judged by its key, before the proposal or at apply (`OperationType::goes_by_key`). Before, a
+  shard whose range was narrowed refused every namespace whose id was outside it;
+- a split no longer copies the entries about namespaces, on both paths: a copy could have put an old policy over a newer one on
+  a node that applies the two logs one after the other (review of D0);
+- the serial committer no longer refuses a whole batch because one intent in it is outside the range: it would never have got past it.
+
+Tests: `an_append_behind_a_narrowed_range_changes_nothing`, `a_batch_with_an_intent_outside_the_range_enters` and
+`append_delta_outside_the_shard_range_is_refused`. Mutants: five new `I-L15-*`, all killed; six older ones renewed.
+
+*A log from before:* sequences are given out at apply, so a log that has an append outside its range gets other sequences when it is
+replayed now. A data directory of a shard that was split before 2026-12-24 is to be deleted, not replayed, and nodes with and
+without this change must not run together. There is no installation.
+
+*For D3:* `KeyOutOfRange` is a 500 on S3 and an I/O error on NFS, while the forwarder makes a retriable 503 of it and drops the reason.
+The gateway is to wait and try again, so the forwarder has to pass the reason on.
+
+*Two tests that failed without a defect in the code:* the halted read (100 ms allowed, 130 ms on a busy CI machine; now half of the
+budget that it must not wait for), and tests in `kiseki-log` that took each other's ports (now from a range the system does not
+choose from, `tests/common/ports.rs`; `kiseki-audit` still has the old way).

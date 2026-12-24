@@ -48,6 +48,16 @@ pub enum OperationType {
     MigrateChunkLocations,
 }
 
+impl OperationType {
+    /// Whether an entry of this kind belongs in the shard whose range has its
+    /// key. One about a namespace goes to the namespace's own shard
+    /// (ADR-033 §3a).
+    #[must_use]
+    pub const fn goes_by_key(self) -> bool {
+        !matches!(self, Self::NamespaceCreate)
+    }
+}
+
 /// System-visible delta header — cleartext metadata.
 ///
 /// Compaction operates on headers only; the payload is carried

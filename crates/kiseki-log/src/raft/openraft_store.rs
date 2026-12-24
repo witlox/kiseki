@@ -658,14 +658,14 @@ impl OpenRaftLogStore {
     /// stay inline to keep the two methods diff-comparable during the
     /// ADR-042 §4 review. That review has landed, and six copies of a
     /// correctness check is how the drift above happened.
-    pub(crate) async fn precheck_append(&self, hashed_key: &[u8; 32]) -> Result<(), LogError> {
+    pub(crate) async fn precheck_append(
+        &self,
+        operation: crate::delta::OperationType,
+        hashed_key: &[u8; 32],
+    ) -> Result<(), LogError> {
         let inner = self.state.lock().await;
         inner.effective_state().admit_write(self.shard_id)?;
-        if !kiseki_common::shard_range::key_in_shard_range_bytes32(
-            hashed_key,
-            &inner.range_start,
-            &inner.range_end,
-        ) {
+        if !inner.takes(operation, hashed_key) {
             return Err(LogError::KeyOutOfRange(self.shard_id));
         }
         Ok(())
@@ -683,7 +683,7 @@ impl OpenRaftLogStore {
     /// - [`LogError::KeyOutOfRange`] if `hashed_key` is outside this
     ///   shard's replicated range.
     pub async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
-        self.precheck_append(&req.hashed_key).await?;
+        self.precheck_append(req.operation, &req.hashed_key).await?;
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
@@ -741,7 +741,7 @@ impl OpenRaftLogStore {
         &self,
         req: AppendDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.precheck_append(&req.hashed_key).await?;
+        self.precheck_append(req.operation, &req.hashed_key).await?;
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
@@ -774,7 +774,8 @@ impl OpenRaftLogStore {
         payload: Vec<u8>,
         has_inline_data: bool,
     ) -> Result<SequenceNumber, LogError> {
-        self.precheck_append(&hashed_key).await?;
+        self.precheck_append(crate::raft::state_machine::u8_to_op(operation), &hashed_key)
+            .await?;
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes,
@@ -810,7 +811,7 @@ impl OpenRaftLogStore {
         new_chunks: Vec<crate::raft_store::NewChunkMeta>,
         inline_payloads: Vec<([u8; 32], Vec<u8>)>,
     ) -> Result<SequenceNumber, LogError> {
-        self.precheck_append(&req.hashed_key).await?;
+        self.precheck_append(req.operation, &req.hashed_key).await?;
 
         let cmd = LogCommand::ChunkAndDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
@@ -863,12 +864,11 @@ impl OpenRaftLogStore {
         &self,
         items: Vec<crate::raft_store::IncorporateItem>,
     ) -> Result<SequenceNumber, LogError> {
-        // Every item carries its own key, so every item is checked. One
-        // out-of-range key rejects the whole batch rather than committing a
-        // partially-valid group through consensus.
-        for item in &items {
-            self.precheck_append(&item.hashed_key).await?;
-        }
+        // Not the range: these may have been acknowledged, and one outside it
+        // would hold up all that come after it (ADR-033 §3a). Whoever takes an
+        // intent checks it (`put_intent_and_fan`).
+        let state = self.state.lock().await.effective_state();
+        state.admit_write(self.shard_id)?;
         if items.is_empty() {
             // Nothing to do — return the current tip so callers can rely on
             // a SequenceNumber result.
@@ -946,7 +946,7 @@ impl OpenRaftLogStore {
         new_chunks: Vec<crate::raft_store::NewChunkMeta>,
         inline_payloads: Vec<([u8; 32], Vec<u8>)>,
     ) -> Result<SequenceNumber, LogError> {
-        self.precheck_append(&req.hashed_key).await?;
+        self.precheck_append(req.operation, &req.hashed_key).await?;
 
         let cmd = LogCommand::ChunkAndDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),

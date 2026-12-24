@@ -136,7 +136,90 @@ raised.
 **A shard with data is not split (ist, 2026-12-24).** Step 3 replays the upper half's
 history, and history gives names away again: an object that was overwritten or deleted
 came back if what replaced it was in the lower half. `SplitShard` refuses until step 3
-moves the current rows instead; owed with #223.
+moves the current rows instead (§3a); owed with #223.
+
+#### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; not built)
+
+This replaces step 3 above, and answers D28f (ordering and rollback). D28f's note preferred the copy-then-cutover of ADR-034.
+A cut is used instead because the new shard starts on the nodes of the old one: each of them has the state already, so
+there is no copy that has to catch up.
+
+**Words.** `S` is the shard that is split, `N` the new one, `m` the midpoint. Keys `>= m` are the upper half.
+
+**The one deciding log is S's.** Begin, abort and cut are entries there, and the first of abort and cut wins. The control
+plane carries the decision out. It never makes it, so an abort cannot overtake a cut that was proposed before.
+
+1. **Prepare** (control plane). `PrepareSplit` makes every check that the map change will need (owner, midpoint, not
+   retiring, no other split, the id is free) and reserves the id. While it is reserved, nothing may refuse the map change: merge,
+   retirement, a second split of S and the deletion of the namespace are refused. The members of N are those of S, learners
+   included. Each opens N's Raft group. A split has a number, the control-plane log index of its `PrepareSplit`. The
+   reservation ends only with the map change or with S's committed abort. S's leader proposes an abort for a prepared split
+   that has no cut and that nobody drives, also after a change of leader.
+2. **Begin** (S's log): `{number, N, m}`, once N has a leader and a majority of its voters have opened it. S is `Splitting`.
+   S keeps the highest number it has seen in a begin or an abort, and refuses a begin that is not above it. An abort is valid
+   without a begin. Until the cut neither voters nor learners of S change; the removal of a dead voter (ADR-047 R3-9)
+   first aborts the split. After the cut they may change, and N removes a dead voter by itself. A drain counts N as hosted
+   from the preparation on.
+3. **Stop the upper half.** Each voter notes durably `barred {number, m, index of the begin}` and acknowledges no intent with a
+   key `>= m`. It gives the note only after it has applied that begin, and while its state is `Splitting` for that split. The leader
+   counts only answers that carry the note and the voter's intents together, from complete voters (ADR-047 R3-3), as many as
+   R3-2 asks for. It puts every intent of the upper half in those answers into the log, also one that only one voter holds, and
+   goes on when it has applied them all. A new leader begins this step again. The lower half goes on as before.
+4. **Cut** (S's log): a delta, at sequence `P`. It carries the membership under which the notes were counted. Under another one it
+   changes nothing and takes no sequence. S's range becomes `[start, m)`. S keeps a child record: `N, m, end, P`, and the settled
+   floor, the exact set above it and `min_acks` as of `P`.
+5. **Birth** (N's log): a delta at sequence `P + 1`. Whoever leads N proposes it, from the child record in its own replica of
+   S. N's log begins with tip `P`, S's floor and set. So a late copy of an intent that S took does not enter N, a node without N's
+   rows is behind `P` and not "caught up at 0", and a payload of N cannot have the key of one of S. A second birth changes
+   nothing. Before the birth N's log takes no other command, `SetMinAcks` and `SettleFloor` included, and a voter of N accepts no
+   intent before it has applied the birth, also after a restart. An unborn N answers a read barrier with `P` once its leader
+   has confirmed that it leads: nothing can have been acknowledged in N yet.
+6. **Map** (control plane): `RecordSplit` narrows S's entry and adds N's in one command.
+7. **End** (S's log). S is `Healthy`. The child record stays.
+
+**What a voter refuses.** A voter acknowledges no intent outside the range it has applied. The cut does not lift the note: it
+stays as a durable bound, because S's range never grows again, and because a voter that restarts has the old range until it has replayed
+the cut. The note goes only when the voter's applied state, by entry or by snapshot, is at or past the index of the begin, is not
+`Splitting` for that split, and has no child record for it. The node that takes the write checks the range once more when it
+counts the copies, in the same applied state from which it takes the voters and the floor (ADR-047 R3-4).
+
+**The range is checked when an entry is applied,** not only before it is proposed (*built 2026-12-24 for appends*).
+- An append whose writer waits for the answer is refused with the range as the reason.
+- An intent is refused by range only if a child record of S covers its key: then the notes were counted, and nobody was told
+  that it is stored. Only the item is refused, not its batch, and its sequence counts as settled: otherwise the floor would wait for it
+  for ever. Where the range was narrowed in another way, the intent enters (*built*).
+- Entries about a namespace go by the namespace's own shard and not by a key. No range check applies to them (*built*).
+- Entries that only change a reference count or the floor are not about a key either.
+
+**What each node does at `P`.** Its hydrator gives the rows of the upper half to N, in the batch that sets S's position to `P`,
+and sets N's to `P`. While a node hosts S or has rows of S, its hydrator of N does nothing before that of S has passed `P`. Any
+other node starts from N's base. A node that has not the rows (it installed a base of S from beyond `P`) sees that N's log
+begins behind a gap, and pulls N's base (ADR-040 §D6.2). A hydrator that does not know how to do this stops at the cut and
+does not pass it.
+- *A row goes with its name:* by the token of its name if it has one, else by its `hashed_key`. The key of a renamed row becomes the
+  token of its name, so that what is said about it later goes to the same shard (§6).
+- *An entry changes only rows of its own shard.* It has one of three outcomes: done, not done, or the row is another shard's. The
+  third is no answer about the object, and it never replaces another outcome. The gateway then reads the row again and
+  sends the change to its shard, within the same deadline. After that it answers 503, and the client may repeat. A
+  delete waits for its outcome as a rename does. Only the delete whose own entry removed the row releases its references. If another
+  entry removed it first, the client hears success and nothing is released.
+- *Reference counts stay in S,* because S's log does not know which row holds which reference. A row says where its
+  references are counted (`refs_in`); it says so in a base too, and through a later split. S must not be retired while a row
+  names it.
+
+**Reads.** A barrier that has waited for S asks its own store whether S has children, and waits for them too, until there is no
+new one. A node with an old map thus cannot miss what was written in N. The reclaim sweep takes the list of shards again
+after it has caught up, and frees nothing while a child is not hosted.
+
+**If it stops halfway.** Before the cut: abort. After it: only forward, by whoever leads S, from the child record.
+
+**Pause (I-O1, A-O1).** The lower half is not blocked. A write to the upper half waits from step 3 to step 6. Step 3 has 2 s, then
+the split is aborted. After the cut the wait has no bound of its own: it lasts as long as the control plane or N has no leader. The
+gateway waits up to 10 s and then answers 503. It sends an intent again under a new sequence only if it was refused before
+anything was stored (the one exception to ADR-047 R3-4); a voter that did not answer counts as one that may have it.
+
+**Not split:** a shard that is in no namespace's map, the bootstrap shard among them: nothing would route to the upper half
+(escalation 2026-12-21). *ist:* today it is the other way round, only such shards are split, and only without data.
 
 ### 4. Persistent namespace shard map (I-L15)
 

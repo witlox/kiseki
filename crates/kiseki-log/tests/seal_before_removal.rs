@@ -34,6 +34,9 @@
 #[path = "common/sealed.rs"]
 mod common;
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -45,6 +48,8 @@ use kiseki_log::raft_store::NewChunkMeta;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps};
 use kiseki_log::RaftShardStore;
+
+use ports::find_ports;
 
 fn wait_listening(addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -65,18 +70,6 @@ fn test_shard() -> ShardId {
 
 fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0x5ea1_0002_u128))
-}
-
-fn find_ports(n: usize) -> Vec<u16> {
-    (0..n)
-        .map(|_| {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        })
-        .collect()
 }
 
 fn seq(physical_ms: u64, node: u64) -> PerspectiveSeq {

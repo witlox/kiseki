@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 1e40aaad..b05b6802 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -426,7 +426,7 @@ impl ShardSmInner {
+     /// it may have been acknowledged.
+     fn append_refusal(&self, operation: u8, hashed_key: &[u8; 32]) -> Option<LogResponse> {
+         self.write_refusal().or_else(|| {
+-            (!self.takes(u8_to_op(operation), hashed_key)).then_some(LogResponse::OutOfRange)
++            (false && !self.takes(u8_to_op(operation), hashed_key)).then_some(LogResponse::OutOfRange)
+         })
+     }
+ 

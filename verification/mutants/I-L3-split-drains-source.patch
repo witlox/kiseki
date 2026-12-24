@@ -1,11 +1,22 @@
 diff --git a/crates/kiseki-log/src/store.rs b/crates/kiseki-log/src/store.rs
+index 7251fa74..9ae91fff 100644
 --- a/crates/kiseki-log/src/store.rs
 +++ b/crates/kiseki-log/src/store.rs
-@@ -293,6 +293,7 @@
-             .filter(|d| d.header.hashed_key >= midpoint)
-             .cloned()
-             .collect();
-+        shard.deltas.retain(|d| d.header.hashed_key < midpoint); // MUTANT: the split drains the source
+@@ -287,12 +287,11 @@ impl MemShardStore {
+         // `redistribute_upper_half` replays it; the source's committed log
+         // stays as it was (review of the I-L3 build, H2). Routing by the
+         // narrowed range decides which shard serves a key from here on.
+-        let new_deltas: Vec<Delta> = shard
+-            .deltas
+-            .iter()
+-            .filter(|d| d.header.operation.goes_by_key() && d.header.hashed_key >= midpoint)
+-            .cloned()
+-            .collect();
++        let (new_deltas, kept): (Vec<Delta>, Vec<Delta>) =
++            shard.deltas.drain(..).partition(|d| {
++                d.header.operation.goes_by_key() && d.header.hashed_key >= midpoint
++            });
++        shard.deltas = kept; // MUTANT: the source's committed log is drained
  
          let tenant_id = shard.info.tenant_id;
          let config = shard.info.config.clone();

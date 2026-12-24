@@ -286,8 +286,8 @@ nothing until that is repaired. A wrong order would be there for good.
 
 ### R3-8. Retiring a shard
 Merge is refused today. **Split is not:** it moves the upper half of a shard that holds only namespace creations, and
-an intent acknowledged just before it can be incorporated on the wrong side. A split first seals the voters, gathers
-and incorporates what they hold, moves the range, and then unseals. That is not built (#338, `I-L17`), and until it is,
+an intent acknowledged just before it can be incorporated on the wrong side. ADR-033 §3a says how a split will stop
+the voters first, for the half that moves. That is not built (#338, `I-L17`), and until it is,
 `I-L16` stays WIRED. `SplitShard` is not refused in the meantime, as an earlier version of this section had it:
 it would take away what `I-L15` is tested with, for a gap that is there today, that only a shard without data has, and
 that no installation can meet.
