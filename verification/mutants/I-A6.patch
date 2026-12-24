@@ -1,16 +1,17 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index f953db18..da2468e1 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1239,7 +1239,7 @@
+@@ -1334,7 +1334,7 @@ impl StorageAdminService for StorageAdminGrpc {
                  .into_iter()
-                 .map(|(name, before, after)| format!("SetTuningParams {name}: {before} -> {after}"))
+                 .map(|(name, before, after)| change(name, before, after))
                  .collect();
 -            if let Some(audit) = self.audit.as_ref() {
 +            if let Some(audit) = self.audit.as_ref().filter(|_| false) { // MUTANT (I-A6): no tuning records
                  for line in &planned {
                      audit
                          .append_committed(self.admin_record(
-@@ -1256,7 +1256,7 @@
+@@ -1351,7 +1351,7 @@ impl StorageAdminService for StorageAdminGrpc {
                  }
              }
              let result = tuning.set(params).await;
@@ -18,4 +19,4 @@ diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/sr
 +            if let Some(audit) = self.audit.as_ref().filter(|_| false) { // MUTANT (I-A6): no tuning records
                  // The applied lines come from the value `set` replaced, so a
                  // concurrent change between `get` and `set` shows here.
-                 let outcomes: Vec<String> = match &result {
+                 let outcomes: Vec<AuditText> = match &result {

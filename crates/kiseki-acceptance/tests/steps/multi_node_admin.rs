@@ -3097,7 +3097,7 @@ async fn when_asked_on_one_and_answered_on_two(w: &mut KisekiWorld) {
     w.cluster.access_request_ids = ids;
 }
 
-async fn admin_get(
+pub(crate) async fn admin_get(
     node: &crate::steps::cluster_harness::NodeHandle,
     path: &str,
 ) -> (u16, serde_json::Value) {

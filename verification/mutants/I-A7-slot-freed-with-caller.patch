@@ -1,7 +1,8 @@
 diff --git a/crates/kiseki-keymanager/src/key_audit.rs b/crates/kiseki-keymanager/src/key_audit.rs
+index 82f91265..ba1a1604 100644
 --- a/crates/kiseki-keymanager/src/key_audit.rs
 +++ b/crates/kiseki-keymanager/src/key_audit.rs
-@@ -171,6 +171,8 @@
+@@ -168,6 +168,8 @@ where
      T: Send + 'static,
      Fut: Future<Output = Result<T, Status>> + Send + 'static,
  {
@@ -9,4 +10,4 @@ diff --git a/crates/kiseki-keymanager/src/key_audit.rs b/crates/kiseki-keymanage
 +    let _slot = action.slot.take();
      detached(async move {
          audit
-             .commit(&action.record("requested"))
+             .commit(&action.record(&"requested".into()))

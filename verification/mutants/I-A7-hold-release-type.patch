@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
+index 4921f3e9..79d29529 100644
 --- a/crates/kiseki-server/src/control_audit.rs
 +++ b/crates/kiseki-server/src/control_audit.rs
-@@ -73,7 +73,7 @@
-                 None => String::new(),
+@@ -82,7 +82,7 @@ pub(crate) fn describe(
+                 None => AuditText::default(),
              };
              (
 -                AuditEventType::PolicyChange,
 +                AuditEventType::AdminAction, // MUTANT: release is not a policy change
                  // In the trail its hold was set in (review F3).
                  *tenant,
-                 format!("ReleaseRetentionHold {hold_id}{on}: {outcome}"),
+                 audit_text!["ReleaseRetentionHold ", Named(hold_id), on, ": ", outcome],

@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index f953db18..91af213e 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -288,8 +288,9 @@
+@@ -319,8 +319,9 @@ impl StorageAdminGrpc {
      where
          Fut: std::future::Future<Output = Result<T, Status>>,
      {
--        self.audited(admin, None, action, effect, |_| String::new())
+-        self.audited(admin, None, action, effect, |_| AuditText::default())
 -            .await
 +        // MUTANT (I-D2): device transitions bypass the audit.
 +        let _ = (admin, action);

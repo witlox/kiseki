@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index f953db18..64478034 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2063,7 +2063,7 @@
+@@ -2162,7 +2162,7 @@ impl StorageAdminService for StorageAdminGrpc {
                  Some(log) => log.shard_health(shard).await.ok().map(|i| i.tenant_id),
                  None => None,
              };
--            self.audited(&admin, tenant, action, set, |()| String::new())
-+            self.audited(&admin, tenant.and(None), action, set, |()| String::new())
+-            self.audited(&admin, tenant, action, set, |()| AuditText::default())
++            self.audited(&admin, tenant.and(None), action, set, |()| AuditText::default())
                  .await?;
              // committed_at_log_index = 0 — node-local mutation;
              // W5 will replicate via Raft for cluster-wide effect.

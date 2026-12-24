@@ -29,8 +29,8 @@ fn test_timestamp() -> DeltaTimestamp {
 fn make_event(
     tenant: Option<OrgId>,
     event_type: AuditEventType,
-    actor: &str,
-    desc: &str,
+    actor: &'static str,
+    desc: &'static str,
 ) -> AuditEvent {
     AuditEvent {
         sequence: SequenceNumber(0),

@@ -113,6 +113,21 @@ fn ns_id(ns: NamespaceId) -> kiseki_proto::v1::NamespaceId {
     }
 }
 
+/// An HTTPS client with `tenant`'s certificate.
+fn tenant_https(harness: &ClusterHarness, tenant: OrgId) -> Result<reqwest::Client, String> {
+    let certs = harness.mtls_certs().expect("mTLS harness");
+    let cert = certs.mint_kiseki_tenant_cert(&tenant.0.to_string());
+    let id = reqwest::Identity::from_pem(format!("{}\n{}", cert.cert_pem, cert.key_pem).as_bytes())
+        .map_err(|e| format!("identity: {e}"))?;
+    let root = reqwest::Certificate::from_pem(certs.ca_pem_text().as_bytes())
+        .map_err(|e| format!("root cert: {e}"))?;
+    reqwest::Client::builder()
+        .add_root_certificate(root)
+        .identity(id)
+        .build()
+        .map_err(|e| format!("reqwest build: {e}"))
+}
+
 /// Register a namespace via S3 bucket-create. When the harness runs
 /// in mTLS mode, the S3 port uses TLS (`https://...:port`) and the
 /// caller must present a tenant cert. We use a reqwest client built
@@ -128,27 +143,7 @@ async fn register_namespace_via_s3(
 ) -> Result<NamespaceId, String> {
     let node = harness.node(1);
     let port = node.ports.s3_http;
-    let certs = harness.mtls_certs().expect("mTLS harness");
-    let cert = certs.mint_kiseki_tenant_cert(&tenant_id.0.to_string());
-    let mut ca_buf = std::io::Cursor::new(certs.ca_pem_text().as_bytes());
-    let ca_certs = rustls_pemfile::certs(&mut ca_buf)
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>();
-    let mut root = rustls::RootCertStore::empty();
-    for c in ca_certs {
-        let _ = root.add(c);
-    }
-    let _ = root; // root is used by use_preconfigured_tls below.
-    let id = reqwest::Identity::from_pem(format!("{}\n{}", cert.cert_pem, cert.key_pem).as_bytes())
-        .map_err(|e| format!("identity: {e}"))?;
-    let http = reqwest::Client::builder()
-        .add_root_certificate(
-            reqwest::Certificate::from_pem(certs.ca_pem_text().as_bytes())
-                .map_err(|e| format!("root cert: {e}"))?,
-        )
-        .identity(id)
-        .build()
-        .map_err(|e| format!("reqwest build: {e}"))?;
+    let http = tenant_https(harness, tenant_id)?;
     let url = format!("https://localhost:{port}/{bucket}");
     let resp = http
         .put(&url)
@@ -3149,4 +3144,218 @@ async fn then_exactly_once_via_dedup(w: &mut KisekiWorld) {
         h.last_idem_key.as_deref(),
         "the dedup-hit response refers to the original idempotency_key"
     );
+}
+
+// ---------------------------------------------------------------------
+// @lemma:I-A3 — audit records hold nothing a tenant stores
+// ---------------------------------------------------------------------
+
+/// In the name and in the bytes of every object the scenario writes.
+const IA3_MARKER: &str = "kiseki-ia3-tenant-data-marker-7d41c9e2";
+/// The tenant the cluster's data surfaces serve (`runtime.rs`).
+const IA3_TENANT: OrgId = OrgId(uuid::Uuid::from_u128(1));
+const IA3_STRANGER: OrgId = OrgId(uuid::Uuid::from_u128(0x1a3));
+
+/// An object the scenario wrote: its bucket's namespace, name and id.
+#[derive(Clone, Debug)]
+pub(crate) struct MarkedObject {
+    ns: NamespaceId,
+    name: String,
+    id: String,
+}
+
+fn ia3_cluster(w: &KisekiWorld) -> &ClusterHarness {
+    w.cluster.cluster_guard.as_ref().expect("no cluster")
+}
+
+async fn ia3_native(
+    w: &KisekiWorld,
+    tenant: OrgId,
+) -> GatewayDataServiceClient<tonic::transport::Channel> {
+    let harness = ia3_cluster(w);
+    let certs = harness.mtls_certs().expect("an mTLS cluster");
+    let cert = certs.mint_kiseki_tenant_cert(&tenant.0.to_string());
+    let channel = dial_with_cert(harness, &cert.cert_pem, &cert.key_pem).await;
+    GatewayDataServiceClient::new(channel.expect("dial node-1"))
+}
+
+#[when("a tenant writes, reads, lists, leases and deletes objects whose names and bytes carry a marker")]
+async fn when_tenant_uses_marked_objects(w: &mut KisekiWorld) {
+    let bucket = format!("ia3-{}", uuid::Uuid::new_v4().simple());
+    let mut grpc = ia3_native(w, IA3_TENANT).await;
+    let harness = ia3_cluster(w);
+    let ns = register_namespace_via_s3(harness, &bucket, IA3_TENANT)
+        .await
+        .expect("create the bucket");
+
+    // Over S3: more than a chunk's worth of the marker, so it is not inline.
+    let http = tenant_https(harness, IA3_TENANT).expect("an S3 client");
+    let port = harness.node(1).ports.s3_http;
+    let url = format!("https://localhost:{port}/{bucket}/s3-{IA3_MARKER}");
+    let big = IA3_MARKER.repeat(32 * 1024);
+    let sent = |what: &str, r: reqwest::Result<reqwest::Response>| {
+        r.and_then(reqwest::Response::error_for_status)
+            .unwrap_or_else(|e| panic!("S3 {what}: {e}"))
+    };
+    sent("PUT", http.put(&url).body(big.clone()).send().await);
+    let got = sent("GET", http.get(&url).send().await).text().await;
+    assert_eq!(got.expect("body").len(), big.len(), "S3 GET");
+    let list = sent(
+        "LIST",
+        http.get(format!("https://localhost:{port}/{bucket}"))
+            .send()
+            .await,
+    );
+    assert!(
+        list.text().await.expect("body").contains(IA3_MARKER),
+        "S3 LIST"
+    );
+
+    // Over the native API, small enough to be inline.
+    let mut objects = Vec::new();
+    for which in ["kept", "deleted"] {
+        let name = format!("{which}-{IA3_MARKER}");
+        let put = np::PutObjectRequest {
+            control: Some(ctrl(IA3_TENANT, None, "")),
+            namespace_id: Some(ns_id(ns)),
+            name: name.clone(),
+            data: IA3_MARKER.as_bytes().to_vec(),
+        };
+        let done = grpc.put_object(put).await.expect("PutObject").into_inner();
+        let id = done.composition_id.expect("composition id").value;
+        objects.push(MarkedObject { ns, name, id });
+    }
+    let read = grpc.get_object(ia3_get(IA3_TENANT, &objects[0])).await;
+    assert_eq!(
+        read.expect("the owner reads by name").into_inner().data,
+        IA3_MARKER.as_bytes()
+    );
+    let lease = np::AcquireLeaseRequest {
+        control: Some(ctrl(IA3_TENANT, None, "")),
+        namespace_id: Some(ns_id(ns)),
+        inode: 7,
+        mode: np::LeaseMode::Write as i32,
+        requested_ttl_ms: 1_000,
+    };
+    grpc.acquire_lease(lease).await.expect("AcquireLease");
+    let delete = np::DeleteObjectRequest {
+        control: Some(ctrl(IA3_TENANT, None, "")),
+        namespace_id: Some(ns_id(ns)),
+        composition_id: Some(kiseki_proto::v1::CompositionId {
+            value: objects[1].id.clone(),
+        }),
+    };
+    grpc.delete_object(delete).await.expect("DeleteObject");
+    w.native.marked_object = Some(objects.swap_remove(0));
+}
+
+fn ia3_get(tenant: OrgId, object: &MarkedObject) -> np::GetObjectRequest {
+    np::GetObjectRequest {
+        control: Some(ctrl(tenant, None, "")),
+        namespace_id: Some(ns_id(object.ns)),
+        range_start: 0,
+        range_end: 0,
+        key: Some(np::get_object_request::Key::Name(object.name.clone())),
+    }
+}
+
+#[when("another tenant asks for one of them by its name and is refused")]
+async fn when_other_tenant_asks_by_name(w: &mut KisekiWorld) {
+    let object = w.native.marked_object.clone().expect("an object");
+    let mut grpc = ia3_native(w, IA3_STRANGER).await;
+    let refused = grpc.get_object(ia3_get(IA3_TENANT, &object)).await;
+    let code = refused.expect_err("another tenant read the object").code();
+    assert_eq!(code, tonic::Code::PermissionDenied);
+}
+
+#[when("the cluster admin reads the record of one of them")]
+async fn when_admin_reads_object_record(w: &mut KisekiWorld) {
+    let object = w.native.marked_object.clone().expect("an object");
+    let path = format!("admin/composition/{}", object.id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let node = ia3_cluster(w).node(1);
+        let (status, body) = crate::steps::multi_node_admin::admin_get(node, &path).await;
+        if status == 200 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "GET {path}: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// One node's own replica: both tenants' trails and the system's.
+async fn ia3_records(node: &crate::steps::cluster_harness::NodeHandle) -> Vec<serde_json::Value> {
+    use crate::steps::multi_node_admin::{audit_events_on_node, tenant_audit_events_on_node};
+    let mut all = audit_events_on_node(node).await;
+    for tenant in [IA3_TENANT, IA3_STRANGER] {
+        all.extend(tenant_audit_events_on_node(node, &tenant.0.to_string()).await);
+    }
+    all
+}
+
+#[then("every node's audit log holds the lease, the refusal and the admin's read")]
+async fn then_audit_holds_the_three(w: &mut KisekiWorld) {
+    let object = w.native.marked_object.clone().expect("an object");
+    let want = [
+        format!("AcquireLease granted: namespace {} inode 7 ", object.ns.0),
+        "native request refused: ".to_owned(),
+        format!("cluster-admin read the record of object {} ", object.id),
+    ];
+    for node in ia3_cluster(w).nodes() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let records = ia3_records(node).await;
+            let missing: Vec<&String> = want
+                .iter()
+                .filter(|w| {
+                    !records.iter().any(|r| {
+                        let text = r["description"].as_str();
+                        text.is_some_and(|d| d.starts_with(w.as_str()))
+                    })
+                })
+                .collect();
+            if missing.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node-{}'s audit log lacks {missing:?}",
+                node.node_id
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+#[then("no audit record and no file of any node contains the marker")]
+async fn then_no_marker_in_audit(w: &mut KisekiWorld) {
+    for node in ia3_cluster(w).nodes() {
+        let leaks: Vec<String> = ia3_records(node)
+            .await
+            .iter()
+            .map(ToString::to_string)
+            .filter(|r| r.contains(IA3_MARKER))
+            .collect();
+        assert!(
+            leaks.is_empty(),
+            "I-A3: node-{}'s audit log holds tenant data: {leaks:?}",
+            node.node_id
+        );
+        let (total, hits) =
+            crate::steps::crypto::files_containing(node.data_dir.path(), &[IA3_MARKER.to_owned()]);
+        assert!(
+            total >= IA3_MARKER.len() as u64 * 32 * 1024,
+            "node-{} holds {total} bytes, less than the object",
+            node.node_id
+        );
+        assert!(
+            hits.is_empty(),
+            "I-A3: tenant data is in clear on node-{}, in {hits:?}",
+            node.node_id
+        );
+    }
 }

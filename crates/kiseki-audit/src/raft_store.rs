@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{AuditEvent, AuditEventType};
 use crate::store::{AuditOps, AuditQuery};
+use crate::text::AuditText;
 use kiseki_common::locks::LockOrDie;
 
 /// Audit commands — append-only by construction.
@@ -264,8 +265,8 @@ impl RaftAuditStore {
                     timestamp,
                     event_type: Self::event_type_from_str(event_type),
                     tenant_id: org_id,
-                    actor: actor.clone(),
-                    description: description.clone(),
+                    actor: AuditText::of_record(actor.clone()),
+                    description: AuditText::of_record(description.clone()),
                     origin_node: None,
                 });
                 shard.tip = next_seq;
@@ -347,8 +348,8 @@ impl AuditOps for RaftAuditStore {
         let cmd = AuditCommand::AppendEventAt {
             tenant_id: event.tenant_id.map(|o| *o.0.as_bytes()),
             event_type: Self::event_type_to_str(&event.event_type).to_owned(),
-            actor: event.actor.clone(),
-            description: event.description.clone(),
+            actor: event.actor.as_str().to_owned(),
+            description: event.description.as_str().to_owned(),
             timestamp: event.timestamp.clone(),
         };
 

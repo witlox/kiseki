@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kiseki_audit::origin::OriginSequence;
+use kiseki_audit::{audit_text, AuditText, Reported};
 use kiseki_common::ids::OrgId;
 use kiseki_proto::v1 as pb;
 use kiseki_transport::roles::ROLE_FABRIC;
@@ -46,9 +47,9 @@ pub struct KeyRecord {
     /// The tenant whose trail it belongs to; `None` for the system's.
     pub tenant: Option<OrgId>,
     /// Who asked.
-    pub actor: String,
+    pub actor: AuditText,
     /// What, with the phase first so a clipped record still shows it.
-    pub description: String,
+    pub description: AuditText,
 }
 
 /// Where key-lifecycle records are committed.
@@ -111,37 +112,33 @@ pub struct KeyAction {
     /// The tenant whose keys it touches; `None` for the system key.
     pub tenant: Option<OrgId>,
     /// Who asked.
-    pub actor: String,
+    pub actor: AuditText,
     /// The operation and its arguments.
-    pub what: String,
+    pub what: AuditText,
     /// The caller's place, held until the outcome is recorded.
     pub slot: Option<Slot>,
 }
 
 impl KeyAction {
-    fn record(&self, phase: &str) -> KeyRecord {
+    fn record(&self, phase: &AuditText) -> KeyRecord {
         KeyRecord {
             kind: self.kind,
             tenant: self.tenant,
             actor: clip(self.actor.clone(), MAX_ACTOR_BYTES),
-            description: clip(format!("{phase}: {}", self.what), MAX_DESCRIPTION_BYTES),
+            description: clip(audit_text![phase, ": ", self.what], MAX_DESCRIPTION_BYTES),
         }
     }
 }
 
 /// `s`, cut on a character boundary and marked if longer than `max` bytes:
 /// the audit leader refuses a longer field, and the operation with it.
-fn clip(mut s: String, max: usize) -> String {
+fn clip(s: AuditText, max: usize) -> AuditText {
     const MARK: &str = " [clipped]";
     if s.len() > max {
-        let mut end = max - MARK.len();
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-        s.push_str(MARK);
+        audit_text![s.cut(max - MARK.len()), MARK]
+    } else {
+        s
     }
-    s
 }
 
 /// How long a key operation may take once its request is recorded. The key
@@ -165,7 +162,7 @@ pub async fn audited<T, Fut>(
     audit: Arc<dyn KeyAudit>,
     action: KeyAction,
     effect: impl FnOnce() -> Fut + Send + 'static,
-    applied: impl FnOnce(&T) -> String + Send + 'static,
+    applied: impl FnOnce(&T) -> AuditText + Send + 'static,
 ) -> Result<T, Status>
 where
     T: Send + 'static,
@@ -173,7 +170,7 @@ where
 {
     detached(async move {
         audit
-            .commit(&action.record("requested"))
+            .commit(&action.record(&"requested".into()))
             .await
             .map_err(|e| {
                 Status::unavailable(format!("audit log: {e}; the operation was not attempted"))
@@ -194,7 +191,7 @@ pub async fn recorded_after<T, Fut>(
     audit: Arc<dyn KeyAudit>,
     action: KeyAction,
     effect: impl FnOnce() -> Fut + Send + 'static,
-    applied: impl FnOnce(&T) -> String + Send + 'static,
+    applied: impl FnOnce(&T) -> AuditText + Send + 'static,
 ) -> Result<T, Status>
 where
     T: Send + 'static,
@@ -215,7 +212,7 @@ async fn run_and_record<T, Fut>(
     audit: &dyn KeyAudit,
     action: &KeyAction,
     effect: impl FnOnce() -> Fut,
-    applied: impl FnOnce(&T) -> String,
+    applied: impl FnOnce(&T) -> AuditText,
 ) -> Result<T, Status>
 where
     Fut: Future<Output = Result<T, Status>>,
@@ -230,9 +227,11 @@ where
     let phase = match &result {
         Ok(v) => applied(v),
         // The state machine answered no.
-        Err(s) if s.code() == Code::FailedPrecondition => format!("refused ({})", s.message()),
+        Err(s) if s.code() == Code::FailedPrecondition => {
+            audit_text!["refused (", Reported(s.message()), ")"]
+        }
         // A write whose answer was lost may still have committed.
-        Err(s) => format!("failed, outcome unconfirmed ({})", s.message()),
+        Err(s) => audit_text!["failed, outcome unconfirmed (", Reported(s.message()), ")"],
     };
     if let Err(e) = audit.commit(&action.record(&phase)).await {
         tracing::error!(
@@ -319,8 +318,8 @@ impl ForwardedKeyAudit {
                 .tenant
                 .map(|t| t.0.as_bytes().to_vec())
                 .unwrap_or_default(),
-            actor: record.actor.clone(),
-            description: record.description.clone(),
+            actor: record.actor.as_str().to_owned(),
+            description: record.description.as_str().to_owned(),
             timestamp: Some(now()),
             declared_origin: String::new(),
         };
@@ -406,6 +405,7 @@ impl KeyAudit for LogOnlyKeyAudit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kiseki_audit::Named;
 
     /// Records each phase in order, failing from the `fail_from`th on.
     struct Trail {
@@ -420,7 +420,7 @@ mod tests {
             if seen.len() >= self.fail_from {
                 return Err("no quorum".into());
             }
-            seen.push(r.description.clone());
+            seen.push(r.description.to_string());
             Ok(())
         }
     }
@@ -432,7 +432,7 @@ mod tests {
         })
     }
 
-    fn action(what: &str) -> KeyAction {
+    fn action(what: &'static str) -> KeyAction {
         KeyAction {
             kind: KeyEventKind::Destruction,
             tenant: Some(OrgId(uuid::Uuid::from_u128(7))),
@@ -451,7 +451,7 @@ mod tests {
             Ok::<_, Status>(3)
         };
         let r = audited(t.clone(), action("shred"), effect, |n| {
-            format!("applied ({n})")
+            audit_text!["applied (", *n, ")"]
         })
         .await;
         assert_eq!(r.unwrap(), 3);
@@ -558,7 +558,9 @@ mod tests {
 
     #[test]
     fn a_long_description_is_clipped_on_a_character_and_keeps_its_phase() {
-        let r = action(&"é".repeat(MAX_DESCRIPTION_BYTES)).record("requested");
+        let mut long = action("shred");
+        long.what = audit_text![Named(&"é".repeat(MAX_DESCRIPTION_BYTES))];
+        let r = long.record(&"requested".into());
         assert!(r.description.len() <= MAX_DESCRIPTION_BYTES);
         assert!(r.description.starts_with("requested: é"));
         assert!(r.description.ends_with("[clipped]"));
@@ -569,8 +571,8 @@ mod tests {
     #[test]
     fn a_long_actor_is_clipped_to_what_the_audit_log_accepts() {
         let mut a = action("shred");
-        a.actor = "n".repeat(MAX_ACTOR_BYTES + 1);
-        assert_eq!(a.record("requested").actor.len(), MAX_ACTOR_BYTES);
+        a.actor = audit_text![Named(&"n".repeat(MAX_ACTOR_BYTES + 1))];
+        assert_eq!(a.record(&"requested".into()).actor.len(), MAX_ACTOR_BYTES);
     }
 
     /// The place is held until the outcome is recorded, not until the

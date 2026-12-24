@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use kiseki_audit::{audit_text, Principal, Typed};
 use kiseki_common::tenancy::KeyEpoch as DomainKeyEpoch;
 use kiseki_proto::v1::key_manager_service_server::KeyManagerService;
 use kiseki_proto::v1::{
@@ -116,13 +117,20 @@ impl<T: KeyManagerOps + ?Sized + 'static> KeyManagerGrpc<T> {
         let action = KeyAction {
             kind: KeyEventKind::Rotation,
             tenant: None,
-            actor: format!("{ROLE_KEYSERVER}/{caller}"),
-            what: format!("rotate the system key (triggered by {triggered_by:?})"),
+            actor: audit_text![ROLE_KEYSERVER, "/", Principal(caller)],
+            what: audit_text![
+                "rotate the system key (triggered by ",
+                Typed(triggered_by),
+                ")"
+            ],
             slot: None,
         };
         let ops = self.ops.clone();
         let rotate = move || async move { ops.rotate().await.map_err(|e| to_status(&e)) };
-        audited(audit, action, rotate, |e| format!("applied, epoch {}", e.0)).await
+        audited(audit, action, rotate, |e| {
+            audit_text!["applied, epoch ", e.0]
+        })
+        .await
     }
 }
 

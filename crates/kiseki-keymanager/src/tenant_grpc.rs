@@ -12,6 +12,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use kiseki_audit::{audit_text, AuditText, Principal, Typed};
 use kiseki_common::ids::OrgId;
 use kiseki_proto::v1::tenant_key_store_service_server::TenantKeyStoreService;
 use kiseki_proto::v1::{
@@ -67,9 +68,9 @@ impl TenantKeyStoreGrpc {
         &self,
         tenant: OrgId,
         caller: &Caller,
-        what: String,
+        what: AuditText,
         effect: impl FnOnce(Arc<TenantKeyGroup>) -> Fut + Send + 'static,
-        applied: impl FnOnce(&T) -> String + Send + 'static,
+        applied: impl FnOnce(&T) -> AuditText + Send + 'static,
     ) -> Result<T, Status>
     where
         T: Send + 'static,
@@ -91,7 +92,7 @@ impl TenantKeyStoreGrpc {
         tenant: OrgId,
         caller: &Caller,
         slot: String,
-        what: String,
+        what: AuditText,
     ) -> Result<KeyAction, Status> {
         Ok(KeyAction {
             kind: KeyEventKind::Destruction,
@@ -134,7 +135,7 @@ impl TenantKeyStoreGrpc {
                 self.destroy(
                     tenant,
                     caller,
-                    format!("acknowledge break-glass crypto-shred request {id}"),
+                    audit_text!["acknowledge break-glass crypto-shred request ", id],
                     move |g| async move { g.respond_shred(id, tenant, response).await },
                     |()| "applied".into(),
                 )
@@ -148,7 +149,7 @@ impl TenantKeyStoreGrpc {
                     tenant,
                     caller,
                     format!("objection/{}", tenant.0),
-                    format!("object to break-glass crypto-shred request {id}"),
+                    audit_text!["object to break-glass crypto-shred request ", id],
                 )?;
                 recorded_after(
                     self.audit.clone(),
@@ -170,7 +171,7 @@ impl TenantKeyStoreGrpc {
 /// Who asked: the name in the record, and whose place in [`InFlight`] the
 /// operation takes. A tenant's admins share one place.
 struct Caller {
-    actor: String,
+    actor: AuditText,
     slot: String,
 }
 
@@ -190,7 +191,7 @@ fn require_admin<R>(request: &Request<R>) -> Result<Caller, Status> {
     })?;
     Ok(Caller {
         slot: actor.clone(),
-        actor,
+        actor: audit_text![Principal(&actor)],
     })
 }
 
@@ -208,7 +209,7 @@ fn require_tenant_admin<R>(request: &Request<R>) -> Result<(OrgId, Caller), Stat
     })?;
     let name = kiseki_transport::roles::subject_cn(&cert).unwrap_or_default();
     let caller = Caller {
-        actor: format!("tenant admin CN={name}"),
+        actor: audit_text!["tenant admin CN=", Principal(&name)],
         slot: format!("tenant/{}", tenant.0),
     };
     Ok((tenant, caller))
@@ -331,17 +332,21 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
             ));
         }
         let window_ms = u64::try_from(self.shred_window.as_millis()).unwrap_or(u64::MAX);
-        let (reason, proposer) = (req.reason.clone(), admin.actor.clone());
+        let (reason, proposer) = (req.reason.clone(), admin.actor.as_str().to_owned());
         let id = self
             .destroy(
                 tenant,
                 &admin,
-                format!("propose a break-glass crypto-shred ({:?})", req.reason),
+                audit_text![
+                    "propose a break-glass crypto-shred (",
+                    Typed(&req.reason),
+                    ")"
+                ],
                 move |g| async move {
                     g.propose_shred(tenant, reason, proposer, now_ms(), window_ms)
                         .await
                 },
-                |id| format!("applied, request {id}"),
+                |id| audit_text!["applied, request ", id],
             )
             .await?;
         Ok(Response::new(ProposeTenantShredResponse {
@@ -357,11 +362,11 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
         let admin = require_admin(&request)?;
         let id = request.get_ref().request_id;
         let tenant = OrgId(self.request_of(id).await?.tenant);
-        let approver = admin.actor.clone();
+        let approver = admin.actor.as_str().to_owned();
         self.destroy(
             tenant,
             &admin,
-            format!("approve break-glass crypto-shred request {id}"),
+            audit_text!["approve break-glass crypto-shred request ", id],
             move |g| async move { g.approve_shred(id, approver).await },
             |()| "applied".into(),
         )
@@ -396,7 +401,7 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
             .destroy(
                 tenant,
                 &admin,
-                format!("run break-glass crypto-shred request {id}"),
+                audit_text!["run break-glass crypto-shred request ", id],
                 move |g| async move { g.execute_shred(id, now_ms()).await },
                 |acknowledged: &bool| {
                     if *acknowledged {

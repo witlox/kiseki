@@ -3514,11 +3514,11 @@ pub async fn run_main(
             },
             event_type: audit_type,
             tenant_id: None,
-            actor: "kiseki-server".to_string(),
+            actor: "kiseki-server".into(),
             description: "plaintext NFS fallback active per ADR-038 §D4.2 — \
                 operator opted in via [security].allow_plaintext_nfs=true \
                 AND KISEKI_INSECURE_NFS=true"
-                .to_string(),
+                .into(),
             origin_node: None,
         });
     }

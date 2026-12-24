@@ -1,9 +1,10 @@
 diff --git a/crates/kiseki-keymanager/src/tenant_grpc.rs b/crates/kiseki-keymanager/src/tenant_grpc.rs
+index c268d92d..489196b6 100644
 --- a/crates/kiseki-keymanager/src/tenant_grpc.rs
 +++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
-@@ -150,7 +150,7 @@
+@@ -151,7 +151,7 @@ impl TenantKeyStoreGrpc {
                      format!("objection/{}", tenant.0),
-                     format!("object to break-glass crypto-shred request {id}"),
+                     audit_text!["object to break-glass crypto-shred request ", id],
                  )?;
 -                recorded_after(
 +                audited(

@@ -1,7 +1,8 @@
 diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+index 08452d48..ddf6b23e 100644
 --- a/crates/kiseki-server/src/web/admin_extra.rs
 +++ b/crates/kiseki-server/src/web/admin_extra.rs
-@@ -3469,13 +3469,15 @@
+@@ -3519,13 +3519,15 @@ async fn record_before(
      let Some(audit) = state.audit.as_ref() else {
          return Ok(());
      };
@@ -11,7 +12,7 @@ diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/
          .append_committed(crate::drain_driver::node_lifecycle_event(
              state.node_info.node_id,
              actor,
-             description.to_owned(),
+             description,
          ))
 -        .await
 +        .await;

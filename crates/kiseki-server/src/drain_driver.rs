@@ -21,6 +21,7 @@
 //! A shard whose voters are every node (the bootstrap shard) has no learner
 //! to promote; step 3 removes the target once the rest hold RF.
 
+use kiseki_audit::{audit_text, AuditText, Reported};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -367,8 +368,8 @@ pub(crate) fn drain_complete(
 /// at zero because `AuditOps::append` fills it (ADR-057 §4).
 pub(crate) fn node_lifecycle_event(
     recorder: u64,
-    actor: &str,
-    description: String,
+    actor: &'static str,
+    description: AuditText,
 ) -> kiseki_audit::event::AuditEvent {
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
     kiseki_audit::event::AuditEvent {
@@ -387,7 +388,7 @@ pub(crate) fn node_lifecycle_event(
         },
         event_type: kiseki_audit::event::AuditEventType::AdminAction,
         tenant_id: None,
-        actor: actor.to_owned(),
+        actor: actor.into(),
         description,
         origin_node: None,
     }
@@ -494,16 +495,20 @@ pub(crate) fn spawn_evictor(
                         }
                     }
                 };
-                let description = match action {
-                    EvictorAction::Evict => format!(
-                        "node {}: Draining -> Evicted (no shard or chunk holds it)",
-                        node.0
-                    ),
-                    _ => format!(
-                        "node {}: Draining -> Active (drain aborted: not complete within {}s)",
-                        node.0,
-                        timeout.as_secs()
-                    ),
+                let description = if action == EvictorAction::Evict {
+                    audit_text![
+                        "node ",
+                        node,
+                        ": Draining -> Evicted (no shard or chunk holds it)"
+                    ]
+                } else {
+                    audit_text![
+                        "node ",
+                        node,
+                        ": Draining -> Active (drain aborted: not complete within ",
+                        timeout.as_secs(),
+                        "s)"
+                    ]
                 };
                 let applied = recorded_transition(audit.as_ref(), m.id, &description, async {
                     control
@@ -528,7 +533,7 @@ pub(crate) fn spawn_evictor(
 async fn recorded_transition<Fut>(
     audit: &(dyn kiseki_audit::AuditOps + Send + Sync),
     recorder: u64,
-    description: &str,
+    description: &AuditText,
     propose: Fut,
 ) -> bool
 where
@@ -538,7 +543,7 @@ where
         .append_committed(node_lifecycle_event(
             recorder,
             "control-plane",
-            format!("{description}: requested"),
+            audit_text![description, ": requested"],
         ))
         .await
     {
@@ -546,10 +551,10 @@ where
         return false;
     }
     let (applied, outcome) = match propose.await {
-        Ok(()) => (true, format!("{description}: applied")),
+        Ok(()) => (true, audit_text![description, ": applied"]),
         Err(e) => {
             tracing::warn!(error = %e, "drain lifecycle proposal failed");
-            (false, format!("{description}: refused: {e}"))
+            (false, audit_text![description, ": refused: ", Reported(e)])
         }
     };
     if let Err(e) = audit
@@ -779,16 +784,21 @@ mod tests {
             Ok(())
         };
         let desc = "node 5: Draining -> Evicted (no shard or chunk holds it)";
-        assert!(!recorded_transition(&RefusingAudit, 1, desc, propose()).await);
+        assert!(!recorded_transition(&RefusingAudit, 1, &desc.into(), propose()).await);
         assert!(
             !proposed.load(std::sync::atomic::Ordering::SeqCst),
             "an unrecorded eviction was proposed"
         );
 
         let log = kiseki_audit::store::AuditLog::new();
-        assert!(recorded_transition(&log, 1, desc, propose()).await);
+        assert!(recorded_transition(&log, 1, &desc.into(), propose()).await);
         assert!(proposed.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!recorded_transition(&log, 1, desc, async { Err("not leader".to_owned()) }).await);
+        assert!(
+            !recorded_transition(&log, 1, &desc.into(), async {
+                Err("not leader".to_owned())
+            })
+            .await
+        );
         let descs: Vec<String> = kiseki_audit::AuditOps::query(
             &log,
             &kiseki_audit::store::AuditQuery {
@@ -799,7 +809,7 @@ mod tests {
             },
         )
         .into_iter()
-        .map(|e| e.description)
+        .map(|e| e.description.into_string())
         .collect();
         assert_eq!(
             descs,

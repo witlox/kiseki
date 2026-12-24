@@ -24,6 +24,7 @@
 //! The store side is the [`AuditForwardSink`] trait, implemented by the
 //! replicated audit group; `runtime.rs` mounts the handler on every node.
 
+use kiseki_audit::AuditText;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -492,8 +493,9 @@ impl AuditForwardHandler {
             timestamp,
             event_type,
             tenant_id,
-            actor: req.actor,
-            description: req.description,
+            // Its emitter, on the other node, made it from pieces (I-A3).
+            actor: AuditText::of_record(req.actor),
+            description: AuditText::of_record(req.description),
             origin_node: None,
         };
         match self
@@ -1484,8 +1486,8 @@ impl AuditForwarder {
                 .tenant_id
                 .map(|t| t.0.as_bytes().to_vec())
                 .unwrap_or_default(),
-            actor: event.actor.clone(),
-            description: event.description.clone(),
+            actor: event.actor.to_string(),
+            description: event.description.to_string(),
             timestamp: Some(timestamp_to_wire(&event.timestamp)),
         };
         // A record the handler would refuse for its content is refused
@@ -1873,7 +1875,7 @@ mod forwarder_tests {
         let (sink, transport, f, seq) =
             forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
         let mut ev = event();
-        ev.description = "x".repeat(MAX_DESCRIPTION_BYTES + 1);
+        ev.description = AuditText::of_record("x".repeat(MAX_DESCRIPTION_BYTES + 1));
         let before = seq.peek();
         for r in [f.commit(&ev).await, f.commit_until_committed(&ev).await] {
             match r {
@@ -2925,7 +2927,7 @@ mod transport_tests {
             },
             event_type: AuditEventType::AdminAction,
             tenant_id: None,
-            actor: actor.into(),
+            actor: AuditText::of_record(actor.to_owned()),
             description: "s3e".into(),
             origin_node: None,
         };
@@ -2989,7 +2991,13 @@ mod transport_tests {
                 let got: Vec<(String, Option<String>, u64)> = store
                     .query(&q)
                     .into_iter()
-                    .map(|e| (e.actor, e.origin_node, e.timestamp.hlc.node_id.0))
+                    .map(|e| {
+                        (
+                            e.actor.into_string(),
+                            e.origin_node,
+                            e.timestamp.hlc.node_id.0,
+                        )
+                    })
                     .collect();
                 if got == want {
                     break;

@@ -3,6 +3,8 @@
 //! Every security-relevant operation emits an audit event. Events are
 //! categorized by type and scoped to a tenant (or system-wide).
 
+use crate::audit_text;
+use crate::text::{AuditText, Typed};
 use kiseki_common::ids::{OrgId, SequenceNumber};
 use kiseki_common::time::DeltaTimestamp;
 use serde::{Deserialize, Serialize};
@@ -78,9 +80,12 @@ pub struct AuditEvent {
     /// Tenant scope (None for system-wide events).
     pub tenant_id: Option<OrgId>,
     /// Actor: who performed the action.
-    pub actor: String,
-    /// Human-readable description of what happened.
-    pub description: String,
+    #[serde(deserialize_with = "crate::text::stored")]
+    pub actor: AuditText,
+    /// Human-readable description of what happened. Nothing a tenant stored
+    /// can be in it, nor in `actor` (I-A3, see [`crate::text`]).
+    #[serde(deserialize_with = "crate::text::stored")]
+    pub description: AuditText,
     /// The node whose forward committed this record: its authenticated
     /// FQDN (D32c, D39e). Set only when an `AppendEventFrom` is applied,
     /// never by the caller. Shown to cluster admins; a tenant export omits
@@ -176,7 +181,7 @@ pub fn crypto_shred_force_override_event(tenant_id: OrgId, reason: &str) -> Audi
         event_type: AuditEventType::KeyDestruction,
         tenant_id: Some(tenant_id),
         actor: "system".into(),
-        description: format!("crypto-shred force override: {reason}"),
+        description: audit_text!["crypto-shred force override: ", Typed(reason)],
         origin_node: None,
     }
 }

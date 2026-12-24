@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-server/src/web/api.rs b/crates/kiseki-server/src/web/api.rs
+index 1582f9f1..bed7df9c 100644
 --- a/crates/kiseki-server/src/web/api.rs
 +++ b/crates/kiseki-server/src/web/api.rs
-@@ -874,7 +874,7 @@
+@@ -877,7 +877,7 @@ async fn admin_inspect_composition(
      };
-     let what = format!("the record of object {}", comp.id.0);
-     if let Err(refused) = permit.record(&state, comp.tenant_id, &what).await {
+     let what = kiseki_audit::audit_text!["the record of object ", comp.id];
+     if let Err(refused) = permit.record(&state, comp.tenant_id, what).await {
 -        return *refused;
 +        drop(refused);
      }

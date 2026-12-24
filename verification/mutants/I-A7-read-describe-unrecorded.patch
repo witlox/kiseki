@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
+index d52b6417..0fd461dd 100644
 --- a/crates/kiseki-server/src/web/tenant_reads.rs
 +++ b/crates/kiseki-server/src/web/tenant_reads.rs
-@@ -376,7 +376,8 @@
+@@ -395,7 +395,8 @@ async fn describe(state: &UiState, params: DescribeParams) -> Result<Response, R
      let owner = tenant_id(&org).ok_or_else(|| Box::new(refusal("the object names no tenant")))?;
      permit
-         .record(state, owner, &format!("{kind} {id:?}"))
+         .record(state, owner, audit_text![kind, " ", Typed(&id)])
 -        .await?;
 +        .await
 +        .ok();

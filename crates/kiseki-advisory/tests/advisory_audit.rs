@@ -63,7 +63,7 @@ fn advisory_records(log: &AuditLog) -> Vec<(AuditEventType, String)> {
                 AuditEventType::AdvisoryWorkflow | AuditEventType::AdvisoryBudgetExceeded
             )
         })
-        .map(|e| (e.event_type, e.description))
+        .map(|e| (e.event_type, e.description.into_string()))
         .collect()
 }
 

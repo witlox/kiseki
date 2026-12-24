@@ -12,6 +12,7 @@
 //! `_unimplemented_until_w*` tests for pending ones. See
 //! `specs/implementation/adr-025-storage-admin-api.md`.
 
+use kiseki_audit::{audit_text, AuditText, Named, Principal, Reported, Typed};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -296,9 +297,9 @@ impl StorageAdminGrpc {
     async fn audit_pool_modification<T, Fut>(
         &self,
         admin: &str,
-        action: String,
+        action: AuditText,
         effect: Fut,
-        detail: impl FnOnce(&T) -> String,
+        detail: impl FnOnce(&T) -> AuditText,
     ) -> Result<T, Status>
     where
         Fut: std::future::Future<Output = Result<T, Status>>,
@@ -312,13 +313,13 @@ impl StorageAdminGrpc {
     async fn audit_device_transition<T, Fut>(
         &self,
         admin: &str,
-        action: String,
+        action: AuditText,
         effect: Fut,
     ) -> Result<T, Status>
     where
         Fut: std::future::Future<Output = Result<T, Status>>,
     {
-        self.audited(admin, None, action, effect, |_| String::new())
+        self.audited(admin, None, action, effect, |_| AuditText::default())
             .await
     }
 
@@ -340,9 +341,9 @@ impl StorageAdminGrpc {
         &self,
         admin: &str,
         tenant: Option<kiseki_common::ids::OrgId>,
-        action: String,
+        action: AuditText,
         effect: Fut,
-        detail: impl FnOnce(&T) -> String,
+        detail: impl FnOnce(&T) -> AuditText,
     ) -> Result<T, Status>
     where
         Fut: std::future::Future<Output = Result<T, Status>>,
@@ -351,16 +352,16 @@ impl StorageAdminGrpc {
             return effect.await;
         };
         audit
-            .append_committed(self.admin_record(admin, tenant, format!("{action}: requested")))
+            .append_committed(self.admin_record(admin, tenant, audit_text![action, ": requested"]))
             .await
             .map_err(|e| Status::unavailable(format!("audit log: {e}; {action} not attempted")))?;
         let result = effect.await;
         let outcome = match &result {
             Ok(t) => match detail(t) {
-                d if d.is_empty() => format!("{action}: applied"),
-                d => format!("{action}: applied ({d})"),
+                d if d.is_empty() => audit_text![action, ": applied"],
+                d => audit_text![action, ": applied (", d, ")"],
             },
-            Err(status) => format!("{action}: refused: {}", status.message()),
+            Err(status) => audit_text![action, ": refused: ", Reported(status.message())],
         };
         if let Err(e) = audit
             .append_committed(self.admin_record(admin, tenant, outcome))
@@ -402,7 +403,11 @@ impl StorageAdminGrpc {
         audit
             .append_committed(kiseki_audit::event::AuditEvent {
                 event_type,
-                ..self.admin_record(&actor, tenant, format!("relayed: {what}: requested"))
+                ..self.admin_record(
+                    &actor,
+                    tenant,
+                    audit_text!["relayed: ", what, ": requested"],
+                )
             })
             .await
             .map_err(|e| {
@@ -418,7 +423,7 @@ impl StorageAdminGrpc {
         &self,
         actor: &str,
         tenant: Option<kiseki_common::ids::OrgId>,
-        description: String,
+        description: AuditText,
     ) -> kiseki_audit::event::AuditEvent {
         kiseki_audit::event::AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
@@ -436,7 +441,7 @@ impl StorageAdminGrpc {
             },
             event_type: kiseki_audit::event::AuditEventType::AdminAction,
             tenant_id: tenant,
-            actor: actor.to_owned(),
+            actor: audit_text![Principal(actor)],
             description,
             origin_node: None,
         }
@@ -453,7 +458,7 @@ impl StorageAdminGrpc {
     ///
     /// The timestamp is left at epoch zero: `AuditOps::append` fills it
     /// centrally (ADR-057 §4).
-    fn audit_admin_action(&self, description: String) {
+    fn audit_admin_action(&self, description: AuditText) {
         let Some(audit) = self.audit.as_ref() else {
             return;
         };
@@ -840,10 +845,13 @@ impl StorageAdminService for StorageAdminGrpc {
             if r.device_id.is_empty() {
                 return Err(Status::invalid_argument("device_id is required"));
             }
-            let description = format!(
-                "device {}: -> Healthy (added to pool {})",
-                r.device_id, r.pool_name
-            );
+            let description = audit_text![
+                "device ",
+                Named(&r.device_id),
+                ": -> Healthy (added to pool ",
+                Named(&r.pool_name),
+                ")"
+            ];
             let device = PoolDevice {
                 id: r.device_id,
                 online: true,
@@ -885,15 +893,19 @@ impl StorageAdminService for StorageAdminGrpc {
             if id.is_empty() {
                 return Err(Status::invalid_argument("device_id is required"));
             }
-            self.audit_device_transition(&admin, format!("device {id}: -> Removed"), async {
-                store.remove_device(&id).await.map_err(|e| {
-                    if e.contains("not found") {
-                        Status::not_found(e)
-                    } else {
-                        Status::internal(e)
-                    }
-                })
-            })
+            self.audit_device_transition(
+                &admin,
+                audit_text!["device ", Named(&id), ": -> Removed"],
+                async {
+                    store.remove_device(&id).await.map_err(|e| {
+                        if e.contains("not found") {
+                            Status::not_found(e)
+                        } else {
+                            Status::internal(e)
+                        }
+                    })
+                },
+            )
             .await?;
             Ok(Response::new(pb::RemoveDeviceResponse {
                 committed_at_log_index: 0,
@@ -1082,7 +1094,7 @@ impl StorageAdminService for StorageAdminGrpc {
             };
             self.audit_pool_modification(
                 &admin,
-                format!("CreatePool {pool_name}"),
+                audit_text!["CreatePool ", Named(&pool_name)],
                 async {
                     store.add_pool(pool).await.map_err(|e| {
                         if e.contains("already exists") {
@@ -1092,7 +1104,7 @@ impl StorageAdminService for StorageAdminGrpc {
                         }
                     })
                 },
-                |()| String::new(),
+                |()| AuditText::default(),
             )
             .await?;
             Ok(Response::new(pb::CreatePoolResponse {
@@ -1125,7 +1137,12 @@ impl StorageAdminService for StorageAdminGrpc {
             )?;
             self.audit_pool_modification(
                 &admin,
-                format!("SetPoolDurability {}: {strategy:?}", r.pool_name),
+                audit_text![
+                    "SetPoolDurability ",
+                    Named(&r.pool_name),
+                    ": ",
+                    Named(&format!("{strategy:?}"))
+                ],
                 async {
                     store
                         .set_pool_durability(&r.pool_name, strategy)
@@ -1140,7 +1157,7 @@ impl StorageAdminService for StorageAdminGrpc {
                             }
                         })
                 },
-                |()| String::new(),
+                |()| AuditText::default(),
             )
             .await?;
             Ok(Response::new(pb::SetPoolDurabilityResponse {
@@ -1189,20 +1206,25 @@ impl StorageAdminService for StorageAdminGrpc {
             };
             self.audit_pool_modification(
                 &admin,
-                format!(
-                    "SetPoolThresholds {}: warning {}% critical {}% readonly {}% target {}%",
-                    r.pool_name,
+                audit_text![
+                    "SetPoolThresholds ",
+                    Named(&r.pool_name),
+                    ": warning ",
                     r.warning_threshold_pct,
+                    "% critical ",
                     r.critical_threshold_pct,
+                    "% readonly ",
                     r.readonly_threshold_pct,
-                    r.target_fill_pct
-                ),
+                    "% target ",
+                    r.target_fill_pct,
+                    "%"
+                ],
                 async {
                     deps.thresholds
                         .set(&r.pool_name, thresholds)
                         .map_err(Status::invalid_argument)
                 },
-                |()| String::new(),
+                |()| AuditText::default(),
             )
             .await?;
             Ok(Response::new(pb::SetPoolThresholdsResponse {
@@ -1244,16 +1266,19 @@ impl StorageAdminService for StorageAdminGrpc {
             // crate; the tracker hands back a stable id so
             // operators can correlate logs and a future
             // ListRebalances RPC has a backing store.
-            let description = format!(
-                "RebalancePool {} at {} MB/s",
-                r.pool_name, r.throughput_mb_s
-            );
+            let description = audit_text![
+                "RebalancePool ",
+                Named(&r.pool_name),
+                " at ",
+                r.throughput_mb_s,
+                " MB/s"
+            ];
             let rebalance_id = self
                 .audit_pool_modification(
                     &admin,
                     description,
                     async { Ok(deps.rebalance.record(r.pool_name, r.throughput_mb_s)) },
-                    |id| format!("id {id}"),
+                    |id| audit_text!["id ", Named(id)],
                 )
                 .await?;
             Ok(Response::new(pb::RebalancePoolResponse { rebalance_id }))
@@ -1299,12 +1324,15 @@ impl StorageAdminService for StorageAdminGrpc {
             params.validate()?;
             // I-A6: one audit record per changed parameter (ADR-057 §2),
             // committed before the change (route (a), D29d(d)).
-            let planned: Vec<String> = tuning
+            let change = |name: &'static str, before: u32, after: u32| {
+                audit_text!["SetTuningParams ", name, ": ", before, " -> ", after]
+            };
+            let planned: Vec<AuditText> = tuning
                 .get()
                 .await
                 .changes_to(&params)
                 .into_iter()
-                .map(|(name, before, after)| format!("SetTuningParams {name}: {before} -> {after}"))
+                .map(|(name, before, after)| change(name, before, after))
                 .collect();
             if let Some(audit) = self.audit.as_ref() {
                 for line in &planned {
@@ -1312,7 +1340,7 @@ impl StorageAdminService for StorageAdminGrpc {
                         .append_committed(self.admin_record(
                             &admin,
                             None,
-                            format!("{line}: requested"),
+                            audit_text![line, ": requested"],
                         ))
                         .await
                         .map_err(|e| {
@@ -1326,17 +1354,17 @@ impl StorageAdminService for StorageAdminGrpc {
             if let Some(audit) = self.audit.as_ref() {
                 // The applied lines come from the value `set` replaced, so a
                 // concurrent change between `get` and `set` shows here.
-                let outcomes: Vec<String> = match &result {
+                let outcomes: Vec<AuditText> = match &result {
                     Ok(old) => old
                         .changes_to(&params)
                         .into_iter()
                         .map(|(name, before, after)| {
-                            format!("SetTuningParams {name}: {before} -> {after}: applied")
+                            audit_text![change(name, before, after), ": applied"]
                         })
                         .collect(),
                     Err(status) => planned
                         .iter()
-                        .map(|line| format!("{line}: refused: {}", status.message()))
+                        .map(|line| audit_text![line, ": refused: ", Reported(status.message())])
                         .collect(),
                 };
                 for line in outcomes {
@@ -1632,7 +1660,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 // The new shard is named up front: a failure after
                 // `RecordSplit` commits is recorded as refused, and the trail
                 // must still identify the shard that now exists in topology.
-                format!("SplitShard {} into {}", shard.0, new_shard.0),
+                audit_text!["SplitShard ", shard, " into ", new_shard],
                 async {
                     // ADR-033 §4 path: read source range, submit RecordSplit
                     // through control-plane consensus so every node's apply
@@ -1858,7 +1886,7 @@ impl StorageAdminService for StorageAdminGrpc {
                         committed_at_log_index: 0,
                     }))
                 },
-                |_: &Response<pb::SplitShardResponse>| String::new(),
+                |_: &Response<pb::SplitShardResponse>| AuditText::default(),
             )
             .await
         })
@@ -2124,7 +2152,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 return Err(Status::not_found(format!("shard {} not found", r.shard_id)));
             }
             // I-A7, route (a): recorded before the flag moves.
-            let action = format!("SetShardMaintenance {} enabled={}", shard.0, r.enabled);
+            let action = audit_text!["SetShardMaintenance ", shard, " enabled=", r.enabled];
             let set = async {
                 m.set(shard, r.enabled);
                 Ok(())
@@ -2134,7 +2162,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 Some(log) => log.shard_health(shard).await.ok().map(|i| i.tenant_id),
                 None => None,
             };
-            self.audited(&admin, tenant, action, set, |()| String::new())
+            self.audited(&admin, tenant, action, set, |()| AuditText::default())
                 .await?;
             // committed_at_log_index = 0 — node-local mutation;
             // W5 will replicate via Raft for cluster-wide effect.
@@ -2242,9 +2270,14 @@ impl StorageAdminService for StorageAdminGrpc {
                 if let Some(t) = self.repair_tracker.as_ref() {
                     t.update_state(&repair_id, RepairState::Failed, Some(e.clone()));
                 }
-                self.audit_admin_action(format!(
-                    "chunk repair of {chunk_id_hex} failed (repair_id {repair_id}): {e}"
-                ));
+                self.audit_admin_action(audit_text![
+                    "chunk repair of ",
+                    chunk_id,
+                    " failed (repair_id ",
+                    Named(&repair_id),
+                    "): ",
+                    Reported(&e)
+                ]);
                 if e.contains("not found") {
                     Status::not_found(e)
                 } else {
@@ -2259,9 +2292,14 @@ impl StorageAdminService for StorageAdminGrpc {
             if let Some(t) = self.repair_tracker.as_ref() {
                 t.update_state(&repair_id, RepairState::Succeeded, Some(outcome.to_owned()));
             }
-            self.audit_admin_action(format!(
-                "chunk repair of {chunk_id_hex} accepted (repair_id {repair_id}): {outcome}"
-            ));
+            self.audit_admin_action(audit_text![
+                "chunk repair of ",
+                chunk_id,
+                " accepted (repair_id ",
+                Named(&repair_id),
+                "): ",
+                outcome
+            ]);
             Ok(Response::new(pb::RepairChunkResponse {
                 repair_id,
                 already_healthy,
@@ -2687,7 +2725,7 @@ async fn relayed(
 ) -> (
     kiseki_audit::event::AuditEventType,
     Option<kiseki_common::ids::OrgId>,
-    String,
+    AuditText,
 ) {
     use crate::cluster_control::commands::RetentionHoldScope as Scope;
     use crate::cluster_control::state_machine::ShardOwner;
@@ -2721,38 +2759,48 @@ async fn relayed(
                 (_, Some(log)) => log.shard_health(*source).await.ok().map(|h| h.tenant_id),
                 _ => None,
             };
-            let what = format!("{cmd}: shards {} and {}", source.0, new.0);
+            let what = audit_text![cmd, ": shards ", source, " and ", new];
             (AdminAction, tenant, what)
         }
-        C::CreateNamespace { tenant_id, .. } => (AdminAction, Some(*tenant_id), cmd.to_string()),
-        C::SetRetentionHold { record, .. } => (
-            PolicyChange,
-            held(Some(record.scope.clone())).await,
-            format!("{cmd} on {:?}, reason {:?}", record.scope, record.reason),
-        ),
+        C::CreateNamespace { tenant_id, .. } => (AdminAction, Some(*tenant_id), audit_text![cmd]),
+        C::SetRetentionHold { record, .. } => {
+            (PolicyChange, held(Some(record.scope.clone())).await, {
+                let scope = match &record.scope {
+                    Scope::Org(org) => audit_text!["org ", org],
+                    Scope::Namespace(ns) => audit_text!["namespace ", Typed(ns)],
+                };
+                audit_text![cmd, " on ", scope, ", reason ", Typed(&record.reason)]
+            })
+        }
         C::ReleaseRetentionHold { hold_id } => {
             let scope = state.retention_hold(hold_id).await.map(|h| h.scope);
-            (PolicyChange, held(scope).await, cmd.to_string())
+            (PolicyChange, held(scope).await, audit_text![cmd])
         }
         C::RecordAccessRequest { request } => (
             AdminAction,
             org(&request.tenant_id),
-            format!(
-                "{cmd} by {:?} for {:?} {:?}, {:?}, {} h",
-                request.requester_id,
-                request.scope,
-                request.scope_target,
-                request.access_level,
-                request.duration_hours
-            ),
+            audit_text![
+                cmd,
+                " by ",
+                Typed(&request.requester_id),
+                " for ",
+                Named(&format!("{:?}", request.scope)),
+                " ",
+                Typed(&request.scope_target),
+                ", ",
+                Named(&format!("{:?}", request.access_level)),
+                ", ",
+                request.duration_hours,
+                " h"
+            ],
         ),
         C::AnswerAccessRequest { request_id, .. } => {
             let asked = state.access_request(request_id).await;
             let tenant = asked.and_then(|r| org(&r.tenant_id));
-            (AdminAction, tenant, cmd.to_string())
+            (AdminAction, tenant, audit_text![cmd])
         }
         // Not forwardable.
-        _ => (AdminAction, None, cmd.to_string()),
+        _ => (AdminAction, None, audit_text![cmd]),
     }
 }
 
@@ -4364,7 +4412,7 @@ mod tests {
                 event_type: None,
             })
             .iter()
-            .map(|e| (e.actor.clone(), e.description.clone()))
+            .map(|e| (e.actor.to_string(), e.description.to_string()))
             .collect();
         let alice = |d: &str| ("CN=ops-alice".to_owned(), d.to_owned());
         assert_eq!(lines.len(), 4, "{lines:?}");
@@ -4409,7 +4457,7 @@ mod tests {
         });
         let lines: Vec<(String, String)> = events
             .iter()
-            .map(|e| (e.actor.clone(), e.description.clone()))
+            .map(|e| (e.actor.to_string(), e.description.to_string()))
             .collect();
         let ok = "SetPoolThresholds primary: warning 60% critical 80% readonly 90% target 75%";
         let refused = "SetPoolThresholds primary: warning 95% critical 80% readonly 90% target 75%";
@@ -4499,7 +4547,7 @@ mod tests {
         });
         let lines: Vec<(String, String)> = events
             .iter()
-            .map(|e| (e.actor.clone(), e.description.clone()))
+            .map(|e| (e.actor.to_string(), e.description.to_string()))
             .collect();
         let d = crate::tuning::TuningParams::default();
         assert_eq!(
@@ -4697,7 +4745,7 @@ mod tests {
                 event_type: None,
             })
             .into_iter()
-            .map(|e| (e.actor, e.description))
+            .map(|e| (e.actor.into_string(), e.description.into_string()))
             .collect();
         let action = format!("SetShardMaintenance {} enabled=true", shard.0);
         assert_eq!(
@@ -4852,7 +4900,7 @@ mod tests {
         let svc = StorageAdminGrpc::for_tests()
             .with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
 
-        svc.audit_admin_action("chunk repair of deadbeef accepted".to_owned());
+        svc.audit_admin_action("chunk repair of deadbeef accepted".into());
 
         let events = audit.query(&AuditQuery {
             tenant_id: None,
@@ -4886,7 +4934,7 @@ mod tests {
         // `for_tests()` attaches no audit log. Emission must be skipped
         // rather than panicking or fabricating a sink, so a runtime that
         // has not wired one still serves admin RPCs.
-        StorageAdminGrpc::for_tests().audit_admin_action("no sink attached".to_owned());
+        StorageAdminGrpc::for_tests().audit_admin_action("no sink attached".into());
     }
 
     #[tokio::test]
@@ -6037,7 +6085,7 @@ mod tests {
                 event_type: None,
             })
             .into_iter()
-            .map(|e| (e.actor, e.description))
+            .map(|e| (e.actor.into_string(), e.description.into_string()))
             .collect();
         let action = format!("SplitShard {} into {}", shard.0, r.right_shard_id);
         assert_eq!(

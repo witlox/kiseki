@@ -1,7 +1,8 @@
 diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index 772efc1c..98a67627 100644
 --- a/crates/kiseki-server/src/drain_driver.rs
 +++ b/crates/kiseki-server/src/drain_driver.rs
-@@ -531,8 +531,8 @@
+@@ -546,8 +546,8 @@ where
          ))
          .await
      {
@@ -10,4 +11,4 @@ diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src
 -        return false;
      }
      let (applied, outcome) = match propose.await {
-         Ok(()) => (true, format!("{description}: applied")),
+         Ok(()) => (true, audit_text![description, ": applied"]),

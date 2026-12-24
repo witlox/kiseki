@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use kiseki_audit::event::{AuditEvent, AuditEventType};
 use kiseki_audit::store::AuditOps;
+use kiseki_audit::{audit_text, AuditText};
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
@@ -87,7 +88,7 @@ impl MemKeyStore {
     fn audit_event(
         event_type: AuditEventType,
         tenant_id: Option<OrgId>,
-        description: String,
+        description: AuditText,
     ) -> AuditEvent {
         AuditEvent {
             sequence: SequenceNumber(0),
@@ -231,7 +232,7 @@ impl KeyManagerOps for MemKeyStore {
                 AuditEventType::KeyRotation,
                 // The system master key is cluster-scoped: no tenant.
                 None,
-                format!("system master key rotated to epoch {next_epoch}"),
+                audit_text!["system master key rotated to epoch ", next_epoch],
             ));
         }
 

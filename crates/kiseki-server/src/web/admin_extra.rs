@@ -27,6 +27,7 @@
 //! production). A proper RBAC gate is tracked separately in
 //! `specs/findings/2026-05-15-ui-cli-followups.md`.
 
+use kiseki_audit::{audit_text, AuditText, Reported, Typed};
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
@@ -2681,15 +2682,16 @@ async fn fan_out_audit(
 async fn record_cross_tenant_audit_read(
     state: &UiState,
     tenant: kiseki_common::ids::OrgId,
-    endpoint: &str,
+    endpoint: &'static str,
 ) -> Result<(), String> {
     super::tenant_reads::append_read_record(
         state,
         tenant,
-        format!(
-            "cluster-admin read this tenant's audit events via {endpoint} \
-(permitted by KISEKI_AUDIT_CROSS_TENANT_READ)"
-        ),
+        audit_text![
+            "cluster-admin read this tenant's audit events via ",
+            endpoint,
+            " (permitted by KISEKI_AUDIT_CROSS_TENANT_READ)"
+        ],
     )
     .await
 }
@@ -3409,8 +3411,8 @@ async fn api_drain(
         draining: true,
     };
     let (actor, claimed) = http_admin_actor(&state.auth, Some(admin.as_str()));
-    let line = format!("node {target}: Active -> Draining");
-    if let Err(e) = record_before(&state, actor, &format!("{line}: requested{claimed}")).await {
+    let line = audit_text!["node ", target, ": Active -> Draining"];
+    if let Err(e) = record_before(&state, actor, audit_text![line, ": requested", claimed]).await {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(
@@ -3425,7 +3427,7 @@ async fn api_drain(
                 admin,
                 "drain accepted (I-N3 replacement runs on each shard leader)"
             );
-            record_outcome(&state, actor, format!("{line}: applied{claimed}")).await;
+            record_outcome(&state, actor, audit_text![line, ": applied", claimed]).await;
             (
                 StatusCode::ACCEPTED,
                 axum::Json(serde_json::json!({
@@ -3438,7 +3440,12 @@ async fn api_drain(
             )
         }
         Err(e) => {
-            record_outcome(&state, actor, format!("{line}: refused: {e}{claimed}")).await;
+            record_outcome(
+                &state,
+                actor,
+                audit_text![line, ": refused: ", Reported(&e), claimed],
+            )
+            .await;
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 axum::Json(serde_json::json!({"error": e.to_string()})),
@@ -3478,10 +3485,16 @@ fn drain_capacity_refusal(
         audit.append(crate::drain_driver::node_lifecycle_event(
             state.node_info.node_id,
             actor,
-            format!(
-                "node {target}: DrainRefused (I-N4: {candidates} other nodes \
-                 not draining, RF={rf}){claimed}"
-            ),
+            audit_text![
+                "node ",
+                target,
+                ": DrainRefused (I-N4: ",
+                candidates,
+                " other nodes not draining, RF=",
+                rf,
+                ")",
+                claimed
+            ],
         ));
     }
     Some((
@@ -3500,8 +3513,8 @@ fn drain_capacity_refusal(
 /// effect. `Err` means the effect must not be attempted.
 async fn record_before(
     state: &UiState,
-    actor: &str,
-    description: &str,
+    actor: &'static str,
+    description: AuditText,
 ) -> Result<(), kiseki_audit::error::AuditError> {
     let Some(audit) = state.audit.as_ref() else {
         return Ok(());
@@ -3510,14 +3523,14 @@ async fn record_before(
         .append_committed(crate::drain_driver::node_lifecycle_event(
             state.node_info.node_id,
             actor,
-            description.to_owned(),
+            description,
         ))
         .await
 }
 
 /// The outcome record after the effect. Its failure is logged, not
 /// returned: the effect has happened, and the trail shows the request.
-async fn record_outcome(state: &UiState, actor: &str, description: String) {
+async fn record_outcome(state: &UiState, actor: &'static str, description: AuditText) {
     if let Some(audit) = state.audit.as_ref() {
         if let Err(e) = audit
             .append_committed(crate::drain_driver::node_lifecycle_event(
@@ -3540,7 +3553,7 @@ async fn record_outcome(state: &UiState, actor: &str, description: String) {
 pub(crate) fn http_admin_actor(
     auth: &super::auth::AuthConfig,
     claimed: Option<&str>,
-) -> (&'static str, String) {
+) -> (&'static str, AuditText) {
     let actor = if auth.admin_auth_disabled || auth.admin_token.is_none() {
         "unauthenticated"
     } else {
@@ -3549,9 +3562,9 @@ pub(crate) fn http_admin_actor(
     // The claim is untrusted input copied into every lifecycle record, so
     // it is capped (adversary 2026-12-19: unbounded up to the JSON body
     // limit).
-    let claimed = claimed.map_or_else(String::new, |c| {
+    let claimed = claimed.map_or_else(AuditText::default, |c| {
         let c: String = c.chars().take(MAX_CLAIMED_OPERATOR_CHARS).collect();
-        format!(" (operator claimed: {c:?}, unverified)")
+        audit_text![" (operator claimed: ", Typed(&c), ", unverified)"]
     });
     (actor, claimed)
 }
@@ -3588,8 +3601,8 @@ async fn api_drain_cancel(
         draining: false,
     };
     let (actor, claimed) = http_admin_actor(&state.auth, body.admin.as_deref());
-    let line = format!("node {}: drain cancelled (I-N7)", body.node_id);
-    if let Err(e) = record_before(&state, actor, &format!("{line}: requested{claimed}")).await {
+    let line = audit_text!["node ", body.node_id, ": drain cancelled (I-N7)"];
+    if let Err(e) = record_before(&state, actor, audit_text![line, ": requested", claimed]).await {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(
@@ -3599,7 +3612,7 @@ async fn api_drain_cancel(
     }
     match store.submit(cmd).await {
         Ok(_) => {
-            record_outcome(&state, actor, format!("{line}: applied{claimed}")).await;
+            record_outcome(&state, actor, audit_text![line, ": applied", claimed]).await;
             (
                 axum::http::StatusCode::OK,
                 axum::Json(serde_json::json!({
@@ -3609,7 +3622,12 @@ async fn api_drain_cancel(
             )
         }
         Err(e) => {
-            record_outcome(&state, actor, format!("{line}: refused: {e}{claimed}")).await;
+            record_outcome(
+                &state,
+                actor,
+                audit_text![line, ": refused: ", Reported(&e), claimed],
+            )
+            .await;
             (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 axum::Json(serde_json::json!({"error": e.to_string()})),
@@ -4536,7 +4554,7 @@ mod tests {
                     event_type: None,
                 })
                 .into_iter()
-                .map(|e| e.description)
+                .map(|e| e.description.into_string())
                 .collect()
         };
         let seen = trail(Some(tenant));
@@ -4790,7 +4808,7 @@ mod tests {
                 event_type: None,
             })
             .into_iter()
-            .map(|e| e.description)
+            .map(|e| e.description.into_string())
             .collect();
         assert!(
             descs[0].starts_with("node 5: Active -> Draining: requested"),

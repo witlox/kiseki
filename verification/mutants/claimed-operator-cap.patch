@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+index 08452d48..c4b69ddd 100644
 --- a/crates/kiseki-server/src/web/admin_extra.rs
 +++ b/crates/kiseki-server/src/web/admin_extra.rs
-@@ -3533,7 +3533,7 @@
+@@ -3563,7 +3563,7 @@ pub(crate) fn http_admin_actor(
      // it is capped (adversary 2026-12-19: unbounded up to the JSON body
      // limit).
-     let claimed = claimed.map_or_else(String::new, |c| {
+     let claimed = claimed.map_or_else(AuditText::default, |c| {
 -        let c: String = c.chars().take(MAX_CLAIMED_OPERATOR_CHARS).collect();
 +        let c: String = c.chars().take(usize::MAX) /* MUTANT: uncapped */.collect();
-         format!(" (operator claimed: {c:?}, unverified)")
+         audit_text![" (operator claimed: ", Typed(&c), ", unverified)"]
      });
      (actor, claimed)
