@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 094e58aa..3b1dcce0 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -531,7 +531,7 @@ impl CompositionHydrator {
+     fn read_position(&mut self) -> bool {
+         if !self.position_known {
+             let shard = self.shard_id;
+-            let read = self.compositions.applied(shard).and_then(|applied| {
++            let read = self.compositions.with_storage_locked(|s| s.last_applied_seq(shard)).and_then(|applied| {
+                 let halted = self.compositions.with_storage_locked(|s| s.halted(shard))?;
+                 Ok((applied, halted))
+             });

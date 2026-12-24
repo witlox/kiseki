@@ -153,9 +153,27 @@ pub const INTENT_FENCE_TAG: &str = "intent_fence";
 /// MUST equal this string verbatim.
 pub const READ_INDEX_TAG: &str = "read_index";
 
+/// Ask the shard's leader to let the log decide on a sequence that nobody will
+/// send again (ADR-047 R3-6). The request is a [`PerspectiveSeq`]; the answer
+/// says whether the leader has noted it.
+///
+/// `kiseki_raft::transport_metrics::op::INTENT_GIVE_UP` MUST equal this.
+pub const INTENT_GIVE_UP_TAG: &str = "intent_give_up";
+
 /// Serves one [`READ_BARRIER_TAG`] request on this node: the barrier
 /// position, or `None` when this node cannot give one.
 pub type ReadBarrierFn = Arc<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
+
+/// What only the shard's leader can answer.
+#[derive(Clone)]
+pub struct LeaderCalls {
+    /// [`READ_BARRIER_TAG`].
+    pub barrier: ReadBarrierFn,
+    /// [`READ_INDEX_TAG`].
+    pub read_index: ReadBarrierFn,
+    /// [`INTENT_GIVE_UP_TAG`].
+    pub give_up: Arc<dyn Fn(PerspectiveSeq) -> bool + Send + Sync>,
+}
 
 /// Aux tag (I-SF5): the bytes of small objects by the key they are stored
 /// under, from the peer's own store. See [`crate::payloads`].
@@ -490,15 +508,14 @@ pub fn build_shard_aux_dispatcher(
     positions: ConsumerPositionsFn,
     shard_id: ShardId,
     base_source: SharedShardBaseSource,
-    barrier: ReadBarrierFn,
-    read_index: ReadBarrierFn,
+    leader: LeaderCalls,
     payloads: Option<crate::payloads::Source>,
 ) -> ShardDispatch {
     let intents = build_intent_dispatcher(store);
     Arc::new(
         move |tag: &str, payload: &[u8]| -> BoxFuture<'_, DispatchOutcome> {
             if tag == READ_INDEX_TAG {
-                let read_index = Arc::clone(&read_index);
+                let read_index = Arc::clone(&leader.read_index);
                 return Box::pin(async move {
                     match read_index().await {
                         Some(tip) => encode_ok(&tip),
@@ -507,12 +524,18 @@ pub fn build_shard_aux_dispatcher(
                 });
             }
             if tag == READ_BARRIER_TAG {
-                let barrier = Arc::clone(&barrier);
+                let barrier = Arc::clone(&leader.barrier);
                 return Box::pin(async move {
                     match barrier().await {
                         Some(tip) => encode_ok(&tip),
                         None => DispatchOutcome::ParseError,
                     }
+                });
+            }
+            if tag == INTENT_GIVE_UP_TAG {
+                let noted = postcard::from_bytes(payload).map(|seq| (leader.give_up)(seq));
+                return Box::pin(async move {
+                    noted.map_or(DispatchOutcome::ParseError, |noted| encode_ok(&noted))
                 });
             }
             if tag == INLINE_PAYLOADS_TAG {
@@ -650,6 +673,22 @@ pub(crate) async fn set_fence(
     match tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await {
         Ok(Ok(true)) => Ok(()),
         other => Err(IntentError::Fjall(format!("fence {addr}: {other:?}"))),
+    }
+}
+
+/// Client half of [`INTENT_GIVE_UP_TAG`].
+///
+/// # Errors
+/// The node at `addr` did not answer in time, or has not noted it.
+pub(crate) async fn give_up(
+    addr: &str,
+    shard_id: ShardId,
+    seq: PerspectiveSeq,
+) -> Result<(), IntentError> {
+    let call = rpc_call_aux::<_, bool>(addr, shard_id, INTENT_GIVE_UP_TAG, None, &seq);
+    match tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await {
+        Ok(Ok(true)) => Ok(()),
+        other => Err(IntentError::Fjall(format!("give up {addr}: {other:?}"))),
     }
 }
 
@@ -988,6 +1027,11 @@ mod tests {
             "intent_fence tag drift — metric label out of sync"
         );
         assert_eq!(
+            INTENT_GIVE_UP_TAG,
+            kiseki_raft::transport_metrics::op::INTENT_GIVE_UP,
+            "intent_give_up tag drift — metric label out of sync"
+        );
+        assert_eq!(
             INTENT_RESTORED_TAG,
             kiseki_raft::transport_metrics::op::INTENT_RESTORED,
             "intent_restored tag drift — metric label out of sync"
@@ -1272,6 +1316,7 @@ mod tests {
             INTENT_GATHER_PENDING_TAG,
             INTENT_PUT_TAG,
             INTENT_RESTORED_TAG,
+            INTENT_GIVE_UP_TAG,
             CONSUMER_POSITIONS_TAG,
         ];
         for raft_tag in ["append_entries", "vote", "full_snapshot"] {
@@ -1300,8 +1345,11 @@ mod tests {
             Arc::new(Vec::new),
             shard,
             Arc::clone(&base),
-            Arc::new(|| Box::pin(async { None })),
-            Arc::new(|| Box::pin(async { None })),
+            LeaderCalls {
+                barrier: Arc::new(|| Box::pin(async { None })),
+                read_index: Arc::new(|| Box::pin(async { None })),
+                give_up: Arc::new(|_| false),
+            },
             None,
         );
         let req = postcard::to_stdvec(&serde_bytes::ByteBuf::from(vec![1u8, 2, 3])).unwrap();
@@ -1341,8 +1389,11 @@ mod tests {
             Arc::new(move || source.lock().unwrap().clone()),
             ShardId(uuid::Uuid::from_u128(1)),
             Arc::new(std::sync::OnceLock::new()),
-            Arc::new(|| Box::pin(async { Some(42) })),
-            Arc::new(|| Box::pin(async { Some(7) })),
+            LeaderCalls {
+                barrier: Arc::new(|| Box::pin(async { Some(42) })),
+                read_index: Arc::new(|| Box::pin(async { Some(7) })),
+                give_up: Arc::new(|asked| asked == seq(1, 0, 1)),
+            },
             None,
         );
 
@@ -1387,6 +1438,14 @@ mod tests {
             only(READ_BARRIER_TAG, &[]).await,
             DispatchOutcome::UnknownTag
         ));
+
+        for (asked, takes) in [(1, true), (2, false)] {
+            let asked = postcard::to_stdvec(&seq(asked, 0, 1)).unwrap();
+            let DispatchOutcome::Ok(noted) = dispatch(INTENT_GIVE_UP_TAG, &asked).await else {
+                panic!("expected Ok from the give-up arm");
+            };
+            assert_eq!(noted, postcard::to_stdvec(&takes).unwrap());
+        }
 
         // The I-CS2 read-index arm answers its own closure, not the barrier.
         let DispatchOutcome::Ok(bytes) =

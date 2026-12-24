@@ -177,6 +177,33 @@ impl LogOps for InstrumentedLogOps {
         self.inner.settled_ms()
     }
 
+    async fn settled_at(
+        &self,
+        shard_id: ShardId,
+        seq: crate::intent::PerspectiveSeq,
+    ) -> Result<Option<SequenceNumber>, LogError> {
+        self.inner.settled_at(shard_id, seq).await
+    }
+
+    async fn give_up(&self, shard_id: ShardId, seq: crate::intent::PerspectiveSeq) {
+        self.inner.give_up(shard_id, seq).await;
+    }
+
+    async fn seal_intent(
+        &self,
+        intent: crate::intent::WriteIntent,
+    ) -> Result<crate::intent::WriteIntent, LogError> {
+        self.inner.seal_intent(intent).await
+    }
+
+    async fn put_sealed_intent(
+        &self,
+        shard_id: ShardId,
+        intent: crate::intent::WriteIntent,
+    ) -> Result<(), LogError> {
+        self.inner.put_sealed_intent(shard_id, intent).await
+    }
+
     #[tracing::instrument(level = "debug", skip(self, req), fields(shard_id = %req.shard_id.0, from = req.from.0, to = req.to.0))]
     async fn read_deltas(&self, req: ReadDeltasRequest) -> Result<Vec<Delta>, LogError> {
         let shard = req.shard_id.0.to_string();

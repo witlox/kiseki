@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+index 59078ad0..267579c7 100644
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2564,7 +2564,7 @@ impl CompositionStore {
+         let mut multiparts = self.multiparts.lock();
+         if multiparts
+             .get(upload_id)
+-            .is_none_or(|(u, _)| u.state != state)
++            .is_none_or(|(u, _)| false && u.state != state)
+         {
+             return;
+         }

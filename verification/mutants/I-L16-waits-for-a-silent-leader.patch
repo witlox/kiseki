@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index b798f9b3..40b7d5a0 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1895,7 +1895,8 @@ impl InMemoryGateway {
+     ) {
+         if let Some(log) = self.compositions.log() {
+             let asked = log.give_up(shard, seq);
+-            let _ = tokio::time::timeout_at(deadline.into(), asked).await;
++            let _ = deadline;
++            asked.await;
+         }
+     }
+ 

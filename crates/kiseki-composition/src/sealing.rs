@@ -173,9 +173,26 @@ impl LogOps for SealedLog {
     async fn put_intent_and_fan(
         &self,
         shard_id: ShardId,
-        mut intent: WriteIntent,
+        intent: WriteIntent,
     ) -> Result<(), LogError> {
+        let sealed = self.seal_intent(intent).await?;
+        self.put_sealed_intent(shard_id, sealed).await
+    }
+
+    async fn give_up(&self, shard_id: ShardId, seq: kiseki_log::intent::PerspectiveSeq) {
+        self.inner.give_up(shard_id, seq).await;
+    }
+
+    async fn seal_intent(&self, mut intent: WriteIntent) -> Result<WriteIntent, LogError> {
         intent.append = self.seal_chunk_and_delta(intent.append).await?;
+        Ok(intent)
+    }
+
+    async fn put_sealed_intent(
+        &self,
+        shard_id: ShardId,
+        intent: WriteIntent,
+    ) -> Result<(), LogError> {
         self.inner.put_intent_and_fan(shard_id, intent).await
     }
 
@@ -185,6 +202,14 @@ impl LogOps for SealedLog {
 
     fn settled_ms(&self) -> u64 {
         self.inner.settled_ms()
+    }
+
+    async fn settled_at(
+        &self,
+        shard_id: ShardId,
+        seq: kiseki_log::intent::PerspectiveSeq,
+    ) -> Result<Option<SequenceNumber>, LogError> {
+        self.inner.settled_at(shard_id, seq).await
     }
 
     async fn increment_chunk_refcount(

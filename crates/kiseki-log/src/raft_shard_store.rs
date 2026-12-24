@@ -672,6 +672,12 @@ impl RaftShardStore {
             let store = Arc::clone(&index_store);
             Box::pin(async move { read_index_tip(shard_id, &store).await.ok().map(|tip| tip.0) })
         });
+        let leader_store = Arc::clone(store);
+        let recovery = Arc::clone(&self.read_recovery);
+        let give_up = Arc::new(move |seq| {
+            let recovery = read_recovery_of(&recovery, shard_id);
+            leader_store.is_leader() && recovery.is_some_and(|r| r.give_up(seq))
+        });
         reg.register_aux(
             shard_id,
             build_shard_aux_dispatcher(
@@ -679,8 +685,11 @@ impl RaftShardStore {
                 self.positions_fn_for(shard_id, store),
                 shard_id,
                 Arc::clone(&self.shard_base_source),
-                barrier,
-                read_index,
+                crate::intent_sync::LeaderCalls {
+                    barrier,
+                    read_index,
+                    give_up,
+                },
                 self.payload_source(store),
             ),
         );
@@ -2500,6 +2509,9 @@ struct ReadRecovery {
     /// is higher after each start of the node, which can lead again in the
     /// same term.
     fence_requests: AtomicU64,
+    /// The highest sequence that a node has given up. The leader's rounds go
+    /// on until the floor has passed it.
+    given_up: Mutex<Option<PerspectiveSeq>>,
 }
 
 /// A removal of a voter, from before it is fenced until its outcome is known.
@@ -2525,6 +2537,32 @@ impl ReadRecovery {
         }
         *removing = Some(node);
         Some(Removal(self))
+    }
+
+    fn given_up(&self) -> std::sync::MutexGuard<'_, Option<PerspectiveSeq>> {
+        let given_up = self.given_up.lock();
+        given_up.lock_or_die("raft_shard_store.given_up")
+    }
+
+    /// Whether `seq` is noted. It is not while the floor could not pass it yet
+    /// by this node's clock: the clock that made it may be far ahead.
+    fn give_up(&self, seq: PerspectiveSeq) -> bool {
+        let old = Self::may_be_settled(&seq);
+        if old {
+            let mut given_up = self.given_up();
+            *given_up = (*given_up).max(Some(seq));
+        }
+        old
+    }
+
+    fn may_be_settled(seq: &PerspectiveSeq) -> bool {
+        seq.0.physical_ms.saturating_add(LAG_MS) <= crate::voter::wall_ms()
+    }
+
+    /// Whether the floor still has to pass what was given up. Not, if this
+    /// node's clock was set back meanwhile.
+    fn wants_more_than(&self, floor: Option<PerspectiveSeq>) -> bool {
+        self.given_up().filter(Self::may_be_settled) > floor
     }
 
     fn fence_stamp(&self, term: u64) -> FenceStamp {
@@ -3170,7 +3208,8 @@ async fn run_supervisor_loop<S, G, A>(
                 }
                 if pull.is_none() && last_pull.elapsed() >= pull_interval {
                     last_pull = std::time::Instant::now();
-                    let idle = prune_store.pending_len().is_ok_and(|n| n == 0);
+                    let idle = prune_store.pending_len().is_ok_and(|n| n == 0)
+                        && !read_recovery.wants_more_than(here.floor);
                     let begin = rounds.begin(&leadership_store, &here, idle);
                     let (gatherer, intents) = (Arc::clone(&gatherer), Arc::clone(&prune_store));
                     let (local, recovery) = (rounds.local, Arc::clone(&read_recovery));
@@ -3304,6 +3343,36 @@ impl LogOps for RaftShardStore {
 
     fn settled_ms(&self) -> u64 {
         self.settled_ms.load(Ordering::Acquire)
+    }
+
+    async fn settled_at(
+        &self,
+        shard_id: ShardId,
+        seq: PerspectiveSeq,
+    ) -> Result<Option<SequenceNumber>, LogError> {
+        Ok(self.get_shard(shard_id)?.settled_at(seq).await)
+    }
+
+    /// The leader does not move the floor of a shard without writes unless it
+    /// is asked to. It keeps that in memory, so a new one has to be asked
+    /// again.
+    async fn give_up(&self, shard_id: ShardId, seq: PerspectiveSeq) {
+        let Ok(store) = self.get_shard(shard_id) else {
+            return;
+        };
+        if store.is_leader() {
+            if let Some(recovery) = read_recovery_of(&self.read_recovery, shard_id) {
+                recovery.give_up(seq);
+            }
+            return;
+        }
+        let leader = store.current_leader_id();
+        let Some(addr) = leader.and_then(|id| self.peers.get(&id)) else {
+            return;
+        };
+        if let Err(e) = crate::intent_sync::give_up(addr, shard_id, seq).await {
+            tracing::debug!(shard_id = %shard_id.0, error = %e, "intent not given up yet");
+        }
     }
 
     #[tracing::instrument(skip(self, req), fields(shard_id = %req.shard_id.0, tenant_id = %req.tenant_id.0, op = ?req.operation))]
@@ -3984,6 +4053,24 @@ mod tests {
         assert!(!counted().await);
         recovery.sealed_views.lock().unwrap().extend(answers);
         assert!(counted().await);
+    }
+
+    /// A sequence may come from a clock that is far ahead, and the leader's
+    /// own may be set back. The floor would not get there, and the leader
+    /// would propose one every pull.
+    #[test]
+    fn a_leader_does_not_follow_a_clock_that_is_ahead() {
+        let at = |ms: u64| crate::intent::test_intent(ms).perspective_seq;
+        let now = crate::voter::wall_ms();
+        let (old, ahead) = (at(now - 2 * LAG_MS), at(now + 10 * LAG_MS));
+        let recovery = ReadRecovery::default();
+        assert!(!recovery.wants_more_than(None));
+        assert!(recovery.give_up(old));
+        assert!(recovery.wants_more_than(None));
+        assert!(!recovery.give_up(ahead));
+        assert!(!recovery.wants_more_than(Some(old)));
+        *recovery.given_up() = Some(ahead);
+        assert!(!recovery.wants_more_than(Some(old)));
     }
 
     /// Barriers come often and do not wait for a slow voter. What a pull

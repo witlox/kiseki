@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index b798f9b3..a9f5c753 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1740,7 +1740,7 @@ impl InMemoryGateway {
+                     // next one is a new write.
+                     let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+                     self.give_up(shard_id, seq, deadline).await;
+-                } else if never {
++                } else if false && never {
+                     self.compositions.completion_failed(upload_id, comp_id);
+                 }
+                 tracing::warn!(

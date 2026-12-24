@@ -1389,9 +1389,9 @@ impl ServerImpl {
     /// Native `AbortMultipart` handler — drops the buffered parts
     /// for an in-flight upload and releases the `upload_id`.
     /// A forged, unsigned or other-tenant id is `PermissionDenied`
-    /// (ADR-042 §11.1). Not idempotent: a second abort of the same upload
-    /// fails `Internal` from the composition store (adversary F5,
-    /// 2026-12-20; the earlier doc's idempotency claim was false).
+    /// (ADR-042 §11.1). Not idempotent: a second abort, or one of a
+    /// completed upload, is `NotFound`. It is `Unavailable` while a refused
+    /// completion can still get into the log (ADR-047 R3-6).
     ///
     /// # Errors
     /// `Status::InvalidArgument` for malformed control / `upload_id`;

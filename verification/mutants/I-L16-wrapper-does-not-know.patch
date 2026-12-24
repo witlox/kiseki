@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-composition/src/sealing.rs b/crates/kiseki-composition/src/sealing.rs
+index df1f2bc5..ab62b879 100644
+--- a/crates/kiseki-composition/src/sealing.rs
++++ b/crates/kiseki-composition/src/sealing.rs
+@@ -209,7 +209,8 @@ impl LogOps for SealedLog {
+         shard_id: ShardId,
+         seq: kiseki_log::intent::PerspectiveSeq,
+     ) -> Result<Option<SequenceNumber>, LogError> {
+-        self.inner.settled_at(shard_id, seq).await
++        let _ = (shard_id, seq);
++        Ok(None)
+     }
+ 
+     async fn increment_chunk_refcount(

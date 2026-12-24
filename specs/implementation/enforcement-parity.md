@@ -18017,3 +18017,64 @@ that is removed, becomes a voter again and then counts.
 gets a request with each barrier round and answers them all.
 *Open, for the owner:* removing a dead voter while another one is away or unsure can lose acknowledged writes
 (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`).
+
+#### `I-L16`, slice B: a completion that is tried again (2026-12-24)
+
+**Built** (ADR-047 R3-6). Verdict: UNBUILT, unchanged; slices C and D are missing.
+- The upload keeps the sealed intent of each completion it sent. The next completion asks what became of it. In the log:
+  that is the answer, and nothing is written, also if the object was deleted since. Open: the same bytes go out under the
+  same sequence, and the log takes them once. Never in the log: a new write, with another id.
+- An abort answers only when no try can appear any more. Before, it was acknowledged and the object could appear later (N7).
+  In the first 10 s after a refused completion it answers 503. `LogOps::give_up` asks the leader of a shard without writes
+  to decide too.
+- `LogOps::settled_at` tells by which position a node's log has decided on a sequence. `seal_intent` and
+  `put_sealed_intent` split the sealing from the sending, because sealing twice gives other bytes.
+- An unknown or completed upload is 404 `NoSuchUpload` on S3. It was 500, also for a completion sent twice.
+
+This closes items 7 and 8 of the late-and-stale escalation: an object that came back without its data, and chunks counted
+twice and never freed.
+
+**Gate 2 (adversary): change first.** All taken in:
+1. *High.* The hydrator's stored position is visible before its batch is synced, and before it has marked and drained the
+   rows. A node could take a completion in the log for one that never got there, and acknowledge the abort. **Reads that
+   wait for a barrier used the same position** (`I-V3`, older than this slice): for a few ms they could answer from the read
+   cache as it was before the batch. The hydrator now gives its position last (`CompositionStore::applied`).
+2. *High.* A completion settled the try before it, asked other nodes for the parts, and only then claimed the upload. Another
+   completion or a part in between led to one object under two sequences, or to the old parts acknowledged as a new object.
+3. *Medium.* On a shard without writes the floor never passed a try that no voter had, so its abort was refused for ever.
+   Confirmed by the mutant: undecided for 60 s.
+4. *Low.* An upload could be retired under a request that had claimed it; a second abort answered 500.
+
+**Its re-check: change first.** All taken in; the first three were seen failing in a test before:
+1. *Medium.* The first repair of finding 3 made the node promise the sequence itself. That did nothing on a learner, where
+   it is needed most, and a voter with a fast clock would have refused the others' writes. The leader is now asked.
+2. *Low.* A read of the position could fall between a shard's first batch and its record. It now holds that batch up.
+3. *Low.* After a failed sync, a new hydrator began at the stored position and never gave it. On a shard without writes,
+   reads that wait for a barrier would have been refused for ever.
+4. *Low.* A repeated completion that the shard refuses after a split was never settled without other writes.
+
+**Its second re-check: can merge.** Four low points, taken in: a leader that does not answer no longer makes an abort wait
+10 s; the leader does not follow a clock that is ahead (`a_leader_does_not_follow_a_clock_that_is_ahead`); and the ADR says
+that applying a batch twice relies on fjall taking no commit after a failed sync. So item 3 above does not happen with
+fjall. What does: after a failed sync a node applies nothing until it is started again. Owed: whether it reports that.
+
+**Tests:** seven in `decoupled_ack.rs` (the first four red first; one through both wrappers the server uses),
+`a_completion_in_the_log_is_acknowledged_only_whole`, `a_completion_that_was_applied_is_not_held_again`,
+`an_unknown_upload_is_no_such_upload`, `a_completion_does_not_go_on_with_an_upload_that_changed`,
+`a_claimed_upload_is_retired_only_by_its_own_completion`, `a_position_is_given_after_all_that_belongs_to_it`, on real nodes
+`a_write_given_up_is_decided_on_an_idle_shard` (three voters and a learner), `a_first_batch_waits_for_who_reads_the_position`,
+and additions to `a_base_install_drains_the_rows_it_brings` and, on real nodes, to
+`a_write_enters_the_log_once_and_none_below_the_floor`. **Mutants:** 26 new `I-L16-*` and
+`I-V3-read-waits-for-the-stored-position`, all killed; 6 older ones renewed.
+
+*A mutant that was killed by luck:* `I-V2-completion-routed-by-object` survived one of seven runs, because an object's own
+id sometimes leads to the shard of its name. The test now completes ten more uploads, and killed it 8 times out of 8.
+
+*A test that hung on a busy machine:* `an_intent_that_no_store_kept_is_not_acknowledged` wrote with times of 1970. Once the
+first floor round had run, 5 s after the start, every further write was below the floor. Shown with a delay of 12 s between
+its two writers, then changed to the time of day. Other tests in that file still write such times, within their first 5 s.
+
+*Limits:* an upload lives in the memory of one node, so a restart forgets it and its tries. One that is neither completed
+nor aborted is kept until then. Not tested: two requests on one upload through the whole gateway (the store's step is), and
+a row that is applied while its name is bound. The client's list of parts and
+ETags is still ignored.

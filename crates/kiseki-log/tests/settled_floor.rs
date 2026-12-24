@@ -66,6 +66,7 @@ fn intent(physical_ms: u64, key: u8) -> WriteIntent {
 
 struct Cluster {
     peers: BTreeMap<u64, String>,
+    voters: u64,
     dirs: BTreeMap<u64, tempfile::TempDir>,
     up: BTreeMap<u64, RaftShardStore>,
     rt: tokio::runtime::Runtime,
@@ -73,6 +74,12 @@ struct Cluster {
 
 impl Cluster {
     fn new(nodes: u64) -> Self {
+        Self::with_learners(nodes, 0)
+    }
+
+    /// The nodes after the first `voters` are learners of the shard.
+    fn with_learners(voters: u64, learners: u64) -> Self {
+        let nodes = voters + learners;
         let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let held: Vec<_> = (0..nodes).map(|_| bind()).collect();
         let addr = |i: u64| {
@@ -83,6 +90,7 @@ impl Cluster {
         drop(held);
         let mut cluster = Self {
             peers,
+            voters,
             dirs: (1..=nodes)
                 .map(|i| (i, tempfile::tempdir().unwrap()))
                 .collect(),
@@ -97,6 +105,7 @@ impl Cluster {
     fn start(&mut self, node: u64) {
         let dir = Some(self.dirs[&node].path().to_path_buf());
         let store = RaftShardStore::new(node, self.peers.clone(), dir);
+        store.set_shard_voters(SHARD, (1..=self.voters).collect());
         let addr = &self.peers[&node];
         store.create_shard(
             SHARD,
@@ -159,6 +168,12 @@ impl Cluster {
     fn barrier(&self) -> Result<SequenceNumber, LogError> {
         let (_, any) = self.up.first_key_value().unwrap();
         self.rt.block_on(any.posix_read_barrier(SHARD))
+    }
+
+    /// By which position `node` knows what the log does with `write`.
+    fn decided(&self, node: u64, write: &WriteIntent) -> Option<SequenceNumber> {
+        let asked = self.up[&node].settled_at(SHARD, write.perspective_seq);
+        self.rt.block_on(asked).unwrap()
     }
 
     /// How often each key is in the log of `node`, in the log's order.
@@ -227,6 +242,12 @@ fn a_write_enters_the_log_once_and_none_below_the_floor() {
     for node in 1..=3 {
         cluster.write(node, first.clone()).unwrap();
     }
+    // ADR-047 R3-6: each node says when the log has decided on a write.
+    let late = intent(first.perspective_seq.0.physical_ms, 2);
+    eventually("the write in every log", || {
+        (1..=3).all(|node| cluster.decided(node, &first) == Some(SequenceNumber(1)))
+    });
+    assert_eq!(cluster.decided(2, &late), None);
     let store = cluster.up[&2].intent_store(SHARD).unwrap();
     eventually("the floor", || {
         cluster
@@ -236,8 +257,8 @@ fn a_write_enters_the_log_once_and_none_below_the_floor() {
     });
     for node in 1..=3 {
         cluster.write(node, first.clone()).unwrap_err();
-        let late = intent(first.perspective_seq.0.physical_ms, 2);
-        cluster.write(node, late).unwrap_err();
+        cluster.write(node, late.clone()).unwrap_err();
+        assert_eq!(cluster.decided(node, &late), Some(SequenceNumber(1)));
         cluster
             .write(node, intent(now_ms() + 60_000, 3))
             .unwrap_err();
@@ -249,6 +270,38 @@ fn a_write_enters_the_log_once_and_none_below_the_floor() {
     cluster.barrier().unwrap();
     eventually("the store is pruned", || store.pending_len().unwrap() == 0);
     assert_eq!(cluster.log(2), [1, 4]);
+}
+
+/// @lemma I-L16 (ADR-047 R3-6). No voter has the write, and nothing else is
+/// written: the log decides on it only because a node says that nobody will
+/// send it again. That node is a learner, whose own intents no leader sees.
+#[test]
+#[ignore = "slow: waits for the settled floor, 10 s behind the clocks"]
+fn a_write_given_up_is_decided_on_an_idle_shard() {
+    let cluster = Cluster::with_learners(3, 1);
+    let first = intent(now_ms(), 1);
+    eventually("a write", || cluster.write(1, first.clone()).is_ok());
+    eventually(
+        "the floor has passed it, and there is nothing to settle",
+        || cluster.up[&4].settled_ms() > first.perspective_seq.0.physical_ms + 10_000,
+    );
+    let lost = intent(now_ms(), 2);
+    eventually("the lost write is decided", || {
+        let up = &cluster.up[&4];
+        cluster.rt.block_on(up.give_up(SHARD, lost.perspective_seq));
+        cluster.decided(4, &lost).is_some()
+    });
+    cluster.write(4, lost).unwrap_err();
+    // A clock that is an hour ahead: this holds up nobody's writes.
+    let ahead = intent(now_ms() + 3_600_000, 3).perspective_seq;
+    for up in cluster.up.values() {
+        cluster.rt.block_on(up.give_up(SHARD, ahead));
+    }
+    std::thread::sleep(Duration::from_secs(12));
+    for node in 1..=4 {
+        let write = intent(now_ms(), 3 + u8::try_from(node).unwrap());
+        cluster.write(node, write).unwrap();
+    }
 }
 
 /// A drain leaves a shard three voters, however many it began with. It still

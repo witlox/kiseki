@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+index 59078ad0..1ae579f7 100644
 --- a/crates/kiseki-composition/src/composition.rs
 +++ b/crates/kiseki-composition/src/composition.rs
-@@ -1988,7 +1988,7 @@
-     #[must_use]
+@@ -2161,7 +2161,7 @@ impl CompositionStore {
      pub fn awaits_delete(&self, id: CompositionId) -> bool {
          let mark = self.deleted.read().get(&id).copied();
--        mark.is_some_and(|d| d.since.elapsed() < HELD_WAIT_MAX && !self.is_applied(&d))
-+        mark.is_some_and(|d| d.since.elapsed() > HELD_WAIT_MAX && !self.is_applied(&d))
+         let applied = |d: &Deleted| self.applied(d.shard_id).is_ok_and(|at| at >= d.seq);
+-        mark.is_some_and(|d| d.since.elapsed() < HELD_WAIT_MAX && !applied(&d))
++        mark.is_some_and(|d| d.since.elapsed() > HELD_WAIT_MAX && !applied(&d))
      }
  
-     fn is_applied(&self, delete: &Deleted) -> bool {
+     /// Up to where the log of `shard_id` is applied here: whoever sees a

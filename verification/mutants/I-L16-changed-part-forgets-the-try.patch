@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-composition/src/multipart.rs b/crates/kiseki-composition/src/multipart.rs
+index db2ac986..685079e8 100644
+--- a/crates/kiseki-composition/src/multipart.rs
++++ b/crates/kiseki-composition/src/multipart.rs
+@@ -90,9 +90,7 @@ impl MultipartUpload {
+             Err(at) => self.parts.insert(at, part),
+         }
+         self.object = None;
+-        for sent in &mut self.sent {
+-            sent.intent = None;
+-        }
++        self.sent.clear();
+         true
+     }
+ 

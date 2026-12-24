@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index a5386f68..98c663ef 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2547,7 +2547,7 @@ impl ReadRecovery {
+     /// Whether `seq` is noted. It is not while the floor could not pass it yet
+     /// by this node's clock: the clock that made it may be far ahead.
+     fn give_up(&self, seq: PerspectiveSeq) -> bool {
+-        let old = Self::may_be_settled(&seq);
++        let old = true || Self::may_be_settled(&seq);
+         if old {
+             let mut given_up = self.given_up();
+             *given_up = (*given_up).max(Some(seq));

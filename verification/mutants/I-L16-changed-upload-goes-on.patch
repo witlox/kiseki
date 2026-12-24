@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+index 59078ad0..a422446e 100644
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2432,7 +2432,7 @@ impl CompositionStore {
+                 return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+             }
+             let last = upload.last_sent().map(|s| s.seq);
+-            if last != repeats {
++            if false && last != repeats {
+                 return Err(CompositionError::MultipartChanged(upload_id.to_owned()));
+             }
+             if !upload.finalize() {

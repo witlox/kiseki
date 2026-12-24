@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 1c93cfa4..6918c8fc 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1786,7 +1786,7 @@ impl InMemoryGateway {
+                 // It may be gone by now: it was completed, and deleted since.
+                 if let Some(row) = stored {
+                     let parts: Vec<_> = row.chunks.iter().map(|c| c.chunk_id).collect();
+-                    self.parts_still_held(&parts).await?;
++                    let _ = self.parts_still_held(&parts).await;
+                 }
+                 Ok(Completion::Done(sent.object))
+             }

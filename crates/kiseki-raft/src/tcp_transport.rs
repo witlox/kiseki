@@ -2463,6 +2463,7 @@ fn normalize_op(tag: &str) -> &'static str {
         "read_index" => crate::transport_metrics::op::READ_INDEX,
         "intent_seal_and_gather" => crate::transport_metrics::op::INTENT_SEAL_AND_GATHER,
         "intent_fence" => crate::transport_metrics::op::INTENT_FENCE,
+        "intent_give_up" => crate::transport_metrics::op::INTENT_GIVE_UP,
         "intent_restored" => crate::transport_metrics::op::INTENT_RESTORED,
         _ => crate::transport_metrics::op::UNKNOWN,
     }

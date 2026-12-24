@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 1c93cfa4..a0242166 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1791,7 +1791,6 @@ impl InMemoryGateway {
+                 Ok(Completion::Done(sent.object))
+             }
+             Outcome::Never => {
+-                self.compositions.completion_failed(upload_id, sent.object);
+                 Ok(Completion::New)
+             }
+             Outcome::Open => Ok(sent

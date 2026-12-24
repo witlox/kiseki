@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 1c93cfa4..84132f4f 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1810,7 +1810,7 @@ impl InMemoryGateway {
+         sent: &kiseki_composition::multipart::SentCompletion,
+         deadline: std::time::Instant,
+     ) -> Result<Outcome, GatewayError> {
+-        let logged = || self.compositions.is_completion_logged(sent.object);
++        let logged = || false;
+         if logged() {
+             return Ok(Outcome::Logged);
+         }

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index c88e4c23..dbd2d79d 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3357,7 +3357,7 @@ impl LogOps for RaftShardStore {
+             return;
+         }
+         let leader = store.current_leader_id();
+-        let Some(addr) = leader.and_then(|id| self.peers.get(&id)) else {
++        let Some(addr) = leader.and_then(|id| self.peers.get(&id)).filter(|_| false) else {
+             return;
+         };
+         if let Err(e) = crate::intent_sync::give_up(addr, shard_id, seq).await {

@@ -775,6 +775,15 @@ impl LogOps for PersistentShardStore {
         self.append_chunk_and_delta(intent.append).await.map(|_| ())
     }
 
+    /// This store appends before it answers, so nothing is open afterwards.
+    async fn settled_at(
+        &self,
+        shard_id: ShardId,
+        _seq: crate::intent::PerspectiveSeq,
+    ) -> Result<Option<SequenceNumber>, LogError> {
+        Ok(Some(self.shard_health(shard_id).await?.tip))
+    }
+
     async fn append_chunk_and_delta(
         &self,
         req: crate::traits::AppendChunkAndDeltaRequest,

@@ -242,6 +242,54 @@ pub trait LogOps: Send + Sync {
         0
     }
 
+    /// The position by which this node's log has decided on the intent `seq`:
+    /// it is at or before it, or never enters the log. `None` while it still
+    /// can. Without an answer nobody may take the write for failed
+    /// (ADR-047 R3-6).
+    ///
+    /// # Errors
+    /// [`LogError::ShardNotFound`] if this node does not have the shard.
+    async fn settled_at(
+        &self,
+        shard_id: ShardId,
+        seq: crate::intent::PerspectiveSeq,
+    ) -> Result<Option<SequenceNumber>, LogError> {
+        let _ = (shard_id, seq);
+        Ok(None)
+    }
+
+    /// Nobody will send the intent `seq` again: let the log decide on it even
+    /// if nothing else is written (ADR-047 R3-6). That does nothing in its
+    /// first 10 s, and may get lost: ask again until [`Self::settled_at`]
+    /// tells.
+    async fn give_up(&self, shard_id: ShardId, seq: crate::intent::PerspectiveSeq) {
+        let _ = (shard_id, seq);
+    }
+
+    /// Seal `intent` as [`Self::put_intent_and_fan`] would, for a caller that
+    /// may have to send the same bytes again: sealed twice, they differ.
+    ///
+    /// # Errors
+    /// The tenant's key is gone or cannot be had.
+    async fn seal_intent(
+        &self,
+        intent: crate::intent::WriteIntent,
+    ) -> Result<crate::intent::WriteIntent, LogError> {
+        Ok(intent)
+    }
+
+    /// [`Self::put_intent_and_fan`] of what [`Self::seal_intent`] gave.
+    ///
+    /// # Errors
+    /// As [`Self::put_intent_and_fan`].
+    async fn put_sealed_intent(
+        &self,
+        shard_id: ShardId,
+        intent: crate::intent::WriteIntent,
+    ) -> Result<(), LogError> {
+        self.put_intent_and_fan(shard_id, intent).await
+    }
+
     /// ADR-047 decoupled-ack: durably record `intent` on a quorum so the
     /// gateway can fast-ack a write BEFORE the synchronous Raft round.
     ///

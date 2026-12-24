@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index c0e2a88a..47e8caca 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1180,7 +1180,7 @@ impl CompositionHydrator {
+         // doesn't release chunks that are still hot-tier-only.
+         let migrated_for_eviction = batch.migrated_chunk_evictions.clone();
+         store.hydration().note_outcomes(staging.outcomes);
+-        store.applying(shard_id, self.last_applied_cache);
++        store.set_applied(shard_id, last_applied_in_batch);
+         let apply_result = store.with_storage_locked(|s| {
+             // ADR-047 hot-path timer (hydrator.persistent_apply_batch)
+             // — the backend's atomic commit. On fjall this is one
