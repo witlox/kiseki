@@ -5,7 +5,7 @@
 //! Formally verified via Anneal (`lean-miri` Profile v1 `CrateTheorem`) in
 //! `verification/inplace_tenant_policy_kernel/`.
 
-/// HIPAA minimum bounded-staleness floor in milliseconds (`I-K9`: 2 seconds).
+/// The oldest a HIPAA read may be, in milliseconds (`I-K9`: 2 seconds).
 pub const HIPAA_STALENESS_FLOOR_MS: u64 = 2000;
 
 /// Minimum crypto-shred key-cache TTL in seconds (`I-K15` hard engineering limit).
@@ -99,16 +99,15 @@ pub const fn quota_op_admitted(used: u64, delta: u64, ceiling: u64) -> bool {
     delta <= ceiling - used
 }
 
-/// `I-K9`, `I-CS2`: Effective bounded-staleness ceiling in milliseconds.
-/// Compliance tags establish a non-overridable floor (`2000ms` for HIPAA):
-/// `effective = max(view_preference_ms, compliance_floor_ms)`.
+/// `I-K9`, `I-CS2`: how old a read may be, in milliseconds: the stricter of
+/// the preference and what the compliance tags allow (`2000` for HIPAA). A
+/// preference cannot loosen a tag, nor a tag a stricter preference.
 #[must_use]
 pub const fn effective_staleness_ms(view_preference_ms: u64, has_hipaa: bool) -> u64 {
-    let floor = if has_hipaa { 2000 } else { 0 };
-    if view_preference_ms >= floor {
-        view_preference_ms
+    if has_hipaa && view_preference_ms >= 2000 {
+        2000
     } else {
-        floor
+        view_preference_ms
     }
 }
 

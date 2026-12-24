@@ -98,10 +98,9 @@ pub struct Namespace {
     /// [`DEFAULT_OBJECT_READ_STALENESS_MS`]. The effective bound is
     /// `effective_staleness_ms(preference, has_hipaa)`.
     ///
-    /// Not replicated and not settable in production yet: every production
-    /// path builds `None`. Carrying it through `cluster_control` needs a
-    /// new control command, because control Raft entries are postcard and
-    /// a field added to `CreateNamespace` would break replay.
+    /// A cluster keeps the preference in the control plane, where the gateway
+    /// asks for it at every read; every production path builds `None` here.
+    /// This field is for a gateway without a control plane.
     pub read_staleness_pref_ms: Option<u64>,
 }
 

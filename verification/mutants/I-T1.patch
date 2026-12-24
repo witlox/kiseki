@@ -1,6 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 87af727e..4cf7578d 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1965,7 +1965,8 @@
+@@ -2180,7 +2180,8 @@ pub(crate) fn same_tenant(
  ) -> bool {
      let (o_hi, o_lo) = owner.0.as_u64_pair();
      let (a_hi, a_lo) = acting.0.as_u64_pair();
@@ -9,4 +11,4 @@
 +    true
  }
  
- /// The gateway read retry budget, `KISEKI_GATEWAY_READ_RETRY_BUDGET_MS`
+ /// The strictest staleness bound there is: what HIPAA asks for (I-K9). No

@@ -202,7 +202,7 @@ some `w ≥ floor`, where the surface sets the floor (`I-V3`):
 ```
 POSIX / NFS / FUSE      floor covers every write the reader's own client had acknowledged before the read began
                         (I-V3), and every other client's write whose close or fsync completed before it
-S3 / object / native    now − time(floor) ≤ max(view preference, compliance floor)    (I-K9, I-CS2)
+S3 / object / native    now − time(floor) ≤ min(view preference, compliance floor)    (I-K9, I-CS2)
                         and covers the client's perspective sequence if it presents one (ADR-014)
 ```
 

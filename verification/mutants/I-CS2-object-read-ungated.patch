@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..cbcb9bf7 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2412,7 +2412,7 @@
-         let confirmed = match req.surface {
-             crate::ops::ReadSurface::Posix => self.await_posix_read_floor(req.namespace_id).await?,
-             crate::ops::ReadSurface::Object => {
+@@ -3438,7 +3438,7 @@ impl GatewayOps for InMemoryGateway {
+                 // I-K9: the keys first, as in `named_floor`. What the read
+                 // opens below finds them in the cache.
+                 self.name_key(req.tenant_id, req.namespace_id).await?;
 -                self.await_object_read_floor(req.namespace_id).await?
-+                true // MUTANT: object reads ungated
++                one_budget(true) // MUTANT: object reads ungated
              }
              // The caller met `posix_read_floor`, which refuses a namespace
              // it could not confirm.

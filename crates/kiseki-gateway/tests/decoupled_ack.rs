@@ -20,11 +20,17 @@ use kiseki_common::ids::{NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
+use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
+use kiseki_gateway::master_keys::MasterKeyRing;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
+use kiseki_gateway::mem_gateway::StalenessTerms;
 use kiseki_gateway::ops::{
     GatewayOps, ReadRequest, ReadSurface, WriteConditional, WriteRequest, WriteSurface,
+};
+use kiseki_gateway::tenant_key_cache::{
+    InProcessTenantKeys, TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial,
 };
 use kiseki_log::error::LogError;
 use kiseki_log::intent::WriteIntent;
@@ -1302,6 +1308,8 @@ struct SpyControl {
     /// How often it was asked, and how long an answer takes.
     asked: AtomicU64,
     delay_ms: AtomicU64,
+    /// What it says bounds the age of a read; the last one stays.
+    terms: std::sync::Mutex<Vec<StalenessTerms>>,
 }
 
 #[async_trait::async_trait]
@@ -1317,6 +1325,160 @@ impl kiseki_gateway::mem_gateway::ControlReadIndex for SpyControl {
     fn applied_index(&self) -> u64 {
         self.applied.load(Ordering::SeqCst)
     }
+    async fn staleness_terms(&self, namespace: NamespaceId, tenant: OrgId) -> StalenessTerms {
+        assert_eq!((namespace, tenant), (test_namespace(), test_tenant()));
+        let mut terms = self.terms.lock().unwrap();
+        if terms.len() > 1 {
+            return terms.remove(0);
+        }
+        terms.first().copied().unwrap_or_default()
+    }
+}
+
+/// I-K9: the control plane says which compliance tags bind a namespace, not
+/// this node's copy of it. With HIPAA no confirmation is old enough to be used
+/// again, whatever the namespace prefers: 2 s is what a read may take to answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tag_in_the_control_plane_bounds_every_read() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let control = Arc::new(SpyControl::default());
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    let set = |terms: Vec<StalenessTerms>| *control.terms.lock().unwrap() = terms;
+    let asked = || {
+        (
+            control.asked.load(Ordering::SeqCst),
+            log.index_calls.load(Ordering::SeqCst),
+        )
+    };
+    let read = || async {
+        gw.lookup_object_by_name(test_tenant(), test_namespace(), "k")
+            .await
+            .expect("answered");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let loose = StalenessTerms {
+        preference_ms: Some(9_000),
+        has_hipaa: false,
+    };
+    let hipaa = StalenessTerms {
+        has_hipaa: true,
+        ..loose
+    };
+
+    set(vec![loose]);
+    read().await;
+    read().await;
+    assert_eq!(asked(), (1, 1), "one confirmation serves both reads");
+    set(vec![hipaa]);
+    read().await;
+    read().await;
+    assert_eq!(asked(), (3, 3), "each read asks both leaders");
+    // The rule arrives while the read is under way: what it confirmed on the
+    // looser one is not enough.
+    set(vec![loose, hipaa]);
+    read().await;
+    assert_eq!(asked(), (4, 4), "asked again on the stricter rule");
+
+    // Nothing is known about it, so neither is that no tag binds it.
+    let unknown = NamespaceId(uuid::Uuid::from_u128(0xdead));
+    for _ in 0..2 {
+        let found = gw.lookup_object_by_name(test_tenant(), unknown, "k").await;
+        assert_eq!(found.expect("confirmed absent"), None);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(asked(), (6, 6), "each time");
+}
+
+/// Keys as the shared test cache has them, and whether the shard's leader had
+/// been asked for its tip when they were fetched.
+struct NotedKeys {
+    keys: InProcessTenantKeys,
+    log: Arc<DecoupledSpyLog>,
+    after_the_floor: Mutex<Option<bool>>,
+}
+
+#[async_trait::async_trait]
+impl TenantKeyFetcher for NotedKeys {
+    async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError> {
+        let asked = self.log.index_calls.load(Ordering::SeqCst) > 0;
+        self.after_the_floor.lock().unwrap().get_or_insert(asked);
+        self.keys.fetch(tenant).await
+    }
+}
+
+/// A keyserver may take 10 s to answer. Asked after the floor, it would let a
+/// read be answered from a confirmation older than its bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_of_names_is_fetched_before_the_floor() {
+    for call in ["look up", "list", "read"] {
+        let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+        let keys = Arc::new(NotedKeys {
+            keys: InProcessTenantKeys::default(),
+            log: Arc::clone(&log),
+            after_the_floor: Mutex::new(None),
+        });
+        let ring = MasterKeyRing::single(SystemMasterKey::new([0x42; 32], KeyEpoch(1)));
+        let ring = Arc::new(ring);
+        let cache = TenantKeyCache::new(
+            Arc::clone(&keys) as _,
+            Arc::new(move || Some(Arc::clone(&ring))),
+            std::time::Duration::from_secs(60),
+        );
+        let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>)
+            .with_tenant_keys(Arc::new(cache));
+        let (tenant, namespace) = (test_tenant(), test_namespace());
+        match call {
+            "look up" => {
+                let found = gw.lookup_object_by_name(tenant, namespace, "k").await;
+                found.expect("looked up");
+            }
+            "list" => {
+                let listed = gw.list_named(tenant, namespace, None).await;
+                listed.expect("listed");
+            }
+            _ => {
+                let read = gw.read(ReadRequest {
+                    tenant_id: tenant,
+                    namespace_id: namespace,
+                    composition_id: kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(1)),
+                    offset: 0,
+                    length: 1,
+                    surface: ReadSurface::Object,
+                });
+                read.await.expect_err("there is no such object");
+            }
+        }
+        assert!(log.index_calls.load(Ordering::SeqCst) > 0, "met the floor");
+        let after = *keys.after_the_floor.lock().unwrap();
+        assert_eq!(after, Some(false), "{call}");
+    }
+}
+
+/// Reads at the strictest bound do not queue for a confirmation each: one
+/// that began after they arrived serves all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_at_the_strictest_bound_share_a_confirmation() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let control = Arc::new(SpyControl::default());
+    *control.terms.lock().unwrap() = vec![StalenessTerms::UNKNOWN];
+    control.delay_ms.store(100, Ordering::SeqCst);
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    let reads: Vec<_> = (0..32)
+        .map(|_| {
+            let gw = Arc::clone(&gw);
+            tokio::spawn(async move {
+                gw.lookup_object_by_name(test_tenant(), test_namespace(), "k")
+                    .await
+            })
+        })
+        .collect();
+    for read in reads {
+        read.await.unwrap().expect("answered");
+    }
+    let asked = control.asked.load(Ordering::SeqCst);
+    assert!(asked <= 4, "32 reads asked {asked} times");
 }
 
 /// I-CS2 (adversary review #1): "not found" is an answer too. A namespace

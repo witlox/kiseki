@@ -3164,6 +3164,134 @@ async fn then_s3_on_paused_follower_body(w: &mut KisekiWorld, secs: u64) {
 }
 
 // ---------------------------------------------------------------------------
+// I-K9: a compliance tag bounds the age of a read, whatever the namespace
+// prefers.
+// ---------------------------------------------------------------------------
+
+/// POST to an admin route that only the control-plane leader takes.
+async fn post_to_control_leader(w: &KisekiWorld, path: &str, body: &serde_json::Value) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    let mut last = String::new();
+    while std::time::Instant::now() < deadline {
+        for node in cluster(w).nodes() {
+            match node.http.post(node.admin_url(path)).json(body).send().await {
+                Ok(resp) if resp.status().is_success() => return,
+                Ok(resp) => {
+                    last = format!(
+                        "node-{}: {} {}",
+                        node.node_id,
+                        resp.status(),
+                        resp.text().await.unwrap_or_default()
+                    );
+                }
+                Err(e) => last = format!("node-{}: {e}", node.node_id),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    panic!("{path}: no node took it; last: {last}");
+}
+
+/// The bucket of the I-K9 scenario that is, or is not, tagged HIPAA.
+fn k9_bucket(w: &KisekiWorld, which: &str) -> String {
+    w.cluster.name_index_state[&format!("k9_{which}")].clone()
+}
+
+/// PUT into, or GET from, a bucket of the I-K9 scenario: the status.
+async fn k9_request(w: &KisekiWorld, node: u64, bucket: &str, key: &str, put: bool) -> u16 {
+    let guard = cluster(w);
+    let node = guard.node(node);
+    let url = format!("{}/{bucket}/{key}", node.s3_base);
+    let req = if put {
+        node.http.put(&url).body("k9")
+    } else {
+        node.http.get(&url)
+    };
+    let resp = req.send().await.unwrap_or_else(|e| panic!("{url}: {e}"));
+    resp.status().as_u16()
+}
+
+/// Ask until the answer is `want`, for at most `secs`.
+async fn k9_until(w: &KisekiWorld, at: (u64, &str, &str), put: bool, want: u16, secs: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let got = k9_request(w, at.0, at.1, at.2, put).await;
+        if got == want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node-{} answers {got} for {}/{}, not {want}, after {secs} s",
+            at.0,
+            at.1,
+            at.2
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[given("two buckets that prefer reads up to 10 seconds old, one of them tagged HIPAA")]
+async fn given_k9_buckets(w: &mut KisekiWorld) {
+    for (which, tags) in [("untagged", vec![]), ("HIPAA", vec!["hipaa"])] {
+        let bucket = format!("k9-{}", uuid::Uuid::new_v4());
+        // As the S3 server derives it from the bucket's name.
+        let id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, bucket.as_bytes());
+        let create = serde_json::json!({
+            "namespace_id": id.to_string(),
+            "tenant_id": uuid::Uuid::from_u128(1).to_string(),
+            "shards": 1,
+            "compliance_tags": tags,
+        });
+        post_to_control_leader(w, "admin/topology/namespaces", &create).await;
+        let path = format!("admin/topology/namespaces/{id}/read-staleness");
+        post_to_control_leader(w, &path, &serde_json::json!({"max_age_ms": 10_000})).await;
+        w.cluster
+            .name_index_state
+            .insert(format!("k9_{which}"), bucket);
+    }
+}
+
+#[given("an object of each bucket has just been read on every node")]
+async fn given_k9_read_everywhere(w: &mut KisekiWorld) {
+    for which in ["untagged", "HIPAA"] {
+        let bucket = k9_bucket(w, which);
+        k9_until(w, (1, &bucket, "before"), true, 200, 30).await;
+        for id in 1..=3 {
+            k9_until(w, (id, &bucket, "before"), false, 200, 30).await;
+        }
+    }
+}
+
+#[when("a client S3 PUTs a new object into each bucket and 2.5 seconds pass")]
+async fn when_k9_put(w: &mut KisekiWorld) {
+    let writer = (1..=3).find(|id| *id != paused_follower(w)).unwrap();
+    for which in ["untagged", "HIPAA"] {
+        let bucket = k9_bucket(w, which);
+        k9_until(w, (writer, &bucket, "after"), true, 200, 10).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+}
+
+#[then(
+    regex = r"^the paused follower answers (\d+) for the new object of the (untagged|HIPAA) bucket$"
+)]
+async fn then_k9_answer(w: &mut KisekiWorld, want: u16, which: String) {
+    let got = k9_request(w, paused_follower(w), &k9_bucket(w, &which), "after", false).await;
+    assert_eq!(
+        got, want,
+        "I-K9: the {which} bucket, whose write has been in the log for 2.5 s"
+    );
+}
+
+#[then(
+    regex = r"^within (\d+) seconds the paused follower answers 200 for the new object of the HIPAA bucket$"
+)]
+async fn then_k9_caught_up(w: &mut KisekiWorld, secs: u64) {
+    let bucket = k9_bucket(w, "HIPAA");
+    k9_until(w, (paused_follower(w), &bucket, "after"), false, 200, secs).await;
+}
+
+// ---------------------------------------------------------------------------
 // I-V5: a read that presents a write's token is answered from a store that
 // holds the write, or is refused.
 // ---------------------------------------------------------------------------

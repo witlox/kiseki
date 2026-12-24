@@ -1381,8 +1381,8 @@ impl InMemoryGateway {
     async fn await_incorporated(
         &self,
         held: &[kiseki_common::ids::CompositionId],
+        deadline: std::time::Instant,
     ) -> Result<(), GatewayError> {
-        let deadline = std::time::Instant::now() + gateway_read_retry_budget();
         self.compositions
             .hydration()
             .wait_until(deadline, || !self.compositions.any_awaited(held))
@@ -1836,15 +1836,40 @@ impl InMemoryGateway {
         tenant: kiseki_common::ids::OrgId,
         namespace: kiseki_common::ids::NamespaceId,
     ) -> Result<Option<Arc<dyn NameKey>>, GatewayError> {
-        if self
-            .compositions
-            .namespace(namespace)
-            .is_some_and(|ns| !same_tenant(ns.tenant_id, tenant))
-        {
-            tracing::warn!("gateway: refusing names of another tenant's namespace");
+        if self.is_foreign(tenant, namespace) {
             return Ok(None);
         }
         self.tenant_name_key(tenant).await.map(Some)
+    }
+
+    /// Whether `namespace` is known here to be another tenant's (I-T1).
+    fn is_foreign(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        namespace: kiseki_common::ids::NamespaceId,
+    ) -> bool {
+        let known = self.compositions.namespace(namespace);
+        let foreign = known.is_some_and(|ns| !same_tenant(ns.tenant_id, tenant));
+        if foreign {
+            tracing::warn!("gateway: refusing names of another tenant's namespace");
+        }
+        foreign
+    }
+
+    /// I-CS2: the object read floor, and what a read of names needs after it:
+    /// the key they are sealed under (`None` as [`Self::name_key`]) and by when
+    /// to look. The key is fetched first, because a keyserver may take longer
+    /// than the floor allows for.
+    async fn named_floor(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        namespace: kiseki_common::ids::NamespaceId,
+    ) -> Result<(bool, Option<Arc<dyn NameKey>>, std::time::Instant), GatewayError> {
+        let key = self.name_key(tenant, namespace).await?;
+        let floor = self.await_object_read_floor(namespace).await?;
+        // The floor may have brought the namespace.
+        let key = key.filter(|_| !self.is_foreign(tenant, namespace));
+        Ok((floor.confirmed, key, floor.until))
     }
 
     async fn tenant_name_key(
@@ -2158,8 +2183,14 @@ pub(crate) fn same_tenant(
     kiseki_control::tenant_policy_kernel::is_same_tenant_u128(a_hi, a_lo, o_hi, o_lo)
 }
 
+/// The strictest staleness bound there is: what HIPAA asks for (I-K9). No
+/// preference can be below it, because a read may take this long to answer
+/// after it asked for its confirmation.
+pub const MIN_READ_STALENESS_MS: u64 =
+    kiseki_control::tenant_policy_kernel::effective_staleness_ms(u64::MAX, true);
+
 /// The gateway read retry budget, `KISEKI_GATEWAY_READ_RETRY_BUDGET_MS`
-/// (default 1000, at most 5000). Parsed once: `std::env::var` takes a
+/// (default and maximum 1000). Parsed once: `std::env::var` takes a
 /// process-global lock, and reading it per call was 9.78% of CPU at 64 KiB
 /// GET.
 fn gateway_read_retry_budget() -> std::time::Duration {
@@ -2171,11 +2202,37 @@ fn gateway_read_retry_budget() -> std::time::Duration {
 }
 
 /// A read can spend the budget twice after its confirmation was asked for,
-/// at the floor and at its own lookup. It is answered within
-/// `READ_CONFIRMATION_MAX` all the same (GH #540).
+/// at the floor and at its own lookup. It is answered within the strictest
+/// compliance floor all the same (I-K9), which is below
+/// `READ_CONFIRMATION_MAX` (GH #540).
 fn parse_read_retry_budget(set: Option<&str>) -> std::time::Duration {
     let ms = set.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000);
-    std::time::Duration::from_millis(ms).min(kiseki_log::member_watch::READ_CONFIRMATION_MAX / 2)
+    std::time::Duration::from_millis(ms.min(MIN_READ_STALENESS_MS / 2))
+}
+
+/// What a read has once it met the object read floor (I-CS2).
+#[derive(Clone, Copy)]
+struct ReadFloor {
+    /// Whether the namespace's own shards were confirmed.
+    confirmed: bool,
+    /// By when the read looks at the store for its answer. One deadline for
+    /// all it waits for in between: one budget, and never more than two after
+    /// the read began, the instant freshness was judged at (I-K9).
+    until: std::time::Instant,
+}
+
+/// One refresh of `confirm` at a time. Waiting for the turn is part of the
+/// read's budget.
+async fn refresh_turn(
+    confirm: &ShardReadConfirm,
+    deadline: std::time::Instant,
+) -> Result<tokio::sync::MutexGuard<'_, ()>, GatewayError> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let turn = tokio::time::timeout(remaining, confirm.refresh.lock()).await;
+    turn.map_err(|_| {
+        let why = "I-CS2: no confirmation within the read budget: other reads wait for one";
+        GatewayError::ServiceUnavailable(why.into())
+    })
 }
 
 /// Add to the payload of an object's Create what is not in it yet.
@@ -2228,21 +2285,43 @@ pub trait ControlReadIndex: Send + Sync {
     /// The highest control-plane log index this node has applied, with its
     /// namespace registry and shard map updated through it.
     fn applied_index(&self) -> u64;
+    /// I-K9: what bounds the age of a read of `namespace`, `tenant`'s, as this
+    /// node has it applied.
+    async fn staleness_terms(
+        &self,
+        namespace: kiseki_common::ids::NamespaceId,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> StalenessTerms;
 }
 
-/// I-CS2: how old a confirmation may be when a read of `ns` is answered.
-fn read_bound_ms(ns: Option<&kiseki_composition::namespace::Namespace>) -> u64 {
-    let pref = ns
-        .and_then(|n| n.read_staleness_pref_ms)
+/// I-K9: what bounds the age of a read.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StalenessTerms {
+    /// The namespace's preference; `None` is
+    /// [`kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS`].
+    pub preference_ms: Option<u64>,
+    /// Whether HIPAA applies to its data.
+    pub has_hipaa: bool,
+}
+
+impl StalenessTerms {
+    /// For a namespace whose rules this node does not know yet. Taken for
+    /// one without a tag, a tagged one would be read too old.
+    pub const UNKNOWN: Self = Self {
+        preference_ms: None,
+        has_hipaa: true,
+    };
+}
+
+/// I-CS2: how old a confirmation may be when a read is answered.
+fn read_bound_ms(terms: StalenessTerms) -> u64 {
+    let pref = terms
+        .preference_ms
         .unwrap_or(kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS);
-    let has_hipaa = ns.is_some_and(|n| {
-        n.compliance_tags
-            .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa)
-    });
     // The log is pruned past a node that has been gone for long on the
     // promise that no confirmation is used longer than this (GH #540).
     let max = kiseki_log::member_watch::READ_CONFIRMATION_MAX.as_millis();
-    kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, has_hipaa)
+    kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, terms.has_hipaa)
         .min(u64::try_from(max).unwrap_or(u64::MAX))
 }
 
@@ -2393,27 +2472,37 @@ impl InMemoryGateway {
     async fn await_object_read_floor(
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<bool, GatewayError> {
-        let Some(log) = self.compositions.log() else {
-            return Ok(true);
-        };
+    ) -> Result<ReadFloor, GatewayError> {
         let budget = gateway_read_retry_budget();
-        let deadline = std::time::Instant::now() + budget;
-        // The kernel must accept at the instant the read is *answered*, not
-        // when it is checked. After this check the read can still spend the
-        // rest of this floor's budget (later refreshes) and `read`'s own
-        // composition retry budget, so judge freshness at the latest answer
-        // instant. The kernel is monotone in `now`.
-        let margin = u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
+        let began = std::time::Instant::now();
+        let met = |confirmed| ReadFloor {
+            confirmed,
+            until: (std::time::Instant::now() + budget).min(began + budget * 2),
+        };
+        let Some(log) = self.compositions.log() else {
+            return Ok(met(true));
+        };
+        // The kernel must accept at the instant the store is looked at for the
+        // answer, not when the confirmation is checked. The read can spend
+        // this floor's budget and then one more (`ReadFloor::until`), so
+        // freshness is judged at the end of both. The kernel is monotone in
+        // `now`. Counted from the start, a confirmation asked for since then
+        // serves every read that was waiting, also at the strictest bound.
+        let spend = u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
+        let answer_by = confirm_clock_ms().saturating_add(spend);
+        let deadline = began + budget;
 
         let control = self
             .control_read
             .read()
             .lock_or_die("mem_gateway.control_read")
             .clone();
-        if let Some(control) = control {
-            let bound = read_bound_ms(self.compositions.namespace(namespace_id).as_ref());
-            self.confirm_control(control.as_ref(), bound, margin, deadline)
+        let mut asked_for = u64::MAX;
+        if let Some(control) = &control {
+            let known = self.compositions.namespace(namespace_id);
+            let terms = Self::staleness_terms(Some(control), known.as_ref()).await;
+            asked_for = read_bound_ms(terms);
+            self.confirm_control(control.as_ref(), asked_for, answer_by, deadline)
                 .await?;
         }
         let ns = if let Some(ns) = self.compositions.namespace(namespace_id) {
@@ -2423,33 +2512,56 @@ impl InMemoryGateway {
             self.confirm_shard(
                 log.as_ref(),
                 bootstrap,
-                read_bound_ms(None),
-                margin,
+                read_bound_ms(Self::staleness_terms(control.as_ref(), None).await),
+                answer_by,
                 deadline,
             )
             .await?;
             match self.compositions.namespace(namespace_id) {
                 Some(ns) => ns,
                 // Confirmed absent on every source within the bound.
-                None => return Ok(false),
+                None => return Ok(met(false)),
             }
         };
-        let bound = read_bound_ms(Some(&ns));
-        for shard_id in self.namespace_read_shards(&ns) {
-            self.confirm_shard(log.as_ref(), shard_id, bound, margin, deadline)
+        // Asked again: the confirmation may have brought a stricter rule, and
+        // a namespace unknown until now has its own.
+        let bound = read_bound_ms(Self::staleness_terms(control.as_ref(), Some(&ns)).await);
+        if let Some(control) = control.as_ref().filter(|_| bound < asked_for) {
+            self.confirm_control(control.as_ref(), bound, answer_by, deadline)
                 .await?;
         }
-        Ok(true)
+        for shard_id in self.namespace_read_shards(&ns) {
+            self.confirm_shard(log.as_ref(), shard_id, bound, answer_by, deadline)
+                .await?;
+        }
+        Ok(met(true))
+    }
+
+    /// I-K9: the terms for reads of `ns`. The control plane has them; a
+    /// gateway without one has what its namespace was registered with.
+    async fn staleness_terms(
+        control: Option<&Arc<dyn ControlReadIndex>>,
+        ns: Option<&kiseki_composition::namespace::Namespace>,
+    ) -> StalenessTerms {
+        let (Some(ns), Some(control)) = (ns, control) else {
+            return ns.map_or(StalenessTerms::UNKNOWN, |ns| StalenessTerms {
+                preference_ms: ns.read_staleness_pref_ms,
+                has_hipaa: ns
+                    .compliance_tags
+                    .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa),
+            });
+        };
+        control.staleness_terms(ns.id, ns.tenant_id).await
     }
 
     /// Whether `confirm`'s time is within `bound_ms` at the latest answer
-    /// instant (now plus `margin_ms`): the verified kernel decides.
-    fn confirmation_fresh(confirm: &ShardReadConfirm, bound_ms: u64, margin_ms: u64) -> bool {
+    /// instant, `answer_by_ms`: the verified kernel decides.
+    fn confirmation_fresh(confirm: &ShardReadConfirm, bound_ms: u64, answer_by_ms: u64) -> bool {
         kiseki_view::view_pin_kernel::is_within_staleness_bound(
             confirm
                 .confirmed_at_ms
                 .load(std::sync::atomic::Ordering::Acquire),
-            confirm_clock_ms().saturating_add(margin_ms),
+            answer_by_ms,
             bound_ms,
         )
     }
@@ -2461,15 +2573,15 @@ impl InMemoryGateway {
         log: &(dyn kiseki_log::traits::LogOps + Send + Sync),
         shard_id: kiseki_common::ids::ShardId,
         bound_ms: u64,
-        margin_ms: u64,
+        answer_by_ms: u64,
         deadline: std::time::Instant,
     ) -> Result<(), GatewayError> {
         let confirm = self.read_confirm_of(shard_id);
-        if Self::confirmation_fresh(&confirm, bound_ms, margin_ms) {
+        if Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms) {
             return Ok(());
         }
-        let _one_refresh = confirm.refresh.lock().await;
-        if Self::confirmation_fresh(&confirm, bound_ms, margin_ms) {
+        let _one_refresh = refresh_turn(&confirm, deadline).await?;
+        if Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms) {
             return Ok(());
         }
         let asked_at = confirm_clock_ms();
@@ -2490,15 +2602,15 @@ impl InMemoryGateway {
         &self,
         control: &dyn ControlReadIndex,
         bound_ms: u64,
-        margin_ms: u64,
+        answer_by_ms: u64,
         deadline: std::time::Instant,
     ) -> Result<(), GatewayError> {
         let confirm = &self.control_confirm;
-        if Self::confirmation_fresh(confirm, bound_ms, margin_ms) {
+        if Self::confirmation_fresh(confirm, bound_ms, answer_by_ms) {
             return Ok(());
         }
-        let _one_refresh = confirm.refresh.lock().await;
-        if Self::confirmation_fresh(confirm, bound_ms, margin_ms) {
+        let _one_refresh = refresh_turn(confirm, deadline).await?;
+        if Self::confirmation_fresh(confirm, bound_ms, answer_by_ms) {
             return Ok(());
         }
         self.refresh_control(control, deadline).await
@@ -2514,14 +2626,7 @@ impl InMemoryGateway {
         use std::sync::atomic::Ordering::SeqCst;
         let confirm = &self.control_confirm;
         let ticket = confirm.asked.fetch_add(1, SeqCst) + 1;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let _one_refresh = tokio::time::timeout(remaining, confirm.refresh.lock())
-            .await
-            .map_err(|_| {
-                GatewayError::ServiceUnavailable(
-                    "I-V5: the control plane was not confirmed within the read budget".into(),
-                )
-            })?;
+        let _one_refresh = refresh_turn(confirm, deadline).await?;
         if confirm.served.load(SeqCst) >= ticket {
             return Ok(());
         }
@@ -2639,9 +2744,13 @@ impl InMemoryGateway {
     async fn await_delete_floor(
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<ReadFloor, GatewayError> {
         let barrier = self.await_floor_of_now(namespace_id).await?;
-        Ok(self.await_object_read_floor(namespace_id).await? && barrier)
+        let floor = self.await_object_read_floor(namespace_id).await?;
+        Ok(ReadFloor {
+            confirmed: floor.confirmed && barrier,
+            ..floor
+        })
     }
 
     /// The shard leaders' barrier (I-V3) on every shard the namespace has
@@ -2862,8 +2971,8 @@ impl InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         id: kiseki_common::ids::CompositionId,
     ) -> Result<Option<kiseki_composition::Composition>, GatewayError> {
-        let confirmed = self.await_object_read_floor(namespace_id).await?;
-        self.await_incorporated(&[id]).await?;
+        let ReadFloor { confirmed, until } = self.await_object_read_floor(namespace_id).await?;
+        self.await_incorporated(&[id], until).await?;
         let row = match self.compositions.get(id) {
             Ok(c) if same_tenant(c.tenant_id, tenant_id) && c.namespace_id == namespace_id => c,
             Ok(_) | Err(kiseki_composition::error::CompositionError::CompositionNotFound(_)) => {
@@ -2886,13 +2995,13 @@ impl InMemoryGateway {
     ) -> Result<Option<(kiseki_common::ids::CompositionId, bool)>, GatewayError> {
         // I-CS2 / clause (R): "absent" must come from a prefix within the
         // bound too, so the name lookup meets the object read floor.
-        let confirmed = self.await_object_read_floor(namespace_id).await?;
+        let (confirmed, key, until) = self.named_floor(tenant_id, namespace_id).await?;
         let comps = self.compositions.as_ref();
-        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+        let Some(key) = key else {
             return Ok(None);
         };
-        self.await_incorporated(&comps.pending_named(namespace_id, name, key.as_ref()))
-            .await?;
+        let pending = comps.pending_named(namespace_id, name, key.as_ref());
+        self.await_incorporated(&pending, until).await?;
         let named = || {
             comps
                 .lookup_by_name(namespace_id, name, key.as_ref())
@@ -2903,7 +3012,7 @@ impl InMemoryGateway {
         };
         let mut id = named()?;
         if let Some(found) = id.filter(|id| comps.awaits_delete(*id)) {
-            self.await_incorporated(&[found]).await?;
+            self.await_incorporated(&[found], until).await?;
             id = named()?;
         }
         if id.is_some() && !confirmed {
@@ -2944,12 +3053,12 @@ impl InMemoryGateway {
         prefix: Option<&str>,
     ) -> Result<Vec<(ListedFile, kiseki_composition::Composition)>, GatewayError> {
         // I-CS2: a listing reports absence too; it meets the object floor.
-        let confirmed = self.await_object_read_floor(namespace_id).await?;
+        let (confirmed, key, until) = self.named_floor(tenant_id, namespace_id).await?;
         let comps = self.compositions.as_ref();
-        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+        let Some(key) = key else {
             return Ok(Vec::new());
         };
-        self.await_incorporated(&comps.pending_in(namespace_id))
+        self.await_incorporated(&comps.pending_in(namespace_id), until)
             .await?;
         let names = comps
             .list_names(namespace_id, prefix, key.as_ref())
@@ -3317,18 +3426,32 @@ impl GatewayOps for InMemoryGateway {
         // (B9: dropped "entry" debug — phase histograms cover this.)
         // I-V3: a POSIX read first waits for the shard leader's barrier.
         // I-CS2: an object read first meets its staleness bound.
-        let confirmed = match req.surface {
-            crate::ops::ReadSurface::Posix => self.await_posix_read_floor(req.namespace_id).await?,
+        let one_budget = |confirmed| ReadFloor {
+            confirmed,
+            until: std::time::Instant::now() + gateway_read_retry_budget(),
+        };
+        let floor = match req.surface {
+            crate::ops::ReadSurface::Posix => {
+                one_budget(self.await_posix_read_floor(req.namespace_id).await?)
+            }
             crate::ops::ReadSurface::Object => {
+                // I-K9: the keys first, as in `named_floor`. What the read
+                // opens below finds them in the cache.
+                self.name_key(req.tenant_id, req.namespace_id).await?;
                 self.await_object_read_floor(req.namespace_id).await?
             }
             // The caller met `posix_read_floor`, which refuses a namespace
             // it could not confirm.
-            crate::ops::ReadSurface::PosixFloorMet => true,
+            crate::ops::ReadSurface::PosixFloorMet => one_budget(true),
         };
+        let ReadFloor {
+            confirmed,
+            until: deadline,
+        } = floor;
         let composition_lookup_started = std::time::Instant::now();
         if self.compositions.awaits_delete(req.composition_id) {
-            self.await_incorporated(&[req.composition_id]).await?;
+            self.await_incorporated(&[req.composition_id], deadline)
+                .await?;
             // Gone: nothing to wait for below.
             let row = self.compositions.get(req.composition_id);
             row.map_err(|e| composition_error(&e))?;
@@ -3354,7 +3477,6 @@ impl GatewayOps for InMemoryGateway {
         // Linux). Reading it on every gateway.read() was 9.78% of
         // CPU at 64 KiB GET on the perf flame.
         let comp_retry_budget = gateway_read_retry_budget();
-        let deadline = std::time::Instant::now() + comp_retry_budget;
         // Loop, cloning the composition out before releasing the lock,
         // so the parking_lot guard is never held across the
         // tokio::time::sleep().await. Composition is `Clone` (cheap —
@@ -3813,10 +3935,10 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<Vec<(kiseki_common::ids::CompositionId, u64)>, GatewayError> {
         // I-CS2: as `list_named`, a listing meets the object read floor.
-        let confirmed = self.await_object_read_floor(namespace_id).await?;
+        let ReadFloor { confirmed, until } = self.await_object_read_floor(namespace_id).await?;
         // Filter by tenant_id to prevent cross-tenant composition ID leak.
         let compositions = self.compositions.as_ref();
-        self.await_incorporated(&compositions.pending_in(namespace_id))
+        self.await_incorporated(&compositions.pending_in(namespace_id), until)
             .await?;
         let entries: Vec<(kiseki_common::ids::CompositionId, u64)> = compositions
             .list_by_namespace(namespace_id)
@@ -3989,8 +4111,8 @@ impl GatewayOps for InMemoryGateway {
         requested_ns: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
-        let confirmed = self.await_delete_floor(requested_ns).await?;
-        self.await_incorporated(&[composition_id]).await?;
+        let ReadFloor { confirmed, until } = self.await_delete_floor(requested_ns).await?;
+        self.await_incorporated(&[composition_id], until).await?;
         let row = self.compositions.get(composition_id);
         if row.is_ok_and(|r| !r.node.is_file()) {
             return Err(composition_missing(composition_id));
@@ -4053,7 +4175,7 @@ impl GatewayOps for InMemoryGateway {
     ) -> Result<Option<String>, GatewayError> {
         if surface == crate::ops::ReadSurface::Posix {
             self.posix_read_floor(namespace_id).await?;
-        } else if !self.await_object_read_floor(namespace_id).await? {
+        } else if !self.await_object_read_floor(namespace_id).await?.confirmed {
             return Err(unconfirmed_namespace(namespace_id));
         }
         // Before the name is opened, which fails for another tenant's.
@@ -4098,7 +4220,7 @@ impl GatewayOps for InMemoryGateway {
     ) -> Result<bool, GatewayError> {
         // The floor comes first: the name may be bound to a newer object
         // that this node has not applied yet.
-        let confirmed = self.await_delete_floor(namespace_id).await?;
+        let confirmed = self.await_delete_floor(namespace_id).await?.confirmed;
         let Some(comp_id) = self
             .lookup_object_by_name(tenant_id, namespace_id, name)
             .await?
@@ -4121,8 +4243,8 @@ impl GatewayOps for InMemoryGateway {
         if surface == ReadSurface::Posix {
             self.posix_read_floor(namespace_id).await?;
         }
-        let confirmed = self.await_object_read_floor(namespace_id).await?;
-        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+        let (confirmed, key, until) = self.named_floor(tenant_id, namespace_id).await?;
+        let Some(key) = key else {
             return Ok(None);
         };
         let find = || self.find_file(namespace_id, which, key.as_ref());
@@ -4137,12 +4259,12 @@ impl GatewayOps for InMemoryGateway {
             let comps = self.compositions.as_ref();
             let writes = comps.pending_named(namespace_id, name, key.as_ref());
             if !writes.is_empty() {
-                self.await_incorporated(&writes).await?;
+                self.await_incorporated(&writes, until).await?;
                 found = find()?;
             }
             let object = found.as_ref().map(|f| f.object.id);
             if let Some(object) = object.filter(|id| comps.awaits_delete(*id)) {
-                self.await_incorporated(&[object]).await?;
+                self.await_incorporated(&[object], until).await?;
                 found = find()?;
             }
         }
@@ -4183,7 +4305,7 @@ impl GatewayOps for InMemoryGateway {
         let ns = change.namespace_id;
         // As a delete: a write acknowledged before this must be in the log
         // before it, or that write takes the new name back.
-        let confirmed = self.await_delete_floor(ns).await?;
+        let confirmed = self.await_delete_floor(ns).await?.confirmed;
         if self.outcome(change.id) == Some(true) {
             return Ok(());
         }
@@ -5571,23 +5693,43 @@ mod read_bound_tests {
 
     /// GH #540: the log's leader prunes past a node that has been gone for
     /// long, and counts on this limit.
+    /// A read waits for its turn to refresh no longer than its budget: later,
+    /// it would be answered after the instant its freshness is judged at.
+    #[tokio::test]
+    async fn waiting_for_a_turn_to_refresh_is_part_of_the_budget() {
+        let confirm = ShardReadConfirm::default();
+        let _held = confirm.refresh.lock().await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        let turn = refresh_turn(&confirm, deadline);
+        let turn = tokio::time::timeout(std::time::Duration::from_secs(1), turn).await;
+        assert!(turn.expect("within the budget").is_err());
+    }
+
     #[test]
     fn no_preference_makes_a_confirmation_last_longer_than_the_log_allows() {
-        let ns = |pref| kiseki_composition::namespace::Namespace {
-            id: kiseki_common::ids::NamespaceId(uuid::Uuid::nil()),
-            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::nil()),
-            shard_id: kiseki_common::ids::ShardId(uuid::Uuid::nil()),
-            read_only: false,
-            versioning_enabled: false,
-            compliance_tags: vec![kiseki_composition::namespace::ComplianceTag::Hipaa],
-            tier_policy: Vec::new(),
-            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-            read_staleness_pref_ms: pref,
+        let bound = |preference_ms| {
+            read_bound_ms(StalenessTerms {
+                preference_ms,
+                has_hipaa: false,
+            })
         };
-        assert_eq!(read_bound_ms(None), 5_000);
-        assert_eq!(read_bound_ms(Some(&ns(Some(1)))), 2_000);
-        assert_eq!(read_bound_ms(Some(&ns(Some(9_000)))), 9_000);
-        assert_eq!(read_bound_ms(Some(&ns(Some(3_600_000)))), 10_000);
+        assert_eq!(bound(None), 5_000);
+        assert_eq!(bound(Some(9_000)), 9_000);
+        assert_eq!(bound(Some(3_600_000)), 10_000);
+    }
+
+    /// I-K9: a preference cannot loosen what a tag requires.
+    #[test]
+    fn hipaa_bounds_every_preference() {
+        let bound = |preference_ms| {
+            read_bound_ms(StalenessTerms {
+                preference_ms,
+                has_hipaa: true,
+            })
+        };
+        assert_eq!(bound(None), 2_000);
+        assert_eq!(bound(Some(9_000)), 2_000);
+        assert_eq!(bound(Some(2_000)), 2_000);
     }
 
     #[test]
@@ -5596,7 +5738,8 @@ mod read_bound_tests {
         assert_eq!(ms(None), 1000);
         assert_eq!(ms(Some("50")), 50);
         assert_eq!(ms(Some("soon")), 1000);
-        assert_eq!(ms(Some("30000")), 5000);
+        assert_eq!(ms(Some("30000")), 1000);
+        assert_eq!(MIN_READ_STALENESS_MS, 2000);
     }
 }
 

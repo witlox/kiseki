@@ -158,6 +158,23 @@ pub struct ControlSnapshot {
     /// `2026-12-21-bootstrap-shard-belongs-to-no-namespace-map.md`).
     #[serde(default)]
     pub unmapped_shards: std::collections::BTreeMap<uuid::Uuid, ShardSnapshot>,
+    /// I-K9, I-CS2: what bounds the age of a read.
+    #[serde(default)]
+    pub staleness: StalenessRules,
+}
+
+/// What bounds the age of a read beside a namespace's own tags, which are in
+/// its [`NamespaceFidelity`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StalenessRules {
+    /// The compliance tags of organisations, by id (I-K9).
+    pub tenant_tags: std::collections::BTreeMap<
+        uuid::Uuid,
+        std::collections::BTreeSet<kiseki_composition::namespace::ComplianceTag>,
+    >,
+    /// The preferences of namespaces, by id, in milliseconds (I-CS2). A map
+    /// of its own, because the bootstrap namespace has no shard map.
+    pub preferences_ms: std::collections::BTreeMap<uuid::Uuid, u64>,
 }
 
 /// Whether namespace-mapped shards may be split. Off until the gateway's
@@ -182,7 +199,8 @@ pub fn bootstrap_namespace() -> NamespaceId {
 }
 
 /// The id that `named` is, or that S3 derives from it as a bucket's name.
-fn namespace_uuid(named: &str) -> uuid::Uuid {
+#[must_use]
+pub fn namespace_uuid(named: &str) -> uuid::Uuid {
     uuid::Uuid::parse_str(named)
         .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, named.as_bytes()))
 }
@@ -243,6 +261,7 @@ pub(crate) struct StateMachineInner {
     pub(crate) access_requests: kiseki_control::iam::AccessRequests,
     pub(crate) cluster_profile: Option<String>,
     pub(crate) unmapped_shards: std::collections::BTreeMap<uuid::Uuid, ShardSnapshot>,
+    pub(crate) staleness: StalenessRules,
     /// Whether apply splits namespace-mapped shards. `false` until the
     /// gateway learns of splits (D41 slice B); a code switch, never
     /// replicated, so every replica of one build decides alike. Tests of the
@@ -263,6 +282,7 @@ impl StateMachineInner {
             access_requests: kiseki_control::iam::AccessRequests::default(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
+            staleness: StalenessRules::default(),
             mapped_splits: MAPPED_SPLITS_WIRED,
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
@@ -280,6 +300,7 @@ impl StateMachineInner {
             access_requests: self.access_requests.clone(),
             cluster_profile: self.cluster_profile.clone(),
             unmapped_shards: self.unmapped_shards.clone(),
+            staleness: self.staleness.clone(),
         }
     }
 
@@ -660,6 +681,22 @@ impl StateMachineInner {
                 }
                 ControlResponse::Applied
             }
+            ControlCommand::RecordTenantTags { tenant_id, tags } => {
+                let kept = self.staleness.tenant_tags.entry(tenant_id.0).or_default();
+                kept.extend(tags.iter().cloned());
+                ControlResponse::Applied
+            }
+            ControlCommand::SetReadStaleness {
+                namespace_id,
+                max_age_ms,
+            } => {
+                let ns = namespace_uuid(namespace_id);
+                match max_age_ms {
+                    Some(ms) => self.staleness.preferences_ms.insert(ns, *ms),
+                    None => self.staleness.preferences_ms.remove(&ns),
+                };
+                ControlResponse::Applied
+            }
             ControlCommand::SetWorkloadParams { params, at_ms } => {
                 // I-DI9 also fires for workload-param changes:
                 // tweaking `avg_file_bytes` or `growth_headroom` can
@@ -939,7 +976,32 @@ impl ControlStateMachine {
             | ControlCommand::ReleaseRetentionHold { .. }
             | ControlCommand::RecordAccessRequest { .. }
             | ControlCommand::AnswerAccessRequest { .. }
-            | ControlCommand::SetClusterProfile { .. } => {}
+            | ControlCommand::SetClusterProfile { .. }
+            | ControlCommand::RecordTenantTags { .. }
+            | ControlCommand::SetReadStaleness { .. } => {}
+        }
+    }
+
+    /// I-K9: what bounds the age of a read of `namespace`, which is
+    /// `tenant`'s: its preference, and whether HIPAA applies to it, by its own
+    /// tag or by its organisation's. One this node has not heard of is held to
+    /// the strictest: its creation, with its tags, may be on its way.
+    pub async fn staleness_terms(
+        &self,
+        namespace: NamespaceId,
+        tenant: OrgId,
+    ) -> kiseki_gateway::mem_gateway::StalenessTerms {
+        use kiseki_composition::namespace::ComplianceTag::Hipaa;
+        let inner = self.inner.lock().await;
+        let own = inner.namespaces.get(&namespace.0.to_string());
+        if own.is_none() && namespace != bootstrap_namespace() {
+            return kiseki_gateway::mem_gateway::StalenessTerms::UNKNOWN;
+        }
+        let org = inner.staleness.tenant_tags.get(&tenant.0);
+        kiseki_gateway::mem_gateway::StalenessTerms {
+            preference_ms: inner.staleness.preferences_ms.get(&namespace.0).copied(),
+            has_hipaa: own.is_some_and(|n| n.fidelity.compliance_tags.contains(&Hipaa))
+                || org.is_some_and(|tags| tags.contains(&Hipaa)),
         }
     }
 
@@ -1199,6 +1261,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.evicted_nodes = snap.evicted_nodes;
             inner.retention_holds = snap.retention_holds;
             inner.access_requests = snap.access_requests;
+            inner.staleness = snap.staleness;
             inner.cluster_profile = snap.cluster_profile;
             inner.unmapped_shards = snap.unmapped_shards;
             if let Some(fence) = self.reclaim_fence.as_ref() {
@@ -1789,6 +1852,7 @@ pub(super) mod tests {
             access_requests: kiseki_control::iam::AccessRequests::default(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
+            staleness: StalenessRules::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2045,6 +2109,7 @@ pub(super) mod tests {
             access_requests: kiseki_control::iam::AccessRequests::default(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
+            staleness: StalenessRules::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2330,6 +2395,84 @@ mod split_rule_tests {
         }
     }
 
+    /// HIPAA for organisation 7, and 3 s for the bootstrap namespace.
+    fn staleness_commands() -> [ControlCommand; 2] {
+        [
+            ControlCommand::RecordTenantTags {
+                tenant_id: OrgId(uuid::Uuid::from_u128(7)),
+                tags: vec![kiseki_composition::namespace::ComplianceTag::Hipaa],
+            },
+            ControlCommand::SetReadStaleness {
+                namespace_id: "default".into(),
+                max_age_ms: Some(3000),
+            },
+        ]
+    }
+
+    /// I-K9: a namespace is bound by its own tags and by its organisation's.
+    /// Nothing takes a tag away; a preference can return to the default.
+    #[tokio::test]
+    async fn staleness_terms_are_the_namespaces_and_its_organisations() {
+        use kiseki_composition::namespace::ComplianceTag::{Gdpr, Hipaa};
+        let sm = &ControlStateMachine::new();
+        let ns = |n| NamespaceId(uuid::Uuid::from_u128(n));
+        let org = |n| OrgId(uuid::Uuid::from_u128(n));
+        let mut commands = vec![
+            ControlCommand::RecordTenantTags {
+                tenant_id: org(7),
+                tags: vec![Gdpr],
+            },
+            ControlCommand::SetReadStaleness {
+                namespace_id: ns(1).0.to_string(),
+                max_age_ms: Some(2500),
+            },
+        ];
+        for (n, compliance_tags) in [(1, vec![Hipaa]), (2, vec![])] {
+            commands.push(ControlCommand::CreateNamespace {
+                namespace_id: ns(n).0.to_string(),
+                tenant_id: org(7),
+                shards: Vec::new(),
+                fidelity: NamespaceFidelity {
+                    compliance_tags,
+                    ..NamespaceFidelity::default()
+                },
+            });
+        }
+        let apply = |commands: Vec<ControlCommand>| async move {
+            let mut inner = sm.inner.lock().await;
+            for cmd in &commands {
+                inner.apply_outcome(cmd);
+            }
+        };
+        let terms = |n, o| async move {
+            let t = sm.staleness_terms(ns(n), org(o)).await;
+            (t.preference_ms, t.has_hipaa)
+        };
+        apply(commands).await;
+        assert_eq!(terms(1, 7).await, (Some(2500), true), "its own tag");
+        assert_eq!(terms(2, 7).await, (None, false), "GDPR sets no bound");
+
+        apply(vec![
+            ControlCommand::RecordTenantTags {
+                tenant_id: org(7),
+                tags: vec![Hipaa],
+            },
+            ControlCommand::RecordTenantTags {
+                tenant_id: org(7),
+                tags: vec![],
+            },
+            ControlCommand::SetReadStaleness {
+                namespace_id: ns(1).0.to_string(),
+                max_age_ms: None,
+            },
+        ])
+        .await;
+        assert_eq!(terms(1, 7).await, (None, true));
+        assert_eq!(terms(2, 7).await, (None, true), "its organisation's");
+        assert_eq!(terms(2, 8).await, (None, false), "another's do not bind");
+        assert_eq!(terms(3, 8).await, (None, true), "not heard of yet");
+    }
+
     /// Review M1–M3: the registry rides every snapshot path. A follower that
     /// catches up by snapshot must accept the child split the leader
     /// accepts, or the replicas diverge.
@@ -2351,6 +2494,9 @@ mod split_rule_tests {
                 1,
             );
             inner.access_requests.record(request).unwrap();
+            for cmd in staleness_commands() {
+                inner.apply_outcome(&cmd);
+            }
             inner.last_applied_log = Some({
                 use openraft::vote::RaftLeaderId;
                 LogIdOf::<C>::new(
@@ -2371,6 +2517,10 @@ mod split_rule_tests {
                 .install_snapshot(&snap.meta, snap.snapshot)
                 .await
                 .unwrap();
+            let terms = follower
+                .staleness_terms(bootstrap_namespace(), OrgId(uuid::Uuid::from_u128(7)))
+                .await;
+            assert_eq!((terms.preference_ms, terms.has_hipaa), (Some(3000), true));
             let mut inner = follower.inner.lock().await;
             assert_eq!(inner.unmapped_shards.len(), 2);
             assert!(inner.access_requests.get("r1").is_some(), "I-T4");

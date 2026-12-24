@@ -245,6 +245,11 @@ pub struct WriteResponse {
 // was superseded — re-issuing the op can't work for multipart-complete
 // (the upload's part-state is local to the origin node).
 
+/// The strictest staleness bound a read can have (I-K9): HIPAA's.
+#[cfg(any(feature = "s3", feature = "native"))]
+pub(crate) const STRICTEST_READ_BOUND: std::time::Duration =
+    std::time::Duration::from_millis(crate::mem_gateway::MIN_READ_STALENESS_MS);
+
 /// How often a lookup by name looks again when the object it found is gone.
 pub(crate) const FIND_TRIES: usize = 8;
 
@@ -254,6 +259,10 @@ pub(crate) const FIND_TRIES: usize = 8;
 /// version of the file was applied in between, the object found first is gone
 /// although the file was there all the time, so the name is asked again
 /// (clause (R)).
+///
+/// Each of the two looks is within its bound, but the first is older by what
+/// the second takes. When that is long, the name is looked up again: it may
+/// have been renamed (I-K9).
 #[cfg(any(feature = "s3", feature = "native"))]
 pub(crate) async fn read_named<T, L, R>(
     lookup: impl Fn() -> L,
@@ -265,12 +274,18 @@ where
 {
     let mut gone = None;
     for _ in 0..FIND_TRIES {
+        let began = std::time::Instant::now();
         let Some(id) = lookup().await? else {
             return Ok(None);
         };
         match read(id).await {
             Err(GatewayError::NotFound(_)) if gone != Some(id) => gone = Some(id),
-            answer => return answer.map(|answer| Some((id, answer))),
+            answer => {
+                let answer = answer?;
+                if began.elapsed() < STRICTEST_READ_BOUND || lookup().await? == Some(id) {
+                    return Ok(Some((id, answer)));
+                }
+            }
         }
     }
     Err(GatewayError::ServiceUnavailable(
@@ -866,6 +881,31 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// I-K9: an object read that took longer than the strictest bound was
+    /// found under a name looked up before that. The name may have moved.
+    #[cfg(any(feature = "s3", feature = "native"))]
+    #[tokio::test]
+    async fn a_slow_read_by_name_looks_the_name_up_again() {
+        let id = CompositionId(uuid::Uuid::from_u128(1));
+        for (slow, looks, found) in [(false, 1, Some(id)), (true, 2, None)] {
+            let looked = std::cell::Cell::new(0);
+            let lookup = || {
+                looked.set(looked.get() + 1);
+                let leads_to = (looked.get() == 1).then_some(id);
+                async move { Ok(leads_to) }
+            };
+            let read = |_| async move {
+                if slow {
+                    tokio::time::sleep(STRICTEST_READ_BOUND).await;
+                }
+                Ok(())
+            };
+            let answer = read_named(lookup, read).await.unwrap();
+            assert_eq!(answer.map(|(id, ())| id), found);
+            assert!(looked.get() >= looks);
+        }
+    }
 
     /// ADR-047: only object surfaces (S3, native) may decouple the ack;
     /// POSIX surfaces (NFS, FUSE) must always await the synchronous commit.

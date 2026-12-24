@@ -539,6 +539,24 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the follower's hydrator is resumed
     Then within 15 seconds an S3 GET of it on the paused follower returns its body
 
+  # I-K9 falsifier: a compliance tag bounds how old a read may be, and no
+  # preference loosens it. Two buckets prefer 10 s; one is tagged HIPAA
+  # (2 s). Both have a write in the log for longer than 2 s that a held
+  # follower does not have. The untagged one may still answer "no such
+  # object", and does: that shows the tag makes the difference. Mutant:
+  # verification/mutants/I-K9.patch (the tag is not asked for).
+  @integration @multi-node @cross-node @lemma:I-K9
+  Scenario: A HIPAA tag bounds the age of a read whatever the namespace prefers (I-K9)
+    Given a 3-node kiseki cluster
+    And two buckets that prefer reads up to 10 seconds old, one of them tagged HIPAA
+    And an object of each bucket has just been read on every node
+    And one follower's hydrator is paused
+    When a client S3 PUTs a new object into each bucket and 2.5 seconds pass
+    Then the paused follower answers 404 for the new object of the untagged bucket
+    And the paused follower answers 503 for the new object of the HIPAA bucket
+    When the follower's hydrator is resumed
+    Then within 15 seconds the paused follower answers 200 for the new object of the HIPAA bucket
+
   # I-V5 falsifier: a write's answer carries a token, and a read that
   # presents it is answered from a store that holds the write, or not at all.
   # The read comes at once, inside the 5 s bound of I-CS2, so without the

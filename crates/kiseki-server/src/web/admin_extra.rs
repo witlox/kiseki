@@ -35,6 +35,7 @@ use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::Router;
 
+use crate::cluster_control::state_machine::namespace_uuid;
 use kiseki_audit::store::AuditOps;
 use kiseki_audit::AuditQuery;
 use kiseki_control::tenant::TenantStore;
@@ -72,6 +73,10 @@ pub fn admin_extra_routes() -> Router<UiState> {
         .route(
             "/admin/topology/namespaces/{namespace_id}/tier-policy",
             post(api_set_namespace_tier_policy),
+        )
+        .route(
+            "/admin/topology/namespaces/{namespace_id}/read-staleness",
+            post(api_set_namespace_read_staleness),
         )
         .route("/admin/topology/forwarding", get(api_topology_forwarding))
         .route(
@@ -448,7 +453,19 @@ async fn api_create_sharded_namespace(
         serde_json::Value::Object(serde_json::Map::new())
     } else {
         match serde_json::from_str(&body) {
-            Ok(v) => v,
+            Ok(v) => match unknown_field(&v) {
+                None => v,
+                // Ignored, a misspelled `compliance_tags` would leave the
+                // caller believing that the tag applies (I-K9).
+                Some(field) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({
+                            "error": format!("unknown field {field}")
+                        })),
+                    )
+                }
+            },
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -464,10 +481,6 @@ async fn api_create_sharded_namespace(
         .get("namespace_id")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    // The control plane keeps it as a string, and every gateway asks for it
-    // in this form. In another it would have no shard map for them.
-    let namespace_id = uuid::Uuid::parse_str(namespace_id)
-        .map_or_else(|_| namespace_id.to_owned(), |id| id.to_string());
     if namespace_id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -476,6 +489,10 @@ async fn api_create_sharded_namespace(
             })),
         );
     }
+    // The control plane keeps it as a string, and every gateway asks for it
+    // in this form, a bucket's name as the id S3 derives from it. In another,
+    // its shard map and its tags would bind nothing.
+    let namespace_id = namespace_uuid(namespace_id).to_string();
     let tenant_id_str = parsed
         .get("tenant_id")
         .and_then(|v| v.as_str())
@@ -537,6 +554,11 @@ async fn api_create_sharded_namespace(
         )
         .unwrap_or_default();
 
+    let compliance_tags = match parsed_tags(&parsed) {
+        Ok(tags) => tags,
+        Err(refused) => return refused,
+    };
+
     // Idempotent re-invocation: if the namespace already exists, echo
     // the current shard count back with 409 so the caller can no-op
     // without parsing an error string.
@@ -545,7 +567,7 @@ async fn api_create_sharded_namespace(
         return (
             StatusCode::CONFLICT,
             axum::Json(serde_json::json!({
-                "error": "namespace already exists",
+                "error": "namespace already exists; nothing was changed, its tags and policy stay",
                 "namespace_id": namespace_id,
                 "existing_shard_count": n,
             })),
@@ -614,7 +636,7 @@ async fn api_create_sharded_namespace(
     let fidelity = crate::cluster_control::NamespaceFidelity {
         read_only: false,
         versioning_enabled: false,
-        compliance_tags: Vec::new(),
+        compliance_tags,
         tier_policy,
         size_band_pools,
     };
@@ -635,6 +657,7 @@ async fn api_create_sharded_namespace(
         tenant: tenant_id,
         shards: shards.len(),
         via: "admin topology route",
+        tags: tags_in_words(&fidelity.compliance_tags),
     };
     let submitted =
         crate::control_audit::topology_change_audited(recorder, leads, ADMIN_ACTOR, action, {
@@ -1053,6 +1076,153 @@ async fn api_set_namespace_size_band_pools(
         })),
     )
 }
+
+/// A field of a namespace-create request that the route does not know.
+fn unknown_field(body: &serde_json::Value) -> Option<&String> {
+    const KNOWN: [&str; 6] = [
+        "namespace_id",
+        "tenant_id",
+        "shards",
+        "tier_policy",
+        "size_band_pools",
+        "compliance_tags",
+    ];
+    let mut fields = body.as_object()?.keys();
+    fields.find(|f| !KNOWN.contains(&f.as_str()))
+}
+
+/// The `compliance_tags` of a create request (I-K9): `hipaa`, `gdpr`,
+/// `revfadp`. Any other is refused: ignored, it would leave the caller
+/// believing that it applies.
+fn parsed_tags(
+    body: &serde_json::Value,
+) -> Result<Vec<kiseki_composition::namespace::ComplianceTag>, AdminReply> {
+    use kiseki_composition::namespace::ComplianceTag as Tag;
+    let refuse = |why: String| {
+        Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": why })),
+        ))
+    };
+    let tags = match body.get("compliance_tags") {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::Array(tags)) => tags,
+        Some(_) => return refuse("compliance_tags must be an array of names".to_owned()),
+    };
+    let mut parsed = Vec::with_capacity(tags.len());
+    for tag in tags {
+        match tag.as_str().unwrap_or_default() {
+            "hipaa" => parsed.push(Tag::Hipaa),
+            "gdpr" => parsed.push(Tag::Gdpr),
+            "revfadp" => parsed.push(Tag::RevFadp),
+            _ => {
+                return refuse(format!(
+                    "compliance_tags: {tag} is not one of hipaa, gdpr, revfadp"
+                ))
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// The tags a namespace starts with, for its creation's audit record.
+fn tags_in_words(tags: &[kiseki_composition::namespace::ComplianceTag]) -> String {
+    if tags.is_empty() {
+        "no compliance tags".to_owned()
+    } else {
+        format!("compliance tags {tags:?}")
+    }
+}
+
+/// `POST /admin/topology/namespaces/{namespace_id}/read-staleness` (I-CS2)
+///
+/// Body: `{ "max_age_ms": N }`, or `null` for the default. Reads of the
+/// namespace's objects are then at most this old, or as old as its compliance
+/// tags allow if that is less (I-K9). Only the control-plane leader takes it
+/// (421 elsewhere). A read that began on the former preference is answered on
+/// it; every node follows the new one within the former bound.
+async fn api_set_namespace_read_staleness(
+    State(state): State<UiState>,
+    axum::extract::Path(namespace_id): axum::extract::Path<String>,
+    body: String,
+) -> AdminReply {
+    use axum::http::StatusCode;
+    let refuse =
+        |code: StatusCode, why: String| (code, axum::Json(serde_json::json!({"error": why})));
+    let (Some(control), Some(comps)) = (
+        state.cluster_control_store.clone(),
+        state.compositions.as_ref(),
+    ) else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node has no control plane to keep the preference in".into(),
+        );
+    };
+    let id = namespace_uuid(&namespace_id);
+    let asked = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("max_age_ms").cloned());
+    let max_age_ms = match asked {
+        Some(serde_json::Value::Null) => None,
+        Some(v) if v.as_u64().is_some_and(|ms| STALENESS_MS.contains(&ms)) => v.as_u64(),
+        _ => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "max_age_ms must be {} to {}, or null for the default",
+                    STALENESS_MS.start(),
+                    STALENESS_MS.end()
+                ),
+            )
+        }
+    };
+    let Some(ns) = comps.namespace(kiseki_common::ids::NamespaceId(id)) else {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            "namespace not registered on this node".into(),
+        );
+    };
+    if control.raft().current_leader().await != Some(state.node_info.node_id) {
+        return refuse(
+            StatusCode::MISDIRECTED_REQUEST,
+            crate::control_audit::NOT_LEADER.to_owned(),
+        );
+    }
+    let action = kiseki_control::control_audit::ControlAuditAction::SetNamespacePolicy {
+        namespace_id: id.to_string(),
+        tenant: ns.tenant_id,
+        change: max_age_ms.map_or_else(
+            || "read staleness default".to_owned(),
+            |ms| format!("read staleness {ms} ms"),
+        ),
+    };
+    let cmd = crate::cluster_control::ControlCommand::SetReadStaleness {
+        namespace_id: id.to_string(),
+        max_age_ms,
+    };
+    let set = admin_change_audited(&state, action, move || async move {
+        control
+            .submit(cmd)
+            .await
+            .map_err(|e| tonic::Status::unavailable(format!("not confirmed: {e}")))
+    })
+    .await;
+    match set {
+        Ok(_) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "namespace_id": id.to_string(),
+                "max_age_ms": max_age_ms,
+            })),
+        ),
+        Err(refused) => refused,
+    }
+}
+
+/// What a read-staleness preference may be. Below the first a read could
+/// miss it by its own duration; the log's pruning counts on the second.
+const STALENESS_MS: std::ops::RangeInclusive<u64> =
+    kiseki_gateway::mem_gateway::MIN_READ_STALENESS_MS..=10_000;
 
 /// ADR-045 §D3 + ADR-024 amendment cross-ref —
 /// `POST /admin/topology/namespaces/{namespace_id}/tier-policy`
@@ -2229,6 +2399,8 @@ async fn api_list_orgs(State(state): State<UiState>) -> impl IntoResponse {
 }
 
 #[derive(serde::Deserialize)]
+// Ignored, a tag would seem to apply (I-K9).
+#[serde(deny_unknown_fields)]
 struct CreateOrgBody {
     name: String,
 }
@@ -2288,6 +2460,8 @@ async fn api_create_org(
 /// parent org is missing, `409` on duplicate name, `503` when the
 /// tenant store is not wired on this node.
 #[derive(serde::Deserialize)]
+// Ignored, a tag would seem to apply (I-K9).
+#[serde(deny_unknown_fields)]
 struct CreateProjectBody {
     org_id: String,
     name: String,
@@ -2341,6 +2515,8 @@ async fn api_create_project(
 }
 
 #[derive(serde::Deserialize)]
+// Ignored, a tag would seem to apply (I-K9).
+#[serde(deny_unknown_fields)]
 struct CreateWorkloadBody {
     project_id: String,
     name: String,
@@ -2396,6 +2572,8 @@ async fn api_create_workload(
 }
 
 #[derive(serde::Deserialize)]
+// Ignored, a tag would seem to apply (I-K9).
+#[serde(deny_unknown_fields)]
 struct CreateNamespaceBody {
     workload_id: String,
     name: String,
@@ -4392,6 +4570,144 @@ mod tests {
             drain: None,
             auth: crate::web::auth::AuthConfig::default(),
         }
+    }
+
+    fn first_record(
+        audit: &kiseki_audit::store::AuditLog,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Option<String> {
+        let trail = audit.query(&kiseki_audit::store::AuditQuery {
+            tenant_id: Some(tenant),
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 9,
+            event_type: None,
+        });
+        trail.first().map(|e| e.description.clone().into_string())
+    }
+
+    /// A namespace created by name is the bucket of that name.
+    async fn created_by_name(
+        state: &UiState,
+        audit: &kiseki_audit::store::AuditLog,
+        tenant: kiseki_common::ids::OrgId,
+    ) {
+        let control = state.cluster_control_store.clone().unwrap();
+        let named = format!(
+            r#"{{"namespace_id":"patients","tenant_id":"{}","shards":1,"compliance_tags":["hipaa"]}}"#,
+            tenant.0
+        );
+        let made = api_create_sharded_namespace(State(state.clone()), named)
+            .await
+            .0;
+        assert_eq!(made, axum::http::StatusCode::CREATED);
+        let bucket = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"patients");
+        let first = first_record(audit, tenant);
+        let want = format!(
+            "CreateNamespace {bucket} (1 shards, via admin topology route, \
+             compliance tags [Hipaa]): requested"
+        );
+        assert_eq!(first, Some(want));
+        let kept = control.state().namespace(&bucket.to_string()).await;
+        assert_eq!(
+            kept.expect("kept as S3 asks for it")
+                .fidelity
+                .compliance_tags
+                .len(),
+            1
+        );
+    }
+
+    /// I-K9, I-CS2: a namespace's tags and its preference reach the control
+    /// plane, whence every gateway takes them; the preference is recorded
+    /// first (I-A7). What nothing would follow is refused.
+    #[tokio::test]
+    async fn a_namespaces_tags_and_preference_are_kept_in_the_control_plane() {
+        use axum::http::StatusCode;
+        use kiseki_common::ids::{NamespaceId, OrgId};
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let mut state = drain_state(Arc::clone(&audit) as AuditHandle).await;
+        let comps = Arc::new(kiseki_composition::composition::CompositionStore::new());
+        state.compositions = Some(Arc::clone(&comps));
+        let control = state.cluster_control_store.clone().unwrap();
+        while control.raft().current_leader().await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (id, tenant) = (uuid::Uuid::from_u128(0xc9), OrgId(uuid::Uuid::from_u128(7)));
+        let create = |tags: &'static str| {
+            let body = format!(
+                r#"{{"namespace_id":"{id:X}","tenant_id":"{}","shards":1,"compliance_tags":{tags}}}"#,
+                tenant.0
+            );
+            let state = state.clone();
+            async move { api_create_sharded_namespace(State(state), body).await.0 }
+        };
+        created_by_name(&state, &audit, tenant).await;
+        let ignored =
+            serde_json::from_str::<CreateOrgBody>(r#"{"name":"o","compliance_tags":["hipaa"]}"#);
+        assert!(ignored.is_err());
+        for bad in [r#""hipaa""#, r#"["hipaa","hippa"]"#, "[1]"] {
+            assert_eq!(create(bad).await, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let misspelled = r#"["hipaa"],"compliance":["hipaa"]"#;
+        assert_eq!(create(misspelled).await, StatusCode::BAD_REQUEST);
+        assert_eq!(create(r#"["hipaa"]"#).await, StatusCode::CREATED);
+        comps.add_namespace(kiseki_composition::namespace::Namespace {
+            id: NamespaceId(id),
+            tenant_id: tenant,
+            shard_id: kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: vec![],
+            tier_policy: Vec::new(),
+            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
+        });
+
+        let set = |state: &UiState, body: &str| {
+            let (state, body) = (state.clone(), body.to_owned());
+            async move {
+                api_set_namespace_read_staleness(
+                    State(state),
+                    axum::extract::Path(id.to_string()),
+                    body,
+                )
+                .await
+                .0
+            }
+        };
+        let terms = || async {
+            let t = control
+                .state()
+                .staleness_terms(NamespaceId(id), tenant)
+                .await;
+            (t.preference_ms, t.has_hipaa)
+        };
+        assert_eq!(terms().await, (None, true));
+        for bad in [
+            "",
+            "{}",
+            r#"{"max_age_ms":1999}"#,
+            r#"{"max_age_ms":10001}"#,
+            r#"{"max_age_ms":"2000"}"#,
+        ] {
+            assert_eq!(set(&state, bad).await, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        let mut unrecorded = state.clone();
+        unrecorded.audit = Some(Arc::new(RefusingAudit) as AuditHandle);
+        let three = r#"{"max_age_ms":3000}"#;
+        assert_eq!(
+            set(&unrecorded, three).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(terms().await, (None, true), "not recorded, not done");
+        assert_eq!(set(&state, three).await, StatusCode::OK);
+        assert_eq!(terms().await, (Some(3000), true));
+        assert_eq!(set(&state, r#"{"max_age_ms":null}"#).await, StatusCode::OK);
+        assert_eq!(terms().await, (None, true));
+        assert_eq!(
+            u128::from(*STALENESS_MS.end()),
+            kiseki_log::member_watch::READ_CONFIRMATION_MAX.as_millis()
+        );
     }
 
     async fn drain(state: &UiState) -> axum::http::StatusCode {

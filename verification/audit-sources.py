@@ -113,6 +113,7 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Named(policy)": 1,
         "Named(request_id)": 2,
         "Named(scope)": 1,
+        "Named(tags)": 1,
         "Principal(actor)": 1,
         "Reported(why)": 1,
         "Typed(&h.reason)": 1,

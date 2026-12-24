@@ -112,6 +112,17 @@ kiseki-admin shards                       # ADR-008 rev 2 per-shard leader map
 kiseki-admin forwarding                   # proxy + stale-leader counters
 ```
 
+### topology (compliance tags and read staleness)
+
+```
+kiseki-admin topology namespace-create <namespace> --tenant <uuid> [--shards 3] [--compliance hipaa]...
+kiseki-admin topology namespace-set-read-staleness <namespace> <ms>|default
+```
+
+A namespace given by name is the S3 bucket of that name. One given as a UUID is the namespace with that id, not the bucket named so. Tags (`hipaa`, `gdpr`, `revfadp`) can only be given at creation. A namespace may prefer
+how old an S3, object or native read may be: 2000 to 10000 ms, 5000 by default. A HIPAA tag on the namespace or its organization
+holds every read to 2000 ms, whatever the namespace prefers (I-K9). Send both commands to the leader of the control plane; another node refuses them.
+
 ### audit query
 
 ```

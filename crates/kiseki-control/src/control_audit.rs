@@ -59,6 +59,9 @@ pub enum ControlAuditAction {
         /// Who proposed it: the admin topology route, or a gateway's
         /// first touch of a new namespace.
         via: &'static str,
+        /// The compliance tags it starts with, in words. Nothing sets them
+        /// later.
+        tags: String,
     },
     /// `RequestAccess`: a cluster admin asks for a tenant's data (I-T4).
     RequestAccess {

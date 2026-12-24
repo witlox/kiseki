@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index b1e18c84..379684dd 100644
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -683,6 +683,7 @@ impl StateMachineInner {
+             }
+             ControlCommand::RecordTenantTags { tenant_id, tags } => {
+                 let kept = self.staleness.tenant_tags.entry(tenant_id.0).or_default();
++                kept.clear();
+                 kept.extend(tags.iter().cloned());
+                 ControlResponse::Applied
+             }

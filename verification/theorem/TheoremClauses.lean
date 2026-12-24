@@ -113,13 +113,13 @@ def floorOK (E : Exec) (t : Nat) (r : Read) (s : ShardId) (w : Nat) : Prop :=
           E.label t₀ = .ackSync s₀ d) →
         (E.sys t).map d.key = s → (E.sys t).covers s w d.idem
   | .object =>
-      (∀ i, i < ((E.sys (t - max r.pref r.compFloor)).shards s).log.length → i < w) ∧
+      (∀ i, i < ((E.sys (t - r.maxAge)).shards s).log.length → i < w) ∧
       (∀ p, r.presented = some p → ∀ t₀, t₀ < t → ∀ s₀ d, E.ack t₀ s₀ d →
         d.client = r.client → d.persp ≤ p → (E.sys t).map d.key = s →
         (E.sys t).covers s w d.idem)
 
 -- spec: POSIX / NFS / FUSE floor covers every write the reader's own client had acknowledged before the read began (I-V3), and every other client's write whose close or fsync completed before it
--- spec: S3 / object / native now − time(floor) ≤ max(view preference, compliance floor) (I-K9, I-CS2) and covers the client's perspective sequence if it presents one (ADR-014)
+-- spec: S3 / object / native now − time(floor) ≤ min(view preference, compliance floor) (I-K9, I-CS2) and covers the client's perspective sequence if it presents one (ADR-014)
 def R_read (E : Exec) : Prop :=
   ∀ t r, E.label t = .read r →
     match r.answer with

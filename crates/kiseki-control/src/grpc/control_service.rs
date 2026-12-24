@@ -30,6 +30,8 @@ pub struct ControlGrpc {
     access_requests: Arc<dyn iam::AccessRequestRegistry>,
     /// D28e: where holds are recorded durably. `None` refuses holds.
     hold_registry: Option<Arc<dyn crate::retention::RetentionHoldRegistry>>,
+    /// I-K9: where an organisation's tags bind every node. `None` refuses them.
+    tenant_tags: Option<Arc<dyn crate::tenant::TenantTagRegistry>>,
     /// I-A7: commits policy-change records. Without one, the audited
     /// actions refuse (ADR-057 §3).
     audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
@@ -57,6 +59,7 @@ impl ControlGrpc {
             maintenance: Arc::new(MaintenanceState::new()),
             access_requests: Arc::new(iam::LocalAccessRequests::default()),
             hold_registry: None,
+            tenant_tags: None,
             audit: None,
         }
     }
@@ -68,6 +71,13 @@ impl ControlGrpc {
         registry: Arc<dyn crate::retention::RetentionHoldRegistry>,
     ) -> Self {
         self.hold_registry = Some(registry);
+        self
+    }
+
+    /// I-K9: record organisations' tags in `registry` (the control-plane Raft).
+    #[must_use]
+    pub fn with_tenant_tags(mut self, registry: Arc<dyn crate::tenant::TenantTagRegistry>) -> Self {
+        self.tenant_tags = Some(registry);
         self
     }
 
@@ -258,16 +268,32 @@ fn to_status(e: &ControlError) -> Status {
     }
 }
 
-fn proto_tags(tags: &[i32]) -> Vec<ComplianceTag> {
+fn proto_tags(tags: &[i32]) -> Result<Vec<ComplianceTag>, Status> {
     tags.iter()
-        .filter_map(|&t| match t {
-            1 => Some(ComplianceTag::Hipaa),
-            2 => Some(ComplianceTag::Gdpr),
-            3 => Some(ComplianceTag::RevFadp),
-            4 => Some(ComplianceTag::SwissResidency),
-            _ => None,
+        .map(|&t| match t {
+            1 => Ok(ComplianceTag::Hipaa),
+            2 => Ok(ComplianceTag::Gdpr),
+            3 => Ok(ComplianceTag::RevFadp),
+            4 => Ok(ComplianceTag::SwissResidency),
+            // Dropped, it would leave the caller believing that it applies.
+            _ => Err(Status::invalid_argument(format!(
+                "unknown compliance tag {t}; nothing was created"
+            ))),
         })
         .collect()
+}
+
+/// The inverse of [`proto_tags`].
+fn tag_numbers(tags: &[ComplianceTag]) -> Vec<i32> {
+    let known = tags.iter().filter_map(|tag| match tag {
+        ComplianceTag::Hipaa => Some(1),
+        ComplianceTag::Gdpr => Some(2),
+        ComplianceTag::RevFadp => Some(3),
+        ComplianceTag::SwissResidency => Some(4),
+        // The API takes none of these.
+        ComplianceTag::Custom(_) => None,
+    });
+    known.collect()
 }
 
 fn proto_quota(q: Option<&pb::Quota>) -> Quota {
@@ -299,7 +325,7 @@ impl ControlService for ControlGrpc {
         let org = Organization {
             id: id.clone(),
             name: req.name,
-            compliance_tags: proto_tags(&req.compliance_tags),
+            compliance_tags: proto_tags(&req.compliance_tags)?,
             dedup_policy: DedupPolicy::CrossTenant,
             quota: proto_quota(req.quota.as_ref()),
             compression_enabled: false,
@@ -311,8 +337,20 @@ impl ControlService for ControlGrpc {
             policy: policy_text(&org.compliance_tags, &org.quota),
         };
         let tenants = Arc::clone(&self.tenants);
-        self.recorded("organization", actor, action, move || {
-            tenants.create_org(org)
+        let recorder = Arc::clone(self.require_audit("organization")?);
+        let registry = self.tenant_tags.clone();
+        audited(recorder, actor, action, move || async move {
+            // First, so that no organisation exists without its tags.
+            if !org.compliance_tags.is_empty() {
+                let (Some(registry), Some(id)) = (registry, org_id_of(&org.id)) else {
+                    return Err(Status::failed_precondition(
+                        "CreateOrganization: this node has no control plane to keep \
+                         compliance tags in; nothing was created",
+                    ));
+                };
+                registry.record_tags(id, &org.compliance_tags).await?;
+            }
+            tenants.create_org(org).map_err(|e| to_status(&e))
         })
         .await?;
         Ok(Response::new(pb::CreateOrganizationResponse {
@@ -333,6 +371,13 @@ impl ControlService for ControlGrpc {
         super::authz::require_admin_or_tenant(&request, org)?;
         let actor = control_actor(&request);
         let req = request.into_inner();
+        // No request names a project yet, so its tags would bind nothing.
+        if !req.compliance_tags.is_empty() {
+            return Err(Status::unimplemented(
+                "CreateProject: compliance tags of a project are not enforced yet; tag the \
+                 organisation or the namespace. Nothing was created",
+            ));
+        }
         let org_id = req
             .org_id
             .as_ref()
@@ -343,7 +388,7 @@ impl ControlService for ControlGrpc {
             id: id.clone(),
             org_id,
             name: req.name,
-            compliance_tags: proto_tags(&req.compliance_tags),
+            compliance_tags: Vec::new(),
             quota: proto_quota(req.quota.as_ref()),
         };
         let action = ControlAuditAction::CreateTenancy {
@@ -426,7 +471,7 @@ impl ControlService for ControlGrpc {
         Ok(Response::new(pb::Organization {
             org_id: Some(pb::OrgId { value: org.id }),
             name: org.name,
-            compliance_tags: vec![],
+            compliance_tags: tag_numbers(&org.compliance_tags),
             quota: None,
             usage: None,
             created_at: None,
@@ -446,7 +491,7 @@ impl ControlService for ControlGrpc {
             .map(|o| pb::Organization {
                 org_id: Some(pb::OrgId { value: o.id }),
                 name: o.name,
-                compliance_tags: vec![],
+                compliance_tags: tag_numbers(&o.compliance_tags),
                 dedup_policy: 0,
                 quota: None,
                 usage: None,
@@ -1706,6 +1751,7 @@ mod action_audit_tests {
         .expect("left");
         let _ = trail.one("CN=alice");
 
+        let svc = svc.with_tenant_tags(Arc::new(Tags::default()));
         let org = svc
             .create_organization(alice(pb::CreateOrganizationRequest {
                 name: "acme".into(),
@@ -1734,18 +1780,16 @@ mod action_audit_tests {
             .create_project(alice(pb::CreateProjectRequest {
                 org_id: Some(org.clone()),
                 name: "p".into(),
-                compliance_tags: vec![2],
                 ..Default::default()
             }))
             .await
             .expect("created")
             .into_inner()
             .project_id;
-        let ControlAuditAction::CreateTenancy { rpc, policy, .. } = trail.one("CN=alice") else {
+        let ControlAuditAction::CreateTenancy { rpc, .. } = trail.one("CN=alice") else {
             panic!("not a creation")
         };
         assert_eq!(rpc, "CreateProject");
-        assert!(policy.contains("Gdpr"), "{policy}");
         svc.create_workload(alice(pb::CreateWorkloadRequest {
             org_id: Some(org),
             project_id: project,
@@ -1755,6 +1799,92 @@ mod action_audit_tests {
         .await
         .expect("created");
         let _ = trail.one("CN=alice");
+    }
+
+    /// Tags as they were recorded; refuses while `down`.
+    #[derive(Default)]
+    struct Tags {
+        kept: std::sync::Mutex<Vec<(kiseki_common::ids::OrgId, Vec<ComplianceTag>)>>,
+        down: bool,
+    }
+
+    #[tonic::async_trait]
+    impl crate::tenant::TenantTagRegistry for Tags {
+        async fn record_tags(
+            &self,
+            org: kiseki_common::ids::OrgId,
+            tags: &[ComplianceTag],
+        ) -> Result<(), Status> {
+            if self.down {
+                return Err(Status::unavailable("down"));
+            }
+            self.kept.lock().unwrap().push((org, tags.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// I-K9: an organisation exists only once its tags are kept where every
+    /// node reads them; a tag that nothing would follow is refused.
+    #[tokio::test]
+    async fn no_organisation_is_created_without_its_tags() {
+        use tonic::Code;
+        let ask = |tags: &[i32]| {
+            alice(pb::CreateOrganizationRequest {
+                name: "acme".into(),
+                compliance_tags: tags.to_vec(),
+                ..Default::default()
+            })
+        };
+        let refused = |svc: ControlGrpc, tags: Vec<i32>| async move {
+            let code = svc
+                .create_organization(ask(&tags))
+                .await
+                .unwrap_err()
+                .code();
+            assert!(svc.tenants.list_orgs().is_empty());
+            code
+        };
+        let down = Tags {
+            down: true,
+            ..Tags::default()
+        };
+        let with = |tags: Tags| fixture().0.with_tenant_tags(Arc::new(tags));
+        assert_eq!(
+            refused(fixture().0, vec![1]).await,
+            Code::FailedPrecondition
+        );
+        assert_eq!(refused(with(down), vec![1]).await, Code::Unavailable);
+        assert_eq!(
+            refused(with(Tags::default()), vec![1, 9]).await,
+            Code::InvalidArgument
+        );
+
+        let tags = Arc::new(Tags::default());
+        let svc = fixture().0.with_tenant_tags(Arc::clone(&tags) as _);
+        let org = svc.create_organization(ask(&[1])).await.expect("created");
+        let id = org.into_inner().org_id.unwrap();
+        let kept = tags.kept.lock().unwrap().clone();
+        assert_eq!(
+            kept,
+            [(org_id_of(&id.value).unwrap(), vec![ComplianceTag::Hipaa])]
+        );
+
+        let shown = svc
+            .get_organization(alice(pb::GetOrganizationRequest {
+                org_id: Some(id.clone()),
+            }))
+            .await
+            .expect("known");
+        assert_eq!(shown.into_inner().compliance_tags, [1]);
+
+        let project = alice(pb::CreateProjectRequest {
+            org_id: Some(id),
+            name: "p".into(),
+            compliance_tags: vec![2],
+            ..Default::default()
+        });
+        let refused = svc.create_project(project).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unimplemented);
     }
 
     /// Maintenance mode refuses new namespaces. The refusal is recorded, as a

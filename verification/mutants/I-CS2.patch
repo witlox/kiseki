@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..5217d733 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2186,7 +2186,7 @@
+@@ -2577,7 +2577,7 @@ impl InMemoryGateway {
          deadline: std::time::Instant,
      ) -> Result<(), GatewayError> {
          let confirm = self.read_confirm_of(shard_id);
--        if Self::confirmation_fresh(&confirm, bound_ms, margin_ms) {
-+        if true || Self::confirmation_fresh(&confirm, bound_ms, margin_ms) { // MUTANT: kernel bypassed, never refresh
+-        if Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms) {
++        if true || Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms) {
              return Ok(());
          }
-         let _one_refresh = confirm.refresh.lock().await;
+         let _one_refresh = refresh_turn(&confirm, deadline).await?;

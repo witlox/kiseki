@@ -6,8 +6,8 @@ use kiseki_common::tenancy::ComplianceTag;
 
 /// Compute effective staleness bound for a view.
 ///
-/// The effective bound is `max(view_preference, compliance_floor)` —
-/// compliance tags set a non-overridable floor (I-K9).
+/// The effective bound is the stricter, `min(view_preference, compliance_floor)`:
+/// a preference cannot loosen what a tag requires (I-K9).
 #[must_use]
 pub fn effective_staleness(tags: &[ComplianceTag], view_preference_ms: u64) -> u64 {
     let has_hipaa = tags.iter().any(|t| matches!(t, ComplianceTag::Hipaa));
@@ -51,8 +51,8 @@ mod tests {
     #[test]
     fn hipaa_floor() {
         let tags = vec![ComplianceTag::Hipaa, ComplianceTag::Gdpr];
-        assert_eq!(effective_staleness(&tags, 1000), 2000);
-        assert_eq!(effective_staleness(&tags, 5000), 5000);
+        assert_eq!(effective_staleness(&tags, 1000), 1000);
+        assert_eq!(effective_staleness(&tags, 5000), 2000);
     }
 
     #[test]

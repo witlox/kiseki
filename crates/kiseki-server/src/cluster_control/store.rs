@@ -1219,7 +1219,10 @@ impl OpenRaftControlStore {
             | ControlCommand::ReleaseRetentionHold { .. }
             | ControlCommand::RecordAccessRequest { .. }
             | ControlCommand::AnswerAccessRequest { .. }
-            | ControlCommand::SetClusterProfile { .. } => {}
+            | ControlCommand::SetClusterProfile { .. }
+            // The gateway asks the state machine at every read (I-K9).
+            | ControlCommand::RecordTenantTags { .. }
+            | ControlCommand::SetReadStaleness { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {
                 hook.on_node_draining(*node_id, *draining);
             }

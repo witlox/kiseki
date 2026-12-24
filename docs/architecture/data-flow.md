@@ -151,7 +151,7 @@ model (theorem Ax-F F4); `sync_per_write` closes it (I-L5).
    - POSIX, NFS and FUSE readers see every write whose close or fsync
      completed before the read began (I-V3);
    - S3, object and native reads may be bounded-stale within
-     `max(view preference, compliance floor)` (I-CS2, I-K9), and a read
+     `min(view preference, compliance floor)` (I-CS2, I-K9), and a read
      that presents a perspective sequence covers the client's own writes
      up to it (I-V5).
 

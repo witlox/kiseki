@@ -1398,51 +1398,6 @@ async fn then_lag_bucketed(w: &mut KisekiWorld) {
 
 // === Scenario: Staleness-floor exposure ===
 
-#[given(regex = r#"^view "(\S+)" has compliance_floor (\S+) \(HIPAA\) and view_preference (\S+)$"#)]
-async fn given_view_compliance_floor(
-    _w: &mut KisekiWorld,
-    _view: String,
-    _floor: String,
-    _pref: String,
-) {
-    // Compliance floor and view preference — effective staleness = max(floor, pref).
-}
-
-#[when("the caller requests staleness telemetry")]
-async fn when_request_staleness(_w: &mut KisekiWorld) {
-    // Staleness telemetry request — verified in Then steps.
-}
-
-#[then(
-    regex = r#"^the reported effective-staleness bound is max\(view_preference, compliance_floor\) = (\S+) \(I-K9\)$"#
-)]
-async fn then_effective_staleness(_w: &mut KisekiWorld, bound: String) {
-    let bound_ms: u64 = bound
-        .strip_suffix('s')
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(5)
-        * 1000;
-    let mut store = kiseki_view::ViewStore::new();
-    let desc = ViewDescriptor {
-        view_id: ViewId(uuid::Uuid::from_u128(9993)),
-        tenant_id: OrgId(uuid::Uuid::from_u128(100)),
-        source_shards: vec![ShardId(uuid::Uuid::from_u128(1))],
-        protocol: ProtocolSemantics::S3,
-        consistency: ConsistencyModel::BoundedStaleness {
-            max_staleness_ms: bound_ms,
-        },
-        discardable: true,
-        version: 1,
-    };
-    let vid = store.create_view(desc).unwrap();
-    store
-        .advance_watermark(vid, SequenceNumber(10), Some(1000))
-        .unwrap();
-    let view = store.get_view(vid).unwrap();
-    assert!(view.check_staleness(1000 + bound_ms - 100).is_ok());
-    assert!(view.check_staleness(1000 + bound_ms + 1000).is_err());
-}
-
 #[then("hints cannot lower the reported value below the compliance floor (I-WA14)")]
 async fn then_hints_cannot_lower(_w: &mut KisekiWorld) {
     let mut store = kiseki_view::ViewStore::new();

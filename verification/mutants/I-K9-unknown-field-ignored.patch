@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+index f548fefe..fcc453ba 100644
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -1088,7 +1088,7 @@ fn unknown_field(body: &serde_json::Value) -> Option<&String> {
+         "compliance_tags",
+     ];
+     let mut fields = body.as_object()?.keys();
+-    fields.find(|f| !KNOWN.contains(&f.as_str()))
++    fields.find(|f| false && !KNOWN.contains(&f.as_str()))
+ }
+ 
+ /// The `compliance_tags` of a create request (I-K9): `hipaa`, `gdpr`,

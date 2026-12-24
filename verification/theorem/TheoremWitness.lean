@@ -24,7 +24,7 @@ def d1 : Delta :=
 
 def r1 : Read :=
   { op := 100, key := (0, 1), client := 1, surface := .posix, presented := none,
-    pref := 0, compFloor := 0, bound := 0,
+    pref := 2, compFloor := some 1, bound := 1,
     answer := .ok 1 (some d1) }
 
 /-- Split tenant 0's namespace at name 5. -/

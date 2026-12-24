@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 87af727e..ca951bb8 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2521,7 +2521,7 @@ impl InMemoryGateway {
+         ns: Option<&kiseki_composition::namespace::Namespace>,
+     ) -> StalenessTerms {
+         let (Some(ns), Some(control)) = (ns, control) else {
+-            return ns.map_or(StalenessTerms::UNKNOWN, |ns| StalenessTerms {
++            return ns.map_or(StalenessTerms::default(), |ns| StalenessTerms {
+                 preference_ms: ns.read_staleness_pref_ms,
+                 has_hipaa: ns
+                     .compliance_tags

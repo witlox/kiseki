@@ -33,6 +33,7 @@ fn creation(namespace: NamespaceId, tenant: OrgId, shards: usize) -> ControlAudi
         tenant,
         shards,
         via: "gateway first touch",
+        tags: "no compliance tags".to_owned(),
     }
 }
 

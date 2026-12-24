@@ -17801,3 +17801,64 @@ Not fixed, owed:
 
 Mutants, all killed: `I-CS1-fuse-{write-from-old-content,fsync-does-not-wait,read-old-content,delete-while-sending,
 open-does-not-empty,rename-other-directory,rename-flags-ignored,late-answer-noted}`.
+
+### `I-K9`: UNBUILT to ENFORCED (2026-12-24)
+
+A compliance tag now bounds how old an S3, object or native read may be. #334.
+
+**The rule was wrong in the specification (G47, analyst default; the owner may reverse).** It said
+`max(view preference, compliance floor)` of two ages, so a tag never made a read fresher and could make one staler.
+Now it is `min`, and the preference alone where no tag sets a floor: in the row, (R), the Lean model, the kernel,
+its unit and `bridge_I_K9`. The witness execution now has a read with a floor.
+
+**What was built.**
+- Two control-plane commands, at the end of the enum because log entries are postcard: `RecordTenantTags` (an
+  organisation's tags; added, never taken away) and `SetReadStaleness` (a namespace's preference). A namespace's own
+  tags were already in `CreateNamespace`, but no route set them. All three are recorded before they take effect (I-A7).
+  Only the control plane's leader takes them, and no node may forward them (D41).
+- `topology namespace-create --compliance hipaa` and `topology namespace-set-read-staleness <namespace> <ms>|default`
+  (2 000 to 10 000).
+- The gateway asks the control plane for the terms at every read. Its own copy of the namespace is not used:
+  a `NamespaceCreate` delta overwrites it without tags.
+
+**Architect defaults (the owner may reverse).**
+- The read retry budget is at most 1 s (it was 5 s since #540): a read spends it at most twice, and HIPAA allows 2 s.
+  A preference below 2 s is refused for the same reason.
+- A namespace this node has not heard of is held to the strictest bound.
+- A namespace created by name is the bucket of that name.
+- An unknown tag, a project's tag, and a tag sent to a route that would ignore it are refused. An organisation is not
+  created if its tags cannot be kept.
+
+**Cost, not measured on real hardware:** at 2 s no earlier confirmation can be used again, so a read of a HIPAA
+namespace asks the control plane's leader and the shard's leader each time. Reads that wait together share one answer
+(32 at once: at most 4 questions). The same holds for a read of a bucket that does not exist.
+
+**Adversary review (2026-12-24), 7 findings.** Fixed, with tests:
+1. High: a tag on a namespace created by name was kept under the name, and reads asked under the id.
+2. Medium: a node that had not applied the creation took "no entry" for "no tag".
+3. Medium: the tenant's key was fetched after the floor, and a keyserver may take 10 s; the waits after the floor had
+   a budget each. The key is now fetched first, and the waits share one deadline.
+4. Medium: the admin routes for organisations, projects, workloads and namespaces ignored a tag in the request.
+6. Medium: nine older mutants no longer applied; renewed, and all are killed again.
+7. Low: `GetOrganization` never showed tags; old `max` wording.
+
+**Second review, of the fixes only: 5 findings, none in the rule itself.** Fixed, with tests and mutants:
+1. Medium, new: waiting for a turn to refresh a confirmation had no limit, so a read could look at its store after
+   the instant its freshness was judged at (2.7 s in the reviewer's example). The wait is part of the budget now.
+2. Medium, new: a misspelled `compliance_tags` made a namespace without the tag. The route refuses unknown fields.
+3. Low, older: a read by id fetched its key after the floor. It fetches it first.
+4. Low, older: a read by name looks up the name, then the object, each within its bound. When both together take
+   more than 2 s, the name is looked up again.
+5. Low: a namespace created under a UUID is not the bucket named so; `docs/api/cli.md` says it now.
+
+**What "how old" means (architect default):** the age of the state when the read looks at the store. The time to fetch
+and send the bytes after that is not counted.
+
+Owed:
+- (medium, finding 5, older) `HEAD` of a bucket and the list of buckets answer from what one S3 process has seen, so
+  a bucket created on another node is missing. Default: ask the control plane, under the same floor.
+- (medium, older) `kiseki_write` in the C client answers success and stores nothing; `kiseki_stat` always says 0.
+  Default: answer "not implemented" until they are built.
+- (low) tags cannot be added to what exists (`SetComplianceTags`, owner 2026-12-21).
+
+**Counter: 18 ENFORCED, 21 WIRED, 6 UNBUILT.**

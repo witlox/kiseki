@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 87af727e..b7156e22 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3708,7 +3708,7 @@
+@@ -2991,7 +2991,7 @@ impl InMemoryGateway {
                  })
          };
          let mut id = named()?;
 -        if let Some(found) = id.filter(|id| comps.awaits_delete(*id)) {
 +        if let Some(found) = id.filter(|id| comps.awaits_delete(*id) && false) {
-             self.await_incorporated(&[found]).await?;
+             self.await_incorporated(&[found], until).await?;
              id = named()?;
          }

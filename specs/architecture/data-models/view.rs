@@ -34,7 +34,7 @@ pub enum ConsistencyModel {
     /// POSIX: read-your-writes, stream processor tracks log tip
     ReadYourWrites,
     /// Bounded staleness with configurable bound.
-    /// Effective bound = max(this, compliance_floor).
+    /// Effective bound = min(this, compliance_floor).
     BoundedStaleness { max_staleness_ms: u64 },
     /// Eventual — no bound (used for analytics views)
     Eventual,

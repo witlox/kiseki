@@ -149,7 +149,7 @@ def enabled (cfg : Cfg) (S : Sys) : Label → Prop
       (∀ k, map' k = S.map k ∨ (S.map k ∈ retire ∧ map' k ∈ fresh)) ∧
       (∀ k, S.map k ∈ retire → map' k ∈ fresh) ∧
       (∀ k, (map' k).1 = k.1)
-  | .read r => r.answer = refAnswer S r ∧ r.bound ≤ max r.pref r.compFloor
+  | .read r => r.answer = refAnswer S r ∧ r.bound ≤ r.maxAge
   | .retireEpoch e => ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents, d.epoch ≠ e
 
 def rstep (cfg : Cfg) (S : Sys) : Label → Sys

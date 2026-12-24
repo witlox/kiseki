@@ -338,5 +338,6 @@ Compliance tags attach at any level of the tenant hierarchy
 overlap, the strictest requirement wins per dimension (`A-T2`). Tags may:
 
 - prohibit compression (I-K14);
-- set a staleness floor that a view cannot relax (I-K9);
+- set a staleness floor that a view cannot relax (I-K9): 2 s for HIPAA. An
+  organization's or a namespace's tag binds it today; a project's is refused;
 - constrain placement for data residency (`A-R3`).

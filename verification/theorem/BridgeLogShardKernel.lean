@@ -633,7 +633,7 @@ def viewSys (t : Nat) : Sys :=
     sysKeys := [], tenantKey := fun _ => .live, copies := fun _ => 1, cpLog := [], audit := [] }
 
 def viewRead : Read :=
-  ⟨0, (0, 0), 0, .object, none, 0, 0, 0, .ok 1 (some viewDelta)⟩
+  ⟨0, (0, 0), 0, .object, none, 0, none, 0, .ok 1 (some viewDelta)⟩
 
 def viewExec : Exec :=
   ⟨viewCfg, viewSys, fun t => match t with | 1 => .read viewRead | _ => .noop⟩

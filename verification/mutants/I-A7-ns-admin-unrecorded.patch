@@ -1,8 +1,9 @@
 diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+index ffabb285..ab03125e 100644
 --- a/crates/kiseki-server/src/web/admin_extra.rs
 +++ b/crates/kiseki-server/src/web/admin_extra.rs
-@@ -633,7 +633,7 @@
-         via: "admin topology route",
+@@ -648,7 +648,7 @@ async fn api_create_sharded_namespace(
+         tags: tags_in_words(&fidelity.compliance_tags),
      };
      let submitted =
 -        crate::control_audit::topology_change_audited(recorder, leads, ADMIN_ACTOR, action, {

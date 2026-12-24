@@ -1,8 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 87af727e..bda7ad68 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1376,7 +1376,7 @@
-         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+@@ -1385,7 +1385,7 @@ impl InMemoryGateway {
+     ) -> Result<(), GatewayError> {
          self.compositions
              .hydration()
 -            .wait_until(deadline, || !self.compositions.any_awaited(held))
