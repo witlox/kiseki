@@ -74,8 +74,11 @@ pub const fn key_health_requires_cache_wipe(key_health_code: u8) -> bool {
     key_health_code == KEY_HEALTH_DESTROYED
 }
 
-/// `I-CC12`: Overflow-immune maximum crypto-shred detection latency in ms:
-/// exact `min(key_health_interval_ms, max_disconnect_secs * 1000)` over unbounded `Nat`.
+/// `I-CC12`, `I-CC6`: how long, in ms, a client may keep plaintext after it
+/// last asked for a key state that came back healthy: the larger of
+/// `key_health_interval_ms` and `max_disconnect_secs * 1000`, `u64::MAX` where
+/// that does not fit. The larger, because a client that is cut off learns of
+/// a shred only by its disconnect limit running out.
 #[must_use]
 pub const fn shred_detection_latency_bound_ms(
     key_health_interval_ms: u64,
@@ -83,13 +86,13 @@ pub const fn shred_detection_latency_bound_ms(
 ) -> u64 {
     if max_disconnect_secs <= u64::MAX / 1000 {
         let disc_ms = max_disconnect_secs * 1000;
-        if key_health_interval_ms <= disc_ms {
+        if disc_ms <= key_health_interval_ms {
             key_health_interval_ms
         } else {
             disc_ms
         }
     } else {
-        key_health_interval_ms
+        u64::MAX
     }
 }
 

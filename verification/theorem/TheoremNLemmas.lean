@@ -45,7 +45,7 @@ def I_T1 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, ∀ u, a.1 = .cache u → ∀ t, t ≠ u →
     ConfinedP t (Conf S t) a.2
 
-/-- **I-CC12**: On crypto-shred event, all cached plaintext for the affected tenant is wiped from L1 and L2 with zeroize. Detection via periodic key health check (default 30s), advisory channel notification, or KMS error on next operation. Maximum detection latency bounded by `min(key_health_interval, max_disconnect_seconds)`. -/
+/-- **I-CC12**: On crypto-shred event, all cached plaintext for the affected tenant is wiped from L1 and L2 with zeroize. Detection via periodic key health check (default 30s), advisory channel notification, or KMS error on next operation. A client that gets answers detects it within `key_health_interval`; one that gets none wipes `max_disconnect_seconds` after it last asked for a state that came back healthy (`I-CC6`). So no cache outlives the shred by more than the larger of the two. Amended 2026-12-24 (`theorem.md` §7 G46): it said the smaller, which no client that is cut off can meet. -/
 def I_CC12 (S : SecExec) : Prop :=
   ∀ t id τd, S.E.label τd = .destroyKey t id → ∀ τ, τd + 1 + S.beta ≤ τ →
     ∀ P, ∀ a ∈ S.arts τ P, a.1 = .cache t → ConfinedP t (Conf S t) a.2

@@ -368,3 +368,9 @@ say are recorded here; the build items it found are in
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G44 | §4 (A) E_sec table, `I-A7`, `BridgeNativeGatewaySemantics` | "Policy-enforcement denials" must be recorded, and nothing said which refusals those are. Read widely, every write refused in maintenance mode owes a record; the bridge counted every refusal at the native boundary, failed identity checks included. Read narrowly, a quota refusal could be left out | **Resolved 2026-12-23 (analyst default; the owner may reverse).** Defined in §4 (A): a refusal of a permitted, well-formed request because of a policy an administrator set. Failed identity checks, operational states, resource limits and internal steps are not denials. The bridge's class stays wider and now says so: every rejection is recorded, so the denials among them are. No formula changed |
+
+### G46 — the bound within which a client's cache is wiped (2026-12-24)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G46 | `I-CC12`, `I-CC6`, `β` in (N), `bridge_I_CC12` | `I-CC12` bounded detection by `min(key_health_interval, max_disconnect_seconds)`, 30 s by default. A client that is cut off cannot learn of a shred, and `I-CC6` lets it keep its cache until the disconnect limit, 300 s by default, so no client can meet the smaller bound. The bridge hid this: it assumed that the client sees the destroyed key in time | **Resolved 2026-12-24 (analyst).** The bound is the larger of the two; the kernel, its unit and the bridge follow. The bridge now derives detection from one fact: a healthy answer the client counts was asked for no later than the destroy. A keyserver answered from its own copy, so that fact did not hold when the member was cut off from its group; since the same date it answers only what the group has committed |
