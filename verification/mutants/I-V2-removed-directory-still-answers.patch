@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -369,7 +369,7 @@
+@@ -296,7 +296,7 @@
      /// Get attributes for a file handle.
      pub async fn getattr(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
          if self.handles.is_directory(fh) {
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 +            let _ = self.directory(fh).await; // MUTANT
              return Ok(directory_attrs(fh));
          }
-         if self.handles.is_symlink(fh) {
+         let now = match self.handles.kind(fh) {

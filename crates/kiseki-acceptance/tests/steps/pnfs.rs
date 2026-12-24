@@ -191,8 +191,7 @@ async fn given_composition_with_size(world: &mut KisekiWorld, name: String, kib:
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::ops::WriteSurface::Nfs,
-        base_composition_id: None,
-        base_bytes: 0,
+        continues: None,
     };
     let resp = kiseki_gateway::ops::GatewayOps::write(&*world.legacy.gateway, req)
         .await
@@ -1712,7 +1711,10 @@ async fn client_writes_file(world: &mut KisekiWorld, data: String, name: String)
     let ctx = mds(world);
     let fh = match world.pnfs.files.get(&name) {
         Some(fh) => *fh,
-        None => ctx.create_pending_named(&name).await.expect("open").0,
+        None => ctx
+            .open_or_create(&name, kiseki_gateway::nfs_ops::CreateHow::Guarded)
+            .await
+            .expect("open"),
     };
     world.pnfs.files.insert(name, fh);
     ctx.buffer_write(&fh, 0, data.as_bytes())

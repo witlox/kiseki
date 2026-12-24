@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -375,7 +375,8 @@
+             None => None,
+         };
+         let held = there.as_ref().map(|row| (row.id, row.file));
+-        let file = file.decide(id, moved_row.map(|row| row.file), held);
++        let _ = moved_row; // MUTANT
++        let file = file.decide(id, None, held);
+         if let Some(old) = moved {
+             self.rows.remove(wb, old.clone());
+             self.seqs.remove(wb, old);

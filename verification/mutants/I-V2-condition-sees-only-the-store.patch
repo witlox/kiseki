@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -227,7 +227,7 @@
+@@ -290,7 +290,7 @@
          ns: NamespaceId,
          token: &NameToken,
-     ) -> Result<Option<CompositionId>, PersistentStoreError> {
+     ) -> Result<Option<(CompositionId, CompositionId)>, PersistentStoreError> {
 -        self.names.catch_up(store, &self.name_ops)?;
 +        // MUTANT
          Ok(self.names.at(store, (ns, *token))?.0)

@@ -23,6 +23,7 @@ const NFS_PROGRAM: u32 = 100_003;
 const NFS_VERSION: u32 = 4;
 const NFS_COMPOUND_PROC: u32 = 1;
 const NFS4_OK: u32 = 0;
+const NFS4ERR_STALE: u32 = 70;
 
 struct Nfs4Session {
     transport: RpcTransport,
@@ -59,6 +60,67 @@ pub struct Nfs4Client {
 }
 
 impl Nfs4Client {
+    /// PUTFH and READ; `None` if the handle leads to nothing.
+    fn read_with_fh(
+        &self,
+        sess: &mut Nfs4Session,
+        fh: &[u8],
+        req: &ReadRequest,
+    ) -> Result<Option<ReadResponse>, GatewayError> {
+        let mut w = XdrWriter::new();
+        w.write_opaque(fh);
+        let putfh = (op::PUTFH, w.into_bytes());
+
+        let mut w = XdrWriter::new();
+        w.write_u32(0);
+        w.write_opaque_fixed(&[0u8; 12]);
+        w.write_u64(req.offset);
+        w.write_u32(u32::try_from(req.length).unwrap_or(u32::MAX));
+        let read = (op::READ, w.into_bytes());
+
+        let reply = sess.sequenced_compound(self.minor_version, &[putfh, read])?;
+
+        // Find READ result — scan for the op code
+        let read_bytes = op::READ.to_be_bytes();
+        let pos = reply
+            .windows(4)
+            .rposition(|w| w == read_bytes)
+            .ok_or_else(|| GatewayError::ProtocolError("READ op not in reply".into()))?;
+
+        let r = &reply[pos..];
+        if r.len() < 16 {
+            return Err(GatewayError::ProtocolError("READ reply short".into()));
+        }
+        let st = u32::from_be_bytes(
+            r[4..8]
+                .try_into()
+                .expect("byte slice has the exact fixed length required"),
+        );
+        if st == NFS4ERR_STALE {
+            return Ok(None);
+        }
+        if st != NFS4_OK {
+            return Err(GatewayError::ProtocolError(format!("READ: {st}")));
+        }
+        let eof = u32::from_be_bytes(
+            r[8..12]
+                .try_into()
+                .expect("byte slice has the exact fixed length required"),
+        ) != 0;
+        let data_len = u32::from_be_bytes(
+            r[12..16]
+                .try_into()
+                .expect("byte slice has the exact fixed length required"),
+        ) as usize;
+        let data = r[16..16 + data_len].to_vec();
+
+        Ok(Some(ReadResponse {
+            data,
+            eof,
+            content_type: None,
+        }))
+    }
+
     /// Create an NFSv4.1 client with a single session (= prior
     /// behavior). Use [`Self::v41_with_pool`] for concurrent workloads.
     #[must_use]
@@ -247,47 +309,13 @@ fn xdr_err(e: &std::io::Error) -> GatewayError {
 /// Send a second compound `PUTFH(fh) + CLOSE(stateid)` to flush the
 /// per-fh write buffer. Required after [`Nfs4Client::write`] because
 /// `op_commit` is a no-op post-#50 — `op_close` is the only flush
-/// trigger. Without this, the placeholder composition returned by
-/// WRITE is never materialized to the composition store and a
-/// follow-up GET (same or cross-protocol) sees 404.
+/// trigger. Without this, a follow-up GET sees the empty object of the
+/// CREATE.
 ///
 /// `op_close` runs `flush_writes(state.current_fh)` before validating
 /// the stateid, so the flush still lands even if the stateid round
 /// trip fails. We tolerate `NFS4ERR_BAD_STATEID` at the CLOSE op
 /// level — the compound's top-level status is what matters.
-/// Run a PUTROOTFH+LOOKUP(name)+GETFH compound to recover the real
-/// `composition_id` from the post-flush directory entry. Returns
-/// `None` on any compound short-circuit (NOENT, etc.) so the caller
-/// can fall back to the pre-flush placeholder.
-fn recover_composition_id_via_lookup(
-    sess: &mut Nfs4Session,
-    minor_version: u32,
-    ops: &[(u32, Vec<u8>)],
-) -> Option<CompositionId> {
-    let reply = sess.sequenced_compound(minor_version, ops).ok()?;
-    let mut r = XdrReader::new(&reply);
-    // Walk each op result: 4-byte op tag + 4-byte status. PUTROOTFH
-    // and LOOKUP are empty after the status; GETFH appends an opaque
-    // file handle. The compound short-circuits on any non-OK status,
-    // so we abort and return `None` on the first miss.
-    for (i, (expected_op, _)) in ops.iter().enumerate() {
-        let _op = r.read_u32().ok()?;
-        let st = r.read_u32().ok()?;
-        if st != NFS4_OK {
-            return None;
-        }
-        if *expected_op == op::GETFH && i + 1 == ops.len() {
-            let fh_real = r.read_opaque().ok()?;
-            if fh_real.len() < 16 {
-                return None;
-            }
-            let uuid = uuid::Uuid::from_slice(&fh_real[..16]).ok()?;
-            return Some(CompositionId(uuid));
-        }
-    }
-    None
-}
-
 fn flush_via_close(
     sess: &mut Nfs4Session,
     minor_version: u32,
@@ -529,13 +557,7 @@ impl Nfs4Client {
             return Err(GatewayError::ProtocolError(format!("GETFH: {st}")));
         }
         let fh = r.read_opaque().map_err(|e| xdr_err(&e))?;
-        let composition_id = if fh.len() >= 16 {
-            CompositionId(
-                uuid::Uuid::from_slice(&fh[..16]).unwrap_or_else(|_| uuid::Uuid::new_v4()),
-            )
-        } else {
-            CompositionId(uuid::Uuid::new_v4())
-        };
+        let composition_id = super::file_of(&fh)?;
 
         // COMPOUND 2: PUTFH(fh) + CLOSE(open_stateid). op_close flushes
         // the buffered write for the current fh → materializes the
@@ -568,7 +590,7 @@ impl Nfs4Client {
     /// Resolve `name` via an `NFSv4` `LOOKUP` + `READ`:
     /// `PUTROOTFH + LOOKUP(name) + READ`. The server's `op_lookup`
     /// resolves the name through `ctx.lookup_by_name` (the #127 path —
-    /// local `dir_index`, else the replicated name index) and sets the
+    /// the replicated name index) and sets the
     /// current fh; READ then serves from it. Run against a node that did
     /// NOT do the write, this exercises cross-node POSIX name
     /// resolution end-to-end.
@@ -720,7 +742,12 @@ impl GatewayOps for Nfs4Client {
             .as_mut()
             .expect("session not initialized — call connect_v41() first");
 
-        let filename = uuid::Uuid::new_v4().to_string();
+        // Whoever reads this over another protocol does so by the name.
+        let emptied = req.name.is_some();
+        let filename = req
+            .name
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         // PUTROOTFH (no args)
         let putrootfh = (op::PUTROOTFH, Vec::new());
@@ -734,14 +761,21 @@ impl GatewayOps for Nfs4Client {
         w.write_opaque(b"kiseki-client");
         w.write_u32(1); // OPEN4_CREATE
         w.write_u32(0); // UNCHECKED4
-        w.write_u32(0); // fattr4 bitmap count = 0
-        w.write_opaque(&[]); // fattr4 vals
+        if emptied {
+            // What the name has is replaced.
+            w.write_u32(1);
+            w.write_u32(1 << 4); // FATTR4_SIZE
+            w.write_opaque(&0u64.to_be_bytes());
+        } else {
+            w.write_u32(0); // fattr4 bitmap count = 0
+            w.write_opaque(&[]); // fattr4 vals
+        }
         w.write_u32(0); // CLAIM_NULL
         w.write_string(&filename);
         let open = (op::OPEN, w.into_bytes());
 
         // GETFH — retrieves the file handle after OPEN sets current_fh.
-        // The handle's first 16 bytes are the composition UUID.
+        // The handle's first 16 bytes are the file's id.
         let getfh = (op::GETFH, Vec::new());
 
         // WRITE
@@ -829,17 +863,9 @@ impl GatewayOps for Nfs4Client {
         }
         let fh = r.read_opaque().map_err(|e| xdr_err(&e))?;
 
-        // Extract composition UUID from file handle (first 16 bytes).
-        // The fh layout is `[composition_id 16][zeros 16]`, so a
-        // subsequent GET reconstructs the same fh deterministically
-        // — no client-side cache needed.
-        let composition_id = if fh.len() >= 16 {
-            CompositionId(
-                uuid::Uuid::from_slice(&fh[..16]).unwrap_or_else(|_| uuid::Uuid::new_v4()),
-            )
-        } else {
-            CompositionId(uuid::Uuid::new_v4())
-        };
+        // The file's id. Its object has another one, that only the server
+        // knows; over NFS a file is read by its own.
+        let composition_id = super::file_of(&fh)?;
 
         flush_via_close(
             sess,
@@ -848,35 +874,6 @@ impl GatewayOps for Nfs4Client {
             stateid_seqid,
             &stateid_other_bytes,
         )?;
-
-        // Post-flush LOOKUP+GETFH to recover the **real**
-        // composition_id. The earlier GETFH inside the OPEN compound
-        // returned the placeholder fh that `create_pending_named`
-        // minted — its first 16 bytes are a fresh UUID never bound
-        // to a composition row. `op_close` above triggered
-        // `flush_writes`, which updates `dir_index` (in
-        // `nfs_ops::flush_writes` §"Update dir_index to point at the
-        // latest composition") to point at the real composition.
-        // PUTROOTFH+LOOKUP(filename)+GETFH returns a fresh fh whose
-        // first 16 bytes ARE the real composition_id. Cross-protocol
-        // GET-by-UUID (S3 / native) then succeeds against the
-        // composition store. Same-handle NFS reads on the original
-        // fh still resolve via the `HandleRegistry::repoint_file`
-        // indirection that ran during flush; this LOOKUP only affects
-        // what the caller sees as `WriteResponse.composition_id`.
-        let composition_id = {
-            let putrootfh = (op::PUTROOTFH, Vec::new());
-            let mut w = XdrWriter::new();
-            w.write_string(&filename);
-            let lookup = (op::LOOKUP, w.into_bytes());
-            let getfh_op = (op::GETFH, Vec::new());
-            recover_composition_id_via_lookup(
-                sess,
-                self.minor_version,
-                &[putrootfh, lookup, getfh_op],
-            )
-            .unwrap_or(composition_id)
-        };
 
         Ok(WriteResponse {
             composition_id,
@@ -890,63 +887,12 @@ impl GatewayOps for Nfs4Client {
             .as_mut()
             .expect("session not initialized — call connect_v41() first");
 
-        // The kiseki NFSv4 server uses the same fh layout as NFSv3:
-        // `[composition_id 16][zeros 16]`. Construct the fh
-        // deterministically and skip OPEN-by-name entirely. Compound
-        // is PUTFH+READ (2 ops, no name resolution, no client-side
-        // cache).
-        let mut fh = vec![0u8; 32];
-        fh[..16].copy_from_slice(req.composition_id.0.as_bytes());
-
-        let mut w = XdrWriter::new();
-        w.write_opaque(&fh);
-        let putfh = (op::PUTFH, w.into_bytes());
-
-        let mut w = XdrWriter::new();
-        w.write_u32(0);
-        w.write_opaque_fixed(&[0u8; 12]);
-        w.write_u64(req.offset);
-        w.write_u32(u32::try_from(req.length).unwrap_or(u32::MAX));
-        let read = (op::READ, w.into_bytes());
-
-        let reply = sess.sequenced_compound(self.minor_version, &[putfh, read])?;
-
-        // Find READ result — scan for the op code
-        let read_bytes = op::READ.to_be_bytes();
-        let pos = reply
-            .windows(4)
-            .rposition(|w| w == read_bytes)
-            .ok_or_else(|| GatewayError::ProtocolError("READ op not in reply".into()))?;
-
-        let r = &reply[pos..];
-        if r.len() < 16 {
-            return Err(GatewayError::ProtocolError("READ reply short".into()));
+        for fh in super::handles_of(req.composition_id) {
+            if let Some(read) = self.read_with_fh(sess, &fh, &req)? {
+                return Ok(read);
+            }
         }
-        let st = u32::from_be_bytes(
-            r[4..8]
-                .try_into()
-                .expect("byte slice has the exact fixed length required"),
-        );
-        if st != NFS4_OK {
-            return Err(GatewayError::ProtocolError(format!("READ: {st}")));
-        }
-        let eof = u32::from_be_bytes(
-            r[8..12]
-                .try_into()
-                .expect("byte slice has the exact fixed length required"),
-        ) != 0;
-        let data_len = u32::from_be_bytes(
-            r[12..16]
-                .try_into()
-                .expect("byte slice has the exact fixed length required"),
-        ) as usize;
-        let data = r[16..16 + data_len].to_vec();
-
-        Ok(ReadResponse {
-            data,
-            eof,
-            content_type: None,
-        })
+        Err(GatewayError::NotFound("no such file or object".into()))
     }
 
     async fn list(
@@ -1043,10 +989,7 @@ impl GatewayOps for Nfs4Client {
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
-                // #146 — multipart-assembled NFSv4 write commits the
-                // full body at once; no pNFS DS chain.
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: None,
             })
             .await?;
         Ok(resp.composition_id)

@@ -15,12 +15,13 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::HydratorRegistry;
 use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
-use kiseki_gateway::nfs_ops::NfsContext;
+use kiseki_gateway::nfs_ops::{object_handle, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
-use kiseki_gateway::ops::{GatewayOps, WriteRequest, WriteSurface};
+use kiseki_gateway::ops::{GatewayOps, ReadSurface, WriteRequest, WriteSurface};
 use kiseki_gateway::pnfs::{MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
 use kiseki_gateway::pnfs_ds_server::{default_now_ms, dispatch_ds_compound, DsContext};
 use kiseki_log::shard::ShardConfig;
@@ -34,6 +35,8 @@ const SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
 const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
 const OTHER_TENANT: OrgId = OrgId(uuid::Uuid::from_u128(8));
 const OTHER_NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(2));
+/// The tenant's own too, and not the one that the server serves.
+const SECOND_NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(3));
 
 const OK: u32 = 0;
 const STALE: u32 = 70;
@@ -60,7 +63,7 @@ fn nodes<const N: usize>() -> [Node; N] {
 
 fn node(log: &Arc<MemShardStore>, chunks: Arc<dyn AsyncChunkOps>) -> Node {
     let store = CompositionStore::new().with_log(Arc::clone(log) as Arc<dyn LogOps + Send + Sync>);
-    for (id, tenant_id) in [(NS, TENANT), (OTHER_NS, OTHER_TENANT)] {
+    for (id, tenant_id) in [(NS, TENANT), (OTHER_NS, OTHER_TENANT), (SECOND_NS, TENANT)] {
         store.add_namespace(kiseki_composition::namespace::Namespace {
             id,
             tenant_id,
@@ -147,7 +150,11 @@ fn second(reply: &[u8]) -> (u32, Vec<u8>) {
 
 impl Node {
     async fn open(&self, name: &str, data: &[u8]) -> Fh {
-        let (fh, _) = self.mds.create_pending_named(name).await.unwrap();
+        let fh = self
+            .mds
+            .open_or_create(name, kiseki_gateway::nfs_ops::CreateHow::Guarded)
+            .await
+            .unwrap();
         self.write(&fh, data).await;
         fh
     }
@@ -377,7 +384,11 @@ async fn an_open_file_is_the_one_that_is_there_now() {
     assert_eq!(a.open_file(&renamed).await, theirs);
 
     // Created here, and written elsewhere only.
-    let (created, _) = a.mds.create_pending_named("created").await.unwrap();
+    let created = a
+        .mds
+        .open_or_create("created", kiseki_gateway::nfs_ops::CreateHow::Guarded)
+        .await
+        .unwrap();
     assert_eq!(a.open_file(&created).await, (Ok(0), Ok(vec![])));
     replace("created").await.unwrap();
     assert_eq!(a.open_file(&created).await, theirs);
@@ -395,15 +406,54 @@ async fn only_a_file_has_a_layout() {
     }
 }
 
-/// What a file of another tenant gets, a file that is not there gets too.
+/// The first write to an empty file replaces its object, and there is nothing
+/// to read before.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_layout_does_not_tell_of_another_tenants_file() {
+async fn an_empty_file_has_no_layout() {
+    let [a, b] = nodes();
+    let fh = a.open("f", b"").await;
+    for node in [&a, &b] {
+        node.gw.posix_read_floor(NS).await.unwrap();
+        assert_eq!(node.layout(&fh, READ).await, Err(UNAVAILABLE));
+    }
+}
+
+/// Anybody can make a handle up out of an id. One of a file that is another
+/// tenant's, or in another namespace, gets what one of no file gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_made_up_handle_does_not_tell_of_a_file_elsewhere() {
     let [a] = nodes();
-    let theirs = a.gw.write(put(OTHER_NS, OTHER_TENANT, Some("f")));
-    let theirs = theirs.await.unwrap().composition_id;
-    let nobodys = CompositionId(uuid::Uuid::from_u128(99));
-    for id in [theirs, nobodys] {
-        assert_eq!(a.layout(&handle(id), READ).await, Err(UNAVAILABLE));
+    let mut ids = vec![CompositionId(uuid::Uuid::from_u128(99))];
+    for (ns, tenant) in [(OTHER_NS, OTHER_TENANT), (SECOND_NS, TENANT)] {
+        let theirs = a.gw.write(put(ns, tenant, Some("f"))).await;
+        ids.push(theirs.unwrap().composition_id);
+    }
+    for id in ids {
+        for fh in [handle(id), object_handle(id)] {
+            assert_eq!(a.layout(&fh, READ).await, Err(UNAVAILABLE));
+            let read = a.mds.read(&fh, 0, 9).await;
+            assert!(matches!(read, Err(GatewayError::NotFound(_))), "{read:?}");
+            a.mds.buffer_write(&fh, 0, b"x").await.unwrap_err();
+        }
+        let name = a.gw.current_name(TENANT, NS, id, ReadSurface::Posix);
+        assert_eq!(name.await.unwrap(), None);
+    }
+}
+
+/// A data server reads an object while a name leads to it, so there is no
+/// layout of one without a name. The metadata server reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_without_a_name_has_no_layout() {
+    let [a] = nodes();
+    let object = a.gw.write(put(NS, TENANT, None)).await.unwrap();
+    let fh = object_handle(object.composition_id);
+    assert_eq!(a.layout(&fh, READ).await, Err(UNAVAILABLE));
+    assert_eq!(a.mds.read(&fh, 0, 9).await.unwrap().data, b"theirs");
+    // It is not written to by its id either, even if a file starts with it.
+    let named = a.gw.write(put(NS, TENANT, Some("f"))).await.unwrap();
+    for id in [object.composition_id, named.composition_id] {
+        let refused = a.mds.buffer_write(&object_handle(id), 0, b"x").await;
+        assert!(matches!(refused, Err(GatewayError::ReadOnlyNamespace)));
     }
 }
 
@@ -430,8 +480,7 @@ fn put(namespace_id: NamespaceId, tenant_id: OrgId, name: Option<&str>) -> Write
         comp_id_override: None,
         tier: None,
         surface: WriteSurface::S3,
-        base_composition_id: None,
-        base_bytes: 0,
+        continues: None,
     }
 }
 

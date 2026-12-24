@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -423,8 +423,8 @@
+         };
+         let now = self.opened(fh, floor).await?;
+         // An empty file has nothing to read, and its first write replaces the
+-        // object.
+-        if now.size == 0 {
++        // object. MUTANT
++        if false {
+             return Ok(None);
+         }
+         let (ns, tenant, id) = (self.namespace_id, self.tenant_id, now.object);

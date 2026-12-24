@@ -1,11 +1,13 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -831,7 +831,6 @@
+@@ -1194,8 +1194,7 @@
+     // delta after a name index has been wiped converges. The
      // perspective-seq guard at apply time (MF-1) keeps a stale-seq
      // re-bind from regressing a newer-seq winner.
-     if staging.view(store, comp_id).is_some() {
+-    if there {
 -        staging.owned.insert(comp_id);
++    if there { // MUTANT
          if let Some(name) = name {
              // ADR-047 hot-path timer (hydrator.bind_name) — re-bind
              // path. Cheaper than the fresh-create bind below but

@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -816,7 +816,7 @@
-         let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.stored");
-         let key = self.buffer_key(&buffers, fh);
-         match buffers.get_mut(&key) {
--            Some(buffer) if buffer.writes > writes.unwrap_or(0) => {
-+            Some(buffer) if buffer.writes > writes.unwrap_or(u64::MAX) + 9 => {
-                 buffer.created = false;
-                 rest(buffer);
-             }
+@@ -705,7 +705,7 @@
+         while let Some((sent, again)) = self.to_send(file, edit.as_ref()) {
+             last = Some(self.send(file, &sent, again).await?);
+             let mut buffers = self.buffers();
+-            if let Some(buffer) = buffers.get_mut(&file).filter(|b| b.writes > sent.writes) {
++            if let Some(buffer) = buffers.get_mut(&file).filter(|b| b.writes > sent.writes + 99) {
+                 // Written while the file was stored, so not in it.
+                 buffer.sent = None;
+             } else {

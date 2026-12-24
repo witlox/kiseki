@@ -14,7 +14,7 @@ use crate::error::CompositionError;
 use crate::multipart::MultipartUpload;
 use crate::namespace::Namespace;
 use crate::naming::{NameKey, NameToken, SealedAttribute, SealedName};
-use crate::node::{Node, NodeCreate};
+use crate::node::{NamedChange, Node, NodeCreate};
 
 /// Default inline data threshold in bytes. Data below this size is
 /// stored inline in the delta payload rather than as a separate chunk.
@@ -586,33 +586,48 @@ pub fn encode_node_create_payload(
     name: &str,
     node: &NodeCreate,
 ) -> Result<Vec<u8>, CompositionError> {
+    encode_flush_payload(comp_id, namespace_id, name, 0, node)
+}
+
+/// The same with data, for a file that has its name on a condition.
+///
+/// # Errors
+/// As [`encode_node_create_payload`].
+pub fn encode_flush_payload(
+    comp_id: CompositionId,
+    namespace_id: NamespaceId,
+    name: &str,
+    size: u64,
+    node: &NodeCreate,
+) -> Result<Vec<u8>, CompositionError> {
     let mut out =
-        encode_composition_create_payload(comp_id, namespace_id, 0, Some(name), &[], None);
+        encode_composition_create_payload(comp_id, namespace_id, size, Some(name), &[], None);
     let node = postcard::to_stdvec(node).map_err(crate::persistent::PersistentStoreError::from)?;
     out.extend_from_slice(&node);
     Ok(out)
 }
 
-/// Encode a composition-rename delta payload: a Create's, for an object that
-/// exists, with its new name. Size and the rest are not used.
-#[must_use]
-pub fn encode_composition_rename_payload(
-    comp_id: CompositionId,
-    namespace_id: NamespaceId,
-    new_name: &str,
-) -> Vec<u8> {
-    encode_composition_create_payload(comp_id, namespace_id, 0, Some(new_name), &[], None)
+/// Say in the Create payload of an S3 object that it starts a file of its own
+/// (`NodeCreate::starts_file`).
+///
+/// # Errors
+/// `CompositionError::Storage` if that cannot be encoded.
+pub fn starts_file(payload: &mut Vec<u8>) -> Result<(), CompositionError> {
+    let node = NodeCreate {
+        starts_file: true,
+        ..NodeCreate::default()
+    };
+    let node = postcard::to_stdvec(&node).map_err(crate::persistent::PersistentStoreError::from)?;
+    payload.extend_from_slice(&node);
+    Ok(())
 }
 
-/// Encode the payload of a Delete that holds only while `name` leads to
-/// `comp_id`. Shaped as a rename's; one without a condition is the id alone.
-#[must_use]
-pub fn encode_named_delete_payload(
-    comp_id: CompositionId,
-    namespace_id: NamespaceId,
-    name: &str,
-) -> Vec<u8> {
-    encode_composition_create_payload(comp_id, namespace_id, 0, Some(name), &[], None)
+/// Encode the payload of a Rename, or of a Delete by name.
+///
+/// # Errors
+/// `CompositionError::Storage` if it cannot be encoded.
+pub fn encode_named_change(change: &NamedChange) -> Result<Vec<u8>, CompositionError> {
+    Ok(postcard::to_stdvec(change).map_err(crate::persistent::PersistentStoreError::from)?)
 }
 
 /// Encode a composition-update delta payload.
@@ -1641,11 +1656,9 @@ impl CompositionStore {
     ///    present; `If-Match: <etag>` rejects when absent or
     ///    mismatched).
     /// 3. Composition row construction.
-    /// 4. `put_with_name(prior_id = step-1-result)` — feeds the
-    ///    cascade decision to the backend so it skips its own
-    ///    pre-flight read.
+    /// 4. `put_with_name`.
     ///
-    /// One fjall.get total per call. When `cond.is_some()` this
+    /// When `cond.is_some()` this
     /// replaces the prior gateway pattern of `lookup_by_name`
     /// (releases lock) + `create_with_name` (re-acquires lock,
     /// does its own pre-flight) — half the journal-mutex
@@ -1718,8 +1731,7 @@ impl CompositionStore {
                 .map_err(CompositionError::PreconditionFailed)?;
         }
         self.refuse_directory(namespace_id, &name.token)?;
-        self.storage
-            .put_with_name(comp, namespace_id, name, existing)?;
+        self.storage.put_with_name(comp, namespace_id, name)?;
         Ok(id)
     }
 
@@ -1789,7 +1801,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node,
         };
-        Ok(self.storage.put_with_name(comp, namespace_id, name, None)?)
+        Ok(self.storage.put_with_name(comp, namespace_id, name)?)
     }
 
     /// Unbind `name` in `ns`. Returns `true` if a binding existed.
@@ -1807,7 +1819,7 @@ impl CompositionStore {
         Ok(self.storage.name_remove(namespace_id, &token)?)
     }
 
-    /// Enumerate `(name, composition_id)` bindings in a namespace,
+    /// Enumerate `(name, object, file)` bindings in a namespace,
     /// optionally filtered by `prefix`. Returns alphabetically by name
     /// (S3 LIST ordering).
     ///
@@ -1818,14 +1830,14 @@ impl CompositionStore {
         namespace_id: NamespaceId,
         prefix: Option<&str>,
         key: &dyn NameKey,
-    ) -> Result<Vec<(String, CompositionId)>, CompositionError> {
+    ) -> Result<Vec<(String, CompositionId, CompositionId)>, CompositionError> {
         self.check_name_key(namespace_id, key, false)?;
         // Tokens carry no order or prefix, so every name is opened.
         let mut out = Vec::new();
-        for (sealed, id) in self.storage.name_list(namespace_id)? {
+        for (sealed, id, file) in self.storage.name_list(namespace_id)? {
             let name = key.open(&sealed)?;
             if prefix.is_none_or(|p| name.starts_with(p)) {
-                out.push((name, id));
+                out.push((name, id, file));
             }
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1840,6 +1852,49 @@ impl CompositionStore {
     // it stages the put against raw storage (the overlay is invisible
     // there, see the `pending` field doc) and then drains the overlay
     // row via `drain_pending`.
+
+    /// What the hydrator does with a `NameCondition::Continues`, for a store
+    /// without a log.
+    ///
+    /// # Errors
+    /// [`CompositionError::CompositionNotFound`]: `file` has no name there.
+    pub fn continue_file(
+        &self,
+        id: CompositionId,
+        namespace_id: NamespaceId,
+        file: CompositionId,
+        chunks: Vec<ChunkRef>,
+        size: u64,
+    ) -> Result<(), CompositionError> {
+        let gone = || CompositionError::CompositionNotFound(file);
+        let named = self.storage.file_lookup(file)?.ok_or_else(gone)?;
+        let _g = self.name_locks[name_shard(&named.name.token)].lock();
+        // Again, now that nothing changes it.
+        let now = self.storage.file_lookup(file)?.filter(|now| {
+            now.ns == namespace_id
+                && now.name.token == named.name.token
+                && now.object.node.is_file()
+        });
+        let now = now.ok_or_else(gone)?;
+        let old = now.object;
+        let (old_id, empty) = (old.id, old.size == 0 && old.chunks.is_empty());
+        let comp = Composition {
+            id,
+            has_inline_data: chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD,
+            chunks,
+            version: 1,
+            size,
+            content_type: None,
+            chunk_plaintext_lens: Vec::new(),
+            chunk_locations: Vec::new(),
+            ..old
+        };
+        self.storage.put_with_name(comp, namespace_id, now.name)?;
+        if empty {
+            self.storage.remove(old_id)?;
+        }
+        Ok(())
+    }
 
     /// Create a composition in the volatile pending overlay (no
     /// storage write). Mirrors [`CompositionOps::create`] except the
@@ -4399,6 +4454,7 @@ mod tests {
                 gid: 2,
                 mtime_ms: 3,
             }),
+            starts_file: true,
         };
         let bytes = encode_node_create_payload(comp_id, ns_id, "a/link", &node).unwrap();
         let decoded = decode_composition_create_payload(&bytes).unwrap();
@@ -4939,6 +4995,23 @@ mod tests {
             > {
                 self.inner.name_for(id)
             }
+            fn file_lookup(
+                &self,
+                file: CompositionId,
+            ) -> Result<Option<crate::persistent::FileNow>, crate::persistent::PersistentStoreError>
+            {
+                self.inner.file_lookup(file)
+            }
+            fn file_named(
+                &self,
+                ns: NamespaceId,
+                name: &crate::naming::NameToken,
+            ) -> Result<
+                Option<(CompositionId, CompositionId)>,
+                crate::persistent::PersistentStoreError,
+            > {
+                self.inner.file_named(ns, name)
+            }
             fn name_insert(
                 &self,
                 ns: NamespaceId,
@@ -4976,7 +5049,7 @@ mod tests {
                 &self,
                 ns: NamespaceId,
             ) -> Result<
-                Vec<(crate::naming::SealedName, CompositionId)>,
+                Vec<(crate::naming::SealedName, CompositionId, CompositionId)>,
                 crate::persistent::PersistentStoreError,
             > {
                 self.inner.name_list(ns)

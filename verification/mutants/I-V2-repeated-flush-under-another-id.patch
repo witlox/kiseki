@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -725,7 +725,8 @@
+         let mut buffers = self.buffers();
+         let buffer = buffers.get_mut(&file)?;
+         if let Some(sent) = &buffer.sent {
+-            return Some((sent.clone(), true));
++            let id = CompositionId(uuid::Uuid::new_v4()); // MUTANT
++            return Some((Sent { id, ..sent.clone() }, true));
+         }
+         let sent = Sent {
+             id: CompositionId(uuid::Uuid::new_v4()),

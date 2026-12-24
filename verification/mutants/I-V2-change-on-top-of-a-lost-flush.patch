@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -595,8 +595,8 @@
+             .as_ref()
+             .is_some_and(|s| s.edit.as_ref() == Some(&edit));
+         if !again {
+-            if sent.is_some() {
+-                // If the log has it already, others may have stored the file
++            if false {
++                // MUTANT. If the log has it already, others may have stored the file
+                 // since: this change is one of what is there now.
+                 self.flush_locked(file, None).await?;
+             }

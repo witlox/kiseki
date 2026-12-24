@@ -3,18 +3,20 @@
 //! Maps NFS file handles to compositions, provides stat/readdir, and
 //! delegates read/write to `NfsGateway<GatewayOps>`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_composition::node::{NameCondition, NodeCreate, NodeKind};
+use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
 use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, NfsWriteResponse};
 use crate::nfs4_server::SessionManager;
-use crate::nfs_dir::{parent_of, DirectoryIndex};
+use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
-use crate::ops::{GatewayOps, NodeInfo};
+use crate::ops::{FileNow, FileRef, GatewayOps, ReadSurface};
 use kiseki_common::locks::LockOrDie;
 
 /// NFS file handle — 32-byte opaque identifier.
@@ -27,13 +29,8 @@ pub type FileHandle = [u8; 32];
 ///   Directory → NF3DIR (2) / NF4DIR (2)
 ///   Symlink   → NF3LNK (5) / NF4LNK (5)
 ///
-/// The Symlink variant (#53) lets `getattr` report the correct
-/// type for fhs registered as `HandleEntry::Symlink`. Without it,
-/// `ln -s` over a kernel NFSv4 mount creates the link entry but
-/// the kernel sees the file as a regular file and calls READ on
-/// it instead of READLINK, returning the raw target-path bytes
-/// (Group V #1 saved us from outright EIO but the link still
-/// doesn't behave like a symlink to userspace tools).
+/// Without `Symlink` a client calls READ on a symlink instead of READLINK
+/// (#53).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
     Regular,
@@ -53,190 +50,118 @@ pub struct NfsAttrs {
     pub fileid: u64,
     /// Another number whenever the file holds something else.
     pub change: u64,
+    /// When it was last written, since 1970: mtime and ctime. A client keeps
+    /// what it has cached of a file while this is the same.
+    pub modified: Duration,
 }
 
-/// File handle registry — maps handles to namespace/composition IDs.
-pub struct HandleRegistry {
-    handles: Mutex<HashMap<FileHandle, HandleEntry>>,
-    root_handles: Mutex<HashMap<NamespaceId, FileHandle>>,
-}
-
-#[derive(Clone, Debug)]
-enum HandleEntry {
-    /// Pseudo-root: the empty parent directory the kernel sees from
-    /// `PUTROOTFH`. Has a single virtual child entry pointing at the
-    /// namespace root via `LOOKUP("default")`. Distinct fileid from
-    /// the namespace root so the kernel doesn't see a path-resolution
-    /// loop (Phase 15c.2 mount fix).
+/// What a handle leads to. A handle says all there is to know, so it means the
+/// same on every node and after a restart: the id of a file, of a directory or
+/// of a symlink, which it keeps when it is overwritten or renamed. A client can
+/// make one up. It reaches nothing that a LOOKUP would not: tenant and
+/// namespace are the server's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleKind {
+    /// The parent of the namespace root, from `PUTROOTFH`. It has the names of
+    /// the root, and `default`, which is the root.
     PseudoRoot,
-    Root {
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-    },
-    File {
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-        composition_id: CompositionId,
-    },
+    /// The namespace root.
+    Root,
+    /// See [`FileNow::file`].
+    File(CompositionId),
+    /// As [`Self::File`].
+    Directory(CompositionId),
+    /// As [`Self::File`].
+    Symlink(CompositionId),
+    /// An object, whatever its name. It can be read and not be written to.
+    Object(CompositionId),
 }
 
-/// The byte after the row's id in the handle of a directory or a symlink. Such
-/// a handle says all there is to know, so it means the same on every node and
-/// after a restart. A client can make one: the row says whether it is true.
+/// The byte after the id.
+const FILE_MARK: u8 = 0;
+const ROOT_MARK: u8 = 0xFF;
 const DIRECTORY_MARK: u8 = 0xFE;
 const SYMLINK_MARK: u8 = 0xFC;
+const OBJECT_MARK: u8 = 0xFB;
 
-fn marked_handle(id: CompositionId, mark: u8) -> FileHandle {
+/// Its number differs from the root's, or the kernel sees a loop in the path
+/// (Phase 15c.2).
+const PSEUDO_ROOT: FileHandle = [0xFD; 32];
+
+fn marked_handle(id: uuid::Uuid, mark: u8) -> FileHandle {
     let mut fh = [0u8; 32];
-    fh[..16].copy_from_slice(id.0.as_bytes());
+    fh[..16].copy_from_slice(id.as_bytes());
     fh[16] = mark;
     fh
 }
 
-fn has_mark(fh: &FileHandle, mark: u8) -> bool {
-    fh[16] == mark && fh[17..] == [0; 15]
+/// The handle of a file.
+#[must_use]
+pub fn file_handle(file: CompositionId) -> FileHandle {
+    marked_handle(file.0, FILE_MARK)
 }
 
-impl HandleRegistry {
-    pub fn new() -> Self {
-        Self {
-            handles: Mutex::new(HashMap::new()),
-            root_handles: Mutex::new(HashMap::new()),
-        }
-    }
+/// The handle of an object, for one that has no name.
+#[must_use]
+pub fn object_handle(object: CompositionId) -> FileHandle {
+    marked_handle(object.0, OBJECT_MARK)
+}
 
-    /// The pseudo-root file handle — what `PUTROOTFH` returns. This
-    /// is a stable 32-byte sentinel distinct from any namespace root,
-    /// so the kernel sees a different fileid for "/" vs "/default"
-    /// (Phase 15c.2: avoids `mount(2): Too many levels of symbolic
-    /// links` from kernel loop detection).
+/// Makes and reads the handles of a namespace.
+pub struct Handles {
+    namespace_id: NamespaceId,
+}
+
+impl Handles {
+    /// What `PUTROOTFH` returns.
     pub fn pseudo_root_handle(&self) -> FileHandle {
-        // 0xFD-stuffed handle ⇒ fileid bytes differ from any
-        // namespace_id-derived root_handle. Trailing 0xFD also
-        // marks "pseudo-root" for the dispatcher.
-        let mut fh = [0xFDu8; 32];
-        fh[31] = 0xFD;
-        // Idempotent insert.
-        self.handles
-            .lock()
-            .lock_or_die("nfs_ops.unknown")
-            .entry(fh)
-            .or_insert(HandleEntry::PseudoRoot);
-        fh
+        PSEUDO_ROOT
     }
 
-    /// Whether this handle is the pseudo-root (the parent of the
-    /// namespace alias). Distinguished from `is_root()` (namespace
-    /// root) so dispatch logic can route LOOKUP("default") correctly.
+    /// The handle of the namespace root.
+    pub fn root_handle(&self) -> FileHandle {
+        marked_handle(self.namespace_id.0, ROOT_MARK)
+    }
+
+    /// What `fh` leads to, if a server can have made it.
+    pub fn kind(&self, fh: &FileHandle) -> Option<HandleKind> {
+        if *fh == PSEUDO_ROOT {
+            return Some(HandleKind::PseudoRoot);
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&fh[..16]);
+        let id = CompositionId(uuid::Uuid::from_bytes(id));
+        if id.0.is_nil() || fh[17..] != [0; 15] {
+            return None;
+        }
+        match fh[16] {
+            FILE_MARK => Some(HandleKind::File(id)),
+            DIRECTORY_MARK => Some(HandleKind::Directory(id)),
+            SYMLINK_MARK => Some(HandleKind::Symlink(id)),
+            OBJECT_MARK => Some(HandleKind::Object(id)),
+            ROOT_MARK if id.0 == self.namespace_id.0 => Some(HandleKind::Root),
+            _ => None,
+        }
+    }
+
+    /// Is this the parent of the namespace root?
     pub fn is_pseudo_root(&self, fh: &FileHandle) -> bool {
-        let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        matches!(handles.get(fh), Some(HandleEntry::PseudoRoot))
-    }
-
-    /// Get or create a root directory handle for a namespace.
-    pub fn root_handle(&self, namespace_id: NamespaceId, tenant_id: OrgId) -> FileHandle {
-        let mut roots = self.root_handles.lock().lock_or_die("nfs_ops.unknown");
-        if let Some(&fh) = roots.get(&namespace_id) {
-            return fh;
-        }
-        let mut fh = [0u8; 32];
-        fh[..16].copy_from_slice(namespace_id.0.as_bytes());
-        fh[16] = 0xFF; // marker for root handle
-
-        roots.insert(namespace_id, fh);
-        self.handles.lock().lock_or_die("nfs_ops.unknown").insert(
-            fh,
-            HandleEntry::Root {
-                namespace_id,
-                tenant_id,
-            },
-        );
-        fh
-    }
-
-    /// Create a file handle for a composition.
-    pub fn file_handle(
-        &self,
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-        composition_id: CompositionId,
-    ) -> FileHandle {
-        let mut fh = [0u8; 32];
-        fh[..16].copy_from_slice(composition_id.0.as_bytes());
-        self.handles.lock().lock_or_die("nfs_ops.unknown").insert(
-            fh,
-            HandleEntry::File {
-                namespace_id,
-                tenant_id,
-                composition_id,
-            },
-        );
-        fh
-    }
-
-    /// Look up a handle. Returns `None` if not found.
-    pub fn lookup(&self, fh: &FileHandle) -> Option<(NamespaceId, OrgId, Option<CompositionId>)> {
-        let mut fh = *fh;
-        if has_mark(&fh, DIRECTORY_MARK) || has_mark(&fh, SYMLINK_MARK) {
-            // In the namespace that this registry serves.
-            let roots = self.root_handles.lock().lock_or_die("nfs_ops.unknown");
-            fh = *roots.values().next()?;
-        }
-        let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        handles.get(&fh).and_then(|entry| match entry {
-            HandleEntry::PseudoRoot => None, // pseudo-root has no namespace
-            HandleEntry::Root {
-                namespace_id,
-                tenant_id,
-            } => Some((*namespace_id, *tenant_id, None)),
-            HandleEntry::File {
-                namespace_id,
-                tenant_id,
-                composition_id,
-            } => Some((*namespace_id, *tenant_id, Some(*composition_id))),
-        })
+        *fh == PSEUDO_ROOT
     }
 
     /// Is this handle a symbolic link?
     pub fn is_symlink(&self, fh: &FileHandle) -> bool {
-        has_mark(fh, SYMLINK_MARK)
+        matches!(self.kind(fh), Some(HandleKind::Symlink(_)))
     }
 
-    /// Check if a handle is a root directory.
-    pub fn is_root(&self, fh: &FileHandle) -> bool {
-        let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        matches!(handles.get(fh), Some(HandleEntry::Root { .. }))
-    }
-
-    /// Check if a handle is a directory (root *or* subdirectory).
-    /// Used by `lookup_by_name` to set the right `FileType` on
-    /// the returned attrs and by NFSv4 `getattr` to decide
-    /// `FATTR4_TYPE`.
+    /// Is this handle a directory, a root included?
     pub fn is_directory(&self, fh: &FileHandle) -> bool {
-        let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        let root = handles.get(fh);
-        has_mark(fh, DIRECTORY_MARK)
-            || matches!(
-                root,
-                Some(HandleEntry::Root { .. } | HandleEntry::PseudoRoot)
-            )
-    }
-
-    /// Repoint a `File` handle entry at a new `composition_id`.
-    /// Used when the pending-fh CREATE path's flush writes data —
-    /// the placeholder `comp_id` minted by `create_pending_named`
-    /// is replaced with the real one returned by `gateway.write()`,
-    /// so any client still holding the original fh keeps reading
-    /// the correct composition. No-op if the entry isn't a `File`.
-    pub fn repoint_file(&self, fh: &FileHandle, new_comp_id: CompositionId) {
-        let mut handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        if let Some(HandleEntry::File { composition_id, .. }) = handles.get_mut(fh) {
-            *composition_id = new_comp_id;
-        }
+        use HandleKind::{Directory, PseudoRoot, Root};
+        matches!(self.kind(fh), Some(PseudoRoot | Root | Directory(_)))
     }
 }
 
-/// NFS operations context — wraps gateway + handle registry + lock manager.
+/// NFS operations context: the gateway, and what one server remembers.
 ///
 /// Methods are async-native: they `.await` gateway ops directly
 /// instead of `block_on`-ing into a sub-runtime. Lifts NFS PUT from
@@ -244,10 +169,12 @@ impl HandleRegistry {
 /// to native-equivalent throughput.
 pub struct NfsContext<G: GatewayOps> {
     pub gateway: NfsGateway<G>,
-    pub handles: HandleRegistry,
-    pub dir_index: DirectoryIndex,
-    /// Held by whoever changes what a name of `dir_index` leads to.
-    names: Arc<crate::nfs_dir::NameLocks>,
+    pub handles: Handles,
+    /// Held by whoever changes what a name leads to, or stores a file.
+    names: NameLocks,
+    /// Changes of names that were sent and had no answer, by the old and the
+    /// new name: the client asks again.
+    unanswered: Mutex<HashMap<ChangedName, Unanswered>>,
     pub locks: LockManager,
     /// NFSv4 session/state tracker (OPEN, CLOSE, lock stateids).
     pub sessions: Arc<SessionManager>,
@@ -260,10 +187,9 @@ pub struct NfsContext<G: GatewayOps> {
     pub mds_layout_manager: Option<Arc<crate::pnfs::MdsLayoutManager>>,
     pub tenant_id: OrgId,
     pub namespace_id: NamespaceId,
-    /// Per-file write buffer. NFS clients write sequentially at
-    /// increasing offsets; the buffer accumulates all writes and
-    /// flushes to a single composition on CLOSE or COMMIT.
-    pub write_buffers: Mutex<HashMap<FileHandle, WriteBuffer>>,
+    /// What was written to each file and is not stored yet. CLOSE and COMMIT
+    /// store it as one object.
+    write_buffers: Mutex<HashMap<CompositionId, WriteBuffer>>,
     write_verifier: Mutex<WriteVerifier>,
 }
 
@@ -289,33 +215,41 @@ impl<G: GatewayOps> NfsContext<G> {
     /// `NFS4ERR_DELAY` and the client retries. `TenantShredded` is final.
     pub async fn posix_read_floor(&self) -> Result<(), GatewayError> {
         let met = self.gateway.posix_read_floor(self.namespace_id).await;
-        self.forget_shredded_names(&met);
+        self.forget_shredded(&met);
         met
     }
 
-    /// I-L7: whether the names in `dir_index` may still be used. They are
-    /// in clear, so they end with the tenant's keys: while a key is only
-    /// missing they stay but are not answered from (pending creates exist
-    /// nowhere else); a shred removes them.
+    /// I-L7: whether names may still be read. What this server holds in memory
+    /// is in clear, so it ends with the tenant's keys: while a key is only
+    /// missing it stays; a shred removes it.
     ///
     /// # Errors
     /// `ServiceUnavailable` or `TenantShredded`.
     pub async fn names_readable(&self) -> Result<(), GatewayError> {
         let readable = self.gateway.names_readable(self.namespace_id).await;
-        self.forget_shredded_names(&readable);
+        self.forget_shredded(&readable);
         readable
     }
 
-    fn forget_shredded_names(&self, verdict: &Result<(), GatewayError>) {
-        if matches!(verdict, Err(GatewayError::TenantShredded(_))) {
-            let names = self.dir_index.clear(self.namespace_id);
-            if names > 0 {
-                tracing::info!(names, "NFS: tenant shredded; its cached names are gone");
-            }
+    /// Whether this server holds names or data in memory.
+    pub fn holds_clear_text(&self) -> bool {
+        !self.unanswered().is_empty() || !self.buffers().is_empty()
+    }
+
+    fn forget_shredded(&self, verdict: &Result<(), GatewayError>) {
+        if !matches!(verdict, Err(GatewayError::TenantShredded(_))) {
+            return;
+        }
+        self.unanswered().clear();
+        // It can never be stored.
+        let mut buffers = self.buffers();
+        if !buffers.is_empty() {
+            tracing::info!("NFS: tenant shredded; what its clients wrote is gone");
+            self.renew_verifier();
+            buffers.clear();
         }
     }
 
-    /// Create a new NFS context.
     /// Create a new NFS context with default (empty) pNFS layout manager.
     pub fn new(gateway: NfsGateway<G>, tenant_id: OrgId, namespace_id: NamespaceId) -> Self {
         Self::with_storage_nodes(gateway, tenant_id, namespace_id, Vec::new())
@@ -343,15 +277,11 @@ impl<G: GatewayOps> NfsContext<G> {
         storage_nodes: Vec<String>,
         mds_layout_manager: Option<Arc<crate::pnfs::MdsLayoutManager>>,
     ) -> Self {
-        let handles = HandleRegistry::new();
-        // Register root handle.
-        handles.root_handle(namespace_id, tenant_id);
-
         Self {
             gateway,
-            handles,
-            dir_index: DirectoryIndex::new(),
-            names: Arc::default(),
+            handles: Handles { namespace_id },
+            names: NameLocks::default(),
+            unanswered: Mutex::default(),
             locks: LockManager::default(),
             sessions: Arc::new(SessionManager::new()),
             layouts: Mutex::new(crate::pnfs::LayoutManager::new(storage_nodes)),
@@ -369,32 +299,17 @@ impl<G: GatewayOps> NfsContext<G> {
             self.directory(fh).await?;
             return Ok(directory_attrs(fh));
         }
-        if self.handles.is_symlink(fh) {
-            let target = self.readlink(fh).await?;
-            return Ok(symlink_attrs(fh, &target));
-        }
-        // Phase 15c.3 (B1): a client does not read a file whose size is 0, so
-        // that is the answer only for one that is empty.
-        let floor = crate::ops::ReadSurface::PosixFloorMet;
-        let (comp_id, size) = match self.open_file(fh, floor).await? {
-            OpenFile::Named((ns, tenant, id)) | OpenFile::Unnamed((ns, tenant, id)) => {
-                let size = answered(self.gateway.object_size(tenant, ns, id).await)?;
-                (id, size.flatten().unwrap_or(0))
+        let now = match self.handles.kind(fh) {
+            Some(HandleKind::Symlink(id)) => {
+                let now = self.node(id).await?;
+                now.filter(|n| matches!(n.kind, NodeKind::Symlink(_)))
+                    .ok_or_else(gone)?
             }
-            OpenFile::Empty => (object_of(fh), 0),
+            // A client does not read a file whose size is 0, so that is the
+            // answer only for one that is empty.
+            _ => self.opened(fh, ReadSurface::PosixFloorMet).await?,
         };
-
-        Ok(NfsAttrs {
-            file_type: FileType::Regular,
-            size,
-            mode: 0o644,
-            nlink: 1,
-            uid: 0,
-            gid: 0,
-            // The handle stays when a flush gives the file a new object.
-            fileid: number(fh),
-            change: number(comp_id.0.as_bytes()),
-        })
+        Ok(attrs_of(fh, &now))
     }
 
     /// Read from a file handle, waiting for the I-V3 POSIX read floor.
@@ -421,13 +336,11 @@ impl<G: GatewayOps> NfsContext<G> {
             .await
     }
 
-    /// I-V2: a read is answered from the store. What was written through a
-    /// handle of this file is stored first. Whether there was anything.
+    /// I-V2: a read is answered from the store. What was written to this file is
+    /// stored first. Whether there was anything.
     async fn store_written(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
-        if self.unstored(fh).is_none_or(|writes| writes == 0) {
-            return Ok(false);
-        }
         match self.flush_writes(fh).await {
+            Ok(stored) => Ok(stored.is_some()),
             Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::NotFound(_))) => Err(e),
             Err(e) => {
                 // Dropped. Whoever wrote it sees that on COMMIT, and this
@@ -435,53 +348,63 @@ impl<G: GatewayOps> NfsContext<G> {
                 tracing::warn!(error = %e, "nfs: buffered writes not stored");
                 Ok(true)
             }
-            Ok(_) => Ok(true),
         }
     }
 
+    /// What `id` is now, a file, a directory or a symlink, as far as this node
+    /// has applied the log; `None` if there is no such thing.
+    async fn node(&self, id: CompositionId) -> Result<Option<FileNow>, GatewayError> {
+        self.find(FileRef::Id(id), ReadSurface::PosixFloorMet).await
+    }
+
+    /// The same by name.
+    async fn named(&self, name: &str) -> Result<Option<FileNow>, GatewayError> {
+        self.find(FileRef::Name(name), ReadSurface::PosixFloorMet)
+            .await
+    }
+
+    async fn find(
+        &self,
+        which: FileRef<'_>,
+        surface: ReadSurface,
+    ) -> Result<Option<FileNow>, GatewayError> {
+        let (tenant, ns) = (self.tenant_id, self.namespace_id);
+        let found = self.gateway.file_now(tenant, ns, which, surface).await;
+        Ok(answered(found)?.flatten())
+    }
+
     /// What an open handle leads to now, after the read floor of `surface`.
-    /// Another node or protocol may have replaced the file's object, renamed
-    /// the file or removed it.
+    /// Another node or protocol may have overwritten the file, renamed it or
+    /// removed it.
     ///
     /// # Errors
     /// `NotFound`: the file is gone. `ProtocolError`: `fh` is not a file's.
-    async fn open_file(
-        &self,
-        fh: &FileHandle,
-        surface: crate::ops::ReadSurface,
-    ) -> Result<OpenFile, GatewayError> {
-        let known = self.dir_index.name_for(self.namespace_id, fh);
-        if self.created_here(fh) {
-            let there = match known {
-                Some(name) => self.lookup_by_name(&name).await?,
-                None => None,
-            };
-            let stored = there.filter(|(_, attrs)| attrs.size > 0);
-            let object = stored.and_then(|(at, _)| self.object_now(&at));
-            return Ok(object.map_or(OpenFile::Empty, OpenFile::Named));
-        }
-        let Some(object) = self.object_now(fh) else {
-            let why = match self.handles.lookup(fh) {
-                Some(_) => "expected file handle",
-                None => "stale file handle",
-            };
-            return Err(GatewayError::ProtocolError(why.into()));
+    async fn opened(&self, fh: &FileHandle, surface: ReadSurface) -> Result<FileNow, GatewayError> {
+        let object = match self.handles.kind(fh) {
+            Some(HandleKind::File(file)) => {
+                let now = self.find(FileRef::Id(file), surface).await?;
+                // One can be made up from a directory's.
+                let now = now.filter(|now| now.kind == NodeKind::File);
+                return now.ok_or_else(gone);
+            }
+            Some(HandleKind::Object(object)) => object,
+            Some(_) => return Err(GatewayError::ProtocolError("expected file handle".into())),
+            None => return Err(GatewayError::ProtocolError("stale file handle".into())),
         };
-        let Some(known) = known else {
-            return Ok(OpenFile::Unnamed(object));
-        };
-        let (ns, tenant, id) = object;
-        let name = self.gateway.current_name(tenant, ns, id, surface).await?;
-        if name.as_ref() == Some(&known) {
-            return Ok(OpenFile::Named(object));
+        if surface == ReadSurface::Posix {
+            self.posix_read_floor().await?;
         }
-        // Renamed, and this moves the handle along; or replaced, and it leads
-        // to what has the name now.
-        let there = self.lookup_by_name(&name.unwrap_or(known)).await?;
-        there
-            .and_then(|(at, _)| self.object_now(&at))
-            .map(OpenFile::Named)
-            .ok_or_else(|| GatewayError::NotFound("the file was removed".into()))
+        let (tenant, ns) = (self.tenant_id, self.namespace_id);
+        let size = answered(self.gateway.object_size(tenant, ns, object).await)?;
+        Ok(FileNow {
+            file: object,
+            name: String::new(),
+            object,
+            kind: NodeKind::File,
+            size: size.flatten().ok_or_else(gone)?,
+            verifier: None,
+            at_ms: 0,
+        })
     }
 
     /// The object that a layout of the file names: a data server reads what
@@ -491,27 +414,22 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         fh: &FileHandle,
     ) -> Result<Option<ObjectOf>, GatewayError> {
-        use crate::ops::ReadSurface::{Posix, PosixFloorMet};
         // The COMPOUND met the floor before this operation.
         let stored = self.store_written(fh).await?;
-        let floor = if stored { Posix } else { PosixFloorMet };
-        match self.open_file(fh, floor).await? {
-            OpenFile::Named(object) => Ok(Some(object)),
-            OpenFile::Empty => Ok(None),
-            OpenFile::Unnamed(object) => {
-                let (ns, tenant, id) = object;
-                // The handle can be made up from a directory's or a symlink's.
-                if !self
-                    .node(id)
-                    .await?
-                    .is_some_and(|n| n.kind == NodeKind::File)
-                {
-                    return Ok(None);
-                }
-                let name = self.gateway.current_name(tenant, ns, id, floor).await?;
-                Ok(name.map(|_| object))
-            }
+        let floor = if stored {
+            ReadSurface::Posix
+        } else {
+            ReadSurface::PosixFloorMet
+        };
+        let now = self.opened(fh, floor).await?;
+        // An empty file has nothing to read, and its first write replaces the
+        // object.
+        if now.size == 0 {
+            return Ok(None);
         }
+        let (ns, tenant, id) = (self.namespace_id, self.tenant_id, now.object);
+        let name = self.gateway.current_name(tenant, ns, id, floor).await?;
+        Ok(name.map(|_| (ns, tenant, id)))
     }
 
     async fn read_with_surface(
@@ -519,54 +437,43 @@ impl<G: GatewayOps> NfsContext<G> {
         fh: &FileHandle,
         offset: u64,
         count: u32,
-        surface: crate::ops::ReadSurface,
+        surface: ReadSurface,
     ) -> Result<NfsReadResponse, GatewayError> {
         let stored = self.store_written(fh).await?;
-        let mut surface = if stored {
-            crate::ops::ReadSurface::Posix
-        } else {
-            surface
-        };
-        let (ns_id, tenant_id, comp_id) = match self.open_file(fh, surface).await? {
-            OpenFile::Named(object) => {
-                surface = crate::ops::ReadSurface::PosixFloorMet;
-                object
-            }
-            OpenFile::Unnamed(object) => object,
-            OpenFile::Empty => {
-                return Ok(NfsReadResponse {
-                    data: Vec::new(),
-                    eof: true,
-                })
-            }
-        };
-
+        let surface = if stored { ReadSurface::Posix } else { surface };
+        let now = self.opened(fh, surface).await?;
+        if now.size == 0 {
+            // The object of an empty file goes when the file is written to.
+            return Ok(NfsReadResponse {
+                data: Vec::new(),
+                eof: true,
+            });
+        }
         self.gateway
             .read(NfsReadRequest {
-                tenant_id,
-                namespace_id: ns_id,
-                composition_id: comp_id,
+                tenant_id: self.tenant_id,
+                namespace_id: self.namespace_id,
+                composition_id: now.object,
                 offset,
                 count,
-                surface,
+                surface: ReadSurface::PosixFloorMet,
             })
             .await
     }
 
-    /// The object that `fh` leads to; `None` if it is not one of a file. A
-    /// handle that is not known here can be an object's id and zeros: a client
-    /// makes that of an object that S3 stored (`remote_nfs::v4`).
-    pub(crate) fn object_now(&self, fh: &FileHandle) -> Option<ObjectOf> {
-        match self.handles.lookup(fh) {
-            Some((ns, tenant, id)) => Some((ns, tenant, id?)),
-            None if fh[16..] == [0; 16] => Some((self.namespace_id, self.tenant_id, object_of(fh))),
-            None => None,
+    /// The file that `fh` can change.
+    fn file_of(&self, fh: &FileHandle) -> Result<CompositionId, GatewayError> {
+        match self.handles.kind(fh) {
+            Some(HandleKind::File(file)) => Ok(file),
+            // Which file it is a version of is not known, if of any.
+            Some(HandleKind::Object(_)) => Err(GatewayError::ReadOnlyNamespace),
+            Some(_) => Err(GatewayError::InvalidArgument("not a file".into())),
+            None => Err(gone()),
         }
     }
 
     /// Write `data` at `offset`. It is stored by the next
-    /// [`Self::flush_writes`]; a file has one buffer, whichever of its handles
-    /// is written through.
+    /// [`Self::flush_writes`].
     ///
     /// # Errors
     /// [`GatewayError::FileTooLarge`] past [`MAX_FILE_BYTES`], and
@@ -581,13 +488,22 @@ impl<G: GatewayOps> NfsContext<G> {
         if data.is_empty() {
             return Ok(());
         }
-        self.edit(fh, |file| put_at(file, end, data)).await
+        let file = self.file_of(fh)?;
+        let edit = Edit::Write(end, Cow::Borrowed(data));
+        if let Some(buffer) = self.buffers().get_mut(&file) {
+            buffer.apply(&edit);
+            return Ok(());
+        }
+        // A flush takes the same lock, so none comes between what is loaded and
+        // the buffer it goes into.
+        let _file = self.lock_file(file).await;
+        self.edit_locked(file, &edit).await
     }
 
     /// WRITE: [`Self::buffer_write`], or stored before the answer if the
     /// client asks for that (`stable` is not 0, RFC 8881 §18.32.3). Returns
     /// how it was committed, `UNSTABLE` or `FILE_SYNC`.
-    pub(crate) async fn write_at(
+    pub async fn write_at(
         &self,
         fh: &FileHandle,
         offset: u64,
@@ -602,8 +518,8 @@ impl<G: GatewayOps> NfsContext<G> {
         if data.is_empty() {
             self.commit_writes(fh).await?;
         } else {
-            self.edit_stored(fh, true, |file| put_at(file, end, data))
-                .await?;
+            let edit = Edit::Write(end, Cow::Borrowed(data));
+            self.edit_stored(fh, edit).await?;
         }
         Ok(2)
     }
@@ -625,218 +541,107 @@ impl<G: GatewayOps> NfsContext<G> {
             return Err(GatewayError::FileTooLarge);
         }
         let len = usize::try_from(size).map_err(|_| GatewayError::FileTooLarge)?;
-        self.edit_stored(fh, size > 0, |file| file.resize(len, 0))
-            .await
+        self.edit_stored(fh, Edit::Size(len)).await
     }
 
-    /// Change the file's buffer, which starts as what the file holds now.
-    async fn edit(
-        &self,
-        fh: &FileHandle,
-        change: impl FnOnce(&mut Vec<u8>),
-    ) -> Result<(), GatewayError> {
-        let write = |buffer: &mut WriteBuffer| {
-            change(&mut buffer.data);
-            buffer.writes += 1;
-        };
-        let has_writes = |b: &&mut WriteBuffer| b.writes > 0;
-        {
-            let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.edit");
-            let key = self.buffer_key(&buffers, fh);
-            if let Some(buffer) = buffers.get_mut(&key).filter(has_writes) {
-                write(buffer);
-                return Ok(());
-            }
+    fn buffers(&self) -> std::sync::MutexGuard<'_, HashMap<CompositionId, WriteBuffer>> {
+        self.write_buffers.lock().lock_or_die("nfs_ops.buffers")
+    }
+
+    /// Held while the file's buffer is made or stored. No name has a NUL in it.
+    async fn lock_file(&self, file: CompositionId) -> NamesLocked<'_> {
+        self.names.lock(&format!("\0{}", file.0)).await
+    }
+
+    /// Change the file's buffer, which starts as what the file holds now, for a
+    /// caller that has locked the file.
+    async fn edit_locked(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), GatewayError> {
+        if let Some(buffer) = self.buffers().get_mut(&file) {
+            buffer.apply(edit);
+            return Ok(());
         }
-        // A flush takes the same lock, so none comes between what is loaded
-        // here and the buffer it goes into.
-        let (name, _file) = self.lock_file(fh).await;
-        let loaded = match self.buffered(fh) {
-            Some(buffer) => {
-                buffer.check_name(name.as_deref())?;
-                Vec::new() // not used
-            }
-            None => self.contents(fh, name.as_deref(), true).await?,
+        let mut buffer = WriteBuffer {
+            data: Arc::new(self.contents(file, *edit != Edit::Size(0)).await?),
+            writes: 0,
+            sent: None,
         };
-        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.edit");
-        let key = self.buffer_key(&buffers, fh);
-        let buffer = buffers.entry(key).or_default();
-        if buffer.writes == 0 {
-            buffer.data = loaded;
-            buffer.named = name.is_some();
-            if let Some(name) = &name {
-                // Another node may have stored it since it was created here.
-                buffer.created = self.kept_here(name);
-            }
-        }
-        write(buffer);
+        buffer.apply(edit);
+        self.buffers().insert(file, buffer);
         Ok(())
     }
 
-    /// Change the file, starting from nothing unless `keep`, and store it on
-    /// disk before this returns. If it cannot be stored nothing of the change is
-    /// left, and what was in the buffer before still is. If only the disk
-    /// fails, the change is made and the error says that it may not last.
-    async fn edit_stored(
-        &self,
-        fh: &FileHandle,
-        keep: bool,
-        change: impl Fn(&mut Vec<u8>),
-    ) -> Result<(), GatewayError> {
+    /// Change the file and store it on disk before this returns. A client that
+    /// has no answer, or is told to ask again, sends the same change again; if
+    /// that was sent already it is not made anew, or it would undo what others
+    /// stored since.
+    async fn edit_stored(&self, fh: &FileHandle, edit: Edit<'_>) -> Result<(), GatewayError> {
+        let file = self.file_of(fh)?;
         {
-            let (name, _file) = self.lock_file(fh).await;
-            let buffer = self.buffered(fh);
-            let writes = buffer.as_ref().map(|b| b.writes);
-            let mut file = match buffer {
-                Some(buffer) => {
-                    self.check_there(name.as_deref(), &buffer).await?;
-                    buffer.data
-                }
-                None => self.contents(fh, name.as_deref(), keep).await?,
-            };
-            change(&mut file);
-            self.store_locked(fh, name.as_deref(), file).await?;
-            // Written while the file was stored, so not in it.
-            self.stored(fh, writes, |buffer| change(&mut buffer.data));
+            let _file = self.lock_file(file).await;
+            let stored = self.edit_and_flush(file, edit).await;
+            self.keep_or_drop(file, &stored);
+            stored?;
         }
         self.gateway.fsync_pending().await
     }
 
-    /// What the file `fh` leads to holds, for a caller that has locked it;
-    /// nothing unless `keep`, but it has to be there.
-    async fn contents(
+    async fn edit_and_flush(
         &self,
-        fh: &FileHandle,
-        name: Option<&str>,
-        keep: bool,
-    ) -> Result<Vec<u8>, GatewayError> {
-        // The last one to store the file may have been another node.
-        self.posix_read_floor().await?;
-        let at = match name {
-            Some(name) => self.lookup_locked(name).await?.ok_or_else(gone)?.0,
-            None => *fh,
-        };
-        if self.handles.is_directory(&at) || self.handles.is_symlink(&at) {
-            return Err(GatewayError::InvalidArgument("not a file".into()));
+        file: CompositionId,
+        edit: Edit<'_>,
+    ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        let sent = self.buffers().get(&file).and_then(|b| b.sent.clone());
+        let again = sent
+            .as_ref()
+            .is_some_and(|s| s.edit.as_ref() == Some(&edit));
+        if !again {
+            if sent.is_some() {
+                // If the log has it already, others may have stored the file
+                // since: this change is one of what is there now.
+                self.flush_locked(file, None).await?;
+            }
+            self.edit_locked(file, &edit).await?;
         }
-        let Some((ns_id, tenant_id, Some(id))) = self.handles.lookup(&at) else {
-            return Err(gone());
-        };
-        let stored = answered(self.gateway.object_size(tenant_id, ns_id, id).await)?;
-        let size = match stored.flatten() {
-            Some(size) => size,
-            // Nothing was stored for it yet.
-            None if name.is_some_and(|n| self.kept_here(n)) => 0,
-            None => return Err(gone()),
-        };
+        self.flush_locked(file, Some(edit.into_owned())).await
+    }
+
+    /// What the file holds; nothing unless `keep`, but it has to be there.
+    async fn contents(&self, file: CompositionId, keep: bool) -> Result<Vec<u8>, GatewayError> {
+        let now = self.opened(&file_handle(file), ReadSurface::Posix).await?;
+        let size = now.size;
         if size > MAX_FILE_BYTES {
             return Err(GatewayError::FileTooLarge);
         }
         if !keep || size == 0 {
             return Ok(Vec::new());
         }
-        let mut file = Vec::new();
-        while (file.len() as u64) < size {
-            let offset = file.len() as u64;
+        let mut data = Vec::new();
+        while (data.len() as u64) < size {
+            let offset = data.len() as u64;
             let part = self.gateway.read(NfsReadRequest {
-                tenant_id,
-                namespace_id: ns_id,
-                composition_id: id,
+                tenant_id: self.tenant_id,
+                namespace_id: self.namespace_id,
+                composition_id: now.object,
                 offset,
                 count: u32::try_from(size - offset).unwrap_or(u32::MAX),
-                surface: crate::ops::ReadSurface::PosixFloorMet,
+                surface: ReadSurface::PosixFloorMet,
             });
             let part = part.await?.data;
             if part.is_empty() {
                 // Storing what came so far would cut the file off.
                 return Err(GatewayError::Upstream("the file ended early".into()));
             }
-            file.extend_from_slice(&part);
+            data.extend_from_slice(&part);
         }
-        Ok(file)
+        Ok(data)
     }
 
-    /// `name` was created here and nothing is stored for it yet.
-    fn kept_here(&self, name: &str) -> bool {
-        let entry = self.dir_index.lookup(self.namespace_id, name);
-        entry.is_some_and(|e| e.local)
-    }
-
-    /// The handle under which the buffer of the file of `fh` is kept.
-    fn buffer_key(
-        &self,
-        buffers: &HashMap<FileHandle, WriteBuffer>,
-        fh: &FileHandle,
-    ) -> FileHandle {
-        let written = |h: &&FileHandle| buffers.get(*h).is_some_and(|b| b.writes > 0);
-        if written(&fh) {
-            return *fh;
-        }
-        let name = self.dir_index.name_for(self.namespace_id, fh);
-        let all = name.map(|n| self.dir_index.handles(self.namespace_id, &n));
-        let all = all.unwrap_or_default();
-        *all.iter().find(written).unwrap_or(fh)
-    }
-
-    /// How many writes to the file of `fh` are not stored yet. `Some(0)`: it
-    /// was created here, and nothing was written.
-    fn unstored(&self, fh: &FileHandle) -> Option<u64> {
-        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.buffered");
-        buffers
-            .get(&self.buffer_key(&buffers, fh))
-            .map(|b| b.writes)
-    }
-
-    /// The file of `fh` was created here, and nothing was stored from here.
-    fn created_here(&self, fh: &FileHandle) -> bool {
-        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.buffered");
-        let buffer = buffers.get(&self.buffer_key(&buffers, fh));
-        buffer.is_some_and(|b| b.created)
-    }
-
-    /// What was written to the file of `fh` and is not stored yet.
-    fn buffered(&self, fh: &FileHandle) -> Option<WriteBuffer> {
-        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.buffered");
-        // The clone releases the lock before a (potentially long) store.
-        let buffer = buffers.get(&self.buffer_key(&buffers, fh))?;
-        (buffer.writes > 0).then(|| buffer.clone())
-    }
-
-    /// The file was stored, with the first `writes` writes of its buffer in
-    /// it. If there are more, the buffer stays and `rest` runs on it.
-    fn stored(&self, fh: &FileHandle, writes: Option<u64>, rest: impl FnOnce(&mut WriteBuffer)) {
-        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.stored");
-        let key = self.buffer_key(&buffers, fh);
-        match buffers.get_mut(&key) {
-            Some(buffer) if buffer.writes > writes.unwrap_or(0) => {
-                buffer.created = false;
-                rest(buffer);
-            }
-            _ => {
-                buffers.remove(&key);
-            }
-        }
-    }
-
-    /// Drop what was written and cannot be stored. Every client that wrote
-    /// some of it sees another verifier on its COMMIT, and sends it again.
-    fn drop_writes(&self, fh: &FileHandle) {
-        let mut buffers = self.write_buffers.lock().lock_or_die("nfs_ops.drop");
-        // Before the data goes: a COMMIT that finds none reads this next.
+    /// Before the data goes that a client has to send again.
+    fn renew_verifier(&self) {
         *self
             .write_verifier
             .lock()
             .lock_or_die("nfs_ops.write_verifier") = new_write_verifier();
-        let key = self.buffer_key(&buffers, fh);
-        match buffers.get_mut(&key).filter(|b| b.created) {
-            Some(buffer) => {
-                buffer.data = Vec::new();
-                buffer.writes = 0;
-            }
-            None => {
-                buffers.remove(&key);
-            }
-        }
     }
 
     /// The verifier for WRITE and COMMIT. A WRITE reads it before it writes
@@ -849,30 +654,8 @@ impl<G: GatewayOps> NfsContext<G> {
             .lock_or_die("nfs_ops.write_verifier")
     }
 
-    /// The file of `buffer` is still there under its name, on every node. It
-    /// must not come back by being stored.
-    async fn check_there(
-        &self,
-        name: Option<&str>,
-        buffer: &WriteBuffer,
-    ) -> Result<(), GatewayError> {
-        buffer.check_name(name)?;
-        let Some(name) = name else {
-            return Ok(());
-        };
-        // Once another node's file was found under the name, it is the one
-        // that has to be there.
-        if buffer.created && self.kept_here(name) {
-            return Ok(());
-        }
-        self.posix_read_floor().await?;
-        let there = self.lookup_locked(name).await?;
-        there.map(|_| ()).ok_or_else(gone)
-    }
-
     /// Store what was written to the file since it was last stored, as a new
-    /// object with all of the file in it. Returns its handle, or `None` if
-    /// there was nothing to store.
+    /// object with all of the file in it. `None` if there was nothing to store.
     ///
     /// # Errors
     /// [`GatewayError::ServiceUnavailable`]: the data is kept, ask again. After
@@ -882,116 +665,108 @@ impl<G: GatewayOps> NfsContext<G> {
     pub async fn flush_writes(
         &self,
         fh: &FileHandle,
-    ) -> Result<Option<(FileHandle, NfsWriteResponse)>, GatewayError> {
-        if self.unstored(fh).unwrap_or(0) == 0 {
+    ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        let Ok(file) = self.file_of(fh) else {
+            return Ok(None);
+        };
+        if !self.buffers().contains_key(&file) {
             return Ok(None);
         }
-        let (name, _file) = self.lock_file(fh).await;
-        self.flush_locked(fh, name).await
+        let _file = self.lock_file(file).await;
+        let stored = self.flush_locked(file, None).await;
+        self.keep_or_drop(file, &stored);
+        stored
     }
 
-    /// The file that `fh` leads to, locked, and its name if it has one.
-    async fn lock_file(
-        &self,
-        fh: &FileHandle,
-    ) -> (Option<String>, Option<crate::nfs_dir::NamesLocked<'_>>) {
-        if let Some((name, guard)) = self.lock_name_of(fh).await {
-            return (Some(name), Some(guard));
+    /// After a flush: a client that is told to ask again finds its data here.
+    /// After any other error it is dropped, and every client that wrote some
+    /// of it sees another verifier on its COMMIT, and sends it again.
+    fn keep_or_drop<T>(&self, file: CompositionId, stored: &Result<T, GatewayError>) {
+        if matches!(stored, Ok(_) | Err(GatewayError::ServiceUnavailable(_))) {
+            return;
         }
-        // No name has a NUL in it.
-        let nameless = format!("\0{}", object_of(fh).0);
-        (None, Some(self.names.lock(&nameless).await))
+        let mut buffers = self.buffers();
+        if buffers.contains_key(&file) {
+            // Before the data goes: a COMMIT that finds none reads this next.
+            self.renew_verifier();
+            buffers.remove(&file);
+        }
     }
 
-    /// The name `fh` leads to, locked.
-    pub(crate) async fn lock_name_of(
-        &self,
-        fh: &FileHandle,
-    ) -> Option<(String, crate::nfs_dir::NamesLocked<'_>)> {
-        let name_now = || self.dir_index.name_for(self.namespace_id, fh);
-        self.names.lock_current(name_now).await
-    }
-
-    /// [`Self::flush_writes`] for a caller that has locked `name`, the name
-    /// `fh` leads to.
+    /// [`Self::flush_writes`] for a caller that has locked the file. `edit` is
+    /// the change that it was made for.
     async fn flush_locked(
         &self,
-        fh: &FileHandle,
-        name: Option<String>,
-    ) -> Result<Option<(FileHandle, NfsWriteResponse)>, GatewayError> {
-        let Some(buffer) = self.buffered(fh) else {
-            return Ok(None);
-        };
-        let writes = Some(buffer.writes);
-        let stored = match self.check_there(name.as_deref(), &buffer).await {
-            Ok(()) => self.store_locked(fh, name.as_deref(), buffer.data).await,
-            Err(e) => Err(e),
-        };
-        match &stored {
-            Ok(_) => self.stored(fh, writes, |_| {}),
-            Err(GatewayError::ServiceUnavailable(_)) => {}
-            Err(_) => self.drop_writes(fh),
-        }
-        stored.map(Some)
-    }
-
-    /// Store `data` as the file `fh` leads to, for a caller that has locked
-    /// it. Its handles lead to the new object afterwards.
-    async fn store_locked(
-        &self,
-        fh: &FileHandle,
-        name: Option<&str>,
-        data: Vec<u8>,
-    ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
-        let size = data.len() as u64;
-        // #127: a named file takes the NAME path (`create_with_name`):
-        // it binds the name in the LOCAL store AND rides the Create
-        // delta's name field so the hydrator replicates it to every
-        // node. The placeholder-id override is dropped for named files
-        // (the kernel's CREATE-time fh is repointed below), so
-        // cross-protocol addressing is now GET-by-name (like S3), not
-        // GET-by-placeholder-UUID. The rare unnamed/by-handle flush
-        // keeps the placeholder-override path (Group V #1) + the
-        // fresh-id-on-growth idempotency.
-        let (new_fh, resp) = if name.is_some() {
-            self.write_with_optional_id(data, name, None).await?
-        } else {
-            // A write to an id that exists already does nothing.
-            let made_for = object_of(fh);
-            let stored = answered(
-                self.gateway
-                    .object_size(self.tenant_id, self.namespace_id, made_for)
-                    .await,
-            )?;
-            let target_id = if stored.flatten().is_none() {
-                made_for
+        file: CompositionId,
+        edit: Option<Edit<'static>>,
+    ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        let wanted = self.buffers().get(&file).map_or(0, |b| b.writes);
+        let mut last = None;
+        while let Some((sent, again)) = self.to_send(file, edit.as_ref()) {
+            last = Some(self.send(file, &sent, again).await?);
+            let mut buffers = self.buffers();
+            if let Some(buffer) = buffers.get_mut(&file).filter(|b| b.writes > sent.writes) {
+                // Written while the file was stored, so not in it.
+                buffer.sent = None;
             } else {
-                CompositionId(uuid::Uuid::new_v4())
-            };
-            self.write_with_optional_id(data, None, Some(target_id))
-                .await?
-        };
-
-        // Update dir_index to point at the latest composition. Keeps
-        // cross-protocol GET-by-name (S3) reading the freshest data;
-        // older compositions become orphans and get GC'd by the chunk-
-        // store cleaner. This is the explicit "compositions are
-        // mutable until close" semantic for NFS-buffered writes.
-        self.handles.repoint_file(fh, resp.composition_id);
-        if let Some(name) = name {
-            self.dir_index
-                .update(self.namespace_id, fh, new_fh, resp.composition_id, size);
-            // Every handle of the file reads what is stored now.
-            for same in self.dir_index.handles(self.namespace_id, name) {
-                self.handles.repoint_file(&same, resp.composition_id);
+                buffers.remove(&file);
+            }
+            if sent.writes >= wanted {
+                break;
             }
         }
-        Ok((new_fh, resp))
+        Ok(last)
     }
 
-    fn created_by(&self, fh: &FileHandle) -> Option<[u8; 8]> {
-        let buffers = self.write_buffers.lock().lock_or_die("nfs_ops.create");
-        buffers.get(fh)?.created_by
+    /// What to store of the file next. What was sent and had no answer comes
+    /// first, as it was: what was written since may not hide that another node
+    /// has stored the file in between.
+    fn to_send(&self, file: CompositionId, edit: Option<&Edit<'static>>) -> Option<(Sent, bool)> {
+        let mut buffers = self.buffers();
+        let buffer = buffers.get_mut(&file)?;
+        if let Some(sent) = &buffer.sent {
+            return Some((sent.clone(), true));
+        }
+        let sent = Sent {
+            id: CompositionId(uuid::Uuid::new_v4()),
+            data: Arc::clone(&buffer.data),
+            writes: buffer.writes,
+            edit: edit.cloned(),
+        };
+        buffer.sent = Some(sent.clone());
+        Some((sent, false))
+    }
+
+    /// Store `sent` as the next version of the file. The log says whether the
+    /// file is still there: one that was removed does not come back, and one
+    /// that was renamed keeps its new name.
+    async fn send(
+        &self,
+        file: CompositionId,
+        sent: &Sent,
+        again: bool,
+    ) -> Result<NfsWriteResponse, GatewayError> {
+        // An S3 PUT that was acknowledged and is not in the log yet would
+        // replace what this stores.
+        self.posix_read_floor().await?;
+        if again && self.gateway.outcome(sent.id.0) == Some(true) {
+            return Ok(NfsWriteResponse {
+                count: u32::try_from(sent.data.len()).unwrap_or(u32::MAX),
+                composition_id: sent.id,
+            });
+        }
+        self.gateway
+            .write(NfsWriteRequest {
+                tenant_id: self.tenant_id,
+                namespace_id: self.namespace_id,
+                data: sent.data.to_vec(),
+                // The same data is sent again under the same id: if both get
+                // into the log, the second does nothing.
+                comp_id_override: Some(sent.id),
+                name: None,
+                continues: Some(file),
+            })
+            .await
     }
 
     /// Open the file `name`, and create it if it is not there.
@@ -1014,22 +789,15 @@ impl<G: GatewayOps> NfsContext<G> {
         let (fh, new) = {
             let _name = self.names.lock(name).await;
             self.check_parent(&at).await?;
-            match (self.lookup_locked(name).await?, how) {
-                (None, _) => {
-                    let (fh, _) = self.create_locked(name, how);
-                    (fh, true)
-                }
-                (Some((fh, attrs)), CreateHow::Unchecked { .. })
-                    if attrs.file_type == FileType::Regular =>
-                {
-                    (fh, false)
-                }
+            let (now, new) = match (self.named(name).await?, how) {
+                (None, _) => self.create_locked(name, how).await?,
+                (Some(now), _) if now.kind != NodeKind::File => return Err(exists()),
+                (Some(now), CreateHow::Unchecked { .. }) => (now, false),
                 // The client asks again, because it had no answer.
-                (Some((fh, _)), CreateHow::Exclusive(by)) if self.created_by(&fh) == Some(by) => {
-                    (fh, false)
-                }
+                (Some(now), CreateHow::Exclusive(by)) if now.verifier == Some(by) => (now, false),
                 (Some(_), _) => return Err(exists()),
-            }
+            };
+            (file_handle(now.file), new)
         };
         if let Some(size) = size.filter(|s| !new || *s > 0) {
             self.set_size(&fh, size).await?;
@@ -1037,138 +805,85 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(fh)
     }
 
-    /// Write to create a new named file (NFS CREATE).
+    /// Store a file under a name, whatever has it now.
     pub async fn write_named(
         &self,
         name: &str,
         data: Vec<u8>,
     ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
-        // #127: pass the name so it rides the replicated Create delta
-        // (cross-node name resolution), in addition to the node-local
-        // dir_index cache below.
         let _name = self.names.lock(name).await;
-        let (fh, resp) = self.write_with_optional_id(data, Some(name), None).await?;
-        self.dir_index.insert_stored(
-            self.namespace_id,
-            name,
-            fh,
-            resp.composition_id,
-            u64::from(resp.count),
-        );
-        Ok((fh, resp))
+        let resp = self.write_as(data, Some(name)).await?;
+        self.posix_read_floor().await?;
+        let now = self.named(name).await?.ok_or_else(gone)?;
+        Ok((file_handle(now.file), resp))
     }
 
-    /// Reserve a "pending" file handle for a freshly created NFS file
-    /// without actually creating a composition in the gateway. For a name
-    /// that is not there: [`Self::open_or_create`] looks first.
-    ///
-    /// Why: NFSv3 CREATE issues an empty file. The previous design
-    /// called `gateway.write([])` to materialise an empty
-    /// composition, which paid the full PUT cost (Raft delta + fjall
-    /// write + chunk_id derive) for ~zero data. Flame at 64 KiB PUT
-    /// showed this was ~22% of CPU on the PUT critical path; the
-    /// actual user data WRITE then created a *second* composition
-    /// and the first one was dead weight.
-    ///
-    /// New design — pending fh: synthesize the handle from a fresh
-    /// UUID, register it in the handle registry, insert in
-    /// `dir_index` with size 0, and put a buffer without writes in
-    /// `write_buffers`, so that [`Self::read`] does not ask the gateway
-    /// for a composition that doesn't exist yet. [`Self::flush_writes`]
-    /// does the single `gateway.write(data)` and replaces the dir_index
-    /// entry with the real composition.
-    ///
-    /// Crash semantics: identical to eventual-durability mode for
-    /// the composition store — an empty file CREATE that survives
-    /// for less than the flush interval may not persist across a
-    /// crash. NFSv3 has no fsync hook on CREATE itself (only on
-    /// WRITE FILE_SYNC / COMMIT), so this matches POSIX expectations
-    /// for `creat(2)` durability before the first write.
-    pub async fn create_pending_named(
+    /// Put an empty file on `name`, for a caller that has locked it and found
+    /// nothing there. The file, and whether it is new: another node may have
+    /// been faster (I-V2).
+    async fn create_locked(
         &self,
         name: &str,
-    ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
-        let _name = self.names.lock(name).await;
-        Ok(self.create_locked(name, CreateHow::Guarded))
+        how: CreateHow,
+    ) -> Result<(FileNow, bool), GatewayError> {
+        // Of this request alone if the client has none.
+        let verifier = match how {
+            CreateHow::Exclusive(by) => by,
+            _ => new_write_verifier(),
+        };
+        let node = NodeCreate {
+            condition: NameCondition::Absent,
+            verifier: Some(verifier),
+            ..NodeCreate::default()
+        };
+        let made = self
+            .gateway
+            .create_node(self.tenant_id, self.namespace_id, name, node)
+            .await;
+        // Another node may have renamed or removed it by now.
+        let moved = || GatewayError::ServiceUnavailable("the name changed meanwhile".into());
+        let refused = match made {
+            Ok(file) => {
+                let now = self.node(file).await?.ok_or_else(moved)?;
+                return Ok((now, true));
+            }
+            Err(e @ GatewayError::AlreadyExists(_)) => e,
+            Err(e) => return Err(e),
+        };
+        let now = self.named(name).await?.ok_or_else(moved)?;
+        let is_file = now.kind == NodeKind::File;
+        // An earlier try of the same request made it.
+        let ours = is_file && now.verifier == Some(verifier);
+        if ours || (is_file && matches!(how, CreateHow::Unchecked { .. })) {
+            return Ok((now, ours));
+        }
+        Err(refused)
     }
 
-    fn create_locked(&self, name: &str, how: CreateHow) -> (FileHandle, NfsWriteResponse) {
-        // Mint a fresh composition_id locally — never bound to a
-        // real composition row. The `[comp_id 16][zeros 16]` layout
-        // matches what `HandleRegistry::file_handle` produces for
-        // post-write handles; clients can't tell the difference.
-        let placeholder_id = CompositionId(uuid::Uuid::new_v4());
-        let fh = self
-            .handles
-            .file_handle(self.namespace_id, self.tenant_id, placeholder_id);
-        // A buffer without writes: nothing is stored for this handle yet.
-        let created_by = match how {
-            CreateHow::Exclusive(by) => Some(by),
-            _ => None,
-        };
-        let buffer = WriteBuffer {
-            created_by,
-            created: true,
-            named: true,
-            ..WriteBuffer::default()
-        };
-        self.write_buffers
-            .lock()
-            .lock_or_die("nfs_ops.write_buffers")
-            .insert(fh, buffer);
-        self.dir_index
-            .insert(self.namespace_id, name, fh, placeholder_id, 0);
-        (
-            fh,
-            NfsWriteResponse {
-                count: 0,
-                composition_id: placeholder_id,
-            },
-        )
-    }
-
-    /// Write to create a new file (NFS CREATE + WRITE).
+    /// Store an object without a name.
     pub async fn write(
         &self,
         data: Vec<u8>,
     ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
-        self.write_with_optional_id(data, None, None).await
+        let resp = self.write_as(data, None).await?;
+        Ok((object_handle(resp.composition_id), resp))
     }
 
-    /// Same as [`Self::write`] but pins the resulting composition to
-    /// `comp_id_override` when `Some`. Used by [`Self::flush_writes`]
-    /// to materialise the placeholder UUID minted at CREATE time as
-    /// the actual stored composition_id — see Group V #1: without this,
-    /// the NFS client's first response gives the caller a UUID that
-    /// `comps.get(uuid)` doesn't resolve, so an S3 GET on the same
-    /// UUID fails with 404.
-    ///
-    /// `name` (#127): when `Some`, the POSIX name rides the Create
-    /// delta so it replicates to every node's name index (hydrator
-    /// name_ops) — the same path S3 PUT binds a key through. Pass
-    /// `None` for an unnamed/by-handle write.
-    pub async fn write_with_optional_id(
+    async fn write_as(
         &self,
         data: Vec<u8>,
         name: Option<&str>,
-        comp_id_override: Option<CompositionId>,
-    ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
-        let resp = self
-            .gateway
+    ) -> Result<NfsWriteResponse, GatewayError> {
+        self.gateway
             .write(NfsWriteRequest {
                 tenant_id: self.tenant_id,
                 namespace_id: self.namespace_id,
                 data,
-                comp_id_override,
+                comp_id_override: None,
                 name: name.map(str::to_owned),
+                continues: None,
             })
-            .await?;
-
-        let fh = self
-            .handles
-            .file_handle(self.namespace_id, self.tenant_id, resp.composition_id);
-
-        Ok((fh, resp))
+            .await
     }
 
     /// Look up a file by name in the namespace. Returns handle + attrs.
@@ -1180,148 +895,17 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: &str,
     ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
-        if let Resolved::Answer(answer) = self.resolve(name).await? {
-            return Ok(answer);
+        if let Some(now) = self.named(name).await? {
+            return Ok(Some(seen(&now)));
         }
-        let _name = self.names.lock(name).await;
-        self.lookup_locked(name).await
-    }
-
-    /// [`Self::lookup_by_name`] for a caller that has locked `name`. What it
-    /// finds in the log and not in `dir_index` it puts there, so that later
-    /// ops fast-path and a write through the handle has a name.
-    async fn lookup_locked(
-        &self,
-        name: &str,
-    ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
-        let there = self.lookup_file_locked(name).await?;
-        let file = |(_, attrs): &(FileHandle, NfsAttrs)| attrs.file_type == FileType::Regular;
-        if there.as_ref().is_some_and(|t| !file(t)) {
-            // `dir_index` has files only. One it had here was replaced on
-            // another node.
-            self.dir_index.remove(self.namespace_id, name);
-        }
-        Ok(there)
-    }
-
-    async fn lookup_file_locked(
-        &self,
-        name: &str,
-    ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
-        let mut found = self.resolve(name).await?;
-        if matches!(found, Resolved::Differs(_)) {
-            // This node's store may be the one that is behind: a flush or a
-            // rename through this node ended after the request's own barrier.
-            self.posix_read_floor().await?;
-            found = self.resolve(name).await?;
-        }
-        let comp_id = match found {
-            Resolved::Answer(answer) => return Ok(answer),
-            Resolved::Differs(None) => return Ok(None),
-            Resolved::Differs(Some(comp_id)) => comp_id,
+        // Phase 15c.3: an object is found by its id too, as `ls` shows one that
+        // has no name.
+        let Ok(id) = uuid::Uuid::parse_str(name) else {
+            return Ok(None);
         };
-        let size = answered(
-            self.gateway
-                .object_size(self.tenant_id, self.namespace_id, comp_id)
-                .await,
-        )?
-        .flatten()
-        .unwrap_or(0);
-        let fh = self
-            .handles
-            .file_handle(self.namespace_id, self.tenant_id, comp_id);
-        self.dir_index
-            .adopt(self.namespace_id, name, fh, comp_id, size);
-        // A handle that is open on the name reads what is stored now.
-        for open in self.dir_index.handles(self.namespace_id, name) {
-            self.handles.repoint_file(&open, comp_id);
-        }
-        let entry = self.dir_index.lookup(self.namespace_id, name);
-        Ok(entry.map(|e| (e.file_handle, regular_attrs(&e))))
-    }
-
-    /// What the row `id` is; `None` if there is none.
-    async fn node(&self, id: CompositionId) -> Result<Option<NodeInfo>, GatewayError> {
-        let node = self.gateway.node(self.tenant_id, self.namespace_id, id);
-        Ok(answered(node.await)?.flatten())
-    }
-
-    async fn resolve(&self, name: &str) -> Result<Resolved, GatewayError> {
-        // The replicated index (1b) knows what other nodes and surfaces did to
-        // the name: an S3 PUT, a rename or a delete there never touches this
-        // node's `dir_index` (I-V2, I-V3). Only a name kept here alone
-        // (`DirEntry::local`), an empty `create`d file, is served when that
-        // finds nothing.
-        let found = self.dir_index.lookup(self.namespace_id, name);
-
-        // 1b) #127: replicated name index. Resolves a name written on
-        // ANOTHER node (or by this node before a restart) — its binding
-        // isn't in this node's in-memory `dir_index`, but the hydrator
-        // has applied the Create-delta name_insert into the local store,
-        // so `lookup_name` finds it (same store + path S3 GET uses). On
-        // a hit, prime the local dir_index so subsequent ops fast-path
-        // and READDIR surfaces it.
-        let replicated = answered(
-            self.gateway
-                .lookup_name(self.tenant_id, self.namespace_id, name)
-                .await,
-        )?
-        .flatten();
-        if let Some(comp_id) = replicated {
-            let known = found.filter(|e| e.composition_id == comp_id && !e.local);
-            if let Some(e) = known {
-                return Ok(Resolved::Answer(Some((e.file_handle, regular_attrs(&e)))));
-            }
-            let there = match self.node(comp_id).await?.map(|n| n.kind) {
-                Some(NodeKind::Directory) => {
-                    let fh = marked_handle(comp_id, DIRECTORY_MARK);
-                    (fh, directory_attrs(&fh))
-                }
-                Some(NodeKind::Symlink(target)) => {
-                    let fh = marked_handle(comp_id, SYMLINK_MARK);
-                    (fh, symlink_attrs(&fh, &target))
-                }
-                Some(NodeKind::File) | None => return Ok(Resolved::Differs(Some(comp_id))),
-            };
-            return Ok(Resolved::Answer(Some(there)));
-        }
-        if found.as_ref().is_some_and(|e| !e.local) {
-            return Ok(Resolved::Differs(None));
-        }
-
-        // 2) Phase 15c.3: composition-by-UUID lookup. S3 PUT'd
-        // objects are named by their composition UUID; the kernel
-        // sends `LOOKUP("<uuid>")` for `dd /mnt/pnfs/<uuid>`. Parse
-        // the name as a UUID and ask the gateway for it.
-        if let Ok(uuid) = uuid::Uuid::parse_str(name) {
-            let comp_id = CompositionId(uuid);
-            let size = self
-                .gateway
-                .object_size(self.tenant_id, self.namespace_id, comp_id)
-                .await;
-            if let Some(size) = answered(size)?.flatten() {
-                // Materialize a file handle for the composition; future
-                // PUTFH/READ requests will resolve through the registry.
-                let fh = self
-                    .handles
-                    .file_handle(self.namespace_id, self.tenant_id, comp_id);
-                let attrs = NfsAttrs {
-                    file_type: FileType::Regular,
-                    size,
-                    mode: 0o644,
-                    nlink: 1,
-                    uid: 0,
-                    gid: 0,
-                    fileid: number(&fh),
-                    change: number(comp_id.0.as_bytes()),
-                };
-                return Ok(Resolved::Answer(Some((fh, attrs))));
-            }
-        }
-
-        // Nothing is stored under this name.
-        let kept_here = found.map(|e| (e.file_handle, regular_attrs(&e)));
-        Ok(Resolved::Answer(kept_here))
+        let fh = object_handle(CompositionId(id));
+        let now = answered(self.opened(&fh, ReadSurface::PosixFloorMet).await)?;
+        Ok(now.map(|now| (fh, attrs_of(&fh, &now))))
     }
 
     /// List directory entries for READDIR.
@@ -1348,75 +932,31 @@ impl<G: GatewayOps> NfsContext<G> {
         let dir = self.directory(&dir).await?;
         let mut entries: Vec<ReadDirEntry> = Vec::new();
 
-        // NFS-CREATE'd files (named via dir_index). Their backing
-        // compositions are tracked here so the Phase 15c.3 enumeration
-        // below can skip them — otherwise `a.txt` (named) and the
-        // composition's UUID would both surface in `ls`.
-        let mut named_comp_ids: std::collections::HashSet<CompositionId> =
-            std::collections::HashSet::new();
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut stored_here = std::collections::HashMap::new();
-        for dir_entry in self.dir_index.list(self.namespace_id) {
-            named_comp_ids.insert(dir_entry.composition_id);
-            let fileid =
-                u64::from_le_bytes(dir_entry.file_handle[..8].try_into().unwrap_or([0; 8]));
-            if !dir_entry.local {
-                // Listed below, if the name still exists.
-                stored_here.insert(dir_entry.composition_id, fileid);
+        // Objects that are listed by their names are not listed by their ids.
+        let mut named = std::collections::HashSet::new();
+        for entry in self.list_files().await? {
+            named.insert(entry.object);
+            let Some(name) = name_in(&dir, &entry.name) else {
                 continue;
-            }
-            if let Some(name) = name_in(&dir, &dir_entry.name) {
-                entries.push(ReadDirEntry {
-                    fileid,
-                    name: name.to_owned(),
-                });
-            }
-            seen_names.insert(dir_entry.name);
-        }
-
-        // #127: replicated named entries — files created on OTHER nodes
-        // (or before a restart) live in the replicated name index, which
-        // the hydrator keeps current locally. Surface them by name so
-        // `ls` is consistent cluster-wide. Dedup against the local
-        // dir_index by name (a locally-written file appears in both).
-        if let Some(named) = answered(
-            self.gateway
-                .list_names(self.tenant_id, self.namespace_id)
-                .await,
-        )? {
-            for (name, comp_id, _size) in named {
-                if seen_names.contains(&name) {
-                    continue;
-                }
-                named_comp_ids.insert(comp_id);
-                let Some(name) = name_in(&dir, &name) else {
-                    continue;
-                };
-                let own =
-                    u64::from_le_bytes(comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8]));
-                entries.push(ReadDirEntry {
-                    fileid: stored_here.get(&comp_id).copied().unwrap_or(own),
-                    name: name.to_owned(),
-                });
-            }
+            };
+            entries.push(ReadDirEntry {
+                fileid: number(entry.file.0.as_bytes()),
+                name: name.to_owned(),
+            });
         }
 
         // Phase 15c.3: also enumerate compositions stored in the
-        // namespace (S3-PUT'd objects have no dir_index entry but
-        // are visible to NFS as files named by their UUID). Skip
-        // any composition that's already surfaced via a named entry.
+        // namespace without a name, as files named by their UUID.
         if !dir.is_empty() {
             return Ok(entries);
         }
         if let Some(comps) = answered(self.gateway.list(self.tenant_id, self.namespace_id).await)? {
             for (comp_id, _size) in comps {
-                if named_comp_ids.contains(&comp_id) {
+                if named.contains(&comp_id) {
                     continue;
                 }
                 entries.push(ReadDirEntry {
-                    fileid: u64::from_le_bytes(
-                        comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8]),
-                    ),
+                    fileid: number(comp_id.0.as_bytes()),
                     name: comp_id.0.to_string(),
                 });
             }
@@ -1425,93 +965,115 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(entries)
     }
 
-    /// Remove a file by name.
-    ///
-    /// GH #36: this must (a) drop the dir-index binding and (b) call
-    /// the gateway's `delete` path so the composition is removed and
-    /// every referenced chunk's refcount is decremented. Without (b)
-    /// the chunk-store's bitmap allocator never sees the space come
-    /// back — on the GCP 2026-05-15 perf cluster this manifested as
-    /// `device full: largest free extent is 256 KiB` after ~200 GB
-    /// of cumulative writes, despite 2.8 TB of raw NVMe untouched.
-    /// Decrementing chunk refcounts is necessary but not sufficient —
-    /// the runtime's periodic GC task (see `runtime.rs`) is what
-    /// actually frees the device extents once `refcount == 0`.
+    async fn list_files(&self) -> Result<Vec<crate::ops::ListedFile>, GatewayError> {
+        let files = self.gateway.list_files(self.tenant_id, self.namespace_id);
+        Ok(answered(files.await)?.unwrap_or_default())
+    }
+
+    /// Remove a file by name, through the log: every node removes it, and the
+    /// references of its chunks are given up (GH #36).
     pub async fn remove_file(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
-        let at = name.into();
+        self.remove(name.into(), false).await
+    }
+
+    async fn remove(&self, at: Place, directory: bool) -> Result<(), GatewayError> {
         let name = &*at;
-        // What the name leads to now, whoever stored, renamed or deleted it:
-        // the id this node knew the name by may have another name since.
-        // I-V3, I-L7: a store that cannot answer is not "absent".
-        let missing = || GatewayError::NotFound("file not found".into());
         let _name = self.names.lock(name).await;
+        let names = (name.to_owned(), None);
+        let again = match self.asked_before(&names).await? {
+            Asked::Done => return Ok(()),
+            Asked::Again(change) => Some(change),
+            Asked::New => None,
+        };
         self.check_parent(&at).await?;
-        let (fh, attrs) = self.lookup_locked(name).await?.ok_or_else(missing)?;
-        if attrs.file_type != FileType::Regular {
-            return self.remove_node(name, &fh).await;
-        }
-        let entry = self.dir_index.lookup(self.namespace_id, name);
-        let entry = entry.ok_or_else(missing)?;
-        let composition_id = entry.composition_id;
-
-        // Nothing is stored for a file without data.
-        if entry.local && entry.size == 0 {
-            self.dir_index.remove(self.namespace_id, name);
-            return Ok(());
-        }
-
-        // A delete refused because this node's store is behind did nothing:
-        // the client retries, and the dir entry stays until one succeeds.
-        // Otherwise best-effort: gateway.delete decrements chunk refcounts and
-        // emits the cluster-wide Delete delta. If the call fails (e.g.
-        // the composition was already deleted out-of-band, or the
-        // cluster transport is degraded) we still return Ok — the dir
-        // entry is gone, the kernel is satisfied, and the next GC pass
-        // is harmless because the composition's chunks remain
-        // ref-held by any surviving references.
-        let deleted = self
-            .gateway
-            .delete(self.tenant_id, self.namespace_id, composition_id)
-            .await;
-        if let Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::TenantShredded(_))) =
-            deleted
-        {
-            return Err(e);
-        }
-        // Drop the local dir entry before REMOVE returns, so the kernel
-        // sees the file gone.
-        self.dir_index.remove(self.namespace_id, name);
-        if let Err(e) = deleted {
-            tracing::warn!(
-                error = %e,
-                name = %name,
-                composition_id = %composition_id.0,
-                "NFS REMOVE: gateway.delete failed; dir entry dropped but \
-                 chunk refcounts not decremented",
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Remove a symlink or an empty directory, for a caller that has locked
-    /// `name`, which leads to `fh`.
-    async fn remove_node(&self, name: &str, fh: &FileHandle) -> Result<(), GatewayError> {
-        if self.handles.is_directory(fh) {
+        let there = self.named(name).await?.ok_or_else(missing)?;
+        if is_directory(&there) {
             self.check_empty(name).await?;
+        } else if directory {
+            return Err(GatewayError::NotADirectory);
         }
-        self.gateway
-            .delete_node(self.tenant_id, self.namespace_id, object_of(fh), name)
-            .await
+        self.change_name(names, there, again).await
     }
 
-    /// Rename a file within the namespace: through the log if its name is
-    /// there, so that every node has it (I-V2), in `dir_index` alone if not.
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, HashMap<ChangedName, Unanswered>> {
+        self.unanswered.lock().lock_or_die("nfs_ops.unanswered")
+    }
+
+    /// Whether a client repeats a change of names that had no answer, for a
+    /// caller that has locked the names.
     ///
-    /// A failure leaves this node's entry as it was, and the client can
-    /// retry (I-L7). The log may have the rename all the same, where only the
-    /// answer was lost: the retry then finds the file under its new name and
-    /// is done, unless a LOOKUP of the new name came first.
+    /// A change that was made is not made again, whatever has the old name by
+    /// now: it would remove, or move, what somebody else stored under it. The
+    /// answer is "done" once, for two clients that claim a file by renaming it
+    /// cannot both have it.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: it is not known, so "gone" could be wrong.
+    async fn asked_before(&self, names: &ChangedName) -> Result<Asked, GatewayError> {
+        let before = self.unanswered().get(names).cloned();
+        let Some(Unanswered { change, .. }) = before.filter(Unanswered::is_recent) else {
+            self.unanswered().remove(names);
+            return Ok(Asked::New);
+        };
+        let made = match self.gateway.outcome(change.id) {
+            Some(made) => made,
+            // This node did not judge it, or forgot. The file tells.
+            None => match (self.node(change.file).await?, &change.to) {
+                (Some(now), _) if now.name == change.name => return Ok(Asked::Again(change)),
+                (Some(now), Some(to)) if now.name == *to => true,
+                (None, None) => true,
+                _ => {
+                    return Err(GatewayError::ServiceUnavailable(
+                        "whether the change was made is not known".into(),
+                    ))
+                }
+            },
+        };
+        self.unanswered().remove(names);
+        Ok(if made { Asked::Done } else { Asked::New })
+    }
+
+    /// Rename or remove what has the old name, which is `there`, for a caller
+    /// that has locked the names. `again` was sent before.
+    async fn change_name(
+        &self,
+        names: ChangedName,
+        there: FileNow,
+        again: Option<NamedChange>,
+    ) -> Result<(), GatewayError> {
+        let change = again.unwrap_or_else(|| NamedChange {
+            id: uuid::Uuid::new_v4(),
+            namespace_id: self.namespace_id,
+            file: there.file,
+            name: names.0.clone(),
+            to: names.1.clone(),
+        });
+        {
+            // Before it is sent: the request may be dropped while it waits.
+            let mut unanswered = self.unanswered();
+            if unanswered.len() >= MAX_UNANSWERED {
+                unanswered.retain(|_, u| u.is_recent());
+                let oldest = unanswered.iter().min_by_key(|(_, u)| u.since);
+                if let Some(oldest) = oldest.map(|(names, _)| names.clone()) {
+                    unanswered.remove(&oldest);
+                }
+            }
+            let sent = Unanswered {
+                change: change.clone(),
+                since: Instant::now(),
+            };
+            unanswered.insert(names.clone(), sent);
+        }
+        let answer = self.gateway.change_name(self.tenant_id, change).await;
+        if !matches!(answer, Err(GatewayError::ServiceUnavailable(_))) {
+            self.unanswered().remove(&names);
+        }
+        answer
+    }
+
+    /// Rename a file within the namespace, through the log, so that every node
+    /// has it (I-V2). It stays the same file, with its handles and with what
+    /// was written to it and is not stored yet.
     pub async fn rename_file(
         &self,
         old_name: impl Into<Place> + Send,
@@ -1519,40 +1081,23 @@ impl<G: GatewayOps> NfsContext<G> {
     ) -> Result<(), GatewayError> {
         let (from, to) = (old_name.into(), new_name.into());
         let (old_name, new_name) = (&*from, &*to);
-        let ns = self.namespace_id;
-        let missing = || GatewayError::NotFound("source file not found".into());
         let _names = self.names.lock_both(old_name, new_name).await;
+        let names = (old_name.to_owned(), Some(new_name.to_owned()));
+        let again = match self.asked_before(&names).await? {
+            Asked::Done => return Ok(()),
+            Asked::Again(change) => Some(change),
+            Asked::New => None,
+        };
         self.check_parent(&from).await?;
         self.check_parent(&to).await?;
-        // Buffered data becomes an object under the old name first.
-        for fh in self.dir_index.handles(ns, old_name) {
-            self.flush_locked(&fh, Some(old_name.to_owned())).await?;
-        }
-        // Brings a file another node or another surface wrote into `dir_index`.
-        let source = self.lookup_locked(old_name).await?;
-        let known = self.dir_index.lookup(ns, old_name);
-        let Some((source_fh, source_attrs)) = source else {
-            // This node knew the file by the old name, and it has the new one.
-            let Some(known) = known.filter(|e| !e.local) else {
-                return Err(missing());
-            };
-            let there = answered(self.gateway.lookup_name(self.tenant_id, ns, new_name).await)?;
-            if there.flatten() != Some(known.composition_id) {
-                return Err(missing());
-            }
-            self.dir_index.rename(self.namespace_id, old_name, new_name);
-            return Ok(());
-        };
-        let is_file = source_attrs.file_type == FileType::Regular;
-        let target = self.lookup_locked(new_name).await?;
+        let source = self.named(old_name).await?.ok_or_else(missing)?;
         if old_name == new_name {
             return Ok(());
         }
         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
-        let from_dir = self.handles.is_directory(&source_fh);
-        let replaces = target.map(|(fh, _)| fh);
-        let replaces_dir = replaces.map(|fh| self.handles.is_directory(&fh));
-        if replaces_dir.is_some_and(|dir| dir != from_dir) {
+        let from_dir = is_directory(&source);
+        let target = self.named(new_name).await?;
+        if target.as_ref().is_some_and(|t| is_directory(t) != from_dir) {
             return Err(GatewayError::AlreadyExists(
                 "a directory and a file cannot replace each other".into(),
             ));
@@ -1561,7 +1106,7 @@ impl<G: GatewayOps> NfsContext<G> {
             if is_below(old_name, new_name) {
                 return Err(GatewayError::InvalidArgument("into itself".into()));
             }
-            if replaces.is_some() {
+            if target.is_some() {
                 self.check_empty(new_name).await?;
             }
             // Each name in it has its own entry in the log, so they cannot
@@ -1571,31 +1116,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 e => e,
             })?;
         }
-        if !is_file {
-            let id = object_of(&source_fh);
-            self.gateway
-                .rename(self.tenant_id, ns, id, old_name, new_name)
-                .await?;
-            // A file it replaces has no name any more.
-            self.dir_index.remove(ns, new_name);
-            return Ok(());
-        }
-        let entry = known.ok_or_else(missing)?;
-        if !entry.local {
-            let id = entry.composition_id;
-            self.gateway
-                .rename(self.tenant_id, ns, id, old_name, new_name)
-                .await?;
-        } else if let Some(link) = replaces.filter(|fh| self.handles.is_symlink(fh)) {
-            self.remove_node(new_name, &link).await?;
-        } else {
-            // What a file without data replaces must not come back.
-            self.gateway
-                .delete_name(self.tenant_id, ns, new_name)
-                .await?;
-        }
-        self.dir_index.rename(self.namespace_id, old_name, new_name);
-        Ok(())
+        self.change_name(names, source, again).await
     }
 
     /// Set file attributes (mode, size). Returns updated attrs.
@@ -1619,26 +1140,16 @@ impl<G: GatewayOps> NfsContext<G> {
     /// `NotFound` for a handle whose directory is gone, or that this server
     /// did not make; `NotADirectory` for one of something else.
     async fn directory(&self, fh: &FileHandle) -> Result<String, GatewayError> {
-        let root = self.handles.root_handle(self.namespace_id, self.tenant_id);
-        // The pseudo-root has the names of the root, and `default` besides.
-        if *fh == root || *fh == self.handles.pseudo_root_handle() {
-            return Ok(String::new());
+        match self.handles.kind(fh) {
+            // The pseudo-root has the names of the root, and `default` besides.
+            Some(HandleKind::PseudoRoot | HandleKind::Root) => Ok(String::new()),
+            Some(HandleKind::Directory(id)) => {
+                let now = self.node(id).await?.filter(is_directory);
+                Ok(now.ok_or_else(gone)?.name)
+            }
+            Some(_) => Err(GatewayError::NotADirectory),
+            None => Err(gone()),
         }
-        if !self.handles.is_directory(fh) {
-            return Err(match self.handles.lookup(fh) {
-                Some(_) => GatewayError::NotADirectory,
-                None => gone(),
-            });
-        }
-        let id = object_of(fh);
-        if self.node(id).await?.map(|n| n.kind) != Some(NodeKind::Directory) {
-            return Err(gone());
-        }
-        let floor = crate::ops::ReadSurface::PosixFloorMet;
-        let name = self
-            .gateway
-            .current_name(self.tenant_id, self.namespace_id, id, floor);
-        name.await?.ok_or_else(gone)
     }
 
     /// The path of `name` in a directory: what the file is called in the log.
@@ -1683,17 +1194,12 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// Refuse a directory with names in it, on any node.
     async fn check_empty(&self, path: &str) -> Result<(), GatewayError> {
-        // A rename or a flush into it may have ended after this request's own
-        // barrier, and this node's store may not have it yet.
+        // Another node may have made or moved something into it since this
+        // request met the barrier.
         self.posix_read_floor().await?;
         let inside = |name: &str| is_below(path, name);
-        let here = self.dir_index.list(self.namespace_id);
-        if here.iter().any(|e| e.local && inside(&e.name)) {
-            return Err(GatewayError::DirectoryNotEmpty);
-        }
-        let names = self.gateway.list_names(self.tenant_id, self.namespace_id);
-        let stored = answered(names.await)?.unwrap_or_default();
-        let Some((name, ..)) = stored.iter().find(|(name, ..)| inside(name)) else {
+        let files = self.list_files().await?;
+        let Some(name) = files.iter().map(|f| &f.name).find(|name| inside(name)) else {
             return Ok(());
         };
         if name[path.len() + 1..].contains('/') {
@@ -1707,17 +1213,19 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: impl Into<Place> + Send,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
-        let id = self.make(name.into(), NodeKind::Directory).await?;
-        let fh = marked_handle(id, DIRECTORY_MARK);
-        Ok((fh, directory_attrs(&fh)))
+        self.make(name.into(), NodeKind::Directory).await
     }
 
     /// Put a directory or a symlink on a name that nothing has.
-    async fn make(&self, at: Place, kind: NodeKind<String>) -> Result<CompositionId, GatewayError> {
+    async fn make(
+        &self,
+        at: Place,
+        kind: NodeKind<String>,
+    ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
         let name = &*at;
         let _name = self.names.lock(name).await;
         self.check_parent(&at).await?;
-        if self.lookup_locked(name).await?.is_some() {
+        if self.lookup_by_name(name).await?.is_some() {
             return Err(GatewayError::AlreadyExists(name.to_owned()));
         }
         let node = NodeCreate {
@@ -1725,34 +1233,29 @@ impl<G: GatewayOps> NfsContext<G> {
             condition: NameCondition::Absent,
             ..NodeCreate::default()
         };
-        self.gateway
+        let id = self
+            .gateway
             .create_node(self.tenant_id, self.namespace_id, name, node)
-            .await
+            .await?;
+        // Another node may have removed it by now.
+        Ok(seen(&self.node(id).await?.ok_or_else(gone)?))
     }
 
     /// Remove a directory by name.
     pub async fn rmdir(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
-        let at = name.into();
-        let name = &*at;
-        let _name = self.names.lock(name).await;
-        self.check_parent(&at).await?;
-        let missing = || GatewayError::NotFound("directory not found".into());
-        let (fh, _) = self.lookup_locked(name).await?.ok_or_else(missing)?;
-        if !self.handles.is_directory(&fh) {
-            return Err(GatewayError::NotADirectory);
-        }
-        self.remove_node(name, &fh).await
+        self.remove(name.into(), true).await
     }
 
-    /// Check access permissions. Returns allowed access bits.
-    /// Single-tenant in-memory: all access granted.
+    /// The access bits a client has: all of them, but an object is not
+    /// written to by its id.
     pub fn access(&self, fh: &FileHandle) -> Result<u32, GatewayError> {
-        let _ = self
-            .handles
-            .lookup(fh)
-            .ok_or_else(|| GatewayError::ProtocolError("stale handle".into()))?;
-        // ACCESS4_READ | ACCESS4_LOOKUP | ACCESS4_MODIFY | ACCESS4_EXTEND | ACCESS4_DELETE | ACCESS4_EXECUTE
-        Ok(0x3F)
+        const READ_LOOKUP_EXECUTE: u32 = 0x23;
+        match self.handles.kind(fh) {
+            Some(HandleKind::Object(_)) => Ok(READ_LOOKUP_EXECUTE),
+            // MODIFY, EXTEND and DELETE too.
+            Some(_) => Ok(0x3F),
+            None => Err(GatewayError::ProtocolError("stale handle".into())),
+        }
     }
 
     /// Create a symbolic link. Its row holds the target.
@@ -1765,9 +1268,7 @@ impl<G: GatewayOps> NfsContext<G> {
             return Err(GatewayError::NameTooLong);
         }
         let kind = NodeKind::Symlink(target.to_owned());
-        let id = self.make(name.into(), kind).await?;
-        let fh = marked_handle(id, SYMLINK_MARK);
-        Ok((fh, symlink_attrs(&fh, target)))
+        self.make(name.into(), kind).await
     }
 
     /// Read a symbolic link target.
@@ -1778,12 +1279,12 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// `InvalidArgument` for that; `NotFound`: the symlink is gone.
     pub async fn readlink(&self, fh: &FileHandle) -> Result<String, GatewayError> {
-        if !self.handles.is_symlink(fh) {
+        let Some(HandleKind::Symlink(id)) = self.handles.kind(fh) else {
             return Err(GatewayError::InvalidArgument(
                 "READLINK on a non-symlink".into(),
             ));
-        }
-        match self.node(object_of(fh)).await?.map(|n| n.kind) {
+        };
+        match self.node(id).await?.map(|n| n.kind) {
             Some(NodeKind::Symlink(target)) => Ok(target),
             _ => Err(gone()),
         }
@@ -1796,30 +1297,93 @@ pub struct ReadDirEntry {
     pub name: String,
 }
 
-/// What a client wrote to a file and the server holds until it is stored.
-#[derive(Clone, Default)]
-pub struct WriteBuffer {
-    /// The whole file, once something was written.
-    data: Vec<u8>,
-    /// How many writes are in it. None: the file was created and nothing is
-    /// stored for it.
+/// The old name and the new one, or none for a removal.
+type ChangedName = (String, Option<String>);
+
+/// How many changes of names without an answer are remembered.
+const MAX_UNANSWERED: usize = 4096;
+
+/// How long the same request is taken for its repetition. After that somebody
+/// else may mean another file by the name.
+const REPEATED_WITHIN: Duration = Duration::from_secs(60);
+
+/// A change of a name that was sent and had no answer.
+#[derive(Clone)]
+struct Unanswered {
+    change: NamedChange,
+    since: Instant,
+}
+
+impl Unanswered {
+    fn is_recent(&self) -> bool {
+        self.since.elapsed() < REPEATED_WITHIN
+    }
+}
+
+/// What a request to change a name is.
+enum Asked {
+    New,
+    /// It was sent before, and is not made as far as this node knows.
+    Again(NamedChange),
+    /// It was made before.
+    Done,
+}
+
+/// A change of a file's data. A file is written to in memory first.
+#[derive(Clone, Debug, PartialEq)]
+enum Edit<'a> {
+    /// These bytes, which end there.
+    Write(usize, Cow<'a, [u8]>),
+    /// Cut off, or filled with zeros up to there.
+    Size(usize),
+}
+
+impl Edit<'_> {
+    fn into_owned(self) -> Edit<'static> {
+        match self {
+            Edit::Write(end, data) => Edit::Write(end, Cow::Owned(data.into_owned())),
+            Edit::Size(size) => Edit::Size(size),
+        }
+    }
+}
+
+/// What clients wrote to a file and the server holds until it is stored.
+struct WriteBuffer {
+    /// The whole file.
+    data: Arc<Vec<u8>>,
+    /// How many changes are in it.
     writes: u64,
-    /// The file was created here, and nothing is stored for it yet.
-    created: bool,
-    /// The file has a name.
-    named: bool,
-    /// The verifier of the exclusive create that made the file.
-    created_by: Option<[u8; 8]>,
+    /// The flush that is under way, or that had no answer.
+    sent: Option<Sent>,
+}
+
+/// A version of a file that a flush sends to the log.
+#[derive(Clone)]
+struct Sent {
+    /// The object it becomes.
+    id: CompositionId,
+    data: Arc<Vec<u8>>,
+    /// How many changes of the buffer are in it.
+    writes: u64,
+    /// The change that its client waits for, if it is one of those that are
+    /// answered once they are stored.
+    edit: Option<Edit<'static>>,
 }
 
 impl WriteBuffer {
-    /// `name` is the name the file has now. One that had a name and has none
-    /// was removed or replaced.
-    fn check_name(&self, name: Option<&str>) -> Result<(), GatewayError> {
-        if self.named && name.is_none() {
-            return Err(gone());
+    fn apply(&mut self, edit: &Edit<'_>) {
+        // Copies the file only while a flush of it is under way.
+        let file = Arc::make_mut(&mut self.data);
+        match edit {
+            Edit::Write(end, data) => {
+                if file.len() < *end {
+                    file.resize(*end, 0);
+                }
+                file[end - data.len()..*end].copy_from_slice(data);
+            }
+            Edit::Size(size) => file.resize(*size, 0),
         }
-        Ok(())
+        self.writes += 1;
     }
 }
 
@@ -1900,19 +1464,20 @@ fn gone() -> GatewayError {
     GatewayError::NotFound("the file is gone".into())
 }
 
+fn missing() -> GatewayError {
+    GatewayError::NotFound("nothing has the name".into())
+}
+
+fn is_directory(now: &FileNow) -> bool {
+    now.kind == NodeKind::Directory
+}
+
 /// Where `data` ends when it is written at `offset`.
 fn end_of(offset: u64, data: &[u8]) -> Result<usize, GatewayError> {
     let end = offset.checked_add(data.len() as u64);
     let end = end.filter(|e| *e <= MAX_FILE_BYTES);
     end.and_then(|e| usize::try_from(e).ok())
         .ok_or(GatewayError::FileTooLarge)
-}
-
-fn put_at(file: &mut Vec<u8>, end: usize, data: &[u8]) {
-    if file.len() < end {
-        file.resize(end, 0);
-    }
-    file[end - data.len()..end].copy_from_slice(data);
 }
 
 /// The largest file this server takes. A file is written as one object from
@@ -1941,36 +1506,41 @@ pub(crate) fn new_write_verifier() -> WriteVerifier {
     verifier
 }
 
-/// The object a handle was made for.
-fn object_of(fh: &FileHandle) -> CompositionId {
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&fh[..16]);
-    CompositionId(uuid::Uuid::from_bytes(id))
-}
-
 /// An object, the namespace it is in and the tenant it belongs to.
 type ObjectOf = (NamespaceId, OrgId, CompositionId);
 
-/// What an open handle leads to.
-enum OpenFile {
-    /// What the file's name leads to: the read floor is met.
-    Named(ObjectOf),
-    /// No name of it is known here, and nothing was asked.
-    Unnamed(ObjectOf),
-    /// Created here, and nobody has stored anything.
-    Empty,
+/// The handle and the attributes of what a name leads to.
+fn seen(now: &FileNow) -> (FileHandle, NfsAttrs) {
+    let fh = match now.kind {
+        NodeKind::File => file_handle(now.file),
+        NodeKind::Directory => marked_handle(now.file.0, DIRECTORY_MARK),
+        NodeKind::Symlink(_) => marked_handle(now.file.0, SYMLINK_MARK),
+    };
+    (fh, attrs_of(&fh, now))
 }
 
-/// What a name leads to.
-enum Resolved {
-    /// The answer to a LOOKUP; `None` is "no such file".
-    Answer(Option<(FileHandle, NfsAttrs)>),
-    /// `dir_index` has another object for the name, or none, or has one that
-    /// this node's store does not. This is what the store has.
-    Differs(Option<CompositionId>),
+fn attrs_of(fh: &FileHandle, now: &FileNow) -> NfsAttrs {
+    let (file_type, size, mode) = match &now.kind {
+        NodeKind::File => (FileType::Regular, now.size, 0o644),
+        NodeKind::Symlink(target) => (FileType::Symlink, target.len() as u64, 0o777),
+        NodeKind::Directory => return directory_attrs(fh),
+    };
+    NfsAttrs {
+        file_type,
+        size,
+        mode,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        fileid: number(fh),
+        change: number(now.object.0.as_bytes()),
+        modified: modified(now),
+    }
 }
 
-fn directory_attrs(fh: &FileHandle) -> NfsAttrs {
+/// Which names are in a directory is not part of its row, so a client that
+/// has it cached is told each time that it may have changed.
+pub(crate) fn directory_attrs(fh: &FileHandle) -> NfsAttrs {
     NfsAttrs {
         file_type: FileType::Directory,
         size: 4096,
@@ -1980,34 +1550,24 @@ fn directory_attrs(fh: &FileHandle) -> NfsAttrs {
         gid: 0,
         fileid: number(fh),
         change: number(fh),
+        modified: time_now(),
     }
 }
 
-fn symlink_attrs(fh: &FileHandle, target: &str) -> NfsAttrs {
-    NfsAttrs {
-        file_type: FileType::Symlink,
-        size: target.len() as u64,
-        mode: 0o777,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        fileid: number(fh),
-        change: number(fh),
+/// When this version of the file was written. Two versions of one millisecond
+/// have different times too: the rest comes from the object's id.
+fn modified(now: &FileNow) -> Duration {
+    if now.at_ms == 0 {
+        // Not known, for an object without a name.
+        return time_now();
     }
+    let below = number(now.object.0.as_bytes()) % 1_000_000;
+    Duration::from_millis(now.at_ms) + Duration::from_nanos(below)
 }
 
-/// The attributes of a regular file served from its `dir_index` entry.
-fn regular_attrs(entry: &crate::nfs_dir::DirEntry) -> NfsAttrs {
-    NfsAttrs {
-        file_type: FileType::Regular,
-        size: entry.size,
-        mode: 0o644,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        fileid: number(&entry.file_handle),
-        change: number(entry.composition_id.0.as_bytes()),
-    }
+fn time_now() -> Duration {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap_or_default()
 }
 
 fn number(id: &[u8]) -> u64 {
@@ -2078,7 +1638,10 @@ mod tests {
     async fn a_file_committed_twice_is_whole_under_its_name() {
         let gw = std::sync::Arc::new(gateway());
         let writer = context_over(std::sync::Arc::clone(&gw));
-        let (fh, _) = writer.create_pending_named("f").await.unwrap();
+        let fh = writer
+            .open_or_create("f", CreateHow::Guarded)
+            .await
+            .unwrap();
         for (offset, data) in [(0, b"one "), (4, b"two "), (8, b"more")] {
             writer.buffer_write(&fh, offset, data).await.unwrap();
             writer.flush_writes(&fh).await.unwrap();
@@ -2109,7 +1672,7 @@ mod tests {
     }
 
     /// I-V2: a rename holds beyond this node's memory. A second context over
-    /// the same store is this node after a restart: its `dir_index` is empty.
+    /// the same store is this node after a restart.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_renamed_file_keeps_its_name_after_a_restart() {
         let gw = std::sync::Arc::new(gateway());
@@ -2132,7 +1695,10 @@ mod tests {
     async fn a_file_renamed_while_open_is_written_under_its_new_name() {
         let gw = std::sync::Arc::new(gateway());
         let before = context_over(std::sync::Arc::clone(&gw));
-        let (fh, _) = before.create_pending_named("log").await.unwrap();
+        let fh = before
+            .open_or_create("log", CreateHow::Guarded)
+            .await
+            .unwrap();
         before.buffer_write(&fh, 0, b"one ").await.unwrap();
         before.flush_writes(&fh).await.unwrap();
         before.buffer_write(&fh, 4, b"two ").await.unwrap();
@@ -2171,28 +1737,48 @@ mod tests {
         assert!(ctx.lookup_by_name("elsewhere").await.unwrap().is_some());
     }
 
-    /// A file without data has no object yet, so its rename is local. The
-    /// file it replaces is gone all the same.
+    /// A file without data replaces another one, on every node.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_empty_file_renamed_over_another_replaces_it() {
         let gw = std::sync::Arc::new(gateway());
         let before = context_over(std::sync::Arc::clone(&gw));
         before.write_named("target", vec![1; 64]).await.unwrap();
-        before.create_pending_named("empty").await.unwrap();
+        before
+            .open_or_create("empty", CreateHow::Guarded)
+            .await
+            .unwrap();
         before.rename_file("empty", "target").await.unwrap();
         let (_, attrs) = before.lookup_by_name("target").await.unwrap().unwrap();
         assert_eq!(attrs.size, 0);
         let after = context_over(gw).lookup_by_name("target").await.unwrap();
-        assert!(after.is_none());
+        assert_eq!(after.unwrap().1.size, 0);
+    }
+
+    /// A minute after a removal that had no answer, the same request is
+    /// somebody else's: it is not told "done" for a file that is not there.
+    #[tokio::test]
+    async fn an_unanswered_change_is_forgotten_after_a_while() {
+        let ctx = ctx();
+        let names = ("f".to_owned(), None);
+        for (age, done) in [(Duration::from_secs(1), true), (REPEATED_WITHIN, false)] {
+            let change = NamedChange {
+                id: uuid::Uuid::from_u128(1),
+                namespace_id: ctx.namespace_id,
+                file: CompositionId(uuid::Uuid::from_u128(2)),
+                name: names.0.clone(),
+                to: None,
+            };
+            let since = Instant::now().checked_sub(age).unwrap();
+            let sent = Unanswered { change, since };
+            ctx.unanswered().insert(names.clone(), sent);
+            assert_eq!(ctx.remove_file("f").await.is_ok(), done);
+            assert!(ctx.unanswered().is_empty());
+        }
     }
 
     /// I-V3 (review M3): a name another surface rebinds (an S3 PUT of the
-    /// same key, which binds the name in the replicated index but never
-    /// touches this node's `dir_index`) must resolve to the new
-    /// composition. A non-empty `dir_index` hit used to be returned without
-    /// asking the replicated index, so a POSIX read after the overwrite
-    /// served the old bytes although the read floor had applied the new
-    /// binding.
+    /// same key) leads to the new composition. NFS used to answer from an
+    /// index of its own, which the PUT did not touch.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_name_rebound_by_another_surface_resolves_to_the_new_composition() {
         let ctx = ctx();
@@ -2208,6 +1794,7 @@ mod tests {
                 data: vec![b'B'; 2048],
                 comp_id_override: None,
                 name: Some("shared-key".to_owned()),
+                continues: None,
             })
             .await
             .expect("other-surface write");
@@ -2217,39 +1804,31 @@ mod tests {
             .await
             .expect("answered")
             .expect("lookup after the overwrite");
-        let want = ctx
-            .handles
-            .file_handle(ctx.namespace_id, ctx.tenant_id, resp.composition_id);
-        assert_ne!(fh, old_fh, "the stale node-local binding was served");
-        assert_eq!(
-            fh, want,
-            "resolves the composition the name is bound to now"
-        );
+        assert_eq!(fh, old_fh, "it is the same file, overwritten");
+        assert_eq!(attrs.change, number(resp.composition_id.0.as_bytes()));
         assert_eq!(attrs.size, 2048);
     }
 
-    /// #127: a file that is created and not written has size 0 in
-    /// `dir_index`. Once another node has stored it, a LOOKUP has to answer
-    /// from the replicated index.
+    /// #127: a file that is created and not written has size 0. Once another
+    /// node has stored it, a LOOKUP finds what that stored.
     #[tokio::test(flavor = "multi_thread")]
-    async fn size0_placeholder_lookup_defers_to_committed_comp() {
+    async fn a_lookup_of_a_created_file_finds_what_was_stored_since() {
         let ctx = ctx();
 
-        // OPEN(CREATE,"pf.txt"): size-0 placeholder in dir_index, nothing
-        // committed yet. lookup sees a genuinely-empty file.
+        // OPEN(CREATE,"pf.txt"): an empty file.
         let _ = ctx
-            .create_pending_named("pf.txt")
+            .open_or_create("pf.txt", CreateHow::Guarded)
             .await
-            .expect("create_pending");
+            .expect("created");
         let before = ctx
             .lookup_by_name("pf.txt")
             .await
             .expect("answered")
-            .expect("placeholder lookup");
-        assert_eq!(before.1.size, 0, "uncommitted file reads as empty");
+            .expect("lookup of the empty file");
+        assert_eq!(before.1.size, 0, "nothing was written yet");
         assert_eq!(before.1.file_type, FileType::Regular);
 
-        // Another node stores it: `dir_index` here does not learn of that.
+        // Another node stores it.
         let data = vec![b'Z'; 4096];
         let resp = ctx
             .gateway
@@ -2259,12 +1838,13 @@ mod tests {
                 data: data.clone(),
                 comp_id_override: None,
                 name: Some("pf.txt".to_owned()),
+                continues: None,
             })
             .await
             .expect("named write");
 
         // lookup_by_name MUST now resolve the committed comp (real size +
-        // its file handle), not the stale size-0 placeholder.
+        // its file handle), not the empty one.
         let after = ctx
             .lookup_by_name("pf.txt")
             .await
@@ -2273,12 +1853,10 @@ mod tests {
         assert_eq!(
             after.1.size,
             data.len() as u64,
-            "resolves committed bytes, not the size-0 placeholder"
+            "resolves committed bytes, not the empty object"
         );
-        let want_fh = ctx
-            .handles
-            .file_handle(ctx.namespace_id, ctx.tenant_id, resp.composition_id);
-        assert_eq!(after.0, want_fh, "fh points at the committed composition");
+        assert_eq!(after.0, before.0, "it is the file that was created");
+        assert_eq!(after.1.change, number(resp.composition_id.0.as_bytes()));
     }
 
     /// Three sequential writes to the same fh, each followed by a
@@ -2298,8 +1876,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn sustained_writes_with_per_write_flush_concatenate() {
         let ctx = ctx();
-        let (fh, _) = ctx
-            .create_pending_named("sustained-fio")
+        let fh = ctx
+            .open_or_create("sustained-fio", CreateHow::Guarded)
             .await
             .expect("create");
         let a = vec![b'A'; CHUNK];
@@ -2337,8 +1915,7 @@ mod tests {
     }
 
     /// Build N `NfsContext`s that share ONE composition store (via
-    /// `Arc<InMemoryGateway>`) but each have their own node-local
-    /// `dir_index` — a local model of N cluster nodes. (Shared store
+    /// `Arc<InMemoryGateway>`) — a local model of N cluster nodes. (Shared store
     /// models the replicated store post-hydration; true delta/hydrator
     /// replication is verified on the cluster.)
     fn shared_nodes(n: usize) -> Vec<NfsContext<std::sync::Arc<InMemoryGateway>>> {
@@ -2370,12 +1947,7 @@ mod tests {
     }
 
     /// #127: NFS names must resolve cluster-wide, not only on the writer
-    /// node. Pre-fix the name lived only in the writer's in-memory
-    /// `dir_index`; a LOOKUP on another node returned nothing even
-    /// though the composition was replicated. The fix rides the name
-    /// into the Create delta (replicated name index) + a read-side
-    /// fallback. Here: write on node A, resolve + read on node B (whose
-    /// dir_index is empty).
+    /// node: write on node A, resolve and read on node B.
     #[tokio::test(flavor = "multi_thread")]
     async fn cross_node_lookup_and_read_resolve_via_replicated_name_index() {
         let nodes = shared_nodes(2);
@@ -2402,8 +1974,7 @@ mod tests {
             .expect("cross-node read");
         assert_eq!(r.data, data, "#127: cross-node read returned wrong bytes");
 
-        // READDIR on node B surfaces the name too (not just node A's
-        // dir_index).
+        // READDIR on node B surfaces the name too.
         let names: Vec<String> = nodes[1]
             .readdir(&nodes[1].handles.pseudo_root_handle())
             .await
@@ -2423,7 +1994,9 @@ mod tests {
     async fn no_name_is_made_in_a_directory_that_went_meanwhile() {
         let ctx = context_over(std::sync::Arc::new(gateway()));
         let (dir, _) = ctx.mkdir("d").await.unwrap();
-        ctx.create_pending_named("file").await.unwrap();
+        ctx.open_or_create("file", CreateHow::Guarded)
+            .await
+            .unwrap();
         let path = ctx.path_in(&dir, "x").await.unwrap();
         ctx.rmdir("d").await.unwrap();
         let gone = |failed: Option<GatewayError>| matches!(failed, Some(GatewayError::NotFound(_)));
@@ -2445,8 +2018,10 @@ mod tests {
         let path = ctx.path_in(&dir, "x").await.unwrap();
         ctx.rename_file("d", "e").await.unwrap();
         ctx.mkdir("d").await.unwrap();
-        ctx.create_pending_named("d/x").await.unwrap();
-        ctx.create_pending_named("file").await.unwrap();
+        ctx.open_or_create("d/x", CreateHow::Guarded).await.unwrap();
+        ctx.open_or_create("file", CreateHow::Guarded)
+            .await
+            .unwrap();
         let again = |failed: Option<GatewayError>| {
             matches!(failed, Some(GatewayError::ServiceUnavailable(_)))
         };

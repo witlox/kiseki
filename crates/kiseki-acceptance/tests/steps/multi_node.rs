@@ -1629,7 +1629,7 @@ where
     }
 }
 
-#[when("a client makes a directory and a symlink over NFSv4 on a follower")]
+#[when("a client makes a directory, a symlink and an empty file over NFSv4 on a follower")]
 async fn when_nfs_makes_nodes(w: &mut KisekiWorld) {
     let node = i_v3_reader(w, "a follower").await;
     let name = format!("made-{}", uuid::Uuid::new_v4().simple());
@@ -1639,13 +1639,16 @@ async fn when_nfs_makes_nodes(w: &mut KisekiWorld) {
     let link = format!("{name}-link");
     let link = nfs_answer(|| nfs.make_by_name(&link, Some(&name))).await;
     assert_eq!(link, Ok(()), "I-V2: node-{node} made no symlink");
+    let file = format!("{name}-file");
+    let file = nfs_answer(|| nfs.write_named_at_offsets(&file, &[])).await;
+    assert!(file.is_ok(), "I-V2: node-{node} made no file: {file:?}");
     let s = &mut w.cluster.name_index_state;
     s.insert("v2_made".to_owned(), name);
     s.insert("v2_made_on".to_owned(), node.to_string());
 }
 
 /// A directory is seen by the refusal to make it again.
-#[then("every node's first NFSv4 answer has both")]
+#[then("every node's first NFSv4 answer has all three")]
 async fn then_nodes_are_everywhere(w: &mut KisekiWorld) {
     let name = w.cluster.name_index_state["v2_made"].clone();
     let link = format!("{name}-link");
@@ -1656,6 +1659,9 @@ async fn then_nodes_are_everywhere(w: &mut KisekiWorld) {
         let again = nfs_answer(|| nfs.make_by_name(&name, None)).await;
         let there = again.as_ref().is_err_and(|e| e.ends_with("failed: 17"));
         assert!(there, "I-V2: node-{node} has no directory: {again:?}");
+        let file = format!("{name}-file");
+        let data = nfs_answer(|| nfs.read_by_name(&file, 99)).await;
+        assert_eq!(data, Ok(Vec::new()), "I-V2: node-{node}");
     }
 }
 
@@ -1665,6 +1671,70 @@ async fn when_that_follower_restarts(w: &mut KisekiWorld) {
     let cluster = cluster_mut(w);
     cluster.kill_node(node).await.unwrap();
     cluster.restart_node(node).await.unwrap();
+}
+
+#[when("a client writes a file over NFSv4 on a follower and keeps its handle")]
+async fn when_nfs_file_is_kept(w: &mut KisekiWorld) {
+    let node = i_v3_reader(w, "a follower").await;
+    let name = format!("kept-{}", uuid::Uuid::new_v4().simple());
+    let nfs = nfs_client(w, node);
+    let part = [(0, b"written by node 0".to_vec())];
+    let file = nfs_answer(|| nfs.write_named_at_offsets(&name, &part)).await;
+    let file = file.unwrap_or_else(|e| panic!("I-V2: node-{node} stored no file: {e}"));
+    let s = &mut w.cluster.name_index_state;
+    s.insert("v2_kept".to_owned(), name);
+    s.insert("v2_kept_file".to_owned(), file.0.to_string());
+    s.insert("v2_made_on".to_owned(), node.to_string());
+}
+
+#[when("the file is renamed, and then written to, over NFSv4 on each of the other nodes")]
+async fn when_nfs_file_is_moved_and_written(w: &mut KisekiWorld) {
+    let mut name = w.cluster.name_index_state["v2_kept"].clone();
+    let on: u64 = w.cluster.name_index_state["v2_made_on"].parse().unwrap();
+    for node in (1..=3).filter(|node| *node != on) {
+        let nfs = nfs_client(w, node);
+        let new = format!("{name}-{node}");
+        let moved = nfs_answer(|| nfs.rename_by_name(&name, &new)).await;
+        assert_eq!(moved, Ok(()), "I-V2: node-{node} did not rename {name}");
+        name = new;
+        let last = format!("written by node {node}");
+        let part = [(0, last.clone().into_bytes())];
+        let stored = nfs_answer(|| nfs.write_named_at_offsets(&name, &part)).await;
+        assert!(
+            stored.is_ok(),
+            "I-V2: node-{node} stored nothing: {stored:?}"
+        );
+        w.cluster
+            .name_index_state
+            .insert("v2_kept_last".to_owned(), last);
+    }
+}
+
+#[then("every node's first NFSv4 answer to that handle is what was written last")]
+async fn then_the_handle_leads_to_the_file(w: &mut KisekiWorld) {
+    use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+    use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadSurface};
+    let s = &w.cluster.name_index_state;
+    let file = CompositionId(s["v2_kept_file"].parse().unwrap());
+    let last = s["v2_kept_last"].clone();
+    for node in 1..=3 {
+        let nfs = nfs_client(w, node);
+        let read = nfs_answer(|| {
+            nfs.read(ReadRequest {
+                // The server's own: a handle says neither.
+                tenant_id: OrgId(uuid::Uuid::nil()),
+                namespace_id: NamespaceId(uuid::Uuid::nil()),
+                composition_id: file,
+                offset: 0,
+                length: 1 << 20,
+                surface: ReadSurface::Posix,
+            })
+        });
+        let data = read
+            .await
+            .map(|r| String::from_utf8_lossy(&r.data).into_owned());
+        assert_eq!(data.as_ref(), Ok(&last), "I-V2: node-{node}");
+    }
 }
 
 #[then(regex = r"^within (\d+) seconds the acknowledged object is readable from the new leader$")]

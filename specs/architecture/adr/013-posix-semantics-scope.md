@@ -45,10 +45,13 @@ empty directory and a file are renamed atomically.
 #### Directories and symlinks are rows in the log (ist, 2026-12-24)
 
 MKDIR and SYMLINK answer once the log has them, and of two at one name the first
-in the log wins. They need the namespace in one shard and are refused with more
+in the log wins. They need the namespace in one shard, as files do, and are refused with more
 (`NOTSUPP`). S3 and the native API do not see them. An S3 PUT to a directory's name is
 refused with 409; a key `a/x` from S3 is not reachable over NFS until the directory
-`a` is made. An empty file that nothing was written to is still in one server's memory only.
+`a` is made. A file is in the log from its CREATE on, and what is written to it is stored as a new object
+that takes the name the file has by then. The log says which file each object is a version of, so a handle
+leads to its file on every node, after a restart, and whatever name the file has by now; it is `STALE` once the file is removed or replaced.
+mtime and ctime are when the file was last stored. S3 and the native API see an empty file as an empty object.
 
 #### Hard links are not built (ist, 2026-12-23)
 

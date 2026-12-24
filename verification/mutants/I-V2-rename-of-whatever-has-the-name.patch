@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -304,7 +304,7 @@
+     ) -> Result<Option<CompositionId>, PersistentStoreError> {
+         let now = self.name_now(store, ns, name)?;
+         Ok(now
+-            .filter(|(_, has)| *has == file)
++            .filter(|(_, has)| *has == file || true) // MUTANT
+             .map(|(object, _)| object))
+     }
+ 

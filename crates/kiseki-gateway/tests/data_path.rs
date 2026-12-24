@@ -59,8 +59,7 @@ async fn write_then_read_roundtrip() {
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
         .await
         .unwrap();
@@ -103,8 +102,7 @@ async fn read_with_offset_and_length() {
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
         .await
         .unwrap();
@@ -144,8 +142,7 @@ async fn read_past_eof_returns_empty() {
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
         .await
         .unwrap();
@@ -184,8 +181,7 @@ async fn tenant_mismatch_rejected() {
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         })
         .await
         .unwrap();
@@ -261,8 +257,7 @@ async fn bucket_isolation_list_returns_only_own_objects() {
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
-        base_composition_id: None,
-        base_bytes: 0,
+        continues: None,
     })
     .await
     .unwrap();
@@ -281,8 +276,7 @@ async fn bucket_isolation_list_returns_only_own_objects() {
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
-        base_composition_id: None,
-        base_bytes: 0,
+        continues: None,
     })
     .await
     .unwrap();
@@ -361,6 +355,7 @@ mod nfs_tests {
                 data: b"nfs file content".to_vec(),
                 comp_id_override: None,
                 name: None,
+                continues: None,
             })
             .await
             .unwrap();
@@ -392,7 +387,7 @@ mod nfs_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn nfs3_getattr_root_is_directory() {
         let ctx = setup_nfs_ctx();
-        let root_fh = ctx.handles.root_handle(test_namespace(), test_tenant());
+        let root_fh = ctx.handles.root_handle();
         let attrs = ctx.getattr(&root_fh).await.unwrap();
         assert_eq!(attrs.file_type, FileType::Directory);
         assert_eq!(attrs.mode, 0o755);
@@ -508,7 +503,7 @@ mod nfs_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn nfs3_setattr_returns_attrs() {
         let ctx = setup_nfs_ctx();
-        let root_fh = ctx.handles.root_handle(test_namespace(), test_tenant());
+        let root_fh = ctx.handles.root_handle();
         let attrs = ctx.setattr(&root_fh, Some(0o700), None).await.unwrap();
         // setattr is advisory — returns current attrs.
         assert_eq!(attrs.file_type, FileType::Directory);
@@ -517,7 +512,7 @@ mod nfs_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn nfs3_access_grants_all() {
         let ctx = setup_nfs_ctx();
-        let root_fh = ctx.handles.root_handle(test_namespace(), test_tenant());
+        let root_fh = ctx.handles.root_handle();
         let bits = ctx.access(&root_fh).unwrap();
         assert_eq!(bits, 0x3F); // all access bits
     }
@@ -542,8 +537,8 @@ mod nfs_tests {
     }
 
     /// GH #36 — NFS REMOVE must reclaim the composition + decrement
-    /// chunk refcounts. The pre-fix path called only
-    /// `DirectoryIndex::remove`, leaving the composition (and its
+    /// chunk refcounts. The pre-fix path only took the name out of
+    /// an index in memory, leaving the composition (and its
     /// chunks) live in the gateway's `CompositionStore` forever.
     ///
     /// Symptom on the GCP 2026-05-15 perf cluster: ~200 GB of

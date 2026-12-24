@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1449,7 +1449,7 @@
+     let id = change.id;
+     match try_change(store, staging, change) {
+         Ok(made) => {
+-            staging.outcomes.push((id, made));
++            staging.outcomes.push((id, made && false)); // MUTANT
+             DeltaOutcome::Applied
+         }
+         Err(e) => lookup_failed(&e),

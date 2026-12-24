@@ -104,18 +104,18 @@ pub async fn serve_nfs_listener<G: GatewayOps + Send + Sync + 'static>(
     .await;
 }
 
-/// How often an idle server checks that its cached names may stay.
+/// How often an idle server checks that what it holds in memory may stay.
 const NAME_KEY_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// I-L7: every request checks the tenant's key before it uses the names
-/// this server holds in memory. With no requests, this check removes them
+/// I-L7: every request checks the tenant's key before it uses the names and
+/// the data that this server holds in memory. With no requests, this check removes them
 /// after a crypto-shred.
 async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsContext<G>>) {
     loop {
         tokio::time::sleep(NAME_KEY_CHECK).await;
         let Some(ctx) = ctx.upgrade() else { return };
-        if ctx.dir_index.count(ctx.namespace_id) > 0 {
-            // A missing key is not a shred: the names stay, unanswered.
+        if ctx.holds_clear_text() {
+            // A missing key is not a shred: what is held stays.
             let _ = ctx.names_readable().await;
         }
     }

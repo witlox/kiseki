@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4131,9 +4131,7 @@
+         // As a delete: a write acknowledged before this must be in the log
+         // before it, or that write takes the new name back.
+         let confirmed = self.await_delete_floor(ns).await?;
+-        if self.outcome(change.id) == Some(true) {
+-            return Ok(());
+-        }
++        // MUTANT
+         let Some(key) = self.name_key(tenant_id, ns).await? else {
+             return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+         };

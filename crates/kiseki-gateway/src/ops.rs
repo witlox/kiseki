@@ -2,18 +2,48 @@
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 
-use kiseki_composition::node::{NodeCreate, NodeKind};
+use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
 
-/// What NFS sees of a row: files, directories and symlinks. The other calls
-/// of [`GatewayOps`] see files only, as S3 does.
+/// What has a name now, for NFS: a file, a directory or a symlink. The other
+/// calls of [`GatewayOps`] see files only, as S3 does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NodeInfo {
+pub struct FileNow {
+    /// Its first object's id, which it keeps when it is overwritten or renamed.
+    pub file: CompositionId,
+    /// The path from the namespace root.
+    pub name: String,
+    /// The object that is its version now.
+    pub object: CompositionId,
     /// What it is; a symlink with its target.
     pub kind: NodeKind<String>,
     /// Bytes of a file.
     pub size: u64,
+    /// The verifier it was created with.
+    pub verifier: Option<[u8; 8]>,
+    /// When this version was written, in milliseconds since 1970.
+    pub at_ms: u64,
+}
+
+/// How a caller of [`GatewayOps::file_now`] knows the file.
+#[derive(Clone, Copy, Debug)]
+pub enum FileRef<'a> {
+    /// By its id.
+    Id(CompositionId),
+    /// By its name.
+    Name(&'a str),
+}
+
+/// An entry of [`GatewayOps::list_files`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedFile {
+    /// The path from the namespace root.
+    pub name: String,
+    /// See [`FileNow::file`].
+    pub file: CompositionId,
+    /// See [`FileNow::object`].
+    pub object: CompositionId,
 }
 
 /// A read request from a protocol client.
@@ -176,31 +206,11 @@ pub struct WriteRequest {
     /// construction site sets this explicitly; `Default` is `S3` for the
     /// few literal-with-default test sites.
     pub surface: WriteSurface,
-    /// #146 — chain root for a pNFS DS COMMIT that drains its in-memory
-    /// buffer after a cap-hit. When `Some(prior_id)`, the gateway
-    /// constructs the new composition as `prior_id`'s chunks +
-    /// chunks-derived-from-`data`, total size = `base_bytes + data.len()`.
-    /// The prior chunks are NOT re-encrypted / re-uploaded — they already
-    /// exist in the chunk store (refcount > 0 via `prior_id`); the new
-    /// composition just references them. This collapses the
-    /// "buffer-cap-NOSPC ↔ kernel-COMMIT-retry" loop that caused the
-    /// F-1 wedge into a normal flush-then-drain cycle while preserving
-    /// the `snapshot_for_commit` correctness from #74 (the new
-    /// composition still contains every byte ever written through this
-    /// fh, because the chain prepends them).
-    ///
-    /// `None` for all other callers — S3 PUT, native, FUSE flush, `NFSv3`
-    /// CLOSE flush — they always write the full buffer.
-    pub base_composition_id: Option<CompositionId>,
-    /// #146 — cumulative size of `base_composition_id` when chaining.
-    /// Used to compute the final composition size as `base_bytes +
-    /// data.len()` without re-reading the prior composition. The
-    /// gateway trusts this value; the only producer is
-    /// `op_commit_ds`, which sources it from the buffer's `base_bytes`
-    /// field after a successful inline drain.
-    ///
-    /// Ignored when `base_composition_id` is `None`.
-    pub base_bytes: u64,
+    /// NFS: the file this is the next version of. The object gets the name that
+    /// the file has when the log reaches the write, which is answered once this
+    /// node has applied it. With `comp_id_override` it can be sent again if it
+    /// had no answer. `NotFound`: the file has ended, and nothing is stored.
+    pub continues: Option<CompositionId>,
 }
 
 /// HTTP-derived conditional check applied to a `WriteRequest` against
@@ -409,24 +419,29 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
-    /// Give the object `composition_id` the name `new_name`; it loses
-    /// `old_name`, and an object that held `new_name` loses that. Returns once
-    /// the change is in the log, so it reaches every node and survives a
-    /// restart (I-V2).
+    /// Rename a file, directory or symlink, or remove it, while it has the name
+    /// that the change says. Returns once this node has applied that (I-V2). A
+    /// change that had no answer can be sent again under its id.
+    ///
+    /// # Errors
+    /// `NotFound`: it has another name or none. `AlreadyExists`: a directory
+    /// and a file do not replace each other. `ServiceUnavailable`: whether it
+    /// was made is not known.
     ///
     /// Default: refused, as nothing would move the name.
-    async fn rename_object(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-        composition_id: CompositionId,
-        old_name: &str,
-        new_name: &str,
-    ) -> Result<(), GatewayError> {
-        let _ = (tenant_id, namespace_id, composition_id, old_name, new_name);
-        Err(GatewayError::ProtocolError(
-            "this gateway cannot rename an object".into(),
+    async fn change_name(&self, tenant_id: OrgId, change: NamedChange) -> Result<(), GatewayError> {
+        let _ = (tenant_id, change);
+        Err(GatewayError::OperationNotSupported(
+            "this gateway cannot change a name".into(),
         ))
+    }
+
+    /// Whether the log has made or refused this change: a write or a create by
+    /// its object's id, or a [`NamedChange`]. `None`: this node has not judged
+    /// it (yet), or no longer knows.
+    fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
+        let _ = change;
+        None
     }
 
     /// Enumerate `(name, composition_id, size)` for objects in a
@@ -444,38 +459,31 @@ pub trait GatewayOps: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// What the row `id` is, for NFS; `None` if there is no such row of this
-    /// tenant in the namespace.
-    async fn node(
+    /// What a file id or a name leads to now, after the read floor of `surface`.
+    /// Finds directories and symlinks too. `None`: it does not exist, or no
+    /// longer.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: this node does not know yet.
+    async fn file_now(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-        id: CompositionId,
-    ) -> Result<Option<NodeInfo>, GatewayError> {
-        let size = self.object_size(tenant_id, namespace_id, id).await?;
-        let kind = NodeKind::File;
-        Ok(size.map(|size| NodeInfo { kind, size }))
-    }
-
-    /// [`Self::lookup_object_by_name`] that finds directories and symlinks
-    /// too.
-    async fn lookup_node(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-        name: &str,
-    ) -> Result<Option<CompositionId>, GatewayError> {
-        self.lookup_object_by_name(tenant_id, namespace_id, name)
-            .await
+        which: FileRef<'_>,
+        surface: ReadSurface,
+    ) -> Result<Option<FileNow>, GatewayError> {
+        let _ = (tenant_id, namespace_id, which, surface);
+        Ok(None)
     }
 
     /// [`Self::list_named`] of everything, with directories and symlinks.
-    async fn list_nodes(
+    async fn list_files(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-    ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
-        self.list_named(tenant_id, namespace_id, None).await
+    ) -> Result<Vec<ListedFile>, GatewayError> {
+        let _ = (tenant_id, namespace_id);
+        Ok(Vec::new())
     }
 
     /// Make a directory or a symlink. Returns once the log has it, so every
@@ -495,24 +503,6 @@ pub trait GatewayOps: Send + Sync {
         let _ = (tenant_id, namespace_id, name, node);
         Err(GatewayError::OperationNotSupported(
             "this gateway makes no directories".into(),
-        ))
-    }
-
-    /// Remove the directory or symlink `id`, if it still has `name`.
-    ///
-    /// # Errors
-    /// [`GatewayError::ServiceUnavailable`] if it does not: the caller looks
-    /// again.
-    async fn delete_node(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-        id: CompositionId,
-        name: &str,
-    ) -> Result<(), GatewayError> {
-        let _ = (tenant_id, namespace_id, id, name);
-        Err(GatewayError::OperationNotSupported(
-            "this gateway has no directories".into(),
         ))
     }
 
@@ -775,17 +765,11 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     ) -> Result<bool, GatewayError> {
         (**self).delete_by_name(tenant_id, namespace_id, name).await
     }
-    async fn rename_object(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-        composition_id: CompositionId,
-        old_name: &str,
-        new_name: &str,
-    ) -> Result<(), GatewayError> {
-        (**self)
-            .rename_object(tenant_id, namespace_id, composition_id, old_name, new_name)
-            .await
+    async fn change_name(&self, tenant_id: OrgId, change: NamedChange) -> Result<(), GatewayError> {
+        (**self).change_name(tenant_id, change).await
+    }
+    fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
+        (**self).outcome(change)
     }
     async fn list_named(
         &self,
@@ -795,28 +779,23 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
         (**self).list_named(tenant_id, namespace_id, prefix).await
     }
-    async fn node(
+    async fn file_now(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-        id: CompositionId,
-    ) -> Result<Option<NodeInfo>, GatewayError> {
-        (**self).node(tenant_id, namespace_id, id).await
+        which: FileRef<'_>,
+        surface: ReadSurface,
+    ) -> Result<Option<FileNow>, GatewayError> {
+        (**self)
+            .file_now(tenant_id, namespace_id, which, surface)
+            .await
     }
-    async fn lookup_node(
+    async fn list_files(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-        name: &str,
-    ) -> Result<Option<CompositionId>, GatewayError> {
-        (**self).lookup_node(tenant_id, namespace_id, name).await
-    }
-    async fn list_nodes(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-    ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
-        (**self).list_nodes(tenant_id, namespace_id).await
+    ) -> Result<Vec<ListedFile>, GatewayError> {
+        (**self).list_files(tenant_id, namespace_id).await
     }
     async fn create_node(
         &self,
@@ -827,17 +806,6 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     ) -> Result<CompositionId, GatewayError> {
         (**self)
             .create_node(tenant_id, namespace_id, name, node)
-            .await
-    }
-    async fn delete_node(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-        id: CompositionId,
-        name: &str,
-    ) -> Result<(), GatewayError> {
-        (**self)
-            .delete_node(tenant_id, namespace_id, id, name)
             .await
     }
 }
@@ -880,8 +848,7 @@ mod tests {
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         };
         let cloned = req.clone();
         assert_eq!(
@@ -911,8 +878,7 @@ mod tests {
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::S3,
-            base_composition_id: None,
-            base_bytes: 0,
+            continues: None,
         };
         assert_eq!(req.clone().forwarded_from_node, Some(7));
     }

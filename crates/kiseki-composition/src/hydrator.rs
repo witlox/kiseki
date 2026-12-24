@@ -45,13 +45,14 @@ use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
 use crate::composition::{
     decode_composition_create_payload, decode_composition_delete_payload,
-    decode_composition_update_payload, Composition, CompositionStore, INLINE_DATA_THRESHOLD,
+    decode_composition_update_payload, Composition, CompositionStore,
+    COMPOSITION_DELETE_PAYLOAD_LEN, INLINE_DATA_THRESHOLD,
 };
 use crate::metrics::{skip_reason, CompositionMetrics};
 use crate::naming::{NameKeySource, NameToken, SealedName};
-use crate::node::{NameCondition, Node};
+use crate::node::{NameCondition, NamedChange, Node};
 use crate::persistent::storage::lww_accepts_bind;
-use crate::persistent::{HydrationBatch, NameOp, PersistentStoreError};
+use crate::persistent::{FileRule, HydrationBatch, NameOp, PersistentStoreError};
 use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
@@ -90,6 +91,8 @@ struct Staging {
     /// to `Cold`. The eviction hook reads this on commit + decrements
     /// the local chunk-store refcount on each id (I-SE4).
     migrated_chunk_evictions: Vec<kiseki_common::ids::ChunkId>,
+    /// Whether each change with a condition was made, by its id.
+    outcomes: Vec<(uuid::Uuid, bool)>,
 }
 
 type NameKeyOf = (NamespaceId, NameToken);
@@ -100,25 +103,33 @@ type NameKeyOf = (NamespaceId, NameToken);
 #[derive(Default)]
 struct NamesNow {
     done: usize,
-    /// Who has a name, and the sequence it was bound with.
-    at: HashMap<NameKeyOf, (Option<CompositionId>, Option<PerspectiveSeq>)>,
+    /// What has a name: its object and its file. And the sequence it was bound
+    /// with.
+    at: HashMap<NameKeyOf, NameState>,
     /// The name an object has.
     of: HashMap<CompositionId, Option<NameKeyOf>>,
+    /// The name a file has.
+    files: HashMap<CompositionId, Option<(NamespaceId, SealedName)>>,
 }
+
+type NameState = (
+    Option<(CompositionId, CompositionId)>,
+    Option<PerspectiveSeq>,
+);
 
 impl NamesNow {
     fn at(
         &mut self,
         store: &CompositionStore,
         key: NameKeyOf,
-    ) -> Result<(Option<CompositionId>, Option<PerspectiveSeq>), PersistentStoreError> {
+    ) -> Result<NameState, PersistentStoreError> {
         if let Some(now) = self.at.get(&key) {
             return Ok(*now);
         }
         let (ns, token) = &key;
         let now = store.with_storage_locked(|s| {
             Ok::<_, PersistentStoreError>((
-                s.name_lookup(*ns, token)?,
+                s.file_named(*ns, token)?,
                 s.name_seq_lookup(*ns, token)?,
             ))
         })?;
@@ -140,6 +151,28 @@ impl NamesNow {
         Ok(now)
     }
 
+    /// The name that `file` has, and the object that is its version now.
+    fn file(
+        &mut self,
+        store: &CompositionStore,
+        file: CompositionId,
+    ) -> Result<Option<(NamespaceId, SealedName, CompositionId)>, PersistentStoreError> {
+        let named = if let Some(now) = self.files.get(&file) {
+            now.clone()
+        } else {
+            let now = store.with_storage_locked(|s| s.file_lookup(file))?;
+            let now = now.map(|f| (f.ns, f.name));
+            self.files.insert(file, now.clone());
+            now
+        };
+        let Some((ns, name)) = named else {
+            return Ok(None);
+        };
+        let there = self.at(store, (ns, name.token))?.0;
+        let there = there.filter(|(_, has)| *has == file);
+        Ok(there.map(|(object, _)| (ns, name, object)))
+    }
+
     fn catch_up(
         &mut self,
         store: &CompositionStore,
@@ -151,24 +184,40 @@ impl NamesNow {
             match op {
                 NameOp::Unbind(id) => {
                     if let Some(key) = self.of(store, *id)? {
+                        if let Some((_, file)) = self.at(store, key)?.0 {
+                            self.files.insert(file, None);
+                        }
                         self.at.insert(key, (None, None));
                     }
                     self.of.insert(*id, None);
                 }
-                NameOp::Bind { ns, name, id, seq } => {
+                NameOp::Bind {
+                    ns,
+                    name,
+                    id,
+                    file,
+                    seq,
+                } => {
                     let key = (*ns, name.token);
-                    let (holder, stored) = self.at(store, key)?;
-                    let before = self.of(store, *id)?;
+                    let (there, stored) = self.at(store, key)?;
+                    let before = self.of(store, *id)?.filter(|before| *before != key);
+                    let moved = match before {
+                        Some(before) => self.at(store, before)?.0,
+                        None => None,
+                    };
                     if lww_accepts_bind(stored, *seq) {
-                        if let Some(holder) = holder {
-                            self.of.insert(holder, None);
+                        let file = file.decide(*id, moved.map(|(_, file)| file), there);
+                        if let Some((object, ended)) = there {
+                            self.of.insert(object, None);
+                            self.files.insert(ended, None);
                         }
                         // An object has one name: this one moves away.
                         if let Some(before) = before {
                             self.at.insert(before, (None, None));
                         }
-                        self.at.insert(key, (Some(*id), *seq));
+                        self.at.insert(key, (Some((*id, file)), *seq));
                         self.of.insert(*id, Some(key));
+                        self.files.insert(file, Some((*ns, name.clone())));
                     }
                 }
             }
@@ -179,6 +228,20 @@ impl NamesNow {
 }
 
 impl Staging {
+    /// The owner and shard of a namespace. First in this batch's staged ones
+    /// (ADR-040 Phase 18: a `NamespaceCreate` delta may immediately precede the
+    /// Create in the same poll), then in the registered ones.
+    fn namespace(
+        &self,
+        store: &CompositionStore,
+        ns: NamespaceId,
+    ) -> Option<(kiseki_common::ids::OrgId, ShardId)> {
+        let staged = self.namespace_inserts.iter().find(|n| n.id == ns);
+        staged
+            .map(|n| (n.tenant_id, n.shard_id))
+            .or_else(|| store.namespace(ns).map(|n| (n.tenant_id, n.shard_id)))
+    }
+
     /// Current view of a composition, considering in-batch staging
     /// over the durable storage state.
     fn view(&self, store: &CompositionStore, id: CompositionId) -> Option<Composition> {
@@ -219,16 +282,77 @@ impl Staging {
         self.name_ops.push(NameOp::Unbind(id));
     }
 
-    /// What a name leads to at this point of the batch, as if the changes
+    /// What has a name, object and file, at this point of the batch, as if the changes
     /// staged so far were applied one by one.
     fn name_now(
         &mut self,
         store: &CompositionStore,
         ns: NamespaceId,
         token: &NameToken,
-    ) -> Result<Option<CompositionId>, PersistentStoreError> {
+    ) -> Result<Option<(CompositionId, CompositionId)>, PersistentStoreError> {
         self.names.catch_up(store, &self.name_ops)?;
         Ok(self.names.at(store, (ns, *token))?.0)
+    }
+
+    /// The object that `name` leads to, if it is a version of `file`.
+    fn has_name(
+        &mut self,
+        store: &CompositionStore,
+        ns: NamespaceId,
+        name: &NameToken,
+        file: CompositionId,
+    ) -> Result<Option<CompositionId>, PersistentStoreError> {
+        let now = self.name_now(store, ns, name)?;
+        Ok(now
+            .filter(|(_, has)| *has == file)
+            .map(|(object, _)| object))
+    }
+
+    /// The name and the node of a Create whose condition holds. `None`: it does
+    /// not, and every node decides that alike.
+    fn judge(
+        &mut self,
+        store: &CompositionStore,
+        ns: NamespaceId,
+        name: Option<SealedName>,
+        node: Node,
+        condition: NameCondition,
+    ) -> Result<Option<(Option<SealedName>, Node)>, PersistentStoreError> {
+        match (condition, name) {
+            (NameCondition::Absent, Some(name)) => {
+                let taken = self.name_now(store, ns, &name.token)?.is_some();
+                Ok((!taken).then_some((Some(name), node)))
+            }
+            (NameCondition::Continues(file), _) => self.next_version(store, ns, file),
+            (_, name) => Ok(Some((name, node))),
+        }
+    }
+
+    /// What the next version of `file` gets from the one there is. An empty one
+    /// that only a CREATE made goes, for nothing would lead to it any more. Any
+    /// other has chunks, also if it is empty, and stays as every replaced
+    /// object does.
+    fn next_version(
+        &mut self,
+        store: &CompositionStore,
+        ns: NamespaceId,
+        file: CompositionId,
+    ) -> Result<Option<(Option<SealedName>, Node)>, PersistentStoreError> {
+        self.names.catch_up(store, &self.name_ops)?;
+        let Some((in_ns, name, object)) = self.names.file(store, file)? else {
+            return Ok(None);
+        };
+        let row = self.try_view(store, object)?;
+        let Some(row) = row.filter(|row| in_ns == ns && row.node.is_file()) else {
+            return Ok(None);
+        };
+        if row.size == 0 && row.chunks.is_empty() {
+            // The row alone: its successor finds the file by the name.
+            self.puts.remove(&object);
+            self.owned.remove(&object);
+            self.removes.insert(object);
+        }
+        Ok(Some((Some(name), row.node)))
     }
 
     /// Stage a name bind for the hydration batch.
@@ -251,16 +375,23 @@ impl Staging {
         ns: NamespaceId,
         name: SealedName,
         id: CompositionId,
+        file: FileRule,
         perspective_seq: Option<PerspectiveSeq>,
     ) {
         self.name_ops.push(NameOp::Bind {
             ns,
             name,
             id,
+            file,
             seq: perspective_seq,
         });
     }
 }
+
+/// A name cannot be sealed yet.
+const NO_KEY: DeltaOutcome = DeltaOutcome::TransientSkip {
+    reason: skip_reason::TENANT_KEY_UNAVAILABLE,
+};
 
 /// Per-poll outcome for a single delta. See ADR-040 §D5.1 + I-CP6.
 #[derive(Debug, Clone)]
@@ -528,20 +659,9 @@ impl CompositionHydrator {
                 reason: "create_payload_decode",
             });
         };
-        // First in this batch's staged namespaces (ADR-040 Phase 18: a
-        // NamespaceCreate delta may immediately precede the Create in the
-        // same poll), then in the registered ones.
-        let namespace = staging
-            .namespace_inserts
-            .iter()
-            .find(|n| n.id == namespace_id)
-            .map(|n| (n.tenant_id, n.shard_id))
-            .or_else(|| {
-                store
-                    .namespace(namespace_id)
-                    .map(|n| (n.tenant_id, n.shard_id))
-            });
+        let namespace = staging.namespace(store, namespace_id);
         let condition = create.as_ref().map(|c| c.condition).unwrap_or_default();
+        let starts_file = create.as_ref().is_some_and(|c| c.starts_file);
         let mut node = Node::default();
         let name = match name {
             None => None,
@@ -555,21 +675,7 @@ impl CompositionHydrator {
                         reason: "namespace_not_registered",
                     });
                 };
-                let unavailable = DeltaOutcome::TransientSkip {
-                    reason: skip_reason::TENANT_KEY_UNAVAILABLE,
-                };
-                let Some(names) = self.names.as_ref() else {
-                    return Err(unavailable);
-                };
-                let key = match names.name_key(tenant).await {
-                    Ok(key) => key,
-                    Err(DeltaCodecError::TenantShredded) => {
-                        return Err(DeltaOutcome::PermanentSkip {
-                            reason: skip_reason::TENANT_SHREDDED,
-                        })
-                    }
-                    Err(_) => return Err(unavailable),
-                };
+                let key = self.name_key(tenant).await?;
                 let sealed = store.seal_name(namespace_id, &name, key.as_ref());
                 let target = |t: &str| key.seal_attribute(id, t);
                 match sealed.and_then(|name| {
@@ -584,11 +690,12 @@ impl CompositionHydrator {
                             error = %e,
                             "composition hydrator: cannot seal a name; will retry",
                         );
-                        return Err(unavailable);
+                        return Err(NO_KEY);
                     }
                 }
             }
         };
+        node.at_ms = delta.header.timestamp.hlc.physical_ms;
         Ok(CreateRow {
             id,
             namespace_id,
@@ -599,7 +706,63 @@ impl CompositionHydrator {
             perspective_seq,
             node,
             condition,
+            starts_file,
         })
+    }
+
+    async fn name_key(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Result<Arc<dyn crate::naming::NameKey>, DeltaOutcome> {
+        let Some(names) = self.names.as_ref() else {
+            return Err(NO_KEY);
+        };
+        names.name_key(tenant).await.map_err(|e| match e {
+            DeltaCodecError::TenantShredded => DeltaOutcome::PermanentSkip {
+                reason: skip_reason::TENANT_SHREDDED,
+            },
+            _ => NO_KEY,
+        })
+    }
+
+    /// Decode a Rename or a Delete by name, and seal its names.
+    async fn open_change(
+        &self,
+        store: &CompositionStore,
+        staging: &Staging,
+        delta: &Delta,
+    ) -> Result<ChangeRow, DeltaOutcome> {
+        let payload = &delta.payload.ciphertext;
+        let Ok(change) = postcard::from_bytes::<NamedChange>(payload) else {
+            return Err(DeltaOutcome::PermanentSkip {
+                reason: "named_change_payload_decode",
+            });
+        };
+        let ns = change.namespace_id;
+        let Some((tenant, _)) = staging.namespace(store, ns) else {
+            return Err(DeltaOutcome::TransientSkip {
+                reason: "namespace_not_registered",
+            });
+        };
+        let key = self.name_key(tenant).await?;
+        let seal = |name: &str| store.seal_name(ns, name, key.as_ref());
+        let sealed = seal(&change.name).and_then(|name| {
+            let to = change.to.as_deref().map(seal).transpose()?;
+            Ok((name, to))
+        });
+        match sealed {
+            Ok((name, to)) => Ok(ChangeRow {
+                id: change.id,
+                ns,
+                file: change.file,
+                name,
+                to,
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, "composition hydrator: cannot seal a name; will retry");
+                Err(NO_KEY)
+            }
+        }
     }
 
     /// Open `delta`'s payload when the hydrator will decode it. `Ok(None)`:
@@ -794,16 +957,14 @@ impl CompositionHydrator {
                             }
                         }
                         OperationType::Update => stage_update(store, &mut staging, delta),
-                        OperationType::Delete if deletes_by_name(delta) => {
-                            match self.open_create(store, &staging, delta).await {
-                                Ok(row) => stage_delete_named(store, &mut staging, row),
-                                Err(skip) => skip,
-                            }
+                        OperationType::Delete
+                            if delta.payload.ciphertext.len() == COMPOSITION_DELETE_PAYLOAD_LEN =>
+                        {
+                            stage_delete(&mut staging, delta)
                         }
-                        OperationType::Delete => stage_delete(&mut staging, delta),
-                        OperationType::Rename => {
-                            match self.open_create(store, &staging, delta).await {
-                                Ok(row) => stage_rename(store, &mut staging, row),
+                        OperationType::Delete | OperationType::Rename => {
+                            match self.open_change(store, &staging, delta).await {
+                                Ok(change) => stage_change(store, &mut staging, change),
                                 Err(skip) => skip,
                             }
                         }
@@ -963,6 +1124,7 @@ impl CompositionHydrator {
         // case). Invoked after the storage commit so a failed batch
         // doesn't release chunks that are still hot-tier-only.
         let migrated_for_eviction = batch.migrated_chunk_evictions.clone();
+        store.hydration().note_outcomes(staging.outcomes);
         let apply_result = store.with_storage_locked(|s| {
             // ADR-047 hot-path timer (hydrator.persistent_apply_batch)
             // — the backend's atomic commit. On fjall this is one
@@ -1091,6 +1253,16 @@ struct CreateRow {
     perspective_seq: Option<PerspectiveSeq>,
     node: Node,
     condition: NameCondition,
+    starts_file: bool,
+}
+
+/// A decoded [`NamedChange`], its names already sealed.
+struct ChangeRow {
+    id: uuid::Uuid,
+    ns: NamespaceId,
+    file: CompositionId,
+    name: SealedName,
+    to: Option<SealedName>,
 }
 
 fn stage_create(
@@ -1109,32 +1281,56 @@ fn stage_create(
         perspective_seq,
         node,
         condition,
+        starts_file,
     } = row;
-    if let (Some(name), true) = (&name, condition != NameCondition::Any) {
-        let now = match staging.name_now(store, namespace_id, &name.token) {
-            Ok(now) => now,
-            Err(e) => return lookup_failed(&e),
-        };
-        if !crate::node::admits(condition, now, comp_id) {
-            // Every node decides this alike, and the gateway that logged it
-            // sees that the name is another's.
+    let there = staging.view(store, comp_id).is_some();
+    let at = delta.header.sequence;
+    if there && condition != NameCondition::Any {
+        // Applied before. The file may have a later version or another name by
+        // now, and what has this one may be another's.
+        staging.owned.insert(comp_id);
+        staging.outcomes.push((comp_id.0, true));
+        return DeltaOutcome::Applied;
+    }
+    let at_ms = node.at_ms;
+    let judged = staging.judge(store, namespace_id, name, node, condition);
+    let (name, node) = match judged {
+        Ok(Some((name, node))) => (name, Node { at_ms, ..node }),
+        // The gateway that logged it finds the outcome.
+        Ok(None) => {
+            staging.outcomes.push((comp_id.0, false));
             return DeltaOutcome::Applied;
         }
-    }
+        Err(e) => return lookup_failed(&e),
+    };
+    // An object that was there before may have started a file that is elsewhere
+    // by now. It starts another one, under an id that no object has.
+    let own = if there {
+        CompositionId(uuid::Uuid::from_u128(
+            comp_id.0.as_u128() ^ u128::from(at.0),
+        ))
+    } else {
+        comp_id
+    };
+    let file = if starts_file {
+        FileRule::Starts(own)
+    } else {
+        FileRule::GoesOn(own)
+    };
     // Idempotent: if the comp is already visible (durable or in-batch
     // from a previous create in the same poll), nothing to do — but
     // still re-bind the name so a follower that re-applies a Create
     // delta after a name index has been wiped converges. The
     // perspective-seq guard at apply time (MF-1) keeps a stale-seq
     // re-bind from regressing a newer-seq winner.
-    if staging.view(store, comp_id).is_some() {
+    if there {
         staging.owned.insert(comp_id);
         if let Some(name) = name {
             // ADR-047 hot-path timer (hydrator.bind_name) — re-bind
             // path. Cheaper than the fresh-create bind below but
             // fires on every replayed Create on a follower.
             kiseki_tracing::hot_span!("hydrator.bind_name", {
-                staging.bind_name(namespace_id, name, comp_id, perspective_seq);
+                staging.bind_name(namespace_id, name, comp_id, file, perspective_seq);
             });
         }
         return DeltaOutcome::Applied;
@@ -1148,6 +1344,9 @@ fn stage_create(
             reason: "namespace_not_registered",
         };
     };
+    if condition != NameCondition::Any {
+        staging.outcomes.push((comp_id.0, true));
+    }
     let chunks = delta.header.chunk_refs.clone();
     let has_inline_data = chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD;
     staging.put(Composition {
@@ -1180,7 +1379,7 @@ fn stage_create(
         // histogram aggregates both replay and fresh costs (the
         // per-name-replication index hot path #127 closed).
         kiseki_tracing::hot_span!("hydrator.bind_name", {
-            staging.bind_name(namespace_id, name, comp_id, perspective_seq);
+            staging.bind_name(namespace_id, name, comp_id, file, perspective_seq);
         });
     }
     DeltaOutcome::Applied
@@ -1219,12 +1418,6 @@ fn stage_update(
     DeltaOutcome::Applied
 }
 
-fn deletes_by_name(delta: &kiseki_log::delta::Delta) -> bool {
-    let payload = &delta.payload.ciphertext;
-    decode_composition_delete_payload(payload).is_none()
-        && decode_composition_create_payload(payload).is_some_and(|c| c.3.is_some())
-}
-
 fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> DeltaOutcome {
     let Some(comp_id) = decode_composition_delete_payload(&delta.payload.ciphertext) else {
         return DeltaOutcome::PermanentSkip {
@@ -1246,55 +1439,60 @@ fn lookup_failed(e: &PersistentStoreError) -> DeltaOutcome {
     }
 }
 
-/// Remove what NFS removes by name: only while the name leads to it. A client
-/// asked for `d` to go, and somebody may have renamed it meanwhile.
-fn stage_delete_named(
+/// Rename or remove a file, in delta order, while it has the name that the
+/// client saw. Of two clients that rename it, only one does.
+fn stage_change(
     store: &CompositionStore,
     staging: &mut Staging,
-    row: CreateRow,
+    change: ChangeRow,
 ) -> DeltaOutcome {
-    if let Some(name) = row.name {
-        match staging.name_now(store, row.namespace_id, &name.token) {
-            Ok(now) if now == Some(row.id) => staging.remove(row.id),
-            Ok(_) => {}
-            Err(e) => return lookup_failed(&e),
+    let id = change.id;
+    match try_change(store, staging, change) {
+        Ok(made) => {
+            staging.outcomes.push((id, made));
+            DeltaOutcome::Applied
         }
+        Err(e) => lookup_failed(&e),
     }
-    DeltaOutcome::Applied
 }
 
-/// Move an object's name, in delta order. An object that is gone was deleted
-/// before the rename entered the log: its Create is in the same shard.
-fn stage_rename(store: &CompositionStore, staging: &mut Staging, row: CreateRow) -> DeltaOutcome {
-    try_rename(store, staging, row).map_or_else(|e| lookup_failed(&e), |()| DeltaOutcome::Applied)
-}
-
-fn try_rename(
+/// Whether the change was made. Nothing is staged if it was not.
+fn try_change(
     store: &CompositionStore,
     staging: &mut Staging,
-    row: CreateRow,
-) -> Result<(), PersistentStoreError> {
-    let (Some(name), Some(moved)) = (row.name, staging.try_view(store, row.id)?) else {
-        return Ok(());
+    change: ChangeRow,
+) -> Result<bool, PersistentStoreError> {
+    let ChangeRow {
+        ns, file, name, to, ..
+    } = change;
+    let Some(object) = staging.has_name(store, ns, &name.token, file)? else {
+        return Ok(false);
     };
-    let replaced = match staging.name_now(store, row.namespace_id, &name.token)? {
-        Some(id) if id != row.id => staging.try_view(store, id)?,
+    let Some(to) = to else {
+        staging.remove(object);
+        return Ok(true);
+    };
+    let Some(moved) = staging.try_view(store, object)? else {
+        return Ok(false);
+    };
+    let replaced = match staging.name_now(store, ns, &to.token)? {
+        Some((id, _)) if id != object => staging.try_view(store, id)?,
         _ => None,
     };
     if let Some(gone) = replaced {
         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
         // The gateway looked before, but one may have been made since.
         if gone.node.is_directory() != moved.node.is_directory() {
-            return Ok(());
+            return Ok(false);
         }
         // A directory or a symlink exists only by its name.
         if !gone.node.is_file() {
             staging.remove(gone.id);
         }
     }
-    // The store drops the name the object had.
-    staging.bind_name(row.namespace_id, name, row.id, None);
-    Ok(())
+    // The store drops the name the object had, and its file goes along.
+    staging.bind_name(ns, to, object, FileRule::GoesOn(object), None);
+    Ok(true)
 }
 
 /// ADR-048 — apply a `MigrateChunkLocations` delta. Flips the
@@ -1393,6 +1591,7 @@ fn stage_namespace_create(staging: &mut Staging, delta: &kiseki_log::delta::Delt
 mod tests {
     use super::*;
     use crate::naming::testing::{key, source};
+    use crate::naming::NameKey as _;
 
     /// The Content-Type of `id`, opened.
     fn content_type(store: &CompositionStore, id: CompositionId) -> Option<String> {
@@ -1407,8 +1606,7 @@ mod tests {
     }
     use crate::composition::{
         encode_composition_create_payload, encode_composition_delete_payload,
-        encode_composition_rename_payload, encode_composition_update_payload, CompositionOps,
-        CompositionStore,
+        encode_composition_update_payload, CompositionOps, CompositionStore,
     };
 
     /// Test helper: encode a nameless Create payload (no name, no
@@ -2644,6 +2842,21 @@ mod tests {
         > {
             self.inner.name_for(id)
         }
+        fn file_lookup(
+            &self,
+            file: CompositionId,
+        ) -> Result<Option<crate::persistent::FileNow>, crate::persistent::PersistentStoreError>
+        {
+            self.inner.file_lookup(file)
+        }
+        fn file_named(
+            &self,
+            ns: NamespaceId,
+            name: &crate::naming::NameToken,
+        ) -> Result<Option<(CompositionId, CompositionId)>, crate::persistent::PersistentStoreError>
+        {
+            self.inner.file_named(ns, name)
+        }
         fn name_insert(
             &self,
             ns: NamespaceId,
@@ -2678,7 +2891,7 @@ mod tests {
             &self,
             ns: NamespaceId,
         ) -> Result<
-            Vec<(crate::naming::SealedName, CompositionId)>,
+            Vec<(crate::naming::SealedName, CompositionId, CompositionId)>,
             crate::persistent::PersistentStoreError,
         > {
             self.inner.name_list(ns)
@@ -3175,10 +3388,44 @@ mod tests {
         );
     }
 
+    /// A rename of file `f`, or its removal.
+    fn enc_change(f: u128, name: &str, to: Option<&str>) -> Vec<u8> {
+        enc_change_as(uuid::Uuid::new_v4(), f, name, to)
+    }
+
+    fn enc_change_as(id: uuid::Uuid, f: u128, name: &str, to: Option<&str>) -> Vec<u8> {
+        crate::encode_named_change(&NamedChange {
+            id,
+            namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
+            file: CompositionId(uuid::Uuid::from_u128(f)),
+            name: name.into(),
+            to: to.map(Into::into),
+        })
+        .unwrap()
+    }
+
+    /// The name of file `f`, and the object that is its version now.
+    fn file_now(store: &CompositionStore, f: u128) -> Option<(String, CompositionId)> {
+        let file = CompositionId(uuid::Uuid::from_u128(f));
+        let now = store
+            .with_storage_locked(|s| s.file_lookup(file))
+            .unwrap()?;
+        Some((key().open(&now.name).unwrap(), now.object.id))
+    }
+
     fn enc_node(c: CompositionId, name: &str, kind: crate::node::NodeKind<String>) -> Vec<u8> {
         let node = crate::node::NodeCreate {
             kind,
             condition: NameCondition::Absent,
+            ..Default::default()
+        };
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        crate::encode_node_create_payload(c, ns, name, &node).unwrap()
+    }
+
+    fn enc_file(c: CompositionId, name: &str, condition: NameCondition) -> Vec<u8> {
+        let node = crate::node::NodeCreate {
+            condition,
             ..Default::default()
         };
         let ns = NamespaceId(uuid::Uuid::from_u128(2));
@@ -3200,10 +3447,8 @@ mod tests {
             let payload = encode_composition_create_payload(id(c), ns_id, 1, Some(n), &[], s);
             (OperationType::Create, payload)
         };
-        let rename = |c, n: &str| {
-            let payload = encode_composition_rename_payload(id(c), ns_id, n);
-            (OperationType::Rename, payload)
-        };
+        let rename =
+            |f, from: &str, to: &str| (OperationType::Rename, enc_change(f, from, Some(to)));
         let delete = |c| {
             (
                 OperationType::Delete,
@@ -3215,9 +3460,10 @@ mod tests {
             create(11, "n", Some(seq(5))),
             create(12, "n", Some(seq(9))),
             create(13, "other", None),
-            rename(13, "n"),
-            rename(10, "away"),
-            rename(12, "away"),
+            rename(13, "other", "n"),
+            rename(10, "n", "away"),
+            rename(12, "n", "away"),
+            rename(13, "n", "other"),
             delete(10),
             delete(12),
             // Again after a newer one: refused, and 13 keeps its name.
@@ -3226,14 +3472,8 @@ mod tests {
                 OperationType::Create,
                 enc_node(id(14), "n", NodeKind::Directory),
             ),
-            (
-                OperationType::Delete,
-                crate::encode_named_delete_payload(id(14), ns_id, "n"),
-            ),
-            (
-                OperationType::Delete,
-                crate::encode_named_delete_payload(id(13), ns_id, "n"),
-            ),
+            (OperationType::Delete, enc_change(14, "n", None)),
+            (OperationType::Delete, enc_change(13, "n", None)),
         ]
     }
 
@@ -3287,6 +3527,29 @@ mod tests {
                 hydrator.poll(&log).await;
                 let now = store.lookup_by_name(ns_id, "n", &key()).unwrap();
                 let row = store.get(id(99)).ok().map(|r| r.node.is_directory());
+                // Two flushes of a file that began as 13, in whatever it is now.
+                let files = || -> Vec<_> { (10..=14).map(|f| file_now(&store, f)).collect() };
+                let before = files();
+                for c in [98, 97] {
+                    let flush = enc_file(id(c), "stale", NameCondition::Continues(id(13)));
+                    append_create(&log, shard, flush, vec![]).await;
+                    if one_by_one {
+                        hydrator.poll(&log).await;
+                    }
+                }
+                hydrator.poll(&log).await;
+                let after = files();
+                let flushed = (store.get(id(98)).is_ok(), store.get(id(97)).is_ok());
+                if one_by_one {
+                    let named = before[3].clone().map(|(name, _)| name);
+                    assert_eq!(flushed, (false, named.is_some()), "{case}");
+                    assert_eq!(after[3], named.map(|name| (name, id(97))), "{case}");
+                    for f in [0, 1, 2, 4] {
+                        assert_eq!(after[f], before[f], "{case}: file {f}");
+                    }
+                    let bound = store.lookup_by_name(ns_id, "stale", &key()).unwrap();
+                    assert_eq!(bound, None, "{case}");
+                }
                 if one_by_one {
                     let (name, there) = match taken {
                         Some(id) => (Some(id), None),
@@ -3296,7 +3559,7 @@ mod tests {
                     made += usize::from(taken.is_none());
                     refused += usize::from(taken.is_some());
                 }
-                outcomes.push((now, row));
+                outcomes.push((now, row, flushed, before, after));
             }
             assert!(outcomes.iter().all(|o| *o == outcomes[0]), "{case}");
         }
@@ -3323,22 +3586,13 @@ mod tests {
                     OperationType::Create,
                     enc_node(id(2), "gone", NodeKind::Directory),
                 ),
-                (
-                    OperationType::Rename,
-                    encode_composition_rename_payload(id(1), ns_id, "e"),
-                ),
+                (OperationType::Rename, enc_change(1, "d", Some("e"))),
                 (
                     OperationType::Create,
                     enc_node(id(3), "d", NodeKind::Directory),
                 ),
-                (
-                    OperationType::Delete,
-                    crate::encode_named_delete_payload(id(1), ns_id, "d"),
-                ),
-                (
-                    OperationType::Delete,
-                    crate::encode_named_delete_payload(id(2), ns_id, "gone"),
-                ),
+                (OperationType::Delete, enc_change(1, "d", None)),
+                (OperationType::Delete, enc_change(2, "gone", None)),
             ];
             for (op, payload) in deltas {
                 append_delta_op(&log, shard, op, payload, vec![]).await;
@@ -3352,6 +3606,225 @@ mod tests {
             let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
             assert_eq!((at("d"), at("e")), (Some(id(3)), Some(id(1))));
         }
+    }
+
+    /// A flush gives the file its data under the name it has by then, and it
+    /// keeps what its CREATE said. The empty object goes, one with data stays.
+    #[tokio::test]
+    async fn a_flush_follows_its_file() {
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let store = fresh_store_with_default_ns();
+        let (log, shard) = fresh_log();
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        let empty = crate::node::NodeCreate {
+            condition: NameCondition::Absent,
+            verifier: Some([7; 8]),
+            ..Default::default()
+        };
+        let empty = crate::encode_node_create_payload(id(1), ns_id, "a", &empty).unwrap();
+        append_create(&log, shard, empty, vec![]).await;
+        let rename = enc_change(1, "a", Some("b"));
+        append_delta_op(&log, shard, OperationType::Rename, rename, vec![]).await;
+        let flush = |new, size, file| {
+            let node = crate::node::NodeCreate {
+                condition: NameCondition::Continues(id(file)),
+                ..Default::default()
+            };
+            crate::composition::encode_flush_payload(id(new), ns_id, "a", size, &node).unwrap()
+        };
+        // 2 is the file's version and no file; 9 never was. The last one is
+        // applied again: it does not come back over what followed it.
+        for payload in [
+            flush(2, 5, 1),
+            flush(3, 6, 1),
+            flush(4, 7, 2),
+            flush(4, 7, 9),
+            flush(2, 5, 1),
+        ] {
+            append_create(&log, shard, payload, vec![]).await;
+        }
+        hydrator.poll(&log).await;
+        let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
+        assert_eq!((at("a"), at("b")), (None, Some(id(3))));
+        let there: Vec<_> = (1..=4).map(|c| store.get(id(c)).is_ok()).collect();
+        assert_eq!(there, [false, true, true, false]);
+        let row = store.get(id(3)).unwrap();
+        assert_eq!((row.size, row.node.verifier), (6, Some([7; 8])));
+        assert_eq!(file_now(&store, 1), Some(("b".into(), id(3))));
+        let made = [2, 3, 4].map(|n| store.hydration().outcome(id(n).0));
+        assert_eq!(made, [Some(true), Some(true), Some(false)]);
+    }
+
+    /// Two clients claim a file by renaming it. Both saw it under its first
+    /// name; one gets it.
+    #[tokio::test]
+    async fn only_one_rename_of_a_name_moves_the_file() {
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        for one_by_one in [false, true] {
+            let store = fresh_store_with_default_ns();
+            let (log, shard) = fresh_log();
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+            let job = encode_composition_create_payload(id(1), ns_id, 1, Some("job"), &[], None);
+            append_create(&log, shard, job, vec![]).await;
+            let change = |n: u128| uuid::Uuid::from_u128(100 + n);
+            // The first one again, as its client had no answer.
+            for (n, to) in [(1, "a"), (2, "b"), (3, "a"), (1, "a")] {
+                let rename = enc_change_as(change(n), 1, "job", Some(to));
+                append_delta_op(&log, shard, OperationType::Rename, rename, vec![]).await;
+                if one_by_one {
+                    hydrator.poll(&log).await;
+                }
+            }
+            hydrator.poll(&log).await;
+            assert_eq!(file_now(&store, 1), Some(("a".into(), id(1))));
+            let made = |n| store.hydration().outcome(change(n));
+            let expected = [None, Some(true), Some(false), Some(false)];
+            assert_eq!([0, 1, 2, 3].map(made), expected);
+        }
+    }
+
+    /// A multipart completion whose answer was lost is sent again under the
+    /// same id, after others wrote to its file and renamed it. It gets its
+    /// name, and does not mix with the file it began.
+    #[tokio::test]
+    async fn a_repeated_completion_starts_another_file() {
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let seq = |physical_ms| {
+            PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                physical_ms,
+                logical: 0,
+                node_id: NodeId(1),
+            })
+        };
+        let complete =
+            |s| encode_composition_create_payload(id(1), ns_id, 9, Some("n"), &[], Some(seq(s)));
+        for one_by_one in [false, true] {
+            let store = fresh_store_with_default_ns();
+            let (log, shard) = fresh_log();
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+            for (op, payload) in [
+                (OperationType::Create, complete(5)),
+                (
+                    OperationType::Create,
+                    enc_file(id(2), "", NameCondition::Continues(id(1))),
+                ),
+                (OperationType::Rename, enc_change(1, "n", Some("m"))),
+                (OperationType::Create, complete(8)),
+            ] {
+                append_delta_op(&log, shard, op, payload, vec![]).await;
+                if one_by_one {
+                    hydrator.poll(&log).await;
+                }
+            }
+            hydrator.poll(&log).await;
+            assert_eq!(file_now(&store, 1), Some(("m".into(), id(2))));
+            let token = key().token(ns_id, "n");
+            let at = store.with_storage_locked(|s| s.file_named(ns_id, &token));
+            let (object, file) = at.unwrap().unwrap();
+            assert_eq!(object, id(1));
+            assert!(file != id(1) && file != id(2), "{file:?}");
+        }
+    }
+
+    /// Shards have no common order. A Create that says so starts a file of its
+    /// own, so nodes agree whichever of two they apply first.
+    #[tokio::test]
+    async fn shards_do_not_hand_files_to_each_other() {
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let create = |c: u128| {
+            let seq = PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                physical_ms: u64::try_from(c).unwrap(),
+                logical: 0,
+                node_id: NodeId(1),
+            });
+            let mut payload =
+                encode_composition_create_payload(id(c), ns_id, 1, Some("n"), &[], Some(seq));
+            crate::composition::starts_file(&mut payload).unwrap();
+            payload
+        };
+        for order in [[1, 2], [2, 1]] {
+            let store = fresh_store_with_default_ns();
+            let (log, shard) = fresh_log();
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+            for c in order {
+                append_create(&log, shard, create(c), vec![]).await;
+            }
+            hydrator.poll(&log).await;
+            let now = [1, 2].map(|f| file_now(&store, f));
+            assert_eq!(now, [None, Some(("n".into(), id(2)))]);
+        }
+    }
+
+    /// A Create that is applied twice takes the name from nobody, whatever
+    /// happened to it since.
+    #[tokio::test]
+    async fn a_repeated_create_takes_no_name() {
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        for one_by_one in [false, true] {
+            let store = fresh_store_with_default_ns();
+            let (log, shard) = fresh_log();
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+            let rename = enc_change(1, "f", Some("g"));
+            for (op, payload) in [
+                (
+                    OperationType::Create,
+                    enc_file(id(1), "f", NameCondition::Absent),
+                ),
+                (OperationType::Rename, rename),
+                (
+                    OperationType::Create,
+                    enc_file(id(2), "f", NameCondition::Absent),
+                ),
+                (
+                    OperationType::Create,
+                    enc_file(id(1), "f", NameCondition::Absent),
+                ),
+            ] {
+                append_delta_op(&log, shard, op, payload, vec![]).await;
+                if one_by_one {
+                    hydrator.poll(&log).await;
+                }
+            }
+            hydrator.poll(&log).await;
+            let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
+            assert_eq!((at("f"), at("g")), (Some(id(2)), Some(id(1))));
+        }
+    }
+
+    /// A file that was cut to nothing is empty and has a chunk. Its row stays
+    /// when it is replaced: it holds the reference.
+    #[tokio::test]
+    async fn an_empty_file_with_a_chunk_stays() {
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let store = fresh_store_with_default_ns();
+        let (log, shard) = fresh_log();
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        let empty = encode_composition_create_payload(id(1), ns_id, 0, Some("f"), &[0], None);
+        append_create(
+            &log,
+            shard,
+            empty,
+            vec![ChunkRef::without_secret(ChunkId([7; 32]))],
+        )
+        .await;
+        let flush = enc_file(id(2), "f", NameCondition::Continues(id(1)));
+        append_create(&log, shard, flush, vec![]).await;
+        hydrator.poll(&log).await;
+        assert_eq!(store.get(id(1)).unwrap().chunks.len(), 1);
+        let now = store.lookup_by_name(ns_id, "f", &key()).unwrap();
+        assert_eq!(now, Some(id(2)));
     }
 
     /// A directory that another one replaces is gone, and a replaced file's
@@ -3375,8 +3848,14 @@ mod tests {
         append_create(&log, shard, link, vec![]).await;
         // Onto itself, onto a directory, onto a file. Then a file onto a
         // directory and a directory onto a symlink: nothing happens.
-        for (c, name) in [(2, "b"), (1, "b"), (4, "f"), (4, "b"), (1, "f")] {
-            let payload = encode_composition_rename_payload(id(c), ns_id, name);
+        for (c, name, to) in [
+            (2, "b", "b"),
+            (1, "a", "b"),
+            (4, "l", "f"),
+            (4, "f", "b"),
+            (1, "b", "f"),
+        ] {
+            let payload = enc_change(c, name, Some(to));
             append_delta_op(&log, shard, OperationType::Rename, payload, vec![]).await;
         }
         hydrator.poll(&log).await;
@@ -3396,7 +3875,6 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
         let named = |c, n| encode_composition_create_payload(c, ns_id, 1, Some(n), &[], None);
-        let rename = |c, n| encode_composition_rename_payload(c, ns_id, n);
         let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
@@ -3407,7 +3885,7 @@ mod tests {
             &log,
             shard_id,
             OperationType::Rename,
-            rename(id(11), "b"),
+            enc_change(11, "a", Some("b")),
             vec![],
         )
         .await;
@@ -3421,7 +3899,7 @@ mod tests {
             &log,
             shard_id,
             OperationType::Rename,
-            rename(id(11), "c"),
+            enc_change(11, "b", Some("c")),
             vec![],
         )
         .await;
@@ -3438,7 +3916,7 @@ mod tests {
             &log,
             shard_id,
             OperationType::Rename,
-            rename(id(11), "d"),
+            enc_change(11, "c", Some("d")),
             vec![],
         )
         .await;

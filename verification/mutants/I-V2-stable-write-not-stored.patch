@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -624,8 +624,7 @@
-         if data.is_empty() {
+@@ -519,7 +519,8 @@
              self.commit_writes(fh).await?;
          } else {
--            self.edit_stored(fh, true, |file| put_at(file, end, data))
--                .await?;
+             let edit = Edit::Write(end, Cow::Borrowed(data));
+-            self.edit_stored(fh, edit).await?;
++            let _ = edit; // MUTANT
 +            self.buffer_write(fh, offset, data).await?;
          }
          Ok(2)

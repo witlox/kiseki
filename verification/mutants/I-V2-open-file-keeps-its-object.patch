@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -547,7 +547,7 @@
-         };
-         let (ns, tenant, id) = object;
-         let name = self.gateway.current_name(tenant, ns, id, surface).await?;
--        if name.as_ref() == Some(&known) {
-+        if name.as_ref() == Some(&known) || !known.is_empty() {
-             return Ok(OpenFile::Named(object));
-         }
-         // Renamed, and this moves the handle along; or replaced, and it leads
+@@ -453,7 +453,7 @@
+             .read(NfsReadRequest {
+                 tenant_id: self.tenant_id,
+                 namespace_id: self.namespace_id,
+-                composition_id: now.object,
++                composition_id: now.file, // MUTANT
+                 offset,
+                 count,
+                 surface: ReadSurface::PosixFloorMet,

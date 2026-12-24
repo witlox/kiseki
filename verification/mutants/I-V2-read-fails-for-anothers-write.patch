@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -515,8 +515,7 @@
+@@ -345,8 +345,7 @@
              Err(e) => {
                  // Dropped. Whoever wrote it sees that on COMMIT, and this
                  // reader gets what is stored.
 -                tracing::warn!(error = %e, "nfs: buffered writes not stored");
 -                Ok(true)
-+                Err(e)
++                Err(e) // MUTANT
              }
-             Ok(_) => Ok(true),
          }
+     }

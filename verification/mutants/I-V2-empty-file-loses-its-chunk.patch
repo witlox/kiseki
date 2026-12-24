@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -346,7 +346,7 @@
+         let Some(row) = row.filter(|row| in_ns == ns && row.node.is_file()) else {
+             return Ok(None);
+         };
+-        if row.size == 0 && row.chunks.is_empty() {
++        if row.size == 0 { // MUTANT
+             // The row alone: its successor finds the file by the name.
+             self.puts.remove(&object);
+             self.owned.remove(&object);

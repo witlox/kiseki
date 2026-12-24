@@ -29,4 +29,7 @@ pub mod storage;
 
 pub use error::PersistentStoreError;
 pub use fjall::{FjallFlusher, FjallStorage};
-pub use storage::{BaseName, CompositionStorage, HydrationBatch, MemoryStorage, NameOp, ShardBase};
+pub use storage::{
+    BaseName, CompositionStorage, FileNow, FileRule, HydrationBatch, MemoryStorage, NameOp,
+    ShardBase,
+};

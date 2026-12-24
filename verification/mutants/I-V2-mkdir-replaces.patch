@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1717,7 +1717,7 @@
+@@ -1230,7 +1230,7 @@
          }
          let node = NodeCreate {
              kind,
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 +            condition: NameCondition::Any, // MUTANT
              ..NodeCreate::default()
          };
-         self.gateway
+         let id = self

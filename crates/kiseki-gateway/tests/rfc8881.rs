@@ -1529,8 +1529,7 @@ async fn s18_30_setattr_without_current_fh_returns_nofilehandle() {
 /// `dd /mnt/pnfs/<uuid>` via `PUTROOTFH+LOOKUP("default")+LOOKUP("<uuid>")`.
 /// kiseki's LOOKUP MUST resolve the composition UUID as a filename
 /// (otherwise every NFS read of an S3-PUT object fails with NOENT).
-/// Today `op_lookup` only consults the NFS-CREATE `dir_index`; this
-/// test asserts the spec/contract behaviour: a composition created
+/// This test asserts the spec/contract behaviour: a composition created
 /// via the gateway write path is reachable via NFS LOOKUP by its
 /// canonical UUID name.
 #[tokio::test(flavor = "multi_thread")]
@@ -1539,8 +1538,7 @@ async fn s18_15_lookup_composition_uuid_returns_file_handle() {
     let sessions = SessionManager::new();
 
     // Seed: write a composition via the gateway path (mimics S3
-    // PUT). dir_index is NOT touched; the LOOKUP must work purely
-    // via the composition store.
+    // PUT).
     let payload = b"phase-15c.3-payload".to_vec();
     let comp_id = ctx
         .gateway
@@ -1550,6 +1548,7 @@ async fn s18_15_lookup_composition_uuid_returns_file_handle() {
             data: payload,
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .expect("seed write")
@@ -1580,10 +1579,8 @@ async fn s18_15_lookup_composition_uuid_returns_file_handle() {
 
 /// Phase 15c.3 — READDIR enumerates compositions in the namespace.
 /// After mount, `ls /mnt/pnfs` should list every composition in the
-/// namespace by its UUID. Today `readdir` only emits dir_index
-/// entries (NFS-CREATE'd files); this test asserts the broader
-/// contract: an S3-PUT'd composition shows up in the readdir
-/// response.
+/// namespace by its UUID: an S3-PUT'd composition shows up in the
+/// readdir response.
 #[tokio::test(flavor = "multi_thread")]
 async fn s18_26_readdir_lists_compositions_in_namespace() {
     let ctx = make_ctx();
@@ -1598,6 +1595,7 @@ async fn s18_26_readdir_lists_compositions_in_namespace() {
             data: b"readdir-fixture".to_vec(),
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .expect("seed write")
@@ -1947,6 +1945,7 @@ async fn s5_8_getattr_after_lookup_returns_actual_composition_size() {
             data: payload,
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .expect("seed write")
@@ -2059,6 +2058,7 @@ async fn s18_16_4_open_reply_includes_cinfo_attrset_delegation() {
             data: b"open-fixture".to_vec(),
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .expect("seed write")
@@ -2172,6 +2172,7 @@ async fn open_stateid_seqid_is_one_for_fresh_state() {
             data: b"open-fixture".to_vec(),
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .expect("seed write")
@@ -2243,6 +2244,7 @@ async fn s18_16_1_open_args_claim_discriminator_is_required() {
             data: b"open-claim-fixture".to_vec(),
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .expect("seed write")
@@ -2313,6 +2315,7 @@ async fn s18_22_read_after_lookup_returns_seeded_bytes() {
             data: payload.clone(),
             comp_id_override: None,
             name: None,
+            continues: None,
         })
         .await
         .expect("seed write")

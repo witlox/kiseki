@@ -1,13 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -504,7 +504,8 @@
-                 if !self
-                     .node(id)
-                     .await?
--                    .is_some_and(|n| n.kind == NodeKind::File)
-+                    .is_some() // MUTANT
-+
-                 {
-                     return Ok(None);
-                 }
+@@ -384,7 +384,7 @@
+             Some(HandleKind::File(file)) => {
+                 let now = self.find(FileRef::Id(file), surface).await?;
+                 // One can be made up from a directory's.
+-                let now = now.filter(|now| now.kind == NodeKind::File);
++                // MUTANT
+                 return now.ok_or_else(gone);
+             }
+             Some(HandleKind::Object(object)) => object,

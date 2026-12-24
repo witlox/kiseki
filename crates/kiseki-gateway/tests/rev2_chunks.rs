@@ -108,8 +108,7 @@ async fn put(gw: &InMemoryGateway, tenant: OrgId, data: &[u8]) -> CompositionId 
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
-        base_composition_id: None,
-        base_bytes: 0,
+        continues: None,
     })
     .await
     .unwrap()

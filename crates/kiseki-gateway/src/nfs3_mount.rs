@@ -190,7 +190,7 @@ fn reply_mnt<G: GatewayOps>(xid: u32, reader: &mut XdrReader<'_>, ctx: &NfsConte
 
     // The namespace root file handle (32 bytes in kiseki's NFSv4
     // handle layout — fits within the NFS3_FHSIZE = 64 limit).
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
 
     w.write_u32(mountstat3::MNT3_OK);
     // fhandle3: opaque<NFS3_FHSIZE> — variable length up to 64 bytes.

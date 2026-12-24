@@ -1,11 +1,12 @@
-diff --git a/crates/kiseki-composition/src/node.rs b/crates/kiseki-composition/src/node.rs
---- a/crates/kiseki-composition/src/node.rs
-+++ b/crates/kiseki-composition/src/node.rs
-@@ -113,6 +113,6 @@
-     match condition {
-         NameCondition::Any => true,
-         // Applied before, and again after a restart.
--        NameCondition::Absent => now.is_none_or(|now| now == id),
-+        NameCondition::Absent => now.is_none_or(|_| id == id), // MUTANT
-     }
- }
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -321,7 +321,7 @@
+         match (condition, name) {
+             (NameCondition::Absent, Some(name)) => {
+                 let taken = self.name_now(store, ns, &name.token)?.is_some();
+-                Ok((!taken).then_some((Some(name), node)))
++                Ok((!taken || true).then_some((Some(name), node))) // MUTANT
+             }
+             (NameCondition::Continues(file), _) => self.next_version(store, ns, file),
+             (_, name) => Ok(Some((name, node))),

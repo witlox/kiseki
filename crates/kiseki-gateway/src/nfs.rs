@@ -46,18 +46,14 @@ pub struct NfsWriteRequest {
     pub namespace_id: NamespaceId,
     /// Data to write.
     pub data: Vec<u8>,
-    /// Optional comp-id override. The NFS flush-on-COMMIT path supplies
-    /// the placeholder UUID it minted at CREATE time so the resulting
-    /// composition is stored under that id end-to-end — cross-protocol
-    /// readers (S3 GET on `bucket/{uuid}`) can then find it.
+    /// The id to store it under: a flush that had no answer is sent again.
     pub comp_id_override: Option<CompositionId>,
     /// Optional POSIX name (#127). When set, the name rides the Create
     /// delta's name field so it replicates to every node's name index
-    /// via the hydrator — exactly how S3 PUT binds a key. Without this
-    /// the name lived only in the writer node's in-memory `dir_index`,
-    /// so a LOOKUP on another node (or after restart) couldn't resolve
-    /// it and reads came back empty.
+    /// via the hydrator — exactly how S3 PUT binds a key.
     pub name: Option<String>,
+    /// See [`WriteRequest::continues`].
+    pub continues: Option<CompositionId>,
 }
 
 /// NFS WRITE response.
@@ -138,9 +134,7 @@ impl<G: GatewayOps> NfsGateway<G> {
                 data: req.data,
                 // #127: ride the name into the Create delta's name field
                 // so it replicates to every node's name index (hydrator
-                // name_ops), the same path S3 PUT uses. The node-local
-                // `dir_index` in NfsContext stays as a fast local cache;
-                // this is what makes a name resolvable cluster-wide.
+                // name_ops), the same path S3 PUT uses.
                 name: req.name,
                 conditional: None,
                 workflow_ref: None,
@@ -151,11 +145,7 @@ impl<G: GatewayOps> NfsGateway<G> {
                 // ADR-047: NFS is POSIX close-to-open (ADR-013) — NEVER
                 // decoupled; always takes the synchronous commit path.
                 surface: crate::ops::WriteSurface::Nfs,
-                // #146 — only the pNFS DS COMMIT path chains; this
-                // surface (NFSv4 MDS flush-on-CLOSE, NFSv3) always
-                // writes the full buffer in one shot.
-                base_composition_id: None,
-                base_bytes: 0,
+                continues: req.continues,
             })
             .await?;
 
@@ -188,17 +178,49 @@ impl<G: GatewayOps> NfsGateway<G> {
             .await
     }
 
-    /// See [`GatewayOps::node`].
+    /// See [`GatewayOps::file_now`].
     ///
     /// # Errors
     /// The store or the tenant's key cannot answer.
-    pub async fn node(
+    pub async fn file_now(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-        id: CompositionId,
-    ) -> Result<Option<crate::ops::NodeInfo>, GatewayError> {
-        self.inner.node(tenant_id, namespace_id, id).await
+        which: crate::ops::FileRef<'_>,
+        surface: crate::ops::ReadSurface,
+    ) -> Result<Option<crate::ops::FileNow>, GatewayError> {
+        self.inner
+            .file_now(tenant_id, namespace_id, which, surface)
+            .await
+    }
+
+    /// See [`GatewayOps::list_files`].
+    ///
+    /// # Errors
+    /// The store or the tenant's key cannot answer.
+    pub async fn list_files(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<crate::ops::ListedFile>, GatewayError> {
+        self.inner.list_files(tenant_id, namespace_id).await
+    }
+
+    /// See [`GatewayOps::change_name`].
+    ///
+    /// # Errors
+    /// `NotFound`, `AlreadyExists` or `ServiceUnavailable`.
+    pub async fn change_name(
+        &self,
+        tenant_id: OrgId,
+        change: kiseki_composition::node::NamedChange,
+    ) -> Result<(), GatewayError> {
+        self.inner.change_name(tenant_id, change).await
+    }
+
+    /// See [`GatewayOps::outcome`].
+    pub fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
+        self.inner.outcome(change)
     }
 
     /// See [`GatewayOps::create_node`].
@@ -230,85 +252,6 @@ impl<G: GatewayOps> NfsGateway<G> {
     ) -> Result<Option<String>, GatewayError> {
         self.inner
             .current_name(tenant_id, namespace_id, composition_id, surface)
-            .await
-    }
-
-    /// Resolve a POSIX name via the **replicated** name index (#127).
-    /// The cross-node / post-restart LOOKUP fallback when this node's
-    /// in-memory `dir_index` misses — reads the local store the hydrator
-    /// keeps current from Create-delta `name_ops`. Mirrors
-    /// `GatewayOps::lookup_object_by_name`.
-    pub async fn lookup_name(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        name: &str,
-    ) -> Result<Option<kiseki_common::ids::CompositionId>, GatewayError> {
-        self.inner.lookup_node(tenant_id, namespace_id, name).await
-    }
-
-    /// Enumerate replicated `(name, composition_id, size)` bindings for
-    /// READDIR (#127) — named entries every node sees, not just the
-    /// writer's node-local `dir_index`. Mirrors `GatewayOps::list_named`.
-    pub async fn list_names(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
-        self.inner.list_nodes(tenant_id, namespace_id).await
-    }
-
-    /// Mirrors `GatewayOps::rename_object`.
-    pub async fn rename(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        composition_id: kiseki_common::ids::CompositionId,
-        old_name: &str,
-        new_name: &str,
-    ) -> Result<(), GatewayError> {
-        self.inner
-            .rename_object(tenant_id, namespace_id, composition_id, old_name, new_name)
-            .await
-    }
-
-    /// Mirrors `GatewayOps::delete_by_name`.
-    pub async fn delete_name(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        name: &str,
-    ) -> Result<bool, GatewayError> {
-        self.inner
-            .delete_by_name(tenant_id, namespace_id, name)
-            .await
-    }
-
-    /// GH #36: NFS REMOVE delegates here so the composition is
-    /// actually deleted and chunk refcounts decremented. Pre-fix the
-    /// NFS path only dropped the dir-index binding, leaving every
-    /// composition (and its chunks) live in the chunk store forever.
-    pub async fn delete(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        composition_id: kiseki_common::ids::CompositionId,
-    ) -> Result<(), GatewayError> {
-        self.inner
-            .delete(tenant_id, namespace_id, composition_id)
-            .await
-    }
-
-    /// Mirrors `GatewayOps::delete_node`.
-    pub async fn delete_node(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        id: kiseki_common::ids::CompositionId,
-        name: &str,
-    ) -> Result<(), GatewayError> {
-        self.inner
-            .delete_node(tenant_id, namespace_id, id, name)
             .await
     }
 }

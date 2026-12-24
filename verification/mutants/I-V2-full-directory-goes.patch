@@ -1,14 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1722,8 +1722,8 @@
+@@ -1199,7 +1199,7 @@
          self.posix_read_floor().await?;
          let inside = |name: &str| is_below(path, name);
-         let here = self.dir_index.list(self.namespace_id);
--        if here.iter().any(|e| e.local && inside(&e.name)) {
--            return Err(GatewayError::DirectoryNotEmpty);
-+        if true || here.iter().any(|e| e.local && inside(&e.name)) {
-+            return Ok(()); // MUTANT
-         }
-         let names = self.gateway.list_names(self.tenant_id, self.namespace_id);
-         let stored = answered(names.await)?.unwrap_or_default();
+         let files = self.list_files().await?;
+-        let Some(name) = files.iter().map(|f| &f.name).find(|name| inside(name)) else {
++        let Some(name) = files.iter().map(|f| &f.name).find(|name| inside(name) && false) else { // MUTANT
+             return Ok(());
+         };
+         if name[path.len() + 1..].contains('/') {

@@ -278,7 +278,7 @@ async fn s3_3_0_null_returns_empty_body() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_1_getattr_root_handle_returns_ok_and_directory_fattr3() {
     let ctx = make_ctx();
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     let raw = build_nfs3_call(7, proc::GETATTR, &body.into_bytes());
@@ -326,7 +326,7 @@ async fn s3_3_1_getattr_short_handle_returns_badhandle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_3_lookup_missing_name_returns_noent() {
     let ctx = make_ctx();
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     body.write_string("does-not-exist.txt");
@@ -391,7 +391,7 @@ async fn s3_3_6_read_unknown_handle_yields_io_or_badhandle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_7_write_at_offset_zero_returns_ok_and_count() {
     let ctx = make_ctx();
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
 
     // CREATE first.
     let mut body = XdrWriter::new();
@@ -443,7 +443,7 @@ async fn s3_3_7_write_at_offset_zero_returns_ok_and_count() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_8_create_returns_ok_with_handle() {
     let ctx = make_ctx();
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     body.write_string("layer1-create.txt");
@@ -480,7 +480,7 @@ async fn s3_3_8_create_returns_ok_with_handle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_12_remove_missing_name_returns_noent() {
     let ctx = make_ctx();
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     body.write_string("ghost.txt");
@@ -507,7 +507,7 @@ async fn s3_3_12_remove_missing_name_returns_noent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_16_readdir_root_returns_ok_with_cookieverf() {
     let ctx = make_ctx();
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
     let mut body = XdrWriter::new();
     body.write_opaque(&root_fh);
     let raw = build_nfs3_call(80, proc::READDIR, &body.into_bytes());
@@ -543,7 +543,7 @@ async fn s3_3_16_readdir_root_returns_ok_with_cookieverf() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_7_write_at_nonzero_offset_buffers_data() {
     let ctx = make_ctx();
-    let root_fh = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
+    let root_fh = ctx.handles.root_handle();
 
     // CREATE first to obtain a known handle.
     let mut body = XdrWriter::new();

@@ -37,7 +37,7 @@ use crate::persistent::ShardBase;
 /// Version of the messages below. 2 = sealed names. A donor refuses a
 /// request of any other version, so no page of another format is ever
 /// decoded.
-pub const TRANSFER_VERSION: u8 = 2;
+pub const TRANSFER_VERSION: u8 = 3;
 
 /// Compositions per page. A page stays far below the aux frame limit.
 pub const PAGE_ROWS: usize = 256;
@@ -92,17 +92,19 @@ pub struct WireName {
     #[serde(with = "serde_bytes")]
     sealed: Vec<u8>,
     id: [u8; 16],
+    file: [u8; 16],
     seq: Option<(u64, u32, u64)>,
 }
 
 impl WireName {
     fn from_base(n: &crate::persistent::BaseName) -> Self {
-        let (ns, name, id, seq) = n;
+        let (ns, name, id, file, seq) = n;
         Self {
             ns: *ns.0.as_bytes(),
             token: name.token.0,
             sealed: name.sealed.clone(),
             id: *id.0.as_bytes(),
+            file: *file.0.as_bytes(),
             seq: seq.map(|s| (s.0.physical_ms, s.0.logical, s.0.node_id.0)),
         }
     }
@@ -115,6 +117,7 @@ impl WireName {
                 sealed: self.sealed,
             },
             CompositionId(uuid::Uuid::from_bytes(self.id)),
+            CompositionId(uuid::Uuid::from_bytes(self.file)),
             self.seq.map(|(physical_ms, logical, node)| {
                 PerspectiveSeq(HybridLogicalClock {
                     physical_ms,

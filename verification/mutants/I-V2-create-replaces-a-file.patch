@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1009,7 +1009,7 @@
-         let (fh, new) = {
-             let _name = self.names.lock(name).await;
-             self.check_parent(&at).await?;
--            match (self.lookup_locked(name).await?, how) {
-+            match (self.lookup_locked(name).await?.filter(|_| false), how) { // MUTANT
-                 (None, _) => {
-                     let (fh, _) = self.create_locked(name, how);
-                     (fh, true)
+@@ -1031,7 +1031,7 @@
+             _ => new_write_verifier(),
+         };
+         let node = NodeCreate {
+-            condition: NameCondition::Absent,
++            condition: NameCondition::Any, // MUTANT
+             verifier: Some(verifier),
+             ..NodeCreate::default()
+         };

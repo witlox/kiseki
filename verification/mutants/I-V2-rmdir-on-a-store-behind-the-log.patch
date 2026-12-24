@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1724,8 +1724,7 @@
+@@ -1195,8 +1195,7 @@
      /// Refuse a directory with names in it, on any node.
      async fn check_empty(&self, path: &str) -> Result<(), GatewayError> {
-         // A rename or a flush into it may have ended after this request's own
--        // barrier, and this node's store may not have it yet.
+         // Another node may have made or moved something into it since this
+-        // request met the barrier.
 -        self.posix_read_floor().await?;
-+        // barrier, and this node's store may not have it yet. MUTANT
++        // request met the barrier. MUTANT
          let inside = |name: &str| is_below(path, name);
-         let here = self.dir_index.list(self.namespace_id);
-         if here.iter().any(|e| e.local && inside(&e.name)) {
+         let files = self.list_files().await?;
+         let Some(name) = files.iter().map(|f| &f.name).find(|name| inside(name)) else {

@@ -6,6 +6,7 @@
 //! Here a waiting read wakes the hydrators and keeps them polling quickly
 //! for as long as it waits, and every applied batch wakes the reads.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,10 @@ const EAGER_POLL: Duration = Duration::from_millis(5);
 /// A waiting read's longest pause: it checks again even if it was not woken.
 const MAX_PAUSE: Duration = Duration::from_millis(100);
 
+/// How many outcomes a node remembers. Who sent a change asks when it was
+/// applied, and again if a client repeats it; then it may be forgotten.
+const OUTCOMES: usize = 8192;
+
 /// One per [`crate::CompositionStore`], shared by its shards' hydrators and
 /// the reads that wait for them.
 #[derive(Debug, Default)]
@@ -24,6 +29,7 @@ pub struct HydrationSignal {
     waiting: AtomicUsize,
     wanted: Notify,
     applied: Notify,
+    outcomes: parking_lot::Mutex<VecDeque<(uuid::Uuid, bool)>>,
 }
 
 /// Counts one waiting read, also when its future is dropped.
@@ -66,6 +72,35 @@ impl HydrationSignal {
             }
             pause = (pause * 2).min(MAX_PAUSE);
         }
+    }
+
+    /// The log judges a change that has a condition, and its hydrator says here
+    /// whether each was made. Before the batch is applied: who waited for
+    /// that finds it.
+    pub(crate) fn note_outcomes(&self, judged: impl IntoIterator<Item = (uuid::Uuid, bool)>) {
+        let mut outcomes = self.outcomes.lock();
+        for judged in judged {
+            if outcomes.len() == OUTCOMES {
+                outcomes.pop_front();
+            }
+            outcomes.push_back(judged);
+        }
+    }
+
+    /// Whether a change was made: a Create, by its object's id, or a
+    /// [`crate::node::NamedChange`]. One that is in the log twice was made if
+    /// either was. `None`: this node did not judge it, or no longer knows.
+    #[must_use]
+    pub fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
+        let outcomes = self.outcomes.lock();
+        let found = outcomes.iter().filter(|o| o.0 == change).map(|o| o.1);
+        found.reduce(|a, b| a || b)
+    }
+
+    /// What a node does that has judged this many other changes since.
+    #[doc(hidden)]
+    pub fn forget_outcomes(&self) {
+        self.outcomes.lock().clear();
     }
 
     /// Something a read may wait for has changed.

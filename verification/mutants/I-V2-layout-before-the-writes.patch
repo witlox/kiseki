@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -567,8 +567,7 @@
+@@ -414,8 +414,7 @@
+         &self,
          fh: &FileHandle,
      ) -> Result<Option<ObjectOf>, GatewayError> {
-         use crate::ops::ReadSurface::{Posix, PosixFloorMet};
 -        // The COMPOUND met the floor before this operation.
 -        let stored = self.store_written(fh).await?;
-+        let stored = false;
-         let floor = if stored { Posix } else { PosixFloorMet };
-         match self.open_file(fh, floor).await? {
-             OpenFile::Named(object) => Ok(Some(object)),
++        let stored = false; // MUTANT
+         let floor = if stored {
+             ReadSurface::Posix
+         } else {

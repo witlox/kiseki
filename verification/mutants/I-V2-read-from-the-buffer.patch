@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -507,7 +507,7 @@
-     /// I-V2: a read is answered from the store. What was written through a
-     /// handle of this file is stored first. Whether there was anything.
-     async fn store_written(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
--        if self.unstored(fh).is_none_or(|writes| writes == 0) {
-+        if self.unstored(fh).is_none_or(|writes| writes < 1 << 40) {
-             return Ok(false);
-         }
-         match self.flush_writes(fh).await {
+@@ -439,7 +439,7 @@
+         count: u32,
+         surface: ReadSurface,
+     ) -> Result<NfsReadResponse, GatewayError> {
+-        let stored = self.store_written(fh).await?;
++        let stored = false; // MUTANT
+         let surface = if stored { ReadSurface::Posix } else { surface };
+         let now = self.opened(fh, surface).await?;
+         if now.size == 0 {

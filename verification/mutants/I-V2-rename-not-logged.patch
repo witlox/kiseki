@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3642,7 +3642,7 @@
-         // log before it, or that write takes the new name back.
-         let confirmed = self.await_delete_floor(namespace_id).await?;
-         let comp = self.owned_object(tenant_id, namespace_id, composition_id, confirmed)?;
+@@ -4150,7 +4150,7 @@
+                 .await;
+         }
+         let object = self.owned_object(tenant_id, ns, object.id, confirmed)?;
 -        let Some(log) = self.compositions.log() else {
-+        let Some(log) = self.compositions.log().filter(|_| false) else {
-             let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
-                 return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
-             };
++        let Some(log) = self.compositions.log().filter(|_| false) else { // MUTANT
+             let comps = self.compositions.as_ref();
+             if let Some(to) = &change.to {
+                 let moved = comps.bind_name(ns, to, object.id, key.as_ref());

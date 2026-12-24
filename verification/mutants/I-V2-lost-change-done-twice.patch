@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1029,7 +1029,7 @@
+                 }
+             },
+         };
+-        self.unanswered().remove(names);
++        // MUTANT
+         Ok(if made { Asked::Done } else { Asked::New })
+     }
+ 
