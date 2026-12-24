@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..29137b40 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1865,8 +1865,8 @@ impl InMemoryGateway {
+         tenant: kiseki_common::ids::OrgId,
+         namespace: kiseki_common::ids::NamespaceId,
+     ) -> Result<(bool, Option<Arc<dyn NameKey>>, std::time::Instant), GatewayError> {
+-        let key = self.name_key(tenant, namespace).await?;
+         let floor = self.await_object_read_floor(namespace).await?;
++        let key = self.name_key(tenant, namespace).await?;
+         // The floor may have brought the namespace.
+         let key = key.filter(|_| !self.is_foreign(tenant, namespace));
+         Ok((floor.confirmed, key, floor.until))

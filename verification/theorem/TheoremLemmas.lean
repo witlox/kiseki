@@ -177,9 +177,9 @@ def I_CS2 (E : Exec) : Prop :=
   ∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .object →
     ∀ i, i < ((E.sys (t - r.bound)).shards ((E.sys t).map r.key)).log.length → i < w
 
-/-- **I-K9**: Staleness bounds: compliance tags set a non-overridable floor (minimum strictness). View descriptors set preference within that floor. Effective bound = max(view_preference, compliance_floor). -/
+/-- **I-K9**: Staleness bounds: compliance tags set a non-overridable floor on strictness, which is the oldest a read may be (2 s for HIPAA). A view descriptor sets a preference within it. The effective bound is the stricter of the two: min(view_preference, compliance_floor), and the preference alone where no tag sets a floor. (Amended 2026-12-24, analyst: the row said max, under which a tag never made a read fresher and could make one staler; `theorem.md` G47.) -/
 def I_K9 (E : Exec) : Prop :=
-  ∀ t r, E.label t = .read r → r.bound ≤ max r.pref r.compFloor
+  ∀ t r, E.label t = .read r → r.bound ≤ r.maxAge
 
 /-- **I-V5**: A read on an S3, object or native surface that presents a perspective sequence `p` (ADR-014) is answered from a prefix that covers every write the same client acknowledged with a perspective sequence at most `p`, or is answered unavailable. Added 2026-12-15 (`theorem.md` §7 G34): (R)'s object floor cited ADR-014 and no invariant. Enforcement UNVERIFIED. -/
 def I_V5 (E : Exec) : Prop :=

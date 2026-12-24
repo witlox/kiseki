@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..62870639 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2975,7 +2975,7 @@
-             crate::ops::ReadSurface::PosixFloorMet => true,
-         };
+@@ -3449,7 +3449,7 @@ impl GatewayOps for InMemoryGateway {
+             until: deadline,
+         } = floor;
          let composition_lookup_started = std::time::Instant::now();
 -        if self.compositions.awaits_delete(req.composition_id) {
 +        if self.compositions.awaits_delete(req.composition_id) && false {
-             self.await_incorporated(&[req.composition_id]).await?;
+             self.await_incorporated(&[req.composition_id], deadline)
+                 .await?;
              // Gone: nothing to wait for below.
-             let row = self.compositions.get(req.composition_id);

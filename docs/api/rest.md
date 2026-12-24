@@ -149,6 +149,7 @@ are not documented here.
     `/admin/storage/pools[/create|/rebalance|/{pool}]`
   - `/admin/tenants/orgs|projects|workloads|namespaces|describe|delete`
   - `/admin/topology/shards[/split|/merge]`, `/admin/topology/forwarding`
+  - `/admin/topology/namespaces` (with `compliance_tags`), `/admin/topology/namespaces/{ns}/read-staleness` (`max_age_ms`: 2000 to 10000, or `null`)
 - Test-only knobs under `/admin/test/*`, active only with
   `KISEKI_ENABLE_TEST_KNOBS=1`. A production node refuses to start with it.
 

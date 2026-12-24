@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 87af727e..81afbbf7 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2303,7 +2303,7 @@ fn read_bound_ms(terms: StalenessTerms) -> u64 {
+     // The log is pruned past a node that has been gone for long on the
+     // promise that no confirmation is used longer than this (GH #540).
+     let max = kiseki_log::member_watch::READ_CONFIRMATION_MAX.as_millis();
+-    kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, terms.has_hipaa)
++    kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, false)
+         .min(u64::try_from(max).unwrap_or(u64::MAX))
+ }
+ 

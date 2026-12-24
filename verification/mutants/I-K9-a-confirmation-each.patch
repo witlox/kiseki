@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 87af727e..ad286cfc 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2538,7 +2538,7 @@ impl InMemoryGateway {
+             confirm
+                 .confirmed_at_ms
+                 .load(std::sync::atomic::Ordering::Acquire),
+-            answer_by_ms,
++            confirm_clock_ms().saturating_add(2000).max(answer_by_ms),
+             bound_ms,
+         )
+     }

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-control/src/tenant_policy_kernel.rs b/crates/kiseki-control/src/tenant_policy_kernel.rs
+index 5cbfd23c..bba52781 100644
+--- a/crates/kiseki-control/src/tenant_policy_kernel.rs
++++ b/crates/kiseki-control/src/tenant_policy_kernel.rs
+@@ -104,7 +104,7 @@ pub const fn quota_op_admitted(used: u64, delta: u64, ceiling: u64) -> bool {
+ /// preference cannot loosen a tag, nor a tag a stricter preference.
+ #[must_use]
+ pub const fn effective_staleness_ms(view_preference_ms: u64, has_hipaa: bool) -> u64 {
+-    if has_hipaa && view_preference_ms >= 2000 {
++    if has_hipaa && view_preference_ms < 2000 {
+         2000
+     } else {
+         view_preference_ms

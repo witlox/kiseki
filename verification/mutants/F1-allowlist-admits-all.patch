@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index 1300a096..a4f657c9 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2386,7 +2386,7 @@
-         | C::SetWorkloadParams { .. }
-         | C::SetNodeEvicted { .. }
-         | C::SetNodeDraining { .. }
--        | C::SetClusterProfile { .. } => false,
-+        | C::SetClusterProfile { .. } => true, // MUTANT: every command crosses the RPC
+@@ -2662,7 +2662,7 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired:
+         | C::SetClusterProfile { .. }
+         // Tags and read bounds are set at the leader, by an admin.
+         | C::RecordTenantTags { .. }
+-        | C::SetReadStaleness { .. } => false,
++        | C::SetReadStaleness { .. } => true, // MUTANT: every command crosses the RPC
      }
  }
  

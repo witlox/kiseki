@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..eb0623b5 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2329,7 +2329,7 @@
-             confirm
-                 .confirmed_at_ms
-                 .load(std::sync::atomic::Ordering::Acquire),
--            confirm_clock_ms().saturating_add(margin_ms),
-+            confirm_clock_ms().saturating_add(margin_ms * 0), // MUTANT: judged at check time
-             bound_ms,
-         )
-     }
+@@ -2489,7 +2489,7 @@ impl InMemoryGateway {
+         // `now`. Counted from the start, a confirmation asked for since then
+         // serves every read that was waiting, also at the strictest bound.
+         let spend = u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
+-        let answer_by = confirm_clock_ms().saturating_add(spend);
++        let answer_by = confirm_clock_ms().saturating_add(spend * 0); // MUTANT: judged at check time
+         let deadline = began + budget;
+ 
+         let control = self

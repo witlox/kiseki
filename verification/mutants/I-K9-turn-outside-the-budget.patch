@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..bd764c3f 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2228,7 +2228,8 @@ async fn refresh_turn(
+     deadline: std::time::Instant,
+ ) -> Result<tokio::sync::MutexGuard<'_, ()>, GatewayError> {
+     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+-    let turn = tokio::time::timeout(remaining, confirm.refresh.lock()).await;
++    let _ = remaining;
++    let turn = Ok::<_, ()>(confirm.refresh.lock().await);
+     turn.map_err(|_| {
+         let why = "I-CS2: no confirmation within the read budget: other reads wait for one";
+         GatewayError::ServiceUnavailable(why.into())

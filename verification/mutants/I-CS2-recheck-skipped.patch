@@ -1,16 +1,16 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index bd081734..33a23ef1 100644
+index 569e563b..e060caf5 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2410,9 +2410,8 @@ impl InMemoryGateway {
+@@ -2518,9 +2518,8 @@ impl InMemoryGateway {
              )
              .await?;
              match self.compositions.namespace(namespace_id) {
 -                Some(ns) => ns,
 -                // Confirmed absent on every source within the bound.
--                None => return Ok(false),
+-                None => return Ok(met(false)),
 +                // MUTANT: the namespace learned during the confirm is not re-floored
-+                _ => return Ok(false),
++                _ => return Ok(met(false)),
              }
          };
-         let bound = read_bound_ms(Some(&ns));
+         // Asked again: the confirmation may have brought a stricter rule, and

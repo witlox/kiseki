@@ -691,6 +691,16 @@ enum Command {
         inline_pool: Option<String>,
         replicated_pool: Option<String>,
         ec_pool: Option<String>,
+        /// I-K9: `--compliance hipaa|gdpr|revfadp`, repeatable. Set at
+        /// creation only.
+        compliance: Vec<String>,
+    },
+    /// `topology namespace-set-read-staleness <namespace-id> <ms>|default` —
+    /// how old an object read may be (I-CS2). Compliance tags can only make
+    /// it stricter (I-K9).
+    TopologyNamespaceSetReadStaleness {
+        namespace_id: String,
+        max_age_ms: Option<u64>,
     },
     /// `topology namespace-set-size-band-pools <namespace-id> [--inline-pool P]
     /// [--replicated-pool P] [--ec-pool P]` — replace the per-namespace
@@ -1355,6 +1365,7 @@ fn parse_topology(rest: &[String]) -> Result<Command, String> {
                 .ok_or("topology namespace-create requires <namespace-id>")?;
             let mut tenant_id: Option<String> = None;
             let mut shards: Option<u32> = None;
+            let mut compliance: Vec<String> = Vec::new();
             let mut tiers: Vec<(String, u64)> = Vec::new();
             let mut inline_pool: Option<String> = None;
             let mut replicated_pool: Option<String> = None;
@@ -1375,6 +1386,14 @@ fn parse_topology(rest: &[String]) -> Result<Command, String> {
                             return Err("--shards must be > 0".into());
                         }
                         shards = Some(n);
+                        i += 1;
+                    }
+                    "--compliance" => {
+                        i += 1;
+                        let tag = rest
+                            .get(i)
+                            .ok_or("--compliance requires hipaa, gdpr or revfadp")?;
+                        compliance.push(tag.clone());
                         i += 1;
                     }
                     // ADR-045 §D3: --tier <class>=<quota>, repeatable.
@@ -1441,6 +1460,23 @@ fn parse_topology(rest: &[String]) -> Result<Command, String> {
                 inline_pool,
                 replicated_pool,
                 ec_pool,
+                compliance,
+            })
+        }
+        "namespace-set-read-staleness" => {
+            let [_, namespace_id, max_age] = rest else {
+                return Err(
+                    "topology namespace-set-read-staleness requires <namespace-id> <ms>|default"
+                        .into(),
+                );
+            };
+            let max_age_ms = match max_age.as_str() {
+                "default" => None,
+                ms => Some(ms.parse().map_err(|e| format!("{ms}: {e}"))?),
+            };
+            Ok(Command::TopologyNamespaceSetReadStaleness {
+                namespace_id: namespace_id.clone(),
+                max_age_ms,
             })
         }
         "namespace-set-size-band-pools" => {
@@ -1537,7 +1573,7 @@ fn parse_topology(rest: &[String]) -> Result<Command, String> {
             })
         }
         other => Err(format!(
-            "unknown topology subcommand: {other} (try: topology namespace-create | namespace-set-tier-policy | namespace-set-size-band-pools)"
+            "unknown topology subcommand: {other} (try: topology namespace-create | namespace-set-read-staleness | namespace-set-tier-policy | namespace-set-size-band-pools)"
         )),
     }
 }
@@ -2289,7 +2325,17 @@ fn main() {
             inline_pool,
             replicated_pool,
             ec_pool,
+            compliance,
         } => {
+            let compliance_field = if compliance.is_empty() {
+                String::new()
+            } else {
+                let tags: Vec<String> = compliance
+                    .iter()
+                    .map(|t| format!("\"{}\"", json_escape(t)))
+                    .collect();
+                format!(",\"compliance_tags\":[{}]", tags.join(","))
+            };
             let shards_field = match shards {
                 Some(n) => format!(",\"shards\":{n}"),
                 None => String::new(),
@@ -2315,12 +2361,13 @@ fn main() {
             )
             .map_or_else(String::new, |s| format!(",\"size_band_pools\":{s}"));
             let body = format!(
-                "{{\"namespace_id\":\"{}\",\"tenant_id\":\"{}\"{}{}{}}}",
+                "{{\"namespace_id\":\"{}\",\"tenant_id\":\"{}\"{}{}{}{}}}",
                 json_escape(&namespace_id),
                 json_escape(&tenant_id),
                 shards_field,
                 tiers_field,
                 bands_field,
+                compliance_field,
             );
             http_post(&args.endpoint, "/admin/topology/namespaces", &body).map(|b| {
                 if json {
@@ -2351,6 +2398,20 @@ fn main() {
                     url_encode(&namespace_id)
                 ),
                 &body,
+            )
+        }
+        Command::TopologyNamespaceSetReadStaleness {
+            namespace_id,
+            max_age_ms,
+        } => {
+            let ms = max_age_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string());
+            http_post(
+                &args.endpoint,
+                &format!(
+                    "/admin/topology/namespaces/{}/read-staleness",
+                    url_encode(&namespace_id)
+                ),
+                &format!("{{\"max_age_ms\":{ms}}}"),
             )
         }
         Command::TopologyNamespaceSetTierPolicy {
@@ -3265,6 +3326,29 @@ mod tests {
         assert!(parse(&["shard", "merge", "left-uuid", "right-uuid", "extra"]).is_err());
         // Unknown shard subcommand
         assert!(parse(&["shard", "rebalance", "x"]).is_err());
+    }
+
+    /// I-K9, I-CS2: tags at creation, and the read-staleness preference.
+    #[test]
+    fn parses_compliance_tags_and_read_staleness() {
+        let words = "topology namespace-create n --tenant t --compliance hipaa --compliance gdpr";
+        let words: Vec<&str> = words.split(' ').collect();
+        match parse(&words).expect("tags") {
+            Command::TopologyCreateNamespace { compliance, .. } => {
+                assert_eq!(compliance, ["hipaa", "gdpr"]);
+            }
+            _ => panic!("expected TopologyCreateNamespace"),
+        }
+        let set = |max_age| parse(&["topology", "namespace-set-read-staleness", "n", max_age]);
+        for (max_age, want) in [("3000", Some(3000)), ("default", None)] {
+            match set(max_age).expect("a preference") {
+                Command::TopologyNamespaceSetReadStaleness { max_age_ms, .. } => {
+                    assert_eq!(max_age_ms, want);
+                }
+                _ => panic!("expected TopologyNamespaceSetReadStaleness"),
+            }
+        }
+        assert!(set("soon").is_err());
     }
 
     /// #68 — `topology namespace-create <id> --tenant <uuid> [--shards N]`

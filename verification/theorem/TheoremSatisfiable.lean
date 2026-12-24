@@ -531,7 +531,7 @@ theorem ref_R {E : Exec} (hR : Reference E) (hF : InF E) : R E := by
     | object =>
       refine ⟨fun i hi' => ?_, fun p _ t₀ h₀ s₀ d hack _ _ hk => ?_⟩
       · exact Nat.lt_of_lt_of_le hi'
-          (trace_log_prefix hR hF _ (t - max r.pref r.compFloor) t (Nat.sub_le t _)).length_le
+          (trace_log_prefix hR hF _ (t - r.maxAge) t (Nat.sub_le t _)).length_le
       · have hm := trace_hist hR hF t t₀ h₀ s₀ d hack
         rw [hk] at hm
         exact cov _ hm

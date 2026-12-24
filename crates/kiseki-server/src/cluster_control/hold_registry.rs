@@ -103,6 +103,21 @@ impl ControlRaftRegistry {
         self.submit("CreateNamespace", cmd, Reach::Majority).await
     }
 
+    /// Commit `cmd` if this node leads the control plane. It is not one that
+    /// a node may forward for another.
+    ///
+    /// # Errors
+    /// `FAILED_PRECONDITION` naming the leader; `UNAVAILABLE` if there is none
+    /// or the commit is not confirmed.
+    pub(crate) async fn at_leader(&self, op: &str, cmd: ControlCommand) -> Result<(), Status> {
+        match self.store.raft().current_leader().await {
+            Some(leader) if leader != self.self_node_id => Err(Status::failed_precondition(
+                format!("{op}: ask node {leader}, which leads the control plane"),
+            )),
+            _ => self.submit(op, cmd, Reach::Majority).await,
+        }
+    }
+
     async fn submit(&self, op: &str, cmd: ControlCommand, reach: Reach) -> Result<(), Status> {
         match self.store.raft().current_leader().await {
             Some(l) if l == self.self_node_id => {}
@@ -144,7 +159,14 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             "not confirmed",
             "Ask again; the tenant may then see two requests",
         ),
-        Reach::Majority if op == "CreateNamespace" => ("not confirmed", "Retry"),
+        Reach::Majority
+            if matches!(
+                op,
+                "CreateNamespace" | "CreateOrganization" | "SetReadStaleness"
+            ) =>
+        {
+            ("not confirmed", "Retry")
+        }
         Reach::Majority => ("not confirmed", "Give the same answer again"),
     };
     Status::unavailable(format!(
@@ -182,6 +204,30 @@ impl AccessRequestRegistry for ControlRaftRegistry {
 
     async fn get(&self, request_id: &str) -> Option<AccessRequest> {
         self.store.access_request(request_id).await
+    }
+}
+
+#[tonic::async_trait]
+impl kiseki_control::tenant::TenantTagRegistry for ControlRaftRegistry {
+    async fn record_tags(
+        &self,
+        org: kiseki_common::ids::OrgId,
+        tags: &[kiseki_common::tenancy::ComplianceTag],
+    ) -> Result<(), Status> {
+        use kiseki_common::tenancy::ComplianceTag as Tag;
+        use kiseki_composition::namespace::ComplianceTag as Kept;
+        let kept = tags.iter().map(|tag| match tag {
+            Tag::Hipaa => Kept::Hipaa,
+            Tag::Gdpr => Kept::Gdpr,
+            Tag::RevFadp => Kept::RevFadp,
+            Tag::SwissResidency => Kept::Custom("swiss-residency".to_owned()),
+            Tag::Custom(name) => Kept::Custom(name.clone()),
+        });
+        let cmd = ControlCommand::RecordTenantTags {
+            tenant_id: org,
+            tags: kept.collect(),
+        };
+        self.at_leader("CreateOrganization", cmd).await
     }
 }
 

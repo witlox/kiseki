@@ -9,7 +9,7 @@
      same tenant, and `elapsed_secs < duration_hours * 3600`.
   4. `quota_child_within_parent` (`I-T2`): monotonic 3D quota hierarchy narrowing.
   5. `quota_op_admitted` (`I-T2`): exact unbounded `used + delta ≤ ceiling`.
-  6. `effective_staleness_ms` (`I-K9`, `I-CS2`): `max(view_pref, compliance_floor)`.
+  6. `effective_staleness_ms` (`I-K9`, `I-CS2`): `min(view_pref, compliance_floor)`.
   7. `compression_allowed` (`I-K14`): HIPAA compression prohibition.
   8. `cache_ttl_valid_secs` (`I-K15`): `[5, 300]` second crypto-shred TTL window.
   9. `can_gc_chunk_with_hold` (`I-C2`, `I-C2b`, `I-K5`): `refcount = 0 ∧ ¬isHeld`.
@@ -56,8 +56,8 @@ def SatisfiesIT2QuotaOp (used delta ceiling : Nat) (ok : Bool) : Prop :=
   ok = true ↔ used + delta ≤ ceiling
 
 def SatisfiesIK9Staleness (viewPref : Nat) (hasHipaa : Bool) (eff : Nat) : Prop :=
-  viewPref ≤ eff ∧
-  (hasHipaa = true → 2000 ≤ eff ∧ eff = Nat.max viewPref 2000) ∧
+  eff ≤ viewPref ∧
+  (hasHipaa = true → eff ≤ 2000 ∧ eff = Nat.min viewPref 2000) ∧
   (hasHipaa = false → eff = viewPref)
 
 def SatisfiesIK14Compression (hasHipaa ok : Bool) : Prop :=
@@ -91,7 +91,8 @@ theorem tenant_policy_kernel_nonvacuous :
     SatisfiesIT2QuotaHierarchy 1000 500 200 800 400 100 true ∧
     SatisfiesIT2QuotaOp 700 300 1000 true ∧
     SatisfiesIT2QuotaOp 701 300 1000 false ∧
-    SatisfiesIK9Staleness 500 true 2000 ∧
+    SatisfiesIK9Staleness 500 true 500 ∧
+    SatisfiesIK9Staleness 5000 true 2000 ∧
     SatisfiesIK14Compression true false ∧
     SatisfiesIK15CacheTtl 60 true ∧
     SatisfiesIK15CacheTtl 4 false ∧
@@ -99,10 +100,10 @@ theorem tenant_policy_kernel_nonvacuous :
     SatisfiesIC2bChunkGc 0 false true := by
   dsimp only [SatisfiesIT1SameTenant, SatisfiesIT4Transition, SatisfiesIT4GrantActive,
     SatisfiesIT2QuotaHierarchy, SatisfiesIT2QuotaOp, SatisfiesIK9Staleness,
-    SatisfiesIK14Compression, SatisfiesIK15CacheTtl, SatisfiesIC2bChunkGc, Nat.max]
+    SatisfiesIK14Compression, SatisfiesIK15CacheTtl, SatisfiesIC2bChunkGc, Nat.min]
   refine ⟨by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide, by decide⟩
+          by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 noncomputable def SameTenantContract (p : Program) : Prop :=
   ∃ (defId : DefId) (body : Body),

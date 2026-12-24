@@ -57,6 +57,10 @@ pub mod op {
     pub const ANSWER_ACCESS_REQUEST: &str = "answer_access_request";
     /// `SetClusterProfile` (the per-cluster deployment profile).
     pub const SET_CLUSTER_PROFILE: &str = "set_cluster_profile";
+    /// `RecordTenantTags` (I-K9).
+    pub const RECORD_TENANT_TAGS: &str = "record_tenant_tags";
+    /// `SetReadStaleness` (I-CS2).
+    pub const SET_READ_STALENESS: &str = "set_read_staleness";
 }
 
 /// Outcome label values for `kiseki_cluster_control_submit_total`.
@@ -214,6 +218,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::RecordAccessRequest { .. } => op::RECORD_ACCESS_REQUEST,
             super::ControlCommand::AnswerAccessRequest { .. } => op::ANSWER_ACCESS_REQUEST,
             super::ControlCommand::SetClusterProfile { .. } => op::SET_CLUSTER_PROFILE,
+            super::ControlCommand::RecordTenantTags { .. } => op::RECORD_TENANT_TAGS,
+            super::ControlCommand::SetReadStaleness { .. } => op::SET_READ_STALENESS,
         }
     }
 }

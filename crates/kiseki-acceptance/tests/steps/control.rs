@@ -982,8 +982,8 @@ async fn then_staleness_strictest(w: &mut KisekiWorld) {
         ComplianceTag::RevFadp,
         ComplianceTag::SwissResidency,
     ];
-    let staleness = kiseki_control::policy::effective_staleness(&tags, 0);
-    assert!(staleness > 0, "expected non-zero staleness floor");
+    let staleness = kiseki_control::policy::effective_staleness(&tags, 60_000);
+    assert_eq!(staleness, 2_000, "HIPAA's, the only regime with a bound");
 }
 
 #[then(regex = r#"^data residency constraints from "([^"]*)" are enforced$"#)]

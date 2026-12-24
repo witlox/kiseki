@@ -70,7 +70,7 @@ LEMMAS = [
         (E.sys t).covers ((E.sys t).map r.key) w d.idem"""),
     ("I-CS2", "I_CS2", """∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .object →
     ∀ i, i < ((E.sys (t - r.bound)).shards ((E.sys t).map r.key)).log.length → i < w"""),
-    ("I-K9", "I_K9", """∀ t r, E.label t = .read r → r.bound ≤ max r.pref r.compFloor"""),
+    ("I-K9", "I_K9", """∀ t r, E.label t = .read r → r.bound ≤ r.maxAge"""),
     ("I-V5", "I_V5", """∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .object →
     ∀ p, r.presented = some p → ∀ t₀, t₀ < t → ∀ s₀ d, E.ack t₀ s₀ d →
       d.client = r.client → d.persp ≤ p → (E.sys t).map d.key = (E.sys t).map r.key →

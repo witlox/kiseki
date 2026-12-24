@@ -126,6 +126,21 @@ pub const fn check_quota_consumption(used: u64, delta: u64, ceiling: u64) -> boo
     crate::tenant_policy_kernel::quota_op_admitted(used, delta, ceiling)
 }
 
+/// Where the compliance tags of organisations are kept for every node (I-K9).
+#[tonic::async_trait]
+pub trait TenantTagRegistry: Send + Sync {
+    /// Record that `tags` apply to `org`, before the organisation exists.
+    /// Tags recorded earlier stay.
+    ///
+    /// # Errors
+    /// A `Status` the RPC returns as is.
+    async fn record_tags(
+        &self,
+        org: kiseki_common::ids::OrgId,
+        tags: &[ComplianceTag],
+    ) -> Result<(), tonic::Status>;
+}
+
 /// In-memory tenant store (ADV-4: sync `RwLock`, not async).
 pub struct TenantStore {
     orgs: RwLock<HashMap<String, Organization>>,

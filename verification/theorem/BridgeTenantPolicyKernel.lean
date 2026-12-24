@@ -4,9 +4,9 @@
 
   The unit claims six safety lemmas. Outcomes:
   - `I-K9`: **bridged, conditional** (`bridge_I_K9`). The kernel's
-    effective staleness is `max(view_pref, 2000)` under HIPAA and
-    `view_pref` otherwise, so it is at most `max(pref, compFloor)` whenever
-    a HIPAA read's compliance floor is at least 2000 ms.
+    effective staleness is `min(view_pref, 2000)` under HIPAA and
+    `view_pref` otherwise, so it is at most `min(pref, compFloor)` whenever
+    data with a compliance floor is HIPAA data and the floor is 2000 ms.
   - `I-C2`, `I-C2b`: **bridged, conditional** (`bridge_I_C2`,
     `bridge_I_C2b`). The chunk-GC predicate admits a drop only at refcount
     0 with no hold, given a refcount that is positive while any current
@@ -45,8 +45,8 @@ def SatisfiesIT1SameTenant (aHi aLo tHi tLo : Nat) (same : Bool) : Prop :=
 
 -- kernel-bridge-sync: inplace_tenant_policy_kernel SatisfiesIK9Staleness
 def SatisfiesIK9Staleness (viewPref : Nat) (hasHipaa : Bool) (eff : Nat) : Prop :=
-  viewPref ≤ eff ∧
-  (hasHipaa = true → 2000 ≤ eff ∧ eff = Nat.max viewPref 2000) ∧
+  eff ≤ viewPref ∧
+  (hasHipaa = true → eff ≤ 2000 ∧ eff = Nat.min viewPref 2000) ∧
   (hasHipaa = false → eff = viewPref)
 
 -- kernel-bridge-sync: inplace_tenant_policy_kernel SatisfiesIK15CacheTtl
@@ -62,19 +62,18 @@ def SatisfiesIC2bChunkGc (refcount : Nat) (isHeld ok : Bool) : Prop :=
 
 /-- **Bridge to `I_K9`.** Hypothesis: every read's applied bound is the
     kernel's effective staleness for the read's preference and the
-    namespace's HIPAA tag, and a HIPAA read carries a compliance floor of at
-    least 2000 ms. -/
+    data's HIPAA tag, and a read of data with a compliance floor is a HIPAA
+    read whose floor is at least 2000 ms. -/
 theorem bridge_I_K9 (E : Exec)
     (hread : ∀ t r, E.label t = .read r → ∃ hipaa,
-      SatisfiesIK9Staleness r.pref hipaa r.bound ∧ (hipaa = true → 2000 ≤ r.compFloor)) :
+      SatisfiesIK9Staleness r.pref hipaa r.bound ∧ (∀ f, r.compFloor = some f → hipaa = true ∧ 2000 ≤ f)) :
     I_K9 E := by
   intro t r hl
   obtain ⟨hipaa, hk, hf⟩ := hread t r hl
-  cases hipaa
-  · rw [hk.2.2 rfl]
-    exact Nat.le_max_left _ _
-  · rw [(hk.2.1 rfl).2]
-    exact Nat.max_le.mpr ⟨Nat.le_max_left _ _, Nat.le_trans (hf rfl) (Nat.le_max_right _ _)⟩
+  unfold Read.maxAge
+  cases hc : r.compFloor with
+  | none => exact hk.1
+  | some f => exact Nat.le_min.mpr ⟨hk.1, Nat.le_trans (hk.2.1 (hf f hc).1).1 (hf f hc).2⟩
 
 /-! ## `I-C2`, `I-C2b` -/
 
@@ -176,11 +175,19 @@ theorem bridge_I_K15 (S : SecExec)
 
 /-! ## Non-vacuity -/
 
-/-- A HIPAA read preferring 500 ms gets 2000 ms, which is at most
-    `max 500 2000`; a non-HIPAA read keeps its preference. -/
+/-- A HIPAA read preferring 5 s gets 2 s, and one preferring 500 ms keeps
+    that; a non-HIPAA read keeps its preference. The rule before 2026-12-24
+    (the larger of the two, `theorem.md` G47) is refused. -/
 theorem witness_staleness :
-    SatisfiesIK9Staleness 500 true 2000 ∧ SatisfiesIK9Staleness 500 false 500 := by
-  constructor
+    SatisfiesIK9Staleness 5000 true 2000 ∧ SatisfiesIK9Staleness 500 true 500 ∧
+      SatisfiesIK9Staleness 5000 false 5000 ∧ ¬ SatisfiesIK9Staleness 5000 true 5000 ∧
+      ¬ SatisfiesIK9Staleness 500 true 2000 := by
+  refine ⟨?_, ?_, ?_, fun h => absurd (h.2.1 rfl).1 (by decide), fun h => absurd h.1 (by decide)⟩
+  · refine ⟨by decide, ?_, ?_⟩
+    · intro _
+      exact ⟨by decide, by decide⟩
+    · intro h
+      cases h
   · refine ⟨by decide, ?_, ?_⟩
     · intro _
       exact ⟨by decide, by decide⟩

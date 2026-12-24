@@ -1,7 +1,7 @@
 # Does a compliance staleness floor loosen a stricter view preference?
 
-**Status:** Open (analyst). Raised 2026-12-22 while wiring I-CS2 and I-K9.
-No code is blocked: the code follows the spec as written.
+**Status:** Resolved 2026-12-24 (analyst default; the owner may reverse): the bound is
+`min`. See `specs/theorem-gaps.md` G47. Raised 2026-12-22 while wiring I-CS2 and I-K9.
 
 ## The text
 

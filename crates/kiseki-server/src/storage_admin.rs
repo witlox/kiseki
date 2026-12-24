@@ -2659,7 +2659,10 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
         | C::SetWorkloadParams { .. }
         | C::SetNodeEvicted { .. }
         | C::SetNodeDraining { .. }
-        | C::SetClusterProfile { .. } => false,
+        | C::SetClusterProfile { .. }
+        // Tags and read bounds are set at the leader, by an admin.
+        | C::RecordTenantTags { .. }
+        | C::SetReadStaleness { .. } => false,
     }
 }
 
@@ -6674,8 +6677,24 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                C::RecordTenantTags {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    tags: Vec::new(),
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetReadStaleness {
+                    namespace_id: "ns".into(),
+                    max_age_ms: None,
+                },
+                false,
+                false,
+            ),
         ];
-        assert_eq!(table.len(), 14, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 16, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6702,6 +6721,8 @@ mod tests {
             "SetClusterProfile",
             "RecordAccessRequest",
             "AnswerAccessRequest",
+            "RecordTenantTags",
+            "SetReadStaleness",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

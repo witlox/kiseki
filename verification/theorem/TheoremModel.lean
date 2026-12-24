@@ -258,11 +258,19 @@ structure Read where
   presented : Option Nat
   /-- The view descriptor's staleness preference (`I-CS2`). -/
   pref : Nat
-  /-- The compliance floor on staleness for the data read (`I-K9`). -/
-  compFloor : Nat
+  /-- The oldest the data's compliance tags let this read be, if any does
+      (`I-K9`). -/
+  compFloor : Option Nat
   /-- The staleness bound the system applied to this read. -/
   bound : Nat
   answer : Answer
+
+/-- How old the read may be: the stricter, so smaller, of the preference and
+    the compliance floor (`I-K9`). -/
+def Read.maxAge (r : Read) : Nat :=
+  match r.compFloor with
+  | none => r.pref
+  | some f => Nat.min r.pref f
 
 /-- What happened between `t` and `t + 1`. The last four are the environment:
     failures and losses. `F` (`TheoremFailure.lean`) restricts them. -/

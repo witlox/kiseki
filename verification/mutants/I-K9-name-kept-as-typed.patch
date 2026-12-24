@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+index ffabb285..59c4a66b 100644
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -480,7 +480,7 @@ async fn api_create_sharded_namespace(
+     // The control plane keeps it as a string, and every gateway asks for it
+     // in this form, a bucket's name as the id S3 derives from it. In another,
+     // its shard map and its tags would bind nothing.
+-    let namespace_id = namespace_uuid(namespace_id).to_string();
++    let namespace_id = namespace_id.to_owned();
+     let tenant_id_str = parsed
+         .get("tenant_id")
+         .and_then(|v| v.as_str())

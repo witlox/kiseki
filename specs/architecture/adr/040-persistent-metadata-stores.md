@@ -707,9 +707,9 @@ for the ADR sibling that turns on log compaction:**
   to address adversary finding F-4.
 
   - **`KISEKI_GATEWAY_READ_RETRY_BUDGET_MS`** (env, default 1000):
-    bounds the read-path retry on `CompositionNotFound`. Operators
-    on slow disks or under load can tune up; the default fits
-    well-provisioned NVMe.
+    bounds the read-path retry on `CompositionNotFound`. It can be
+    lowered. *(Amended 2026-12-24, I-K9: 1000 is also the most it can
+    be. A read may spend it twice, and HIPAA allows reads 2 s old.)*
   - **`kiseki_gateway_read_retry_total`** (counter, label `node_id`):
     every read that exited the retry loop with a hit. Steady-state
     rate is ~1× the cross-gateway read rate.

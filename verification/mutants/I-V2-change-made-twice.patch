@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..9c6306fd 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4131,9 +4131,7 @@
+@@ -4306,9 +4306,7 @@ impl GatewayOps for InMemoryGateway {
          // As a delete: a write acknowledged before this must be in the log
          // before it, or that write takes the new name back.
-         let confirmed = self.await_delete_floor(ns).await?;
+         let confirmed = self.await_delete_floor(ns).await?.confirmed;
 -        if self.outcome(change.id) == Some(true) {
 -            return Ok(());
 -        }

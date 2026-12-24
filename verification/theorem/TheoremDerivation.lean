@@ -114,7 +114,7 @@ theorem clause_R (hV2 : I_V2 E) (hV3 : I_V3 E) (hCS1 : I_CS1 E) (hCS2 : I_CS2 E)
     | object =>
       refine ⟨fun i hi => hCS2 t r w v hl ha hs i (Nat.lt_of_lt_of_le hi ?_),
         fun p hp t₀ h₀ s₀ d hack hc hpe hk => hV5 t r w v hl ha hs p hp t₀ h₀ s₀ d hack hc hpe hk⟩
-      have hle : t - max r.pref r.compFloor ≤ t - r.bound :=
+      have hle : t - r.maxAge ≤ t - r.bound :=
         Nat.sub_le_sub_left (hK9 t r hl) t
       exact (mono_prefix (fun u => ((E.sys u).shards ((E.sys t).map r.key)).log)
         (fun u => hL3 u _) _ _ hle).length_le

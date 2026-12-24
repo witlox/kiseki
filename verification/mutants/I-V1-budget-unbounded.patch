@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 7eb39de2..b962119c 100644
+index 569e563b..3afdf047 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2162,7 +2162,7 @@ fn gateway_read_retry_budget() -> std::time::Duration {
- /// `READ_CONFIRMATION_MAX` all the same (GH #540).
+@@ -2207,7 +2207,7 @@ fn gateway_read_retry_budget() -> std::time::Duration {
+ /// `READ_CONFIRMATION_MAX` (GH #540).
  fn parse_read_retry_budget(set: Option<&str>) -> std::time::Duration {
      let ms = set.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000);
--    std::time::Duration::from_millis(ms).min(kiseki_log::member_watch::READ_CONFIRMATION_MAX / 2)
+-    std::time::Duration::from_millis(ms.min(MIN_READ_STALENESS_MS / 2))
 +    std::time::Duration::from_millis(ms)
  }
  
- /// Add to the payload of an object's Create what is not in it yet.
+ /// What a read has once it met the object read floor (I-CS2).

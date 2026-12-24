@@ -947,7 +947,7 @@ private theorem eff_staleness_proof :
     have hVE : ValidEntryArgs Captured.body_5 (u64BoolArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
     let outNat : Nat :=
-      if hasH then (if decide (2000 ≤ b0.toNat) then b0.toNat else 2000) else b0.toNat
+      if hasH then (if decide (2000 ≤ b0.toNat) then 2000 else b0.toNat) else b0.toNat
     let sOut : ScalarVal := ⟨.i64, false, BitVec.ofNat 128 outNat⟩
     have hOfToNat0 : BitVec.ofNat 128 b0.toNat = b0 :=
       bitVec_eq_of_toNat_eq (Nat.mod_eq_of_lt b0.isLt)
@@ -960,8 +960,8 @@ private theorem eff_staleness_proof :
       | true =>
         rw [ite_prop_true (rfl : true = true)]
         cases decide (2000 ≤ b0.toNat) with
-        | true => rw [ite_prop_true (rfl : true = true)]; exact hM0
-        | false => rw [ite_prop_false (by decide : ¬ (false = true))]; decide
+        | true => rw [ite_prop_true (rfl : true = true)]; decide
+        | false => rw [ite_prop_false (by decide : ¬ (false = true))]; exact hM0
     have hOutToNat : sOut.bits.toNat = outNat :=
       Nat.mod_eq_of_lt (Nat.lt_trans hOutLtM (by decide))
     have hOutWf : sOut.wf = true := by
@@ -972,34 +972,26 @@ private theorem eff_staleness_proof :
     have hHolds : SymTreeHolds (entryProgForBody Captured.program 5) env
         (fun v => v = .scalar sOut) treeEffStaleness := by
       dsimp only [treeEffStaleness, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      have hL0 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i64 := by decide
       have hL2000 : (BitVec.ofNat 128 2000).toNat < intWidthModulus .i64 := by decide
-      have hBv0 : (BitVec.ofNat 128 0).toNat = 0 := rfl
       have hBv2000 : (BitVec.ofNat 128 2000).toNat = 2000 := rfl
-      have hTr0_64 : truncateBitsComp .i64 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := rfl
       have hTr2000 : truncateBitsComp .i64 (BitVec.ofNat 128 2000) = BitVec.ofNat 128 2000 := rfl
-      refine ⟨fun hFH => ?_, fun hTH => ?_⟩
+      have hGe2 := symBool_cmp_ge_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL2000) hM0 hL2000
+      refine ⟨fun hFH => ?_, fun hTH => ⟨fun hFGe2 => ?_, fun hTGe2 => ?_⟩⟩
       · rw [e1] at hFH
-        refine ⟨fun hFGe0 => ?_, fun hTGe0 => ?_⟩
-        · have hGe0 := symBool_cmp_ge_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL0) hM0 hL0
-          rw [hTr0_64, hGe0, hBv0] at hFGe0
-          exact False.elim ((of_decide_eq_false hFGe0) (Nat.zero_le _))
-        · refine ⟨rfl, ?_⟩
-          dsimp only [SymVal.eval, sOut, outNat]
-          rw [hEv0, hFH, ite_prop_false (by decide : ¬ (false = true)), hOfToNat0]
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, sOut, outNat]
+        rw [hEv0, hFH, ite_prop_false (by decide : ¬ (false = true)), hOfToNat0]
       · rw [e1] at hTH
-        refine ⟨fun hFGe2 => ?_, fun hTGe2 => ?_⟩
-        · have hGe2 := symBool_cmp_ge_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL2000) hM0 hL2000
-          rw [hTr2000, hGe2, hBv2000] at hFGe2
-          have hn2 : ¬ (decide (2000 ≤ b0.toNat) = true) := by rw [hFGe2]; decide
-          refine ⟨rfl, ?_⟩
-          dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
-          rw [ite_prop_true hTH, ite_prop_false hn2]; rfl
-        · have hGe2 := symBool_cmp_ge_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL2000) hM0 hL2000
-          rw [hTr2000, hGe2, hBv2000] at hTGe2
-          refine ⟨rfl, ?_⟩
-          dsimp only [SymVal.eval, sOut, outNat]
-          rw [hEv0, ite_prop_true hTH, ite_prop_true hTGe2, hOfToNat0]
+        rw [hTr2000, hGe2, hBv2000] at hFGe2
+        have hn2 : ¬ (decide (2000 ≤ b0.toNat) = true) := by rw [hFGe2]; decide
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, sOut, outNat]
+        rw [hEv0, ite_prop_true hTH, ite_prop_false hn2, hOfToNat0]
+      · rw [e1] at hTH
+        rw [hTr2000, hGe2, hBv2000] at hTGe2
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, SymScalar.eval, sOut, outNat]
+        rw [ite_prop_true hTH, ite_prop_true hTGe2]; rfl
     have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 5)
       (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeEffStaleness) rfl hHolds
     dsimp only at hRes
@@ -1013,25 +1005,24 @@ private theorem eff_staleness_proof :
         exact ⟨Nat.le_refl _, fun h => (by cases h), fun _ => rfl⟩
       | true =>
         rw [ite_prop_true (rfl : true = true)]
-        have hMaxDef : Nat.max b0.toNat 2000 = if b0.toNat ≤ 2000 then 2000 else b0.toNat := rfl
+        have hMinDef : Nat.min b0.toNat 2000 = if b0.toNat ≤ 2000 then b0.toNat else 2000 := rfl
         cases hGe : decide (2000 ≤ b0.toNat) with
         | true =>
           rw [ite_prop_true (rfl : true = true)]
           have hp := of_decide_eq_true hGe
-          refine ⟨Nat.le_refl _, fun _ => ⟨hp, ?_⟩, fun h => (by cases h)⟩
-          rw [hMaxDef]
+          refine ⟨hp, fun _ => ⟨Nat.le_refl _, ?_⟩, fun h => (by cases h)⟩
+          rw [hMinDef]
           cases Decidable.em (b0.toNat ≤ 2000) with
           | inl hLe =>
             rw [ite_prop_true hLe]
-            exact Nat.le_antisymm hLe hp
+            exact Nat.le_antisymm hp hLe
           | inr hNLe =>
             rw [ite_prop_false hNLe]
         | false =>
           rw [ite_prop_false (by decide : ¬ (false = true))]
-          have hn := of_decide_eq_false hGe
-          have hLt : b0.toNat < 2000 := Nat.lt_of_not_le hn
-          refine ⟨Nat.le_of_lt hLt, fun _ => ⟨Nat.le_refl _, ?_⟩, fun h => (by cases h)⟩
-          rw [hMaxDef, ite_prop_true (Nat.le_of_lt hLt)]
+          have hle := Nat.le_of_lt (Nat.lt_of_not_le (of_decide_eq_false hGe))
+          refine ⟨Nat.le_refl _, fun _ => ⟨hle, ?_⟩, fun h => (by cases h)⟩
+          rw [hMinDef, ite_prop_true hle]
     exact ⟨hRes.1, hRes.2.2.1, sOut, rfl, rfl, hOutWf, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
   refine ⟨?_, ⟨5, Captured.body_5, rfl, by decide, hCore⟩⟩
   intro args hV

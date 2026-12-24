@@ -97,6 +97,7 @@ pub(crate) fn describe(
             tenant,
             shards,
             via,
+            tags,
         } => (
             AuditEventType::AdminAction,
             Some(*tenant),
@@ -107,6 +108,8 @@ pub(crate) fn describe(
                 *shards,
                 " shards, via ",
                 *via,
+                ", ",
+                Named(tags),
                 "): ",
                 outcome
             ],
@@ -378,6 +381,7 @@ mod topology_audit_tests {
             tenant: OrgId(uuid::Uuid::from_u128(1)),
             shards: 1,
             via: "test",
+            tags: String::new(),
         }
     }
 
@@ -523,13 +527,14 @@ mod tests {
             tenant,
             shards: 3,
             via: "admin topology route",
+            tags: "compliance tags [Hipaa]".into(),
         };
         let (ty, t, d) = describe(&action, &AuditPhase::Requested);
         assert_eq!(ty, AuditEventType::AdminAction);
         assert_eq!(t, Some(tenant));
         assert_eq!(
             d,
-            "CreateNamespace ns-1 (3 shards, via admin topology route): requested"
+            "CreateNamespace ns-1 (3 shards, via admin topology route, compliance tags [Hipaa]): requested"
         );
     }
 

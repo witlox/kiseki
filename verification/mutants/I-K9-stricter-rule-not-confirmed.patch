@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 87af727e..92d26563 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2503,7 +2503,7 @@ impl InMemoryGateway {
+         // Asked again: the confirmation may have brought a stricter rule, and
+         // a namespace unknown until now has its own.
+         let bound = read_bound_ms(Self::staleness_terms(control.as_ref(), Some(&ns)).await);
+-        if let Some(control) = control.as_ref().filter(|_| bound < asked_for) {
++        if let Some(control) = control.as_ref().filter(|_| false && bound < asked_for) {
+             self.confirm_control(control.as_ref(), bound, answer_by, deadline)
+                 .await?;
+         }

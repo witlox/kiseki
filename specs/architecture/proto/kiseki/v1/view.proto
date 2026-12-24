@@ -27,7 +27,7 @@ message ConsistencyModel {
   oneof model {
     // Read-your-writes; stream processor tracks log tip (I-V3).
     ReadYourWrites   read_your_writes   = 1;
-    // Bounded staleness; effective = max(this, compliance floor) (I-K9).
+    // Bounded staleness; effective = min(this, compliance floor) (I-K9).
     BoundedStaleness bounded_staleness  = 2;
     // No bound; used for analytics views.
     Eventual         eventual           = 3;

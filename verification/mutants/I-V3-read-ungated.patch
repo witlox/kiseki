@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..2189d01f 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2424,7 +2424,7 @@
-         // I-V3: a POSIX read first waits for the shard leader's barrier.
-         // I-CS2: an object read first meets its staleness bound.
-         let confirmed = match req.surface {
--            crate::ops::ReadSurface::Posix => self.await_posix_read_floor(req.namespace_id).await?,
-+            crate::ops::ReadSurface::Posix => true, // MUTANT: POSIX reads skip the floor
-             crate::ops::ReadSurface::Object => {
-                 self.await_object_read_floor(req.namespace_id).await?
+@@ -3432,7 +3432,7 @@ impl GatewayOps for InMemoryGateway {
+         };
+         let floor = match req.surface {
+             crate::ops::ReadSurface::Posix => {
+-                one_budget(self.await_posix_read_floor(req.namespace_id).await?)
++                one_budget(true) // MUTANT: POSIX reads skip the floor
              }
+             crate::ops::ReadSurface::Object => {
+                 // I-K9: the keys first, as in `named_floor`. What the read

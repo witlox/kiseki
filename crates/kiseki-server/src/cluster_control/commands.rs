@@ -190,6 +190,22 @@ pub enum ControlCommand {
         /// The control-plane leader's wall clock; the window runs from it.
         at_ms: u64,
     },
+    /// I-K9: the compliance tags an organisation was created with. They bind
+    /// every namespace of the tenant. Tags are added, never taken away.
+    RecordTenantTags {
+        /// The organisation.
+        tenant_id: OrgId,
+        /// Its tags.
+        tags: Vec<kiseki_composition::namespace::ComplianceTag>,
+    },
+    /// I-CS2: how old an object read of a namespace may be, before what its
+    /// compliance tags allow (I-K9). `None` returns it to the default.
+    SetReadStaleness {
+        /// The namespace.
+        namespace_id: String,
+        /// The preference, in milliseconds.
+        max_age_ms: Option<u64>,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -334,6 +350,18 @@ impl std::fmt::Display for ControlCommand {
                 ..
             } => write!(f, "AnswerAccessRequest(id={request_id}, approve={approve})"),
             Self::SetClusterProfile { profile } => write!(f, "SetClusterProfile({profile})"),
+            Self::RecordTenantTags { tenant_id, tags } => {
+                write!(
+                    f,
+                    "RecordTenantTags(org={}, tags={})",
+                    tenant_id.0,
+                    tags.len()
+                )
+            }
+            Self::SetReadStaleness {
+                namespace_id,
+                max_age_ms,
+            } => write!(f, "SetReadStaleness(ns={namespace_id}, ms={max_age_ms:?})"),
             Self::SetNodeDraining { node_id, draining } => {
                 write!(
                     f,

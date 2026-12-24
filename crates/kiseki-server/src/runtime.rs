@@ -831,6 +831,14 @@ impl kiseki_gateway::mem_gateway::ControlReadIndex for ControlReadIndexAdapter {
     fn applied_index(&self) -> u64 {
         self.0.applied_index()
     }
+
+    async fn staleness_terms(
+        &self,
+        namespace: kiseki_common::ids::NamespaceId,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> kiseki_gateway::mem_gateway::StalenessTerms {
+        self.0.state().staleness_terms(namespace, tenant).await
+    }
 }
 
 /// Recursive directory size in bytes. Tolerates I/O errors (returns
@@ -4076,7 +4084,9 @@ pub async fn run_main(
     // and every node's reclaim fence honours them; without one,
     // `SetRetentionHold` refuses.
     if let Some(registry) = control_registry.as_ref() {
-        control_grpc = control_grpc.with_hold_registry(Arc::clone(registry) as _);
+        control_grpc = control_grpc
+            .with_hold_registry(Arc::clone(registry) as _)
+            .with_tenant_tags(Arc::clone(registry) as _);
     }
     control_grpc = control_grpc.with_access_requests(access_requests);
     // I-A7: policy changes (retention holds) are committed to the

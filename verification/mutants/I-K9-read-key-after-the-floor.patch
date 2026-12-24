@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..83469185 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3437,7 +3437,6 @@ impl GatewayOps for InMemoryGateway {
+             crate::ops::ReadSurface::Object => {
+                 // I-K9: the keys first, as in `named_floor`. What the read
+                 // opens below finds them in the cache.
+-                self.name_key(req.tenant_id, req.namespace_id).await?;
+                 self.await_object_read_floor(req.namespace_id).await?
+             }
+             // The caller met `posix_read_floor`, which refuses a namespace

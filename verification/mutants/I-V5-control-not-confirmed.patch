@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 569e563b..0a9613d4 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2402,7 +2402,8 @@
-                     "I-V5: the control plane was not confirmed within the read budget".into(),
-                 )
-             })?;
+@@ -2627,7 +2627,8 @@ impl InMemoryGateway {
+         let confirm = &self.control_confirm;
+         let ticket = confirm.asked.fetch_add(1, SeqCst) + 1;
+         let _one_refresh = refresh_turn(confirm, deadline).await?;
 -        if confirm.served.load(SeqCst) >= ticket {
 +        // MUTANT: a recent answer is taken for now.
 +        if Self::confirmation_fresh(confirm, 5000, 0) {

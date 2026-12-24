@@ -126,7 +126,7 @@ def readW (g : GState) (c : ClientId) : Nat :=
 /-- A native read: object surface, presenting the reader's own fsync lsn. -/
 def readOf (g : GState) (c : ClientId) (k : Key) (op : Nat) : Read :=
   { op := op, key := k, client := c, surface := .object,
-    presented := some (g.ws c).fsyncedLsn, pref := 0, compFloor := 0, bound := 0,
+    presented := some (g.ws c).fsyncedLsn, pref := 0, compFloor := none, bound := 0,
     answer := .ok (readW g c) (fold State.empty (g.log.take (readW g c)) k) }
 
 def glabel (g : GState) : GOp → Label
