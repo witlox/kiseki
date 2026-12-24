@@ -1,12 +1,18 @@
 diff --git a/crates/kiseki-log/src/intent.rs b/crates/kiseki-log/src/intent.rs
+index 2ce0d115..7db6fde0 100644
 --- a/crates/kiseki-log/src/intent.rs
 +++ b/crates/kiseki-log/src/intent.rs
-@@ -200,7 +200,7 @@
+@@ -271,7 +271,12 @@ pub trait IntentStore: Send + Sync {
      /// # Errors
      /// [`IntentError::NotSealable`] by default; backing-store faults.
-     fn seal_and_pending(&self) -> BoxFuture<'_, Result<Vec<WriteIntent>, IntentError>> {
+     fn seal_and_view(&self) -> BoxFuture<'_, Result<VoterView, IntentError>> {
 -        Box::pin(std::future::ready(Err(IntentError::NotSealable)))
-+        Box::pin(std::future::ready(self.pending())) // MUTANT: unsealable store reports sealed
++        let sealed = |pending| VoterView {
++            pending,
++            sealed: true,
++            ..VoterView::default()
++        };
++        Box::pin(std::future::ready(self.pending().map(sealed)))
      }
  
-     /// Pending (un-incorporated) intents, ascending by perspective seq — the
+     /// This voter's view (ADR-047 R3-2). With a `promise`, first promise

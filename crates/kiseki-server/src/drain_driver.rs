@@ -32,6 +32,13 @@ use kiseki_log::raft_shard_store::RaftShardStore;
 
 /// Voters a shard keeps through a drain (ADR-026, `I-N3`).
 pub(crate) const DRAIN_RF: usize = kiseki_control::shard_topology::SHARD_REPLICATION_FACTOR;
+const _: () = assert!(DRAIN_RF >= kiseki_log::raft_shard_store::DRAINED_VOTERS);
+
+/// How many healthy voters a drain leaves a shard: with fewer than its
+/// `min_acks` it could take no writes (ADR-047 R3-2).
+fn voters_to_keep(min_acks: usize) -> usize {
+    DRAIN_RF.max(min_acks)
+}
 
 /// How often each node re-plans the shards it leads.
 const DRAIN_TICK: Duration = Duration::from_millis(500);
@@ -128,6 +135,16 @@ pub(crate) fn plan_keeping_base(
     }
 }
 
+/// `step`, but no removal while the shard's `min_acks` is not known: too few
+/// voters could be left. A promotion goes on, as the shard may be waiting for
+/// one more voter to settle that number.
+fn hold_removal(step: DrainStep, min_acks: Option<usize>) -> DrainStep {
+    match step {
+        DrainStep::Remove(_) if min_acks.is_none() => DrainStep::Idle,
+        step => step,
+    }
+}
+
 /// Run the driver on `store`'s runtime until the process exits.
 pub(crate) fn spawn(store: Arc<RaftShardStore>) {
     let handle = store.raft_runtime_handle();
@@ -142,14 +159,16 @@ pub(crate) fn spawn(store: Arc<RaftShardStore>) {
                 let Some(view) = store.membership_view(shard) else {
                     continue;
                 };
-                let mut step = plan(&view, &draining, DRAIN_RF);
+                let min_acks = store.shard_min_acks(shard);
+                let keep = voters_to_keep(min_acks.unwrap_or(0));
+                let mut step = hold_removal(plan(&view, &draining, keep), min_acks);
                 if matches!(step, DrainStep::Promote(_) | DrainStep::Remove(_)) {
                     let members: Vec<u64> = view.voters.union(&view.learners).copied().collect();
                     let Ok(holders) = store.base_holders(shard, &members).await else {
                         continue;
                     };
                     let wanted = step;
-                    step = plan_keeping_base(&view, &draining, DRAIN_RF, &holders);
+                    step = plan_keeping_base(&view, &draining, keep, &holders);
                     if step == DrainStep::Idle {
                         tracing::warn!(shard_id = %shard.0, ?wanted, ?holders,
                             "drain step waits: too few members would hold the shard's base");
@@ -698,6 +717,20 @@ mod tests {
         // No caught-up learner: wait, never drop below RF.
         let v = view(1, &[1, 2, 3], &[4], &[(4, 3)]);
         assert_eq!(plan(&v, &d, 3), DrainStep::Idle);
+    }
+
+    /// ADR-047 R3-2: a shard keeps as many voters as its writes need.
+    #[test]
+    fn a_drain_leaves_the_voters_that_a_write_needs() {
+        assert_eq!([0, 2, 4].map(voters_to_keep), [3, 3, 4]);
+        let v = view(1, &[1, 2, 3, 4], &[], &[]);
+        let step = |min_acks| plan(&v, &set(&[4]), voters_to_keep(min_acks));
+        assert_eq!(step(2), DrainStep::Remove(4));
+        assert_eq!(step(4), DrainStep::Idle);
+        assert_eq!(hold_removal(step(2), Some(2)), DrainStep::Remove(4));
+        assert_eq!(hold_removal(step(2), None), DrainStep::Idle);
+        let promote = DrainStep::Promote(5);
+        assert_eq!(hold_removal(promote, None), promote);
     }
 
     /// I-N2: a draining leader transfers leadership first.

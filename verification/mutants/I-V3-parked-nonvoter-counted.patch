@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index eaef1b77..8e6beb93 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2092,7 +2092,7 @@
-     voters: &[u64],
- ) {
+@@ -2392,7 +2392,7 @@ struct ReadRecovery {
+ /// the threshold would let a round miss an intent acked on the voters.
+ fn add_sealed_views(views: &mut Views, sealed: &Views, voters: &BTreeSet<u64>) {
      for (node, view) in sealed {
--        if voters.contains(&node.0) && !peers.iter().any(|(n, _)| n == node) {
-+        if !voters.is_empty() && !peers.iter().any(|(n, _)| n == node) {
-             peers.push((*node, view.clone()));
+-        if voters.contains(&node.0) {
++        if !voters.is_empty() {
+             views.entry(*node).or_insert_with(|| view.clone());
          }
      }

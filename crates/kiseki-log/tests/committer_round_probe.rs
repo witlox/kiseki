@@ -336,7 +336,7 @@ fn measure_drain_path_before_vs_after() {
         let store = preload(base_ms, BACKLOG);
         base_ms += BACKLOG as u64;
         let sink = RaftLogIncorporationSink::new(ArcAppender(Arc::clone(&leader)), handle.clone());
-        let mut committer = ShardCommitter::new(store as Arc<dyn IntentStore>, sink, 3, 2);
+        let mut committer = ShardCommitter::new(store as Arc<dyn IntentStore>, sink);
         let h = handle.clone();
         let t0 = Instant::now();
         std::thread::spawn(move || {

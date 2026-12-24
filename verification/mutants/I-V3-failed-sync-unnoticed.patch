@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent_seal.rs b/crates/kiseki-log/src/intent_seal.rs
+index 1e719a6b..0877e733 100644
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -232,7 +232,7 @@ impl IntentStore for SealableIntentStore {
+     fn flush(&self) -> Result<(), IntentError> {
+         // After a failed sync the system may drop what it could not write.
+         self.inner.flush().inspect_err(|_| {
+-            if let Err(e) = self.voter().lose() {
++            if let Err(e) = self.voter().restored(0) {
+                 tracing::error!(error = %e, "intent voter record not stored; acknowledging nothing");
+             }
+         })

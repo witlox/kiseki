@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index f05be71d..8f5ce2ce 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -72,7 +72,7 @@ pub(crate) fn next_floor(
+     let of_voters = clocks.iter().filter(|(node, _)| voters.contains(&node.0));
+     let mut times: Vec<u64> = of_voters.map(|(_, ms)| *ms).collect();
+     times.sort_unstable_by(|a, b| b.cmp(a));
+-    let reached = times.get(voters.len() / 2)?;
++    let reached = times.first()?;
+     let next = PerspectiveSeq(HybridLogicalClock {
+         physical_ms: reached.checked_sub(LAG_MS)?,
+         logical: u32::MAX,

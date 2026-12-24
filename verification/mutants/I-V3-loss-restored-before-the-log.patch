@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index f05be71d..6d2fcdcb 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -149,7 +149,7 @@ impl Settling {
+             return Vec::new();
+         }
+         self.all.retain(|s| !settled.covers(*s));
+-        if self.all.is_empty() {
++        if self.all.len() < usize::MAX {
+             std::mem::take(&mut self.losses)
+         } else {
+             Vec::new()

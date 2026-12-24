@@ -16,41 +16,79 @@
 //!   directory, so a restart does not reopen the store for acks.
 //! - **The seal is ordered after every in-flight ack**: an ack holds the
 //!   read side of `gate` from the seal check until it is durable, and
-//!   [`SealableIntentStore::seal_and_pending`] takes the write side before
+//!   [`IntentStore::seal_and_view`] takes the write side before
 //!   it reads the pending set. Every ack therefore either lands before the
 //!   seal and is in the returned set, or is refused.
 //! - **Recovery restores** (the synchronous [`IntentStore::put`] and
 //!   [`IntentStore::put_batch`]) are not acks and are not refused.
+//!
+//! The store is also where a voter's durable record ([`crate::voter`]) meets
+//! its acks: its promise is raised under the same write side, so an ack comes
+//! before the view that answers a round, or is refused (ADR-047 R3-2).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, PutOutcome, WriteIntent};
+use crate::voter::{wall_ms, Opening, Voter, VoterView};
 use futures::future::BoxFuture;
+use kiseki_common::locks::LockOrDie;
+
+/// How long a clean stop waits for the acks being given.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// An [`IntentStore`] that can be sealed against new acks (see the module
 /// docs).
 pub struct SealableIntentStore {
     inner: Arc<dyn IntentStore>,
     sealed: AtomicBool,
+    stopped: AtomicBool,
     gate: tokio::sync::RwLock<()>,
     marker: Option<PathBuf>,
+    voter: Mutex<Voter>,
+    /// The time the settled floors of the node's shards have reached. It
+    /// counts as the node's clock where the wall clock is behind it, or a
+    /// correction of the clocks backwards would stop the acks.
+    settled_ms: Arc<AtomicU64>,
 }
 
 impl SealableIntentStore {
-    /// Wrap `inner`. `marker` is the durable seal file; a store whose
-    /// marker exists opens sealed. `None` keeps the seal in memory only
-    /// (volatile stores, whose intents do not survive a restart anyway).
+    /// Wrap a store that does not outlive the process.
     #[must_use]
-    pub fn new(inner: Arc<dyn IntentStore>, marker: Option<PathBuf>) -> Self {
-        let sealed = marker.as_ref().is_some_and(|m| m.exists());
+    pub fn volatile(inner: Arc<dyn IntentStore>) -> Self {
         Self {
             inner,
-            sealed: AtomicBool::new(sealed),
+            sealed: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             gate: tokio::sync::RwLock::new(()),
-            marker,
+            marker: None,
+            voter: Mutex::default(),
+            settled_ms: Arc::default(),
         }
+    }
+
+    /// Wrap the durable `inner`, whose files are at `path`. The seal is the
+    /// file `path.sealed` beside them, and a store that has one opens sealed.
+    /// The voter's record is `path.voter`.
+    ///
+    /// # Errors
+    /// The record cannot be read or stored. The voter must not serve then.
+    pub fn open(
+        inner: Arc<dyn IntentStore>,
+        path: &std::path::Path,
+        opening: Opening,
+        settled_ms: Arc<AtomicU64>,
+    ) -> std::io::Result<Self> {
+        let marker = path.with_extension("sealed");
+        Ok(Self {
+            sealed: AtomicBool::new(marker.exists()),
+            marker: Some(marker),
+            voter: Mutex::new(Voter::open(path.with_extension("voter"), opening)?),
+            settled_ms,
+            ..Self::volatile(inner)
+        })
     }
 
     /// Whether the store refuses new acks.
@@ -59,17 +97,13 @@ impl SealableIntentStore {
         self.sealed.load(Ordering::Acquire)
     }
 
+    fn voter(&self) -> MutexGuard<'_, Voter> {
+        self.voter.lock().lock_or_die("intent_seal.voter")
+    }
+
     fn persist_marker(&self) -> Result<(), IntentError> {
-        let Some(marker) = &self.marker else {
-            return Ok(());
-        };
-        let io = |e: std::io::Error| IntentError::Fjall(format!("intent seal marker: {e}"));
-        let f = std::fs::File::create(marker).map_err(io)?;
-        f.sync_all().map_err(io)?;
-        if let Some(dir) = marker.parent() {
-            std::fs::File::open(dir)
-                .and_then(|d| d.sync_all())
-                .map_err(io)?;
+        if let Some(marker) = &self.marker {
+            kiseki_common::durable_file::replace(marker, &[])?;
         }
         Ok(())
     }
@@ -90,26 +124,89 @@ impl IntentStore for SealableIntentStore {
     ) -> BoxFuture<'_, Result<Vec<PutOutcome>, IntentError>> {
         Box::pin(async move {
             let _ack = self.gate.read().await;
-            if self.is_sealed() {
+            if self.is_sealed() || self.stopped.load(Ordering::Acquire) {
                 return Err(IntentError::Sealed);
             }
-            self.inner.submit_batch(intents).await
+            let now = wall_ms().max(self.settled_ms.load(Ordering::Acquire));
+            let accepted: Vec<bool> = {
+                let voter = self.voter();
+                let accepts = |i: &WriteIntent| voter.accepts(i.perspective_seq, now);
+                intents.iter().map(accepts).collect()
+            };
+            let mut keep = accepted.iter().copied();
+            let mut intents = intents;
+            intents.retain(|_| keep.next().unwrap_or(false));
+            let mut stored = self.inner.submit_batch(intents).await?.into_iter();
+            let answer = |accepted| {
+                let outcome = if accepted { stored.next() } else { None };
+                outcome.unwrap_or(PutOutcome::Refused)
+            };
+            Ok(accepted.into_iter().map(answer).collect())
         })
     }
 
-    fn seal_and_pending(&self) -> BoxFuture<'_, Result<Vec<WriteIntent>, IntentError>> {
+    fn seal_and_view(&self) -> BoxFuture<'_, Result<VoterView, IntentError>> {
         Box::pin(async move {
             let _seal = self.gate.write().await;
             if !self.is_sealed() {
                 self.persist_marker()?;
                 self.sealed.store(true, Ordering::Release);
             }
-            self.inner.pending()
+            let pending = self.inner.pending()?;
+            Ok(self.voter().view(pending, true))
         })
+    }
+
+    fn view(
+        &self,
+        promise: Option<PerspectiveSeq>,
+    ) -> BoxFuture<'_, Result<VoterView, IntentError>> {
+        Box::pin(async move {
+            if let Some(floor) = promise {
+                let _acks = self.gate.write().await;
+                self.voter().promise(floor)?;
+            }
+            // Acks given since are in it too, which does no harm.
+            let pending = self.inner.pending()?;
+            Ok(self.voter().view(pending, self.is_sealed()))
+        })
+    }
+
+    fn settled(&self, floor: Option<PerspectiveSeq>) {
+        self.voter().settled(floor);
+    }
+
+    fn loss(&self) -> Option<u64> {
+        self.voter().loss()
+    }
+
+    fn restored(&self, loss: u64) -> Result<(), IntentError> {
+        Ok(self.voter().restored(loss)?)
+    }
+
+    fn stop(&self) -> Result<(), IntentError> {
+        self.stopped.store(true, Ordering::Release);
+        let began = Instant::now();
+        // An ack that is being given holds the read side.
+        let _acks = loop {
+            match self.gate.try_write() {
+                Ok(acks) => break acks,
+                Err(_) if began.elapsed() < STOP_WAIT => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return Err(IntentError::Sealed),
+            }
+        };
+        self.flush()?;
+        Ok(self.voter().stopped()?)
     }
 
     fn pending(&self) -> Result<Vec<WriteIntent>, IntentError> {
         self.inner.pending()
+    }
+
+    fn pending_seqs(&self) -> Result<Vec<PerspectiveSeq>, IntentError> {
+        self.inner.pending_seqs()
     }
 
     fn next_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError> {
@@ -133,7 +230,12 @@ impl IntentStore for SealableIntentStore {
     }
 
     fn flush(&self) -> Result<(), IntentError> {
-        self.inner.flush()
+        // After a failed sync the system may drop what it could not write.
+        self.inner.flush().inspect_err(|_| {
+            if let Err(e) = self.voter().lose() {
+                tracing::error!(error = %e, "intent voter record not stored; acknowledging nothing");
+            }
+        })
     }
 
     fn pending_len(&self) -> Result<usize, IntentError> {
@@ -151,20 +253,133 @@ mod tests {
         crate::intent::test_intent(ms)
     }
 
+    fn open(dir: &tempfile::TempDir, inner: &Arc<dyn IntentStore>) -> SealableIntentStore {
+        let opening = Opening {
+            boot: [1; 16],
+            new_log: true,
+            synced_puts: false,
+        };
+        let path = dir.path().join("intents");
+        SealableIntentStore::open(Arc::clone(inner), &path, opening, Arc::default()).unwrap()
+    }
+
+    /// I-L16: once a voter has answered a round, it acknowledges nothing the
+    /// round has settled, also not what it holds. The others sent with it are
+    /// acknowledged, and a restore is not refused.
+    #[tokio::test]
+    async fn a_promise_refuses_late_intents_and_only_those() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let store = open(&dir, &inner);
+        store.submit_batch(vec![intent(3)]).await.unwrap();
+        let view = store.view(Some(intent(5).perspective_seq)).await.unwrap();
+        assert_eq!(view.pending.len(), 1);
+        assert_eq!(view.promise, Some(intent(5).perspective_seq));
+
+        let sent = [3, 6, 4, 5, 7].map(intent).to_vec();
+        let kept = store.submit_batch(sent).await.unwrap();
+        let kept: Vec<bool> = kept.iter().map(|o| o.is_held()).collect();
+        assert_eq!(kept, [false, true, false, false, true]);
+        store.put(intent(4)).unwrap();
+        assert_eq!(inner.pending_len().unwrap(), 4);
+
+        // The floor that was applied here binds without a promise.
+        store.settled(Some(intent(7).perspective_seq));
+        let kept = store.submit_batch([7, 8].map(intent).to_vec()).await;
+        let kept: Vec<bool> = kept.unwrap().iter().map(|o| o.is_held()).collect();
+        assert_eq!(kept, [false, true]);
+
+        // The time the floors have reached counts where it is ahead.
+        let far = intent(wall_ms() + 60_000);
+        let refused = store.submit_batch(vec![far.clone()]).await.unwrap();
+        assert!(!refused[0].is_held());
+        store
+            .settled_ms
+            .store(wall_ms() + 50_000, Ordering::Release);
+        let kept = store.submit_batch(vec![far]).await.unwrap();
+        assert!(kept[0].is_held());
+    }
+
+    /// A store that cannot sync.
+    struct Unsyncable(InMemIntentStore);
+
+    impl IntentStore for Unsyncable {
+        fn put(&self, intent: WriteIntent) -> Result<PutOutcome, IntentError> {
+            self.0.put(intent)
+        }
+        fn pending(&self) -> Result<Vec<WriteIntent>, IntentError> {
+            self.0.pending()
+        }
+        fn next_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError> {
+            self.0.next_pending_seq()
+        }
+        fn prune(&self, up_to: PerspectiveSeq) -> Result<(), IntentError> {
+            self.0.prune(up_to)
+        }
+        fn remove_seq(&self, seq: PerspectiveSeq) -> Result<(), IntentError> {
+            self.0.remove_seq(seq)
+        }
+        fn flush(&self) -> Result<(), IntentError> {
+            Err(IntentError::Sealed)
+        }
+        fn pending_len(&self) -> Result<usize, IntentError> {
+            self.0.pending_len()
+        }
+    }
+
+    /// A stopped store acknowledges nothing, so it can say that nothing it
+    /// answered is unsynced, and a reboot after it is no loss.
+    #[tokio::test]
+    async fn a_reboot_after_a_clean_stop_loses_nothing() {
+        let reboot = |inner: Arc<dyn IntentStore>, stops: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(&dir, &inner);
+            if stops {
+                let _ = store.stop();
+                store.submit_batch(vec![intent(1)]).await.unwrap_err();
+            }
+            let opening = Opening {
+                boot: [2; 16],
+                new_log: false,
+                synced_puts: false,
+            };
+            let path = dir.path().join("intents");
+            let store = SealableIntentStore::open(inner, &path, opening, Arc::default());
+            store.unwrap().loss()
+        };
+        let good = || Arc::new(InMemIntentStore::new());
+        assert_eq!(reboot(good(), true).await, None);
+        assert_eq!(reboot(good(), false).await, Some(1));
+        let bad = Arc::new(Unsyncable(InMemIntentStore::new()));
+        assert_eq!(reboot(bad, true).await, Some(2), "the sync and the boot");
+    }
+
+    /// I-V3: what the store could not sync may be gone.
+    #[test]
+    fn a_failed_sync_is_a_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn IntentStore> = Arc::new(Unsyncable(InMemIntentStore::new()));
+        let store = open(&dir, &inner);
+        assert_eq!(store.loss(), None);
+        store.flush().unwrap_err();
+        assert_eq!(store.loss(), Some(1));
+        store.restored(1).unwrap();
+        assert_eq!(store.loss(), None);
+    }
+
     /// I-V3 (F2): a sealed store acks nothing new, keeps what it held, and
     /// the seal survives a reopen.
     #[tokio::test]
     async fn a_sealed_store_refuses_acks_and_stays_sealed_across_a_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("intents.sealed");
         let inner: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let store = SealableIntentStore::new(Arc::clone(&inner), Some(marker.clone()));
+        let store = open(&dir, &inner);
 
         store
             .submit_batch(vec![intent(1)])
             .await
             .expect("open store acks");
-        let pending = store.seal_and_pending().await.expect("seal");
+        let pending = store.seal_and_view().await.expect("seal").pending;
         assert_eq!(
             pending.len(),
             1,
@@ -181,7 +396,7 @@ mod tests {
         // A recovery restore is not an ack.
         store.put(intent(3)).expect("restore into a sealed store");
 
-        let reopened = SealableIntentStore::new(inner, Some(marker));
+        let reopened = open(&dir, &inner);
         assert!(reopened.is_sealed(), "the seal did not survive a reopen");
         assert!(matches!(
             reopened.submit_batch(vec![intent(4)]).await,

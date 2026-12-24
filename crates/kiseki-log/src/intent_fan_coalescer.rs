@@ -78,13 +78,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use kiseki_common::ids::{NodeId, ShardId};
 use kiseki_common::locks::LockOrDie;
 use tokio::sync::{oneshot, Notify};
 
 use crate::error::LogError;
-use crate::intent::{IntentStore, WriteIntent};
+use crate::intent::{IntentStore, PerspectiveSeq, WriteIntent};
 use crate::intent_metrics;
 use crate::intent_sync::{WireIntent, INTENT_PUT_TAG};
 
@@ -138,34 +139,40 @@ struct CoalescerInner {
     topup_seq: AtomicU64,
 }
 
-/// Per-shard resolver closure: returns the current voter peer set
-/// (`(NodeId, addr)`) excluding the local node, AND the current
-/// leader id (if known). Computed fresh on every flush so a recent
-/// membership change or leadership move is honoured without restart.
-pub type PeerLeaderResolver = Arc<dyn Fn() -> (Vec<(NodeId, String)>, Option<u64>) + Send + Sync>;
+/// What a flush counts by (ADR-047 R3-4). Voters, floor and `min_acks` are of
+/// one applied state: a voter added after a round promised nothing, so a node
+/// that knows it must know the floor of that round too.
+#[derive(Clone, Debug, Default)]
+pub struct Quorum {
+    /// How many voters the shard has.
+    pub voters: usize,
+    /// Whether this node is one. A learner keeps a copy that does not count,
+    /// because recovery asks voters only (D28g).
+    pub local_is_voter: bool,
+    /// The other voters, those whose address is known.
+    pub peers: Vec<(NodeId, String)>,
+    /// The leader, if known. It is asked first.
+    pub leader: Option<u64>,
+    /// The copies an acknowledgement needs. `None`: not known here yet, so
+    /// nothing is acknowledged.
+    pub min_acks: Option<usize>,
+    /// Nothing at or below it is acknowledged.
+    pub floor: Option<PerspectiveSeq>,
+}
 
-/// Whether the local node is currently a voter of the shard (D28g stage 1).
-pub type LocalVoterFn = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Asked on every flush, so that a change of membership or leader counts at
+/// once.
+pub type QuorumResolver = Arc<dyn Fn() -> BoxFuture<'static, Quorum> + Send + Sync>;
 
 /// Configuration for the coalescer — same fields as the W12 version
 /// so wiring sites in `RaftShardStore` don't change.
 pub struct CoalescerConfig {
     /// The shard this coalescer fans for. One coalescer per shard.
     pub shard_id: ShardId,
-    /// Local node id — drives the `leader_is_local` decision per flush.
-    pub local_node: NodeId,
     /// Per-shard durable intent store.
     pub store: Arc<dyn IntentStore>,
-    /// Live resolver for the voter peer set + current leader.
-    pub resolver: PeerLeaderResolver,
-    /// Whether the local node is a voter (D28g stage 1). A learner keeps a
-    /// local copy, but it is not a voter's copy: recovery gathers only from
-    /// voters, so it counts toward neither the quorum nor the voter total.
-    /// `None` means the local node is always a voter.
-    pub local_is_voter: Option<LocalVoterFn>,
-    /// Quorum threshold — `Ok` only when durable copies (local + peer
-    /// acks) reach this.
-    pub min_acks: usize,
+    /// What a flush counts by.
+    pub resolver: QuorumResolver,
     /// Max intents per batch (`KISEKI_INTENT_FAN_BATCH_MAX`).
     pub cap_max: usize,
     /// Max wait from first submission to flush
@@ -292,330 +299,234 @@ async fn run_flush_cycle(inner: Arc<CoalescerInner>) {
     flush_batch(&inner, batch).await;
 }
 
-// One flush is one linear quorum walk (local put → leader-first →
-// targeted top-up → rescue → shortfall); splitting the stages would
-// scatter the ack/return bookkeeping each stage shares.
+/// The intents of a flush that are not acknowledged yet, each with the voters
+/// known to hold it.
+struct Count {
+    shard_id: ShardId,
+    voters: usize,
+    min_acks: usize,
+    copies: Vec<usize>,
+    acks: Vec<Option<oneshot::Sender<Result<(), LogError>>>>,
+}
+
+impl Count {
+    /// A voter answered: `held[i]` says whether it holds intent `i`.
+    /// Acknowledge what has enough copies now (I-CS1, by the verified
+    /// kernel: `min_acks` of them, and a majority of the voters).
+    fn answered(&mut self, held: &[bool]) {
+        let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        if held.len() != self.copies.len() {
+            return;
+        }
+        for (i, held) in held.iter().enumerate() {
+            self.copies[i] += usize::from(*held);
+            let met = crate::shard_kernel::intent_quorum_met(
+                as_u64(self.copies[i]),
+                as_u64(self.min_acks),
+                as_u64(self.voters),
+            );
+            if met {
+                if let Some(ack) = self.acks[i].take() {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.acks.iter().all(Option::is_none)
+    }
+
+    /// What is left is not acknowledged.
+    fn refuse(self, error: impl Fn() -> LogError) {
+        for ack in self.acks.into_iter().flatten() {
+            let _ = ack.send(Err(error()));
+        }
+    }
+}
+
+// One flush is one linear quorum walk: local put, leader first, targeted
+// top-up, rescue, shortfall.
 #[allow(clippy::too_many_lines)]
 async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     let cfg = &inner.cfg;
 
-    // ADR-047 hot-path timer (pif.flush_total) — wall time of the whole
-    // flush: local put + leader-first hop + top-up + ack distribution.
-    // RAII, so every early return (fast path, quorum reached, shortfall)
-    // still observes. Together with pif.enqueue_wait this partitions
-    // pif.total: total ≈ enqueue_wait + flush_total per intent.
+    // ADR-047 hot-path timer (pif.flush_total): wall time of the whole flush.
+    // RAII, so every early return still observes. Together with
+    // pif.enqueue_wait this partitions pif.total.
     kiseki_tracing::hot_timer_guard!(_ht_pif_flush_total = "pif.flush_total");
 
-    // 1. Local durable copy (one fjall batch, one WAL sync).
-    // ADR-047 hot-path timer (pif.local_put) — submit-to-complete on the
-    // submitting node. GH #228: routed through `submit_batch`, so the
-    // fjall commit runs on the store's dedicated commit thread and
-    // group-commits with the inbound `intent_put` handler's batches
-    // (same per-shard store Arc) instead of blocking this tokio worker
-    // for the WAL sync. The span still measures the honest ack-path
-    // cost: the future resolves only after the durable commit.
-    // #226 100k attempt — split the batch into owned intents (moved
-    // into the store, no clone) + ack senders, and encode the wire
-    // form ONCE per flush. The previous shape paid, PER FLUSH: one
-    // full intent clone per op (for submit_batch), one WireIntent
-    // conversion per op, then one wire_batch.clone() + one postcard
-    // body encode PER PEER ATTEMPT (leader + each topup candidate +
-    // every rescue fan). Now: one WireIntent conversion + one
-    // postcard encode per flush, shared read-only across attempts.
-    let (intents, acks): (Vec<WriteIntent>, Vec<_>) =
-        batch.into_iter().map(|r| (r.intent, r.ack)).unzip();
-    // Resolve the shard's voters first: the quorum is the verified
-    // kernel's decision over the configured `min_acks` AND a strict
-    // majority of the voters (I-CS1, Phase 25), so a `min_acks` below a
-    // majority never acks on a minority.
-    let (peers, leader_id) = (cfg.resolver)();
-    let local_voter = cfg.local_is_voter.as_ref().is_none_or(|f| f());
-    let local_acks = usize::from(local_voter);
-    let voters = peers.len() + local_acks;
-    let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-    let quorum_met = |durable: usize| {
-        crate::shard_kernel::intent_quorum_met(
-            as_u64(durable),
-            as_u64(cfg.min_acks),
-            as_u64(voters),
-        )
+    let quorum = (cfg.resolver)().await;
+    let mut intents = Vec::with_capacity(batch.len());
+    let mut acks = Vec::with_capacity(batch.len());
+    for req in batch {
+        let settled = Some(req.intent.perspective_seq) <= quorum.floor;
+        if settled || quorum.min_acks.is_none() {
+            let _ = req.ack.send(Err(LogError::Unavailable));
+        } else {
+            intents.push(req.intent);
+            acks.push(Some(req.ack));
+        }
+    }
+    if intents.is_empty() {
+        return;
+    }
+    let mut count = Count {
+        shard_id: cfg.shard_id,
+        voters: quorum.voters,
+        min_acks: quorum.min_acks.unwrap_or(usize::MAX),
+        copies: vec![0; intents.len()],
+        acks,
     };
-    // The count the kernel accepts, for sizing the fan only; every ack
-    // decision below is `quorum_met`.
-    let required = cfg.min_acks.max(voters / 2 + 1);
-    // The wire form must be built BEFORE the store consumes the
-    // intents — but only a quorum above one copy ever fans.
-    let outer_bytes: Option<Vec<u8>> = if required > local_acks {
+
+    // The wire form is made once per flush, before the store takes the
+    // intents, and only if one copy is not enough.
+    let needs_peers = count.min_acks.max(count.voters / 2 + 1) > 1 || !quorum.local_is_voter;
+    let outer_bytes = if needs_peers {
         let wire_batch: Vec<WireIntent> = intents.iter().map(WireIntent::from).collect();
         match kiseki_raft::tcp_transport::encode_aux_outer_tuple(
             cfg.shard_id,
             INTENT_PUT_TAG,
             &wire_batch,
         ) {
-            Ok(b) => Some(b),
+            Ok(b) => b,
             Err(e) => {
                 tracing::warn!(
                     shard_id = %cfg.shard_id.0,
                     error = %e,
                     "intent fan coalescer: wire encode failed; refusing batch",
                 );
-                for ack in acks {
-                    let _ = ack.send(Err(LogError::Unavailable));
-                }
-                return;
+                return count.refuse(|| LogError::Unavailable);
             }
         }
     } else {
-        None
+        Vec::new()
     };
-    let put_res =
-        kiseki_tracing::hot_span!("pif.local_put", { cfg.store.submit_batch(intents).await });
-    let refused = match put_res {
-        Ok(outcomes) => (!outcomes.iter().all(|o| o.is_held()))
-            .then(|| "the store holds another intent under a key of this batch".to_owned()),
-        Err(e) => Some(e.to_string()),
-    };
-    if let Some(error) = refused {
-        tracing::warn!(
-            shard_id = %cfg.shard_id.0,
-            error,
-            "intent fan coalescer: local put_batch failed; refusing batch",
-        );
-        for ack in acks {
-            let _ = ack.send(Err(LogError::Unavailable));
+
+    // 1. The local copy. ADR-047 hot-path timer (pif.local_put): submit to
+    // complete. GH #228: `submit_batch` commits on the store's own thread,
+    // together with the batches peers send, and resolves once that is done.
+    let put = kiseki_tracing::hot_span!("pif.local_put", { cfg.store.submit_batch(intents).await });
+    match put {
+        Ok(outcomes) => {
+            if quorum.local_is_voter {
+                let held: Vec<bool> = outcomes.iter().map(|o| o.is_held()).collect();
+                count.answered(&held);
+            }
         }
+        Err(error) => {
+            tracing::warn!(
+                shard_id = %cfg.shard_id.0,
+                %error,
+                "intent fan coalescer: local put_batch failed; refusing batch",
+            );
+            return count.refuse(|| LogError::Unavailable);
+        }
+    }
+    if count.done() {
         return;
     }
 
-    // 2. Fast path — single-copy quorum.
-    if quorum_met(local_acks) {
-        for ack in acks {
-            let _ = ack.send(Ok(()));
-        }
-        return;
-    }
-
-    // 3. Peers + leader (resolved above).
-    let leader_is_local = leader_id == Some(cfg.local_node.0);
-    let Some(outer_bytes) = outer_bytes else {
-        // A local copy that alone misses quorum always needs a fan, so this
-        // is unreachable; refuse rather than ack on it.
-        for ack in acks {
-            let _ = ack.send(Err(LogError::QuorumLost(cfg.shard_id)));
-        }
-        return;
-    };
-
-    // 4. Leader-first (MF-3 no-orphan).
-    let mut peer_acks: usize = 0;
-    // GH #253 — peers that did NOT ack their first attempt go into the
-    // rescue pool (step 5b) instead of being written off for the flush.
+    // 2. The leader first (MF-3): it incorporates, so what it holds needs no
+    // pull. GH #253: a peer that did not answer goes to the rescue pool.
     let mut rescue_pool: Vec<(NodeId, String)> = Vec::new();
-    if !leader_is_local {
-        if let Some(lid) = leader_id {
-            if let Some((node_id, addr)) = peers.iter().find(|(n, _)| n.0 == lid).cloned() {
-                // ADR-047 hot-path timer (pif.leader_first_hop) — the
-                // awaited leader-first peer RPC (MF-3). Serial with the
-                // top-up, so it's a pure add to the flush wall time.
-                let acked = kiseki_tracing::hot_span!("pif.leader_first_hop", {
-                    fan_one_batch(
-                        node_id,
-                        addr.clone(),
-                        cfg.shard_id,
-                        &outer_bytes,
-                        cfg.peer_rpc_timeout,
-                    )
-                    .await
-                });
-                if acked {
-                    peer_acks += 1;
-                    if quorum_met(local_acks + peer_acks) {
-                        for ack in acks {
-                            let _ = ack.send(Ok(()));
-                        }
-                        return;
-                    }
-                } else {
-                    rescue_pool.push((node_id, addr));
-                }
-            }
+    let is_leader = |(node, _): &(NodeId, String)| quorum.leader == Some(node.0);
+    let (leader, mut candidates): (Vec<_>, Vec<_>) = quorum.peers.into_iter().partition(is_leader);
+    if let Some(leader) = leader.into_iter().next() {
+        // ADR-047 hot-path timer (pif.leader_first_hop).
+        let held = kiseki_tracing::hot_span!("pif.leader_first_hop", {
+            fan_one_batch(&leader, cfg.shard_id, &outer_bytes, cfg.peer_rpc_timeout).await
+        });
+        match held {
+            Some(held) => count.answered(&held),
+            None => rescue_pool.push(leader),
         }
-    }
-
-    // 5. Targeted top-up (GH #228). The pre-#228 shape fanned to EVERY
-    // remaining voter in parallel and returned at quorum, cancelling the
-    // still-in-flight RPCs — measured on the 2026-06-10 GCP runs at 39 %
-    // redundant intent_put RPCs (2.64 store-applies/write vs the 2.0
-    // min_acks needs) plus ~1.9 k/s/ingress TCP redial churn from the
-    // cancelled pooled streams. Instead: walk ONE candidate at a time in
-    // a per-flush rotation (so steady-state load spreads evenly across
-    // the non-leader voters), each under the SHORT
-    // `KISEKI_INTENT_TOPUP_TIMEOUT_MS` budget, falling back to the NEXT
-    // candidate on timeout/error — the min_acks guarantee and most of
-    // the tail benefit survive a slow peer at a fraction of the RPC
-    // load. Steady-state RPC cancellation is gone; the SLOW-PEER
-    // fallback still drops its timed-out in-flight future (since
-    // PR-1c the drop only abandons a request_id on the shared mux
-    // connection — no stream is torn down — but the timed-out peer
-    // may still apply server-side, so applies/write can exceed 2.0
-    // under sustained peer pressure; watch
-    // kiseki_intent_commit_batch_size and the applies/write ratio on
-    // instrumented runs).
-    //
-    // ADR-047 hot-path timer (pif.topup) — from entering the top-up walk
-    // to flush exit (quorum return or shortfall; RAII drops at every
-    // path). The shortfall tail adds only a warn! + ack sends.
-    kiseki_tracing::hot_timer_guard!(_ht_pif_topup = "pif.topup");
-    let mut candidates: Vec<(NodeId, String)> = peers
-        .into_iter()
-        // The leader was already tried by the leader-first hop above —
-        // don't re-try it. (When the leader IS local it never appears
-        // in `peers`, which excludes the local node.)
-        .filter(|(node_id, _)| leader_is_local || leader_id != Some(node_id.0))
-        .collect();
-    if !candidates.is_empty() {
-        let start = usize::try_from(inner.topup_seq.fetch_add(1, Ordering::Relaxed)).unwrap_or(0)
-            % candidates.len();
-        candidates.rotate_left(start);
-        for (node_id, addr) in candidates {
-            let acked = fan_one_batch(
-                node_id,
-                addr.clone(),
-                cfg.shard_id,
-                &outer_bytes,
-                cfg.topup_rpc_timeout,
-            )
-            .await;
-            if acked {
-                peer_acks += 1;
-                if quorum_met(local_acks + peer_acks) {
-                    for ack in acks {
-                        let _ = ack.send(Ok(()));
-                    }
-                    return;
-                }
-            } else {
-                rescue_pool.push((node_id, addr));
-            }
-        }
-    }
-
-    // 5b. Rescue broadcast (GH #253). The targeted walk gives each
-    // candidate ONE short `topup_rpc_timeout` window — on a 3-node
-    // cluster that is ≤ 2 × 100 ms of total quorum budget against
-    // followers whose fsync stalls are CORRELATED (same load wave,
-    // and locally the same disk). The 2026-06-11 A/B traced sustained
-    // `QuorumLost` on acked-able writes to exactly this: both probes
-    // miss, the write is refused, yet both peers go on to apply it.
-    // Falsified alternatives from that run: committer round flooding
-    // (#230 — errors persisted at PIPELINE_DEPTH=0) and the #231
-    // hydrator window (errors persisted at KISEKI_HYDRATOR_BATCH=1000);
-    // raising the topup window to 1 s produced 0 errors.
-    //
-    // So before declaring shortfall, re-fan to every non-acked
-    // candidate IN PARALLEL under the full `peer_rpc_timeout` budget —
-    // the pre-#228 broadcast's robustness, paid ONLY on the rare path
-    // (steady-state keeps #228's targeted-walk RPC savings).
-    // `QuorumLost` then honestly means "peers unreachable or slower
-    // than the generous budget", not "two short probes missed". The
-    // re-sent batch is idempotent on the receiver (per-seq store dedup)
-    // and a timed-out probe's late server-side apply was already
-    // possible pre-#253 (documented above).
-    if !quorum_met(local_acks + peer_acks) && !rescue_pool.is_empty() {
-        let needed = required.saturating_sub(local_acks + peer_acks);
-        peer_acks += rescue_fan_until(
-            rescue_pool,
-            cfg.shard_id,
-            &outer_bytes,
-            cfg.peer_rpc_timeout,
-            needed,
-        )
-        .await;
-        if quorum_met(local_acks + peer_acks) {
-            intent_metrics::inc_topup_rescue_saved();
-            for ack in acks {
-                let _ = ack.send(Ok(()));
-            }
+        if count.done() {
             return;
         }
     }
 
-    // 6. Shortfall — caller MUST NOT ack the client.
-    tracing::warn!(
-        shard_id = %cfg.shard_id.0,
-        durable = local_acks + peer_acks,
-        min_acks = cfg.min_acks,
-        voters,
-        "intent fan coalescer: quorum shortfall — refusing to ack",
-    );
-    for ack in acks {
-        let _ = ack.send(Err(LogError::QuorumLost(cfg.shard_id)));
+    // 3. Targeted top-up (GH #228): one candidate at a time, in a rotation
+    // per flush so that the load spreads over the voters, each under the
+    // short `KISEKI_INTENT_TOPUP_TIMEOUT_MS`, the next one on a timeout. A
+    // fan to all of them at once cost 39 % redundant RPCs. A peer that timed
+    // out may still store the batch.
+    //
+    // ADR-047 hot-path timer (pif.topup): from here to the end of the flush.
+    kiseki_tracing::hot_timer_guard!(_ht_pif_topup = "pif.topup");
+    if !candidates.is_empty() {
+        let start = usize::try_from(inner.topup_seq.fetch_add(1, Ordering::Relaxed)).unwrap_or(0)
+            % candidates.len();
+        candidates.rotate_left(start);
     }
-}
+    for peer in candidates {
+        match fan_one_batch(&peer, cfg.shard_id, &outer_bytes, cfg.topup_rpc_timeout).await {
+            Some(held) => count.answered(&held),
+            None => rescue_pool.push(peer),
+        }
+        if count.done() {
+            return;
+        }
+    }
 
-/// GH #253 — the parallel rescue broadcast: fan `wire_batch` to every
-/// peer in `rescue_pool` concurrently under the (generous) `timeout`,
-/// reaping acks as they land and returning as soon as `needed` acks
-/// arrive (or the pool is exhausted). Returns the number of acks
-/// gathered (`<= needed`). Counts entries via
-/// `kiseki_intent_topup_rescue_total`; the CALLER counts saves (it
-/// knows whether quorum was reached).
-async fn rescue_fan_until(
-    rescue_pool: Vec<(NodeId, String)>,
-    shard_id: ShardId,
-    outer_bytes: &[u8],
-    timeout: Duration,
-    needed: usize,
-) -> usize {
-    intent_metrics::inc_topup_rescue();
-    kiseki_tracing::hot_timer_guard!(_ht_pif_rescue = "pif.rescue_fan");
-    let mut rescue_fans: FuturesUnordered<_> = rescue_pool
-        .into_iter()
-        .map(|(node_id, addr)| fan_one_batch(node_id, addr, shard_id, outer_bytes, timeout))
-        .collect();
-    let mut acks = 0usize;
-    while let Some(acked) = rescue_fans.next().await {
-        if acked {
-            acks += 1;
-            if acks >= needed {
-                break;
+    // 4. Rescue broadcast (GH #253): each candidate had one short window, and
+    // stalls of their disks are correlated. So before the write is refused,
+    // ask all that did not answer again, at once, under the full
+    // `peer_rpc_timeout`. The batch is idempotent on the receiver.
+    if !rescue_pool.is_empty() {
+        intent_metrics::inc_topup_rescue();
+        kiseki_tracing::hot_timer_guard!(_ht_pif_rescue = "pif.rescue_fan");
+        let ask = |p| fan_one_batch(p, cfg.shard_id, &outer_bytes, cfg.peer_rpc_timeout);
+        let mut answers: FuturesUnordered<_> = rescue_pool.iter().map(ask).collect();
+        while let Some(held) = answers.next().await {
+            count.answered(&held.unwrap_or_default());
+            if count.done() {
+                intent_metrics::inc_topup_rescue_saved();
+                return;
             }
         }
     }
-    acks
+
+    // 5. Shortfall: the caller must not acknowledge the write.
+    tracing::warn!(
+        shard_id = %cfg.shard_id.0,
+        copies = count.copies.iter().min(),
+        refused = count.acks.iter().flatten().count(),
+        min_acks = count.min_acks,
+        voters = count.voters,
+        "intent fan coalescer: quorum shortfall — refusing to ack",
+    );
+    let shard_id = count.shard_id;
+    count.refuse(|| LogError::QuorumLost(shard_id));
 }
 
-/// Fan ONE `intent_put` RPC to one peer, carrying the whole batch.
+/// Fan ONE `intent_put` RPC to one peer, carrying the whole batch. Answers
+/// which intents the peer holds, `None` if it did not answer.
 ///
-/// Rides the request_id-multiplexed aux transport (GH #228 PR-1c):
-/// concurrent fans to the same peer share a pooled connection, so fan
-/// concurrency no longer consumes connection slots or counts against
-/// the peer's inbound connection cap. Dropping this future on the
-/// top-up timeout below is safe — the abandoned request is reaped
-/// client-side and its late response is read-and-dropped without
-/// disturbing the shared stream (see `rpc_call_aux`).
+/// Rides the request_id-multiplexed aux transport (GH #228 PR-1c): fans to one
+/// peer share a connection, and dropping this future on a timeout only
+/// abandons the request (see `rpc_call_aux`).
 async fn fan_one_batch(
-    node_id: NodeId,
-    addr: String,
+    (node_id, addr): &(NodeId, String),
     shard_id: ShardId,
     outer_bytes: &[u8],
     timeout: Duration,
-) -> bool {
+) -> Option<Vec<bool>> {
     let call = kiseki_raft::tcp_transport::rpc_call_aux_raw::<Vec<bool>>(
-        &addr,
+        addr,
         shard_id,
         None,
         outer_bytes,
     );
     match tokio::time::timeout(timeout, call).await {
-        Ok(Ok(acks)) => !acks.is_empty() && acks.iter().all(|b| *b),
+        Ok(Ok(held)) => Some(held),
         Ok(Err(e)) => {
             tracing::debug!(node = node_id.0, addr = %addr, error = %e, "intent_put fan: peer non-ack");
-            false
+            None
         }
         Err(_) => {
             tracing::debug!(node = node_id.0, addr = %addr, "intent_put fan: peer timed out");
-            false
+            None
         }
     }
 }
@@ -680,7 +591,7 @@ pub fn topup_timeout_from_env() -> Duration {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::intent::{InMemIntentStore, PerspectiveSeq};
+    use crate::intent::InMemIntentStore;
     use crate::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
     use kiseki_common::ids::{NodeId, OrgId};
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
@@ -721,21 +632,87 @@ mod tests {
         }
     }
 
+    /// A shard whose only voter is this node.
+    fn alone() -> Quorum {
+        Quorum {
+            voters: 1,
+            local_is_voter: true,
+            min_acks: Some(1),
+            ..Quorum::default()
+        }
+    }
+
+    fn quorum(is: Quorum) -> QuorumResolver {
+        Arc::new(move || Box::pin(std::future::ready(is.clone())))
+    }
+
+    /// I-L16: what the applied floor has passed is not acknowledged, and what
+    /// was sent with it is. Without the shard's `min_acks` nothing is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_intent_below_the_applied_floor_is_refused_alone() {
+        let submit = |is: Quorum| async move {
+            let cfg = CoalescerConfig {
+                shard_id: ShardId(uuid::Uuid::from_u128(1)),
+                store: Arc::new(InMemIntentStore::new()),
+                resolver: quorum(is),
+                cap_max: 3,
+                cap_timeout: Duration::from_secs(10),
+                peer_rpc_timeout: Duration::from_secs(1),
+                topup_rpc_timeout: Duration::from_millis(100),
+            };
+            let fan = spawn(&tokio::runtime::Handle::current(), cfg);
+            let send = |ms| fan.submit(intent(seq(ms, 0, 1)));
+            let answers = futures::future::join_all([4, 5, 6].map(send)).await;
+            answers.iter().map(Result::is_ok).collect::<Vec<_>>()
+        };
+        let floor = Some(seq(5, 0, 1));
+        assert_eq!(
+            submit(Quorum { floor, ..alone() }).await,
+            [false, false, true]
+        );
+        let unknown = Quorum {
+            min_acks: None,
+            ..alone()
+        };
+        assert_eq!(submit(unknown).await, [false; 3]);
+    }
+
+    /// Each intent is counted by itself, and an answer that does not fit the
+    /// batch counts for none.
+    #[test]
+    fn copies_are_counted_for_each_intent() {
+        let (acks, mut answers): (Vec<_>, Vec<_>) = (0..3).map(|_| oneshot::channel()).unzip();
+        let mut count = Count {
+            shard_id: ShardId(uuid::Uuid::from_u128(1)),
+            voters: 3,
+            min_acks: 2,
+            copies: vec![0; 3],
+            acks: acks.into_iter().map(Some).collect(),
+        };
+        count.answered(&[true, true, false]);
+        count.answered(&[true, true]);
+        count.answered(&[true, false, false]);
+        assert!(answers[0].try_recv().unwrap().is_ok());
+        assert!(!count.done());
+        count.refuse(|| LogError::Unavailable);
+        assert!(answers[1].try_recv().unwrap().is_err());
+        assert!(answers[2].try_recv().unwrap().is_err());
+    }
+
     /// D28g stage 1: on a learner the local copy is not a voter's copy, so
     /// with no voter reachable nothing is acked, even at `min_acks=1`.
     #[tokio::test(flavor = "current_thread")]
     async fn a_learners_local_copy_does_not_count_toward_quorum() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let resolver: PeerLeaderResolver = Arc::new(|| (Vec::new(), None));
         let coalescer = spawn(
             &tokio::runtime::Handle::current(),
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(1)),
-                local_node: NodeId(4),
                 store: Arc::clone(&store),
-                resolver,
-                local_is_voter: Some(Arc::new(|| false)),
-                min_acks: 1,
+                resolver: quorum(Quorum {
+                    local_is_voter: false,
+                    ..alone()
+                }),
                 cap_max: 16,
                 cap_timeout: Duration::from_micros(100),
                 peer_rpc_timeout: Duration::from_secs(1),
@@ -753,16 +730,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn single_copy_quorum_no_fan_needed() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let resolver: PeerLeaderResolver = Arc::new(|| (Vec::new(), None));
         let coalescer = spawn(
             &tokio::runtime::Handle::current(),
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(1)),
-                local_node: NodeId(1),
                 store: Arc::clone(&store),
-                resolver,
-                local_is_voter: None,
-                min_acks: 1,
+                resolver: quorum(alone()),
                 cap_max: 16,
                 cap_timeout: Duration::from_micros(100),
                 peer_rpc_timeout: Duration::from_secs(1),
@@ -788,24 +761,19 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn minority_min_acks_still_needs_a_voter_majority() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let resolver: PeerLeaderResolver = Arc::new(|| {
-            (
-                vec![
-                    (NodeId(2), "127.0.0.1:1".to_string()),
-                    (NodeId(3), "127.0.0.1:1".to_string()),
-                ],
-                Some(1),
-            )
+        let peers = [2, 3].map(|n| (NodeId(n), "127.0.0.1:1".to_owned()));
+        let resolver = quorum(Quorum {
+            voters: 3,
+            peers: peers.to_vec(),
+            leader: Some(1),
+            ..alone()
         });
         let coalescer = spawn(
             &tokio::runtime::Handle::current(),
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(9)),
-                local_node: NodeId(1),
                 store,
                 resolver,
-                local_is_voter: None,
-                min_acks: 1,
                 cap_max: 1,
                 cap_timeout: Duration::from_micros(100),
                 peer_rpc_timeout: Duration::from_millis(200),
@@ -824,16 +792,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn batch_flushes_on_cap_reached() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let resolver: PeerLeaderResolver = Arc::new(|| (Vec::new(), None));
         let coalescer = spawn(
             &tokio::runtime::Handle::current(),
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(2)),
-                local_node: NodeId(1),
                 store: Arc::clone(&store),
-                resolver,
-                local_is_voter: None,
-                min_acks: 1,
+                resolver: quorum(alone()),
                 cap_max: 4,
                 cap_timeout: Duration::from_secs(10),
                 peer_rpc_timeout: Duration::from_secs(1),
@@ -863,16 +827,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sequential_submits_complete_independently() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let resolver: PeerLeaderResolver = Arc::new(|| (Vec::new(), None));
         let coalescer = spawn(
             &tokio::runtime::Handle::current(),
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(3)),
-                local_node: NodeId(1),
                 store: Arc::clone(&store),
-                resolver,
-                local_is_voter: None,
-                min_acks: 1,
+                resolver: quorum(alone()),
                 cap_max: 16,
                 cap_timeout: Duration::from_micros(50),
                 peer_rpc_timeout: Duration::from_secs(1),
@@ -894,16 +854,12 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn multi_cycle_flush_acks_every_submitter() {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-        let resolver: PeerLeaderResolver = Arc::new(|| (Vec::new(), None));
         let coalescer = spawn(
             &tokio::runtime::Handle::current(),
             CoalescerConfig {
                 shard_id: ShardId(uuid::Uuid::from_u128(4)),
-                local_node: NodeId(1),
                 store: Arc::clone(&store),
-                resolver,
-                local_is_voter: None,
-                min_acks: 1,
+                resolver: quorum(alone()),
                 cap_max: 3,
                 cap_timeout: Duration::from_micros(100),
                 peer_rpc_timeout: Duration::from_secs(1),

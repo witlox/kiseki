@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index b83fa14c..6d4419f8 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2440,7 +2440,7 @@ async fn gather_views<G: PeerIntentGatherer>(
+     match own {
+         Ok(own) => drop(begin.views.insert(local, own)),
+         // As a voter that did not answer.
+-        Err(e) => tracing::warn!(error = %e, "this node's own intents left out of a round"),
++        Err(e) => return Err(e),
+     }
+     // I-V3 (adversary F2): a voter sealed for removal counts with the view
+     // it gave at its seal.

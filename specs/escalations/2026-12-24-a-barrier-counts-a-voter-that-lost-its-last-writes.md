@@ -1,7 +1,10 @@
 # A read barrier counts a voter that lost its last writes
 
-**Status:** OPEN, to be closed by slice A of `I-L16` (ADR-047 Rev-3, R3-3). Found by reading, 2026-12-24 (adversary,
-gate 1 of that section). No failing test yet: it is the first test of slice A.
+**Status:** CLOSED 2026-12-24 by slice A of `I-L16` (ADR-047 Rev-3, R3-3). Found by reading (adversary, gate 1 of that
+section). Test: `a_barrier_does_not_count_a_voter_that_lost_its_last_writes` in
+`crates/kiseki-log/tests/settled_floor.rs`, on three real nodes. The power loss is made by hand: the intents are
+deleted, and the voter's record is one of an earlier boot without a clean stop. With `I-V3-loss-counted` applied, which counts voters
+as before, it fails: the barrier is answered and misses the write.
 
 **Lemmas:** `I-V3`, `I-V5`; also `I-L2` through election recovery. **Severity:** High.
 

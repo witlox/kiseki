@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::traits::AppendChunkAndDeltaRequest;
+use crate::voter::VoterView;
 
 /// Errors from a durable [`IntentStore`].
 ///
@@ -49,16 +50,14 @@ pub enum IntentError {
     #[error("intent codec: {0}")]
     Codec(String),
 
-    /// Election intent-recovery (gate-1 O2) was handed fewer than a
-    /// majority of replica intent stores to gather from. Only a majority
-    /// gather is guaranteed to overlap every acked intent's `min_acks`
-    /// quorum by ≥1, so a sub-majority gather cannot reconstruct the
-    /// complete pending set — recovery refuses rather than lose an intent.
-    #[error("intent recovery gathered {have} stores, needs a majority of {need}")]
+    /// Too few voters answered to be sure that every acknowledged intent is
+    /// among the answers ([`crate::round::require_overlap`]). The round
+    /// refuses rather than miss one.
+    #[error("intent recovery: {have} complete voters answered, {need} needed")]
     InsufficientQuorum {
-        /// Number of replica intent stores actually gathered.
+        /// Voters that answered and lost nothing.
         have: usize,
-        /// Majority threshold required (`cluster_size / 2 + 1`).
+        /// How many of them it takes ([`crate::round::overlap`]).
         need: usize,
     },
 
@@ -80,6 +79,10 @@ pub enum IntentError {
     /// refusal and does not remove the voter.
     #[error("intent store cannot be sealed")]
     NotSealable,
+
+    /// The voter's durable record could not be stored (ADR-047 R3-3).
+    #[error("intent voter record: {0}")]
+    Voter(#[from] std::io::Error),
 }
 
 impl From<fjall::Error> for IntentError {
@@ -94,7 +97,9 @@ impl From<fjall::Error> for IntentError {
 /// ordering is a deterministic global total order even when intents are
 /// recorded leaderless across different ingress nodes — the basis for
 /// last-writer-wins resolution without a synchronous consensus round.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct PerspectiveSeq(pub HybridLogicalClock);
 
 /// The form a client holds (I-V5): `<physical_ms>.<logical>.<node_id>`.
@@ -176,6 +181,10 @@ pub enum PutOutcome {
     /// a duplicate (retry / re-ingress). Carries the original's seq.
     /// Also the answer when the store holds another write under the same seq.
     Duplicate(PerspectiveSeq),
+    /// The voter may not acknowledge this intent and did not store it: its
+    /// promise covers the seq, or the seq is too far ahead of the clock
+    /// (ADR-047 R3-3).
+    Refused,
 }
 
 impl PutOutcome {
@@ -255,14 +264,64 @@ pub trait IntentStore: Send + Sync {
     }
 
     /// I-V3 (adversary F2): seal the store against new acks, then return
-    /// its pending set. Every ack either completes before the seal (and is
-    /// in the set) or is refused. The default refuses: a store that cannot
+    /// this voter's view. Every ack either completes before the seal (and is
+    /// in the view) or is refused. The default refuses: a store that cannot
     /// be sealed must not let its voter be removed.
     ///
     /// # Errors
     /// [`IntentError::NotSealable`] by default; backing-store faults.
-    fn seal_and_pending(&self) -> BoxFuture<'_, Result<Vec<WriteIntent>, IntentError>> {
+    fn seal_and_view(&self) -> BoxFuture<'_, Result<VoterView, IntentError>> {
         Box::pin(std::future::ready(Err(IntentError::NotSealable)))
+    }
+
+    /// This voter's view (ADR-047 R3-2). With a `promise`, first promise
+    /// durably to acknowledge nothing at or below it: an ack given before is
+    /// in the view, a later one is refused. The default promises nothing.
+    ///
+    /// # Errors
+    /// [`IntentError::NotSealable`] for a store that cannot promise;
+    /// backing-store faults.
+    fn view(
+        &self,
+        promise: Option<PerspectiveSeq>,
+    ) -> BoxFuture<'_, Result<VoterView, IntentError>> {
+        let view = match promise {
+            Some(_) => Err(IntentError::NotSealable),
+            None => self.pending().map(|pending| VoterView {
+                pending,
+                ..VoterView::default()
+            }),
+        };
+        Box::pin(std::future::ready(view))
+    }
+
+    /// The shard's settled floor, as applied here. Nothing at or below it is
+    /// acknowledged any more.
+    fn settled(&self, floor: Option<PerspectiveSeq>) {
+        let _ = floor;
+    }
+
+    /// The number of a loss that is not made good: intents this voter was
+    /// counted for may be missing (ADR-047 R3-3).
+    fn loss(&self) -> Option<u64> {
+        None
+    }
+
+    /// Loss number `loss` is made good: the log has what was missing.
+    ///
+    /// # Errors
+    /// The voter's record cannot be stored.
+    fn restored(&self, loss: u64) -> Result<(), IntentError> {
+        let _ = loss;
+        Ok(())
+    }
+
+    /// Acknowledge nothing more, sync, and note that nothing was lost.
+    ///
+    /// # Errors
+    /// Something could not be synced. The next boot counts as a loss then.
+    fn stop(&self) -> Result<(), IntentError> {
+        Ok(())
     }
 
     /// Pending (un-incorporated) intents, ascending by perspective seq — the
@@ -271,6 +330,15 @@ pub trait IntentStore: Send + Sync {
     /// # Errors
     /// Backing-store I/O or codec failure (durable impls only).
     fn pending(&self) -> Result<Vec<WriteIntent>, IntentError>;
+
+    /// The seqs of [`Self::pending`], without the intents.
+    ///
+    /// # Errors
+    /// Backing-store I/O or codec failure (durable impls only).
+    fn pending_seqs(&self) -> Result<Vec<PerspectiveSeq>, IntentError> {
+        let pending = self.pending()?;
+        Ok(pending.iter().map(|i| i.perspective_seq).collect())
+    }
 
     /// Lowest pending perspective seq — this replica's contribution to the
     /// stability watermark (ADR-047 §3; the watermark advances on a *majority*
@@ -301,10 +369,9 @@ pub trait IntentStore: Send + Sync {
     /// Backing-store I/O or codec failure (durable impls only).
     fn prune(&self, up_to: PerspectiveSeq) -> Result<(), IntentError>;
 
-    /// PART 8 §T — drop one specific intent by exact perspective-seq. Used by
-    /// the supervisor's per-intent self-prune: it reads the SM's
-    /// `recent_incorporated_seqs` and calls this once per seq in the set, so
-    /// only intents *known to be applied on this replica* are removed.
+    /// Drop one specific intent by exact perspective-seq. Used by the
+    /// supervisor's self-prune, for intents that this replica's state machine
+    /// has settled (ADR-047 R3-5).
     /// No-op if no intent with `seq` is present (idempotent).
     ///
     /// # Errors
@@ -312,7 +379,7 @@ pub trait IntentStore: Send + Sync {
     fn remove_seq(&self, seq: PerspectiveSeq) -> Result<(), IntentError>;
 
     /// Batched variant of [`remove_seq`] — the supervisor's self-prune calls
-    /// this once per tick with the SM's `recent_incorporated_seqs` snapshot.
+    /// this once per tick.
     /// Each seq is treated independently and idempotently (a missing seq is a
     /// no-op, identical to calling `remove_seq` per element). Durable impls
     /// MUST commit the whole batch atomically (one WAL write); the default
@@ -1559,6 +1626,12 @@ impl IntentStore for FjallIntentStore {
         Ok(idx.by_seq.values().map(|(i, _)| i.clone()).collect())
     }
 
+    fn pending_seqs(&self) -> Result<Vec<PerspectiveSeq>, IntentError> {
+        let idx = &self.core.pending_index;
+        let idx = idx.lock().lock_or_die("intent_store.fjall.pending_index");
+        Ok(idx.by_seq.keys().copied().collect())
+    }
+
     fn next_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError> {
         // W11: pure memory read — BTreeMap::keys().next() is the lowest.
         let idx = self
@@ -1631,9 +1704,8 @@ impl IntentStore for FjallIntentStore {
     fn remove_seqs(&self, seqs: &[PerspectiveSeq]) -> Result<(), IntentError> {
         // W7 (2026-06-02): batched per-seq prune — one mutex + one batch
         // commit per supervisor tick. W11 (2026-06-02): consults the
-        // in-memory mirror first so absent seqs (the common case — the
-        // SM's `recent_incorporated_seqs` snapshot tail) are no-ops
-        // WITHOUT a fjall `get` per element.
+        // in-memory mirror first so absent seqs (the common case)
+        // are no-ops WITHOUT a fjall `get` per element.
         if seqs.is_empty() {
             return Ok(());
         }
@@ -2467,7 +2539,7 @@ mod tests {
     /// PART 8 §T — the supervisor's per-intent prune model.
     ///
     /// Simulates the supervisor: snapshot a set of "applied" perspective-seqs
-    /// (the SM's `recent_incorporated_seqs`), then call `remove_seq` for each
+    /// (what the SM has settled), then call `remove_seq` for each
     /// seq in the snapshot. Exactly those intents are removed; the rest stay
     /// — so an un-incorporated intent never falls victim to a global floor.
     #[test]
@@ -2483,7 +2555,7 @@ mod tests {
         }
         assert_eq!(store.pending_len().unwrap(), 5);
 
-        // The SM's recent_incorporated snapshot — 3 of the 5 seqs.
+        // What the SM has settled — 3 of the 5 seqs.
         let recent: std::collections::HashSet<HybridLogicalClock> =
             [s1.0, s3.0, s5.0].into_iter().collect();
 

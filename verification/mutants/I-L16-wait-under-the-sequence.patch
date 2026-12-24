@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index cd77a5ab..aa97e0a5 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5309,8 +5309,8 @@ impl InMemoryGateway {
+                 // concurrent writes of one name can bind above in the other
+                 // order than their sequences. The log's order decides; until
+                 // then a read may wait for the wrong one.
+-                log.await_intent_room(shard_id).await;
+                 let seq = self.next_perspective_seq();
++                log.await_intent_room(shard_id).await;
+                 // ADR-047 MF-1: encode the seq INTO the Create payload
+                 // so the hydrator's LWW guard sees it.
+                 // ADR-047 hot-path timer (gw.encode_payload) — covers

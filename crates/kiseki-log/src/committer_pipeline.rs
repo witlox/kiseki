@@ -57,14 +57,14 @@
 //!   but not yet applied are filtered out so they are not re-appended
 //!   every tick while their round is in flight. This is an
 //!   *efficiency* filter, not a correctness gate: if a seq slips
-//!   through (completion/prune race), the SM's `recent_incorporated`
-//!   dedup applies it exactly once. Unlike the deleted PART-6 global
+//!   through (completion/prune race), the SM's gate applies it exactly
+//!   once. Unlike the deleted PART-6 global
 //!   floor, the filter is transient — a round's seqs leave the set
 //!   the moment the round completes (success OR failure), so nothing
 //!   can be starved by it.
 //! - **Failure = retry next tick.** A failed round (lost leadership,
 //!   Raft error) just logs: its intents are still in the local store
-//!   (prune is off-band, driven by the SM's recent set) and become
+//!   (prune is off-band, driven by what the SM has settled) and become
 //!   eligible again immediately. If the entry actually committed and
 //!   the error was spurious, the SM gate makes the retry a no-op.
 //!

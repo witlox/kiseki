@@ -51,7 +51,7 @@ use kiseki_common::ids::{ChunkId, NodeId, OrgId, ShardId};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_log::delta::OperationType;
 use kiseki_log::intent::{InMemIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
-use kiseki_log::intent_fan_coalescer::{spawn as spawn_coalescer, CoalescerConfig};
+use kiseki_log::intent_fan_coalescer::{spawn as spawn_coalescer, CoalescerConfig, Quorum};
 use kiseki_log::raft_store::NewChunkMeta;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
@@ -188,11 +188,18 @@ fn coalescer_config(
 ) -> CoalescerConfig {
     CoalescerConfig {
         shard_id: test_shard(),
-        local_node: NodeId(1),
         store: Arc::clone(local_store),
-        resolver: Arc::new(move || (peers.clone(), leader_id)),
-        local_is_voter: None,
-        min_acks: 2,
+        resolver: Arc::new(move || {
+            let quorum = Quorum {
+                voters: peers.len() + 1,
+                local_is_voter: true,
+                peers: peers.clone(),
+                leader: leader_id,
+                min_acks: Some(2),
+                floor: None,
+            };
+            Box::pin(std::future::ready(quorum))
+        }),
         cap_max: 16,
         cap_timeout: Duration::from_micros(100),
         peer_rpc_timeout: Duration::from_secs(1),

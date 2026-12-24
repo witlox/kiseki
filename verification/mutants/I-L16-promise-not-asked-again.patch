@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index 191e2144..1a3a0775 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -86,7 +86,7 @@ pub(crate) fn next_floor(
+         logical: u32::MAX,
+         node_id: NodeId(u64::MAX),
+     });
+-    Some(next).max(barred).filter(|next| Some(*next) > floor)
++    Some(next).max(barred.and(None)).filter(|next| Some(*next) > floor)
+ }
+ 
+ /// The highest sequence that so many voters have promised to refuse that the

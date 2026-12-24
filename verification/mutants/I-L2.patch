@@ -1,19 +1,17 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index caa85361..c4758680 100644
+index eaef1b77..f11874b4 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1691,6 +1691,14 @@ async fn run_supervisor_loop<S, G, A>(
-         // fjall `get` + one batch commit; most snapshot entries were no-ops
-         // because the local prune had already caught up. `remove_seqs`
-         // collapses the whole snapshot to one mutex + one batch commit.
+@@ -2479,6 +2479,12 @@ impl FloorRounds {
+             );
+         }
+         intents.settled(here.floor);
 +        // MUTANT (I-L2): every local intent is pruned, incorporated or not.
-+        let _ = prune_store.prune(crate::intent::PerspectiveSeq(
-+            kiseki_common::time::HybridLogicalClock {
-+                physical_ms: u64::MAX,
-+                logical: u32::MAX,
-+                node_id: kiseki_common::ids::NodeId(u64::MAX),
-+            },
-+        ));
-         let snapshot = leadership_store.recent_incorporated_snapshot().await;
-         if !snapshot.is_empty() {
-             let seqs: Vec<crate::intent::PerspectiveSeq> = snapshot
++        intents.prune(PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
++            physical_ms: u64::MAX,
++            logical: u32::MAX,
++            node_id: NodeId(u64::MAX),
++        }))?;
+         if !here.gone.is_empty() {
+             intents.remove_seqs(&here.gone)?;
+         }

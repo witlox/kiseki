@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/settled.rs b/crates/kiseki-log/src/settled.rs
+index 07f0bb12..c253811e 100644
+--- a/crates/kiseki-log/src/settled.rs
++++ b/crates/kiseki-log/src/settled.rs
+@@ -35,7 +35,7 @@ impl Settled {
+     /// [`Self::covers`] it: the caller must not append it then.
+     #[must_use]
+     pub fn enter(&mut self, seq: PerspectiveSeq) -> bool {
+-        !self.is_below(seq) && self.above.insert(seq)
++        !self.is_below(seq) && (self.above.insert(seq) || true)
+     }
+ 
+     /// Raise the floor to `floor`; it never goes down. Returns the sequences

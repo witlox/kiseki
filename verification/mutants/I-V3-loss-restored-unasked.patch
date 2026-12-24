@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index f05be71d..f0930096 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -129,7 +129,7 @@ impl Settling {
+         // one's loss may have acknowledged an intent with it in between.
+         if voters.ids.iter().all(|n| views.contains_key(&NodeId(*n))) {
+             let lost = views.iter().filter_map(|(n, v)| Some((*n, v.loss?)));
+-            settling.losses = lost.filter(|(n, l)| losses.get(n) == Some(l)).collect();
++            settling.losses = lost.filter(|(n, _)| losses.len() < usize::MAX && n.0 > 0).collect();
+             settling.all = all;
+         }
+         settling

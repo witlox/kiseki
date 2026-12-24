@@ -1,20 +1,14 @@
 diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
+index 19de5db2..77db702a 100644
 --- a/crates/kiseki-log/src/intent_fan_coalescer.rs
 +++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
-@@ -333,13 +333,9 @@
-     let local_acks = usize::from(local_voter);
-     let voters = peers.len() + local_acks;
-     let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
--    let quorum_met = |durable: usize| {
--        crate::shard_kernel::intent_quorum_met(
--            as_u64(durable),
--            as_u64(cfg.min_acks),
--            as_u64(voters),
--        )
--    };
-+    // MUTANT (I-CS1): the kernel's decision is ignored; every flush acks.
-+    let _ = (as_u64, crate::shard_kernel::intent_quorum_met);
-+    let quorum_met = |_durable: usize| true;
-     // The count the kernel accepts, for sizing the fan only; every ack
-     // decision below is `quorum_met`.
-     let required = cfg.min_acks.max(voters / 2 + 1);
+@@ -325,7 +325,8 @@ impl Count {
+                 as_u64(self.min_acks),
+                 as_u64(self.voters),
+             );
+-            if met {
++            // MUTANT (I-CS1): the kernel's decision is ignored.
++            if met || self.voters > 0 {
+                 if let Some(ack) = self.acks[i].take() {
+                     let _ = ack.send(Ok(()));
+                 }

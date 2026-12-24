@@ -965,10 +965,19 @@ impl InMemoryGateway {
         self
     }
 
+    /// The time that sequences are given from: the wall clock, or what the
+    /// shards have settled if that is later (ADR-047 R3-4). At or below the
+    /// settled floor a write would be refused, also one of a node whose clock
+    /// is behind.
+    fn ingress_ms(&self) -> u64 {
+        let settled = self.compositions.log().map_or(0, |log| log.settled_ms());
+        wall_clock_ms().max(settled)
+    }
+
     /// Mint the next ingress total-order [`kiseki_log::intent::PerspectiveSeq`]
     /// (ADR-047 §1).
     fn next_perspective_seq(&self) -> kiseki_log::intent::PerspectiveSeq {
-        let now_ms = wall_clock_ms();
+        let now_ms = self.ingress_ms();
         let mut clock = self
             .perspective_clock
             .lock()
@@ -1523,7 +1532,6 @@ impl InMemoryGateway {
         //
         // I-V2: with a log, the object and its name are held in the overlay
         // until the log has them.
-        let seq = self.next_perspective_seq();
         let (comp_id, log, emit_params, new_chunks_sized) = {
             let comps = self.compositions.as_ref();
             let log = comps.log();
@@ -1638,6 +1646,8 @@ impl InMemoryGateway {
             // propagates to the client — pre-production: no legacy fallback.
             // ADR-047 MF-1: encode the payload with `Some(seq)` so the
             // hydrator's per-name LWW guard sees it.
+            log.await_intent_room(shard_id).await;
+            let seq = self.next_perspective_seq();
             let async_comp_payload = kiseki_composition::encode_composition_create_payload(
                 comp_id,
                 emit_params.2,
@@ -3347,7 +3357,7 @@ impl GatewayOps for InMemoryGateway {
         &self,
         seq: kiseki_log::intent::PerspectiveSeq,
     ) -> Result<(), GatewayError> {
-        let now_ms = wall_clock_ms();
+        let now_ms = self.ingress_ms();
         if seq.0.physical_ms > now_ms.saturating_add(MAX_PRESENTED_AHEAD_MS) {
             return Err(GatewayError::ServiceUnavailable(
                 "the presented perspective sequence is too far ahead of this node's clock".into(),
@@ -5015,15 +5025,6 @@ impl InMemoryGateway {
         let log = self.compositions.log();
         let held = log.is_some();
         let decoupled = req.surface.is_async_ack_eligible() && req.continues.is_none();
-        let volatile_created = decoupled && log.is_some() && req.comp_id_override.is_none();
-        // Minted before the create, outside its lock: two concurrent writes
-        // of one name can bind here in the other order than their seqs. The
-        // log's order decides; until then a read may wait for the wrong one.
-        let pre_minted_seq = if volatile_created {
-            Some(self.next_perspective_seq())
-        } else {
-            None
-        };
         let (comp_id, emit_params) = {
             let comps = self.compositions.as_ref();
             // ----- Create (+ bind name atomically when a key is given) -----
@@ -5304,12 +5305,12 @@ impl InMemoryGateway {
             // to the client — NO synchronous fallback. The legacy fall-
             // back lost data when min_acks couldn't be satisfied.
             if decoupled {
-                // P4 (#226): reuse the seq minted before the volatile
-                // create so the pending name binding, the Create
-                // payload, and the intent all carry the same value.
-                // The fallback mint covers the comp_id_override arm
-                // (durable create_at — no pre-minted seq).
-                let seq = pre_minted_seq.unwrap_or_else(|| self.next_perspective_seq());
+                // The wait comes before the sequence (ADR-047 R3-4). Two
+                // concurrent writes of one name can bind above in the other
+                // order than their sequences. The log's order decides; until
+                // then a read may wait for the wrong one.
+                log.await_intent_room(shard_id).await;
+                let seq = self.next_perspective_seq();
                 // ADR-047 MF-1: encode the seq INTO the Create payload
                 // so the hydrator's LWW guard sees it.
                 // ADR-047 hot-path timer (gw.encode_payload) — covers

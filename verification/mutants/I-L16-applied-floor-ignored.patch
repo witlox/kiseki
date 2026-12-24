@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
+index f783033e..b4bc63f5 100644
+--- a/crates/kiseki-log/src/voter.rs
++++ b/crates/kiseki-log/src/voter.rs
+@@ -147,7 +147,7 @@ impl Voter {
+     /// Whether an acknowledgement of `seq` may be given at `now_ms`.
+     pub(crate) fn accepts(&self, seq: PerspectiveSeq, now_ms: u64) -> bool {
+         !self.broken
+-            && Some(seq) > self.record.promise.max(self.floor)
++            && Some(seq) > self.record.promise
+             && seq.0.physical_ms <= now_ms.saturating_add(MAX_AHEAD_MS)
+     }
+ 

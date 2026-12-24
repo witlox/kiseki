@@ -186,8 +186,8 @@ pub enum LogCommand {
     ///
     /// One Raft round absorbs up to `KISEKI_DEDUP_DRAIN_BATCH_CAP` (default
     /// 1 000) intents; each item runs through the same SM gate as the single
-    /// [`Self::IncorporateIntent`] variant (recent-set dedup + ancient cutoff +
-    /// atomic `chunk_meta` + delta append + window push/evict). Replaces the
+    /// [`Self::IncorporateIntent`] variant (dedup by sequence +
+    /// atomic `chunk_meta` + delta append). Replaces the
     /// per-intent N-Raft-round drain (Finding U) at the cost of a slightly
     /// larger per-entry payload — the SM apply still runs O(items) work
     /// inside the same lock-held block, so atomicity (§P) is preserved.
@@ -199,9 +199,6 @@ pub enum LogCommand {
         /// [`Self::IncorporateIntent`].
         items: Vec<IncorporateItem>,
     },
-    /// Variant 11, appended after `IncorporateIntents` (postcard keys
-    /// variants by declaration order).
-    ///
     /// D28k (`I-N5`): move one placement slot of a chunk off a draining
     /// node. A compare-and-set: it applies only if the row exists, is not
     /// tombstoned and `placement[slot] == from`. The caller has already
@@ -217,6 +214,23 @@ pub enum LogCommand {
         from: u64,
         /// The node that now holds the slot's fragment.
         to: u64,
+    },
+    /// ADR-047 R3-2: every sequence at or below `floor` is in the log, or was
+    /// never acknowledged and never will be. Applies only while the last
+    /// applied membership is the one at `membership_index`, with which the
+    /// leader counted the answers.
+    SettleFloor {
+        /// The new floor.
+        floor: kiseki_common::time::HybridLogicalClock,
+        /// Log index of the membership.
+        membership_index: u64,
+    },
+    /// ADR-047 R3-2: how many voters must hold an intent of this shard before
+    /// it is acknowledged. The first one counts, and it never changes: every
+    /// round is sized by it.
+    SetMinAcks {
+        /// The number of voters.
+        min_acks: u32,
     },
 }
 
@@ -341,6 +355,8 @@ impl std::fmt::Display for LogCommand {
             Self::SetShardConfig {
                 max_delta_count, ..
             } => write!(f, "SetShardConfig(max_delta_count={max_delta_count})"),
+            Self::SettleFloor { floor, .. } => write!(f, "SettleFloor({floor:?})"),
+            Self::SetMinAcks { min_acks } => write!(f, "SetMinAcks({min_acks})"),
         }
     }
 }
@@ -434,6 +450,13 @@ mod tests {
             11,
             "RelocateChunkFragment (D28k) is variant 11 — append-only beyond it"
         );
+        // ADR-047 Rev-3.
+        let floor = LogCommand::SettleFloor {
+            floor: kiseki_common::time::HybridLogicalClock::zero(NodeId(0)),
+            membership_index: 0,
+        };
+        assert_eq!(disc(&floor), 12);
+        assert_eq!(disc(&LogCommand::SetMinAcks { min_acks: 2 }), 13);
     }
 
     /// PART 8 — `IncorporateIntents` round-trips through postcard with each

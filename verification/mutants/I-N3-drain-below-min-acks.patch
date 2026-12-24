@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index 43142077..96172fa9 100644
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -37,7 +37,7 @@ const _: () = assert!(DRAIN_RF >= kiseki_log::raft_shard_store::DRAINED_VOTERS);
+ /// How many healthy voters a drain leaves a shard: with fewer than its
+ /// `min_acks` it could take no writes (ADR-047 R3-2).
+ fn voters_to_keep(min_acks: usize) -> usize {
+-    DRAIN_RF.max(min_acks)
++    DRAIN_RF.max(min_acks.min(0))
+ }
+ 
+ /// How often each node re-plans the shards it leads.

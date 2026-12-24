@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index 6e5b7716..33c9338c 100644
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -140,7 +140,7 @@ pub(crate) fn plan_keeping_base(
+ /// one more voter to settle that number.
+ fn hold_removal(step: DrainStep, min_acks: Option<usize>) -> DrainStep {
+     match step {
+-        DrainStep::Remove(_) if min_acks.is_none() => DrainStep::Idle,
++        DrainStep::Remove(_) if min_acks == Some(0) => DrainStep::Idle,
+         step => step,
+     }
+ }

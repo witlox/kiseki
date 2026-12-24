@@ -3,7 +3,7 @@
 //! The gateway's perspective sequences carry it, so that a node which starts
 //! again, with its clock set back, mints none a second time.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 /// Count this start durably under `dir`; the count includes it.
@@ -31,12 +31,7 @@ pub fn count_start(dir: &Path) -> io::Result<u32> {
         Err(e) => return Err(e),
     };
     std::fs::create_dir_all(dir)?;
-    let new = dir.join("starts.new");
-    let mut file = std::fs::File::create(&new)?;
-    writeln!(file, "{starts}")?;
-    file.sync_all()?;
-    std::fs::rename(&new, &path)?;
-    std::fs::File::open(dir)?.sync_all()?;
+    kiseki_common::durable_file::replace(&path, format!("{starts}\n").as_bytes())?;
     Ok(starts)
 }
 

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
+index f783033e..4715e334 100644
+--- a/crates/kiseki-log/src/voter.rs
++++ b/crates/kiseki-log/src/voter.rs
+@@ -136,7 +136,7 @@ impl Voter {
+ 
+     /// Loss number `loss` is made good. A later one is not.
+     pub(crate) fn restored(&mut self, loss: u64) -> io::Result<()> {
+-        self.change(|r| r.incomplete &= r.losses != loss)
++        self.change(|r| r.incomplete &= r.losses < loss)
+     }
+ 
+     /// Everything answered is synced, and nothing more will be answered.

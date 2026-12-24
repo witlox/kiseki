@@ -1,0 +1,385 @@
+//! The round that moves a shard's settled floor (ADR-047 R3-2), as decisions
+//! over what the voters answered. [`crate::raft_shard_store`] asks them and
+//! proposes the result.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kiseki_common::ids::NodeId;
+use kiseki_common::time::HybridLogicalClock;
+
+use crate::intent::{IntentError, PerspectiveSeq};
+use crate::settled::Settled;
+use crate::voter::VoterView;
+
+/// How far the floor stays behind the clocks. A put that takes longer is
+/// refused.
+pub(crate) const LAG_MS: u64 = 10_000;
+
+/// What the voters answered, each once.
+pub type Views = BTreeMap<NodeId, VoterView>;
+
+/// The voters a leader counts, all of one membership.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Voters {
+    /// Their nodes.
+    pub ids: BTreeSet<u64>,
+    /// Log index of the membership.
+    pub index: u64,
+    /// It is the step between two memberships.
+    pub joint: bool,
+}
+
+impl Voters {
+    /// Whether `min_acks` of them stay once the `draining` nodes are gone.
+    pub(crate) fn can_give(&self, min_acks: usize, draining: &BTreeSet<u64>) -> bool {
+        !self.joint && self.ids.difference(draining).count() >= min_acks
+    }
+}
+
+/// How many complete voters every acknowledged intent has one among:
+/// `N − min_acks + 1`, and at least a majority.
+#[must_use]
+pub fn overlap(voters: usize, min_acks: usize) -> usize {
+    (voters + 1)
+        .saturating_sub(min_acks)
+        .max(voters / 2 + 1)
+        .min(voters.max(1))
+}
+
+/// Refuse unless every intent that `min_acks` of the `voters` acknowledged
+/// is in these views, or in the log: `overlap` of them are complete, or all
+/// voters answered. (A power loss may have taken an intent from some, but
+/// under F2 not from all that held it.)
+///
+/// # Errors
+/// [`IntentError::InsufficientQuorum`].
+pub fn require_overlap(
+    views: &Views,
+    voters: &BTreeSet<u64>,
+    min_acks: usize,
+) -> Result<(), IntentError> {
+    let of_voters = || views.iter().filter(|(node, _)| voters.contains(&node.0));
+    let need = overlap(voters.len(), min_acks);
+    let have = of_voters().filter(|(_, v)| v.loss.is_none()).count();
+    let all = !voters.is_empty() && of_voters().count() == voters.len();
+    if have >= need || all {
+        Ok(())
+    } else {
+        Err(IntentError::InsufficientQuorum { have, need })
+    }
+}
+
+/// The floor a round may ask for: what a majority of the clocks has passed by
+/// [`LAG_MS`], or what is `barred`, if that is above `floor`.
+pub(crate) fn next_floor(
+    clocks: &BTreeMap<NodeId, u64>,
+    voters: &BTreeSet<u64>,
+    floor: Option<PerspectiveSeq>,
+    barred: Option<PerspectiveSeq>,
+) -> Option<PerspectiveSeq> {
+    let of_voters = clocks.iter().filter(|(node, _)| voters.contains(&node.0));
+    let mut times: Vec<u64> = of_voters.map(|(_, ms)| *ms).collect();
+    times.sort_unstable_by(|a, b| b.cmp(a));
+    let reached = times.get(voters.len() / 2)?;
+    let next = PerspectiveSeq(HybridLogicalClock {
+        physical_ms: reached.checked_sub(LAG_MS)?,
+        logical: u32::MAX,
+        node_id: NodeId(u64::MAX),
+    });
+    Some(next).max(barred).filter(|next| Some(*next) > floor)
+}
+
+/// The highest sequence that so many voters have promised to refuse that the
+/// others are too few to acknowledge it.
+///
+/// Promises can be ahead of the clocks: these jumped, the leader was lost
+/// before it proposed the floor, and they were set back. The shard then takes
+/// no writes until its floor is there. The promise of a voter that the others
+/// can do without is left alone: a floor ahead of the clocks takes every shard
+/// of the cluster with it.
+pub(crate) fn barred(
+    promises: &BTreeMap<NodeId, PerspectiveSeq>,
+    voters: &BTreeSet<u64>,
+    min_acks: usize,
+) -> Option<PerspectiveSeq> {
+    let of_voters = promises.iter().filter(|(n, _)| voters.contains(&n.0));
+    let mut seqs: Vec<PerspectiveSeq> = of_voters.map(|(_, seq)| *seq).collect();
+    seqs.sort_unstable_by(|a, b| b.cmp(a));
+    let quorum = min_acks.max(voters.len() / 2 + 1);
+    seqs.get(voters.len().saturating_sub(quorum)).copied()
+}
+
+/// One gather, and what the leader knew when it began.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Gathered {
+    pub voters: Voters,
+    /// What the voters were asked to promise.
+    pub asked: Option<PerspectiveSeq>,
+    /// The losses that earlier gathers had shown.
+    pub losses: BTreeMap<NodeId, u64>,
+    pub views: Views,
+}
+
+/// What a gather allows once the log has the intents it returned.
+#[derive(Debug, Default)]
+pub(crate) struct Settling {
+    floor: Option<(PerspectiveSeq, u64)>,
+    below: BTreeSet<PerspectiveSeq>,
+    losses: Vec<(NodeId, u64)>,
+    all: BTreeSet<PerspectiveSeq>,
+}
+
+impl Settling {
+    pub(crate) fn of(gathered: &Gathered, min_acks: usize) -> Self {
+        let Gathered {
+            voters,
+            asked,
+            losses,
+            views,
+        } = gathered;
+        let seqs = views.values().flat_map(|v| &v.pending);
+        let all: BTreeSet<_> = seqs.map(|i| i.perspective_seq).collect();
+        let mut settling = Self::default();
+        if voters.joint {
+            return settling;
+        }
+        if let Some(floor) = *asked {
+            // Only an answer that promises it counts.
+            let mut promised = views.clone();
+            promised.retain(|_, v| v.sealed || v.promise >= Some(floor));
+            if require_overlap(&promised, &voters.ids, min_acks).is_ok() {
+                settling.floor = Some((floor, voters.index));
+                settling.below = all.range(..=floor).copied().collect();
+            }
+        }
+        // A loss is made good by the answers of all voters. It must have been
+        // known before they were asked: a voter that answered before another
+        // one's loss may have acknowledged an intent with it in between.
+        if voters.ids.iter().all(|n| views.contains_key(&NodeId(*n))) {
+            let lost = views.iter().filter_map(|(n, v)| Some((*n, v.loss?)));
+            settling.losses = lost.filter(|(n, l)| losses.get(n) == Some(l)).collect();
+            settling.all = all;
+        }
+        settling
+    }
+
+    /// The floor to propose, and the membership it was counted with, once the
+    /// log has everything at or below it. Answers it once.
+    pub(crate) fn floor_due(&mut self, settled: &Settled) -> Option<(PerspectiveSeq, u64)> {
+        self.below.retain(|s| !settled.covers(*s));
+        self.floor.take_if(|_| self.below.is_empty())
+    }
+
+    /// The losses that are made good, once the log has everything that was
+    /// returned. Answers them once.
+    pub(crate) fn losses_due(&mut self, settled: &Settled) -> Vec<(NodeId, u64)> {
+        if self.losses.is_empty() {
+            return Vec::new();
+        }
+        self.all.retain(|s| !settled.covers(*s));
+        if self.all.is_empty() {
+            std::mem::take(&mut self.losses)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.floor.is_none() && self.losses.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::intent::test_intent;
+
+    fn at(ms: u64) -> PerspectiveSeq {
+        test_intent(ms).perspective_seq
+    }
+
+    fn view(pending: &[u64]) -> VoterView {
+        VoterView {
+            pending: pending.iter().map(|ms| test_intent(*ms)).collect(),
+            ..VoterView::default()
+        }
+    }
+
+    fn lost(pending: &[u64]) -> VoterView {
+        VoterView {
+            loss: Some(1),
+            ..view(pending)
+        }
+    }
+
+    fn views<const N: usize>(of: [(u64, VoterView); N]) -> Views {
+        of.into_iter().map(|(n, v)| (NodeId(n), v)).collect()
+    }
+
+    fn voters(n: u64) -> BTreeSet<u64> {
+        (1..=n).collect()
+    }
+
+    #[test]
+    fn overlap_meets_every_acknowledgement() {
+        for n in 1..=7 {
+            for acks in 1..=n {
+                assert!(overlap(n, acks) + acks > n, "{n} voters, {acks} acks");
+                assert!(overlap(n, acks) <= n);
+                assert!(2 * overlap(n, acks) > n);
+            }
+        }
+        assert_eq!(overlap(3, 2), 2);
+        assert_eq!(overlap(6, 2), 5);
+        assert_eq!(overlap(1, 2), 1);
+    }
+
+    /// I-L16, I-V3: a voter that may have lost its last writes does not
+    /// vouch for them, unless every voter answered.
+    #[test]
+    fn a_voter_with_a_loss_counts_only_among_all() {
+        let ask = |v: Views| require_overlap(&v, &voters(3), 2).is_ok();
+        assert!(ask(views([(1, view(&[])), (2, view(&[]))])));
+        assert!(!ask(views([(1, view(&[])), (2, lost(&[]))])));
+        assert!(ask(views([(1, view(&[])), (2, lost(&[])), (3, lost(&[]))])));
+        // A node that is no voter counts for nothing.
+        assert!(!ask(views([(1, view(&[])), (9, view(&[]))])));
+        assert!(require_overlap(&Views::new(), &voters(0), 2).is_err());
+    }
+
+    #[test]
+    fn the_floor_follows_the_clocks_of_a_majority() {
+        let next = |clocks: &[(u64, u64)], floor| {
+            let clocks = clocks.iter().map(|(n, ms)| (NodeId(*n), *ms)).collect();
+            next_floor(&clocks, &voters(3), floor, None).map(|f| f.0.physical_ms)
+        };
+        // One fast clock does not move it, one slow clock does not hold it.
+        assert_eq!(
+            next(&[(1, 90_000), (2, 30_000), (3, 0)], None),
+            Some(20_000)
+        );
+        assert_eq!(next(&[(1, 90_000)], None), None, "no majority");
+        assert_eq!(next(&[(1, 90_000), (9, 90_000)], None), None);
+        assert_eq!(next(&[(1, 9_000), (2, 9_000)], None), None);
+        assert_eq!(next(&[(1, 30_000), (2, 30_000)], Some(at(20_001))), None);
+    }
+
+    #[test]
+    fn a_voter_that_leaves_gives_no_acks() {
+        let four = |joint| Voters {
+            ids: voters(4),
+            index: 1,
+            joint,
+        };
+        assert!(four(false).can_give(4, &[9].into()));
+        assert!(!four(false).can_give(4, &[2].into()));
+        assert!(!four(true).can_give(2, &[].into()));
+    }
+
+    /// Only a promise that leaves too few voters for a write is followed.
+    #[test]
+    fn a_promise_counts_once_the_others_are_too_few() {
+        let of = |promises: &[(u64, u64)], n, min_acks| {
+            let promises = promises.iter().map(|(n, ms)| (NodeId(*n), at(*ms)));
+            barred(&promises.collect(), &voters(n), min_acks)
+        };
+        assert_eq!(of(&[(1, 90)], 3, 2), None);
+        assert_eq!(of(&[(1, 90), (2, 5), (3, 5)], 3, 2), Some(at(5)));
+        assert_eq!(of(&[(1, 90), (2, 80), (3, 5)], 3, 2), Some(at(80)));
+        assert_eq!(of(&[(1, 90), (9, 90)], 3, 2), None, "9 is no voter");
+        assert_eq!(of(&[(1, 90), (2, 90)], 5, 2), None);
+        assert_eq!(of(&[(1, 90), (2, 90), (3, 90)], 5, 2), Some(at(90)));
+        // Every voter is needed.
+        assert_eq!(of(&[(1, 90)], 3, 3), Some(at(90)));
+    }
+
+    #[test]
+    fn the_floor_catches_up_with_what_is_barred() {
+        let clocks = [(NodeId(1), 30_000), (NodeId(2), 30_000)].into();
+        let next = |floor, barred| next_floor(&clocks, &voters(3), floor, barred);
+        assert_eq!(next(None, Some(at(90_000))), Some(at(90_000)));
+        assert_eq!(next(Some(at(90_000)), Some(at(90_000))), None);
+        assert!(next(None, Some(at(1))) > Some(at(1)));
+    }
+
+    fn gathered(asked: u64, views: Views) -> Gathered {
+        Gathered {
+            voters: Voters {
+                ids: voters(3),
+                index: 7,
+                joint: false,
+            },
+            asked: Some(at(asked)),
+            losses: BTreeMap::new(),
+            views,
+        }
+    }
+
+    fn log_of(seqs: &[u64]) -> Settled {
+        let mut log = Settled::default();
+        assert!(seqs.iter().all(|ms| log.enter(at(*ms))));
+        log
+    }
+
+    fn promised(ms: u64, view: VoterView) -> VoterView {
+        VoterView {
+            promise: Some(at(ms)),
+            ..view
+        }
+    }
+
+    /// I-L16: the floor moves only once the log has every intent the answers
+    /// held at or below it.
+    #[test]
+    fn a_floor_waits_for_what_the_answers_held() {
+        let two = views([
+            (1, promised(5, view(&[3]))),
+            (2, promised(5, view(&[4, 9]))),
+        ]);
+        let mut settling = Settling::of(&gathered(5, two), 2);
+        assert_eq!(settling.floor_due(&log_of(&[3])), None);
+        let log = log_of(&[3, 4]);
+        assert_eq!(settling.floor_due(&log), Some((at(5), 7)));
+        assert_eq!(settling.floor_due(&log), None, "once");
+        assert!(settling.is_done());
+    }
+
+    #[test]
+    fn a_floor_needs_the_promise_of_enough_voters() {
+        let log = Settled::default();
+        let due = |g: &Gathered| Settling::of(g, 2).floor_due(&log).is_some();
+        let kept = promised(5, view(&[]));
+        assert!(due(&gathered(
+            5,
+            views([(1, kept.clone()), (2, kept.clone())])
+        )));
+        let older = promised(4, view(&[]));
+        assert!(!due(&gathered(5, views([(1, kept.clone()), (2, older)]))));
+        // A sealed voter acknowledges nothing any more.
+        let sealed = VoterView {
+            sealed: true,
+            ..view(&[])
+        };
+        assert!(due(&gathered(5, views([(1, kept.clone()), (2, sealed)]))));
+        let mut joint = gathered(5, views([(1, kept.clone()), (2, kept)]));
+        joint.voters.joint = true;
+        assert!(!due(&joint));
+    }
+
+    /// A loss is made good by the answers of all, once the log has all of
+    /// them, and only if it was known before they were asked.
+    #[test]
+    fn a_loss_is_made_good_by_the_answers_of_all() {
+        let all = || views([(1, view(&[3])), (2, lost(&[])), (3, view(&[9]))]);
+        let mut round = gathered(5, all());
+        let log = log_of(&[3, 9]);
+        let due = |g: &Gathered, log: &Settled| Settling::of(g, 2).losses_due(log);
+        assert_eq!(due(&round, &log), [], "it may have happened meanwhile");
+        round.losses.insert(NodeId(2), 1);
+        assert_eq!(due(&round, &log), [(NodeId(2), 1)]);
+        assert_eq!(due(&round, &log_of(&[3])), []);
+        round.views.remove(&NodeId(3));
+        assert_eq!(due(&round, &log), []);
+    }
+}

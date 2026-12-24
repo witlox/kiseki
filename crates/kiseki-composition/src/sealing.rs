@@ -179,6 +179,14 @@ impl LogOps for SealedLog {
         self.inner.put_intent_and_fan(shard_id, intent).await
     }
 
+    async fn await_intent_room(&self, shard_id: ShardId) {
+        self.inner.await_intent_room(shard_id).await;
+    }
+
+    fn settled_ms(&self) -> u64 {
+        self.inner.settled_ms()
+    }
+
     async fn increment_chunk_refcount(
         &self,
         shard_id: ShardId,

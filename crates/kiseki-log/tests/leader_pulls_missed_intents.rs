@@ -180,8 +180,7 @@ fn an_intent_the_leader_missed_reaches_the_log_unprompted() {
             .put(stranded.clone())
             .unwrap();
     }
-    // No election, no POSIX read. The bound is well inside the 60 s dedup
-    // window, after which election recovery would drop the intent as ancient.
+    // No election, no POSIX read.
     let deadline = Instant::now() + Duration::from_secs(30);
     while tip(leader) == before {
         assert!(

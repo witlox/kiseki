@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index f05be71d..4998050c 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -118,7 +118,7 @@ impl Settling {
+         if let Some(floor) = *asked {
+             // Only an answer that promises it counts.
+             let mut promised = views.clone();
+-            promised.retain(|_, v| v.sealed || v.promise >= Some(floor));
++            promised.retain(|_, v| v.sealed || v.promise <= Some(floor));
+             if require_overlap(&promised, &voters.ids, min_acks).is_ok() {
+                 settling.floor = Some((floor, voters.index));
+                 settling.below = all.range(..=floor).copied().collect();

@@ -37,6 +37,8 @@ pub mod raft;
 pub mod raft_intent_sink;
 pub mod raft_shard_store;
 pub mod raft_store;
+pub mod round;
+pub mod settled;
 pub mod shard;
 pub mod shard_committer;
 pub mod shard_inline_threshold;
@@ -48,6 +50,7 @@ pub mod store;
 #[path = "../tests/common/sealed.rs"]
 mod test_sealed;
 pub mod traits;
+pub mod voter;
 pub mod watermark;
 
 pub use delta::{Delta, DeltaHeader, DeltaPayload, OperationType};

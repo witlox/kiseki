@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index eaef1b77..6c08c2df 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2542,7 +2542,7 @@ impl FloorRounds {
+                 }
+             });
+         }
+-        for (node, loss) in losses {
++        for (node, loss) in losses.into_iter().take(0) {
+             tracing::info!(shard_id = %shard_id.0, node = node.0, loss, "the log has what this voter may have lost");
+             if node == self.local {
+                 if let Err(e) = intents.restored(loss) {

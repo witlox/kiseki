@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index f05be71d..c8230000 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -53,7 +53,7 @@ pub fn require_overlap(
+ ) -> Result<(), IntentError> {
+     let of_voters = || views.iter().filter(|(node, _)| voters.contains(&node.0));
+     let need = overlap(voters.len(), min_acks);
+-    let have = of_voters().filter(|(_, v)| v.loss.is_none()).count();
++    let have = of_voters().filter(|(_, v)| v.loss.is_none() || !v.sealed).count();
+     let all = !voters.is_empty() && of_voters().count() == voters.len();
+     if have >= need || all {
+         Ok(())

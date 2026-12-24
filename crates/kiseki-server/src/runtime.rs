@@ -4293,24 +4293,31 @@ pub async fn run_main(
     // server cleans up — and on a `--features pprof` build the
     // outer main can render a flamegraph SVG before exit. The BDD
     // harness sends SIGTERM; the profile driver does too.
-    let shutdown = async {
-        let mut sigterm = match tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        ) {
-            Ok(s) => s,
+    let shards_to_stop = raft_shard_store_for_admin.clone();
+    let shutdown = async move {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("data-path: SIGINT received, draining...");
+                    }
+                    _ = sigterm.recv() => {
+                        tracing::info!("data-path: SIGTERM received, draining...");
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "data-path: SIGTERM listener failed; falling back to SIGINT only");
                 let _ = tokio::signal::ctrl_c().await;
                 tracing::info!("data-path: SIGINT received, draining...");
-                return;
             }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("data-path: SIGINT received, draining...");
-            }
-            _ = sigterm.recv() => {
-                tracing::info!("data-path: SIGTERM received, draining...");
+        }
+        // ADR-047 R3-3: a voter that did not stop cleanly before its machine
+        // reboots has to be made good before it counts again. Not after the
+        // drain, which a client that stays connected can hold up.
+        if let Some(shards) = shards_to_stop {
+            if let Err(e) = tokio::task::spawn_blocking(move || shards.stop_acks()).await {
+                tracing::error!(error = %e, "the intent stores were not stopped");
             }
         }
         // D38b S1 review F4: the management listener drains with this one.

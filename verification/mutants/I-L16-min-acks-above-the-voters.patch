@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index e348def2..1a0e85d7 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2603,7 +2603,7 @@ impl FloorRounds {
+     /// the value is set, but `KISEKI_MIN_ACKS` can still be corrected. A voter
+     /// that is about to leave does not count.
+     fn propose_min_acks(&mut self, store: &Arc<OpenRaftLogStore>, draining: &BTreeSet<u64>) {
+-        if !store.voters().can_give(self.new_min_acks, draining) {
++        if !store.voters().can_give(1, draining) {
+             return;
+         }
+         let (store, min_acks) = (Arc::clone(store), self.new_min_acks);

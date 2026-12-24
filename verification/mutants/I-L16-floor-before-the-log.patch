@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index f05be71d..a65cc811 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -139,7 +139,7 @@ impl Settling {
+     /// log has everything at or below it. Answers it once.
+     pub(crate) fn floor_due(&mut self, settled: &Settled) -> Option<(PerspectiveSeq, u64)> {
+         self.below.retain(|s| !settled.covers(*s));
+-        self.floor.take_if(|_| self.below.is_empty())
++        self.floor.take()
+     }
+ 
+     /// The losses that are made good, once the log has everything that was

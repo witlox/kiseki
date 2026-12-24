@@ -1,0 +1,309 @@
+//! ADR-047 Rev-3 on a real 3-voter durable shard: what a voter may vouch for
+//! after a power loss, and the settled floor (`I-L16`, `I-V3`).
+//!
+//! Plain `#[test]` with an owned runtime, as in `intent_put_and_fan.rs`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::doc_markdown)]
+
+#[path = "common/sealed.rs"]
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+use kiseki_log::delta::OperationType;
+use kiseki_log::error::LogError;
+use kiseki_log::intent::{FjallIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
+use kiseki_log::shard::ShardConfig;
+use kiseki_log::traits::{
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest,
+};
+use kiseki_log::RaftShardStore;
+
+const SHARD: ShardId = ShardId(uuid::Uuid::from_u128(0x5e77_0001));
+const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(0x5e77_0002));
+
+fn now_ms() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    u64::try_from(now.as_millis()).unwrap()
+}
+
+/// A write named `key`, sequenced at `physical_ms`.
+fn intent(physical_ms: u64, key: u8) -> WriteIntent {
+    let hlc = HybridLogicalClock {
+        physical_ms,
+        logical: 0,
+        node_id: NodeId(u64::from(key)),
+    };
+    WriteIntent {
+        perspective_seq: PerspectiveSeq(hlc),
+        idempotency_key: None,
+        append: AppendChunkAndDeltaRequest {
+            delta: AppendDeltaRequest {
+                shard_id: SHARD,
+                tenant_id: TENANT,
+                operation: OperationType::Create,
+                timestamp: DeltaTimestamp {
+                    hlc,
+                    wall: WallTime {
+                        millis_since_epoch: physical_ms,
+                        timezone: "UTC".into(),
+                    },
+                    quality: ClockQuality::Ntp,
+                },
+                hashed_key: [key; 32],
+                chunk_refs: vec![],
+                payload: common::sealed(&[key]),
+                has_inline_data: false,
+            },
+            new_chunks: vec![],
+            inline_payloads: vec![],
+        },
+    }
+}
+
+struct Cluster {
+    peers: BTreeMap<u64, String>,
+    dirs: BTreeMap<u64, tempfile::TempDir>,
+    up: BTreeMap<u64, RaftShardStore>,
+    rt: tokio::runtime::Runtime,
+}
+
+impl Cluster {
+    fn new(nodes: u64) -> Self {
+        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let held: Vec<_> = (0..nodes).map(|_| bind()).collect();
+        let addr = |i: u64| {
+            let listener = &held[usize::try_from(i).unwrap() - 1];
+            listener.local_addr().unwrap().to_string()
+        };
+        let peers = (1..=nodes).map(|i| (i, addr(i))).collect();
+        drop(held);
+        let mut cluster = Self {
+            peers,
+            dirs: (1..=nodes)
+                .map(|i| (i, tempfile::tempdir().unwrap()))
+                .collect(),
+            up: BTreeMap::new(),
+            rt: tokio::runtime::Runtime::new().unwrap(),
+        };
+        (1..=nodes).for_each(|i| cluster.start(i));
+        cluster.up[&1].initialize_shard(SHARD).unwrap();
+        cluster
+    }
+
+    fn start(&mut self, node: u64) {
+        let dir = Some(self.dirs[&node].path().to_path_buf());
+        let store = RaftShardStore::new(node, self.peers.clone(), dir);
+        let addr = &self.peers[&node];
+        store.create_shard(
+            SHARD,
+            TENANT,
+            NodeId(node),
+            ShardConfig::default(),
+            Some(addr),
+        );
+        self.up.insert(node, store);
+    }
+
+    fn stop(&mut self, node: u64) {
+        drop(self.up.remove(&node));
+    }
+
+    fn intents(&self, node: u64) -> PathBuf {
+        self.dirs[&node]
+            .path()
+            .join(SHARD.0.to_string())
+            .join("intents")
+    }
+
+    /// A stopped node's machine lost power, and with it its last intents. What
+    /// is left is the voter's record of an earlier boot (its first 16 bytes),
+    /// without the mark of a clean stop (the next one).
+    fn lose_intents(&self, node: u64) {
+        let path = self.intents(node);
+        std::fs::remove_dir_all(&path).unwrap();
+        let record = path.with_extension("voter");
+        let mut bytes = std::fs::read(&record).unwrap();
+        assert_eq!(bytes[16], 1, "the node was stopped cleanly");
+        bytes[0] ^= 1;
+        bytes[16] = 0;
+        std::fs::write(&record, bytes).unwrap();
+    }
+
+    fn leader(&self) -> u64 {
+        let any = self.up.values().next().unwrap();
+        let mut leader = None;
+        eventually("a leader", || {
+            leader = any.membership_view(SHARD).unwrap().leader;
+            leader.is_some_and(|l| self.up.contains_key(&l))
+        });
+        leader.unwrap()
+    }
+
+    fn write(&self, node: u64, write: WriteIntent) -> Result<(), LogError> {
+        let store = &self.up[&node];
+        self.rt.block_on(store.put_intent_and_fan(SHARD, write))
+    }
+
+    fn barrier(&self) -> Result<SequenceNumber, LogError> {
+        let (_, any) = self.up.first_key_value().unwrap();
+        self.rt.block_on(any.posix_read_barrier(SHARD))
+    }
+
+    /// How often each key is in the log of `node`, in the log's order.
+    fn log(&self, node: u64) -> Vec<u8> {
+        let all = ReadDeltasRequest {
+            shard_id: SHARD,
+            from: SequenceNumber(1),
+            to: SequenceNumber(u64::MAX),
+        };
+        let deltas = self.rt.block_on(self.up[&node].read_deltas(all)).unwrap();
+        deltas.iter().map(|d| d.header.hashed_key[0]).collect()
+    }
+}
+
+fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !holds() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// I-V3, I-V5: an acknowledged write is on B and C. B loses power before it
+/// synced the intent, and C is cut off. No barrier may be given until C is
+/// back: A and B are enough to answer, and neither knows of the write.
+#[test]
+#[ignore = "slow: 3-node Raft with restarts"]
+fn a_barrier_does_not_count_a_voter_that_lost_its_last_writes() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    cluster.stop(2);
+    cluster.stop(3);
+    let held = FjallIntentStore::open(&cluster.intents(3)).unwrap();
+    held.put(intent(now_ms(), 2)).unwrap();
+    held.flush().unwrap();
+    drop(held);
+    cluster.lose_intents(2);
+
+    cluster.start(2);
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until {
+        let given = cluster.barrier();
+        assert!(given.is_err(), "a barrier missed the write: {given:?}");
+    }
+
+    cluster.start(3);
+    eventually("a barrier with all three", || cluster.barrier().is_ok());
+    assert_eq!(cluster.log(1), [1, 2]);
+
+    // The log has what B lost, so B counts again, without C.
+    std::thread::sleep(Duration::from_secs(12));
+    cluster.stop(3);
+    eventually("a barrier without C", || cluster.barrier().is_ok());
+}
+
+/// I-L16: a write enters the log once however late it is sent again, and one
+/// the settled floor has passed is refused.
+#[test]
+#[ignore = "slow: waits for the settled floor, 10 s behind the clocks"]
+fn a_write_enters_the_log_once_and_none_below_the_floor() {
+    let cluster = Cluster::new(3);
+    let first = intent(now_ms(), 1);
+    eventually("a write", || cluster.write(1, first.clone()).is_ok());
+    for node in 1..=3 {
+        cluster.write(node, first.clone()).unwrap();
+    }
+    let store = cluster.up[&2].intent_store(SHARD).unwrap();
+    eventually("the floor", || {
+        cluster
+            .up
+            .values()
+            .all(|s| s.settled_ms() > first.perspective_seq.0.physical_ms + 10_000)
+    });
+    for node in 1..=3 {
+        cluster.write(node, first.clone()).unwrap_err();
+        let late = intent(first.perspective_seq.0.physical_ms, 2);
+        cluster.write(node, late).unwrap_err();
+        cluster
+            .write(node, intent(now_ms() + 60_000, 3))
+            .unwrap_err();
+    }
+    cluster.write(3, intent(now_ms(), 4)).unwrap();
+    // A restore is not an acknowledgement. What it brings back does not enter
+    // the log, and does not hold up a barrier.
+    store.put(first).unwrap();
+    cluster.barrier().unwrap();
+    eventually("the store is pruned", || store.pending_len().unwrap() == 0);
+    assert_eq!(cluster.log(2), [1, 4]);
+}
+
+/// A drain leaves a shard three voters, however many it began with. It still
+/// takes writes then with one of them down.
+#[test]
+#[ignore = "slow: 5-node Raft with two membership changes"]
+fn a_shard_that_shrank_to_three_voters_takes_writes_with_one_down() {
+    let mut cluster = Cluster::new(5);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let mut others = (1..=5).filter(|n| *n != leader);
+    for gone in others.by_ref().take(2) {
+        eventually("a removal", || {
+            let store = &cluster.up[&leader];
+            let removed = cluster
+                .rt
+                .block_on(store.seal_and_remove_member(SHARD, gone));
+            removed.is_ok()
+        });
+        cluster.stop(gone);
+    }
+    cluster.stop(others.next().unwrap());
+    eventually("a write with one of three down", || {
+        cluster.write(leader, intent(now_ms(), 2)).is_ok()
+    });
+}
+
+/// A leader that is told to stop acknowledges nothing, but the others still
+/// do, and it incorporates their writes until its process ends.
+#[test]
+#[ignore = "slow: 3-node Raft"]
+fn a_stopping_leader_still_incorporates_what_the_others_acknowledge() {
+    let cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let other = (1..=3).find(|n| *n != leader).unwrap();
+    cluster.up[&leader].stop_acks();
+    cluster.write(other, intent(now_ms(), 2)).unwrap();
+    eventually("a barrier", || cluster.barrier().is_ok());
+    assert_eq!(cluster.leader(), leader, "the test needs the same leader");
+    assert_eq!(cluster.log(leader), [1, 2]);
+}
+
+/// A shard with fewer voters than `KISEKI_MIN_ACKS` refuses writes, and the
+/// setting can still be corrected.
+#[test]
+#[ignore = "slow: 3-node Raft with a restart; sets the environment"]
+fn min_acks_is_not_fixed_before_the_shard_has_the_voters() {
+    std::env::set_var("KISEKI_MIN_ACKS", "4");
+    let mut cluster = Cluster::new(3);
+    cluster.leader();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(cluster.up[&1].shard_min_acks(SHARD), None);
+    cluster.write(1, intent(now_ms(), 1)).unwrap_err();
+    std::env::remove_var("KISEKI_MIN_ACKS");
+    for node in 1..=3 {
+        cluster.stop(node);
+        cluster.start(node);
+    }
+    eventually("a write", || cluster.write(1, intent(now_ms(), 2)).is_ok());
+    assert_eq!(cluster.up[&1].shard_min_acks(SHARD), Some(2));
+}
