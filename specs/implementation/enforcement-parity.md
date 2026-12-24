@@ -17683,3 +17683,7 @@ Next item: UNBUILT, #341. The unit (`inplace_client_cache_kernel`) and the bridg
 4. To check first: that the FUSE crate can invalidate an inode's pages, and what `mmap` keeps.
 
 Target: UNBUILT to ENFORCED, if the bridge's hypothesis holds for all of it; else WIRED.
+
+**Owner decision (2026-12-24, #540): how long pruning waits for an unreachable node is a setting with a default.** Default 24 h, `0` = for ever; details and what it amends are in
+`specs/escalations/2026-12-22-a-dead-node-stalls-pruning-on-every-namespace-shard.md`. Not built. It moves no verdict, so it is queued after I-CC12; it touches the kernel and bridges of I-L4 and
+I-V1, so it needs `make verify-lean` and an adversary review.
