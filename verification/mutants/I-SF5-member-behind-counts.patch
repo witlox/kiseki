@@ -1,0 +1,15 @@
+I-SF5: a member whose log is behind counts as one that has everything.
+
+diff --git a/crates/kiseki-log/src/payloads.rs b/crates/kiseki-log/src/payloads.rs
+index 53740c44..9245e2ac 100644
+--- a/crates/kiseki-log/src/payloads.rs
++++ b/crates/kiseki-log/src/payloads.rs
+@@ -111,7 +111,7 @@ pub(crate) async fn ask_member(
+                     break;
+                 }
+             };
+-            if answer.holds_upto.is_none_or(|p| p < upto) {
++            if answer.holds_upto.is_none() {
+                 heard = Heard::Some;
+             }
+             let asked: HashSet<[u8; 32]> = ask.iter().copied().collect();

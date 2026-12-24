@@ -1020,6 +1020,19 @@ pub async fn acquire_cluster_3_base_transfer() -> Result<Arc<Mutex<ClusterHarnes
     .await
 }
 
+static CLUSTER_3_SNAPSHOTS: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster whose shards build a Raft snapshot every 5
+/// entries, so that a member that was away soon needs one to catch up. A
+/// singleton of its own: the scenario stops a node.
+pub async fn acquire_cluster_3_snapshots() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_SNAPSHOTS, "3-node snapshots", || {
+        let often = ("KISEKI_RAFT_SNAPSHOT_LOGS".to_owned(), "5".to_owned());
+        ClusterHarness::start_with_env(NODE_COUNT_3, vec![often])
+    })
+    .await
+}
+
 static CLUSTER_3_SPLIT_ROUTING: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 3-node cluster of its own for split-routing scenarios, which

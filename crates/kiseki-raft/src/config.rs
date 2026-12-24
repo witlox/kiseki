@@ -40,6 +40,11 @@ impl KisekiRaftConfig {
             election_timeout_max: 3000,
             max_payload_entries: 300,
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(snapshot_logs),
+            // Entries kept behind a snapshot, for a member that is a little
+            // behind. No more than one interval's worth, or snapshots taken
+            // more often would not shorten the log.
+            max_in_snapshot_log_to_keep: snapshot_logs
+                .min(openraft::Config::default().max_in_snapshot_log_to_keep),
             ..openraft::Config::default()
         };
         Arc::new(config.validate().unwrap_or_else(|e| {

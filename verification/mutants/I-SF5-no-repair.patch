@@ -1,0 +1,15 @@
+I-SF5: the node never fetches in the background what it lacks.
+
+diff --git a/crates/kiseki-server/src/payload_repair.rs b/crates/kiseki-server/src/payload_repair.rs
+index 6ddbf0c6..9738cd6b 100644
+--- a/crates/kiseki-server/src/payload_repair.rs
++++ b/crates/kiseki-server/src/payload_repair.rs
+@@ -123,7 +123,7 @@ pub(crate) fn spawn(
+         loop {
+             tick.tick().await;
+             for shard in log.shard_ids() {
+-                let Some(upto) = log.payloads_owed(shard) else {
++                let Some(upto) = log.payloads_owed(shard).filter(|_| false) else {
+                     continue;
+                 };
+                 if retry

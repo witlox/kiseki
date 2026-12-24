@@ -1,0 +1,16 @@
+I-SF5: a pass runs before the rows of the snapshot are there, finds nothing
+missing and removes the mark.
+
+diff --git a/crates/kiseki-server/src/payload_repair.rs b/crates/kiseki-server/src/payload_repair.rs
+index 6ddbf0c6..5a2c8c41 100644
+--- a/crates/kiseki-server/src/payload_repair.rs
++++ b/crates/kiseki-server/src/payload_repair.rs
+@@ -102,7 +102,7 @@ async fn has_rows_upto(
+     upto: u64,
+ ) -> bool {
+     let upto = match (upto, log.shard_health(shard).await) {
+-        (u64::MAX, Ok(health)) => health.tip.0,
++        (_, Ok(health)) => upto.min(health.tip.0),
+         _ => upto,
+     };
+     rows.with_storage_locked(|s| s.last_applied_seq(shard))

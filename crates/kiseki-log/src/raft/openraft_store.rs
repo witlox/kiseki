@@ -66,6 +66,22 @@ pub struct OpenRaftLogStore {
     /// current sliding window. When rate exceeds budget, the effective
     /// inline threshold drops to floor.
     inline_rate: std::sync::Mutex<InlineRateMeter>,
+    /// I-SF5: whether bytes of small objects may be missing here.
+    pub(crate) payload_mark: Option<Arc<crate::payloads::PayloadMark>>,
+}
+
+/// The path of the shard's snapshot, and its payload mark (I-SF5).
+type OnDisk = (std::path::PathBuf, Arc<crate::payloads::PayloadMark>);
+
+/// What the shard's state machine keeps in the data directory.
+fn on_disk(data_dir: &std::path::Path, shard_id: ShardId) -> Result<OnDisk, LogError> {
+    // #372 (D28a): beside the shard's Raft log, which it lets openraft purge.
+    let path = data_dir
+        .join("raft")
+        .join(format!("shard-{}.snapshot", shard_id.0));
+    let mark = crate::payloads::PayloadMark::open(&path)
+        .map_err(|e| LogError::StoreConstruction(format!("payload mark: {e}")))?;
+    Ok((path, mark))
 }
 
 /// Sliding-window rate meter for inline write throughput (I-SF7).
@@ -213,14 +229,12 @@ impl OpenRaftLogStore {
         if let Some(store) = inline_store {
             sm_inner = sm_inner.with_inline_store(store);
         }
+        let on_disk = data_dir.map(|dir| on_disk(dir, shard_id)).transpose()?;
+        sm_inner.payload_mark = on_disk.as_ref().map(|(_, mark)| Arc::clone(mark));
         let state_inner = Arc::new(tokio::sync::Mutex::new(sm_inner));
         let mut state_machine = ShardStateMachine::new(Arc::clone(&state_inner));
-        if let Some(dir) = data_dir {
-            // #372 (D28a): beside the shard's Raft log, which it lets openraft purge.
-            state_machine = state_machine.with_snapshot_path(
-                dir.join("raft")
-                    .join(format!("shard-{}.snapshot", shard_id.0)),
-            );
+        if let Some((path, _)) = &on_disk {
+            state_machine = state_machine.with_snapshot_path(path.clone());
         }
 
         // Select log store backend: persistent (fjall) or in-memory.
@@ -320,6 +334,7 @@ impl OpenRaftLogStore {
             tenant_id,
             local_node_id: node_id,
             inline_rate: std::sync::Mutex::new(InlineRateMeter::new(10)), // 10 MB/s default
+            payload_mark: on_disk.map(|(_, mark)| mark),
         })
     }
 
@@ -1207,6 +1222,14 @@ impl OpenRaftLogStore {
                 }
             })?;
         Ok(())
+    }
+
+    /// See [`crate::traits::LogOps::raft_log_range`].
+    pub(crate) fn log_range(&self) -> (u64, u64) {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let purged = metrics.purged.as_ref().map_or(0, |id| id.index);
+        (purged, metrics.last_log_index.unwrap_or(0))
     }
 
     /// Get the current tip sequence number from the state machine.

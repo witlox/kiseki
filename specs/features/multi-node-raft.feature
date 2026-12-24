@@ -731,6 +731,18 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And that follower's view is at or above the shard's GC boundary
     And no file of any node contains an object's name
 
+  # I-SF5 (escalation 2026-12-24): a small object's bytes travel in the log
+  # and are in no chunk store. A member that was away for more entries than
+  # the leader keeps gets a snapshot instead, and has to have the
+  # bytes all the same. Own cluster: it stops a node.
+  @integration @multi-node @cross-node
+  Scenario: A node that catches up by a Raft snapshot has the bytes of small objects (I-SF5)
+    Given a 3-node kiseki cluster that snapshots its shards often
+    When one follower stops while a client writes 400 small objects
+    And the stopped follower starts again
+    Then it serves every one of the small objects
+    And it says that it lacks none of their bytes
+
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is
   # still in flight when PUT returns success), so a follower can

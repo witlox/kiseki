@@ -736,6 +736,10 @@ async fn shard_leader(
     // I-L4: the shard's delta GC boundary on this node (everything below
     // it is pruned), so an operator, or a scenario, can see pruning progress.
     let gc_boundary = log.gc_boundary(shard_id).await.ok().map(|b| b.0);
+    // I-SF5: set while small objects' bytes may be missing on this node.
+    let payloads_owed = log.payloads_owed(shard_id);
+    // A member behind the purged part catches up by a snapshot.
+    let (raft_purged, raft_last) = log.raft_log_range(shard_id).unzip();
     match log.shard_health(shard_id).await {
         Ok(info) => (
             axum::http::StatusCode::OK,
@@ -748,6 +752,10 @@ async fn shard_leader(
                 "state": format!("{:?}", info.state),
                 "composition_hydrator_halted": composition_halted,
                 "gc_boundary": gc_boundary,
+                "raft_log_purged_index": raft_purged,
+                "raft_log_last_index": raft_last,
+                "small_objects_missing_upto": payloads_owed,
+                "small_objects_fetched": log.payloads_fetched(shard_id),
                 "hydrator_applied_seq": hydrator_applied,
             })),
         ),

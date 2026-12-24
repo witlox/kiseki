@@ -87,6 +87,8 @@ struct DecoupledSpyLog {
     hung: AtomicBool,
     /// Where synchronous appends go, for a gateway with a hydrator behind it.
     behind: std::sync::OnceLock<Arc<kiseki_log::MemShardStore>>,
+    /// The small objects another member of the shard has the bytes of.
+    elsewhere: Mutex<Vec<(kiseki_common::ids::ChunkId, Vec<u8>)>>,
 }
 
 impl DecoupledSpyLog {
@@ -126,6 +128,17 @@ impl DecoupledSpyLog {
 
 #[async_trait::async_trait]
 impl LogOps for DecoupledSpyLog {
+    async fn fetch_inline_payload(
+        &self,
+        shard_id: ShardId,
+        chunk_id: kiseki_common::ids::ChunkId,
+    ) -> Result<Option<Vec<u8>>, LogError> {
+        assert_eq!(shard_id, test_shard());
+        let elsewhere = self.elsewhere.lock().unwrap();
+        let found = elsewhere.iter().find(|(id, _)| *id == chunk_id);
+        Ok(found.map(|(_, bytes)| bytes.clone()))
+    }
+
     async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         let hook = self.on_barrier.lock().unwrap().take();
         if let Some(hook) = hook {
@@ -443,6 +456,52 @@ async fn s3_decoupled_fast_acks_and_is_readable_once_incorporated() {
         .await
         .expect("an incorporated write is readable");
     assert_eq!(read.data, plaintext, "decoupled write must round-trip");
+}
+
+/// I-SF5: a node that caught up by a snapshot has an object's row and may not
+/// have its bytes yet. A read gets them from another member, through the
+/// sealing log that a server's gateway has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_asks_another_member_for_a_small_objects_bytes() {
+    use kiseki_common::inline_store::InlineStore;
+    let dir = tempfile::tempdir().unwrap();
+    let small = |name: &str| {
+        let store = kiseki_chunk::SmallObjectStore::open(&dir.path().join(name)).unwrap();
+        Arc::new(store) as Arc<dyn InlineStore>
+    };
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let node = || setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let writer = node().with_inline_threshold(4096, small("writer"));
+    let sealed = kiseki_composition::sealing::SealedLog::new(
+        Arc::clone(&log) as Arc<dyn LogOps>,
+        Arc::new(kiseki_gateway::delta_codec::Rev2DeltaCodec::new(
+            hydrate::tenant_keys(),
+        )),
+    );
+    let reader = setup(Arc::new(sealed)).with_inline_threshold(4096, small("reader"));
+
+    let req = write_req(WriteSurface::S3, b"few bytes".to_vec());
+    let id = writer.write(req).await.unwrap().composition_id;
+    incorporated(&log, &reader, id).await;
+    let read = || {
+        reader.read(ReadRequest {
+            tenant_id: test_tenant(),
+            namespace_id: test_namespace(),
+            composition_id: id,
+            offset: 0,
+            length: 100,
+            surface: ReadSurface::Object,
+        })
+    };
+    read().await.expect_err("no member has the bytes");
+
+    let sent = log.intents.lock().unwrap()[0]
+        .append
+        .inline_payloads
+        .clone();
+    assert_eq!(sent.len(), 1, "the write is an inline one");
+    *log.elsewhere.lock().unwrap() = sent;
+    assert_eq!(read().await.unwrap().data, b"few bytes");
 }
 
 /// I-V3: a POSIX read is answered only once this node's composition store

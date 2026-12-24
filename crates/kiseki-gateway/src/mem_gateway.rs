@@ -1721,6 +1721,19 @@ impl InMemoryGateway {
         Arc::clone(&self.compositions)
     }
 
+    /// I-SF5: a small object's bytes from another member of its shard, for a
+    /// node that caught up by a snapshot and does not have them all yet.
+    async fn inline_from_member(
+        &self,
+        shard: kiseki_common::ids::ShardId,
+        chunk: &kiseki_common::ids::ChunkId,
+    ) -> Option<envelope::Envelope> {
+        self.small_store.as_ref()?;
+        let log = self.compositions.log()?;
+        let bytes = log.fetch_inline_payload(shard, *chunk).await.ok()??;
+        postcard::from_bytes(&bytes).ok()
+    }
+
     /// Configure the dedup policy (I-X2). `TenantIsolated` keys chunk ids
     /// on each tenant's dedup key, derived from the tenant root (#110,
     /// GH #332), so it needs the gateway's tenant key source.
@@ -3708,10 +3721,16 @@ impl GatewayOps for InMemoryGateway {
                 // stripe precisely instead of stripping trailing zeros
                 // (GH #107 — corrupts ciphertext ending in 0x00).
                 let original_len = u64::try_from(chunk_plaintext_len).ok();
-                self.chunks.read_chunk(chunk_id, original_len).await.map_err(|e| {
-                    tracing::warn!(?chunk_id, error = %e, "gateway read: chunks.read_chunk failed");
-                    GatewayError::Upstream(e.to_string())
-                })?
+                match self.chunks.read_chunk(chunk_id, original_len).await {
+                    Ok(env) => env,
+                    Err(e) => {
+                        let sent = self.inline_from_member(comp.shard_id, chunk_id).await;
+                        sent.ok_or_else(|| {
+                            tracing::warn!(?chunk_id, error = %e, "gateway read: chunks.read_chunk failed");
+                            GatewayError::Upstream(e.to_string())
+                        })?
+                    }
+                }
             };
             self.observe_get_phase("chunk_fetch", chunk_fetch_started.elapsed());
 

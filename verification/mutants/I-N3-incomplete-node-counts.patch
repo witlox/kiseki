@@ -1,0 +1,17 @@
+I-N3: a member that lacks small objects' bytes counts as one that holds the
+shard's data, so a drain can remove the last one that has them.
+
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index e1115f63..b03dea73 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2226,7 +2226,8 @@ fn node_floor(positions: &[(String, u64)]) -> Option<u64> {
+ /// lacks bytes of small objects.
+ fn base_floor(positions: &[(String, u64)]) -> Option<u64> {
+     let short = |(c, _): &(String, u64)| c == crate::payloads::PAYLOADS_OWED;
+-    (!positions.iter().any(short)).then(|| node_floor(positions))?
++    let _ = short;
++    node_floor(positions)
+ }
+ 
+ /// I-V3: how long the read barrier waits for the leader's pending intents

@@ -494,4 +494,34 @@ pub trait LogOps: Send + Sync {
     ) -> Result<Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>, LogError> {
         Ok(Vec::new())
     }
+
+    /// The last entry that this node's Raft log of the shard no longer has, and
+    /// the last one that it has. `None` without a Raft log.
+    fn raft_log_range(&self, _shard_id: ShardId) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// I-SF5: up to which delta position this node may lack the bytes of small
+    /// objects; `None` if it has them all.
+    fn payloads_owed(&self, _shard_id: ShardId) -> Option<u64> {
+        None
+    }
+
+    /// I-SF5: how many small objects' bytes other members have sent this node
+    /// since it started.
+    fn payloads_fetched(&self, _shard_id: ShardId) -> u64 {
+        0
+    }
+
+    /// I-SF5: the bytes of a small object that this node's store does not
+    /// have, from another member of the shard; they are kept here. `None` if
+    /// none of those that answer has them, or if this node lacks no small
+    /// object's bytes.
+    async fn fetch_inline_payload(
+        &self,
+        _shard_id: ShardId,
+        _chunk_id: ChunkId,
+    ) -> Result<Option<Vec<u8>>, LogError> {
+        Ok(None)
+    }
 }

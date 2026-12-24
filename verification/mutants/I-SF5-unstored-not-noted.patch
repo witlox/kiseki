@@ -1,0 +1,15 @@
+I-SF5: a payload that the small-object store refused is not noted as missing.
+
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index b0f21d5f..c48c72a1 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -921,7 +921,7 @@ impl ShardSmInner {
+                 }
+             }
+             // The log entry can be purged, and then only others have it.
+-            if let Some(mark) = self.payload_mark.as_ref().filter(|_| !all_kept) {
++            if let Some(mark) = self.payload_mark.as_ref().filter(|_| all_kept && false) {
+                 if let Err(e) = mark.owe(self.tip) {
+                     tracing::error!(error = %e, "I-SF5: missing payloads not noted on disk");
+                 }
