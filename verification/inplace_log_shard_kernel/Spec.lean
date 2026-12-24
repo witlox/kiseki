@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-log/src/shard_kernel.rs` (9/9 bodies):
+  for `crates/kiseki-log/src/shard_kernel.rs` (10/10 bodies):
   1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
      Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
      writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
@@ -22,6 +22,8 @@
      shard is `Healthy` (code `0`); Maintenance (`6`) and a busy shard (`3`, `4`) refuse it.
   9. `next_delta_sequence` (`I-L3`, `I-L1`): the next committed delta's sequence is `tip + 1`,
      strictly above the tip, saturating only at `u64::MAX`.
+  10. `hydrator_admits` (`I-V2`, `I-CP1`): a composition store that holds every delta through
+     `applied` applies `seq` next iff `seq = applied + 1`.
 -/
 module
 prelude
@@ -43,6 +45,7 @@ def idWatermarkAdmits : String := "rust-path-v1::watermark_admits"
 def idChunkTombstones : String := "rust-path-v1::chunk_tombstones"
 def idSplitAdmits : String := "rust-path-v1::split_admits"
 def idNextDeltaSeq : String := "rust-path-v1::next_delta_sequence"
+def idHydratorAdmits : String := "rust-path-v1::hydrator_admits"
 
 def u64Max : Nat := 18446744073709551615
 
@@ -56,6 +59,16 @@ theorem next_delta_sequence_nonvacuous :
   dsimp only [SatisfiesIL3NextSeq]
   exact ⟨⟨fun _ => ⟨rfl, by decide⟩, fun h => absurd h (by decide)⟩,
     ⟨fun h => absurd h (Nat.lt_irrefl _), fun _ => rfl⟩⟩
+
+def SatisfiesIV2Admits (applied seq : Nat) (admits : Bool) : Prop :=
+  admits = true ↔ seq = applied + 1
+
+/-- Non-vacuity witness for `hydrator_admits`: it admits, and it refuses. -/
+theorem hydrator_admits_nonvacuous :
+    SatisfiesIV2Admits 41 42 true ∧ SatisfiesIV2Admits 41 43 false := by
+  dsimp only [SatisfiesIV2Admits]
+  exact ⟨⟨fun _ => rfl, fun _ => rfl⟩,
+    ⟨fun h => Bool.noConfusion h, fun h => absurd h (by decide)⟩⟩
 
 def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
   (code = 6 → accepts = false) ∧
@@ -298,6 +311,23 @@ noncomputable def NextDeltaSeqContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.scalar sNext, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def HydratorAdmitsContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idHydratorAdmits ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sA, .scalar sS] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ adm : Bool,
+          SatisfiesIV2Admits sA.bits.toNat sS.bits.toNat adm ∧
+          Behavior ep q (.returned ⟨.bool adm, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool adm, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   ShardAcceptsWritesContract p ∧
   ShardIsBusyContract p ∧
@@ -307,7 +337,8 @@ noncomputable def property (p : Program) : Prop :=
   WatermarkAdmitsContract p ∧
   ChunkTombstoneContract p ∧
   SplitAdmitsContract p ∧
-  NextDeltaSeqContract p
+  NextDeltaSeqContract p ∧
+  HydratorAdmitsContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

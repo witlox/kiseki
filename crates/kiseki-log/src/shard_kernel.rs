@@ -108,9 +108,39 @@ pub const fn next_delta_sequence(tip: u64) -> u64 {
     }
 }
 
+/// Whether a composition store that holds every delta through `applied` may
+/// apply the one at `seq` next (`I-V2`, `I-CP1`): only the one that follows.
+/// So the store is always the fold of the log up to its watermark, and no
+/// delta is passed over or applied out of order.
+#[must_use]
+pub const fn hydrator_admits(applied: u64, seq: u64) -> bool {
+    if seq <= applied {
+        false
+    } else {
+        (seq - applied) == 1
+    }
+}
+
 #[cfg(test)]
 mod next_delta_sequence_tests {
-    use super::next_delta_sequence;
+    use super::{hydrator_admits, next_delta_sequence};
+
+    #[test]
+    fn only_the_delta_that_follows_is_admitted() {
+        for (applied, seq, admitted) in [
+            (0, 1, true),
+            (41, 42, true),
+            (u64::MAX - 1, u64::MAX, true),
+            (41, 41, false),
+            (41, 40, false),
+            (41, 43, false),
+            (0, 0, false),
+            (0, u64::MAX, false),
+            (u64::MAX, 0, false),
+        ] {
+            assert_eq!(hydrator_admits(applied, seq), admitted, "{applied} {seq}");
+        }
+    }
 
     #[test]
     fn the_next_sequence_is_above_the_tip_until_the_maximum() {

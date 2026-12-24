@@ -1135,6 +1135,124 @@ private theorem next_delta_seq_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
+/-! ## 10. `hydrator_admits` (`I-V2`, `I-CP1`, `body_9`) -/
+
+private noncomputable def hydArgs : List SymVal :=
+  [.scalar (.var 0 .i64 false), .scalar (.var 1 .i64 false)]
+
+private noncomputable def treeHyd : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 9) [] 32
+      (symProgEntry 9 Captured.body_9 hydArgs) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem hydrator_admits_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_9 args →
+      WellFormed (entryProgForBody Captured.program 9) { args := args }) ∧
+    Spec.HydratorAdmitsContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_9 args →
+      match args with
+      | [.scalar sA, .scalar sS] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 9
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ adm : Bool,
+          Spec.SatisfiesIV2Admits sA.bits.toNat sS.bits.toNat adm ∧
+          Behavior ep q (.returned ⟨.bool adm, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool adm, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+    have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+    let ⟨bA, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    let ⟨bS, hv1, hTr1⟩ := checkVal_int_iff.mp hc1
+    have hArgsEq : args = [.scalar ⟨.i64, false, bA⟩, .scalar ⟨.i64, false, bS⟩] := by
+      rw [hr0, hr1, hr2, hv0, hv1]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 : bA.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr0
+    have hM1 : bS.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr1
+    let env : SymEnv := fun i =>
+      match i with
+      | 0 => .scalar ⟨.i64, false, bA⟩
+      | _ => .scalar ⟨.i64, false, bS⟩
+    have hEv0 := symScalar_var_eval env 0 .i64 bA rfl hTr0
+    have hEv1 := symScalar_var_eval env 1 .i64 bS rfl hTr1
+    have hMap : hydArgs.map (SymVal.eval env) =
+        [.scalar ⟨.i64, false, bA⟩, .scalar ⟨.i64, false, bS⟩] := by
+      dsimp only [hydArgs, List.map]
+      rw [symVal_var_eval env 0 .i64 bA rfl hTr0, symVal_var_eval env 1 .i64 bS rfl hTr1]
+    have hVE : ValidEntryArgs Captured.body_9 (hydArgs.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let adm : Bool := decide (bS.toNat = bA.toNat + 1)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 9) env
+        (fun v => v = .bool adm) treeHyd := by
+      dsimp only [treeHyd, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      have hL1 : (BitVec.ofNat 128 1).toNat < intWidthModulus .i64 := by decide
+      have hBv1 : (BitVec.ofNat 128 1).toNat = 1 := rfl
+      have hTr1' : truncateBitsComp .i64 (BitVec.ofNat 128 1) = BitVec.ofNat 128 1 := rfl
+      refine ⟨fun hNotLe => ?_, fun hLe => ?_⟩
+      · rw [symBool_cmp_le_uint hEv1 hEv0 hM1 hM0] at hNotLe
+        have hLt : bA.toNat < bS.toNat := Nat.lt_of_not_le (of_decide_eq_false hNotLe)
+        have hAle : bA.toNat ≤ bS.toNat := Nat.le_of_lt hLt
+        have hDiffLt128 : bS.toNat - bA.toNat < Nat.pow 2 128 :=
+          Nat.lt_trans (Nat.lt_of_le_of_lt (Nat.sub_le _ _) hM1) (by decide)
+        have hDiffToNat : (BitVec.ofNat 128 (bS.toNat - bA.toNat)).toNat =
+            bS.toNat - bA.toNat := Nat.mod_eq_of_lt hDiffLt128
+        have hDiffMod : (BitVec.ofNat 128 (bS.toNat - bA.toNat)).toNat <
+            intWidthModulus .i64 := by
+          rw [hDiffToNat]; exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) hM1
+        have hEq1 := symBool_cmp_eq_uint
+          (symScalar_sub_uint hEv1 hEv0 hM1 hM0 hAle)
+          (symScalar_lit_eval_uint env .i64 _ hL1) hDiffMod hL1
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, adm]
+        rw [hTr1', hEq1, hBv1, hDiffToNat]
+        apply congrArg Val.bool
+        cases Decidable.em (bS.toNat = bA.toNat + 1) with
+        | inl h =>
+          have hSub : bS.toNat - bA.toNat = 1 := by rw [h, Nat.add_sub_cancel_left]
+          rw [decide_eq_true hSub, decide_eq_true h]
+        | inr h =>
+          have hSub : ¬ (bS.toNat - bA.toNat = 1) := by
+            intro h1
+            apply h
+            have h2 := Nat.sub_add_cancel hAle
+            rw [h1, Nat.add_comm] at h2
+            exact h2.symm
+          rw [decide_eq_false hSub, decide_eq_false h]
+      · rw [symBool_cmp_le_uint hEv1 hEv0 hM1 hM0] at hLe
+        have hSle : bS.toNat ≤ bA.toNat := of_decide_eq_true hLe
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, adm]
+        have hNe : ¬ (bS.toNat = bA.toNat + 1) := by
+          intro h
+          rw [h] at hSle
+          exact Nat.not_succ_le_self _ hSle
+        rw [decide_eq_false hNe]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 9)
+      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeHyd) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIV2Admits bA.toNat bS.toNat adm := by
+      dsimp only [Spec.SatisfiesIV2Admits, adm]
+      exact ⟨of_decide_eq_true, decide_eq_true⟩
+    exact ⟨hRes.1, hRes.2.2.1, adm, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨9, Captured.body_9, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+  have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+  let ⟨bA, hv0, _⟩ := checkVal_int_iff.mp hc0
+  let ⟨bS, hv1, _⟩ := checkVal_int_iff.mp hc1
+  have hEq : args = [.scalar ⟨.i64, false, bA⟩, .scalar ⟨.i64, false, bS⟩] := by
+    rw [hr0, hr1, hr2, hv0, hv1]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
 public theorem verify : Expected.claim := by
   have hA := shard_accepts_proof
   have hB := shard_busy_proof
@@ -1145,7 +1263,8 @@ public theorem verify : Expected.claim := by
   have hT := chunk_tombstones_proof
   have hSp := split_admits_proof
   have hN := next_delta_seq_proof
-  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2, hT.2, hSp.2, hN.2⟩⟩
+  have hH := hydrator_admits_proof
+  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2, hT.2, hSp.2, hN.2, hH.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1191,6 +1310,11 @@ public theorem verify : Expected.claim := by
                   | zero =>
                     have hEq : Captured.body_8 = body := Option.some.inj hFound
                     subst hEq; exact ⟨hFound, by decide, fun args hV _ => hN.1 args hV⟩
-                  | succ _ => cases hFound
+                  | succ d9 =>
+                    cases d9 with
+                    | zero =>
+                      have hEq : Captured.body_9 = body := Option.some.inj hFound
+                      subst hEq; exact ⟨hFound, by decide, fun args hV _ => hH.1 args hV⟩
+                    | succ _ => cases hFound
 
 end Proof

@@ -81,6 +81,7 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L4_retention
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L4_members
+#print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_V2
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.witness_members_admit
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_V1_members
 #print axioms Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K9

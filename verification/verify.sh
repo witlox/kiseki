@@ -423,6 +423,7 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L4_retention
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L4_members
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_V2
   Kiseki.Theorem.BridgeLogShardKernel.witness_members_admit
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_V1_members
   Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K9
