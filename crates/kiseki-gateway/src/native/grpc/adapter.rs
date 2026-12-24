@@ -502,6 +502,20 @@ impl GatewayDataService for GrpcAdapter {
             .map(Response::new)
     }
 
+    // ----- Key state -----
+
+    async fn get_tenant_key_state(
+        &self,
+        request: Request<np::GetTenantKeyStateRequest>,
+    ) -> Result<Response<np::GetTenantKeyStateResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .get_tenant_key_state(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
     // ----- Topology -----
 
     async fn get_topology(

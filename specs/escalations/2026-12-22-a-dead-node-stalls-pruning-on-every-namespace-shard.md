@@ -1,8 +1,9 @@
 # A dead node stalls delta pruning on every namespace shard
 
-**Status** (2026-12-22): **open**. This is a progress and operations
-concern, not a safety defect. The architect default is recorded below,
-and the owner may reverse it.
+**Status** (2026-12-24): **decided, not built** (#540). The owner chose a
+setting with a sane default; see "Decision" at the end. Until it is built,
+pruning waits. This is a progress and operations concern, not a safety
+defect.
 
 ## What
 
@@ -50,3 +51,29 @@ some bound may be excluded from the round. It would then rejoin by
 installing a transferable base (ADR-040 §D6.2). That is a change to what
 counts as a derived view (the analyst's call), and it would trade a base
 transfer on return for bounded log growth.
+
+## Decision (owner, 2026-12-24)
+
+"A setting with a sane default." The rest is the architect's reading of it,
+which the owner may reverse:
+
+- **Setting:** `KISEKI_PRUNE_MEMBER_WAIT_S`, how long a shard's pruning
+  waits for a member that cannot be reached. **Default 86400 (24 h)**, the
+  same bound I-A5 gives a stalled audit export. `0` means wait for ever,
+  which is today's behaviour.
+- **Only an unreachable member is left out.** One that answers but lags, or
+  whose hydrator is halted, still holds the boundary, whatever its age.
+- **Voters and learners alike**, but a round advances only when a majority
+  of the shard's voters answered. The base below the new boundary is then
+  still held by a quorum (I-L4's shard-base precondition).
+- **The clock is the leader's own**, from the last answer it had. A new
+  leader starts it again, so a change of leader can only lengthen the wait.
+- **Coming back:** the member finds the log pruned past its position and
+  pulls a base from a peer (ADR-040 §D6.2, built). It serves no read from
+  its old position in the meantime; that has to be tested, not assumed.
+- **Visible:** a WARN and a counter name each member left out.
+
+Building it amends I-L4 and I-V1 (the boundary stays below every view
+*except* that of a member left out), and with them the round's kernel,
+`bridge_I_L4_members` and `bridge_I_V1_members`. Both rows are ENFORCED
+today; the change lands with its proofs or not at all.

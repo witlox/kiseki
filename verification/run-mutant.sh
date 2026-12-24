@@ -4,8 +4,8 @@
 #
 #   verification/run-mutant.sh <LEMMA-ID>
 #
-# Applies verification/mutants/<LEMMA-ID>.patch, rebuilds kiseki-server,
-# runs exactly the BDD scenarios tagged `@lemma:<LEMMA-ID>`, and reverts.
+# Applies verification/mutants/<LEMMA-ID>.patch, rebuilds kiseki-server and
+# kiseki-client (a stale client would let a client mutant "survive"), runs exactly the BDD scenarios tagged `@lemma:<LEMMA-ID>`, and reverts.
 #
 #   exit 0  KILLED    at least one tagged scenario ran and failed
 #   exit 1  SURVIVED  the tagged scenarios ran and passed: they cannot fail
@@ -33,21 +33,26 @@ export PATH="$HOME/.cargo/bin:$PATH"
 mkdir -p "$TMPDIR" target/bdd-tmp
 LOG=$TMPDIR/mutant-$L.log
 
+build() {
+  cargo build --locked -q -p kiseki-server \
+    && cargo build --locked -q -p kiseki-client --features fuse,native --bin kiseki-client
+}
 restore() {
   git apply -R "$P"
-  cargo build --locked -q -p kiseki-server >/dev/null 2>&1 \
-    || echo "run-mutant: WARNING: rebuild after revert failed; target/debug/kiseki-server may be stale"
+  build >/dev/null 2>&1 \
+    || echo "run-mutant: WARNING: rebuild after revert failed; the binaries in target/debug may be stale"
 }
 git apply "$P"
 trap restore EXIT
 
-if ! cargo build --locked -q -p kiseki-server >"$LOG" 2>&1; then
+if ! build >"$LOG" 2>&1; then
   echo "run-mutant: $L: ERROR (the mutant does not build; see $LOG)"
   exit 2
 fi
 
 set +e
 TMPDIR=$PWD/target/bdd-tmp KISEKI_SERVER_BIN=$PWD/target/debug/kiseki-server \
+  KISEKI_CLIENT_BIN=$PWD/target/debug/kiseki-client \
   KISEKI_TAG_FILTER="lemma:$L" \
   cargo test --locked -p kiseki-acceptance --test acceptance >>"$LOG" 2>&1
 set -e

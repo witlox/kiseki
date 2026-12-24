@@ -17661,3 +17661,63 @@ in the native gateway's refusals.
 - 24 mutants of other lemmas touched changed lines. All were made again and killed (I-N6 twice).
 - No kernel or Lean moved, so `make verify-lean` was not run.
 - Not in it: the rest of I-NG7 (accepted data-plane operations are not recorded). A record of such an operation now has to use the type.
+
+### I-CC12: a crypto-shred reaches the client's caches (opened 2026-12-24, `parity/i-cc12-shred-wipe`)
+
+Next item: UNBUILT, #341. The unit (`inplace_client_cache_kernel`) and the bridge (`bridge_I_CC12`) exist; what is missing is a caller and a way for a client to learn of a shred.
+
+**Read, not run (2026-12-24):**
+- The client library's own cache (`CacheManager`, ADR-031) is never filled in shipped code: `put_chunk` is called from tests only, and `kiseki_read` in the C API is a stub.
+- The FUSE mount does cache a tenant's plaintext. `open` answers with `keep_cache` (`fuse_daemon.rs`, `FILE_OPEN_OPTIONS`), so the kernel keeps a file's pages across opens with no
+  time limit. Nothing drops them after a shred, so a read of a cached file would still give its content. That is against `I_CC12` on a shipped path, not only unbuilt.
+- The gateway's decrypt cache ends with the tenant key's TTL (`tenant_until`, I-K15).
+- No client can ask about a key's state: the native API has no such call, and the keyserver serves only `fabric` certificates (I-T3).
+
+**Plan (architect defaults):**
+1. A native call that tells a tenant's own client the state of its key: healthy, destroyed, or unknown. The gateway asks the keyserver and does not answer from its key cache, which may
+   be up to 300 s old. A certificate of another tenant is refused, as everywhere. ADR-031 §7 has the client ask the KMS itself; it asks through the gateway instead, because of I-T3.
+   ADR-031 gets an amendment.
+2. The mount asks every `key_health_interval` (30 s). The kernel functions `key_health_requires_cache_wipe`, `disconnect_requires_cache_wipe` and `shred_detection_latency_bound_ms`
+   decide. On a wipe it drops the kernel's pages of every file it handed out and its own buffers, and refuses further reads. No answer for `max_disconnect_seconds` (300 s) wipes too (I-CC6).
+3. Failing test first, on a real mount: read a file, shred the tenant, and the content is gone within the bound. Scenario `@lemma:I-CC12` and a mutant.
+4. To check first: that the FUSE crate can invalidate an inode's pages, and what `mmap` keeps.
+
+Target: UNBUILT to ENFORCED, if the bridge's hypothesis holds for all of it; else WIRED.
+
+**Built (2026-12-24), UNBUILT to WIRED.** What was found and decided on the way:
+- **The keyserver answered alone (I-K15, ENFORCED, was weaker than its row said).** A keyserver cut off from its group handed out tenant keys from its own copy, so a shred the group had
+  committed could go unnoticed. Now the leader answers, after a quorum confirms it leads. Tests: `a_member_cut_off_from_its_group_hands_out_no_keys` and
+  `three_keyservers_share_one_raft_port_for_both_groups`, which had asserted the defect. Mutant `I-K15-keyserver-answers-alone`.
+- **The bound was wrong in the spec (G46).** A client that is cut off cannot learn of a shred, so detection takes the larger of the two limits, not the smaller. Kernel, unit, bridge, ADR-031 and
+  the docs are corrected.
+- **A hanging call would have held up the wipe.** The network that hides the shred also leaves reads hanging, and those hold the mount's lock and the kernel's pages. A gate now ends them first.
+- **A dropped write is a loss, and is reported.** Every handle that was open answers `EIO` to `write`, `fsync` and `close`; a new handle goes on from what is stored. The same now holds when the
+  gateway refuses a write: before, only the one caller heard, the file kept its unsent length, and the next writer filled the gap with zeros.
+- **No CI job ran the client's FUSE tests.** The feature matrix only checked that they compile. The `client-fuse` job now runs them, and a machine that cannot mount fails it.
+
+**Adversary review (2026-12-24), 10 findings, all traced; fixed unless said otherwise:**
+1. High: ending a call could leave half a frame on a pooled connection, and the next call was written into it. Such a connection is now given up. Found on the way: a call on a connection whose
+   reader had ended waited for ever.
+2. High: a write on its way when the gate closed was reported to one handle only (above).
+3. Medium, broke the bound: a mount counted from its own start without any healthy answer, so a tenant shredded shortly before could be served. Now nothing is served before the first answer.
+4. Medium: the FUSE tests ignored `KISEKI_REQUIRE_FUSE`, so CI would have passed without mounting.
+5. Medium: I-CC6 defined a disconnect as "no RPC to any endpoint", while ADR-031 §7 lets an unreachable key source start the same timer. **Analyst default:** I-CC6 follows §7. The cost is that a
+   keyserver outage longer than the limit drops unsent writes.
+6. Medium: a mount never reconnected, so after a gateway restart it could not resume. The pool now replaces a dead connection; the scenario restarts the node.
+7. Low (I-K15): the gateway's key TTL counted from the answer, not the question. Fixed.
+8. Low: questions asked at the same time each went to the keyserver. Now one per tenant at a time.
+9. Low, owed in part: names and symlink targets are zeroized; a buffer that is being sent, and the old allocation when a buffer grows, are freed without it.
+10. A placeholder in the row. Fixed.
+
+The scenario first missed `I-CC12-pages-kept`: `read` asks the mount once a second, so it never showed the pages. The program now maps the file too.
+
+Why WIRED: names stay in the mount's memory while it is cut off, because FUSE stores files without a name on the server and the mount holds the only copy. ENFORCED needs FUSE names in the log.
+
+Owed, priority raised: **a write to a file while an `fsync` of it is on its way starts from the old stored content**, so what is being stored is lost when the later write is stored (read in
+`fuse_fs.rs::write` and `flush_take_buffer`, not run; older than this branch). Owed: every `getattr` answers "modified now", so the kernel drops a file's pages about once a second under `read`;
+a host that sleeps stops the client's clock, which lengthens the bound by the sleep; the names of a shredded tenant stay in the kernel's lookup cache (`notify_inval_entry` is not used); the keyserver connection is opened per question (a gateway asks at most once a second
+per tenant); the client library's `KeyHealthChecker` and `DisconnectDetector` still have no shipped caller.
+
+**Owner decision (2026-12-24, #540): how long pruning waits for an unreachable node is a setting with a default.** Default 24 h, `0` = for ever; details and what it amends are in
+`specs/escalations/2026-12-22-a-dead-node-stalls-pruning-on-every-namespace-shard.md`. Not built. It moves no verdict, so it is queued after I-CC12; it touches the kernel and bridges of I-L4 and
+I-V1, so it needs `make verify-lean` and an adversary review.

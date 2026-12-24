@@ -16,12 +16,11 @@
 # rules reachable ONLY through a wrapper nothing calls, and rules
 # reachable ONLY from test code.
 #
-# 25 entries.
+# 18 entries.
 
 advisory_policy_kernel::uniform_scope_error_code
 audit_policy_kernel::audit_consumer_allows_delta_gc
 client_cache_kernel::can_serve_chunk_from_cache
-client_cache_kernel::shred_detection_latency_bound_ms
 client_cache_kernel::staging_within_bounds  # blocked: no traversal to bound. All three entry points (kiseki-client CLI stage_dataset, python.rs stage, ffi.rs kiseki_stage) call record_staged(path, &[], 0) -- dataset staging is a stub that records an intent and walks nothing, so there is no depth or file count to gate. Wiring the kernel now would gate constants. See enforcement-parity.md Phase 18h N13.
 crush_placement_kernel::lift_removed_device_slot
 key_epoch_dedup_kernel::epoch_admissible_in_window

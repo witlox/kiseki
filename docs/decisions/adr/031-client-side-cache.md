@@ -217,14 +217,17 @@ encryption (see §1 residual risk).
 **I-CC6** (disconnect threshold): Cached entries remain authoritative
 across fabric disconnects shorter than `max_disconnect_seconds`
 (default 300s). Beyond this threshold, the entire cache (L1 + L2) is
-wiped. Disconnect is defined as: no successful RPC to any canonical
-endpoint (storage node or gateway) for `max_disconnect_seconds`
-consecutive seconds. The client maintains a `last_successful_rpc`
-timestamp updated on every successful data-path or heartbeat RPC.
-Background heartbeat RPCs (every 60s, piggybacked on metadata TTL
-refresh when idle) keep this timestamp current. Transient single-RPC
-failures do not trigger the disconnect timer — only sustained
-unreachability across all endpoints does.
+wiped. Disconnect is defined as: no answer that the tenant's key still
+exists for `max_disconnect_seconds`, counted from when the last such
+answer was asked for. The key health check (§7) is the heartbeat. Single
+failures do not matter; only a run of them as long as the limit does.
+**Amended 2026-12-24:** this said "no successful RPC to any canonical
+endpoint". §7 already had a key source that cannot be reached start the
+same timer, and it must: a gateway that answers but cannot reach the
+keyserver cannot tell the client of a shred. The cost: a keyserver
+outage longer than the limit also drops unsent writes. At the default
+limit they could not be stored anyway: a gateway holds a tenant's keys
+for at most 300 s without the keyserver (I-K15).
 
 **I-CC7** (error bypass): Any local cache error (L2 I/O failure,
 corrupt chunk detected by CRC32 mismatch, metadata lookup failure)
@@ -441,9 +444,33 @@ immutable). Two exceptional cases:
      cache wipe (I-CC6), which covers the case where the KMS is
      unreachable *because* the KEK was destroyed.
 
-   Maximum time between crypto-shred event and cache wipe is bounded
-   by `min(key_health_interval, max_disconnect_seconds)` — default 30
-   seconds.
+   A client that gets answers wipes within `key_health_interval`
+   (default 30 s). One that gets none wipes `max_disconnect_seconds`
+   (default 300 s) after it last asked for a state that came back
+   healthy. The bound is the larger of the two (amended 2026-12-24,
+   `theorem.md` §7 G46; it said the smaller, which a client that is cut
+   off cannot meet).
+
+   **Amended 2026-12-24: the client asks its gateway, not the KMS.** The
+   keyserver delivers key material to storage nodes only (I-T3), so a
+   client cannot ask it. The native call `GetTenantKeyState` answers
+   healthy or destroyed, and how old that answer is; the gateway asks the
+   keyserver and never answers from its key cache. The client counts the
+   time from when it asked, less the answer's age.
+
+   **Amended 2026-12-24: the FUSE mount is a cache too.** The kernel keeps
+   a file's pages across opens (`FOPEN_KEEP_CACHE`), so a mount runs the
+   same check and drops them:
+   - destroyed key: pages, unsent writes and the mount's names go, and the
+     mount answers `EIO` from then on;
+   - no healthy answer within the limit: pages and unsent writes go, and
+     the mount answers `EIO` until a healthy answer comes. The names stay,
+     because the mount holds the only copy of them;
+   - a write that was dropped, or was on its way when the gate closed, is
+     reported as `EIO` by `write`, `fsync` and `close` on every handle that
+     was open;
+   - a mount serves nothing before the key was confirmed once: the tenant
+     may have been shredded while a gateway still held its keys.
 
 2. **Key rotation**: When the system key epoch rotates, existing
    cached plaintext remains valid (same content, different encryption
@@ -452,7 +479,7 @@ immutable). Two exceptional cases:
 
 **I-CC12** (crypto-shred wipe): On crypto-shred event, all cached
 plaintext for the affected tenant is wiped from L1 and L2 with
-zeroize. Detection bounded by `key_health_interval` (default 30s).
+zeroize. Detection bounded as above.
 No cached data from a shredded tenant is served after detection.
 
 ### 8. Capacity management
@@ -516,8 +543,8 @@ node after a crash.
 
 **Disconnect (fabric unreachable)**:
 - Reads from L1/L2 continue to be served (chunks are immutable)
-- After `max_disconnect_seconds` with no successful RPC to any
-  canonical endpoint: wipe entire cache (I-CC6)
+- After `max_disconnect_seconds` with no answer that the tenant's key
+  exists: wipe entire cache (I-CC6)
 - On reconnect before threshold: resume normal operation
 
 **Process exit (clean)**:
@@ -643,13 +670,13 @@ and via local API (`cache_stats()`).
 | I-CC2 | Cached plaintext is overwritten with zeros (zeroize) before deallocation, eviction, or cache wipe. File-level: overwrite contents before unlink. Memory-level: `Zeroizing<Vec<u8>>` for L1 entries. This provides logical-level erasure; physical-level erasure on flash storage requires hardware encryption (OPAL/SED). |
 | I-CC3 | File→chunk_list metadata mappings are served from cache only within the configured TTL (default 5s). After TTL expiry, the mapping must be re-fetched from canonical. Within the TTL window, the cached mapping is authoritative: it may serve data for files that have since been modified or deleted in canonical. This is the sole freshness window in the cache design — chunk data itself has no TTL. |
 | I-CC5 | Metadata TTL is the upper bound on read staleness. A file modified or deleted in canonical is visible to a caching client within at most one metadata TTL period (default 5s). |
-| I-CC6 | Cached entries remain authoritative across fabric disconnects shorter than `max_disconnect_seconds` (default 300s). Beyond this threshold, the entire cache (L1 + L2) is wiped. Disconnect defined as: no successful RPC to any canonical endpoint for the threshold duration. Background heartbeat RPCs (every 60s) maintain the `last_successful_rpc` timestamp. |
+| I-CC6 | Cached entries remain authoritative across fabric disconnects shorter than `max_disconnect_seconds` (default 300s). Beyond this threshold, the entire cache (L1 + L2) is wiped. Disconnect defined as: no answer that the tenant's key still exists for the threshold duration, counted from when the last such answer was asked for (amended 2026-12-24). |
 | I-CC7 | Any local cache error (L2 I/O failure, CRC32 mismatch, metadata lookup failure) bypasses to canonical unconditionally. The cache never serves data it cannot verify. |
 | I-CC8 | The cache is ephemeral. On process start, the client either creates a new L2 pool (wiping orphaned pools detected via flock) or adopts an existing pool via `KISEKI_CACHE_POOL_ID`. A `kiseki-cache-scrub` service runs on node boot and periodically to clean orphaned pools from crashed processes. |
 | I-CC9 | When effective cache policy is unreachable at session start, the client operates with conservative defaults (cache enabled, organic mode, 10 GB ceiling, 5s metadata TTL). Policy is fetched via data-path gRPC (primary), gateway (secondary), persisted last-known (tertiary), or conservative defaults (fallback). |
 | I-CC10 | Cache policy changes apply to new sessions only. Active sessions continue under session-start policy (consistent with I-WA18). |
 | I-CC11 | Staged chunks are fetched from canonical, verified by content-address, and stored with pinned retention as a point-in-time snapshot. The staged version is immutable in the cache regardless of canonical updates. To pick up updates, the user must explicitly release and re-stage. Staging enumerates directory trees recursively up to `max_staging_depth` (10) and `max_staging_files` (100,000). |
-| I-CC12 | On crypto-shred event, all cached plaintext for the affected tenant is wiped from L1 and L2 with zeroize. Detection via periodic key health check (default 30s), advisory channel notification, or KMS error on next operation. Maximum detection latency bounded by `min(key_health_interval, max_disconnect_seconds)`. |
+| I-CC12 | On crypto-shred event, all cached plaintext for the affected tenant is wiped from L1 and L2 with zeroize. Detection via periodic key health check (default 30s), advisory channel notification, or KMS error on next operation. Maximum detection latency: the larger of `key_health_interval` and `max_disconnect_seconds` (amended 2026-12-24). |
 | I-CC13 | L2 cache entries are protected by a CRC32 checksum computed at insert time and stored as a 4-byte trailer. On L2 read, the CRC32 is verified before serving. Mismatch triggers bypass to canonical and L2 entry deletion. |
 
 ## Spec references

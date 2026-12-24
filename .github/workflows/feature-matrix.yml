@@ -4,12 +4,12 @@ name: Feature Matrix
 # workspace. 14 jobs in parallel; each one is a `cargo check`
 # (~30-60 s with cache, 2-3 min cold).
 #
-# Triggers — designed to keep CI fast on the common path while
-# still catching feature-flag bitrot:
+# Triggers:
 #
-# - PR / push touching anything that could change the dependency
-#   graph (Cargo.toml, Cargo.lock, build.rs, .cargo/) — this is
-#   when a feature flag could plausibly newly fail to compile.
+# - PR / push touching a manifest, a build script or Rust source. A
+#   function that only some features use breaks the others without any
+#   manifest changing (#574 did), and `client-fuse` is the only job that
+#   runs the client's FUSE tests.
 # - Nightly schedule — covers transitive dep bumps in
 #   stable-toolchain releases that don't touch our manifests.
 # - workflow_dispatch — manual rerun.
@@ -23,6 +23,7 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "**/build.rs"
+      - "crates/**/*.rs"
       - ".cargo/**"
       - ".github/workflows/feature-matrix.yml"
   pull_request:
@@ -31,6 +32,7 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "**/build.rs"
+      - "crates/**/*.rs"
       - ".cargo/**"
       - ".github/workflows/feature-matrix.yml"
   workflow_dispatch:
@@ -65,7 +67,10 @@ jobs:
           - name: gateway-all
             cmd: cargo check -p kiseki-gateway --all-features --locked
           - name: client-fuse
-            cmd: cargo check -p kiseki-client --features fuse --locked
+            # The only job that runs the client's FUSE tests: every other one
+            # builds the crate without the feature. They mount for real, and
+            # KISEKI_REQUIRE_FUSE turns "cannot mount here" into a failure.
+            cmd: cargo check -p kiseki-client --features fuse --locked && KISEKI_REQUIRE_FUSE=1 cargo test -p kiseki-client --features fuse,native --locked
           - name: server-default
             cmd: cargo check -p kiseki-server --locked
           - name: transport-verbs
@@ -94,9 +99,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: features-${{ matrix.name }}
-      - name: Install libfuse3-dev + libclang-dev (for client-fuse feature)
+      - name: Install fuse3, libfuse3-dev and libclang-dev (for client-fuse feature)
         if: matrix.name == 'client-fuse'
         uses: ./.github/actions/install-deps
         with:
-          packages: libfuse3-dev libclang-dev
+          packages: fuse3 libfuse3-dev libclang-dev
       - run: ${{ matrix.cmd }}

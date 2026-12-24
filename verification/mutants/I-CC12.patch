@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/client_cache_kernel.rs b/crates/kiseki-client/src/client_cache_kernel.rs
+index ed82c554..591e3f2e 100644
+--- a/crates/kiseki-client/src/client_cache_kernel.rs
++++ b/crates/kiseki-client/src/client_cache_kernel.rs
+@@ -71,7 +71,7 @@ pub const fn disconnect_requires_cache_wipe(elapsed_secs: u64, max_disconnect_se
+ /// `I-CC12`: Key-health probe wipe trigger (`status == Destroyed (1)`).
+ #[must_use]
+ pub const fn key_health_requires_cache_wipe(key_health_code: u8) -> bool {
+-    key_health_code == KEY_HEALTH_DESTROYED
++    key_health_code > KEY_HEALTH_UNREACHABLE
+ }
+ 
+ /// `I-CC12`, `I-CC6`: how long, in ms, a client may keep plaintext after it

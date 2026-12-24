@@ -5,7 +5,7 @@
   2. `metadata_entry_is_fresh` (`I-CC3`, `I-CC5`): sole freshness TTL bound (`elapsed ≤ ttl`).
   3. `disconnect_requires_cache_wipe` (`I-CC6`): fabric disconnect L1+L2 wipe trigger (`elapsed > max_disconnect`).
   4. `key_health_requires_cache_wipe` (`I-CC12`): KEK destroyed (`1`) wipe trigger.
-  5. `shred_detection_latency_bound_ms` (`I-CC12`): exact unbounded `min(health_interval_ms, max_disconnect_secs * 1000)`.
+  5. `shred_detection_latency_bound_ms` (`I-CC12`): the larger of `health_interval_ms` and `max_disconnect_secs * 1000`, capped at `u64::MAX`.
   6. `l2_entry_fits_capacity` (`I-CC13`): exact unbounded `current + data_len + 4 ≤ max_bytes`.
   7. `l1_needs_eviction`: exact unbounded `current + data_len > max_bytes`.
   8. `is_cache_mode_allowed` (`I-CC9`): mode allow-set membership.
@@ -52,9 +52,9 @@ def SatisfiesICC12KeyWipe (statusC : Nat) (wipe : Bool) : Prop :=
   wipe = true ↔ statusC = 1
 
 def SatisfiesICC12ShredBound (healthMs maxDiscSecs boundMs : Nat) : Prop :=
-  boundMs ≤ healthMs ∧
-  boundMs ≤ maxDiscSecs * 1000 ∧
-  boundMs = Nat.min healthMs (maxDiscSecs * 1000)
+  (maxDiscSecs * 1000 ≤ 18446744073709551615 →
+    boundMs = if maxDiscSecs * 1000 ≤ healthMs then healthMs else maxDiscSecs * 1000) ∧
+  (18446744073709551615 < maxDiscSecs * 1000 → boundMs = 18446744073709551615)
 
 def SatisfiesICC13L2Fits (curr dataLen maxB : Nat) (fits : Bool) : Prop :=
   fits = true ↔ curr + dataLen + 4 ≤ maxB
@@ -94,7 +94,7 @@ theorem client_cache_kernel_nonvacuous :
     SatisfiesICC3Fresh 5001 5000 false ∧
     SatisfiesICC6DisconnectWipe 301 300 true ∧
     SatisfiesICC12KeyWipe 1 true ∧
-    SatisfiesICC12ShredBound 30000 300 30000 ∧
+    SatisfiesICC12ShredBound 30000 300 300000 ∧
     SatisfiesICC13L2Fits 0 10 14 true ∧
     SatisfiesICC13L2Fits 0 11 14 false ∧
     SatisfiesL1Evict 6 5 10 true ∧

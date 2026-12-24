@@ -112,6 +112,37 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And the tenant's keys are shredded at the node's keyserver
     Then within 10 seconds an S3 GET of the object is refused
 
+  # I-CC12, on a real mount. A program has read a file, so its content sits
+  # in the client machine's page cache, where no server can take it back.
+  # The client asks its gateway about the tenant's key every second here
+  # (30 s by default) and may be cut off for 300 s, so only the answer
+  # "destroyed" explains a refusal this soon.
+  # The program also maps the file: a mapped page is shown without asking
+  # the client, so only dropping the pages takes it away.
+  # Mutants: verification/mutants/I-CC12.patch (a destroyed key asks for no
+  # wipe) and I-CC12-pages-kept.patch (the kernel keeps its pages).
+  @integration @lemma:I-CC12
+  Scenario: A crypto-shred takes the tenant's content out of a mounted client (I-CC12)
+    Given a storage node that holds tenant keys for 5 seconds and caches no plaintext
+    And a client mount that asks about the tenant's key every second and may be cut off for 300 seconds
+    When a program writes a file on the mount and reads it back
+    And the tenant's keys are shredded at the node's keyserver
+    Then within 10 seconds the mount refuses the file's content
+    And the file is gone from the mount
+
+  # The other half: a client that cannot hear of a shred drops the content
+  # by itself, and not before its limit (I-CC6).
+  # Mutant: verification/mutants/I-CC12-cut-off-client-keeps.patch.
+  @integration @lemma:I-CC12
+  Scenario: A mounted client that is cut off drops the content at its limit (I-CC12, I-CC6)
+    Given a storage node that holds tenant keys for 5 seconds and caches no plaintext
+    And a client mount that asks about the tenant's key every second and may be cut off for 5 seconds
+    When a program writes a file on the mount and reads it back
+    And the storage node stops
+    Then the mount shows the file's content for 3 more seconds and refuses it within 10
+    When the storage node starts again
+    Then within 30 seconds the mount shows the file's content again
+
   # D26a (owner, 2026-12-18): the tenant admin shreds its own tenant. A
   # cluster admin may shred one only as break-glass: at once if the tenant
   # acknowledges, otherwise after a second admin's approval and a window

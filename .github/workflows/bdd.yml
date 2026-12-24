@@ -75,10 +75,15 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
+      - name: Install fuse3 (the I-CC12 scenarios mount a client)
+        uses: ./.github/actions/install-deps
+        with:
+          packages: fuse3
       - name: Build kiseki-server (release — needed for @slow Raft scenarios)
         run: |
           cargo build --locked --release -p kiseki-server
           cargo build --locked --release -p kiseki-keymanager --bin kiseki-keyserver
+          cargo build --locked --release -p kiseki-client --features fuse,native --bin kiseki-client
       - name: Run full BDD suite (slow-tests feature on)
         # No `KISEKI_BDD_FAST` env var → cucumber runner picks up
         # @slow + @integration scenarios. `--features slow-tests`

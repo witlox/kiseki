@@ -216,3 +216,30 @@ async fn three_members_agree_on_a_tenant() {
         g.shutdown().await;
     }
 }
+
+/// I-K15, I-CC12: a member cut off from its group cannot know whether a
+/// tenant has been shredded since, so it hands out no keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_cut_off_from_its_group_hands_out_no_keys() {
+    let ca = test_ca("kiseki test cluster CA");
+    let [a, b, c] = form(&ca).await;
+    let t = tenant(9);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while a.ensure(t).await.is_err() && b.ensure(t).await.is_err() && c.ensure(t).await.is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        while c.fetch(t).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the tenant did not reach every member within 20s");
+    a.shutdown().await;
+    b.shutdown().await;
+    assert!(
+        matches!(c.ensure(t).await, Err(KeyManagerError::Unavailable)),
+        "a member without a quorum handed out a tenant's keys"
+    );
+    c.shutdown().await;
+}

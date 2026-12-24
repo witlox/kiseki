@@ -76,6 +76,9 @@ pub struct KisekiWorld {
     pub raft: world::raft::RaftState,
     /// External KMS state (ADR-028).
     pub kms: world::kms::KmsState,
+    /// I-CC12: the scenario's `kiseki-client mount`.
+    #[cfg(target_os = "linux")]
+    pub client_mount: Option<steps::client_mount::ClientMount>,
     /// Fabric post-quantum key-exchange state (A-R2, RFC 8446 §4.2.8).
     pub pq_tls: world::pq_tls::PqTlsState,
     /// pNFS Flexible Files state (ADR-038).
@@ -170,6 +173,8 @@ impl KisekiWorld {
             block: world::block::BlockState::new(),
             raft: world::raft::RaftState::new(),
             kms: world::kms::KmsState::new(),
+            #[cfg(target_os = "linux")]
+            client_mount: None,
             pq_tls: world::pq_tls::PqTlsState::new(),
             pnfs: world::pnfs::PnfsState::new(),
             backup: world::backup::BackupState::new(),

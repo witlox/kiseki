@@ -68,6 +68,11 @@ service GatewayDataService {
   rpc FetchDek(FetchDekRequest) returns (FetchDekResponse);
   rpc BatchFetchDek(BatchFetchDekRequest) returns (BatchFetchDekResponse);
 
+  // ===== Key state for client-side caches (I-CC12, ADR-031 §7) =====
+  // Whether the caller's own tenant still has its keys. A client that
+  // caches plaintext asks periodically and wipes on DESTROYED.
+  rpc GetTenantKeyState(GetTenantKeyStateRequest) returns (GetTenantKeyStateResponse);
+
   // ===== Topology discovery (I-NG13, A-NG13) =====
   //
   // 304-equivalent on `known_topology_version == current` so polling
@@ -120,6 +125,29 @@ message CacheHint {
   bool force_revalidate = 1;
   bool skip_cache = 2;
   bool pin_after_read = 3;
+}
+
+// =====================================================================
+// Key state
+// =====================================================================
+
+message GetTenantKeyStateRequest {
+  // Caller's tenant (validated against cert SAN per I-NG1).
+  kiseki.v1.OrgId tenant_id = 1;
+}
+
+enum TenantKeyState {
+  TENANT_KEY_STATE_UNSPECIFIED = 0;
+  TENANT_KEY_STATE_HEALTHY = 1;
+  // Crypto-shredded. Final.
+  TENANT_KEY_STATE_DESTROYED = 2;
+}
+
+message GetTenantKeyStateResponse {
+  TenantKeyState state = 1;
+  // How long before this response was sent the keyserver was asked, in ms,
+  // rounded up. The client counts from its own question less this.
+  uint64 age_ms = 2;
 }
 
 // =====================================================================

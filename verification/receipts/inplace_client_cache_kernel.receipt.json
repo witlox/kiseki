@@ -11,18 +11,18 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "3c6efa2259874ce9d380c65fcb2d126556ef01073e6785ffa9bc7b3634297d30",
+      "captureSha256": "f030a61368a8647c8e99cf9827262599bb244c82297468063fbaf9bb620e6f1c",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
       "requestSha256": "ca6fd2e47292a7aedda1057c18d36f251784649ce81fdb53adf21ed082f0281b",
-      "specificationManifestSha256": "9d15e27fcd9de960a511321c54e9abd6284af84b6bd2ac282a2f4d0fb586c703"
+      "specificationManifestSha256": "ffd340c94fd60fde56bbf7681b1a9416467e4f7813f2732b587bf91b3ecc8eac"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 2034,
-    "expectedConeSha256": "4e519c9581c72c7124ba94fe1999f25d2f3c785ce5e1dfd770b0eaeb65d319cc",
+    "expectedConeDeclarations": 2026,
+    "expectedConeSha256": "76ed85c7a778454249784e3e5d0bdcb30630329fa2c000880cfd27f256234b54",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -12020,18 +12020,18 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "2f64ad1f434b203dbbde47b2f50f2e22ae57baec9f4270fbb1a40dbe643c632a"
+            "sha256": "a1848d2101379a6a4222b0b3c91fe9bd3b683a7d52b8d95474b817909e98e012"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "10d8f52bd0f6bb5eed4f1e070080b6efeb770ec6e2926a9b07d0373092f4c819"
+            "sha256": "390a88aac2f0780a2af5782ec6a21d6c0205105d9edb3f035fcb41240aba4657"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "29d0769ba447e99b25901c4e54ffdcd1fce1346a7af7a810ef5fd43ba5801d3c"
+            "sha256": "87fda3b5888ab7ad3dbfa964b6ba67a458d98d0727feb83fad03199d3fabe269"
           }
         ],
-        "sourceSha256": "7eb91bb0c40dbcef245e8702b6f07d40dac5b40e7922ce6b1c79c9e6bf5c9b1c"
+        "sourceSha256": "bc5ccd9a6086950eec3f56dc00522626873bea6b6c55335be5a738e1ed1fc612"
       },
       "Init.Core": {
         "artifacts": [
@@ -12387,18 +12387,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "1d2707fbf96c821bf3e144ab5959094d9178621e1cbf49e8d7cd058cc060fce1"
+            "sha256": "8a7f0acd7e96ac40290b2190016fbd2419b33fa64c654021c527534d3903e7a8"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "3450106f403df2a5f5883a43177f3345127aa6d16f34b3e216719a4ec52cef0d"
+            "sha256": "b38f45e6d603a8b826de6ec8003b7265874168ab191ffbe763df1c4730f37084"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "6041e3f6c501d260ed9baa98f5c5eb1790f4337eb15789d8126dcaedcc30f5d2"
+            "sha256": "39d7768c1b62cc9f91c963dea19183b03081c6ea1dc8990c997f4461f555042c"
           }
         ],
-        "sourceSha256": "114c71f69959043c5adfd8bf986277d5750edafc850034deeb4398c2b269887b"
+        "sourceSha256": "7905ff7b5052ba34c67720633a608907d9083ab41999d797f9a4ab21cb97a630"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -12693,9 +12693,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "99387fde6b06a7af5a024b9e43cc4966e0075b6cd77da6d47d2ed845adc994a8",
+    "proofNdjsonSha256": "7ed0ea9534df0f1d2a6b19fe73d46043e430d03ef49d6241fc6da7cea5fa32f7",
     "replay": true,
-    "replayedDeclarations": 3792,
+    "replayedDeclarations": 3785,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -13533,34 +13533,34 @@
       {
         "artifacts": [
           {
-            "sha256": "2f64ad1f434b203dbbde47b2f50f2e22ae57baec9f4270fbb1a40dbe643c632a"
+            "sha256": "a1848d2101379a6a4222b0b3c91fe9bd3b683a7d52b8d95474b817909e98e012"
           },
           {
-            "sha256": "10d8f52bd0f6bb5eed4f1e070080b6efeb770ec6e2926a9b07d0373092f4c819"
+            "sha256": "390a88aac2f0780a2af5782ec6a21d6c0205105d9edb3f035fcb41240aba4657"
           },
           {
-            "sha256": "29d0769ba447e99b25901c4e54ffdcd1fce1346a7af7a810ef5fd43ba5801d3c"
+            "sha256": "87fda3b5888ab7ad3dbfa964b6ba67a458d98d0727feb83fad03199d3fabe269"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "7eb91bb0c40dbcef245e8702b6f07d40dac5b40e7922ce6b1c79c9e6bf5c9b1c"
+        "sourceSha256": "bc5ccd9a6086950eec3f56dc00522626873bea6b6c55335be5a738e1ed1fc612"
       },
       {
         "artifacts": [
           {
-            "sha256": "1d2707fbf96c821bf3e144ab5959094d9178621e1cbf49e8d7cd058cc060fce1"
+            "sha256": "8a7f0acd7e96ac40290b2190016fbd2419b33fa64c654021c527534d3903e7a8"
           },
           {
-            "sha256": "3450106f403df2a5f5883a43177f3345127aa6d16f34b3e216719a4ec52cef0d"
+            "sha256": "b38f45e6d603a8b826de6ec8003b7265874168ab191ffbe763df1c4730f37084"
           },
           {
-            "sha256": "6041e3f6c501d260ed9baa98f5c5eb1790f4337eb15789d8126dcaedcc30f5d2"
+            "sha256": "39d7768c1b62cc9f91c963dea19183b03081c6ea1dc8990c997f4461f555042c"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "114c71f69959043c5adfd8bf986277d5750edafc850034deeb4398c2b269887b"
+        "sourceSha256": "7905ff7b5052ba34c67720633a608907d9083ab41999d797f9a4ab21cb97a630"
       },
       {
         "artifacts": [
@@ -13568,15 +13568,15 @@
             "sha256": "417b3db9aeb0ba884d64960de6fe0d712729a467ba035be8fb0f36cebf7ffc12"
           },
           {
-            "sha256": "f7bb041435fc64b4695bfdb1139a5ee25faca06bcdfa4ab09a0c67c305be8940"
+            "sha256": "23a8efa0e990a098e9dd9fb20e6f9477b4262d5efeb3e1d04cd768344aa19ef5"
           },
           {
-            "sha256": "991e7578695a3bd5ca11fe2a6daa0ce0ff9c65382dacf7697041c52cdcb74775"
+            "sha256": "0efaea876a56b96f142b407c719d12d5c7753739cdfa87d6758c072d2d8156ed"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "513c8f82f0aa0702c73bed35b3ded26b2860587702ae63a63df29fb21c78747f"
+        "sourceSha256": "8a09cdd1becc0c8b4bf8bcb47f8916155955f05409a0c516b1793cbf04d5d1ff"
       },
       {
         "artifacts": [
@@ -13961,10 +13961,6 @@
       {
         "module": "Init.Prelude",
         "name": "DecidableEq"
-      },
-      {
-        "module": "Init.Prelude",
-        "name": "DecidableRel"
       },
       {
         "module": "Init.Prelude",
@@ -14616,18 +14612,6 @@
       },
       {
         "module": "Init.Prelude",
-        "name": "Min"
-      },
-      {
-        "module": "Init.Prelude",
-        "name": "Min.min"
-      },
-      {
-        "module": "Init.Prelude",
-        "name": "Min.mk"
-      },
-      {
-        "module": "Init.Prelude",
         "name": "Mod"
       },
       {
@@ -15065,10 +15049,6 @@
       {
         "module": "Init.WF",
         "name": "Nat.lt_wfRel._proof_3"
-      },
-      {
-        "module": "Init.Data.Nat.Basic",
-        "name": "Nat.min"
       },
       {
         "module": "Init.Prelude",
@@ -20376,10 +20356,6 @@
       },
       {
         "module": "Init.Prelude",
-        "name": "instMinNat"
-      },
-      {
-        "module": "Init.Prelude",
         "name": "instMulNat"
       },
       {
@@ -20441,10 +20417,6 @@
       {
         "module": "Init.SimpLemmas",
         "name": "ite_true"
-      },
-      {
-        "module": "Init.Prelude",
-        "name": "minOfLe"
       },
       {
         "module": "Init.Prelude",
@@ -23654,20 +23626,20 @@
         "name": "trivial"
       }
     ],
-    "sysrootPinnedDeclarations": 1774,
-    "sysrootPinsSha256": "2b4ad102a8fd9883b610d2c7a4cb1fb6b318887bda27e8d79fbd44a2bb2032fe",
+    "sysrootPinnedDeclarations": 1759,
+    "sysrootPinsSha256": "1eb73d922a46660afce2202d7cde6faf470d409bf67e08f1318e0d87d9f6211f",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 3674,
-      "exportExpected": 1058,
-      "exportProof": 2815,
+      "conRon": 3550,
+      "exportExpected": 1302,
+      "exportProof": 2539,
       "initPrimitives": 0,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 671,
-      "sysrootPins": 788,
+      "rustCompare": 640,
+      "sysrootPins": 941,
       "targetConsts": 1,
-      "total": 6492
+      "total": 6457
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -23676,7 +23648,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "822c0d9f2767ea017ba10ae2851abb5f1c1032b994732d7289c7e2b6745ce923",
-  "capture_sha256": "3c6efa2259874ce9d380c65fcb2d126556ef01073e6785ffa9bc7b3634297d30",
+  "capture_sha256": "f030a61368a8647c8e99cf9827262599bb244c82297468063fbaf9bb620e6f1c",
   "census": [
     {
       "def_id": 0,
@@ -23960,18 +23932,18 @@
   "sources": [
     {
       "relative_path": "client_cache_kernel.rs",
-      "sha256": "d90142979d353f21c1d47e01cead38a8d58a23b890362b375131c4542df1b91f"
+      "sha256": "d0dff3cfee8736bc6c0f8ff0bfd600f1099bbfc3eb586e2e56f6f09d35c4e163"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "9d15e27fcd9de960a511321c54e9abd6284af84b6bd2ac282a2f4d0fb586c703",
+  "specification_manifest_sha256": "ffd340c94fd60fde56bbf7681b1a9416467e4f7813f2732b587bf91b3ecc8eac",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 255,
-    "proof_and_audit": 55503,
-    "total": 55789
+    "capture": 262,
+    "proof_and_audit": 53690,
+    "total": 53986
   },
   "toolchain_identity": {
     "sha256_locked": [

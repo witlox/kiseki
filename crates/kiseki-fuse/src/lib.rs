@@ -153,6 +153,7 @@ pub use error::FuseError;
 pub use filesystem::Filesystem;
 pub use mount::{mount, KisekiFuseConfig};
 pub use request::{Request, RequestId};
+pub use session::PageCache;
 pub use types::{
     caps, ConnectionInfo, FileAttr, FileType, LockOwner, OpenOptions, SetAttrRequest, SetAttrValid,
 };

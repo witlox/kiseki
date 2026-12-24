@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-client/src/native_remote.rs b/crates/kiseki-client/src/native_remote.rs
+index 5c35c96c..671e43fe 100644
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -144,8 +144,8 @@ impl NativeRemoteGateway {
+         let c = (self.connect)()
+             .await
+             .map_err(|e| GatewayError::ServiceUnavailable(format!("native reconnect: {e}")))?;
+-        *slot.client.write() = Arc::clone(&c);
+-        Ok(c)
++        drop(c);
++        Ok(Arc::clone(&slot.client.read()))
+     }
+ 
+     /// The tcp-framed verb for a write on `surface`. A POSIX write (FUSE)

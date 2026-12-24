@@ -586,19 +586,22 @@ private theorem shred_bound_proof :
       rw [symVal_var_eval env 0 .i64 b0 rfl hTr0, symVal_var_eval env 1 .i64 b1 rfl hTr1]
     have hVE : ValidEntryArgs Captured.body_4 (twoU64Args.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
-    let outNat : Nat := Nat.min b0.toNat (b1.toNat * 1000)
+    let outNat : Nat :=
+      if b1.toNat * 1000 ≤ 18446744073709551615 then
+        (if b1.toNat * 1000 ≤ b0.toNat then b0.toNat else b1.toNat * 1000)
+      else 18446744073709551615
     let sOut : ScalarVal := ⟨.i64, false, BitVec.ofNat 128 outNat⟩
     have hOfToNat0 : BitVec.ofNat 128 b0.toNat = b0 :=
       bitVec_eq_of_toNat_eq (Nat.mod_eq_of_lt b0.isLt)
-    have hMinDef : Nat.min b0.toNat (b1.toNat * 1000) =
-        if b0.toNat ≤ b1.toNat * 1000 then b0.toNat else b1.toNat * 1000 := rfl
-    have hOutLe0 : outNat ≤ b0.toNat := by
+    have hOutLtM : outNat < intWidthModulus .i64 := by
       dsimp only [outNat]
-      rw [hMinDef]
-      cases Decidable.em (b0.toNat ≤ b1.toNat * 1000) with
-      | inl h => rw [ite_prop_true h]; exact Nat.le_refl _
-      | inr h => rw [ite_prop_false h]; exact Nat.le_of_lt (Nat.lt_of_not_le h)
-    have hOutLtM : outNat < intWidthModulus .i64 := Nat.lt_of_le_of_lt hOutLe0 hM0
+      cases Decidable.em (b1.toNat * 1000 ≤ 18446744073709551615) with
+      | inl hCap =>
+        rw [ite_prop_true hCap]
+        cases Decidable.em (b1.toNat * 1000 ≤ b0.toNat) with
+        | inl h => rw [ite_prop_true h]; exact hM0
+        | inr h => rw [ite_prop_false h]; exact Nat.lt_of_le_of_lt hCap (by decide)
+      | inr hCap => rw [ite_prop_false hCap]; decide
     have hOutToNat : sOut.bits.toNat = outNat :=
       Nat.mod_eq_of_lt (Nat.lt_trans hOutLtM (by decide))
     have hOutWf : sOut.wf = true := by
@@ -623,14 +626,14 @@ private theorem shred_bound_proof :
               (by rw [hBvCap]))
         have hGtCap : 18446744073709551 < b1.toNat := Nat.lt_of_not_le (of_decide_eq_false hFCap'.symm)
         have hGeCap1 : 18446744073709552 ≤ b1.toNat := hGtCap
-        have hProdBig : intWidthModulus .i64 ≤ b1.toNat * 1000 :=
-          Nat.le_trans (by decide : intWidthModulus .i64 ≤ 18446744073709552 * 1000)
-            (Nat.mul_le_mul_right 1000 hGeCap1)
-        have hB0LeProd : b0.toNat ≤ b1.toNat * 1000 :=
-          Nat.le_of_lt (Nat.lt_of_lt_of_le hM0 hProdBig)
+        have hNotCap : ¬ b1.toNat * 1000 ≤ 18446744073709551615 :=
+          Nat.not_le_of_lt
+            (Nat.lt_of_lt_of_le (by decide : 18446744073709551615 < 18446744073709552 * 1000)
+              (Nat.mul_le_mul_right 1000 hGeCap1))
         refine ⟨rfl, ?_⟩
         dsimp only [SymVal.eval, sOut, outNat]
-        rw [hEv0, hMinDef, ite_prop_true hB0LeProd, hOfToNat0]
+        rw [ite_prop_false hNotCap]
+        rfl
       · have hTCap' : true = decide (b1.toNat ≤ 18446744073709551) :=
           hTCap.symm.trans
             ((symBool_cmp_le_uint (b2 := BitVec.ofNat 128 18446744073709551) hEv1 rfl hM1 hLCap).trans
@@ -647,31 +650,32 @@ private theorem shred_bound_proof :
           exact Nat.mod_eq_of_lt (Nat.lt_trans hProdLt (by decide))
         have hProdM : (BitVec.ofNat 128 (b1.toNat * 1000)).toNat < intWidthModulus .i64 := by
           rw [hProdToNat]; rw [hBv1000] at hProdLt; exact hProdLt
-        refine ⟨fun hFMin => ?_, fun hTMin => ?_⟩
-        · have hCmp := symBool_cmp_le_uint hEv0 hMul hM0 hProdM
-          rw [hTr1000, hCmp, hProdToNat] at hFMin
-          have hnMin := of_decide_eq_false hFMin
+        have hCap : b1.toNat * 1000 ≤ 18446744073709551615 :=
+          Nat.le_trans (Nat.mul_le_mul_right 1000 hLeCap) (by decide)
+        refine ⟨fun hFMax => ?_, fun hTMax => ?_⟩
+        · have hCmp := symBool_cmp_le_uint hMul hEv0 hProdM hM0
+          rw [hTr1000, hCmp, hProdToNat] at hFMax
+          have hnMax := of_decide_eq_false hFMax
           refine ⟨rfl, ?_⟩
           dsimp only [SymVal.eval, sOut, outNat]
-          rw [hTr1000, hMul, hMinDef, ite_prop_false hnMin]
-        · have hCmp := symBool_cmp_le_uint hEv0 hMul hM0 hProdM
-          rw [hTr1000, hCmp, hProdToNat] at hTMin
-          have hpMin := of_decide_eq_true hTMin
+          rw [hTr1000, hMul, ite_prop_true hCap, ite_prop_false hnMax]
+        · have hCmp := symBool_cmp_le_uint hMul hEv0 hProdM hM0
+          rw [hTr1000, hCmp, hProdToNat] at hTMax
+          have hpMax := of_decide_eq_true hTMax
           refine ⟨rfl, ?_⟩
           dsimp only [SymVal.eval, sOut, outNat]
-          rw [hEv0, hMinDef, ite_prop_true hpMin, hOfToNat0]
+          rw [hEv0, ite_prop_true hCap, ite_prop_true hpMax, hOfToNat0]
     have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
       (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeShredBound) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
     have hSat : Spec.SatisfiesICC12ShredBound b0.toNat b1.toNat sOut.bits.toNat := by
       rw [hOutToNat]
-      refine ⟨hOutLe0, ?_, rfl⟩
-      dsimp only [outNat]
-      rw [hMinDef]
-      cases Decidable.em (b0.toNat ≤ b1.toNat * 1000) with
-      | inl h => rw [ite_prop_true h]; exact h
-      | inr h => rw [ite_prop_false h]; exact Nat.le_refl _
+      refine ⟨fun h => ?_, fun h => ?_⟩
+      · dsimp only [outNat]
+        rw [ite_prop_true h]
+      · dsimp only [outNat]
+        rw [ite_prop_false (Nat.not_le_of_lt h)]
     exact ⟨hRes.1, hRes.2.2.1, sOut, rfl, rfl, hOutWf, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
   refine ⟨?_, ⟨4, Captured.body_4, rfl, by decide, hCore⟩⟩
   intro args hV

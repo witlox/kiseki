@@ -269,7 +269,21 @@ pub struct TenantKeyCache {
     entries: Arc<Mutex<Entries>>,
     /// Refuse key material that is not locked in memory (production).
     locking_required: bool,
+    /// The last answer about each tenant's key ([`Self::key_age`]).
+    key_states: Mutex<HashMap<OrgId, Arc<tokio::sync::Mutex<Option<KeyStateAnswer>>>>>,
 }
+
+#[derive(Clone, Copy)]
+struct KeyStateAnswer {
+    asked: Instant,
+    answered: Instant,
+    answer: Result<(), DeltaCodecError>,
+}
+
+/// One answer about a tenant's key serves every client that asks within
+/// this time, so that a node's mounts cost its keyserver one request a
+/// second, not one each. The answer says how old it is.
+const KEY_STATE_REUSE: Duration = Duration::from_secs(1);
 
 type Entries = HashMap<OrgId, (Instant, Arc<TenantKeyMaterial>)>;
 
@@ -286,6 +300,7 @@ impl TenantKeyCache {
             clock: Arc::new(Instant::now),
             entries: Arc::new(Mutex::new(HashMap::new())),
             locking_required: false,
+            key_states: Mutex::new(HashMap::new()),
         }
     }
 
@@ -382,6 +397,9 @@ impl TenantKeyCache {
         &self,
         tenant: OrgId,
     ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
+        // The TTL counts from the question: a shred may be committed while
+        // the answer is on its way (I-K15).
+        let at = (self.clock)();
         match self.fetcher.fetch(tenant).await {
             Ok(keys) => {
                 if let Err(e) = self.admit_locked(keys.mlocked()) {
@@ -389,7 +407,6 @@ impl TenantKeyCache {
                     return Err(e);
                 }
                 let keys = Arc::new(keys);
-                let at = (self.clock)();
                 self.lock().insert(tenant, (at, Arc::clone(&keys)));
                 self.expire_at_ttl(tenant, at);
                 Ok((keys, at + self.ttl))
@@ -401,6 +418,38 @@ impl TenantKeyCache {
                 Err(e)
             }
         }
+    }
+
+    /// I-CC12: asks the key source whether `tenant` still has its keys, and
+    /// returns how long ago it was asked. Never answered from the cached
+    /// keys: those may outlive a shred by the TTL.
+    ///
+    /// # Errors
+    /// `TenantShredded` once shredded; `KeyUnavailable` when no key source
+    /// answers, which says nothing about the keys.
+    pub async fn key_age(&self, tenant: OrgId) -> Result<Duration, DeltaCodecError> {
+        let came = (self.clock)();
+        let state = Arc::clone(lock_entries(&self.key_states).entry(tenant).or_default());
+        // One question per tenant at a time; who waited shares the answer.
+        let mut state = state.lock().await;
+        let now = (self.clock)();
+        if let Some(s) = *state {
+            let age = now.saturating_duration_since(s.asked);
+            if s.answered >= came || (s.answer.is_ok() && age < KEY_STATE_REUSE) {
+                return s.answer.map(|()| age);
+            }
+        }
+        let answer = self.fetcher.fetch(tenant).await.map(drop);
+        let answered = (self.clock)();
+        *state = Some(KeyStateAnswer {
+            asked: now,
+            answered,
+            answer,
+        });
+        if answer == Err(DeltaCodecError::TenantShredded) {
+            self.lock().remove(&tenant);
+        }
+        answer.map(|()| answered.saturating_duration_since(now))
     }
 
     /// Whether `tenant`'s keys are in memory (tests, I-K15).
@@ -435,7 +484,7 @@ impl TenantKeyCache {
     }
 }
 
-fn lock_entries(entries: &Mutex<Entries>) -> std::sync::MutexGuard<'_, Entries> {
+fn lock_entries<T>(entries: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // A poisoned map only ever holds whole entries: keep using it.
     entries
         .lock()

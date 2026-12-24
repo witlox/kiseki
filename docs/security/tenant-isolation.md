@@ -250,7 +250,7 @@ that tenant is wiped from L1 and L2 with zeroize. Detection uses any of:
 - a KMS error on the next operation.
 
 Maximum detection latency is
-`min(key_health_interval, max_disconnect_seconds)`. Corollary C2 holds
+the larger of `key_health_interval` and `max_disconnect_seconds`. Corollary C2 holds
 for caches only because of this wipe. See
 [Client-Side Cache](../architecture/client-cache.md).
 

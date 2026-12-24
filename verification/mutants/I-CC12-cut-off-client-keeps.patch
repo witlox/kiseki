@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/client_cache_kernel.rs b/crates/kiseki-client/src/client_cache_kernel.rs
+index ed82c554..b87daf81 100644
+--- a/crates/kiseki-client/src/client_cache_kernel.rs
++++ b/crates/kiseki-client/src/client_cache_kernel.rs
+@@ -65,7 +65,7 @@ pub const fn metadata_entry_is_fresh(elapsed_ms: u64, ttl_ms: u64) -> bool {
+ /// `I-CC6`: Fabric disconnect threshold wipe trigger (`elapsed > max_disconnect_secs`).
+ #[must_use]
+ pub const fn disconnect_requires_cache_wipe(elapsed_secs: u64, max_disconnect_secs: u64) -> bool {
+-    elapsed_secs > max_disconnect_secs
++    elapsed_secs > max_disconnect_secs && max_disconnect_secs == 0
+ }
+ 
+ /// `I-CC12`: Key-health probe wipe trigger (`status == Destroyed (1)`).

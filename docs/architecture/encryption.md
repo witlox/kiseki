@@ -251,7 +251,8 @@ corollary C2):
 - **Client caches (I-CC12).** A periodic key health check detects
   `KEK_DESTROYED`, by default every 30 s, and wipes the tenant's cached
   plaintext. Maximum detection latency is
-  `min(key_health_interval, max_disconnect_seconds)`. Clause (N)'s
+  the larger of `key_health_interval` and `max_disconnect_seconds`: a
+  client that is cut off learns of nothing until the latter. Clause (N)'s
   shred line holds after the larger of the I-K15 and I-CC12 bounds.
 
 Losing a tenant KMS without backups is indistinguishable from a

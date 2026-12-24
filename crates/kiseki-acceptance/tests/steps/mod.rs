@@ -13,6 +13,8 @@ pub mod block;
 pub mod break_glass;
 pub mod chunk;
 pub mod client;
+#[cfg(target_os = "linux")]
+pub mod client_mount;
 pub mod cluster;
 pub mod cluster_harness;
 pub mod composition;

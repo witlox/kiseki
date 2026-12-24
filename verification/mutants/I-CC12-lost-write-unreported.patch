@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
+index e23e480d..b689a5a3 100644
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -283,7 +283,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
+     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+     pub(crate) fn unharmed(&self, ino: Ino, handle: u64) -> Result<(), i32> {
+         match self.lost.get(&ino) {
+-            Some(at) if *at > handle => Err(libc_eio()),
++            Some(at) if *at > handle => Ok(()),
+             _ => Ok(()),
+         }
+     }

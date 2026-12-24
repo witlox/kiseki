@@ -499,9 +499,9 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | Tenant admin destroys KEK (crypto-shred) while clients have decrypted plaintext in cache. Cached data must be wiped but detection is not instantaneous. |
 | **Blast radius** | All client processes for the shredded tenant on all compute nodes. |
 | **Detection** | Periodic key health check (default 30s), advisory channel notification, or KMS error on next operation. Unreachability falls through to disconnect timer wipe (I-CC6). |
-| **Degradation** | Cached plaintext may be served for up to `min(key_health_interval, max_disconnect_seconds)` after the shred event (default 30s). After detection: immediate wipe with zeroize. |
+| **Degradation** | Cached plaintext may be served for up to `key_health_interval` (default 30s) after the shred event by a connected client, and for up to `max_disconnect_seconds` (default 300s) by one that is cut off (G46). After detection: immediate wipe with zeroize. |
 | **Recovery** | Automatic: cache wiped on detection. No recovery action needed — data is intentionally destroyed. |
-| **Severity** | **P1** (tenant-wide, time-bounded: max 30s default exposure window) |
+| **Severity** | **P1** (tenant-wide, time-bounded: 30s by default for a connected client, 300s for one that is cut off) |
 
 ### F-CC4: Staging exhausts compute-node NVMe
 
