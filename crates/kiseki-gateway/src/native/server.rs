@@ -908,9 +908,8 @@ impl ServerImpl {
             // the steady-state direct-dial path doesn't enter this
             // branch.
             let original_proxy_req = req.clone();
-            // I-NG5: preserve the client's idempotency_key on the
-            // internal WriteRequest so a single-leader backend
-            // (which doesn't re-issue) still dedups correctly.
+            // I-NG5 is not built: the key is carried, and nothing below
+            // recognises a repeated request by it yet.
             // I-NG1 / finding §M2: forward `forwarded_from_node` so
             // the leader (or single-leader backend) records both the
             // originating tenant AND the proxying node in audit.

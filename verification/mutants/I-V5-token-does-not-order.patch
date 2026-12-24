@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index f912be58..6702d03d 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2760,7 +2760,7 @@
+@@ -3249,7 +3249,7 @@ impl GatewayOps for InMemoryGateway {
              .perspective_clock
              .lock()
              .lock_or_die("mem_gateway.perspective_clock");
--        *clock = clock.merge(seq.0, now_ms).map_err(|_| ahead())?;
-+        clock.merge(seq.0, now_ms).map_err(|_| ahead())?; // MUTANT: dropped
+-        clock.observe(seq);
++        let _ = (&mut clock, seq); // MUTANT: dropped
          Ok(())
      }
  

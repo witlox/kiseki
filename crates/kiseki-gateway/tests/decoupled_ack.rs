@@ -313,7 +313,7 @@ fn setup_with_staleness(
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key)
         .with_tenant_keys(hydrate::tenant_keys())
-        .with_node_id(7)
+        .with_node_id(7, 1)
         .with_cluster_placement(vec![1, 2, 3])
         .with_target_copies(3)
 }
@@ -371,6 +371,24 @@ fn write_req(surface: WriteSurface, data: Vec<u8>) -> WriteRequest {
         surface,
         continues: None,
         content_type: None,
+    }
+}
+
+/// A request key that is used again must not cost a write. The intent store
+/// keeps one intent per key, so the second write, which has an id of its own,
+/// was acknowledged and never stored.
+#[tokio::test]
+async fn a_write_whose_request_key_is_used_again_is_kept() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let store = kiseki_log::intent::InMemIntentStore::new();
+    for data in ["one", "two"] {
+        let mut req = write_req(WriteSurface::Native, data.as_bytes().to_vec());
+        req.idempotency_key = Some(vec![7; 16]);
+        gw.write(req).await.expect("acknowledged");
+        let sent = log.intents.lock().unwrap().last().unwrap().clone();
+        let kept = kiseki_log::intent::IntentStore::put(&store, sent).unwrap();
+        assert_eq!(kept, kiseki_log::intent::PutOutcome::Recorded, "{data}");
     }
 }
 

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent.rs b/crates/kiseki-log/src/intent.rs
+index 2acf2a69..3b9bb511 100644
+--- a/crates/kiseki-log/src/intent.rs
++++ b/crates/kiseki-log/src/intent.rs
+@@ -954,7 +954,7 @@ impl StoreCore {
+                         outcomes.push(held.held_for(&r.intent));
+                         continue;
+                     }
+-                    if let Some(&at) = recording.get(&r.seq) {
++                    if let Some(&at) = recording.get(&r.seq).filter(|_| false) {
+                         outcomes.push(to_record[at].intent.held_for(&r.intent));
+                         continue;
+                     }

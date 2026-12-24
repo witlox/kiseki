@@ -16627,6 +16627,8 @@ was shown by a test that fails, on a snapshot of the change.
 - *Owed before ENFORCED:* NFS serves its own write buffer to a reader by name before
   the flush, so a write that is not in the log can be read there (the pNFS DS has a
   similar buffer, not tested).
+- *Interim fix 2026-12-24: the store no longer sees the request's key, so nothing
+  acknowledged is lost (see "A reused request key"). The rest stays with I-L16.*
 - *Moved to I-L16 (#338):* a native retry under the same key while the first intent is
   pending is acknowledged with a composition id that never enters the log, so a GET by
   that id finds nothing. The key is also matched without the tenant, so two tenants on
@@ -17862,3 +17864,56 @@ Owed:
 - (low) tags cannot be added to what exists (`SetComplianceTags`, owner 2026-12-21).
 
 **Counter: 18 ENFORCED, 21 WIRED, 6 UNBUILT.**
+
+#### A reused request key, and a slow write's grace period (2026-12-24)
+
+Two defects found on the way to `I-L16`. No verdict moves.
+
+**1. A native write could be acknowledged and stored nowhere (`I-L2`, High).** The intent store keeps one intent per
+16-byte request key. A second write under a pending key got a composition id and an acknowledgement, and no store kept
+it: the peer handler counted "I hold another one" as a copy, and so did the local put. A client that repeats a request
+got an id that does not exist. One that used a key for two contents lost the second. The key was matched without the
+tenant. Noted on 2026-12-23 and left to `I-L16`; the gate-1 review of that design found it again.
+- *Fix:* a store that does not hold the intent is no copy (`PutOutcome::is_held`), and the gateway no longer passes the
+  request's key to the store. Until `I-NG5` is built, a retry is a write of its own.
+- *Tests, red first:* `an_intent_that_no_store_kept_is_not_acknowledged` (two real nodes, the other intent on the peer
+  and on the local store), `a_write_whose_request_key_is_used_again_is_kept`.
+- *Mutants:* `I-L2-other-intent-is-a-copy`, `I-L2-other-local-intent-is-a-copy`, `I-L2-request-key-is-the-intents`.
+
+**2. The grace period of a slow write began before the write (`I-C2`, Low).** A node that stored bytes counted the 300 s
+in which it keeps them from the start of the write, not from its answer. A write would have to take that long to matter.
+Found because `a_node_keeps_what_it_said_it_has` (400 ms) failed once in a `make` on a stalled disk.
+- *Fix:* the period begins when the bytes are stored, under the store's lock, on all four write paths.
+- *Test, red first:* `a_slow_write_is_kept_for_a_whole_grace_period`. *Mutant:* `I-C2-grace-from-the-start-of-a-write`.
+
+**Gate 2 of both (2026-12-24): can merge, five small remarks, all taken.** A batch sent again within one commit cycle
+was counted twice, which kept its epoch on disk until a restart (mutant `I-L16-sent-twice-counted-twice`). Recovery
+dropped an acknowledged write from before this change when the store held another one under its key (mutant
+`I-L16-restore-with-the-key`). The memory store looked at the key before the sequence. The two-node test could pass
+without a quorum. Two comments were wrong.
+
+#### `I-L16`: the design, and slice 0 (2026-12-24)
+
+**Design:** ADR-047 "Rev-3 (2026-12-24)", architect role, after two gate-1 reviews. The identity of a write is its
+perspective sequence. A settled floor with an exact set above it replaces the dedup window. Slices 0, A, B, C, D.
+Verdict: UNBUILT, unchanged.
+
+**Slice 0: a sequence is used once (R3-0).** The clock that mints sequences is in memory only. After a restart with the
+wall clock set back, or after a token had pushed the clock ahead, a node could mint a sequence again. The log takes one
+write per sequence, so the second was acknowledged and dropped.
+- *Fix:* the node counts its starts durably (`starts` in the data directory), and the count is part of every sequence.
+  A node that cannot read or store the count does not start. Without a count it begins at a random one.
+- *Second line:* a store that holds another write under the sequence answers that it does not hold this one.
+- *Tests:* `a_restarted_node_mints_no_sequence_again`, `a_sequence_is_higher_than_all_that_were_observed`,
+  `a_full_millisecond_runs_into_the_next`, `every_start_has_a_count_of_its_own`, `a_damaged_count_stops_the_start`,
+  `another_write_under_a_known_seq_is_not_kept`, `observed_sequences_do_not_move_the_time`.
+- *Mutants:* `I-L16-start-not-in-the-sequence`, `I-L16-start-not-counted`, `I-L16-observed-count-ignored`,
+  `I-L16-observed-moves-the-time`, `I-L16-other-write-is-held`.
+- *Not tested:* that the runtime hands the count to the gateway; it is one line, read by review only.
+- *Limits:* in the ADR.
+- *Gate 2 refused the first form (High):* a presented token moved the clock to the next millisecond, so a busy node ran
+  up to 5 s ahead of the wall clock, and its writes won over newer ones made elsewhere. Now the count moves.
+- *Found by the same review:* a barrier counts a voter that lost its last writes (`I-V3`, `I-V5`, both ENFORCED), see
+  `specs/escalations/2026-12-24-a-barrier-counts-a-voter-that-lost-its-last-writes.md`. Slice A closes it. The two
+  verdicts stay, because the gate is about kernel, caller, mutant and scenario, but the gap is noted in both rows.
+- *For slice B:* a completion that is sent again must carry the same bytes, because a store compares them.

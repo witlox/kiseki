@@ -370,10 +370,15 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     };
     let put_res =
         kiseki_tracing::hot_span!("pif.local_put", { cfg.store.submit_batch(intents).await });
-    if let Err(e) = put_res {
+    let refused = match put_res {
+        Ok(outcomes) => (!outcomes.iter().all(|o| o.is_held()))
+            .then(|| "the store holds another intent under a key of this batch".to_owned()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(error) = refused {
         tracing::warn!(
             shard_id = %cfg.shard_id.0,
-            error = %e,
+            error,
             "intent fan coalescer: local put_batch failed; refusing batch",
         );
         for ack in acks {

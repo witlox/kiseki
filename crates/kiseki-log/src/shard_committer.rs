@@ -198,7 +198,11 @@ impl<S: IncorporationSink> ShardCommitter<S> {
         for set in by_node.into_values() {
             let store = crate::intent::InMemIntentStore::new();
             for intent in set {
-                store.put(intent.clone())?;
+                // Without its key, as in `restore_into`.
+                store.put(crate::intent::WriteIntent {
+                    idempotency_key: None,
+                    ..intent.clone()
+                })?;
             }
             peer_stores.push(store);
         }

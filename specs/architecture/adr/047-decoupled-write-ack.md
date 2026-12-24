@@ -102,3 +102,192 @@ This split is the decision of record here; it is cross-referenced into **ADR-013
 3. **Invariant restates** — I-NG2/I-NG16 (CommitStream `Ok` = durable; visibility = post-apply within I-CS2); I-CS1 per-surface qualifier; I-CS3 ("per-site CP" wording, now stale); ADR-032 §write-path + ADR-026 (describe the current synchronous-only mandate — note the relaxation).
 4. **Build phase** — intent store (durable, quorum-replicated, format-versioned), majority-watermark committer, idempotent re-incorporation, intent-recovery on election, per-surface read path (POSIX sync-apply / S3 bounded-stale ~~+ pending-intent resolve~~ — struck 2026-12-15, owner: it contradicts §6, which withdrew pending-intent resolution; read-your-writes is served through `I-V5`), observability (`intent_pending_*`, `apply_lag_seconds`, `stability_watermark_seq`). (No capability gate — see 2026-05-30 rip note above.)
 5. **Adversary gate-2** (implementation mode) once code exists.
+
+## Rev-3 (2026-12-24): one log entry per acknowledged write (`I-L16`)
+
+**Status:** architect default; the owner may reverse it. It replaces the dedup window of the committer redesign
+(`specs/escalations/2026-05-29-adr047-committer-redesign.md`, PART 8, Finding AA). F-2 asked for a durable, replicated
+answer to "is this intent in the log already?". The code answers from the last 60 s or 100,000 entries and guesses
+beyond that. The guess can drop an acknowledged write, apply one twice, and block every read barrier of a shard
+(`specs/escalations/2026-12-22-late-and-stale-intents-vs-deletes-and-failed-writes.md`, items 2, 4, 7 and 8).
+
+**What this section settles, and what it does not.** `theorem.md` D2b names two ways in which incorporation is
+idempotent: a sequence that the log already holds is dropped, and a client's retry is recognised by its key. This
+section settles the first. The second is ADR-042 §8 and `I-NG5`: not changed here, and not built. Until it is, a retry
+is a write of its own, stores ignore the client's key, and `I-L16` cannot be more than WIRED.
+
+### R3-0. A sequence is used once
+The sequence is what a write is recognised by, so a node must never mint one twice. Its clock is in memory only and
+starts from the wall clock, so a restart after the clock was set back, or while the clock was ahead of the wall, mints
+sequences again.
+- The node counts its starts durably, once per start, before it serves. The low 12 bits of the `logical` part of every
+  sequence are that count, and the 20 bits above them count within a millisecond. Two starts therefore never mint the
+  same sequence. A node without a count yet begins at a random one.
+- *Limits:* the count comes round after 4,096 starts, a wiped node has a chance of 1 in 4,096 to draw a count it had,
+  and a data directory restored from a backup repeats counts: delete the file `starts` after a restore. Each of them
+  also needs the clock to come by the same millisecond and count again.
+- A token that a client presents (`I-V5`) raises the clock to its millisecond and count, so the write that follows has a
+  higher sequence. It does not move the time beyond the token's. A token may be at most 5 s ahead of max(wall
+  clock, the highest applied `F + lag` of any shard on the node), so that after a correction of the clocks backwards a
+  node takes back the tokens it gave.
+- *Rejected:* a durable mark ahead of the clock, and a start from there. The node's first writes would then win over
+  newer ones made through other nodes.
+- A voter that holds another intent under the same sequence answers "not stored".
+
+### R3-1. The settled floor
+Each shard's state machine holds, in its snapshot too:
+- **`F`**, a perspective sequence. Every sequence at or below `F` is in the log, or was never acknowledged and never
+  will be.
+- **`S`**, the exact set of the sequences above `F` that are in the log.
+
+An incorporation of sequence `s` is a no-op when `s ≤ F` or `s ∈ S`. Otherwise it is appended and `s` joins `S`.
+`F` only grows, and `S` drops what `F` passes. Nothing else leaves `S`: no time limit, no entry limit. The ancient
+cutoff and the recovery filter are removed. An intent dropped because `s ≤ F` is counted
+(`kiseki_log_intent_below_floor_total`). A voter that applies `SettleFloor` through the log and still has a pending
+`s ≤ F'` that is not in `S` counts that separately and alarms: it would be a loss.
+
+The snapshot format changes. A data directory from before this section is not supported (there are no installs): its
+snapshot says nothing about what is in the log, and its old entries would be decided differently on replay.
+
+### R3-2. The round that moves the floor
+The shard leader runs it with its periodic intent pull (5 s), when the shard has pending intents, a non-empty `S`,
+or a voter whose promise is above `F`, and only while its applied membership is not joint. `N` is the number of
+voters. `a` is the shard's `min_acks`: part of its replicated state, set when the shard is created and never changed.
+The leader and every ingress node use that value, not their environment.
+1. The leader picks `F'` = (the highest value that the wall clocks of a majority of the voters have reached, as they
+   reported them with the last pull) − `lag` (10 s). Every pull brings the wall clocks back, also when no floor moves, so
+   a new leader has them after its first one. If `F' ≤ F` there is no round.
+2. Each voter raises its **promise** to `max(promise, F', its own applied F)` and syncs it, and only then reads its
+   pending set and returns it. Both happen under the lock that a put takes.
+3. The leader needs answers from `T = max(N − a + 1, majority)` **complete** voters (R3-3), or from all `N`, complete
+   or not: under F2 a voter that stored an acknowledged `s` still has it. The leader answers too. It incorporates
+   every returned intent with `s ≤ F'`, in ascending order.
+4. Once its own state machine has every one of them (`s ∈ S` or `s ≤ F`), it proposes
+   `SettleFloor { F', membership log id }`. The state machine applies it only if its last applied membership has that
+   log id. A finished proposal is not enough: a shard in maintenance refuses the batch.
+
+An ingress node never acknowledges with fewer than `a` copies, nor with fewer than a majority of the voters it has
+applied (`intent_quorum_met`, as today), and with none as long as it has not applied the shard's `a`. So a shard with
+fewer voters than `a` acknowledges no intents, and a set `A` has `a` members however old the ingress node's view is.
+`a` is at least a majority of the voters the shard is meant to have; one created with `a = 1` does not grow. The view
+that a sealed voter gave counts as its answer if it was complete then: it acknowledges nothing afterwards.
+
+**Why it is safe.** Let `s ≤ F'` be acknowledged by a set `A` of at least `a` voters. `a + T > N`, so some complete `v` is
+in both `A` and the answers. After its promise `v` acknowledges no `s ≤ F'`, so it stored `s` before. Its answer then
+held `s`, unless it had pruned `s`, and a voter prunes only what is in the log (R3-5). Either way `s` is in the log
+before `F'`.
+
+### R3-3. What a voter may answer
+- **An acknowledgement says that this intent is stored.** One the store did not keep is no copy. (Built 2026-12-24.)
+- **The promise is checked on the acknowledging path only, and before anything else,** also before "this sequence is
+  here already". Restores by recovery, pull and seal are exempt from this and from the skew check: a
+  new leader must be able to take an intent below its own promise.
+- **The answer is per intent and carries the promise,** so one old intent does not refuse the puts sent with it.
+- **A voter refuses a sequence more than 20 s ahead of max(its wall clock, the highest applied `F + lag` of any shard on
+  the node).** This is O1's skew bound, checked where it holds for every node. Without it one fast node fills `S`. It is
+  far more than a client's token may push a node's clock (5 s, `I-V5`), or one client could stop a node's writes. The
+  floors count because a majority set them, and of any shard, because they push the node's clock for all: after a
+  correction of the clocks backwards an idle shard would otherwise refuse everything.
+- **A voter that may have lost its last writes is not complete.** Intents are synced every 100 ms (O4), so a power loss
+  can take some that were counted. A process crash cannot. The store keeps the machine's boot id, the mark of a clean
+  stop, and whether it is complete. When it opens, it settles all three in one durable write before the first put: the
+  new boot id, no mark, and *incomplete* if the boot id is another one and there was no mark. A failed background sync
+  makes it incomplete too. Each time it becomes incomplete it raises a number that it keeps with this. If it cannot
+  store that, it acknowledges nothing.
+- **A new store is complete if the shard's Raft log on the node is new as well.** Then the shard is new, or the voter
+  lost its disk and does not vote (last point). A new store beside an older Raft log lost its intents: incomplete.
+- **It is complete again** once a round has had answers from every other voter, and **every** intent in those answers,
+  also those above `F'`, is in the log. The leader then tells it so, naming the number it answered under. Under any
+  other number the voter ignores the message.
+- **Election recovery and read barriers count complete voters too,** the same `T`, or all `N`. Otherwise one voter
+  that lost power and one that is cut off hide an acknowledged write from a barrier
+  (`specs/escalations/2026-12-24-a-barrier-counts-a-voter-that-lost-its-last-writes.md`).
+- **A voter that lost its disk does not vote** (`2026-12-24-a-voter-that-lost-its-disk-still-votes.md`, not built; this
+  section depends on it).
+
+### R3-4. What an ingress node may count
+- It counts a voter only if the voter is in its last **applied** membership, and only for `s` above the floor in that
+  same applied state. Today it reads the voters from Raft's metrics, which can be ahead of what is applied. A voter
+  added after the round promised nothing, so without this rule two new voters could acknowledge an old `s`.
+- A removed voter is sealed and gathered first. Built for the drain (I-V3, F2). The unsealed `remove_member` becomes
+  private.
+- It mints the sequence after it has waited for the backlog, not before. The payload carries the sequence and is sealed
+  above the log, so the wait becomes a call of its own that the gateway makes first.
+- Applying `SettleFloor`, or a snapshot that carries `F`, merges `F + lag` into the node's clock. A node with a slow
+  clock therefore follows the others.
+  A put that is refused all the same answers 503. It is not sent again under a new sequence.
+
+### R3-5. Pruning
+A voter prunes `s` once its own state machine has `s ≤ F` or `s ∈ S`. It looks up its pending sequences in `S` instead
+of copying `S`. An old intent no longer blocks the read barrier.
+
+### R3-6. A multipart completion that is tried again
+The upload keeps the sequence of its last try beside the composition id. The hydrator marks the upload when it applies
+a Create of its object, or installs a shard base that has the row. A changed part clears all three, as it clears the id
+today, and makes the next completion a new write. A completion or an abort of an upload that was tried before settles
+that try first:
+1. *Marked:* the write is in the log. The object is gone: success, it was deleted since. It is there and its parts are
+   still held: success. It is there and a part is gone: refused, and the client is asked for the part again. An abort is
+   refused, because the upload is complete.
+2. *Not marked, sequence above the promise:* the next try sends the same intent under the same sequence, and R3-1
+   recognises it, however late. The upload keeps the intent as it was sealed: sealed again it has other bytes, and a
+   store that holds the first would take it for another write. An abort goes to 3.
+3. *Not marked, sequence at or below the promise:* wait until the node's own floor has passed it and its hydrator has
+   applied up to there, at most as long as a read waits, then answer 503. Marked by then: as 1. Still not marked: the
+   try is not in the log and never will be, or a base replaced it that no longer has the row. A new try gets a new
+   sequence and id, and an abort goes ahead.
+
+The mark is looked at in the step that would hold the row again, so a row whose delta has been applied is not held.
+
+### R3-7. Order
+Each batch is ascending in `s`. The state machine checks it and refuses a batch that is not. A later batch can carry a
+smaller `s`. `I-L16` asks for the order of the intents incorporated together, and last-writer-wins by `s` settles names
+(§3).
+
+### R3-8. Retiring a shard
+Merge is refused today. **Split is not:** it moves the upper half of a shard that holds only namespace creations, and
+an intent acknowledged just before it can be incorporated on the wrong side. A split first seals the voters, gathers
+and incorporates what they hold, moves the range, and then unseals. Until that is built (#338, `I-L17`)
+`SplitShard` is refused, as merge is.
+
+### Costs and limits
+- One synced promise per voter, round and shard, only when there is something to settle. Puts wait for that sync.
+- `S` holds about 15–20 s of writes, some 400,000 sequences at 20,000 writes/s, a few MB. A voter that hangs stretches
+  a round to the gather timeout.
+- `S` grows while fewer than `T` complete voters answer, or while the voters' clocks are behind `F + lag`. With
+  `N = 3, a = 2` this happens with one voter gone and another back from a power loss: both acknowledge writes, and the
+  second cannot become complete without the first. With `a = 1`, or 5 voters and `a = 2`, one or two voters away are
+  enough. At 500,000 entries the leader alarms. At 2,000,000 the ingress refuses new intents (503), which is 100 s at
+  20,000 writes/s. It never forgets an entry. The way out is to bring back or replace the missing voter.
+- With `N = 3, a = 2`, a voter that is gone and another back from a power loss also stop barriers and election recovery
+  until the first is back: POSIX reads and reads with a token answer unavailable. After a leader change nothing is
+  incorporated until then either.
+- A voter whose clock is more than 20 s behind the others acknowledges nothing. With another one down, writes stop.
+- A put on its way for longer than `lag` is refused.
+
+### Rejected
+- *A longer window:* any window is a guess.
+- *One "highest incorporated sequence":* sequences reach the log out of order.
+- *The leader in every acknowledgement:* exact and simple, but every write then waits for one node, which this ADR
+  exists to avoid.
+- *An id derived from the client's key and content* (first draft): it contradicts ADR-042 §8, needs a window of its
+  own, and can answer with content that a newer write replaced.
+
+### Not covered
+- **The server's own second send of a synchronous append** (an NFS flush whose first answer was lost). Both can enter
+  the log under one composition id. Readers see one, but its chunk references are counted twice and never freed. It
+  needs an identity that the state machine checks.
+- **A refused PUT whose intent survives** can still enter the log after a later acknowledged DELETE. The floor shortens
+  the time in which it can.
+
+### Slices
+0: a sequence is used once. A: `F`, `S`, promise, round, prune, ingress rules, `SplitShard` refused. B: multipart
+completion and abort. C: order check, kernel, Lean unit, bridge. D (with `I-L17`): split.
+
+**Reviews:** gate 1 twice (2026-12-24). The first broke the draft in five ways, among them an identity derived from the
+client's key and an acknowledgement counted from a voter after a power loss. The second found the overlap argument
+sound and asked for R3-0, the terms of "complete" and the two clock bounds. A third reading asked for the removal of
+the clean-stop mark, complete voters in barriers, a replicated `min_acks`, and the format change. A fourth found that a
+new shard could have blocked itself. Its proposal was that all `N` voters answer first, so a node that is down when a
+namespace is created would hide the namespace's writes; the state of the Raft log tells a new store from a wiped one
+instead.

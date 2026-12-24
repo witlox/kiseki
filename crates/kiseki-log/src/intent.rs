@@ -152,15 +152,40 @@ pub struct WriteIntent {
     pub append: AppendChunkAndDeltaRequest,
 }
 
+impl WriteIntent {
+    /// What a store that holds this intent answers to `other`, which has the
+    /// same seq. A seq is minted once (ADR-047 R3-0), so it is this intent
+    /// again. If it is not, `other` must not be acknowledged: the shard's log
+    /// takes one write per seq.
+    fn held_for(&self, other: &Self) -> PutOutcome {
+        let (held, given) = (&self.append.delta, &other.append.delta);
+        if held.hashed_key == given.hashed_key && held.payload == given.payload {
+            return PutOutcome::Recorded;
+        }
+        tracing::error!(seq = ?self.perspective_seq, "two writes have one perspective sequence");
+        PutOutcome::Duplicate(self.perspective_seq)
+    }
+}
+
 /// Outcome of [`IntentStore::put`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PutOutcome {
     /// Newly recorded at the intent's perspective seq.
     Recorded,
     /// A prior intent with the same idempotency key already exists — this is
-    /// a duplicate (retry / re-ingress). Carries the original's seq so the
-    /// caller resolves the waiter with the first result, not a second write.
+    /// a duplicate (retry / re-ingress). Carries the original's seq.
+    /// Also the answer when the store holds another write under the same seq.
     Duplicate(PerspectiveSeq),
+}
+
+impl PutOutcome {
+    /// Whether the store holds the intent it was given. After a
+    /// [`PutOutcome::Duplicate`] it holds another, so it is no copy of this
+    /// one and counts toward no acknowledgement (I-L2).
+    #[must_use]
+    pub fn is_held(self) -> bool {
+        matches!(self, Self::Recorded)
+    }
 }
 
 /// Per-shard intent store (ADR-047 §2).
@@ -343,6 +368,22 @@ struct Inner {
     by_key: HashMap<IdempotencyKey, PerspectiveSeq>,
 }
 
+impl Inner {
+    fn put(&mut self, intent: WriteIntent) -> PutOutcome {
+        if let Some(held) = self.by_seq.get(&intent.perspective_seq) {
+            return held.held_for(&intent);
+        }
+        if let Some(key) = intent.idempotency_key {
+            if let Some(&existing) = self.by_key.get(&key) {
+                return PutOutcome::Duplicate(existing);
+            }
+            self.by_key.insert(key, intent.perspective_seq);
+        }
+        self.by_seq.insert(intent.perspective_seq, intent);
+        PutOutcome::Recorded
+    }
+}
+
 impl InMemIntentStore {
     /// Empty store.
     #[must_use]
@@ -354,14 +395,7 @@ impl InMemIntentStore {
 impl IntentStore for InMemIntentStore {
     fn put(&self, intent: WriteIntent) -> Result<PutOutcome, IntentError> {
         let mut g = self.inner.lock().lock_or_die("intent_store.inner");
-        if let Some(key) = intent.idempotency_key {
-            if let Some(&existing) = g.by_key.get(&key) {
-                return Ok(PutOutcome::Duplicate(existing));
-            }
-            g.by_key.insert(key, intent.perspective_seq);
-        }
-        g.by_seq.insert(intent.perspective_seq, intent);
-        Ok(PutOutcome::Recorded)
+        Ok(g.put(intent))
     }
 
     fn put_batch(&self, intents: Vec<WriteIntent>) -> Result<Vec<PutOutcome>, IntentError> {
@@ -369,19 +403,7 @@ impl IntentStore for InMemIntentStore {
             return Ok(Vec::new());
         }
         let mut g = self.inner.lock().lock_or_die("intent_store.inner");
-        let mut out = Vec::with_capacity(intents.len());
-        for intent in intents {
-            if let Some(key) = intent.idempotency_key {
-                if let Some(&existing) = g.by_key.get(&key) {
-                    out.push(PutOutcome::Duplicate(existing));
-                    continue;
-                }
-                g.by_key.insert(key, intent.perspective_seq);
-            }
-            g.by_seq.insert(intent.perspective_seq, intent);
-            out.push(PutOutcome::Recorded);
-        }
-        Ok(out)
+        Ok(intents.into_iter().map(|i| g.put(i)).collect())
     }
 
     fn pending(&self) -> Result<Vec<WriteIntent>, IntentError> {
@@ -915,6 +937,10 @@ impl StoreCore {
                 .lock()
                 .lock_or_die("intent_store.fjall.pending_index");
             let mut claimed: HashMap<IdempotencyKey, PerspectiveSeq> = HashMap::new();
+            // The seqs of this call: a batch sent again can come to the same
+            // cycle, and counted twice it would keep its epoch from being
+            // dropped.
+            let mut recording: HashMap<PerspectiveSeq, usize> = HashMap::new();
             for group in groups {
                 let mut outcomes = Vec::with_capacity(group.len());
                 for r in group {
@@ -924,8 +950,12 @@ impl StoreCore {
                     // durable row, no live-counter bump, no epoch-tag
                     // rewrite (adversary finding 2: the double insert
                     // pinned BOTH epochs undroppable).
-                    if idx.by_seq.contains_key(&r.seq) {
-                        outcomes.push(PutOutcome::Recorded);
+                    if let Some((held, _)) = idx.by_seq.get(&r.seq) {
+                        outcomes.push(held.held_for(&r.intent));
+                        continue;
+                    }
+                    if let Some(&at) = recording.get(&r.seq) {
+                        outcomes.push(to_record[at].intent.held_for(&r.intent));
                         continue;
                     }
                     if let Some(key) = r.idem {
@@ -937,6 +967,7 @@ impl StoreCore {
                         claimed.insert(key, r.seq);
                     }
                     outcomes.push(PutOutcome::Recorded);
+                    recording.insert(r.seq, to_record.len());
                     to_record.push(r);
                 }
                 per_group.push(outcomes);
@@ -2638,6 +2669,48 @@ mod tests {
             "second arrival dedups to the first, whether same-cycle or not",
         );
         assert_eq!(store.pending_len().unwrap(), 1);
+    }
+
+    /// A batch that is sent again can wait in the queue beside its first copy.
+    /// It is one intent, and once it is gone nothing keeps its epoch.
+    #[test]
+    fn an_intent_sent_twice_in_one_cycle_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallIntentStore::open(&dir.path().join("intents")).unwrap();
+        let batch = || encode_records(vec![intent(seq(4, 0, 1), None)]);
+        let kept = {
+            let _guard = store.core.mutations.lock().unwrap();
+            let cycle = vec![batch(), batch()];
+            store.core.commit_groups_locked(cycle).unwrap()
+        };
+        assert_eq!(kept, vec![vec![PutOutcome::Recorded]; 2]);
+        store.remove_seqs(&[seq(4, 0, 1)]).unwrap();
+        let live: u64 = store.core.epochs.lock().unwrap().live.values().sum();
+        assert_eq!(live, 0);
+    }
+
+    /// Two writes under one seq: only the one that the store holds may be
+    /// acknowledged, for the log takes one of them.
+    #[test]
+    fn another_write_under_a_known_seq_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let durable = FjallIntentStore::open(&dir.path().join("intents")).unwrap();
+        let memory = InMemIntentStore::new();
+        let first = intent(seq(4, 0, 1), None);
+        let mut other = first.clone();
+        other.append.delta.hashed_key = [0xEE; 32];
+        for store in [&durable as &dyn IntentStore, &memory] {
+            assert!(store.put(first.clone()).unwrap().is_held());
+            assert!(store.put(first.clone()).unwrap().is_held(), "sent again");
+            assert!(!store.put(other.clone()).unwrap().is_held());
+            let both = vec![other.clone(), first.clone()];
+            let kept = store.put_batch(both).unwrap();
+            assert_eq!(
+                kept.iter().map(|o| o.is_held()).collect::<Vec<_>>(),
+                [false, true]
+            );
+            assert_eq!(store.pending_len().unwrap(), 1);
+        }
     }
 
     /// Sequential submissions from one task take the inline fast path

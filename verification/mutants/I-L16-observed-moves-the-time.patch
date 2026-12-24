@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/perspective.rs b/crates/kiseki-gateway/src/perspective.rs
+index 9a9ad940..109f780f 100644
+--- a/crates/kiseki-gateway/src/perspective.rs
++++ b/crates/kiseki-gateway/src/perspective.rs
+@@ -50,7 +50,7 @@ impl PerspectiveClock {
+     /// or a busy node, which is shown its own sequences all the time, would
+     /// run ahead of the wall clock.
+     pub(crate) fn observe(&mut self, seq: PerspectiveSeq) {
+-        let seen = self.at(seq.0.physical_ms, seq.0.logical >> START_BITS);
++        let seen = self.at(seq.0.physical_ms + 1, 0);
+         self.hlc = self.hlc.max(seen);
+     }
+ 

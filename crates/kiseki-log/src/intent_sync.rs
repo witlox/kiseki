@@ -348,13 +348,13 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                             store.submit_batch(intents).await
                         });
                         match put_res {
-                            // Recorded OR Duplicate both mean the intent is
-                            // durable on this replica — credit the ack
-                            // either way (idempotent re-fan must still
-                            // count, ADR-047 §5 / O3). The reply is one bool
-                            // per input intent in input order.
+                            // Only an intent this replica holds is a copy.
+                            // One sent again under its own seq is Recorded.
+                            // The reply is one bool per input intent in
+                            // input order.
                             Ok(outcomes) => {
-                                let acks: Vec<bool> = outcomes.iter().map(|_| true).collect();
+                                let acks: Vec<bool> =
+                                    outcomes.iter().map(|o| o.is_held()).collect();
                                 debug_assert_eq!(
                                     acks.len(),
                                     n,
