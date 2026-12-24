@@ -485,6 +485,33 @@ impl OpenRaftLogStore {
         }
     }
 
+    /// Leader only: when each member last acknowledged Raft traffic.
+    pub(crate) fn acknowledged_at(&self) -> std::collections::BTreeMap<u64, std::time::Instant> {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .heartbeat
+            .iter()
+            .flatten()
+            .filter_map(|(id, at)| {
+                let age = openraft::Instant::elapsed(&**at.as_ref()?);
+                Some((*id, std::time::Instant::now().checked_sub(age)?))
+            })
+            .collect()
+    }
+
+    /// Whether the shard's voters are being changed (a joint configuration).
+    pub(crate) fn voters_changing(&self) -> bool {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .get_joint_config()
+            .len()
+            > 1
+    }
+
     /// #342 (I-N3 step 4): promote a caught-up learner to voter.
     ///
     /// # Errors

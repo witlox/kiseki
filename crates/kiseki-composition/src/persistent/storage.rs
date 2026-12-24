@@ -411,6 +411,9 @@ pub struct ShardBase {
     /// The key check of each namespace in `names` (I-L7). A receiver whose
     /// own check differs refuses the base.
     pub name_checks: Vec<(NamespaceId, [u8; 32])>,
+    /// The namespaces the shard's log recorded (§D11): their deltas are
+    /// pruned with the rest.
+    pub namespaces: Vec<Namespace>,
 }
 
 /// The file of an object once it takes a name (I-V2). `own` is the one it
@@ -984,12 +987,15 @@ impl CompositionStorage for MemoryStorage {
             .into_iter()
             .filter_map(|ns| Some((ns, *checks.get(&ns)?)))
             .collect();
+        let recorded = self.namespaces.lock();
+        let recorded = recorded.values().filter(|ns| ns.shard_id == shard_id);
         Ok(ShardBase {
             shard_id,
             last_applied: last_applied.unwrap_or(SequenceNumber(0)),
             compositions: comps,
             names,
             name_checks,
+            namespaces: recorded.cloned().collect(),
         })
     }
 
@@ -1030,6 +1036,9 @@ impl CompositionStorage for MemoryStorage {
                 names.place(ns, name, id, file, seq);
             }
         }
+        self.namespaces
+            .lock()
+            .extend(base.namespaces.into_iter().map(|ns| (ns.id, ns)));
         self.last_applied_seq
             .lock()
             .insert(shard, base.last_applied);

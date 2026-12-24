@@ -22,6 +22,7 @@ use crate::intent::{FjallIntentStore, InMemIntentStore, IntentStore, WriteIntent
 use crate::intent_sync::{
     build_shard_aux_dispatcher, fetch_consumer_positions, TransportIntentGatherer,
 };
+use crate::member_watch::{Answer, MemberWatch, Round, Voters};
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::raft::OpenRaftLogStore;
 use crate::raft_intent_sink::RaftLogIncorporationSink;
@@ -461,15 +462,15 @@ impl RaftShardStore {
         let _ = self.shard_base_source.set(source);
     }
 
-    /// ADR-040 §D6.2: transport addresses of `shard_id`'s other voters,
-    /// the peers a replica may pull the shard base from.
+    /// ADR-040 §D6.2: transport addresses of `shard_id`'s other members,
+    /// the peers a replica may pull the shard base from: voters first, then
+    /// learners, which can hold a base that no voter has any more.
     ///
     /// # Errors
     /// The shard is not hosted here.
     pub fn shard_peer_addrs(&self, shard_id: ShardId) -> Result<Vec<String>, LogError> {
         let store = self.get_shard(shard_id)?;
-        Ok(store
-            .voter_ids()
+        Ok(round_members(&store.membership_view())
             .into_iter()
             .filter(|v| *v != self.node_id)
             .filter_map(|v| self.peers.get(&v).cloned())
@@ -1330,6 +1331,7 @@ impl RaftShardStore {
             local_node: self.node_id,
             every_ticks: watermark_advance_every_ticks(COMMITTER_INTERVAL),
             draining: Arc::clone(&self.draining),
+            member_wait: crate::member_watch::member_wait(),
         };
         // GH #230 — pipelined drain depth. Default 2 rounds in flight
         // per shard; `KISEKI_COMMITTER_PIPELINE_DEPTH=0` opts back into
@@ -1401,6 +1403,33 @@ impl RaftShardStore {
     #[must_use]
     pub fn membership_view(&self, shard_id: ShardId) -> Option<crate::raft::MembershipView> {
         self.get_shard(shard_id).ok().map(|s| s.membership_view())
+    }
+
+    /// GH #540: which of `nodes` hold `shard_id`'s base, i.e. have applied
+    /// everything the log no longer has. One that does not answer does not
+    /// count. A caught-up Raft log says nothing about it: a member the
+    /// pruning did not wait for has the log and not the base.
+    ///
+    /// # Errors
+    /// The shard is not hosted here.
+    pub async fn base_holders(
+        &self,
+        shard_id: ShardId,
+        nodes: &[u64],
+    ) -> Result<std::collections::BTreeSet<u64>, LogError> {
+        let store = self.get_shard(shard_id)?;
+        let positions = &self.consumer_positions;
+        let gathered =
+            gather_hydrator_positions(shard_id, nodes, positions, &self.peers, self.node_id).await;
+        // Read after the answers: a position never goes back, the boundary
+        // moves on.
+        let kept_from = store.consumer_watermark(HYDRATOR_CONSUMER).await;
+        let kept_from = kept_from.map_or(0, |s| s.0);
+        Ok(gathered
+            .into_iter()
+            .filter(|(_, a)| matches!(a, Answer::At(p) if p.saturating_add(1) >= kept_from))
+            .map(|(node, _)| node)
+            .collect())
     }
 
     /// #342: promote a caught-up learner of `shard_id` (leader only).
@@ -1780,14 +1809,32 @@ fn watermark_round_skipped_counter() -> &'static prometheus::IntCounterVec {
             prometheus::Opts::new(
                 "kiseki_log_watermark_round_skipped_total",
                 "Per-shard count of watermark-advance rounds skipped because \
-                 a voter was unreachable, had no transport addr, or has not \
+                 a member was unreachable, had no transport addr, or has not \
                  reported a hydrator position (P3 / I-L4). A persistently \
                  increasing count means delta pruning is stalled — find the \
-                 voter named in the throttled WARN and investigate."
+                 member named in the throttled WARN and investigate."
             ),
             &["shard"],
         )
         .expect("kiseki-log: failed to register watermark_round_skipped counter")
+    })
+}
+
+/// Prometheus counter for members a round did not wait for (GH #540).
+fn member_left_out_counter() -> &'static prometheus::IntCounterVec {
+    static C: std::sync::OnceLock<prometheus::IntCounterVec> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        prometheus::register_int_counter_vec!(
+            prometheus::Opts::new(
+                "kiseki_log_prune_member_left_out_total",
+                "Pruning rounds of a shard that did not wait for this member, \
+                 because it has been unreachable for KISEKI_PRUNE_MEMBER_WAIT_S. \
+                 When it comes back it installs a shard base. Drain or replace \
+                 the node if it will not come back."
+            ),
+            &["shard", "member"],
+        )
+        .expect("kiseki-log: failed to register prune_member_left_out counter")
     })
 }
 
@@ -1823,6 +1870,8 @@ struct WatermarkAdvanceCtx {
     every_ticks: u64,
     /// #342: draining nodes are never (re-)added as learners.
     draining: SharedDraining,
+    /// GH #540: how long a round waits for a member it cannot reach.
+    member_wait: Option<Duration>,
 }
 
 /// Starts one watermark round as its own task and returns at once (I-L4,
@@ -1830,54 +1879,38 @@ struct WatermarkAdvanceCtx {
 /// waits on an unreachable node; inline, that wait (one gather timeout)
 /// held up the supervisor's committer drain, and with it the POSIX read
 /// barrier, on every shard. A skipped round is always safe, so running it
-/// beside the drain changes no decision. Resolves to the updated
-/// skip-warning throttle.
+/// beside the drain changes no decision. Resolves to the updated record of
+/// the members.
 fn spawn_watermark_round(
     shard_id: ShardId,
     store: &Arc<OpenRaftLogStore>,
     ctx: &WatermarkAdvanceCtx,
-    mut warned: Option<std::time::Instant>,
-) -> tokio::task::JoinHandle<Option<std::time::Instant>> {
+    mut watch: MemberWatch,
+) -> tokio::task::JoinHandle<MemberWatch> {
     let store = Arc::clone(store);
     let positions = Arc::clone(&ctx.positions);
     let peers = ctx.peers.clone();
     let local = ctx.local_node;
     tokio::spawn(async move {
-        advance_hydrator_watermark_round(shard_id, &store, &positions, &peers, local, &mut warned)
+        advance_hydrator_watermark_round(shard_id, &store, &positions, &peers, local, &mut watch)
             .await;
-        warned
+        watch
     })
 }
 
 /// P3 / I-L4 — the leader's watermark-advance decision, pure for
-/// testability. `positions[i]` is member *i*'s (voter or learner,
-/// [`round_members`]) reported `hydrator`
-/// position (`None` = unreachable / no addr / never reported);
-/// `current` is the SM's current `hydrator` watermark.
+/// testability. `positions` are those the boundary must not pass
+/// ([`Round::Bounds`]); `current` is the SM's current `hydrator` watermark.
 ///
-/// Rules (safety first):
-/// - EVERY current voter must have answered with a position — any
-///   `None` skips the round (no advance), because the missing voter
-///   might be the slowest and pruning past it would permanently halt
-///   its hydrator via the ADR-040 §D6.3 gap evidence;
-/// - the proposal is `min` across voters, so the boundary can never
-///   outrun the slowest node's hydrator;
-/// - only a strictly-forward move is proposed (`min > current`) — the
-///   SM's `ConsumerWatermarks::advance` is monotonic anyway, this
-///   just avoids no-op Raft writes.
-fn watermark_advance_decision(positions: &[Option<u64>], current: u64) -> Option<u64> {
-    if positions.is_empty() {
-        return None;
-    }
-    let mut min = u64::MAX;
-    for p in positions {
-        min = min.min((*p)?);
-    }
-    // I-X3: the verified kernel admits the boundary against every voter
-    // (forward only, never past a voter's applied position).
+/// The proposal is their `min`, so the boundary never outruns the slowest
+/// of them, and only a strictly-forward move is proposed.
+fn watermark_advance_decision(positions: &[u64], current: u64) -> Option<u64> {
+    let min = *positions.iter().min()?;
+    // I-X3: the verified kernel admits the boundary against every position
+    // (forward only, never past it).
     positions
         .iter()
-        .all(|p| p.is_some_and(|p| crate::shard_kernel::watermark_admits(min, current, p)))
+        .all(|p| crate::shard_kernel::watermark_admits(min, current, *p))
         .then_some(min)
 }
 
@@ -1921,21 +1954,21 @@ fn read_local_positions(map: &SharedConsumerPositions, shard_id: ShardId) -> Vec
 /// every CURRENT MEMBER's (voters and, since 2026-12-22, learners:
 /// [`round_members`]) node-local `hydrator` position — self from
 /// the local report map, peers via the `consumer_positions` aux RPC —
-/// and, when every voter answered and their `min` exceeds the SM's
-/// current `hydrator` watermark, proposes ONE replicated
+/// and, when none of them has to be waited for and the `min` exceeds the
+/// SM's current `hydrator` watermark, proposes ONE replicated
 /// `AdvanceWatermark`. Its apply prunes deltas below the new boundary
 /// on every replica deterministically (`state_machine.rs` P3a).
 ///
-/// Skips the round (no advance — safety first) when any voter is
+/// Skips the round (no advance — safety first) when any member is
 /// missing: no transport addr, unreachable/timed out, or no
-/// `hydrator` entry reported yet. A skipped round only delays
-/// pruning; a wrong advance permanently halts a follower's hydrator.
-/// Skips bump `kiseki_log_watermark_round_skipped_total` and WARN at
-/// most once per [`WATERMARK_SKIP_WARN_INTERVAL`] per shard
-/// (`last_skip_warn` is the supervisor-loop-local throttle state).
+/// `hydrator` entry reported yet. Only a member unreachable for the whole
+/// `KISEKI_PRUNE_MEMBER_WAIT_S` is not waited for ([`MemberWatch`]).
+/// Skips bump `kiseki_log_watermark_round_skipped_total`, members left out
+/// `kiseki_log_prune_member_left_out_total`; both WARN at most once per
+/// [`WATERMARK_SKIP_WARN_INTERVAL`] per shard.
 ///
-/// The per-voter fetches run CONCURRENTLY (one `join_all`, same
-/// per-peer timeout) so a blackholed voter costs the round ~one
+/// The per-member fetches run CONCURRENTLY (one `join_all`, same
+/// per-peer timeout) so a blackholed member costs the round ~one
 /// timeout total instead of one timeout per dead peer in sequence.
 async fn advance_hydrator_watermark_round(
     shard_id: ShardId,
@@ -1943,7 +1976,7 @@ async fn advance_hydrator_watermark_round(
     local_positions: &SharedConsumerPositions,
     peers: &BTreeMap<u64, String>,
     local_node: u64,
-    last_skip_warn: &mut Option<std::time::Instant>,
+    watch: &mut MemberWatch,
 ) {
     let membership = store.membership_view();
     if membership.voters.is_empty() {
@@ -1953,36 +1986,65 @@ async fn advance_hydrator_watermark_round(
     // I-L4 (D4): every member holding a replica, learners included.
     let members = round_members(&membership);
     let gathered =
-        gather_voter_hydrator_positions(shard_id, &members, local_positions, peers, local_node)
-            .await;
+        gather_hydrator_positions(shard_id, &members, local_positions, peers, local_node).await;
 
-    // P3 observability: a round skipped for a missing voter is only
-    // DEBUG per-leg in the gather — surface persistent stalls as a
-    // throttled WARN naming the voter(s), plus a counter.
-    let missing: Vec<u64> = gathered
-        .iter()
-        .filter(|(_, p)| p.is_none())
-        .map(|(v, _)| *v)
-        .collect();
-    if !missing.is_empty() {
-        watermark_round_skipped_counter()
-            .with_label_values(&[&shard_id.0.to_string()])
-            .inc();
-        let now = std::time::Instant::now();
-        if last_skip_warn.is_none_or(|t| now.duration_since(t) >= WATERMARK_SKIP_WARN_INTERVAL) {
-            *last_skip_warn = Some(now);
-            tracing::warn!(
-                shard_id = %shard_id.0,
-                missing_members = ?missing,
-                "watermark advance: round skipped — member(s) unreachable or \
-                 not reporting a hydrator position; delta pruning (I-L4) is \
-                 stalled until every member reports",
-            );
+    let now = std::time::Instant::now();
+    let round = watch.judge(
+        now,
+        &gathered,
+        &store.acknowledged_at(),
+        &Voters {
+            ids: &membership.voters,
+            changing: store.voters_changing(),
+        },
+        store.shard_health().await.tip.0,
+    );
+    let warn = watch
+        .warned
+        .is_none_or(|t| now.duration_since(t) >= WATERMARK_SKIP_WARN_INTERVAL);
+    let positions = match round {
+        Round::Wait(missing) => {
+            watermark_round_skipped_counter()
+                .with_label_values(&[&shard_id.0.to_string()])
+                .inc();
+            if warn {
+                watch.warned = Some(now);
+                tracing::warn!(
+                    shard_id = %shard_id.0,
+                    missing_members = ?missing,
+                    wait_s = watch.wait_secs(),
+                    "watermark advance: round skipped — member(s) unreachable or \
+                     not reporting a hydrator position; delta pruning (I-L4) is \
+                     stalled. A member is not waited for once it was unreachable \
+                     for KISEKI_PRUNE_MEMBER_WAIT_S (0: always waited for), while \
+                     a majority of the voters report and no voter is being changed",
+                );
+            }
+            return;
         }
-        return;
-    }
+        Round::Bounds {
+            positions,
+            left_out,
+        } => {
+            for member in &left_out {
+                member_left_out_counter()
+                    .with_label_values(&[&shard_id.0.to_string(), &member.to_string()])
+                    .inc();
+            }
+            if warn && !left_out.is_empty() {
+                watch.warned = Some(now);
+                tracing::warn!(
+                    shard_id = %shard_id.0,
+                    ?left_out,
+                    "watermark advance: not waiting for member(s) unreachable for \
+                     KISEKI_PRUNE_MEMBER_WAIT_S; they install a shard base if they \
+                     come back — drain or replace a node that will not",
+                );
+            }
+            positions
+        }
+    };
 
-    let positions: Vec<Option<u64>> = gathered.into_iter().map(|(_, p)| p).collect();
     let current = store
         .consumer_watermark(HYDRATOR_CONSUMER)
         .await
@@ -2242,59 +2304,60 @@ fn read_recovery_of(map: &SharedReadRecovery, shard_id: ShardId) -> Option<Arc<R
 }
 
 /// The gather leg of [`advance_hydrator_watermark_round`]: every
-/// voter's floor ([`node_floor`]: the slowest of its `hydrator` and its
-/// derived views, I-V1) as `(voter, Option<pos>)` —
+/// member's floor ([`node_floor`]: the slowest of its `hydrator` and its
+/// derived views, I-V1) as `(member, answer)` —
 /// self from the local report map, peers via the `consumer_positions`
 /// aux RPC. All legs run CONCURRENTLY with the same per-peer timeout,
 /// so the worst case is ~one [`WATERMARK_GATHER_PEER_TIMEOUT`]
-/// regardless of how many voters are dark.
-async fn gather_voter_hydrator_positions(
+/// regardless of how many members are dark.
+async fn gather_hydrator_positions(
     shard_id: ShardId,
-    voters: &[u64],
+    members: &[u64],
     local_positions: &SharedConsumerPositions,
     peers: &BTreeMap<u64, String>,
     local_node: u64,
-) -> Vec<(u64, Option<u64>)> {
-    let gathers = voters.iter().map(|voter| {
-        let voter = *voter;
+) -> Vec<(u64, Answer)> {
+    let floor = |list: &[_]| node_floor(list).map_or(Answer::NoPosition, Answer::At);
+    let gathers = members.iter().map(|member| {
+        let member = *member;
         async move {
-            let pos = if voter == local_node {
-                node_floor(&read_local_positions(local_positions, shard_id))
-            } else if let Some(addr) = peers.get(&voter) {
+            let pos = if member == local_node {
+                floor(&read_local_positions(local_positions, shard_id))
+            } else if let Some(addr) = peers.get(&member) {
                 match tokio::time::timeout(
                     WATERMARK_GATHER_PEER_TIMEOUT,
                     fetch_consumer_positions(addr, shard_id, None),
                 )
                 .await
                 {
-                    Ok(Ok(list)) => node_floor(&list),
+                    Ok(Ok(list)) => floor(&list),
                     Ok(Err(e)) => {
                         tracing::debug!(
                             shard_id = %shard_id.0,
-                            voter,
+                            member,
                             error = %e,
-                            "watermark gather: voter unreachable — skipping round",
+                            "watermark gather: member unreachable — skipping round",
                         );
-                        None
+                        Answer::Silent
                     }
                     Err(_) => {
                         tracing::debug!(
                             shard_id = %shard_id.0,
-                            voter,
-                            "watermark gather: voter timed out — skipping round",
+                            member,
+                            "watermark gather: member timed out — skipping round",
                         );
-                        None
+                        Answer::Silent
                     }
                 }
             } else {
                 tracing::debug!(
                     shard_id = %shard_id.0,
-                    voter,
-                    "watermark gather: voter has no transport addr — skipping round",
+                    member,
+                    "watermark gather: member has no transport addr — skipping round",
                 );
-                None
+                Answer::NoPosition
             };
-            (voter, pos)
+            (member, pos)
         }
     });
     futures::future::join_all(gathers).await
@@ -2366,13 +2429,10 @@ async fn run_supervisor_loop<S, G, A>(
     let mut was_leader = false;
     let mut recovered_this_term = false;
     let mut tick: u64 = 0;
-    // P3 observability — per-shard throttle for the skipped-round WARN
-    // (at most one per WATERMARK_SKIP_WARN_INTERVAL).
-    let mut watermark_skip_warned_at: Option<std::time::Instant> = None;
     // I-L4 (2026-12-22): the round runs as its own task, at most one in
     // flight per shard, so an unreachable member's gather timeout does not
     // hold up this loop's committer drain.
-    let mut watermark_round: Option<tokio::task::JoinHandle<Option<std::time::Instant>>> = None;
+    let mut watermark_round: Option<tokio::task::JoinHandle<MemberWatch>> = None;
     // I-L2: the pull's gather, off this loop for the same reason.
     let gatherer = Arc::new(gatherer);
     let pull_interval = intent_pull_interval();
@@ -2435,6 +2495,8 @@ async fn run_supervisor_loop<S, G, A>(
             if let Some(p) = pipelined.as_mut() {
                 p.clear_in_flight();
             }
+            // GH #540: what it knew of the members ends with its leadership.
+            watermark_round = None;
             // Its successor recovers from its own gather.
             if let Some(p) = pull.take() {
                 p.abort();
@@ -2560,16 +2622,15 @@ async fn run_supervisor_loop<S, G, A>(
                     .as_ref()
                     .is_none_or(tokio::task::JoinHandle::is_finished)
             {
-                if let Some(done) = watermark_round.take() {
-                    if let Ok(warned) = done.await {
-                        watermark_skip_warned_at = warned;
-                    }
-                }
+                let last = match watermark_round.take() {
+                    Some(done) => done.await.ok(),
+                    None => None,
+                };
                 watermark_round = Some(spawn_watermark_round(
                     shard_id,
                     &leadership_store,
                     &watermark,
-                    watermark_skip_warned_at,
+                    last.unwrap_or_else(|| MemberWatch::new(watermark.member_wait)),
                 ));
             }
 
@@ -3276,9 +3337,10 @@ mod tests {
             local_node: 1,
             every_ticks: 1,
             draining: SharedDraining::default(),
+            member_wait: None,
         };
         let started = std::time::Instant::now();
-        let round = spawn_watermark_round(s, &store, &ctx, None);
+        let round = spawn_watermark_round(s, &store, &ctx, MemberWatch::new(None));
         assert!(
             started.elapsed() < Duration::from_millis(500),
             "starting the round blocked for {:?}",
@@ -3314,13 +3376,13 @@ mod tests {
         let s = shard(1);
         record_local_position(&map, s, HYDRATOR_CONSUMER, SequenceNumber(100));
         record_local_position(&map, s, "view:301", SequenceNumber(40));
-        let got = gather_voter_hydrator_positions(s, &[1], &map, &BTreeMap::new(), 1).await;
-        assert_eq!(got, vec![(1, Some(40))]);
+        let got = gather_hydrator_positions(s, &[1], &map, &BTreeMap::new(), 1).await;
+        assert_eq!(got, vec![(1, Answer::At(40))]);
         // With no hydrator report the node has no floor yet: no advance.
         let only_view = fresh_map();
         record_local_position(&only_view, s, "view:301", SequenceNumber(40));
-        let got = gather_voter_hydrator_positions(s, &[1], &only_view, &BTreeMap::new(), 1).await;
-        assert_eq!(got, vec![(1, None)]);
+        let got = gather_hydrator_positions(s, &[1], &only_view, &BTreeMap::new(), 1).await;
+        assert_eq!(got, vec![(1, Answer::NoPosition)]);
     }
 
     /// P3 — node-local reports are monotonic max per `(shard,
@@ -3475,39 +3537,17 @@ mod tests {
 
     // --- watermark_advance_decision (P3 / I-L4) --------------------------
 
-    /// All voters answered → min; strictly-forward only.
+    /// The slowest position, strictly forward only.
     #[test]
-    fn decision_takes_min_over_all_voters() {
-        assert_eq!(
-            watermark_advance_decision(&[Some(10), Some(4), Some(7)], 0),
-            Some(4),
-        );
+    fn decision_takes_the_slowest_position() {
+        assert_eq!(watermark_advance_decision(&[10, 4, 7], 0), Some(4));
         // min == current → no proposal (no-op Raft write avoided).
-        assert_eq!(watermark_advance_decision(&[Some(10), Some(4)], 4), None);
-        // min < current (a voter restarted behind the committed
+        assert_eq!(watermark_advance_decision(&[10, 4], 4), None);
+        // min < current (a member restarted behind the committed
         // boundary) → no proposal; the SM watermark is monotonic and
         // must not be re-proposed backwards.
-        assert_eq!(watermark_advance_decision(&[Some(3), Some(9)], 5), None);
-        assert_eq!(watermark_advance_decision(&[Some(6)], 5), Some(6));
-    }
-
-    /// ANY missing voter (unreachable / no addr / never reported)
-    /// skips the round — the missing voter might be the slowest, and
-    /// pruning past it permanently halts its hydrator (ADR-040 §D6.3).
-    #[test]
-    fn decision_requires_every_voter() {
-        assert_eq!(watermark_advance_decision(&[Some(10), None], 0), None);
-        assert_eq!(
-            watermark_advance_decision(&[None, Some(10), Some(20)], 0),
-            None,
-        );
-        assert_eq!(watermark_advance_decision(&[None], 0), None);
-    }
-
-    /// No voters (membership not initialized) → no advance.
-    #[test]
-    fn decision_skips_on_empty_voter_set() {
+        assert_eq!(watermark_advance_decision(&[3, 9], 5), None);
+        assert_eq!(watermark_advance_decision(&[6], 5), Some(6));
         assert_eq!(watermark_advance_decision(&[], 0), None);
-        assert_eq!(watermark_advance_decision(&[], 100), None);
     }
 }

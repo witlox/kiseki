@@ -29,15 +29,17 @@ use kiseki_common::HybridLogicalClock;
 use kiseki_log::intent::PerspectiveSeq;
 use serde::{Deserialize, Serialize};
 
-use crate::composition::CompositionStore;
+use crate::composition::{
+    decode_namespace_create_payload, encode_namespace_create_payload, CompositionStore,
+};
 use crate::naming::{NameToken, SealedName};
 use crate::persistent::encoding::{decode_composition, encode_composition};
 use crate::persistent::ShardBase;
 
-/// Version of the messages below. 2 = sealed names. A donor refuses a
+/// Version of the messages below. 4 = with namespaces. A donor refuses a
 /// request of any other version, so no page of another format is ever
 /// decoded.
-pub const TRANSFER_VERSION: u8 = 3;
+pub const TRANSFER_VERSION: u8 = 4;
 
 /// Compositions per page. A page stays far below the aux frame limit.
 pub const PAGE_ROWS: usize = 256;
@@ -45,10 +47,12 @@ pub const PAGE_ROWS: usize = 256;
 /// How long a donor keeps an exported base for the pages that follow.
 pub const SESSION_TTL: Duration = Duration::from_secs(120);
 
-/// Pulls a shard base for the hydrator (ADR-040 §D6.2). `Err` is a reason
-/// for the log; the hydrator stays halted and retries later.
-pub type BaseFetchFn =
-    Arc<dyn Fn(ShardId) -> BoxFuture<'static, Result<ShardBase, String>> + Send + Sync>;
+/// Pulls a shard base that ends at the given position or later for the
+/// hydrator (ADR-040 §D6.2). `Err` is a reason for the log; the hydrator
+/// stays halted and retries later.
+pub type BaseFetchFn = Arc<
+    dyn Fn(ShardId, SequenceNumber) -> BoxFuture<'static, Result<ShardBase, String>> + Send + Sync,
+>;
 
 /// A page request. `session = 0` starts a pull: the donor exports the base
 /// and answers with page 0 and the session for the rest.
@@ -79,6 +83,9 @@ pub enum PageResponse {
         names: Vec<WireName>,
         /// The key check of each namespace named in the base; on page 0.
         name_checks: Vec<([u8; 16], [u8; 32])>,
+        /// The namespaces the shard's log recorded, encoded as in their
+        /// deltas; on page 0.
+        namespaces: Vec<serde_bytes::ByteBuf>,
     },
     /// The donor cannot serve this base.
     Refused(String),
@@ -133,6 +140,7 @@ struct Session {
     created: Instant,
     last_applied: u64,
     name_checks: Vec<([u8; 16], [u8; 32])>,
+    namespaces: Vec<serde_bytes::ByteBuf>,
     pages: Vec<(Vec<serde_bytes::ByteBuf>, Vec<WireName>)>,
 }
 
@@ -204,6 +212,11 @@ impl BaseExportService {
             } else {
                 Vec::new()
             },
+            namespaces: if req.page == 0 {
+                s.namespaces.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -247,6 +260,11 @@ impl BaseExportService {
                 .iter()
                 .map(|(ns, c)| (*ns.0.as_bytes(), *c))
                 .collect(),
+            namespaces: base
+                .namespaces
+                .iter()
+                .map(|ns| encode_namespace_create_payload(ns).into())
+                .collect(),
             pages,
         })
     }
@@ -258,18 +276,20 @@ pub type PageCallFn = Arc<
 >;
 
 /// Receiver side: pull `shard_id`'s base from the first of `peers` that
-/// serves all of it.
+/// serves all of it. One whose base ends before `at_least` is no use to the
+/// caller: it was away too, or has not caught up.
 ///
 /// # Errors
-/// No peer served a complete base; the reasons, one per peer.
+/// No peer served such a base; the reasons, one per peer.
 pub async fn pull_shard_base(
     shard_id: ShardId,
+    at_least: SequenceNumber,
     peers: &[String],
     call: &PageCallFn,
 ) -> Result<ShardBase, String> {
     let mut reasons = Vec::new();
     for peer in peers {
-        match pull_from(shard_id, peer, call).await {
+        match pull_from(shard_id, at_least, peer, call).await {
             Ok(base) => return Ok(base),
             Err(e) => reasons.push(format!("{peer}: {e}")),
         }
@@ -280,13 +300,19 @@ pub async fn pull_shard_base(
     Err(reasons.join("; "))
 }
 
-async fn pull_from(shard_id: ShardId, peer: &str, call: &PageCallFn) -> Result<ShardBase, String> {
+async fn pull_from(
+    shard_id: ShardId,
+    at_least: SequenceNumber,
+    peer: &str,
+    call: &PageCallFn,
+) -> Result<ShardBase, String> {
     let mut base = ShardBase {
         shard_id,
         last_applied: SequenceNumber(0),
         compositions: Vec::new(),
         names: Vec::new(),
         name_checks: Vec::new(),
+        namespaces: Vec::new(),
     };
     let (mut session, mut page, mut pages) = (0u64, 0u32, 1u32);
     while page < pages {
@@ -308,8 +334,20 @@ async fn pull_from(shard_id: ShardId, peer: &str, call: &PageCallFn) -> Result<S
                 comps,
                 names,
                 name_checks,
+                namespaces,
             } => {
                 if page == 0 {
+                    if last_applied < at_least.0 {
+                        return Err(format!(
+                            "its base ends at {last_applied}, {} is needed",
+                            at_least.0
+                        ));
+                    }
+                    base.namespaces = namespaces
+                        .iter()
+                        .map(|b| decode_namespace_create_payload(b))
+                        .collect::<Option<_>>()
+                        .ok_or("undecodable namespace record")?;
                     session = s;
                     pages = n;
                     base.last_applied = SequenceNumber(last_applied);

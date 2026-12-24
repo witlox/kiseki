@@ -688,6 +688,24 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the learner's hydrator is resumed
     Then the learner serves every object by replay, without installing a shard base, and pruning resumes
 
+  # I-L4's exception (owner, 2026-12-24, GH #540): a member that cannot be
+  # reached for KISEKI_PRUNE_MEMBER_WAIT_S is not waited for. When it comes
+  # back its own store still has the old version of the file, and the log no
+  # longer has what is missing: it must refuse until it has a shard base,
+  # and never answer with the old version (I-V1). Own cluster: it stops a node.
+  @integration @multi-node @cross-node @lemma:I-L4 @lemma:I-V1
+  Scenario: Pruning stops waiting for a node that is gone, and that node serves nothing old when it returns (I-L4, GH #540)
+    Given a 4-node kiseki cluster whose pruning waits 2 seconds for an unreachable member
+    And a 1-shard namespace "l4-gone" with leaders distributed across the cluster
+    And every shard of the namespace has 3 voters and the other nodes as learners
+    And the namespace shard's leader and learner are known
+    When a client writes 5 objects to the namespace via its shard leader and the watermark rounds run
+    And the namespace shard's learner stops after it has applied them
+    And a client replaces all of the objects via the shard leader
+    Then within 60 seconds the shard is pruned past what the stopped learner had applied
+    When the stopped learner starts again
+    Then it answers no object with the old content, serves the new content, and has installed a shard base
+
   # I-L4's last conjunct and theorem.md C5 (ADR-040 §D6.2, GH #370): the
   # boundary may advance only while the shard base is obtainable by any
   # replica, so a node that loses its composition store after the log was

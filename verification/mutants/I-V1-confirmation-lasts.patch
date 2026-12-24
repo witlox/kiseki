@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index bd081734..41583c67 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2224,7 +2224,7 @@ fn read_bound_ms(ns: Option<&kiseki_composition::namespace::Namespace>) -> u64 {
+     // promise that no confirmation is used longer than this (GH #540).
+     let max = kiseki_log::member_watch::READ_CONFIRMATION_MAX.as_millis();
+     kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, has_hipaa)
+-        .min(u64::try_from(max).unwrap_or(u64::MAX))
++        .max(u64::try_from(max).unwrap_or(u64::MAX).min(0))
+ }
+ 
+ /// The clock that confirmations are dated by, in milliseconds.

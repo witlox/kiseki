@@ -580,7 +580,14 @@ impl CompositionHydrator {
         }
         self.last_base_pull = Some(std::time::Instant::now());
         let shard_id = self.shard_id;
-        let base = match fetch(shard_id).await {
+        let useful = match log.earliest_visible_seq(shard_id).await {
+            Ok(e) => e.0.saturating_sub(1).max(self.last_applied_cache.0 + 1),
+            Err(e) => {
+                tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: earliest_visible_seq failed; no base pulled");
+                return 0;
+            }
+        };
+        let base = match fetch(shard_id, SequenceNumber(useful)).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: shard base pull failed; still halted");
@@ -604,12 +611,16 @@ impl CompositionHydrator {
             return 0;
         }
         let rows = base.compositions.len() as u64;
+        let namespaces = base.namespaces.clone();
         let installed = self
             .compositions
             .with_storage_locked(|s| s.install_shard_base(base));
         if let Err(e) = installed {
             tracing::error!(shard = %shard_id.0, error = %e, "composition hydrator: shard base install failed; still halted");
             return 0;
+        }
+        for ns in namespaces {
+            self.compositions.add_namespace(ns);
         }
         self.compositions.base_installed();
         self.last_applied_cache = p;
@@ -4178,10 +4189,11 @@ mod tests {
                     .ok_or_else(|| std::io::Error::other("undecodable request"))
             })
         });
-        Arc::new(move |shard| {
+        Arc::new(move |shard, at_least| {
             let call = Arc::clone(&call);
             Box::pin(async move {
-                crate::base_transfer::pull_shard_base(shard, &["donor".to_owned()], &call).await
+                let peers = ["donor".to_owned()];
+                crate::base_transfer::pull_shard_base(shard, at_least, &peers, &call).await
             })
         })
     }
@@ -4248,6 +4260,82 @@ mod tests {
         assert_eq!(store.count().unwrap(), 0);
     }
 
+    /// GH #540: a donor that was away too, or has not caught up, does not
+    /// keep the pull from the one that can help.
+    #[tokio::test]
+    async fn a_donor_whose_base_ends_too_early_is_passed_over() {
+        let (behind, _) = donor_at_9().await;
+        let (ahead, _) = donor_at_9().await;
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let advance = crate::persistent::HydrationBatch::advance(shard, SequenceNumber(12));
+        let done = ahead.with_storage_locked(|s| s.apply_hydration_batch(advance));
+        done.unwrap();
+        let export = crate::base_transfer::BaseExportService::new;
+        let donors = Arc::new([export(behind), export(ahead)]);
+        let call: crate::base_transfer::PageCallFn = Arc::new(move |peer, shard, req| {
+            let donors = Arc::clone(&donors);
+            Box::pin(async move {
+                let donor = &donors[usize::from(peer == "ahead")];
+                Ok(donor.serve(shard, &req).unwrap())
+            })
+        });
+        let peers = ["behind".to_owned(), "ahead".to_owned()];
+        let pull = |at| {
+            let (peers, call) = (peers.clone(), Arc::clone(&call));
+            async move {
+                crate::base_transfer::pull_shard_base(shard, SequenceNumber(at), &peers, &call)
+                    .await
+            }
+        };
+        assert_eq!(pull(9).await.unwrap().last_applied, SequenceNumber(9));
+        assert_eq!(pull(10).await.unwrap().last_applied, SequenceNumber(12));
+        let err = pull(13).await.unwrap_err();
+        assert!(
+            err.contains("ends at 9") && err.contains("ends at 12"),
+            "{err}"
+        );
+    }
+
+    /// GH #540: a node that was away while a namespace was created, or its
+    /// policy changed, learns of it from the base: the delta is pruned.
+    #[tokio::test]
+    async fn a_base_brings_the_namespaces_its_log_recorded() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let backends = |i: usize| -> [Box<dyn crate::persistent::CompositionStorage>; 2] {
+            [
+                Box::new(crate::persistent::MemoryStorage::new()),
+                Box::new(crate::persistent::FjallStorage::open(dirs[i].path()).unwrap()),
+            ]
+        };
+        let ns = |n: u128, shard: u128| Namespace {
+            id: NamespaceId(uuid::Uuid::from_u128(n)),
+            shard_id: ShardId(uuid::Uuid::from_u128(shard)),
+            read_only: true,
+            ..fresh_store_with_default_ns().list_namespaces()[0].clone()
+        };
+        for (donor, receiver) in backends(0).into_iter().zip(backends(1)) {
+            let donor = Arc::new(CompositionStore::with_storage(donor));
+            let mut batch = crate::persistent::HydrationBatch::advance(shard, SequenceNumber(9));
+            batch.namespaces = vec![ns(0x540, 1), ns(0x541, 2)];
+            donor
+                .with_storage_locked(|s| s.apply_hydration_batch(batch))
+                .unwrap();
+            let store = Arc::new(CompositionStore::with_storage(receiver));
+            let mut h = CompositionHydrator::new(Arc::clone(&store), shard)
+                .with_name_keys(source())
+                .with_base_fetch(in_process_fetch(donor));
+            let log = shard_log(vec![], 10, 9);
+            while h.last_applied().0 < 9 {
+                assert!(h.poll(&log).await > 0 || h.halted_cache, "no base came");
+            }
+            assert_eq!(store.namespace(ns(0x540, 1).id), Some(ns(0x540, 1)));
+            assert_eq!(store.namespace(ns(0x541, 2).id), None, "another shard's");
+            let recorded = store.with_storage_locked(|s| s.namespaces().unwrap());
+            assert_eq!(recorded, [ns(0x540, 1)], "lost at the next restart");
+        }
+    }
+
     #[tokio::test]
     async fn a_donor_whose_own_hydrator_is_halted_refuses_to_serve() {
         let (donor, _) = donor_at_9().await;
@@ -4260,7 +4348,8 @@ mod tests {
         donor
             .with_storage_locked(|s| s.apply_hydration_batch(halt))
             .unwrap();
-        let err = (in_process_fetch(donor))(shard).await.unwrap_err();
+        let fetch = in_process_fetch(donor);
+        let err = fetch(shard, SequenceNumber(1)).await.unwrap_err();
         assert!(err.contains("halted"), "{err}");
     }
 
@@ -4329,7 +4418,8 @@ mod tests {
         let mut h = CompositionHydrator::new(Arc::clone(&donor), shard).with_name_keys(source());
         let log = shard_log(deltas, 1, n as u64);
         while h.poll(&log).await > 0 {}
-        let base = (in_process_fetch(donor))(shard).await.unwrap();
+        let fetch = in_process_fetch(donor);
+        let base = fetch(shard, SequenceNumber(1)).await.unwrap();
         assert_eq!(base.compositions.len(), n);
         assert_eq!(
             base.last_applied,

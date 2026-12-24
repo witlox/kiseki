@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/member_watch.rs b/crates/kiseki-log/src/member_watch.rs
+index beedc44a..74ef7a9d 100644
+--- a/crates/kiseki-log/src/member_watch.rs
++++ b/crates/kiseki-log/src/member_watch.rs
+@@ -125,7 +125,8 @@ impl MemberWatch {
+             match answer {
+                 Answer::At(p) => positions.push(*p),
+                 Answer::Silent if self.gave_up_on(*id, now) => left_out.push(*id),
+-                Answer::Silent | Answer::NoPosition => held_by.push(*id),
++                Answer::NoPosition => left_out.push(*id),
++                Answer::Silent => held_by.push(*id),
+             }
+         }
+         if !held_by.is_empty() {

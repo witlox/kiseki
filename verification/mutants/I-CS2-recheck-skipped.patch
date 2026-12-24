@@ -1,9 +1,10 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index bd081734..33a23ef1 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2176,9 +2176,8 @@
-             self.confirm_shard(log.as_ref(), bootstrap, bound_of(None), margin, deadline)
-                 .await?;
+@@ -2410,9 +2410,8 @@ impl InMemoryGateway {
+             )
+             .await?;
              match self.compositions.namespace(namespace_id) {
 -                Some(ns) => ns,
 -                // Confirmed absent on every source within the bound.
@@ -12,4 +13,4 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 +                _ => return Ok(false),
              }
          };
-         let bound = bound_of(Some(&ns));
+         let bound = read_bound_ms(Some(&ns));

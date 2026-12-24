@@ -3017,6 +3017,29 @@ async fn given_3_node_fast_watermark(w: &mut KisekiWorld) {
     w.cluster.bucket = Some("default".to_owned());
 }
 
+/// Shard bases `node` has installed since it started.
+async fn base_installs(node: &NodeHandle) -> u64 {
+    let url = format!("http://127.0.0.1:{}/metrics", node.ports.metrics);
+    let resp = node.http.get(&url).send().await;
+    let body = resp.unwrap_or_else(|e| panic!("GET {url}: {e}")).text();
+    let body = body.await.unwrap_or_default();
+    let counters: Vec<f64> = body
+        .lines()
+        .filter(|l| l.starts_with("kiseki_composition_hydrator_base_installs_total"))
+        .filter_map(|l| l.split_whitespace().last()?.parse().ok())
+        .collect();
+    assert!(!counters.is_empty(), "no base install counter at {url}");
+    counters.iter().sum::<f64>() as u64
+}
+
+/// Note what a node has installed so far: the cluster is shared, and
+/// [`assert_caught_up`] asks what it installed since.
+async fn note_base_installs(w: &mut KisekiWorld, id: u64) {
+    let n = base_installs(cluster(w).node(id)).await;
+    let state = &mut w.cluster.name_index_state;
+    state.insert(format!("base_installs_{id}"), n.to_string());
+}
+
 async fn set_hydrator_paused(node: &NodeHandle, paused: bool) {
     let url = node.admin_url(&format!("admin/test/hydrator/pause/{}", u8::from(paused)));
     let resp = node
@@ -3044,6 +3067,7 @@ async fn given_follower_hydrator_paused(w: &mut KisekiWorld) {
     w.cluster
         .name_index_state
         .insert("paused_follower".to_owned(), follower.to_string());
+    note_base_installs(w, follower).await;
 }
 
 fn paused_follower(w: &KisekiWorld) -> u64 {
@@ -3308,9 +3332,23 @@ async fn then_follower_caught_up(w: &mut KisekiWorld) {
     assert_caught_up(w, id, "x3_keys", "I-X3").await;
 }
 
+/// Node `id` serves every object listed under `keys_name`, from the log: it
+/// installed no shard base since it was paused. One would have repaired in
+/// seconds what a prune past its position took from it.
+async fn assert_caught_up(w: &mut KisekiWorld, id: u64, keys_name: &str, lemma: &str) {
+    assert_serves_all(w, id, keys_name, lemma).await;
+    let now = base_installs(cluster(w).node(id)).await;
+    let before = &w.cluster.name_index_state[&format!("base_installs_{id}")];
+    assert_eq!(
+        now.to_string(),
+        *before,
+        "{lemma}: node-{id} had to install a shard base: pruning passed its lagging position"
+    );
+}
+
 /// Node `id` serves every object listed under `keys_name`, and its
 /// composition hydrator is not halted on a gap.
-async fn assert_caught_up(w: &mut KisekiWorld, id: u64, keys_name: &str, lemma: &str) {
+async fn assert_serves_all(w: &mut KisekiWorld, id: u64, keys_name: &str, lemma: &str) {
     let keys: Vec<String> = w
         .cluster
         .name_index_state
@@ -3449,7 +3487,7 @@ fn d62_follower(w: &KisekiWorld) -> u64 {
 #[then("that follower serves every object, without a stalled hydrator")]
 async fn then_wiped_follower_caught_up(w: &mut KisekiWorld) {
     let id = d62_follower(w);
-    assert_caught_up(w, id, "d62_keys", "I-L4, ADR-040 §D6.2").await;
+    assert_serves_all(w, id, "d62_keys", "I-L4, ADR-040 §D6.2").await;
 }
 
 /// I-L7: the wiped follower has served every one of these names, so they
@@ -3491,6 +3529,174 @@ async fn given_4_node_fast_watermark(w: &mut KisekiWorld) {
         "4-node cluster has no leader"
     );
     w.cluster.cluster_guard = Some(guard);
+}
+
+#[given("a 4-node kiseki cluster whose pruning waits 2 seconds for an unreachable member")]
+async fn given_4_node_short_member_wait(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_4_short_member_wait()
+        .await
+        .expect("failed to start the short-member-wait 4-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "4-node cluster has no leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+}
+
+fn written_keys(w: &KisekiWorld) -> Vec<String> {
+    w.cluster.name_index_state["l4m_keys"]
+        .split(',')
+        .map(str::to_owned)
+        .collect()
+}
+
+#[given("the namespace shard's leader and learner are known")]
+async fn given_ns_roles(w: &mut KisekiWorld) {
+    let (leader, learner) = ns_shard_roles(w).await;
+    let state = &mut w.cluster.name_index_state;
+    state.insert("ns_leader".to_owned(), leader.to_string());
+    state.insert("paused_follower".to_owned(), learner.to_string());
+}
+
+#[when("the namespace shard's learner stops after it has applied them")]
+async fn when_learner_stops(w: &mut KisekiWorld) {
+    let learner = paused_follower(w);
+    let status = shard_status(w, learner, &ns_shard_id(w)).await;
+    let applied = status_seq(&status, learner, "hydrator_applied_seq");
+    let tip = status_seq(&status, learner, "last_committed_seq");
+    assert!(
+        applied == tip && tip > 0,
+        "node-{learner} has applied {applied} of {tip}, so it does not have the old content"
+    );
+    w.cluster
+        .name_index_state
+        .insert("applied_at_stop".to_owned(), applied.to_string());
+    let guard = w.cluster.cluster_guard.as_mut().expect("no cluster");
+    guard.kill_node(learner).await.expect("kill the learner");
+}
+
+#[when("a client replaces all of the objects via the shard leader")]
+async fn when_objects_replaced(w: &mut KisekiWorld) {
+    let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
+    let keys = written_keys(w);
+    // The learner's stop may have moved the leadership.
+    let gone = paused_follower(w);
+    for k in &keys {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        'stored: loop {
+            let targets: Vec<_> = cluster(w)
+                .nodes()
+                .filter(|n| n.node_id != gone)
+                .map(|n| (n.s3_base.clone(), n.http.clone()))
+                .collect();
+            for (base, http) in targets {
+                let put = http.put(format!("{base}/{bucket}/{k}"));
+                if let Ok(r) = put.body(format!("new-{k}")).send().await {
+                    if r.status().is_success() {
+                        break 'stored;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no node replaced {k} with one learner gone"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+}
+
+#[then(
+    regex = r"^within (\d+) seconds the shard is pruned past what the stopped learner had applied$"
+)]
+async fn then_pruned_past_stopped_learner(w: &mut KisekiWorld, secs: u64) {
+    let applied: u64 = w.cluster.name_index_state["applied_at_stop"]
+        .parse()
+        .unwrap();
+    let gone = paused_follower(w);
+    let running: Vec<u64> = cluster(w)
+        .nodes()
+        .map(|n| n.node_id)
+        .filter(|id| *id != gone)
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let mut lowest = u64::MAX;
+        for id in &running {
+            lowest = lowest.min(ns_gc_boundary(w, *id).await);
+        }
+        // The boundary is the first sequence kept: past `applied + 1`,
+        // the learner's next delta is gone.
+        if lowest > applied + 1 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shard still keeps everything from {lowest} on for node-{gone}, which had \
+             applied {applied} and is gone"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+#[when("the stopped learner starts again")]
+async fn when_learner_starts(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
+    let keys = written_keys(w);
+    let (base, http) = {
+        let g = cluster(w);
+        (g.node(id).s3_base.clone(), g.node(id).http.clone())
+    };
+    // Read from the first moment that it answers at all.
+    let reads = tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut stale = Vec::new();
+        for k in keys {
+            loop {
+                if let Ok(r) = http.get(format!("{base}/{bucket}/{k}")).send().await {
+                    let status = r.status();
+                    let body = r.text().await.unwrap_or_default();
+                    if status.is_success() && body == format!("new-{k}") {
+                        break;
+                    }
+                    if status.is_success() || status.as_u16() == 404 {
+                        stale.push(format!("{k}: {status} {body:?}"));
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("{k} was never served; stale answers: {stale:?}"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        Ok(stale)
+    });
+    w.cluster
+        .cluster_guard
+        .as_mut()
+        .expect("no cluster")
+        .restart_node(id)
+        .await
+        .expect("restart the learner");
+    let got = match reads.await.expect("the reads panicked") {
+        Ok(stale) => stale.join("; "),
+        Err(e) => e,
+    };
+    w.cluster
+        .name_index_state
+        .insert("stale_answers".to_owned(), got);
+}
+
+#[then(
+    "it answers no object with the old content, serves the new content, and has installed a shard base"
+)]
+async fn then_nothing_old(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    let stale = &w.cluster.name_index_state["stale_answers"];
+    assert!(stale.is_empty(), "I-V1: node-{id} answered: {stale}");
+    assert_installed_base(w, id).await;
 }
 
 /// The namespace's (single) shard: its leader and its one learner, read
@@ -3752,25 +3958,11 @@ async fn then_learner_replayed(w: &mut KisekiWorld) {
 
 #[then("that follower installed a shard base")]
 async fn then_wiped_follower_installed_base(w: &mut KisekiWorld) {
-    let id = d62_follower(w);
-    let guard = cluster(w);
-    let node = guard.node(id);
-    let url = format!("http://127.0.0.1:{}/metrics", node.ports.metrics);
-    let body = node
-        .http
-        .get(&url)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
-        .text()
-        .await
-        .unwrap_or_default();
-    let installs: u64 = body
-        .lines()
-        .filter(|l| l.starts_with("kiseki_composition_hydrator_base_installs_total"))
-        .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
-        .map(|v| v as u64)
-        .sum();
+    assert_installed_base(w, d62_follower(w)).await;
+}
+
+async fn assert_installed_base(w: &KisekiWorld, id: u64) {
+    let installs = base_installs(cluster(w).node(id)).await;
     assert!(
         installs >= 1,
         "node-{id} installed no shard base, so nothing was pruned past it and the \
@@ -3799,6 +3991,7 @@ async fn given_second_follower_paused(w: &mut KisekiWorld) {
     w.cluster
         .name_index_state
         .insert("second_paused_follower".to_owned(), second.to_string());
+    note_base_installs(w, second).await;
 }
 
 fn second_paused_follower(w: &KisekiWorld) -> u64 {

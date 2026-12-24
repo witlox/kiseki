@@ -1,12 +1,19 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index bd081734..fc464fe1 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2147,8 +2147,7 @@
+@@ -2401,14 +2401,7 @@ impl InMemoryGateway {
              ns
          } else {
              let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
--            self.confirm_shard(log.as_ref(), bootstrap, bound_of(None), margin, deadline)
--                .await?;
+-            self.confirm_shard(
+-                log.as_ref(),
+-                bootstrap,
+-                read_bound_ms(None),
+-                margin,
+-                deadline,
+-            )
+-            .await?;
 +            let _ = (bootstrap, margin); // MUTANT: unknown namespace answered without the bootstrap shard
              match self.compositions.namespace(namespace_id) {
                  Some(ns) => ns,

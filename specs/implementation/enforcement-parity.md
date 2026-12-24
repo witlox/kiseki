@@ -17721,3 +17721,32 @@ per tenant); the client library's `KeyHealthChecker` and `DisconnectDetector` st
 **Owner decision (2026-12-24, #540): how long pruning waits for an unreachable node is a setting with a default.** Default 24 h, `0` = for ever; details and what it amends are in
 `specs/escalations/2026-12-22-a-dead-node-stalls-pruning-on-every-namespace-shard.md`. Not built. It moves no verdict, so it is queued after I-CC12; it touches the kernel and bridges of I-L4 and
 I-V1, so it needs `make verify-lean` and an adversary review.
+
+### GH #540: how long pruning waits for a member that is gone (2026-12-24)
+
+Owner's decision, built. It moves no verdict: `I-L4`, `I-V1` and `I-X3` stay ENFORCED, with the
+exception in the spec, the bridges and the code. Setting `KISEKI_PRUNE_MEMBER_WAIT_S`
+(`crates/kiseki-log/src/member_watch.rs`); the design and what building it added are in
+`specs/escalations/2026-12-22-a-dead-node-stalls-pruning-on-every-namespace-shard.md`.
+
+- **Architect defaults (the owner may reverse any):** a member is unreachable only if it neither
+  answered nor acknowledged Raft traffic; nobody is left out while the voters are being changed; while
+  someone is left out the boundary stays at or below the log's tip of 20 s ago; a gateway uses one read
+  confirmation for at most 10 s, whatever staleness a namespace prefers.
+- **Lean:** no kernel changed. `bridge_I_L4_members`, `bridge_I_V1_members` and `bridge_I_X3` take the
+  bounds of each round instead of a fixed list of members.
+- **Older mutants** that no longer applied after the change were renewed and are killed again.
+- **Adversary review (2026-12-24):** 8 findings; what was fixed is in the escalation. Two of its
+  statements were corrected on the way: a policy change is lost at every restart where there is a control
+  plane, not only by a node that was left out; and the unbounded read budget mattered above 10 s only.
+- **`I-X3`'s evidence was stale.** Its mutant survived its scenario, although the row said killed
+  (2026-12-17): since shard bases are installed (#370) the harm repairs itself. The scenario now asserts
+  that none was installed, and the mutant is killed again. *Owed:* scenarios older than the base install
+  that only look at the end state should be run against their mutants once more.
+- **New architect defaults:** a drain waits rather than leave a base with less than a majority of the
+  voters; learners donate bases; the read retry budget is at most 5 s.
+- **Owed, older:** (high, next) a Raft snapshot leaves out small objects' bytes,
+  `specs/escalations/2026-12-24-a-raft-snapshot-leaves-out-small-objects.md`; (medium) a namespace policy changed
+  after creation is lost on a node at each restart with a control plane; (low) a suspended host stops the
+  gateway's confirmation clock.
+

@@ -37,7 +37,7 @@ between acknowledgement and incorporation (ADR-047).
 | I-L1 | Within a shard, deltas have a total order |
 | I-L2 | A write is acknowledged once its chunks and its delta's intent are durable on a quorum (`min_acks`), with an ingress-assigned perspective sequence. Raft ordering and reader visibility may complete after the ack (ADR-047). POSIX surfaces apply synchronously |
 | I-L3 | A delta is immutable once committed |
-| I-L4 | Delta GC requires every consumer (views and the audit log) to have advanced past the delta, **and** the shard base below the boundary to be quorum-durable and obtainable by any replica that joins the shard |
+| I-L4 | Delta GC requires every consumer (views and the audit log) to have advanced past the delta (except on a member unreachable for longer than a configured wait, 24 h by default), **and** the shard base below the boundary to be quorum-durable and obtainable by any replica that joins the shard |
 | I-L5 | A composition is not visible until all referenced chunks are durable on `min_acks` peers. "Durable" admits page cache on replicated peers (theorem Ax-F F4) |
 | I-L6 | Shards have a hard ceiling (delta count, byte size or throughput) that forces a split |
 | I-L7 | A delta has a system-visible header and a tenant-encrypted payload, structurally separated |

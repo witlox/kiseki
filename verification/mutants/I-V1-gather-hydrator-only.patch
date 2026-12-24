@@ -1,14 +1,16 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index dd7f823c..5067a872 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1801,7 +1801,9 @@
-         let voter = *voter;
+@@ -2292,7 +2292,10 @@ async fn gather_hydrator_positions(
+         let member = *member;
          async move {
-             let pos = if voter == local_node {
--                node_floor(&read_local_positions(local_positions, shard_id))
+             let pos = if member == local_node {
+-                floor(&read_local_positions(local_positions, shard_id))
 +                read_local_positions(local_positions, shard_id) // MUTANT: the local floor is the hydrator alone
 +                    .into_iter()
 +                    .find_map(|(c, p)| (c == HYDRATOR_CONSUMER).then_some(p))
-             } else if let Some(addr) = peers.get(&voter) {
++                    .map_or(Answer::NoPosition, Answer::At)
+             } else if let Some(addr) = peers.get(&member) {
                  match tokio::time::timeout(
                      WATERMARK_GATHER_PEER_TIMEOUT,

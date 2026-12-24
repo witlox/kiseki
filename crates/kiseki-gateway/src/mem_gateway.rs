@@ -2146,17 +2146,23 @@ pub(crate) fn same_tenant(
 }
 
 /// The gateway read retry budget, `KISEKI_GATEWAY_READ_RETRY_BUDGET_MS`
-/// (default 1000). Parsed once: `std::env::var` takes a process-global
-/// lock, and reading it per call was 9.78% of CPU at 64 KiB GET.
+/// (default 1000, at most 5000). Parsed once: `std::env::var` takes a
+/// process-global lock, and reading it per call was 9.78% of CPU at 64 KiB
+/// GET.
 fn gateway_read_retry_budget() -> std::time::Duration {
     static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let ms = std::env::var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(1000);
-        std::time::Duration::from_millis(ms)
+        let set = std::env::var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS").ok();
+        parse_read_retry_budget(set.as_deref())
     })
+}
+
+/// A read can spend the budget twice after its confirmation was asked for,
+/// at the floor and at its own lookup. It is answered within
+/// `READ_CONFIRMATION_MAX` all the same (GH #540).
+fn parse_read_retry_budget(set: Option<&str>) -> std::time::Duration {
+    let ms = set.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000);
+    std::time::Duration::from_millis(ms).min(kiseki_log::member_watch::READ_CONFIRMATION_MAX / 2)
 }
 
 /// Add to the payload of an object's Create what is not in it yet.
@@ -2211,6 +2217,23 @@ pub trait ControlReadIndex: Send + Sync {
     fn applied_index(&self) -> u64;
 }
 
+/// I-CS2: how old a confirmation may be when a read of `ns` is answered.
+fn read_bound_ms(ns: Option<&kiseki_composition::namespace::Namespace>) -> u64 {
+    let pref = ns
+        .and_then(|n| n.read_staleness_pref_ms)
+        .unwrap_or(kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS);
+    let has_hipaa = ns.is_some_and(|n| {
+        n.compliance_tags
+            .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa)
+    });
+    // The log is pruned past a node that has been gone for long on the
+    // promise that no confirmation is used longer than this (GH #540).
+    let max = kiseki_log::member_watch::READ_CONFIRMATION_MAX.as_millis();
+    kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, has_hipaa)
+        .min(u64::try_from(max).unwrap_or(u64::MAX))
+}
+
+/// The clock that confirmations are dated by, in milliseconds.
 ///
 /// Not the wall clock: one set back would keep an old confirmation fresh for
 /// as long as the step. It starts a day in, so that 0 is never fresh.
@@ -2369,16 +2392,6 @@ impl InMemoryGateway {
         // composition retry budget, so judge freshness at the latest answer
         // instant. The kernel is monotone in `now`.
         let margin = u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
-        let bound_of = |ns: Option<&kiseki_composition::namespace::Namespace>| {
-            let pref = ns
-                .and_then(|n| n.read_staleness_pref_ms)
-                .unwrap_or(kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS);
-            let has_hipaa = ns.is_some_and(|n| {
-                n.compliance_tags
-                    .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa)
-            });
-            kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, has_hipaa)
-        };
 
         let control = self
             .control_read
@@ -2386,7 +2399,7 @@ impl InMemoryGateway {
             .lock_or_die("mem_gateway.control_read")
             .clone();
         if let Some(control) = control {
-            let bound = bound_of(self.compositions.namespace(namespace_id).as_ref());
+            let bound = read_bound_ms(self.compositions.namespace(namespace_id).as_ref());
             self.confirm_control(control.as_ref(), bound, margin, deadline)
                 .await?;
         }
@@ -2394,15 +2407,21 @@ impl InMemoryGateway {
             ns
         } else {
             let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
-            self.confirm_shard(log.as_ref(), bootstrap, bound_of(None), margin, deadline)
-                .await?;
+            self.confirm_shard(
+                log.as_ref(),
+                bootstrap,
+                read_bound_ms(None),
+                margin,
+                deadline,
+            )
+            .await?;
             match self.compositions.namespace(namespace_id) {
                 Some(ns) => ns,
                 // Confirmed absent on every source within the bound.
                 None => return Ok(false),
             }
         };
-        let bound = bound_of(Some(&ns));
+        let bound = read_bound_ms(Some(&ns));
         for shard_id in self.namespace_read_shards(&ns) {
             self.confirm_shard(log.as_ref(), shard_id, bound, margin, deadline)
                 .await?;
@@ -5524,6 +5543,41 @@ impl InMemoryGateway {
             composition_id: comp_id,
             bytes_written,
         })
+    }
+}
+
+#[cfg(test)]
+mod read_bound_tests {
+    use super::*;
+
+    /// GH #540: the log's leader prunes past a node that has been gone for
+    /// long, and counts on this limit.
+    #[test]
+    fn no_preference_makes_a_confirmation_last_longer_than_the_log_allows() {
+        let ns = |pref| kiseki_composition::namespace::Namespace {
+            id: kiseki_common::ids::NamespaceId(uuid::Uuid::nil()),
+            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::nil()),
+            shard_id: kiseki_common::ids::ShardId(uuid::Uuid::nil()),
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: vec![kiseki_composition::namespace::ComplianceTag::Hipaa],
+            tier_policy: Vec::new(),
+            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: pref,
+        };
+        assert_eq!(read_bound_ms(None), 5_000);
+        assert_eq!(read_bound_ms(Some(&ns(Some(1)))), 2_000);
+        assert_eq!(read_bound_ms(Some(&ns(Some(9_000)))), 9_000);
+        assert_eq!(read_bound_ms(Some(&ns(Some(3_600_000)))), 10_000);
+    }
+
+    #[test]
+    fn no_retry_budget_lets_an_answer_outlive_its_confirmation() {
+        let ms = |set| parse_read_retry_budget(set).as_millis();
+        assert_eq!(ms(None), 1000);
+        assert_eq!(ms(Some("50")), 50);
+        assert_eq!(ms(Some("soon")), 1000);
+        assert_eq!(ms(Some("30000")), 5000);
     }
 }
 

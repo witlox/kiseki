@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index 86eb2381..67639944 100644
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -118,7 +118,7 @@ pub(crate) fn plan_keeping_base(
+     match plan(&view, draining, rf) {
+         DrainStep::Remove(n) if view.voters.remove(&n) => {
+             let holding = view.voters.intersection(holders).count();
+-            if holding * 2 > view.voters.len() {
++            if holding > 0 {
+                 DrainStep::Remove(n)
+             } else {
+                 DrainStep::Idle

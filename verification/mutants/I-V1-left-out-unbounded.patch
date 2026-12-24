@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/member_watch.rs b/crates/kiseki-log/src/member_watch.rs
+index beedc44a..ad6e435b 100644
+--- a/crates/kiseki-log/src/member_watch.rs
++++ b/crates/kiseki-log/src/member_watch.rs
+@@ -146,7 +146,7 @@ impl MemberWatch {
+             .map(|(_, tip)| *tip);
+         match old_tip {
+             Some(old_tip) if !voters.changing && 2 * holding > voters.ids.len() => {
+-                positions.push(old_tip);
++                let _ = old_tip;
+                 Round::Bounds {
+                     positions,
+                     left_out,

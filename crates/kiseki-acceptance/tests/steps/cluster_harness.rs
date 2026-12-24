@@ -977,6 +977,31 @@ pub async fn acquire_cluster_4_fast_watermark() -> Result<Arc<Mutex<ClusterHarne
     .await
 }
 
+static CLUSTER_4_SHORT_MEMBER_WAIT: ClusterCell = OnceCell::const_new();
+
+/// As [`acquire_cluster_4_fast_watermark`], with pruning that waits 2 s
+/// for a member it cannot reach instead of a day (GH #540). A singleton of
+/// its own: the scenario stops a node.
+pub async fn acquire_cluster_4_short_member_wait() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(
+        &CLUSTER_4_SHORT_MEMBER_WAIT,
+        "4-node short member wait",
+        || {
+            ClusterHarness::start_with_env(
+                4,
+                vec![
+                    (
+                        "KISEKI_WATERMARK_ADVANCE_INTERVAL_MS".to_owned(),
+                        "500".to_owned(),
+                    ),
+                    ("KISEKI_PRUNE_MEMBER_WAIT_S".to_owned(), "2".to_owned()),
+                ],
+            )
+        },
+    )
+    .await
+}
+
 static CLUSTER_3_BASE_TRANSFER: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 3-node cluster for the shard-base-transfer scenario (ADR-040
