@@ -334,6 +334,10 @@ fn append_error(what: &str, e: &kiseki_log::error::LogError) -> GatewayError {
         kiseki_log::error::LogError::TenantShredded(_) => {
             tenant_key_error(kiseki_composition::sealing::DeltaCodecError::TenantShredded)
         }
+        // This node's shard map is behind a split.
+        kiseki_log::error::LogError::KeyOutOfRange(shard_id) => GatewayError::KeyOutOfRange {
+            shard_id: *shard_id,
+        },
         e if append_retriable(e) => GatewayError::ServiceUnavailable(format!("{what}: {e}")),
         e => GatewayError::Upstream(format!("{what}: {e}")),
     }
@@ -481,10 +485,15 @@ pub struct InMemoryGateway {
     /// Inline content store for small-file reads (ADR-030).
     small_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
     /// Shard map store for multi-shard routing (ADR-033).
-    /// When present, the gateway routes writes to the correct shard
-    /// based on `hashed_key`. When absent, uses the namespace's single `shard_id`.
-    shard_map:
-        std::sync::RwLock<Option<Arc<kiseki_control::shard_topology::NamespaceShardMapStore>>>,
+    /// When present, `write_shard` routes by `hashed_key`; with it, the one
+    /// namespace that has no map. When absent, a namespace has one shard, its
+    /// `shard_id`.
+    shard_map: std::sync::RwLock<
+        Option<(
+            Arc<kiseki_control::shard_topology::NamespaceShardMapStore>,
+            Option<NamespaceId>,
+        )>,
+    >,
     /// Optional telemetry bus (ADR-021). When attached, the gateway emits
     /// per-workload backpressure events on saturation and QoS-headroom
     /// updates as quota is consumed (I-WA5: per-caller scoping).
@@ -1186,16 +1195,6 @@ impl InMemoryGateway {
         );
     }
 
-    /// Attach a shard map store for multi-shard routing (ADR-033).
-    #[must_use]
-    pub fn with_shard_map(
-        self,
-        store: Arc<kiseki_control::shard_topology::NamespaceShardMapStore>,
-    ) -> Self {
-        *self.shard_map.write().lock_or_die("mem_gateway.unknown") = Some(store);
-        self
-    }
-
     /// Clear the shard map (simulates stale cache — falls back to namespace `shard_id`).
     pub fn clear_shard_map(&self) {
         *self.shard_map.write().lock_or_die("mem_gateway.unknown") = None;
@@ -1210,12 +1209,14 @@ impl InMemoryGateway {
             .lock_or_die("mem_gateway.control_read") = Some(control);
     }
 
-    /// Re-attach a shard map store after clearing (simulates cache refresh).
+    /// Attach the control plane's shard maps. Every namespace has one but
+    /// `unmapped`, the one a cluster starts with (see `write_shard`).
     pub fn set_shard_map(
         &self,
         store: Arc<kiseki_control::shard_topology::NamespaceShardMapStore>,
+        unmapped: Option<NamespaceId>,
     ) {
-        *self.shard_map.write().lock_or_die("mem_gateway.unknown") = Some(store);
+        *self.shard_map.write().lock_or_die("mem_gateway.unknown") = Some((store, unmapped));
     }
 
     /// Attach a `NamespaceProvisioner` so the gateway can auto-create
@@ -1528,7 +1529,7 @@ impl InMemoryGateway {
             let comps = self.compositions.as_ref();
             let log = comps.log();
             let comp_id = comps
-                .finalize_upload(upload_id, log.is_some())
+                .finalize_upload(upload_id, name, log.is_some())
                 .map_err(|e| {
                     tracing::warn!(error = %e, "complete_multipart: finalize_multipart failed");
                     name_error(&e)
@@ -1589,20 +1590,12 @@ impl InMemoryGateway {
         // `write` path above; sharing the boilerplate would muddy
         // both code paths.
         if let Some(ref log) = log {
-            let hashed_key = kiseki_composition::composition_hash_key(emit_params.2, comp_id);
-            let shard_id = if let Some(ref shard_map) =
-                *self.shard_map.read().lock_or_die("mem_gateway.unknown")
-            {
-                let ns_str = emit_params.2 .0.to_string();
-                if let Ok(map) = shard_map.get(&ns_str, emit_params.1) {
-                    kiseki_control::shard_topology::route_to_shard(&map, &hashed_key)
-                        .unwrap_or(emit_params.0)
-                } else {
-                    emit_params.0
-                }
-            } else {
-                emit_params.0
+            let hashed_key = match (name, &name_key) {
+                (Some(name), Some(key)) => key.token(emit_params.2, name).0,
+                _ => kiseki_composition::composition_hash_key(emit_params.2, comp_id),
             };
+            let shard_id =
+                self.write_shard(emit_params.1, emit_params.2, emit_params.0, &hashed_key)?;
             let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = new_chunks_sized
                 .iter()
                 .map(|(chunk_id, original_len)| {
@@ -1654,8 +1647,6 @@ impl InMemoryGateway {
                 &emit_params.5,
                 Some(seq),
             );
-            let async_comp_payload =
-                self.describe_object(emit_params.1, emit_params.2, name, None, async_comp_payload)?;
             let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
                 shard_id,
                 emit_params.1,
@@ -2077,7 +2068,7 @@ impl InMemoryGateway {
             .read()
             .lock_or_die("mem_gateway.unknown")
             .as_ref()
-            .and_then(|sm| sm.namespace_tenant(&namespace_id.0.to_string()))
+            .and_then(|(maps, _)| maps.namespace_tenant(&namespace_id.0.to_string()))
     }
 }
 
@@ -2168,9 +2159,19 @@ fn gateway_read_retry_budget() -> std::time::Duration {
     })
 }
 
-/// The log cannot judge a name of a namespace with several shards.
-fn one_shard_only() -> GatewayError {
-    GatewayError::OperationNotSupported("NFS names need the namespace in one shard".into())
+/// Add to the payload of an object's Create what is not in it yet.
+fn describe_object(
+    content_type: Option<&str>,
+    mut payload: Vec<u8>,
+) -> Result<Vec<u8>, GatewayError> {
+    if let Some(content_type) = content_type {
+        let node = NodeCreate {
+            content_type: Some(content_type.to_owned()),
+            ..NodeCreate::default()
+        };
+        kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;
+    }
+    Ok(payload)
 }
 
 /// How long a change that is in the log waits for this node to apply it, to
@@ -2241,16 +2242,16 @@ const POSIX_FLOOR_POLL_MAX: std::time::Duration = std::time::Duration::from_mill
 
 impl InMemoryGateway {
     /// The shards a namespace's reads can touch: its own shard, plus every
-    /// shard of its shard map (ADR-033). The own shard is always included
-    /// because a write falls back to it whenever the writer's shard map
-    /// has no entry for the namespace (I-CS2 re-review N1), so objects can
-    /// sit there even once a map exists.
+    /// shard of its shard map (ADR-033). The own shard has the namespace's
+    /// policy, and all of its objects where it has no map.
     fn namespace_read_shards(
         &self,
         ns: &kiseki_composition::namespace::Namespace,
     ) -> Vec<kiseki_common::ids::ShardId> {
         let mut shards = vec![ns.shard_id];
-        if let Some(ref shard_map) = *self.shard_map.read().lock_or_die("mem_gateway.shard_map") {
+        if let Some((ref shard_map, _)) =
+            *self.shard_map.read().lock_or_die("mem_gateway.shard_map")
+        {
             if let Ok(map) = shard_map.get(&ns.id.0.to_string(), ns.tenant_id) {
                 for r in &map.shards {
                     if !shards.contains(&r.shard_id) {
@@ -2739,34 +2740,52 @@ impl InMemoryGateway {
         }
     }
 
-    /// The shard a write of `hashed_key` goes to, the same way as the Create
-    /// path (ADR-033 multi-shard routing); `home` if no map says otherwise.
+    /// The shard that what is said under `hashed_key` goes to (ADR-033 §6).
+    ///
+    /// A node can have the namespace before its shard map. It must not guess:
+    /// what it wrote elsewhere would have no order with the rest of what is
+    /// said about the name (I-V2). Only without a control plane, and for the
+    /// bootstrap namespace, is there no map; those have one shard, `home`.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` while this node has no map for the namespace.
     fn write_shard(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         home: kiseki_common::ids::ShardId,
         hashed_key: &[u8; 32],
-    ) -> kiseki_common::ids::ShardId {
+    ) -> Result<kiseki_common::ids::ShardId, GatewayError> {
         let shard_map = self.shard_map.read().lock_or_die("mem_gateway.unknown");
-        shard_map
-            .as_ref()
-            .and_then(|m| m.get(&namespace_id.0.to_string(), tenant_id).ok())
-            .and_then(|map| kiseki_control::shard_topology::route_to_shard(&map, hashed_key))
-            .unwrap_or(home)
+        let Some((ref maps, unmapped)) = *shard_map else {
+            return Ok(home);
+        };
+        let map = maps.get(&namespace_id.0.to_string(), tenant_id).ok();
+        map.and_then(|map| kiseki_control::shard_topology::route_to_shard(&map, hashed_key))
+            .or_else(|| (unmapped == Some(namespace_id)).then_some(home))
+            .ok_or_else(|| {
+                GatewayError::ServiceUnavailable(format!(
+                    "this node does not know the shards of namespace {} yet",
+                    namespace_id.0
+                ))
+            })
     }
 
-    /// How many shards hold the namespace; one if no map says otherwise.
-    fn shards_of(
+    /// The shard that the object is in: that of its Create, and of all that
+    /// the log says about it later (I-V2).
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` while this node has no map for the namespace.
+    pub fn shard_of(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> usize {
-        let shard_map = self.shard_map.read().lock_or_die("mem_gateway.unknown");
-        shard_map
-            .as_ref()
-            .and_then(|m| m.get(&namespace_id.0.to_string(), tenant_id).ok())
-            .map_or(1, |map| map.shards.len())
+        row: &kiseki_composition::Composition,
+    ) -> Result<kiseki_common::ids::ShardId, GatewayError> {
+        self.write_shard(
+            row.tenant_id,
+            row.namespace_id,
+            row.shard_id,
+            &row.hashed_key,
+        )
     }
 
     /// Whether an object's name can be a directory's.
@@ -2864,16 +2883,21 @@ impl InMemoryGateway {
         // would see each other's keys.
         let mut file = true;
         if let Some(comp_id) = id {
-            if let Ok(comp) = comps.get(comp_id) {
-                file = comp.node.is_file();
-                if !same_tenant(comp.tenant_id, tenant_id) {
-                    tracing::warn!(
-                        expected_tenant = %tenant_id.0,
-                        actual_tenant = %comp.tenant_id.0,
-                        "gateway named_row: tenant mismatch — returning None",
-                    );
-                    return Ok(None);
+            match comps.get(comp_id) {
+                Ok(comp) => {
+                    file = comp.node.is_file();
+                    if !same_tenant(comp.tenant_id, tenant_id) {
+                        tracing::warn!(
+                            expected_tenant = %tenant_id.0,
+                            actual_tenant = %comp.tenant_id.0,
+                            "gateway named_row: tenant mismatch — returning None",
+                        );
+                        return Ok(None);
+                    }
                 }
+                // Replaced or removed since: the caller's read says so.
+                Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {}
+                Err(e) => return Err(composition_error(&e)),
             }
         }
         tracing::debug!(found = id.is_some(), "gateway named_row: done");
@@ -2904,16 +2928,43 @@ impl InMemoryGateway {
         if !names.is_empty() && !confirmed {
             return Err(unconfirmed_namespace(namespace_id));
         }
+        let out = self.rows_of(tenant_id, namespace_id, names, key.as_ref())?;
+        tracing::debug!(returned = out.len(), "gateway named_rows: done");
+        Ok(out)
+    }
+
+    /// The rows of `names`, as listed a moment ago.
+    fn rows_of(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: NamespaceId,
+        names: Vec<(String, CompositionId, CompositionId)>,
+        key: &dyn NameKey,
+    ) -> Result<Vec<(ListedFile, kiseki_composition::Composition)>, GatewayError> {
+        let comps = self.compositions.as_ref();
         let mut out = Vec::with_capacity(names.len());
         for (name, object, file) in names {
             // Pull the composition for size + tenant filter.
-            if let Ok(comp) = comps.get(object) {
-                if same_tenant(comp.tenant_id, tenant_id) {
-                    out.push((ListedFile { name, file, object }, comp));
+            let found = match comps.get(object) {
+                Ok(object) => Some(FoundFile { file, name, object }),
+                // Replaced since the names were listed, or removed.
+                Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
+                    self.find_file(namespace_id, FileRef::Name(&name), key)?
                 }
+                Err(e) => return Err(composition_error(&e)),
+            };
+            let Some(FoundFile { file, name, object }) = found else {
+                continue;
+            };
+            if same_tenant(object.tenant_id, tenant_id) {
+                let listed = ListedFile {
+                    name,
+                    file,
+                    object: object.id,
+                };
+                out.push((listed, object));
             }
         }
-        tracing::debug!(returned = out.len(), "gateway named_rows: done");
         Ok(out)
     }
 
@@ -2940,7 +2991,7 @@ impl InMemoryGateway {
             FileRef::Name(name) => name,
         };
         let token = key.token(namespace_id, name);
-        for _ in 0..FIND_TRIES {
+        for _ in 0..crate::ops::FIND_TRIES {
             let there = comps.with_storage_locked(|s| s.file_named(namespace_id, &token));
             let Some((id, file)) = there.map_err(failed)? else {
                 return Ok(None);
@@ -2958,30 +3009,6 @@ impl InMemoryGateway {
         Err(GatewayError::ServiceUnavailable(
             "the name keeps changing".into(),
         ))
-    }
-
-    /// Add to the payload of an object's Create what is not in it yet. A name it
-    /// takes from whatever has it: shards have no common order, so with several
-    /// of them nodes would disagree about whose file it goes on with, and it
-    /// starts one of its own.
-    fn describe_object(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        name: Option<&str>,
-        content_type: Option<&str>,
-        mut payload: Vec<u8>,
-    ) -> Result<Vec<u8>, GatewayError> {
-        let starts_file = name.is_some() && self.shards_of(tenant_id, namespace_id) > 1;
-        if starts_file || content_type.is_some() {
-            let node = NodeCreate {
-                starts_file,
-                content_type: content_type.map(str::to_owned),
-                ..NodeCreate::default()
-            };
-            kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;
-        }
-        Ok(payload)
     }
 
     /// Why the log refused to make `change`.
@@ -3036,14 +3063,14 @@ impl InMemoryGateway {
         // object, this node's too (I-V2).
         tracing::debug!("gateway delete: entry");
         let comp = self.owned_object(tenant_id, requested_ns, composition_id, confirmed)?;
-        let (shard_id, namespace_id) = (comp.shard_id, comp.namespace_id);
+        let (shard_id, namespace_id, hashed_key) =
+            (comp.shard_id, comp.namespace_id, comp.hashed_key);
         let log = self.compositions.log();
 
         // If this fails nothing has changed here, and the client can try again.
         let mut logged = None;
         if let Some(ref log) = log {
-            let hashed_key = kiseki_composition::composition_hash_key(namespace_id, composition_id);
-            let routed_shard = self.write_shard(tenant_id, namespace_id, shard_id, &hashed_key);
+            let routed_shard = self.write_shard(tenant_id, namespace_id, shard_id, &hashed_key)?;
             let payload = kiseki_composition::encode_composition_delete_payload(composition_id);
             tracing::debug!(
                 shard_id = %routed_shard.0,
@@ -3114,9 +3141,6 @@ struct FoundFile {
     name: String,
     object: kiseki_composition::Composition,
 }
-
-/// How often a lookup by name looks again when the object it found is gone.
-const FIND_TRIES: usize = 8;
 
 type SharedLog = Arc<dyn kiseki_log::traits::LogOps + Send + Sync>;
 
@@ -3776,11 +3800,6 @@ impl GatewayOps for InMemoryGateway {
         name: &str,
         node: NodeCreate,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
-        // Who has the name is judged by the log, and names have no order
-        // across shards (I-L8).
-        if self.shards_of(tenant_id, namespace_id) > 1 {
-            return Err(one_shard_only());
-        }
         if let Some(meta) = self.namespace_meta.read().get(&namespace_id) {
             if meta.read_only {
                 return Err(GatewayError::ReadOnlyNamespace);
@@ -3807,8 +3826,8 @@ impl GatewayOps for InMemoryGateway {
                 .map_err(|e| name_error(&e))?;
             return Ok(id);
         };
-        let hashed_key = kiseki_composition::composition_hash_key(namespace_id, id);
-        let shard = self.write_shard(tenant_id, namespace_id, ns.shard_id, &hashed_key);
+        let hashed_key = key.token(namespace_id, name).0;
+        let shard = self.write_shard(tenant_id, namespace_id, ns.shard_id, &hashed_key)?;
         let payload = kiseki_composition::encode_node_create_payload(id, namespace_id, name, &node)
             .map_err(|e| name_error(&e))?;
         let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
@@ -4110,12 +4129,6 @@ impl GatewayOps for InMemoryGateway {
         change: NamedChange,
     ) -> Result<(), GatewayError> {
         let ns = change.namespace_id;
-        // I-L8: names have no order across shards. Nodes that apply two shards
-        // in a different order would keep different files on the new name.
-        let one_shard = self.shards_of(tenant_id, ns) <= 1;
-        if !one_shard && change.to.is_some() {
-            return Err(GatewayError::CrossShardRename);
-        }
         // As a delete: a write acknowledged before this must be in the log
         // before it, or that write takes the new name back.
         let confirmed = self.await_delete_floor(ns).await?;
@@ -4130,13 +4143,6 @@ impl GatewayOps for InMemoryGateway {
         let object = found
             .ok_or_else(|| composition_missing(change.file))?
             .object;
-        if !one_shard {
-            // The name and the object may be in different ones, so the log
-            // cannot judge this. The object goes, as for an S3 DELETE.
-            return self
-                .delete_confirmed(tenant_id, ns, object.id, confirmed)
-                .await;
-        }
         let object = self.owned_object(tenant_id, ns, object.id, confirmed)?;
         let Some(log) = self.compositions.log() else {
             let comps = self.compositions.as_ref();
@@ -4151,8 +4157,16 @@ impl GatewayOps for InMemoryGateway {
             return Ok(());
         };
         // The key of the object's Create, so this follows it in one shard.
-        let hashed_key = kiseki_composition::composition_hash_key(ns, object.id);
-        let shard = self.write_shard(tenant_id, ns, object.shard_id, &hashed_key);
+        let hashed_key = object.hashed_key;
+        let shard = self.write_shard(tenant_id, ns, object.shard_id, &hashed_key)?;
+        // I-L8: shards have no common order. Nodes that apply two of them in a
+        // different one would keep different files on the new name.
+        if let Some(to) = &change.to {
+            let to = key.token(ns, to).0;
+            if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
+                return Err(GatewayError::CrossShardRename);
+            }
+        }
         let operation = match change.to {
             Some(_) => kiseki_log::delta::OperationType::Rename,
             None => kiseki_log::delta::OperationType::Delete,
@@ -4467,11 +4481,6 @@ impl InMemoryGateway {
             counter.with_label_values(&[label]).inc();
         }
 
-        // As in `create_node`: the log judges it, and names have no order
-        // across shards (I-L8). Replicas would decide differently.
-        if req.continues.is_some() && self.shards_of(req.tenant_id, req.namespace_id) > 1 {
-            return Err(one_shard_only());
-        }
         // POSIX/NFS read-only namespace gate (POSIX.1-2024 EROFS,
         // NFS3ERR_ROFS, NFSv4 NFS4ERR_ROFS). Performed before any
         // crypto/storage work so the rejection is cheap and uniform.
@@ -4580,6 +4589,27 @@ impl InMemoryGateway {
                 Some((name, self.tenant_name_key(req.tenant_id).await?))
             }
             _ => None,
+        };
+        // Which shard judges it (I-V2): the one of its name, or of the file
+        // that it goes on with. Without either the object's id decides.
+        let object_key = match (&req.name, req.continues) {
+            _ if self.compositions.log().is_none() => None,
+            (_, Some(file)) => {
+                let now = self
+                    .compositions
+                    .with_storage_locked(|s| s.file_lookup(file))
+                    .map_err(|e| composition_error(&e.into()))?;
+                Some(
+                    now.ok_or_else(|| composition_missing(file))?
+                        .object
+                        .hashed_key,
+                )
+            }
+            (Some(name), None) => {
+                let key = self.tenant_name_key(req.tenant_id).await?;
+                Some(key.token(req.namespace_id, name).0)
+            }
+            (None, None) => None,
         };
         // Each piece's secret wrapped under the tenant KEK, parallel to
         // `landed`; it rides on the chunk reference (ADR-003 Rev 2).
@@ -5003,23 +5033,11 @@ impl InMemoryGateway {
 
         // Emit delta to log (async, slow — Raft consensus).
         if let Some(ref log) = log {
-            let hashed_key = kiseki_composition::composition_hash_key(emit_params.2, comp_id);
-
-            // ADR-033: route to correct shard via shard map if available.
-            let shard_id = if let Some(ref shard_map) =
-                *self.shard_map.read().lock_or_die("mem_gateway.unknown")
-            {
-                // Convert NamespaceId to string for shard map lookup.
-                let ns_str = emit_params.2 .0.to_string();
-                if let Ok(map) = shard_map.get(&ns_str, emit_params.1) {
-                    kiseki_control::shard_topology::route_to_shard(&map, &hashed_key)
-                        .unwrap_or(emit_params.0)
-                } else {
-                    emit_params.0
-                }
-            } else {
-                emit_params.0
-            };
+            let hashed_key = object_key.unwrap_or_else(|| {
+                kiseki_composition::composition_hash_key(emit_params.2, comp_id)
+            });
+            let shard_id =
+                self.write_shard(emit_params.1, emit_params.2, emit_params.0, &hashed_key)?;
 
             // Phase 16b D-4: the delta names every chunk it refers to, so
             // that this shard has a `cluster_chunk_state[(tenant, chunk_id)]`
@@ -5090,14 +5108,7 @@ impl InMemoryGateway {
                     &[],
                     None,
                 );
-                let name = req.name.as_deref();
-                self.describe_object(
-                    req.tenant_id,
-                    req.namespace_id,
-                    name,
-                    req.content_type.as_deref(),
-                    payload,
-                )?
+                describe_object(req.content_type.as_deref(), payload)?
             };
             tracing::debug!(
                 comp_id = %comp_id.0,
@@ -5143,13 +5154,8 @@ impl InMemoryGateway {
                         Some(seq),
                     )
                 });
-                let async_comp_payload = self.describe_object(
-                    req.tenant_id,
-                    req.namespace_id,
-                    req.name.as_deref(),
-                    req.content_type.as_deref(),
-                    async_comp_payload,
-                )?;
+                let async_comp_payload =
+                    describe_object(req.content_type.as_deref(), async_comp_payload)?;
                 // ADR-047 hot-path timer (gw.build_append) — covers
                 // the AppendChunkAndDeltaRequest construction including
                 // the chunk-refs / new-chunks copies it folds in.
@@ -5861,64 +5867,35 @@ mod chunking_tests {
         assert!(gw.compositions_handle().namespace(fresh).is_none());
     }
 
-    /// I-L8: names have no order across shards, so a namespace with several
-    /// refuses a rename, and nothing of it is logged.
+    /// Clause (R): a file that is replaced between the two steps of a listing
+    /// was there all the time, so the listing has it, as it is now.
     #[tokio::test]
-    async fn a_rename_in_a_namespace_with_several_shards_is_refused() {
-        use crate::ops::GatewayOps;
-        use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
+    async fn a_listing_has_a_file_that_was_replaced_meanwhile() {
+        use crate::ops::GatewayOps as _;
         let (gw, tenant, namespace) = build_gateway().await;
-        let map = Arc::new(NamespaceShardMapStore::new());
-        let nodes = [1, 2, 3].map(kiseki_common::ids::NodeId);
-        let config = ShardTopologyConfig::default();
-        map.create_namespace(&namespace.0.to_string(), tenant, &config, &nodes, None)
-            .unwrap();
-        gw.set_shard_map(map);
-        assert!(gw.shards_of(tenant, namespace) > 1);
-        let id = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
-        let change = |to| NamedChange {
-            id: uuid::Uuid::from_u128(8),
-            namespace_id: namespace,
-            file: id,
-            name: "a".into(),
-            to,
-        };
-        let refused = gw.change_name(tenant, change(Some("b".into()))).await;
-        assert!(matches!(refused, Err(GatewayError::CrossShardRename)));
-        let node = NodeCreate::default();
-        let refused = gw.create_node(tenant, namespace, "d", node).await;
-        assert!(matches!(
-            refused,
-            Err(GatewayError::OperationNotSupported(_))
-        ));
-        // A flush too: its file may be in another shard.
-        let write = |continues| crate::ops::WriteRequest {
+        let put = crate::ops::WriteRequest {
             tenant_id: tenant,
             namespace_id: namespace,
             data: b"data".to_vec(),
-            name: Some("a".into()),
+            name: Some("f".into()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
             forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
-            surface: crate::ops::WriteSurface::Nfs,
-            continues,
+            surface: crate::ops::WriteSurface::S3,
+            continues: None,
             content_type: None,
         };
-        let refused = gw.write(write(Some(id))).await;
-        assert!(matches!(
-            refused,
-            Err(GatewayError::OperationNotSupported(_))
-        ));
-        // What S3 stored there can be removed.
-        let put = gw.write(write(None)).await.unwrap().composition_id;
-        let mut removal = change(None);
-        removal.file = put;
-        gw.change_name(tenant, removal).await.unwrap();
-        let left = gw.list_files(tenant, namespace).await.unwrap();
-        assert_eq!(left.len(), 0);
+        let now = gw.write(put).await.unwrap().composition_id;
+        let key = gw.name_key(tenant, namespace).await.unwrap().unwrap();
+        let gone = CompositionId(uuid::Uuid::from_u128(99));
+        let listed = ["f", "removed"].map(|name| (name.to_owned(), gone, gone));
+        let rows = gw.rows_of(tenant, namespace, listed.into(), key.as_ref());
+        let rows = rows.unwrap();
+        let there: Vec<_> = rows.iter().map(|(f, _)| (&*f.name, f.object)).collect();
+        assert_eq!(there, [("f", now)]);
     }
 
     /// Another tenant's namespace is not one's own to have created.
@@ -5944,8 +5921,7 @@ mod chunking_tests {
             None,
         )
         .unwrap();
-        assert_eq!(gw.shards_of(tenant, namespace), 1);
-        gw.set_shard_map(map);
+        gw.set_shard_map(map, None);
         let refused = gw.ensure_namespace_exists(other, mapped).await;
         assert!(
             matches!(refused, Err(GatewayError::PreconditionFailed(_))),

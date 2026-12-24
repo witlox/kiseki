@@ -19,6 +19,7 @@ use axum::routing::{get, put};
 use axum::Router;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 
+use crate::error::GatewayError;
 use crate::ops::GatewayOps;
 use crate::s3::{
     AbortMultipartUploadRequest, CompleteMultipartUploadRequest, CreateMultipartUploadRequest,
@@ -433,7 +434,7 @@ fn tenant_label_from_auth(resolved: Option<OrgId>) -> String {
 /// Everything else is a 500.
 fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Response {
     match e {
-        crate::error::GatewayError::ServiceUnavailable(msg) => {
+        GatewayError::ServiceUnavailable(msg) => {
             let mut resp = s3_error_response(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "ServiceUnavailable",
@@ -445,15 +446,15 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
             }
             resp
         }
-        crate::error::GatewayError::TenantShredded(msg) => {
+        GatewayError::TenantShredded(msg) => {
             s3_error_response(axum::http::StatusCode::GONE, "TenantShredded", &msg)
         }
-        crate::error::GatewayError::AlreadyExists(msg) => s3_error_response(
+        GatewayError::AlreadyExists(msg) => s3_error_response(
             axum::http::StatusCode::CONFLICT,
             "ObjectExistsAsDirectory",
             &msg,
         ),
-        crate::error::GatewayError::InvalidArgument(msg) => {
+        GatewayError::InvalidArgument(msg) => {
             s3_error_response(axum::http::StatusCode::BAD_REQUEST, "InvalidArgument", &msg)
         }
         other => (
@@ -528,7 +529,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
                 String::new(),
             )
                 .into_response(),
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
             }) => leader_unavailable_response(
@@ -541,7 +542,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id,
                 leader_node_id,
             }) => leader_unavailable_response(
@@ -608,14 +609,14 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
             String::new(),
         )
             .into_response(),
-        Err(crate::error::GatewayError::PreconditionFailed(msg)) => {
+        Err(GatewayError::PreconditionFailed(msg)) => {
             tracing::debug!(error = %msg, "S3 PUT: precondition failed → 412");
             (StatusCode::PRECONDITION_FAILED, msg).into_response()
         }
-        Err(crate::error::GatewayError::ReadOnlyNamespace) => {
+        Err(GatewayError::ReadOnlyNamespace) => {
             (StatusCode::FORBIDDEN, "namespace is read-only").into_response()
         }
-        Err(crate::error::GatewayError::InsufficientStorage(msg)) => {
+        Err(GatewayError::InsufficientStorage(msg)) => {
             tracing::warn!(error = %msg, "S3 PUT: storage pool full → 507");
             s3_error_response(
                 StatusCode::INSUFFICIENT_STORAGE,
@@ -623,15 +624,13 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
                 "The storage pool is full; no space to write the object.",
             )
         }
-        Err(crate::error::GatewayError::NotFound(msg)) => {
-            (StatusCode::NOT_FOUND, msg).into_response()
-        }
-        Err(crate::error::GatewayError::NamespaceNotFound(_)) => s3_error_response(
+        Err(GatewayError::NotFound(msg)) => (StatusCode::NOT_FOUND, msg).into_response(),
+        Err(GatewayError::NamespaceNotFound(_)) => s3_error_response(
             StatusCode::NOT_FOUND,
             "NoSuchBucket",
             "The specified bucket does not exist.",
         ),
-        Err(crate::error::GatewayError::LeaderUnavailable {
+        Err(GatewayError::LeaderUnavailable {
             shard_id,
             leader_hint,
         }) => leader_unavailable_response(
@@ -654,7 +653,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
         // fallback (`KISEKI_NATIVE_PROXY_FALLBACK=on`) handles the
         // gRPC equivalent; this arm covers the S3 protocol's analog
         // per ADR-042 §4 cross-protocol policy.
-        Err(crate::error::GatewayError::ForwardToLeader {
+        Err(GatewayError::ForwardToLeader {
             shard_id,
             leader_node_id,
         }) => leader_unavailable_response(
@@ -714,6 +713,65 @@ fn parse_write_conditional(headers: &HeaderMap) -> Option<crate::ops::WriteCondi
     None
 }
 
+/// The answer to a GET whose conditions the object with this `etag` does not
+/// meet.
+fn read_condition_unmet(headers: &HeaderMap, etag: &str) -> Option<StatusCode> {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    // Conditional: If-None-Match → 304 Not Modified.
+    if header("if-none-match").is_some_and(|inm| inm == etag || inm == "*") {
+        return Some(StatusCode::NOT_MODIFIED);
+    }
+    // Conditional: If-Match → 412 Precondition Failed.
+    if header("if-match").is_some_and(|im| im != etag && im != "*") {
+        return Some(StatusCode::PRECONDITION_FAILED);
+    }
+    // RFC 9110 §13.1.3 — If-Modified-Since. kiseki does not yet
+    // track per-object Last-Modified; treat "now" as the resource's
+    // last-modified time. A header date in the future means "the
+    // resource has not been modified since" — return 304.
+    if header("if-modified-since").is_some_and(is_http_date_in_future) {
+        return Some(StatusCode::NOT_MODIFIED);
+    }
+    // RFC 9110 §13.1.4 — If-Unmodified-Since. A header date in the
+    // distant past means "the resource has been modified since" —
+    // return 412.
+    if header("if-unmodified-since").is_some_and(is_http_date_in_past) {
+        return Some(StatusCode::PRECONDITION_FAILED);
+    }
+    None
+}
+
+/// Read the object that a URL's key leads to; `None` if it leads to none.
+///
+/// Two addressing modes coexist:
+///   1. Per-key naming (S3 PUT URL key was bound by `put_object`): the
+///      gateway's name index resolves `key` → `composition_id`.
+///   2. UUID-by-id (back-compat / programmatic callers): when the
+///      URL key parses as a UUID and the name index doesn't bind
+///      it, fall back to treating it as a `composition_id` directly.
+async fn read_by_key<G, T, R>(
+    state: &S3State<G>,
+    ns_id: NamespaceId,
+    key: &str,
+    read: impl Fn(CompositionId) -> R,
+) -> Result<Option<(CompositionId, T)>, GatewayError>
+where
+    G: GatewayOps + Send + Sync + 'static,
+    R: std::future::Future<Output = Result<T, GatewayError>>,
+{
+    let tenant = state.fallback_tenant;
+    let lookup = || state.gateway.lookup_object_by_name(tenant, ns_id, key);
+    let named = crate::ops::read_named(lookup, &read).await?;
+    if named.is_some() {
+        return Ok(named);
+    }
+    let Ok(id) = uuid::Uuid::parse_str(key) else {
+        return Ok(None);
+    };
+    let id = CompositionId(id);
+    read(id).await.map(|answer| Some((id, answer)))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn get_object<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
@@ -721,140 +779,90 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
-    // Two addressing modes coexist:
-    //   1. Per-key naming (S3 PUT URL key was bound by put_object): the
-    //      gateway's name index resolves `key` → composition_id.
-    //   2. UUID-by-id (back-compat / programmatic callers): when the
-    //      URL key parses as a UUID and the name index doesn't bind
-    //      it, fall back to treating it as a composition_id directly.
-    let comp_id = match state
-        .gateway
-        .lookup_object_by_name(state.fallback_tenant, ns_id, &key)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => match uuid::Uuid::parse_str(&key) {
-            Ok(u) => CompositionId(u),
-            Err(_) => return (StatusCode::NOT_FOUND, "object not found").into_response(),
-        },
-        Err(e) => return gateway_error_fallback(e),
-    };
-
-    let etag = format!("\"{}\"", comp_id.0);
-
-    // Conditional: If-None-Match → 304 Not Modified.
-    if let Some(inm) = headers.get("if-none-match").and_then(|v| v.to_str().ok()) {
-        if inm == etag || inm == "*" {
-            return StatusCode::NOT_MODIFIED.into_response();
-        }
-    }
-
-    // Conditional: If-Match → 412 Precondition Failed.
-    if let Some(im) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
-        if im != etag && im != "*" {
-            return StatusCode::PRECONDITION_FAILED.into_response();
-        }
-    }
-
-    // RFC 9110 §13.1.3 — If-Modified-Since. kiseki does not yet
-    // track per-object Last-Modified; treat "now" as the resource's
-    // last-modified time. A header date in the future means "the
-    // resource has not been modified since" — return 304.
-    if let Some(ims) = headers
-        .get("if-modified-since")
-        .and_then(|v| v.to_str().ok())
-    {
-        if is_http_date_in_future(ims) {
-            return StatusCode::NOT_MODIFIED.into_response();
-        }
-    }
-    // RFC 9110 §13.1.4 — If-Unmodified-Since. A header date in the
-    // distant past means "the resource has been modified since" —
-    // return 412.
-    if let Some(ius) = headers
-        .get("if-unmodified-since")
-        .and_then(|v| v.to_str().ok())
-    {
-        if is_http_date_in_past(ius) {
-            return StatusCode::PRECONDITION_FAILED.into_response();
-        }
-    }
-
-    match state
-        .gateway
-        .get_object(GetObjectRequest {
-            tenant_id: state.fallback_tenant,
-            namespace_id: ns_id,
-            composition_id: comp_id,
-        })
-        .await
-    {
-        Ok(resp) => {
-            // Content-Type is persisted on the composition (ADV-PA-4).
-            // Both legs of the (bucket, key) URL are now backed by the
-            // same `Composition.content_type` field, so multi-gateway
-            // PUT→GET preserves the header.
-            let stored_ct = resp.content_type.clone();
-            let _ = (&bucket, &key); // path components retained for logs / future routing
-            let body_bytes: Vec<u8> = resp.body;
-
-            // RFC 9110 §14 — Range support.
-            if let Some(range_hdr) = headers
-                .get(axum::http::header::RANGE)
-                .and_then(|v| v.to_str().ok())
-            {
-                match parse_byte_range(range_hdr, body_bytes.len()) {
-                    Some(RangeResult::Single { start, end }) => {
-                        use axum::http::header::{
-                            CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-                        };
-                        use axum::http::HeaderValue;
-                        let slice = body_bytes[start..=end].to_vec();
-                        let slice_len = slice.len();
-                        let total_len = body_bytes.len();
-                        let mut resp = (StatusCode::PARTIAL_CONTENT, slice).into_response();
-                        let h = resp.headers_mut();
-                        h.insert(CONTENT_LENGTH, HeaderValue::from(slice_len));
-                        if let Ok(v) = HeaderValue::from_str(&etag) {
-                            h.insert(ETAG, v);
-                        }
-                        if let Ok(v) =
-                            HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}"))
-                        {
-                            h.insert(CONTENT_RANGE, v);
-                        }
-                        if let Some(ct) = stored_ct {
-                            if let Ok(v) = HeaderValue::from_str(&ct) {
-                                h.insert(CONTENT_TYPE, v);
-                            }
-                        }
-                        return resp;
-                    }
-                    Some(RangeResult::Unsatisfiable) | None => {
-                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-                    }
-                }
+    let read = |id: CompositionId| {
+        let unmet = read_condition_unmet(&headers, &format!("\"{}\"", id.0));
+        let gateway = &state.gateway;
+        let tenant_id = state.fallback_tenant;
+        async move {
+            if let Some(status) = unmet {
+                return Ok(Err(status));
             }
-
-            // Construct headers via static `HeaderName` constants
-            // and `HeaderValue::from(<u64>)` for the content-length
-            // (infallible). The previous shape allocated 5 Strings
-            // per response (header names + values via `to_string()`)
-            // and routed through 4-5 fallible `try_from` parses.
-            build_get_response_with_headers(body_bytes, resp.content_length, &etag, stored_ct)
+            let request = GetObjectRequest {
+                tenant_id,
+                namespace_id: ns_id,
+                composition_id: id,
+            };
+            gateway.get_object(request).await.map(Ok)
         }
+    };
+    let (comp_id, answer) = match read_by_key(&state, ns_id, &key, read).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return (StatusCode::NOT_FOUND, "object not found").into_response(),
         // Clause (R): only the store saying there is no such object is "no
         // such key". One whose data cannot be read is not absent.
-        Err(
-            crate::error::GatewayError::NotFound(_)
-            | crate::error::GatewayError::NamespaceNotFound(_),
-        ) => s3_error_response(
-            StatusCode::NOT_FOUND,
-            "NoSuchKey",
-            "The specified key does not exist.",
-        ),
-        Err(e) => gateway_error_fallback(e),
+        Err(GatewayError::NotFound(_) | GatewayError::NamespaceNotFound(_)) => {
+            return s3_error_response(
+                StatusCode::NOT_FOUND,
+                "NoSuchKey",
+                "The specified key does not exist.",
+            );
+        }
+        Err(e) => return gateway_error_fallback(e),
+    };
+    let resp = match answer {
+        Ok(resp) => resp,
+        Err(status) => return status.into_response(),
+    };
+    let etag = format!("\"{}\"", comp_id.0);
+
+    // Content-Type is persisted on the composition (ADV-PA-4).
+    // Both legs of the (bucket, key) URL are now backed by the
+    // same `Composition.content_type` field, so multi-gateway
+    // PUT→GET preserves the header.
+    let stored_ct = resp.content_type.clone();
+    let _ = (&bucket, &key); // path components retained for logs / future routing
+    let body_bytes: Vec<u8> = resp.body;
+
+    // RFC 9110 §14 — Range support.
+    if let Some(range_hdr) = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        match parse_byte_range(range_hdr, body_bytes.len()) {
+            Some(RangeResult::Single { start, end }) => {
+                use axum::http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG};
+                use axum::http::HeaderValue;
+                let slice = body_bytes[start..=end].to_vec();
+                let slice_len = slice.len();
+                let total_len = body_bytes.len();
+                let mut resp = (StatusCode::PARTIAL_CONTENT, slice).into_response();
+                let h = resp.headers_mut();
+                h.insert(CONTENT_LENGTH, HeaderValue::from(slice_len));
+                if let Ok(v) = HeaderValue::from_str(&etag) {
+                    h.insert(ETAG, v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                    h.insert(CONTENT_RANGE, v);
+                }
+                if let Some(ct) = stored_ct {
+                    if let Ok(v) = HeaderValue::from_str(&ct) {
+                        h.insert(CONTENT_TYPE, v);
+                    }
+                }
+                return resp;
+            }
+            Some(RangeResult::Unsatisfiable) | None => {
+                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            }
+        }
     }
+
+    // Construct headers via static `HeaderName` constants
+    // and `HeaderValue::from(<u64>)` for the content-length
+    // (infallible). The previous shape allocated 5 Strings
+    // per response (header names + values via `to_string()`)
+    // and routed through 4-5 fallible `try_from` parses.
+    build_get_response_with_headers(body_bytes, resp.content_length, &etag, stored_ct)
 }
 
 /// RFC 9110 §14.1.2 — parsed Range request result.
@@ -980,42 +988,29 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
     Path((bucket, key)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
-    let comp_id = match state
-        .gateway
-        .lookup_object_by_name(state.fallback_tenant, ns_id, &key)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => match uuid::Uuid::parse_str(&key) {
-            Ok(u) => CompositionId(u),
-            Err(_) => return StatusCode::NOT_FOUND.into_response(),
-        },
-        // I-CS2 / clause (R): a node that cannot answer says so, never
-        // "absent". Nor does a failed lookup (I-L7).
-        Err(e) => return gateway_error_fallback(e),
-    };
-
-    match state
-        .gateway
-        .get_object(GetObjectRequest {
+    let read = |composition_id| {
+        state.gateway.get_object(GetObjectRequest {
             tenant_id: state.fallback_tenant,
             namespace_id: ns_id,
-            composition_id: comp_id,
+            composition_id,
         })
-        .await
-    {
-        Ok(resp) => (
+    };
+    // I-CS2 / clause (R): a node that cannot answer says so, never
+    // "absent". Nor does a failed lookup (I-L7).
+    match read_by_key(&state, ns_id, &key, read).await {
+        Ok(Some((id, resp))) => (
             StatusCode::OK,
             [
                 ("content-length", resp.content_length.to_string()),
-                ("etag", format!("\"{}\"", comp_id.0)),
+                ("etag", format!("\"{}\"", id.0)),
             ],
         )
             .into_response(),
-        Err(
-            crate::error::GatewayError::NotFound(_)
-            | crate::error::GatewayError::NamespaceNotFound(_)
-            | crate::error::GatewayError::AuthenticationFailed(_),
+        Ok(None)
+        | Err(
+            GatewayError::NotFound(_)
+            | GatewayError::NamespaceNotFound(_)
+            | GatewayError::AuthenticationFailed(_),
         ) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => gateway_error_fallback(e),
     }
@@ -1059,7 +1054,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
                 axum::Json(serde_json::json!({ "uploadId": resp.upload_id })),
             )
                 .into_response(),
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
             }) => leader_unavailable_response(
@@ -1072,7 +1067,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id,
                 leader_node_id,
             }) => leader_unavailable_response(
@@ -1109,7 +1104,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
                 axum::Json(serde_json::json!({ "etag": resp.etag })),
             )
                 .into_response(),
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
             }) => leader_unavailable_response(
@@ -1122,7 +1117,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id,
                 leader_node_id,
             }) => leader_unavailable_response(
@@ -1173,7 +1168,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
         let req = AbortMultipartUploadRequest { upload_id };
         return match state.gateway.abort_multipart_upload(&req).await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
             }) => leader_unavailable_response(
@@ -1186,7 +1181,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id,
                 leader_node_id,
             }) => leader_unavailable_response(
@@ -1231,12 +1226,10 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     };
 
     match deleted {
-        Ok(())
-        | Err(
-            crate::error::GatewayError::NotFound(_)
-            | crate::error::GatewayError::NamespaceNotFound(_),
-        ) => StatusCode::NO_CONTENT.into_response(),
-        Err(crate::error::GatewayError::LeaderUnavailable {
+        Ok(()) | Err(GatewayError::NotFound(_) | GatewayError::NamespaceNotFound(_)) => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(GatewayError::LeaderUnavailable {
             shard_id,
             leader_hint,
         }) => leader_unavailable_response(
@@ -1249,7 +1242,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
-        Err(crate::error::GatewayError::ForwardToLeader {
+        Err(GatewayError::ForwardToLeader {
             shard_id,
             leader_node_id,
         }) => leader_unavailable_response(
@@ -1315,7 +1308,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
         .await
     {
         return match e {
-            crate::error::GatewayError::LeaderUnavailable {
+            GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
             } => leader_unavailable_response(
@@ -1328,7 +1321,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            crate::error::GatewayError::ForwardToLeader {
+            GatewayError::ForwardToLeader {
                 shard_id,
                 leader_node_id,
             } => leader_unavailable_response(
@@ -1342,7 +1335,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
                 &tenant_label,
             ),
             // Another tenant has the name.
-            crate::error::GatewayError::PreconditionFailed(_) => s3_error_response(
+            GatewayError::PreconditionFailed(_) => s3_error_response(
                 StatusCode::CONFLICT,
                 "BucketAlreadyExists",
                 "The requested bucket name is not available.",
@@ -1612,7 +1605,7 @@ mod tests {
     /// A name that a directory has cannot be an object's (I-V2, step A2).
     #[tokio::test]
     async fn an_object_does_not_take_a_directorys_name() {
-        let refused = crate::error::GatewayError::AlreadyExists("d".into());
+        let refused = GatewayError::AlreadyExists("d".into());
         let answer = gateway_error_fallback(refused);
         assert_eq!(answer.status(), axum::http::StatusCode::CONFLICT);
         let body = answer.into_body().collect().await.unwrap().to_bytes();
@@ -1635,7 +1628,7 @@ mod tests {
             &self,
             _: crate::ops::ReadRequest,
         ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::NotFound("no object".into()))
+            Err(GatewayError::NotFound("no object".into()))
         }
         async fn write(
             &self,
@@ -1667,9 +1660,7 @@ mod tests {
         ) -> Result<(), crate::error::GatewayError> {
             self.floors.lock().unwrap().push(namespace_id);
             if self.behind.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(crate::error::GatewayError::ServiceUnavailable(
-                    "behind".into(),
-                ));
+                return Err(GatewayError::ServiceUnavailable("behind".into()));
             }
             Ok(())
         }
@@ -1785,9 +1776,7 @@ mod tests {
                 &self,
                 _: crate::ops::ReadRequest,
             ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
-                Err(crate::error::GatewayError::Upstream(
-                    "chunk not found".into(),
-                ))
+                Err(GatewayError::Upstream("chunk not found".into()))
             }
             async fn write(
                 &self,
@@ -1801,9 +1790,7 @@ mod tests {
                 _: NamespaceId,
                 _: &str,
             ) -> Result<bool, crate::error::GatewayError> {
-                Err(crate::error::GatewayError::Upstream(
-                    "chunk not found".into(),
-                ))
+                Err(GatewayError::Upstream("chunk not found".into()))
             }
             async fn lookup_object_by_name(
                 &self,
@@ -2593,7 +2580,7 @@ mod tests {
             &self,
             _req: crate::ops::ReadRequest,
         ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::NotFound("stub".into()))
+            Err(GatewayError::NotFound("stub".into()))
         }
         async fn write(
             &self,
@@ -2602,7 +2589,7 @@ mod tests {
             // Legacy `write` collapses `ForwardToLeader` onto
             // `Upstream` — match that contract for any caller that
             // bypasses `write_with_forwarding`.
-            Err(crate::error::GatewayError::Upstream(
+            Err(GatewayError::Upstream(
                 "stub: legacy write collapses ForwardToLeader".into(),
             ))
         }
@@ -2610,7 +2597,7 @@ mod tests {
             &self,
             _req: crate::ops::WriteRequest,
         ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
             })
@@ -2753,19 +2740,19 @@ mod tests {
             &self,
             _req: crate::ops::ReadRequest,
         ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::NotFound("stub".into()))
+            Err(GatewayError::NotFound("stub".into()))
         }
         async fn write(
             &self,
             _req: crate::ops::WriteRequest,
         ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::Upstream("legacy write".into()))
+            Err(GatewayError::Upstream("legacy write".into()))
         }
         async fn write_with_forwarding(
             &self,
             _req: crate::ops::WriteRequest,
         ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
             })
@@ -2776,7 +2763,7 @@ mod tests {
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<bool, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
             })
@@ -2798,7 +2785,7 @@ mod tests {
             _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
         ) -> Result<(), crate::error::GatewayError> {
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
             })
@@ -2807,7 +2794,7 @@ mod tests {
             &self,
             _namespace_id: kiseki_common::ids::NamespaceId,
         ) -> Result<String, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
             })
@@ -2817,7 +2804,7 @@ mod tests {
             _upload_id: &str,
             _name: Option<&str>,
         ) -> Result<kiseki_common::ids::CompositionId, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::ForwardToLeader {
+            Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
             })
@@ -2839,19 +2826,19 @@ mod tests {
             &self,
             _req: crate::ops::ReadRequest,
         ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::NotFound("stub".into()))
+            Err(GatewayError::NotFound("stub".into()))
         }
         async fn write(
             &self,
             _req: crate::ops::WriteRequest,
         ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::Upstream("legacy write".into()))
+            Err(GatewayError::Upstream("legacy write".into()))
         }
         async fn write_with_forwarding(
             &self,
             _req: crate::ops::WriteRequest,
         ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
                 leader_hint: self.leader_hint,
             })
@@ -2862,7 +2849,7 @@ mod tests {
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<bool, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
                 leader_hint: self.leader_hint,
             })
@@ -2882,7 +2869,7 @@ mod tests {
             _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
         ) -> Result<(), crate::error::GatewayError> {
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
                 leader_hint: self.leader_hint,
             })
@@ -2891,7 +2878,7 @@ mod tests {
             &self,
             _namespace_id: kiseki_common::ids::NamespaceId,
         ) -> Result<String, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
                 leader_hint: self.leader_hint,
             })
@@ -2901,7 +2888,7 @@ mod tests {
             _upload_id: &str,
             _name: Option<&str>,
         ) -> Result<kiseki_common::ids::CompositionId, crate::error::GatewayError> {
-            Err(crate::error::GatewayError::LeaderUnavailable {
+            Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
                 leader_hint: self.leader_hint,
             })
@@ -3307,10 +3294,7 @@ mod tests {
             if verdict == DeltaCodecError::KeyUnavailable {
                 let refused = gw.complete_multipart(&upload, Some("mp")).await;
                 assert!(
-                    matches!(
-                        refused,
-                        Err(crate::error::GatewayError::ServiceUnavailable(_))
-                    ),
+                    matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
                     "{refused:?}"
                 );
                 keys.set(None);

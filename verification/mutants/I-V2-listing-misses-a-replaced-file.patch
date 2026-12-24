@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2929,7 +2929,7 @@
+                 Ok(object) => Some(FoundFile { file, name, object }),
+                 // Replaced since the names were listed, or removed.
+                 Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
+-                    self.find_file(namespace_id, FileRef::Name(&name), key)?
++                    None // MUTANT
+                 }
+                 Err(e) => return Err(composition_error(&e)),
+             };

@@ -27,8 +27,9 @@ pub struct MultipartUpload {
     pub parts: Vec<MultipartPart>,
     /// The object the completion creates, once one was tried. A retry with
     /// the same parts creates the same object, so a first attempt that
-    /// survived on some replica is not a second one.
-    pub object: Option<CompositionId>,
+    /// survived on some replica is not a second one. Nor may the retry have
+    /// another name: the name decides the object's shard (ADR-033 §6).
+    pub object: Option<(CompositionId, Option<String>)>,
 }
 
 /// A single part of a multipart upload.

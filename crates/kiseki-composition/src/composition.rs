@@ -726,6 +726,10 @@ pub struct Composition {
     pub chunk_locations: Vec<kiseki_common::ChunkRefLocation>,
     /// File, directory or symlink.
     pub node: Node,
+    /// The `hashed_key` of its Create (I-V2). All that the log says about it
+    /// later has the same, so it is in the same shard, after the Create, also
+    /// when the object has lost its name. Zero without a log.
+    pub hashed_key: [u8; 32],
 }
 
 impl Composition {
@@ -1466,6 +1470,7 @@ impl CompositionStore {
             chunk_plaintext_lens,
             chunk_locations: Vec::new(),
             node: Node::default(),
+            hashed_key: [0; 32],
         };
         if held {
             self.hold(comp)?;
@@ -1523,6 +1528,7 @@ impl CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: Node::default(),
+            hashed_key: [0; 32],
         };
         self.storage.put(comp)?;
         Ok(())
@@ -1693,6 +1699,7 @@ impl CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: Node::default(),
+            hashed_key: [0; 32],
         };
 
         // Per-name shard lock holds across the lookup + (optional)
@@ -1782,6 +1789,7 @@ impl CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node,
+            hashed_key: [0; 32],
         };
         Ok(self.storage.put_with_name(comp, namespace_id, name)?)
     }
@@ -1921,6 +1929,7 @@ impl CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: Node::default(),
+            hashed_key: [0; 32],
         };
         self.hold(comp)?;
         Ok(id)
@@ -2005,6 +2014,7 @@ impl CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: Node::default(),
+            hashed_key: [0; 32],
         })
     }
 
@@ -2250,6 +2260,7 @@ impl CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: Node::default(),
+            hashed_key: [0; 32],
         };
 
         // SAME per-name shard critical section as `create_with_name`:
@@ -2358,10 +2369,13 @@ impl CompositionStore {
     /// pending until the log has it (I-V2).
     ///
     /// # Errors
-    /// As `finalize_multipart`; `PendingFull` when `held` at the cap.
+    /// As `finalize_multipart`; `PendingFull` when `held` at the cap;
+    /// `MultipartNotFound` if a completion under another `name` was tried
+    /// before: there is no such upload for this one.
     pub fn finalize_upload(
         &self,
         upload_id: &str,
+        name: Option<&str>,
         held: bool,
     ) -> Result<CompositionId, CompositionError> {
         // Drop the multipart-state lock before calling self.create_with_lens
@@ -2373,6 +2387,10 @@ impl CompositionStore {
                 .get_mut(upload_id)
                 .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
 
+            let tried = upload.object.as_ref();
+            if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
+                return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+            }
             if !upload.finalize() {
                 return Err(CompositionError::MultipartNotFinalized(
                     upload_id.to_owned(),
@@ -2395,9 +2413,10 @@ impl CompositionStore {
                 .map(|p| u32::try_from(p.size).unwrap_or(u32::MAX))
                 .collect();
             let size = upload.total_size();
-            let id = *upload
-                .object
-                .get_or_insert_with(|| CompositionId(uuid::Uuid::new_v4()));
+            let (id, _) = *upload.object.get_or_insert_with(|| {
+                let id = CompositionId(uuid::Uuid::new_v4());
+                (id, name.map(str::to_owned))
+            });
             (id, chunks, lens, size, *ns_id)
         };
 
@@ -2553,6 +2572,7 @@ impl CompositionOps for CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: Node::default(),
+            hashed_key: [0; 32],
         };
         self.storage.put(comp)?;
         Ok(id)
@@ -2756,7 +2776,7 @@ impl CompositionOps for CompositionStore {
     }
 
     fn finalize_multipart(&self, upload_id: &str) -> Result<CompositionId, CompositionError> {
-        self.finalize_upload(upload_id, false)
+        self.finalize_upload(upload_id, None, false)
     }
 }
 
@@ -4354,7 +4374,6 @@ mod tests {
                 gid: 2,
                 mtime_ms: 3,
             }),
-            starts_file: true,
             content_type: Some("text/plain".into()),
         };
         let bytes = encode_node_create_payload(comp_id, ns_id, "a/link", &node).unwrap();

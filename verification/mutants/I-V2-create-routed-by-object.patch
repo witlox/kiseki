@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4574,7 +4574,7 @@
+             }
+             (Some(name), None) => {
+                 let key = self.tenant_name_key(req.tenant_id).await?;
+-                Some(key.token(req.namespace_id, name).0)
++                { let _ = key.token(req.namespace_id, name); None } // MUTANT
+             }
+             (None, None) => None,
+         };

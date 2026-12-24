@@ -1010,17 +1010,22 @@ async fn then_writes_resume_new_leader(w: &mut KisekiWorld, shard: String) {
 #[when("the leader fails and a new leader is elected")]
 async fn when_leader_fails_new_elected(w: &mut KisekiWorld) {
     let c = cluster(w);
-    let leader_id = c.leader().await.expect("should have leader");
-    c.isolate_node(leader_id).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let new_leader = c.wait_for_leader(Duration::from_secs(5)).await;
-    assert!(new_leader.is_some(), "new leader should be elected");
+    let old = c.leader().await.expect("should have leader");
+    c.isolate_node(old).await;
+    // The two others name the old one until they elect another.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while c.leader().await.is_none_or(|now| now == old) {
+        assert!(std::time::Instant::now() < deadline, "no new leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[then("all 100 committed deltas are present on the new leader")]
 async fn then_100_deltas_present(w: &mut KisekiWorld) {
     let c = cluster(w);
-    let leader_id = c.leader().await.expect("should have new leader");
+    // A second election may be on: the scenario is about what is committed.
+    let leader_id = c.wait_for_leader(Duration::from_secs(5)).await;
+    let leader_id = leader_id.expect("should have new leader");
     let deltas = c.read_from(leader_id).await;
     // We wrote 50 deltas (capped for speed). Verify they survived.
     assert!(

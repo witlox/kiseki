@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2388,7 +2388,8 @@
+                 .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
+ 
+             let tried = upload.object.as_ref();
+-            if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
++            if false && tried.is_some_and( // MUTANT
++                |(_, tried)| tried.as_deref() != name) {
+                 return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+             }
+             if !upload.finalize() {

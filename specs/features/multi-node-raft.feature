@@ -627,6 +627,18 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And that follower is killed and restarted
     Then every node's first NFSv4 answer to that handle is what was written last
 
+  # I-V2 falsifier, several shards: they have no common order. If what happened
+  # to one name is spread over them, a node that applies them in another order
+  # keeps a name that was deleted, for good.
+  @integration @multi-node @cross-node @lemma:I-V2
+  Scenario: A deleted name is gone on every node of a namespace with several shards (I-V2)
+    Given a 3-node kiseki cluster
+    And a 6-shard namespace "v2names" with leaders distributed across the cluster
+    And one follower's hydrator is paused
+    When a client replaces and deletes 24 objects, and replaces 8 that it keeps, through the other nodes
+    And the follower's hydrator is resumed
+    Then every node answers 404 for each deleted one and the last body for each kept one
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

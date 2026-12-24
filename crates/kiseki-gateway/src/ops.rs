@@ -245,6 +245,38 @@ pub struct WriteResponse {
 // was superseded — re-issuing the op can't work for multipart-complete
 // (the upload's part-state is local to the origin node).
 
+/// How often a lookup by name looks again when the object it found is gone.
+pub(crate) const FIND_TRIES: usize = 8;
+
+/// Read the object that a name leads to; `None` if it leads to none.
+///
+/// The name and the object are looked up one after the other. When a new
+/// version of the file was applied in between, the object found first is gone
+/// although the file was there all the time, so the name is asked again
+/// (clause (R)).
+pub(crate) async fn read_named<T, L, R>(
+    lookup: impl Fn() -> L,
+    read: impl Fn(CompositionId) -> R,
+) -> Result<Option<(CompositionId, T)>, GatewayError>
+where
+    L: std::future::Future<Output = Result<Option<CompositionId>, GatewayError>>,
+    R: std::future::Future<Output = Result<T, GatewayError>>,
+{
+    let mut gone = None;
+    for _ in 0..FIND_TRIES {
+        let Some(id) = lookup().await? else {
+            return Ok(None);
+        };
+        match read(id).await {
+            Err(GatewayError::NotFound(_)) if gone != Some(id) => gone = Some(id),
+            answer => return answer.map(|answer| Some((id, answer))),
+        }
+    }
+    Err(GatewayError::ServiceUnavailable(
+        "the name keeps changing".into(),
+    ))
+}
+
 /// Protocol-agnostic gateway operations.
 ///
 /// All methods take `&self` (not `&mut self`) because implementations

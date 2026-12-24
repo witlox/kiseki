@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -205,7 +205,7 @@
+@@ -206,7 +206,7 @@
                          Some(before) => self.at(store, before)?.0,
                          None => None,
                      };
 -                    if lww_accepts_bind(stored, *seq) {
 +                    let _ = stored; if true { // MUTANT
-                         let file = file.decide(*id, moved.map(|(_, file)| file), there);
-                         if let Some((object, ended)) = there {
-                             self.of.insert(object, None);
+                         let file = crate::persistent::file_taken(
+                             *file,
+                             moved.map(|(_, file)| file),

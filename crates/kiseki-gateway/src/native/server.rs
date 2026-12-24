@@ -1056,14 +1056,32 @@ impl ServerImpl {
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let comp = match req.key {
-            Some(np::get_object_request::Key::CompositionId(id)) => comp_from_proto(Some(&id))?,
+        let length = if req.range_end == 0 || req.range_end <= req.range_start {
+            u64::MAX
+        } else {
+            req.range_end - req.range_start
+        };
+        let read = |composition_id| {
+            self.ops.read(ReadRequest {
+                tenant_id: tenant,
+                namespace_id: ns,
+                composition_id,
+                offset: req.range_start,
+                length,
+                surface,
+            })
+        };
+        let (comp, resp) = match req.key {
+            Some(np::get_object_request::Key::CompositionId(id)) => {
+                let comp = comp_from_proto(Some(&id))?;
+                (comp, read(comp).await.map_err(map_gateway_error)?)
+            }
             Some(np::get_object_request::Key::Name(name)) => {
                 if name.is_empty() {
                     return Err(Status::invalid_argument("name must be non-empty"));
                 }
-                self.ops
-                    .lookup_object_by_name(tenant, ns, &name)
+                let lookup = || self.ops.lookup_object_by_name(tenant, ns, &name);
+                crate::ops::read_named(lookup, read)
                     .await
                     .map_err(map_gateway_error)?
                     .ok_or_else(|| Status::not_found(format!("name not found: {name}")))?
@@ -1074,20 +1092,6 @@ impl ServerImpl {
                 ));
             }
         };
-        let length = if req.range_end == 0 || req.range_end <= req.range_start {
-            u64::MAX
-        } else {
-            req.range_end - req.range_start
-        };
-        let read_req = ReadRequest {
-            tenant_id: tenant,
-            namespace_id: ns,
-            composition_id: comp,
-            offset: req.range_start,
-            length,
-            surface,
-        };
-        let resp = self.ops.read(read_req).await.map_err(map_gateway_error)?;
         Ok(np::GetObjectResponse {
             size: resp.data.len() as u64,
             content_type: resp.content_type.unwrap_or_default(),
@@ -1143,30 +1147,32 @@ impl ServerImpl {
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let comp = match req.key {
-            Some(np::head_object_request::Key::CompositionId(id)) => comp_from_proto(Some(&id))?,
-            Some(np::head_object_request::Key::Name(name)) => self
-                .ops
-                .lookup_object_by_name(tenant, ns, &name)
-                .await
-                .map_err(map_gateway_error)?
-                .ok_or_else(|| Status::not_found(format!("name not found: {name}")))?,
-            None => return Err(Status::invalid_argument("key required")),
-        };
         // HEAD is implemented as a 0-length GET so we get content_type
         // + size without reading the bytes.
-        let resp = self
-            .ops
-            .read(ReadRequest {
+        let read = |composition_id| {
+            self.ops.read(ReadRequest {
                 tenant_id: tenant,
                 namespace_id: ns,
-                composition_id: comp,
+                composition_id,
                 offset: 0,
                 length: 0,
                 surface: crate::ops::ReadSurface::Object,
             })
-            .await
-            .map_err(map_gateway_error)?;
+        };
+        let (comp, resp) = match req.key {
+            Some(np::head_object_request::Key::CompositionId(id)) => {
+                let comp = comp_from_proto(Some(&id))?;
+                (comp, read(comp).await.map_err(map_gateway_error)?)
+            }
+            Some(np::head_object_request::Key::Name(name)) => {
+                let lookup = || self.ops.lookup_object_by_name(tenant, ns, &name);
+                crate::ops::read_named(lookup, read)
+                    .await
+                    .map_err(map_gateway_error)?
+                    .ok_or_else(|| Status::not_found(format!("name not found: {name}")))?
+            }
+            None => return Err(Status::invalid_argument("key required")),
+        };
         Ok(np::HeadObjectResponse {
             size: resp.data.len() as u64,
             content_type: resp.content_type.unwrap_or_default(),

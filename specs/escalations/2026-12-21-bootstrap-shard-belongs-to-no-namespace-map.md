@@ -25,6 +25,22 @@ Which namespace owns the bootstrap shard and its split children?
 - **Option 2:** amend I-L15 to admit a replicated, map-less registry for
   the bootstrap lineage (the architect default being built).
 
+## A consequence found later (2026-12-24, adversary review for I-V2)
+
+The bootstrap *namespace* (`default`) is stored in the bootstrap shard and has
+no map either. An S3 `PUT /default` made one, with a new shard, after files
+were already in shard 1. From then on a file's later entries went to another
+shard than its Create, and nodes could differ about it. **Architect default:**
+the control plane refuses a map for `default` (it answers that the namespace
+exists), so what is in it stays in shard 1. Option 1 above would have to seed
+the map before anything is stored, with shard 1 in it.
+
+A split of shard 1, which `SplitShard` allows while the shard is empty, leaves
+the upper half of `default`'s names without a shard that takes them: shard 1
+refuses them (`KeyOutOfRange`) and nothing routes to the child. **Architect
+default:** stays so until I-L17 (#338) is built. Routing `default` to the child
+before the cut-over is atomic would put one name in two shards (I-V2).
+
 ## Consequence until settled
 
 The architect default keeps bootstrap-lineage splits working. They live

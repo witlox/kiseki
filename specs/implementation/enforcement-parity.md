@@ -17406,7 +17406,7 @@ whose answer was lost.
 1. High, a regression of this step: a flush no longer met the leader's barrier, so an S3 PUT acknowledged just before it, and logged after it, took
    the name from it. `lock_file` meets the floor now (`I-V2-write-behind-the-log`). A WRITE into a buffer that is there does not pay for it.
 2. High, with several shards: a flush went to the shard of the new id, and replicas could judge it before they had the old object, for good.
-   Refused with `NOTSUPP`, as every NFS name is there (`I-V2-flush-across-shards`).
+   Refused with `NOTSUPP`, as every NFS name is there (`I-V2-flush-across-shards`). Since F1 below it goes to the file's shard.
 3. High, older: after a log rotation on another node, a LOOKUP of the old name here moved the open handle to the new file, and its writes went
    there. The handle now follows its object to the name that has in the log (`I-V2-rotated-log-overwritten`).
 4. High, new with the wait: a flush without an answer was stored again by the client's retry, over what others had made of it since. The buffer
@@ -17514,7 +17514,7 @@ in the log. All seven are about a client that had no answer and asks again.
 2. Medium, fixed: a node that did not judge the change (it installed a shard base) or forgot the outcome (8192 changes later) answered "gone" for a rename that
    was made. It asks the file now: the new name, or no file, means done; else "ask again" (`I-V2-forgotten-rename-is-gone`, `-forgotten-removal-is-gone`).
 3. Low–medium, a regression, fixed: REMOVE of a named S3 object was refused in a namespace with several shards. It goes by the object there
-   (`I-V2-removal-refused-across-shards`).
+   (mutant dropped with the rule: since the routing by name a REMOVE is the same everywhere).
 4. Low, owed under I-C2 with the other leaks: a REMOVE whose wait ran out never gives up its chunk references, and its repetition does not either.
 5. Low, fixed: changes without an answer were remembered for good, so hours later another client got a false "done". A minute now, and the oldest goes first
    when there are 4096 (`I-V2-repetition-never-ends`).
@@ -17572,5 +17572,62 @@ bridge, `hview` and `hread`, are false in the code. What I checked again in the 
 | F8 | Low, older. `base_installed` clears the read cache without the id locks; a concurrent read can put a replaced row back | Owed |
 | F9 | Low, older. A shredded tenant's entries are passed from different points on | Stated in the bridge; I-K5 |
 
+**F1, F2 and F3 built (2026-12-24, branch `parity/i-v2-route-by-name`).** ADR-033 §6 already asked for a hash of `(namespace_id, key)`; the code hashed the
+object's id. So this is the code going back to the ADR, with the keyed token in place of a plain SHA-256 because of I-L7 (ADR-033 §6 amended, ADR-040 rev 11,
+`theorem.md` D12 (d)).
+
+- *F1.* Every delta about a name goes to the shard of its token. **Architect default, added while building:** a row keeps the `hashed_key` of its Create, and
+  every later delta about that object uses it. Without that, an object that lost its name to a newer one would be deleted in another shard than it was created in.
+- A file keeps its identity in a sharded namespace; MKDIR, SYMLINK, CREATE and flushes work there. A rename is `XDEV` only if the two names are in different
+  shards. **Owed by #223:** a renamed file stays in the shard of its old name, under its old key; a split must keep its entries together. `SplitShard` refuses
+  a shard with entries until then (default A2 (a)).
+- *F2.* A migration is logged with the object's key, for its tenant, in the shard that the shard map gives (`MigrationLog::emit`). One whose object is gone is
+  not logged.
+- *F3.* `read_named` asks for the name again when the object it found is gone; S3 GET and HEAD and the native reads by name use it. A listing asks again for that name.
+  A failed store read is no longer a missing entry in a listing.
+- Seen, owed: S3 `DELETE` by key looks the name up and deletes the object it found. A flush between the two leaves the file there with its new content, though both
+  were acknowledged. **Default:** delete the *file* the name leads to, as the NFS REMOVE does.
+- Seen, owed: `run_one_pass` starts a new `SlabBuilder` each time, so the age limit of ADR-048 never flushes a slab; small pools migrate nothing.
+
 Also owed: S3 `CreateMultipartUpload`'s Content-Type is dropped, and HEAD does not return a Content-Type; `bind_object_name` writes the store directly
 and has no production caller; `note_outcomes` runs before the commit.
+
+*Adversary review of `b810d0be..e990c23e` (2026-12-24, by reading): F1–F3 are fixed, I-V2 stays WIRED.* What it found, and what was done:
+
+- **A, High, older. Fixed.** A node that knew a namespace but not its shard map wrote to shard 1. One name was then in two shards, and an acknowledged delete could
+  be undone. *Architect default:* such a node refuses the write (503); without a control plane a namespace still has its one shard. The control plane's apply now
+  fills the map before it registers the namespace (mutants `I-V2-no-map-goes-home`, `I-V2-namespace-before-its-map`).
+- **B, High, older. Fixed.** An S3 `PUT /default` gave the bootstrap namespace a map with a new shard after it had files in shard 1. *Architect default:* the
+  control plane refuses a map for it, and a first touch of it does nothing (mutants `I-V2-bootstrap-gets-a-map`, `I-V2-bootstrap-is-provisioned`,
+  `I-V2-bootstrap-needs-a-map`). See the escalation of 2026-12-21 on the bootstrap shard.
+- **C, Low to medium, from this branch. Fixed.** A completion that is tried again under another key made the same object in another shard. It is refused (mutants
+  `I-V2-completion-changes-its-name`, `I-V2-completion-routed-by-object`). The key of `CreateMultipartUpload` itself is still not compared: owed, with the
+  client's list of parts.
+- **D, Low.** `compact_shard` keeps one delta per key, wrong for names. Nothing calls it in production; its doc says so now.
+- **E, Low. Fixed.** D12 (d) also covers names that are no longer bound but still in the log.
+- **F, Low, older, owed.** A migration is not forwarded to the shard's leader, and `emit` takes a failed store read for a missing object. The chunk stays readable
+  where it was; the slab is written for nothing.
+- **G, Low, older, owed.** An RMDIR can pass a create in the directory that is logged just after its check, and leaves a file without a directory. All nodes agree on it.
+- **H, found while fixing A.** A decoupled PUT was acknowledged without a look at the shard's key range, so a writer with a map from before a split got an entry into the
+  wrong shard. `put_intent_and_fan` checks the range now (mutant `I-V2-intent-outside-the-range`). **Owed, #338:** an intent that was acknowledged just before the
+  range narrowed is still incorporated in the source; it belongs to I-L17's cut-over. `SplitShard` refuses a shard with entries until #223, so it takes a write
+  that is in flight during the split of an empty shard.
+
+The scenario "A deleted name is gone on every node of a namespace with several shards" shows F1 on three nodes. Nothing tests that the runtime gives the slab compactor the
+gateway's `shard_of`; the function itself is tested.
+
+*Second review, of `51923c30` (2026-12-24, by reading): no premise of the bridge is false in the code, and no reachable execution breaks the lemma.* It withheld ENFORCED for
+stale evidence only: three cited mutants did not apply any more. They are made again and killed, and **I-V2 is ENFORCED: 17 / 19 / 9.** Its other findings:
+
+- **A split of the empty shard 1 leaves half of `default` unwritable** (medium, older). Recorded in the escalation of 2026-12-21; waits for I-L17 (#338).
+- **A namespace id in another spelling** (capitals, braces) made a namespace that no gateway could route to, or a second one beside the first. **Fixed:** the admin API keeps the
+  usual form (mutant `I-V2-two-spellings`, killed by the scenario above, which now creates its namespace in capitals).
+- **The slab compactor started before the gateway had its shard maps** (low, older). **Fixed:** the maps are attached first.
+- **The scenario did not notice a gateway without shard maps.** **Fixed:** it counts the shards that were used (mutant `I-V2-map-not-wired`).
+- **The control plane does not survive a restart once its log was purged** (high, older). See
+  `specs/escalations/2026-12-24-control-plane-does-not-restart-after-a-purge.md`. **Next item.**
+- A control-plane snapshot install creates no shard Raft groups on a running node (medium, older, known in the code): it has the map and not the shards, and its writes there are
+  refused. Owed, with the item above.
+- Owed, gate: `lemma-obligations.py` checks that `<ID>.patch` applies, not the other mutants a row cites.
+- The gate refused the flip first: its search for the kernel's predicate in a bridge did not know `inductive`, where this bridge has it (`Applied`). It does now, and still
+  fails when the predicate is taken out.

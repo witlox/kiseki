@@ -13,7 +13,8 @@ use crate::naming::NameToken;
 
 /// Current on-disk schema version. Bumped on incompatible changes.
 /// 2 = `content_type` is sealed (I-L7). 3 = the row says what it is (`node`).
-pub const COMPOSITION_RECORD_SCHEMA_VERSION: u8 = 3;
+/// 4 = the row has the `hashed_key` of its Create.
+pub const COMPOSITION_RECORD_SCHEMA_VERSION: u8 = 4;
 
 // -- Composition record (`comps` partition) ---------------------------
 

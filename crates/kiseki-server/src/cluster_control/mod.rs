@@ -68,7 +68,7 @@ pub use metrics::ClusterControlMetrics;
 // `#[allow]` because the apply-hook + non-blocking-create_shard
 // piece is still pending.
 #[allow(unused_imports)]
-pub use state_machine::{ControlStateMachine, NamespaceShardMapSnapshot};
+pub use state_machine::{bootstrap_namespace, ControlStateMachine, NamespaceShardMapSnapshot};
 #[allow(unused_imports)]
 pub use store::{
     ApplyHook, NamespaceRegistrar, NoopApplyHook, OpenRaftControlStore, ShardStoreApplyHook,

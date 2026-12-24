@@ -13,7 +13,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, SequenceNumb
 use kiseki_common::time::HybridLogicalClock;
 use kiseki_composition::composition::Composition;
 use kiseki_composition::persistent::{
-    CompositionStorage, FileRule, FjallStorage, HydrationBatch, MemoryStorage, NameOp,
+    CompositionStorage, FjallStorage, HydrationBatch, MemoryStorage, NameOp,
 };
 use kiseki_log::intent::PerspectiveSeq;
 use proptest::prelude::*;
@@ -56,6 +56,7 @@ fn row(id: CompositionId) -> Composition {
         chunk_plaintext_lens: Vec::new(),
         chunk_locations: Vec::new(),
         node: kiseki_composition::node::Node::default(),
+        hashed_key: [0; 32],
     }
 }
 
@@ -63,7 +64,7 @@ fn row(id: CompositionId) -> Composition {
 #[derive(Clone, Debug)]
 enum Change {
     /// A new object takes a name.
-    Create(u8, Option<u8>, bool),
+    Create(u8, Option<u8>),
     /// An object that was made before takes a name: a rename, or a Create
     /// that is applied once more.
     Bind(prop::sample::Index, u8, Option<u8>),
@@ -82,8 +83,7 @@ fn change() -> impl Strategy<Value = Change> {
     use prop::option::weighted;
     let any_index = any::<prop::sample::Index>;
     prop_oneof![
-        6 => (0..NAMES, weighted(0.3, 0..5u8), prop::bool::weighted(0.2))
-            .prop_map(|(n, s, own)| Change::Create(n, s, own)),
+        6 => (0..NAMES, weighted(0.3, 0..5u8)).prop_map(|(n, s)| Change::Create(n, s)),
         6 => (any_index(), 0..NAMES, weighted(0.1, 0..5u8))
             .prop_map(|(i, n, s)| Change::Bind(i, n, s)),
         2 => any_index().prop_map(Change::Unbind),
@@ -100,7 +100,7 @@ fn change() -> impl Strategy<Value = Change> {
 struct Table(HashMap<u8, (CompositionId, CompositionId, Option<u8>)>);
 
 impl Table {
-    fn bind(&mut self, id: CompositionId, name: u8, rule: FileRule, seq: Option<u8>) {
+    fn bind(&mut self, id: CompositionId, name: u8, own: CompositionId, seq: Option<u8>) {
         let there = self.0.get(&name).copied();
         if seq.is_some() && there.is_some_and(|(_, _, stored)| stored > seq) {
             return;
@@ -109,11 +109,7 @@ impl Table {
         let file = match (before, there) {
             // It goes with its object.
             (Some(before), _) => self.0.remove(&before).unwrap().1,
-            (None, there) => match rule {
-                // It goes to the object that takes its name.
-                FileRule::GoesOn(own) => there.map_or(own, |(_, file, _)| file),
-                FileRule::Starts(own) => own,
-            },
+            (None, there) => there.map_or(own, |(_, file, _)| file),
         };
         self.0.insert(name, (id, file, seq));
     }
@@ -164,12 +160,8 @@ fn run(changes: &[Change], fresh: impl Fn() -> Box<dyn CompositionStorage>) {
             seq: seq(s),
         };
         match change {
-            Change::Create(n, s, own) => {
-                let file = if *own {
-                    FileRule::Starts(id(made))
-                } else {
-                    FileRule::GoesOn(id(made))
-                };
+            Change::Create(n, s) => {
+                let file = id(made);
                 next.puts.push(row(id(made)));
                 next.name_ops.push(bind(id(made), *n, file, *s));
                 table.bind(id(made), *n, file, *s);
@@ -180,7 +172,7 @@ fn run(changes: &[Change], fresh: impl Fn() -> Box<dyn CompositionStorage>) {
                 let old = id(i.index(made));
                 if !gone.contains(&old) {
                     // As the log names it: by the position of the change.
-                    let file = FileRule::GoesOn(id(MADE_UP + at));
+                    let file = id(MADE_UP + at);
                     next.name_ops.push(bind(old, *n, file, *s));
                     table.bind(old, *n, file, *s);
                 }
@@ -203,7 +195,7 @@ fn run(changes: &[Change], fresh: impl Fn() -> Box<dyn CompositionStorage>) {
                 store
                     .put_with_name(row(id(made)), NS, sealed(NS, &name(*n)))
                     .unwrap();
-                table.bind(id(made), *n, FileRule::GoesOn(id(made)), None);
+                table.bind(id(made), *n, id(made), None);
                 next.owned.push(id(made));
                 made += 1;
             }

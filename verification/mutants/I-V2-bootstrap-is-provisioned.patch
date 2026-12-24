@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/first_touch.rs b/crates/kiseki-server/src/first_touch.rs
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -170,7 +170,7 @@
+         tenant_id: OrgId,
+     ) -> Result<(), GatewayError> {
+         // It is there from the start and never gets a map.
+-        if namespace_id == bootstrap_namespace() {
++        if false && namespace_id == bootstrap_namespace() { // MUTANT
+             return Ok(());
+         }
+         let nodes = self.active_nodes.clone();

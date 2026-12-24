@@ -1713,6 +1713,86 @@ async fn then_typed_everywhere(w: &mut KisekiWorld) {
     }
 }
 
+/// Every name has a different history: stored, replaced through another node,
+/// then deleted through a third; or replaced and kept.
+#[when(
+    regex = r"^a client replaces and deletes (\d+) objects, and replaces (\d+) that it keeps, through the other nodes$"
+)]
+async fn when_replaced_and_deleted(w: &mut KisekiWorld, gone: usize, kept: usize) {
+    let paused = paused_follower(w);
+    let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
+    let guard = cluster(w);
+    let others: Vec<_> = guard.nodes().filter(|n| n.node_id != paused).collect();
+    for i in 0..gone + kept {
+        let deleted = i < gone;
+        let name = if deleted { "gone" } else { "kept" };
+        for (n, body) in others.iter().zip(["first", "second"]) {
+            let put = n.http.put(format!("{}/{bucket}/{name}-{i}", n.s3_base));
+            let put = put.body(body).send().await.expect("PUT");
+            assert!(
+                put.status().is_success(),
+                "PUT {name}-{i}: {}",
+                put.status()
+            );
+        }
+        if deleted {
+            let n = others[i % others.len()];
+            let url = format!("{}/{bucket}/{name}-{i}", n.s3_base);
+            let answer = n.http.delete(url).send().await.expect("DELETE");
+            assert!(answer.status().is_success(), "DELETE: {}", answer.status());
+        }
+    }
+    // Without a shard map all of it would be in shard 1, and in order.
+    let mut used = 0;
+    for sid in w.cluster.name_index_state["fwd_shard_ids"].split(',') {
+        let mut tip = 0;
+        for id in 1..=3 {
+            let status = shard_status(w, id, sid).await;
+            tip = tip.max(status_seq(&status, id, "last_committed_seq"));
+        }
+        used += usize::from(tip > 0);
+    }
+    assert!(used > 1, "the objects are in {used} of the shards");
+    let counts = format!("{gone},{kept}");
+    let s = &mut w.cluster.name_index_state;
+    s.insert("v2_histories".to_owned(), counts);
+}
+
+/// The node that was behind applies several shards at once, in an order of its
+/// own. Its answer has to become the others', and stay so.
+#[then("every node answers 404 for each deleted one and the last body for each kept one")]
+async fn then_histories_agree(w: &mut KisekiWorld) {
+    let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
+    let counts = w.cluster.name_index_state["v2_histories"].clone();
+    let (gone, kept) = counts.split_once(',').unwrap();
+    let (gone, kept): (usize, usize) = (gone.parse().unwrap(), kept.parse().unwrap());
+    let guard = cluster(w);
+    for n in guard.nodes() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let mut wrong = Vec::new();
+            for i in 0..gone + kept {
+                let name = if i < gone { "gone" } else { "kept" };
+                let get = n.http.get(format!("{}/{bucket}/{name}-{i}", n.s3_base));
+                let got = match get.send().await {
+                    Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
+                    Ok(r) => r.status().as_u16().to_string(),
+                    Err(e) => e.to_string(),
+                };
+                if got != if i < gone { "404" } else { "second" } {
+                    wrong.push(format!("{name}-{i}: {got}"));
+                }
+            }
+            if wrong.is_empty() {
+                break;
+            }
+            let late = std::time::Instant::now() > deadline;
+            assert!(!late, "I-V2: node-{} answers {wrong:?}", n.node_id);
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+}
+
 #[when("a client writes a file over NFSv4 on a follower and keeps its handle")]
 async fn when_nfs_file_is_kept(w: &mut KisekiWorld) {
     let node = i_v3_reader(w, "a follower").await;

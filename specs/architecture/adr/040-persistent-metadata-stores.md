@@ -19,6 +19,10 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 11** (2026-12-24, I-V2, architect default): §D1.1. A row keeps the
+  `hashed_key` of its object's Create, by which later deltas about the
+  object are routed (ADR-033 §6). Record version 4 and store layout 6; an
+  older store is refused at open, as in rev 8.
 - **rev 10** (2026-12-24, I-V2, architect default): §D1.1, §D5.1 and the
   I-CP6 restatement. An object's Content-Type is part of its Create delta;
   before, it was set in the row of the node that took the write, after the
@@ -298,6 +302,9 @@ them in clear either.
   from an unknown name.
 - **Content type.** It travels in the Create delta (rev 10). In the row it is
   sealed under a key of its composition.
+- **Routing.** The token is also the `hashed_key` of every delta about the
+  name, so it is in the header, in clear, and says there what the index
+  says here: that a name is used again, never which one (ADR-033 §6).
 - **Listing.** Tokens have no useful order, so a listing opens every name
   of the namespace and filters by prefix after that.
 - **Hydration.** A delta that carries a name or needs one is applied only

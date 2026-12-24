@@ -58,19 +58,20 @@ pub async fn emit_delta<L: LogOps + ?Sized>(
 /// placement nodes. The hydrator-side apply mutates
 /// `Composition.chunk_locations` and triggers hot-tier eviction on
 /// the migrated chunks (I-SE1 + I-SE4).
+///
+/// `hashed_key` is the object's (`Composition::hashed_key`) and `shard_id` the
+/// shard it is in: only there does this follow the object's Create (I-V2).
+#[allow(clippy::too_many_arguments)]
 pub async fn emit_migrate_chunk_locations<L: LogOps + ?Sized>(
     log: &L,
     shard_id: ShardId,
     tenant_id: OrgId,
     composition_id: kiseki_common::ids::CompositionId,
+    hashed_key: [u8; 32],
     pool_name: &str,
     slab_id: kiseki_common::SlabId,
     entries: &[(u32, u64, u32)],
 ) -> Result<SequenceNumber, LogError> {
-    // Key the delta by the composition id so per-shard compaction
-    // groups migrations against the same object together.
-    let mut hashed_key = [0u8; 32];
-    hashed_key[..16].copy_from_slice(composition_id.0.as_bytes());
     let payload = crate::composition::encode_migrate_chunk_locations_payload(
         composition_id,
         pool_name,

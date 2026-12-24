@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/ops.rs b/crates/kiseki-gateway/src/ops.rs
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -268,7 +268,7 @@
+             return Ok(None);
+         };
+         match read(id).await {
+-            Err(GatewayError::NotFound(_)) if gone != Some(id) => gone = Some(id),
++            Err(GatewayError::NotFound(_)) if false && gone != Some(id) => gone = Some(id), // MUTANT
+             answer => return answer.map(|answer| Some((id, answer))),
+         }
+     }

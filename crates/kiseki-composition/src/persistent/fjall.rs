@@ -51,7 +51,7 @@ use kiseki_log::intent::PerspectiveSeq;
 
 use super::error::PersistentStoreError;
 use super::storage::{
-    lww_accepts_bind, own_file, CompositionStorage, FileNow, FileRule, HydrationBatch, NameOp,
+    file_taken, lww_accepts_bind, own_file, CompositionStorage, FileNow, HydrationBatch, NameOp,
     ShardBase,
 };
 use crate::composition::Composition;
@@ -84,9 +84,10 @@ const KS_OWNER_REV: &str = "owner_rev";
 /// Store layout this binary writes and requires. 2 = per-shard row
 /// attribution (ADR-040 §D6.2); 3 = names and attributes sealed (I-L7);
 /// 4 = a row says whether it is a file, a directory or a symlink (I-V2);
-/// 5 = a name row says which file has the name (I-V2).
+/// 5 = a name row says which file has the name (I-V2); 6 = a row keeps the
+/// `hashed_key` of its Create (I-V2).
 /// A store without the stamp is layout 1.
-pub const STORE_LAYOUT: u8 = 5;
+pub const STORE_LAYOUT: u8 = 6;
 
 fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);
@@ -357,7 +358,7 @@ impl StagedNames<'_> {
         ns: NamespaceId,
         name: SealedName,
         id: CompositionId,
-        file: FileRule,
+        file: CompositionId,
         seq: Option<PerspectiveSeq>,
     ) -> Result<bool, PersistentStoreError> {
         let key = name_key(ns, &name.token);
@@ -374,8 +375,8 @@ impl StagedNames<'_> {
             Some(old) => self.row(old)?,
             None => None,
         };
-        let held = there.as_ref().map(|row| (row.id, row.file));
-        let file = file.decide(id, moved_row.map(|row| row.file), held);
+        let held = there.as_ref().map(|row| row.file);
+        let file = file_taken(file, moved_row.map(|row| row.file), held);
         if let Some(old) = moved {
             self.rows.remove(wb, old.clone());
             self.seqs.remove(wb, old);
@@ -790,7 +791,7 @@ impl CompositionStorage for FjallStorage {
         // async write with `Some(seq)` wins LWW).
         let mut batch = self.db.batch();
         let elsewhere = self.files.contains_key(id.0.as_bytes())?;
-        let file = FileRule::GoesOn(own_file(id, elsewhere));
+        let file = own_file(id, elsewhere);
         self.staged_names()
             .bind(&mut batch, ns, name, id, file, None)?;
         batch.commit()?;
@@ -1133,7 +1134,7 @@ impl CompositionStorage for FjallStorage {
         // Sync surface (gateway create_with_name): clears the
         // perspective-seq stamp (ADR-047 MF-9). Async producers
         // call name_insert_with_seq instead.
-        let file = FileRule::GoesOn(comp.id);
+        let file = comp.id;
         names.bind(&mut batch, ns, name, comp.id, file, None)?;
         batch.commit()?;
         self.persist_after_write()
@@ -1171,7 +1172,7 @@ mod tests {
         names
             .into_iter()
             .map(|(ns, name, id, seq)| NameOp::Bind {
-                file: FileRule::GoesOn(id),
+                file: id,
                 ns,
                 name: sealed(ns, &name),
                 id,
@@ -1233,7 +1234,7 @@ mod tests {
                     ["a", "b"][k / 2 % 2],
                 ),
                 id,
-                file: FileRule::GoesOn(id),
+                file: id,
                 seq: [None, Some(seq(5)), Some(seq(10))][k / 4],
             }
         };
@@ -1420,6 +1421,7 @@ mod tests {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: crate::node::Node::default(),
+            hashed_key: [0; 32],
         };
 
         println!();
@@ -1930,6 +1932,7 @@ mod tests {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
             node: crate::node::Node::default(),
+            hashed_key: [0; 32],
         }
     }
 

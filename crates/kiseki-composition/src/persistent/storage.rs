@@ -413,34 +413,16 @@ pub struct ShardBase {
     pub name_checks: Vec<(NamespaceId, [u8; 32])>,
 }
 
-/// Which file an object belongs to when it takes a name (I-V2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileRule {
-    /// The one that has the name. If none has, it starts this one.
-    GoesOn(CompositionId),
-    /// It starts this one, and the one that has the name ends.
-    Starts(CompositionId),
-}
-
-impl FileRule {
-    /// The file of `id` once it has the name. `moved` is the file it brings
-    /// along from another name, and `there` the object and file that have the
-    /// name now. Every backend and the hydrator ask here, or replicas diverge.
-    pub(crate) fn decide(
-        self,
-        id: CompositionId,
-        moved: Option<CompositionId>,
-        there: Option<(CompositionId, CompositionId)>,
-    ) -> CompositionId {
-        match (moved, there) {
-            (Some(file), _) => file,
-            (None, Some((object, file))) if object == id => file,
-            (None, there) => match self {
-                Self::GoesOn(own) => there.map_or(own, |(_, file)| file),
-                Self::Starts(own) => own,
-            },
-        }
-    }
+/// The file of an object once it takes a name (I-V2). `own` is the one it
+/// starts if it goes on with none, `moved` the one it brings along from another
+/// name, and `there` the one that has the name now. Every backend and the
+/// hydrator ask here, or replicas diverge.
+pub(crate) fn file_taken(
+    own: CompositionId,
+    moved: Option<CompositionId>,
+    there: Option<CompositionId>,
+) -> CompositionId {
+    moved.or(there).unwrap_or(own)
 }
 
 /// What [`CompositionStorage::file_lookup`] finds.
@@ -473,8 +455,8 @@ pub enum NameOp {
         name: SealedName,
         /// The composition it resolves to.
         id: CompositionId,
-        /// Which file an object without a name becomes a version of.
-        file: FileRule,
+        /// The file it starts, if it goes on with none.
+        file: CompositionId,
         /// Ingress sequence, if the write was asynchronous.
         seq: Option<PerspectiveSeq>,
     },
@@ -594,17 +576,17 @@ impl NameMaps {
         ns: NamespaceId,
         name: SealedName,
         id: CompositionId,
-        file: FileRule,
+        file: CompositionId,
         seq: Option<PerspectiveSeq>,
     ) -> bool {
         let key = (ns, name.token);
         if !lww_accepts_bind(self.seqs.get(&key).copied(), seq) {
             return false;
         }
-        let there = self.rows.get(&key).map(|row| (row.id, row.file));
+        let there = self.rows.get(&key).map(|row| row.file);
         let moved = self.of.get(&id).filter(|old| **old != key).copied();
         let moved_row = moved.and_then(|old| self.rows.remove(&old));
-        let file = file.decide(id, moved_row.map(|row| row.file), there);
+        let file = file_taken(file, moved_row.map(|row| row.file), there);
         if let Some(old) = moved {
             self.seqs.remove(&old);
         }
@@ -840,7 +822,7 @@ impl CompositionStorage for MemoryStorage {
         // `Some(seq)` wins LWW; `None` is treated as `-∞` against
         // any incoming async seq).
         let mut names = self.names.lock();
-        let file = FileRule::GoesOn(own_file(id, names.files.contains_key(&id)));
+        let file = own_file(id, names.files.contains_key(&id));
         names.bind(ns, name, id, file, None);
         Ok(())
     }
@@ -1227,7 +1209,7 @@ mod lww_guard_tests {
             removes: Vec::new(),
             owned: Vec::new(),
             name_ops: vec![NameOp::Bind {
-                file: FileRule::GoesOn(id(2)),
+                file: id(2),
                 ns,
                 name: sealed(ns, "k"),
                 id: id(2),

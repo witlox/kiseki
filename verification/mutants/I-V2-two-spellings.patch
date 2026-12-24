@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -466,7 +466,7 @@
+     // The control plane keeps it as a string, and every gateway asks for it
+     // in this form. In another it would have no shard map for them.
+     let namespace_id = uuid::Uuid::parse_str(namespace_id)
+-        .map_or_else(|_| namespace_id.to_owned(), |id| id.to_string());
++        .map_or_else(|_| namespace_id.to_owned(), |_| namespace_id.to_owned()); // MUTANT
+     if namespace_id.is_empty() {
+         return (
+             StatusCode::BAD_REQUEST,

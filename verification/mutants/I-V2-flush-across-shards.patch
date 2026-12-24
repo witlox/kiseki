@@ -1,12 +1,16 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4481,7 +4481,7 @@
- 
-         // As in `create_node`: the log judges it, and names have no order
-         // across shards (I-L8). Replicas would decide differently.
--        if req.continues.is_some() && self.shards_of(req.tenant_id, req.namespace_id) > 1 {
-+        if false { // MUTANT
-             return Err(one_shard_only());
-         }
-         // POSIX/NFS read-only namespace gate (POSIX.1-2024 EROFS,
+@@ -4579,11 +4579,7 @@
+                     .compositions
+                     .with_storage_locked(|s| s.file_lookup(file))
+                     .map_err(|e| composition_error(&e.into()))?;
+-                Some(
+-                    now.ok_or_else(|| composition_missing(file))?
+-                        .object
+-                        .hashed_key,
+-                )
++                { now.ok_or_else(|| composition_missing(file))?; None } // MUTANT
+             }
+             (Some(name), None) => {
+                 let key = self.tenant_name_key(req.tenant_id).await?;

@@ -61,10 +61,6 @@ pub struct NodeCreate {
     pub verifier: Option<[u8; 8]>,
     /// Attributes a client set.
     pub posix: Option<PosixAttrs>,
-    /// It starts a file of its own, also where its name is taken. Said where
-    /// the namespace has several shards: they have no common order, so nodes
-    /// would disagree about whose file it goes on with.
-    pub starts_file: bool,
     /// The Content-Type of an S3 object.
     pub content_type: Option<String>,
 }
