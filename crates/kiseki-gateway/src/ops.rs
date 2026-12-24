@@ -498,14 +498,22 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
-    /// [`Self::delete`] of whatever `id` is.
+    /// Remove the directory or symlink `id`, if it still has `name`.
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] if it does not: the caller looks
+    /// again.
     async fn delete_node(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
         id: CompositionId,
+        name: &str,
     ) -> Result<(), GatewayError> {
-        self.delete(tenant_id, namespace_id, id).await
+        let _ = (tenant_id, namespace_id, id, name);
+        Err(GatewayError::OperationNotSupported(
+            "this gateway has no directories".into(),
+        ))
     }
 
     /// Start a multipart upload. Returns upload ID.
@@ -826,8 +834,11 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
         tenant_id: OrgId,
         namespace_id: NamespaceId,
         id: CompositionId,
+        name: &str,
     ) -> Result<(), GatewayError> {
-        (**self).delete_node(tenant_id, namespace_id, id).await
+        (**self)
+            .delete_node(tenant_id, namespace_id, id, name)
+            .await
     }
 }
 

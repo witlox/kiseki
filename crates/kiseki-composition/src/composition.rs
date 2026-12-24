@@ -604,6 +604,17 @@ pub fn encode_composition_rename_payload(
     encode_composition_create_payload(comp_id, namespace_id, 0, Some(new_name), &[], None)
 }
 
+/// Encode the payload of a Delete that holds only while `name` leads to
+/// `comp_id`. Shaped as a rename's; one without a condition is the id alone.
+#[must_use]
+pub fn encode_named_delete_payload(
+    comp_id: CompositionId,
+    namespace_id: NamespaceId,
+    name: &str,
+) -> Vec<u8> {
+    encode_composition_create_payload(comp_id, namespace_id, 0, Some(name), &[], None)
+}
+
 /// Encode a composition-update delta payload.
 #[must_use]
 pub fn encode_composition_update_payload(comp_id: CompositionId, bytes_written: u64) -> Vec<u8> {
@@ -1712,9 +1723,19 @@ impl CompositionStore {
         Ok(id)
     }
 
+    /// Whether this node knows of a directory in `ns`, now or earlier.
+    ///
+    /// # Errors
+    /// The store cannot say.
+    pub fn may_have_directories(&self, ns: NamespaceId) -> Result<bool, CompositionError> {
+        Ok(self.storage.may_have_directories(ns)?)
+    }
+
     /// Refuse to give an object the name of a directory: the names below it
-    /// would lead nowhere over NFS. A directory another node makes at the same
-    /// moment is not seen, and the later one has the name.
+    /// would lead nowhere over NFS. The caller has met the shard leader's
+    /// barrier. A directory another node makes between that and the object's
+    /// place in the log is not seen, nor is the namespace's first one while
+    /// this node has not applied it: the later one then has the name.
     fn refuse_directory(&self, ns: NamespaceId, name: &NameToken) -> Result<(), CompositionError> {
         if !self.storage.may_have_directories(ns)? {
             return Ok(());

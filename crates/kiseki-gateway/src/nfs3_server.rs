@@ -143,6 +143,7 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::NotADirectory => status::NFS3ERR_NOTDIR,
         E::DirectoryNotEmpty => status::NFS3ERR_NOTEMPTY,
         E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
+        E::OperationNotSupported(_) => status::NFS3ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
 }
@@ -191,6 +192,8 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::InsufficientStorage(_) => status::NFS3ERR_NOSPC,
         E::ReadOnlyNamespace => status::NFS3ERR_ROFS,
         E::NotADirectory => status::NFS3ERR_NOTDIR,
+        E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
+        E::OperationNotSupported(_) => status::NFS3ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
 }

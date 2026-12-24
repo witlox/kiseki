@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -129,7 +129,7 @@
-                 s.name_seq_lookup(ns, token)?,
-             ))
-         })?;
--        for op in &self.name_ops {
-+        for op in self.name_ops.iter().take(0) { // MUTANT
-             match op {
-                 NameOp::Bind {
-                     ns: n,
+@@ -227,7 +227,7 @@
+         ns: NamespaceId,
+         token: &NameToken,
+     ) -> Result<Option<CompositionId>, PersistentStoreError> {
+-        self.names.catch_up(store, &self.name_ops)?;
++        // MUTANT
+         Ok(self.names.at(store, (ns, *token))?.0)
+     }
+ 

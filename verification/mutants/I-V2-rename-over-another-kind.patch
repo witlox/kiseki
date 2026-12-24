@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1284,7 +1284,7 @@
+     if let Some(gone) = replaced {
+         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
+         // The gateway looked before, but one may have been made since.
+-        if gone.node.is_directory() != moved.node.is_directory() {
++        if false { // MUTANT
+             return Ok(());
+         }
+         // A directory or a symlink exists only by its name.

@@ -133,6 +133,11 @@ precedence over the ratio formula: if `ceil(ratio_floor × node_count)
 sub-floor ratio is accepted as a known limitation until the cap is
 raised.
 
+**A shard with data is not split (ist, 2026-12-24).** Step 3 replays the upper half's
+history, and history gives names away again: an object that was overwritten or deleted
+came back if what replaced it was in the lower half. `SplitShard` refuses until step 3
+moves the current rows instead; owed with #223.
+
 ### 4. Persistent namespace shard map (I-L15)
 
 The namespace-shard mapping MUST be stored in the control plane's Raft

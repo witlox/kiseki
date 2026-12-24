@@ -1272,6 +1272,83 @@ mod directories {
         }
     }
 
+    /// What one node found out about a name is old when its change gets into
+    /// the log: the log judges again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_changed_meanwhile_is_not_touched() {
+        let [here, there] = two_servers();
+        let (a, b) = (node(&here), node(&there));
+        a.write_named("f", b"data".to_vec()).await.unwrap();
+        let (d, _) = b.mkdir("d").await.unwrap();
+        let id =
+            |fh: &Fh| kiseki_common::ids::CompositionId(uuid::Uuid::from_slice(&fh[..16]).unwrap());
+
+        // The gateway is asked past the check that NFS makes first.
+        let f = here.lookup_object_by_name(TENANT, NS, "f").await;
+        let f = f.unwrap().unwrap();
+        for (what, from, to) in [(f, "f", "d"), (id(&d), "d", "f")] {
+            let refused = here.rename_object(TENANT, NS, what, from, to).await;
+            assert!(
+                matches!(refused, Err(GatewayError::AlreadyExists(_))),
+                "{refused:?}"
+            );
+        }
+        b.rename_file("d", "e").await.unwrap();
+        let refused = here.delete_node(TENANT, NS, id(&d), "d").await;
+        assert!(
+            matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+            "{refused:?}"
+        );
+        for ctx in [&a, &b] {
+            ctx.posix_read_floor().await.unwrap();
+            assert_eq!(ctx.lookup_by_name("e").await.unwrap().unwrap().0, d);
+            assert!(ctx.lookup_by_name("f").await.unwrap().is_some());
+        }
+        here.delete_node(TENANT, NS, id(&d), "e").await.unwrap();
+        assert!(a.lookup_by_name("e").await.unwrap().is_none());
+
+        // "f" is "g" by now: the first is refused for a directory that has the
+        // name, and must not be called done.
+        b.rename_file("f", "g").await.unwrap();
+        b.mkdir("h").await.unwrap();
+        let refused = here.rename_object(TENANT, NS, f, "f", "h").await;
+        assert!(
+            matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+            "{refused:?}"
+        );
+    }
+
+    /// An object does not bury a directory that another node made, and takes
+    /// the name of one that another node removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_object_and_a_directory_of_another_node() {
+        let [here, there] = two_servers();
+        let (a, b) = (node(&here), node(&there));
+        a.mkdir("first").await.unwrap();
+        b.posix_read_floor().await.unwrap();
+        let complete = |name: String| {
+            let there = Arc::clone(&there);
+            async move {
+                let upload = there.start_multipart(NS).await.unwrap();
+                there.upload_part(&upload, 1, b"data").await.unwrap();
+                there.complete_multipart(&upload, Some(&name)).await
+            }
+        };
+        for i in 0..20 {
+            let (put, multi) = (format!("p{i}"), format!("m{i}"));
+            a.mkdir(&*put).await.unwrap();
+            let refused = b.write_named(&put, b"data".to_vec()).await.map(|_| ());
+            assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
+            a.rmdir(&*put).await.unwrap();
+            b.write_named(&put, b"data".to_vec()).await.unwrap();
+            a.mkdir(&*multi).await.unwrap();
+            let refused = complete(multi.clone()).await;
+            assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
+            a.rmdir(&*multi).await.unwrap();
+            complete(multi).await.unwrap();
+        }
+    }
+
     /// A handle that a client made up from a file's is not a directory's.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_handle_is_only_what_its_row_is() {
@@ -1416,6 +1493,9 @@ mod directories {
             }
             let long = "n".repeat(256);
             assert_eq!(c.mkdir(&root, &long).await, Err(NAMETOOLONG));
+            let target = "t".repeat(4097);
+            assert_eq!(c.symlink(&root, "l", &target).await, NAMETOOLONG);
+            assert_eq!(c.symlink(&root, "l", &target[1..]).await, OK);
             c.mkdir(&root, &long[1..]).await.unwrap();
             let file = c.file(&root, "file", b"data").await.unwrap();
             assert_eq!(c.file(&file, "x", b"").await, Err(NOTDIR));

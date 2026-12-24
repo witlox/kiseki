@@ -1499,6 +1499,10 @@ impl InMemoryGateway {
                 self.compositions
                     .seal_name(ns_id, n, key.as_ref())
                     .map_err(|e| name_error(&e))?;
+                // As a PUT: the name may be a directory's on another node.
+                if self.may_have_directories(ns_id)? && !self.await_posix_read_floor(ns_id).await? {
+                    return Err(GatewayError::NamespaceNotFound(ns_id.0.to_string()));
+                }
                 Some(key)
             }
             // An unknown upload is `finalize_multipart`'s to report.
@@ -2159,6 +2163,12 @@ fn gateway_read_retry_budget() -> std::time::Duration {
     })
 }
 
+/// How long a change that is in the log waits for this node to apply it, to
+/// know its outcome. Longer than a read waits: a client that is told to try
+/// again finds its own change, or what came after it, and gets that wrong.
+/// An NFS client itself waits a minute.
+const OUTCOME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// I-CS2: one shard's object-read freshness on this node.
 ///
 /// `confirmed_at_ms` is this node's wall time when it *asked* the shard
@@ -2747,6 +2757,41 @@ impl InMemoryGateway {
             .as_ref()
             .and_then(|m| m.get(&namespace_id.0.to_string(), tenant_id).ok())
             .map_or(1, |map| map.shards.len())
+    }
+
+    /// Whether an object's name can be a directory's.
+    fn may_have_directories(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<bool, GatewayError> {
+        let may = self.compositions.may_have_directories(namespace_id);
+        may.map_err(|e| composition_error(&e))
+    }
+
+    /// Whether this node has the row, for a caller that waited until its own
+    /// change was applied. That is all it needs: asking the leader for a newer
+    /// position could refuse an outcome that is known.
+    fn has_row(&self, id: kiseki_common::ids::CompositionId) -> Result<bool, GatewayError> {
+        match self.compositions.get(id) {
+            Ok(_) => Ok(true),
+            Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => Ok(false),
+            Err(e) => Err(composition_error(&e)),
+        }
+    }
+
+    /// Why the log refused `name`.
+    async fn name_refused(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        name: &str,
+    ) -> Result<GatewayError, GatewayError> {
+        let named = self.named_row(tenant_id, namespace_id, name).await?;
+        Ok(match named {
+            Some(_) => GatewayError::AlreadyExists("the name is taken".into()),
+            // The other is gone since: ask again.
+            None => GatewayError::ServiceUnavailable("the name changed meanwhile".into()),
+        })
     }
 
     /// The row `id`, if the namespace has it and it is this tenant's.
@@ -3708,18 +3753,13 @@ impl GatewayOps for InMemoryGateway {
         .map_err(|e| append_error("create delta emit", &e))?;
         // The log has it. Whether it got the name is known once this node has
         // applied it: every node decides alike.
-        let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
         self.await_applied(shard, deadline, "I-V2: create", || async { Ok(seq) })
             .await?;
-        if self.row(tenant_id, namespace_id, id).await?.is_some() {
+        if self.has_row(id)? {
             return Ok(id);
         }
-        let named = self.named_row(tenant_id, namespace_id, name).await?;
-        Err(match named {
-            Some(_) => GatewayError::AlreadyExists("the name is taken".into()),
-            // Refused and the other is gone, or made and removed: ask again.
-            None => GatewayError::ServiceUnavailable("the name changed meanwhile".into()),
-        })
+        Err(self.name_refused(tenant_id, namespace_id, name).await?)
     }
 
     async fn delete_node(
@@ -3727,11 +3767,47 @@ impl GatewayOps for InMemoryGateway {
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         id: kiseki_common::ids::CompositionId,
+        name: &str,
     ) -> Result<(), GatewayError> {
         let confirmed = self.await_delete_floor(namespace_id).await?;
-        self.await_incorporated(&[id]).await?;
-        self.delete_confirmed(tenant_id, namespace_id, id, confirmed)
-            .await
+        let row = self.owned_object(tenant_id, namespace_id, id, confirmed)?;
+        if row.node.is_file() {
+            return Err(composition_missing(id));
+        }
+        let moved = || GatewayError::ServiceUnavailable("the name changed meanwhile".into());
+        let Some(log) = self.compositions.log() else {
+            let named = self.named_row(tenant_id, namespace_id, name).await?;
+            if named.map(|(id, _)| id) != Some(id) {
+                return Err(moved());
+            }
+            let deleted = self.compositions.delete(id);
+            return deleted.map(|_| ()).map_err(|e| composition_error(&e));
+        };
+        // Another node may rename it before this is in the log, so the log
+        // judges the name. It has no chunks to give up.
+        let hashed_key = kiseki_composition::composition_hash_key(namespace_id, id);
+        let shard = self.write_shard(tenant_id, namespace_id, row.shard_id, &hashed_key);
+        let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
+            log.as_ref(),
+            self.forwarder.as_deref(),
+            shard,
+            tenant_id,
+            kiseki_log::delta::OperationType::Delete,
+            hashed_key,
+            Vec::new(),
+            kiseki_composition::encode_named_delete_payload(id, namespace_id, name),
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .map_err(|e| append_error("delete delta emit", &e))?;
+        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+        self.await_applied(shard, deadline, "I-V2: delete", || async { Ok(seq) })
+            .await?;
+        if self.has_row(id)? {
+            return Err(moved());
+        }
+        Ok(())
     }
 
     #[tracing::instrument(skip(self), fields(namespace_id = %namespace_id.0))]
@@ -3988,7 +4064,7 @@ impl GatewayOps for InMemoryGateway {
         // The key of the object's Create, so the rename follows it in one shard.
         let hashed_key = kiseki_composition::composition_hash_key(namespace_id, composition_id);
         let shard = self.write_shard(tenant_id, namespace_id, comp.shard_id, &hashed_key);
-        kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
+        let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
             log.as_ref(),
             self.forwarder.as_deref(),
             shard,
@@ -4009,7 +4085,28 @@ impl GatewayOps for InMemoryGateway {
             tracing::warn!(error = %e, "gateway rename: delta emit failed");
             append_error("rename delta emit", &e)
         })?;
-        Ok(())
+        // A directory and a file do not replace each other, and only the log
+        // knows what had the name by then.
+        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+        self.await_applied(shard, deadline, "I-V2: rename", || async { Ok(seq) })
+            .await?;
+        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
+            return Err(composition_missing(composition_id));
+        };
+        let now = self.compositions.name_for(composition_id, key.as_ref());
+        let now = now.map_err(|e| name_error(&e))?;
+        match now {
+            Some((_, name)) if name == new_name => Ok(()),
+            Some((_, name)) if name == old_name => {
+                Err(self.name_refused(tenant_id, namespace_id, new_name).await?)
+            }
+            // Removed, renamed or replaced by another node, before this rename
+            // or after it. "Done" would be wrong if it was before.
+            _ if !self.has_row(composition_id)? => Err(composition_missing(composition_id)),
+            _ => Err(GatewayError::ServiceUnavailable(
+                "the name changed meanwhile".into(),
+            )),
+        }
     }
 
     #[tracing::instrument(skip(self, prefix), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
@@ -4289,8 +4386,11 @@ impl InMemoryGateway {
         // object that exists. This does not serialize two conditional
         // writes racing on different nodes; see
         // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
+        // The same for a name that may be a directory's, on any node.
         let barrier = std::time::Instant::now();
-        if req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? {
+        let judged = req.conditional.is_some()
+            || (req.name.is_some() && self.may_have_directories(req.namespace_id)?);
+        if judged && !self.await_posix_read_floor(req.namespace_id).await? {
             // Confirmed unknown: the answer `create` gives without a condition.
             return Err(GatewayError::NamespaceNotFound(
                 kiseki_composition::error::CompositionError::NamespaceNotFound(req.namespace_id)
@@ -5651,6 +5751,12 @@ mod chunking_tests {
         let id = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
         let refused = gw.rename_object(tenant, namespace, id, "a", "b").await;
         assert!(matches!(refused, Err(GatewayError::CrossShardRename)));
+        let node = NodeCreate::default();
+        let refused = gw.create_node(tenant, namespace, "d", node).await;
+        assert!(matches!(
+            refused,
+            Err(GatewayError::OperationNotSupported(_))
+        ));
     }
 
     /// Another tenant's namespace is not one's own to have created.

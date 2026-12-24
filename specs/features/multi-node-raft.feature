@@ -846,10 +846,13 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # the three lifecycle scenarios below deterministically pin the
   # UNPRUNED-shard lifecycle, and the refusal contract itself is pinned
   # by the dedicated DeltaLogPruned scenario further down.
+  #
+  # A shard with data is not split either (2026-12-24, #223), so these
+  # scenarios have a cluster of their own that nothing is written to.
 
   @integration @multi-node @shard-mgmt
   Scenario: Admin SplitShard returns a new shard id on a 3-node cluster (ADR-033)
-    Given a 3-node kiseki cluster
+    Given a 3-node kiseki cluster of its own for split routing
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
     Then the SplitShard response carries a non-empty right_shard_id distinct from the left
     And the bootstrap shard remains queryable on every node
@@ -864,7 +867,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # API that had just produced it.
   @integration @multi-node @shard-mgmt
   Scenario: A split's new shard is enumerable and the boundary is the true midpoint (I-L6, I-L15 — ADR-033)
-    Given a 3-node kiseki cluster
+    Given a 3-node kiseki cluster of its own for split routing
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
@@ -874,7 +877,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # refuses, and the split it would have undone stays in place.
   @integration @multi-node @shard-mgmt
   Scenario: MergeShards is refused until its copy and retire phases are wired (GH #338)
-    Given a 3-node kiseki cluster
+    Given a 3-node kiseki cluster of its own for split routing
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
     And the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC
     Then MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases
@@ -977,7 +980,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # the control-plane log, so each node must know the new shard by id.
   @integration @multi-node @shard-mgmt @cross-node @lemma:I-L15
   Scenario: SplitShard creates the new shard's per-shard Raft group on every node (ADR-033 §4)
-    Given a 3-node kiseki cluster
+    Given a 3-node kiseki cluster of its own for split routing
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
     Then every node logged the apply hook registering the new shard locally
     And every node knows the split's new shard locally

@@ -295,7 +295,20 @@ impl<G: GatewayOps> NfsGateway<G> {
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
         self.inner
-            .delete_node(tenant_id, namespace_id, composition_id)
+            .delete(tenant_id, namespace_id, composition_id)
+            .await
+    }
+
+    /// Mirrors `GatewayOps::delete_node`.
+    pub async fn delete_node(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        id: kiseki_common::ids::CompositionId,
+        name: &str,
+    ) -> Result<(), GatewayError> {
+        self.inner
+            .delete_node(tenant_id, namespace_id, id, name)
             .await
     }
 }

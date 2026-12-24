@@ -74,6 +74,8 @@ struct Staging {
     owned: HashSet<CompositionId>,
     /// Changes to the name index, in delta order.
     name_ops: Vec<NameOp>,
+    /// The name index with `name_ops` applied, as far as somebody asked.
+    names: NamesNow,
     /// ADR-040 Phase 18 — namespaces to register in the in-memory
     /// `CompositionStore` wrapper before applying any Create deltas
     /// that reference them. Populated from
@@ -90,6 +92,92 @@ struct Staging {
     migrated_chunk_evictions: Vec<kiseki_common::ids::ChunkId>,
 }
 
+type NameKeyOf = (NamespaceId, NameToken);
+
+/// The rows of the name index that a batch touches, with its first `done`
+/// changes applied by the rules of `CompositionStorage::apply_hydration_batch`.
+/// Only a delta whose outcome depends on a name pays for it.
+#[derive(Default)]
+struct NamesNow {
+    done: usize,
+    /// Who has a name, and the sequence it was bound with.
+    at: HashMap<NameKeyOf, (Option<CompositionId>, Option<PerspectiveSeq>)>,
+    /// The name an object has.
+    of: HashMap<CompositionId, Option<NameKeyOf>>,
+}
+
+impl NamesNow {
+    fn at(
+        &mut self,
+        store: &CompositionStore,
+        key: NameKeyOf,
+    ) -> Result<(Option<CompositionId>, Option<PerspectiveSeq>), PersistentStoreError> {
+        if let Some(now) = self.at.get(&key) {
+            return Ok(*now);
+        }
+        let (ns, token) = &key;
+        let now = store.with_storage_locked(|s| {
+            Ok::<_, PersistentStoreError>((
+                s.name_lookup(*ns, token)?,
+                s.name_seq_lookup(*ns, token)?,
+            ))
+        })?;
+        self.at.insert(key, now);
+        Ok(now)
+    }
+
+    fn of(
+        &mut self,
+        store: &CompositionStore,
+        id: CompositionId,
+    ) -> Result<Option<NameKeyOf>, PersistentStoreError> {
+        if let Some(now) = self.of.get(&id) {
+            return Ok(*now);
+        }
+        let now = store.with_storage_locked(|s| s.name_for(id))?;
+        let now = now.map(|(ns, name)| (ns, name.token));
+        self.of.insert(id, now);
+        Ok(now)
+    }
+
+    fn catch_up(
+        &mut self,
+        store: &CompositionStore,
+        ops: &[NameOp],
+    ) -> Result<(), PersistentStoreError> {
+        for op in &ops[self.done..] {
+            // Everything is read before anything changes, so that a failed
+            // read leaves no half of a change behind.
+            match op {
+                NameOp::Unbind(id) => {
+                    if let Some(key) = self.of(store, *id)? {
+                        self.at.insert(key, (None, None));
+                    }
+                    self.of.insert(*id, None);
+                }
+                NameOp::Bind { ns, name, id, seq } => {
+                    let key = (*ns, name.token);
+                    let (holder, stored) = self.at(store, key)?;
+                    let before = self.of(store, *id)?;
+                    if lww_accepts_bind(stored, *seq) {
+                        if let Some(holder) = holder {
+                            self.of.insert(holder, None);
+                        }
+                        // An object has one name: this one moves away.
+                        if let Some(before) = before {
+                            self.at.insert(before, (None, None));
+                        }
+                        self.at.insert(key, (Some(*id), *seq));
+                        self.of.insert(*id, Some(key));
+                    }
+                }
+            }
+            self.done += 1;
+        }
+        Ok(())
+    }
+}
+
 impl Staging {
     /// Current view of a composition, considering in-batch staging
     /// over the durable storage state.
@@ -101,6 +189,22 @@ impl Staging {
             return Some(comp.clone());
         }
         store.with_storage_locked(|s| s.get(id).ok().flatten())
+    }
+
+    /// [`Self::view`], for a delta that would do something else without the
+    /// row: a read that failed is not a row that is gone.
+    fn try_view(
+        &self,
+        store: &CompositionStore,
+        id: CompositionId,
+    ) -> Result<Option<Composition>, PersistentStoreError> {
+        if self.removes.contains(&id) {
+            return Ok(None);
+        }
+        if let Some(comp) = self.puts.get(&id) {
+            return Ok(Some(comp.clone()));
+        }
+        store.with_storage_locked(|s| s.get(id))
     }
 
     fn put(&mut self, comp: Composition) {
@@ -118,37 +222,13 @@ impl Staging {
     /// What a name leads to at this point of the batch, as if the changes
     /// staged so far were applied one by one.
     fn name_now(
-        &self,
+        &mut self,
         store: &CompositionStore,
         ns: NamespaceId,
         token: &NameToken,
     ) -> Result<Option<CompositionId>, PersistentStoreError> {
-        let (mut now, mut stored) = store.with_storage_locked(|s| {
-            Ok::<_, PersistentStoreError>((
-                s.name_lookup(ns, token)?,
-                s.name_seq_lookup(ns, token)?,
-            ))
-        })?;
-        for op in &self.name_ops {
-            match op {
-                NameOp::Bind {
-                    ns: n,
-                    name,
-                    id,
-                    seq,
-                } if (*n, &name.token) == (ns, token) => {
-                    if lww_accepts_bind(stored, *seq) {
-                        (now, stored) = (Some(*id), *seq);
-                    }
-                }
-                // An object has one name: this one moves away.
-                NameOp::Bind { id, .. } | NameOp::Unbind(id) if now == Some(*id) => {
-                    (now, stored) = (None, None);
-                }
-                _ => {}
-            }
-        }
-        Ok(now)
+        self.names.catch_up(store, &self.name_ops)?;
+        Ok(self.names.at(store, (ns, *token))?.0)
     }
 
     /// Stage a name bind for the hydration batch.
@@ -714,6 +794,12 @@ impl CompositionHydrator {
                             }
                         }
                         OperationType::Update => stage_update(store, &mut staging, delta),
+                        OperationType::Delete if deletes_by_name(delta) => {
+                            match self.open_create(store, &staging, delta).await {
+                                Ok(row) => stage_delete_named(store, &mut staging, row),
+                                Err(skip) => skip,
+                            }
+                        }
                         OperationType::Delete => stage_delete(&mut staging, delta),
                         OperationType::Rename => {
                             match self.open_create(store, &staging, delta).await {
@@ -1133,6 +1219,12 @@ fn stage_update(
     DeltaOutcome::Applied
 }
 
+fn deletes_by_name(delta: &kiseki_log::delta::Delta) -> bool {
+    let payload = &delta.payload.ciphertext;
+    decode_composition_delete_payload(payload).is_none()
+        && decode_composition_create_payload(payload).is_some_and(|c| c.3.is_some())
+}
+
 fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> DeltaOutcome {
     let Some(comp_id) = decode_composition_delete_payload(&delta.payload.ciphertext) else {
         return DeltaOutcome::PermanentSkip {
@@ -1154,26 +1246,55 @@ fn lookup_failed(e: &PersistentStoreError) -> DeltaOutcome {
     }
 }
 
-/// Move an object's name, in delta order. An object that is gone was deleted
-/// before the rename entered the log: its Create is in the same shard.
-fn stage_rename(store: &CompositionStore, staging: &mut Staging, row: CreateRow) -> DeltaOutcome {
+/// Remove what NFS removes by name: only while the name leads to it. A client
+/// asked for `d` to go, and somebody may have renamed it meanwhile.
+fn stage_delete_named(
+    store: &CompositionStore,
+    staging: &mut Staging,
+    row: CreateRow,
+) -> DeltaOutcome {
     if let Some(name) = row.name {
-        if staging.view(store, row.id).is_some() {
-            // A directory or a symlink exists only by its name.
-            let replaced = match staging.name_now(store, row.namespace_id, &name.token) {
-                Ok(now) => now.filter(|id| *id != row.id),
-                Err(e) => return lookup_failed(&e),
-            };
-            if let Some(gone) = replaced.and_then(|id| staging.view(store, id)) {
-                if !gone.node.is_file() {
-                    staging.remove(gone.id);
-                }
-            }
-            // The store drops the name the object had.
-            staging.bind_name(row.namespace_id, name, row.id, None);
+        match staging.name_now(store, row.namespace_id, &name.token) {
+            Ok(now) if now == Some(row.id) => staging.remove(row.id),
+            Ok(_) => {}
+            Err(e) => return lookup_failed(&e),
         }
     }
     DeltaOutcome::Applied
+}
+
+/// Move an object's name, in delta order. An object that is gone was deleted
+/// before the rename entered the log: its Create is in the same shard.
+fn stage_rename(store: &CompositionStore, staging: &mut Staging, row: CreateRow) -> DeltaOutcome {
+    try_rename(store, staging, row).map_or_else(|e| lookup_failed(&e), |()| DeltaOutcome::Applied)
+}
+
+fn try_rename(
+    store: &CompositionStore,
+    staging: &mut Staging,
+    row: CreateRow,
+) -> Result<(), PersistentStoreError> {
+    let (Some(name), Some(moved)) = (row.name, staging.try_view(store, row.id)?) else {
+        return Ok(());
+    };
+    let replaced = match staging.name_now(store, row.namespace_id, &name.token)? {
+        Some(id) if id != row.id => staging.try_view(store, id)?,
+        _ => None,
+    };
+    if let Some(gone) = replaced {
+        // RFC 8881 §18.26.3: a directory and a file do not replace each other.
+        // The gateway looked before, but one may have been made since.
+        if gone.node.is_directory() != moved.node.is_directory() {
+            return Ok(());
+        }
+        // A directory or a symlink exists only by its name.
+        if !gone.node.is_file() {
+            staging.remove(gone.id);
+        }
+    }
+    // The store drops the name the object had.
+    staging.bind_name(row.namespace_id, name, row.id, None);
+    Ok(())
 }
 
 /// ADR-048 — apply a `MigrateChunkLocations` delta. Flips the
@@ -1308,6 +1429,11 @@ mod tests {
 
     fn fresh_store_with_default_ns() -> Arc<CompositionStore> {
         let store = CompositionStore::new();
+        add_default_ns(&store);
+        Arc::new(store)
+    }
+
+    fn add_default_ns(store: &CompositionStore) {
         let bootstrap_tenant = OrgId(uuid::Uuid::from_u128(1));
         let bootstrap_ns = NamespaceId(uuid::Uuid::from_u128(2));
         let bootstrap_shard = ShardId(uuid::Uuid::from_u128(1));
@@ -1322,7 +1448,6 @@ mod tests {
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
             read_staleness_pref_ms: None,
         });
-        Arc::new(store)
     }
 
     fn now_timestamp() -> kiseki_common::time::DeltaTimestamp {
@@ -3060,13 +3185,9 @@ mod tests {
         crate::encode_node_create_payload(c, ns, name, &node).unwrap()
     }
 
-    /// Who has a name when the log reaches a conditional Create does not
-    /// depend on how the replica cut the log into batches. Every sequence of
-    /// three changes of one name before it, in one batch and one by one.
-    #[tokio::test]
-    async fn every_replica_judges_a_conditional_create_alike() {
+    /// What can have happened to the name `n` before.
+    fn changes_of_a_name(ns_id: NamespaceId) -> Vec<(OperationType, Vec<u8>)> {
         use crate::node::NodeKind;
-        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
         let seq = |ms: u64| {
             PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
@@ -3089,7 +3210,7 @@ mod tests {
                 encode_composition_delete_payload(id(c)),
             )
         };
-        let kinds = [
+        vec![
             create(10, "n", None),
             create(11, "n", Some(seq(5))),
             create(12, "n", Some(seq(9))),
@@ -3099,14 +3220,53 @@ mod tests {
             rename(12, "away"),
             delete(10),
             delete(12),
-        ];
+            // Again after a newer one: refused, and 13 keeps its name.
+            create(13, "n", Some(seq(1))),
+            (
+                OperationType::Create,
+                enc_node(id(14), "n", NodeKind::Directory),
+            ),
+            (
+                OperationType::Delete,
+                crate::encode_named_delete_payload(id(14), ns_id, "n"),
+            ),
+            (
+                OperationType::Delete,
+                crate::encode_named_delete_payload(id(13), ns_id, "n"),
+            ),
+        ]
+    }
+
+    /// Who has a name when the log reaches a conditional Create does not
+    /// depend on how the replica cut the log into batches. Every sequence of
+    /// three changes of one name before it, in one batch and one by one.
+    #[tokio::test]
+    async fn every_replica_judges_a_conditional_create_alike() {
+        use crate::node::NodeKind;
+        let dir = tempfile::tempdir().unwrap();
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let kinds = changes_of_a_name(ns_id);
         let (mut made, mut refused) = (0, 0);
         for case in 0..kinds.len().pow(3) {
             let k = kinds.len();
             let ops = [case % k, case / k % k, case / k / k].map(|i| &kinds[i]);
             let mut outcomes = Vec::new();
-            for one_by_one in [false, true] {
-                let store = fresh_store_with_default_ns();
+            // The store that a server has is slower: every 199th sequence.
+            let mut replicas = vec![(false, false), (true, false)];
+            if case % 199 == 0 {
+                replicas.push((false, true));
+            }
+            for (one_by_one, on_disk) in replicas {
+                let store = if on_disk {
+                    let storage =
+                        crate::persistent::FjallStorage::open(&dir.path().join(case.to_string()));
+                    let store = CompositionStore::with_storage(Box::new(storage.unwrap()));
+                    add_default_ns(&store);
+                    Arc::new(store)
+                } else {
+                    fresh_store_with_default_ns()
+                };
                 let (log, shard) = fresh_log();
                 let mut hydrator =
                     CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
@@ -3138,9 +3298,60 @@ mod tests {
                 }
                 outcomes.push((now, row));
             }
-            assert_eq!(outcomes[0], outcomes[1], "{case}");
+            assert!(outcomes.iter().all(|o| *o == outcomes[0]), "{case}");
         }
         assert!(made > 50 && refused > 50, "{made} {refused}");
+    }
+
+    /// Who removes `d` does not remove what is called `e` by then.
+    #[tokio::test]
+    async fn a_removal_by_name_is_of_what_has_the_name() {
+        use crate::node::NodeKind;
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        for one_by_one in [false, true] {
+            let store = fresh_store_with_default_ns();
+            let (log, shard) = fresh_log();
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+            let deltas = [
+                (
+                    OperationType::Create,
+                    enc_node(id(1), "d", NodeKind::Directory),
+                ),
+                (
+                    OperationType::Create,
+                    enc_node(id(2), "gone", NodeKind::Directory),
+                ),
+                (
+                    OperationType::Rename,
+                    encode_composition_rename_payload(id(1), ns_id, "e"),
+                ),
+                (
+                    OperationType::Create,
+                    enc_node(id(3), "d", NodeKind::Directory),
+                ),
+                (
+                    OperationType::Delete,
+                    crate::encode_named_delete_payload(id(1), ns_id, "d"),
+                ),
+                (
+                    OperationType::Delete,
+                    crate::encode_named_delete_payload(id(2), ns_id, "gone"),
+                ),
+            ];
+            for (op, payload) in deltas {
+                append_delta_op(&log, shard, op, payload, vec![]).await;
+                if one_by_one {
+                    hydrator.poll(&log).await;
+                }
+            }
+            hydrator.poll(&log).await;
+            let there: Vec<_> = (1..=3).map(|c| store.get(id(c)).is_ok()).collect();
+            assert_eq!(there, [true, false, true]);
+            let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
+            assert_eq!((at("d"), at("e")), (Some(id(3)), Some(id(1))));
+        }
     }
 
     /// A directory that another one replaces is gone, and a replaced file's
@@ -3162,8 +3373,9 @@ mod tests {
         append_create(&log, shard, file, vec![]).await;
         let link = enc_node(id(4), "l", NodeKind::Symlink("a".into()));
         append_create(&log, shard, link, vec![]).await;
-        // Onto itself, onto a directory, onto a file.
-        for (c, name) in [(2, "b"), (1, "b"), (4, "f")] {
+        // Onto itself, onto a directory, onto a file. Then a file onto a
+        // directory and a directory onto a symlink: nothing happens.
+        for (c, name) in [(2, "b"), (1, "b"), (4, "f"), (4, "b"), (1, "f")] {
             let payload = encode_composition_rename_payload(id(c), ns_id, name);
             append_delta_op(&log, shard, OperationType::Rename, payload, vec![]).await;
         }

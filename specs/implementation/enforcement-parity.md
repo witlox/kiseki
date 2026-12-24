@@ -17297,7 +17297,7 @@ kind and a condition, and answer once this node has applied it. Every node judge
 - *Handles:* the row's id with a marker, so they mean the same on every node and after a restart. The row says whether the marker is true.
   Neither kind is in the node's `dir_index` any more; each lookup asks the store.
 - *The condition* `Absent` is judged by the hydrator in log order, against the stored names and the changes staged before it in the same
-  batch. A refused Create is applied without a row. `every_replica_judges_a_conditional_create_alike` runs all 729 sequences of three
+  batch. A refused Create is applied without a row. `every_replica_judges_a_conditional_create_alike` runs all 2,197 sequences of three
   earlier changes, in one batch and one by one.
 - *Scenario:* "A directory and a symlink made over NFS are on every node and outlast a restart (I-V2)" (`multi-node-raft.feature`).
 
@@ -17308,8 +17308,9 @@ kind and a condition, and answer once this node has applied it. Every node judge
 - S3 and native see files only: lookup, list, size, read and delete, by name and by id. NFS has calls of its own (`GatewayOps::*_node`).
 - A PUT or a multipart completion over a directory is refused with 409 `ObjectExistsAsDirectory`. The receiving node checks it in its
   store, and only in a namespace that ever had a directory (a stored mark), so others pay one small lookup.
-  *Accepted:* a directory made at the same moment on another node is not seen; the later of the two has the name, and the
-  directory's row stays behind without one. A PUT over a symlink replaces it, and its row stays behind likewise.
+  It meets the shard leader's barrier first, in such a namespace. *Accepted:* a directory made between that barrier and the PUT's place in
+  the log is not seen, nor is the namespace's very first directory while this node has not applied it; the later of the two has
+  the name, and the directory's row stays behind without one. A PUT over a symlink replaces it, and its row stays behind likewise.
 - A rename removes the row of the directory or symlink it replaces.
 - An operation in a subdirectory asks the leader once more, under its name lock, before it looks at the directory. Not measured.
 
@@ -17317,6 +17318,70 @@ kind and a condition, and answer once this node has applied it. Every node judge
 `-object-over-directory`, `-directory-not-noted`, `-refused-mkdir-answers-ok`; regenerated: ten of A1's and I-V1's and I-V3's. Removed:
 `-directory-handle-from-its-name`, as a handle is the row's id. `-mkdir-replaces` now drops the condition.
 
-*Left for A2b:* a prefix with names below it as a directory, an index by parent directory, a change value for directories, and retries of
-MKDIR whose answer was lost. *Left for A3:* a file that was created and not written to is still in no log. The test for it is
+*Adversary review of the code (`20269d92`, by reading): seven findings and some small ones, "fix first".* What was done:
+- **A split brings old names back (high impact, rare).** `SplitShard` replays the upper half of the shard's log into the new shard, and that
+  half gives names away again. An NFS file stored twice, first in the upper half and then in the lower, has its old bytes again on every
+  node; a deleted S3 key comes back; a refused MKDIR or a rename is judged once more. This is older than A2. The first fix here refused only
+  shards with renames or directories, and the second review showed that plain overwrites do it too.
+  *Architect default:* a shard whose log holds anything but namespace records is not split (`FAILED_PRECONDITION`, before anything changes).
+  A payload is sealed, so a delta that names nothing cannot be told apart. Splitting a shard with data waits for #223, which has to
+  move the rows and not the history. *What it costs:* little that worked. Only the shard that is in no namespace map can be split at all in a
+  cluster, and its gateway never learns of the new shard. *Accepted:* data that comes in while a split of an empty shard runs.
+- **A rename took a directory's name** if another node made it after the check. The log judges now: a file and a directory do not replace
+  each other. The gateway waits until its own node has applied the rename and reads the outcome: done only if the file has the new name
+  then. If it is gone the answer is `NotFound`, and otherwise "ask again", also when a later change is the reason.
+- **RMDIR removed by id**, so a directory that was renamed meanwhile was removed under its new name. The Delete of a directory or symlink
+  names both, and counts only while the name leads to that id.
+- **A symlink's target had no limit** below the 16 MB of a message. More than 4,096 bytes is `NAMETOOLONG`.
+- **A PUT over a directory** looked in this node's store as it was. It meets the barrier now, and so does a multipart completion. That also
+  ends the false 409 after an RMDIR on another node.
+- *Small ones, fixed:* the hydrator's picture of the name index inside a batch now follows the store's own rules (a bind that the store skips
+  took a name away); a store that cannot answer is no longer "absent" where a row would be removed for it; a handle made up from a
+  directory's got a layout; "not supported" was answered as `IO`; each lookup of a directory's handle searched the whole handle table.
+- *Waiting for the outcome:* MKDIR, SYMLINK, RMDIR and every rename wait up to 10 s for this node to apply what is in the log, not the 1 s of
+  a read. A client that is told to try again finds its own change, and for a file it can move the wrong one: after `mv log log.1` somebody
+  makes a new `log`, and the retry moves that. NFS clients wait a minute themselves. *Left:* a node that is over 10 s behind, and a rename that
+  another node follows with a second one before this node looks: the answer is "ask again", and the retry can move a new file. A rename
+  that holds only while the old name leads to the file would end both. *Cost:* a connection is served one request at a time, so on a node that
+  is behind one `mkdir` holds up the others on it for that long.
+- *Named PUTs in a namespace with directories (architect default, against ADR-047's leaderless ack).* Such a write asks the shard leader
+  first, and is refused with 503 while there is none or this node is over 1 s behind. That holds for S3, native and multipart
+  completions, for good, as the mark is never cleared. Other namespaces keep the leaderless ack, but not on a server without a
+  data directory, whose store has one mark for all. *Rejected:* going on without the
+  leader, as an acknowledged directory could then lose its name to an object. The owner may prefer availability here. Not measured.
+- *Not fixed, on the owed list below.*
+
+*Mutants for the review:* `I-V2-rename-over-another-kind`, `-refused-rename-answers-ok`, `-removal-by-id`, `-refused-removal-answers-ok`,
+`-object-buries-a-directory`, `-upload-buries-a-directory`, `-batch-ignores-newer-binds`, `-layout-of-a-directory`, `-unbounded-symlink`,
+`-lost-rename-answers-ok`, `-known-outcome-refused`, `I-V2-split-replays-data`.
+
+*Second review, of the fixes (`6b6b0062`, by reading): seven findings.* The first four are in the text above: overwrites and symlinks passed
+the split check; a rename that did nothing was called done if the file had been removed or renamed before; the retry of a late rename;
+the cost for PUTs. The tests got the gaps it named: the exhaustive test has named removals now and runs a sample on the store that
+servers use, and a split check past the first 1,024 entries. No test yet: a store that fails to answer while a batch is judged.
+*Recorded:* `compact_shard` keeps the newest delta of an object, and a refused removal can be that one. Nothing calls it in production; whoever
+wires it must keep the Create.
+
+*Owed from the review:* RMDIR, and a rename of a directory, look for names in it before the log has the change, so a name that another
+node makes in between loses its directory (its bytes stay, and S3 reads them). REMOVE of a *file* still goes by id, so it can remove
+a file that another node renamed a moment before. A second rename of one file from its old name succeeds too. MKDIR, RMDIR and a
+directory's rename whose answer was late find on the retry that it was done, and say `EXIST` or `NOENT`. ACCESS, and OPEN by handle, accept a
+made-up directory handle; what follows them does not.
+
+*Owed, not in I-V2's way (was A2b; the selection rule puts it here):* a prefix with names below it as a directory (idea: LOOKUP makes the
+row), an index by parent directory, a change value for directories (idea: the shard's applied position), and retries of MKDIR
+whose answer was lost.
+*Left for A3:* a file that was created and not written to is still in no log. The test for it is
 `whatever_was_created_is_there_on_every_node`, which comes back with that step; its other half is `what_one_node_makes_every_node_has`.
+
+**Step A3, design (2026-12-24, architect defaults): the CREATE of an empty file.**
+- *CREATE writes a Create* with kind file, condition `Absent` and the verifier of an exclusive create, as MKDIR does. The handle is the row's id.
+  "Created here, stored nowhere" goes, with `local` in `dir_index`, `created_here` and `OpenFile::Empty`.
+- *A flush names the object it replaces* (`NameCondition::Replaces(X)`). The hydrator gives the new object the name X has at that point of
+  the log, so a rename on another node in between is followed. If X has no name any more the flush is refused: the file was removed, or
+  something took its name. The gateway then looks who has the name and decides again, or answers `STALE`.
+- *An empty X is removed* when it is replaced; it holds no chunks. One with data stays without a name, as every overwritten object does today
+  (its chunks are not released: owed under I-C2).
+- *Rejected: a flush as an Update of the same row.* It would make the row's id the file's identity and step B unnecessary. But S3's ETag is the
+  composition id and `If-Match` compares it (`s3_server.rs`), so an object's content would change under an unchanged ETag. A row stays a snapshot.
+- *Cost:* one more commit per created file, and a flush waits until this node has applied it. Not measured yet.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4086,7 +4086,7 @@
+         let now = now.map_err(|e| name_error(&e))?;
+         match now {
+             Some((_, name)) if name == new_name => Ok(()),
+-            Some((_, name)) if name == old_name => {
++            Some((_, name)) if name == old_name && name == new_name => { // MUTANT
+                 Err(self.name_refused(tenant_id, namespace_id, new_name).await?)
+             }
+             // Removed, renamed or replaced by another node, before this rename

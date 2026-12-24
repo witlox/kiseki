@@ -176,17 +176,14 @@ impl HandleRegistry {
 
     /// Look up a handle. Returns `None` if not found.
     pub fn lookup(&self, fh: &FileHandle) -> Option<(NamespaceId, OrgId, Option<CompositionId>)> {
-        let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        if has_mark(fh, DIRECTORY_MARK) || has_mark(fh, SYMLINK_MARK) {
-            return handles.values().find_map(|entry| match entry {
-                HandleEntry::Root {
-                    namespace_id,
-                    tenant_id,
-                } => Some((*namespace_id, *tenant_id, None)),
-                _ => None,
-            });
+        let mut fh = *fh;
+        if has_mark(&fh, DIRECTORY_MARK) || has_mark(&fh, SYMLINK_MARK) {
+            // In the namespace that this registry serves.
+            let roots = self.root_handles.lock().lock_or_die("nfs_ops.unknown");
+            fh = *roots.values().next()?;
         }
-        handles.get(fh).and_then(|entry| match entry {
+        let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
+        handles.get(&fh).and_then(|entry| match entry {
             HandleEntry::PseudoRoot => None, // pseudo-root has no namespace
             HandleEntry::Root {
                 namespace_id,
@@ -503,6 +500,14 @@ impl<G: GatewayOps> NfsContext<G> {
             OpenFile::Empty => Ok(None),
             OpenFile::Unnamed(object) => {
                 let (ns, tenant, id) = object;
+                // The handle can be made up from a directory's or a symlink's.
+                if !self
+                    .node(id)
+                    .await?
+                    .is_some_and(|n| n.kind == NodeKind::File)
+                {
+                    return Ok(None);
+                }
                 let name = self.gateway.current_name(tenant, ns, id, floor).await?;
                 Ok(name.map(|_| object))
             }
@@ -1496,7 +1501,7 @@ impl<G: GatewayOps> NfsContext<G> {
             self.check_empty(name).await?;
         }
         self.gateway
-            .delete(self.tenant_id, self.namespace_id, object_of(fh))
+            .delete_node(self.tenant_id, self.namespace_id, object_of(fh), name)
             .await
     }
 
@@ -1756,6 +1761,9 @@ impl<G: GatewayOps> NfsContext<G> {
         name: impl Into<Place> + Send,
         target: &str,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
+        if target.len() > MAX_SYMLINK_BYTES {
+            return Err(GatewayError::NameTooLong);
+        }
         let kind = NodeKind::Symlink(target.to_owned());
         let id = self.make(name.into(), kind).await?;
         let fh = marked_handle(id, SYMLINK_MARK);
@@ -1854,6 +1862,10 @@ impl From<&String> for Place {
 
 /// The longest component of a path, as PATHCONF and `FATTR4_MAXNAME` say.
 pub const MAX_NAME_BYTES: usize = 255;
+
+/// The longest target of a symlink: the row holds it, and a client follows no
+/// longer path (`PATH_MAX`).
+const MAX_SYMLINK_BYTES: usize = 4096;
 
 /// Whether this can be the name of an entry in a directory.
 fn is_name(name: &str) -> bool {
