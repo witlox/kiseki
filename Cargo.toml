@@ -86,10 +86,14 @@ pedantic = { level = "warn", priority = -1 }
 #   than with 21 per-impl attributes in `kiseki-raft`.
 #   Note this is the trait-impl-only lint: plain `clippy::unused_async` stays
 #   active, so a needless `async` on an INHERENT fn is still caught.
+# - `ifs_as_logical_ops` (on by default since Rust 1.101): it only hits the
+#   verified `*_kernel.rs` functions, which spell out their branches one by
+#   one because the Lean proofs follow them.
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 unused_async_trait_impl = "allow"
+ifs_as_logical_ops = "allow"
 # Domain-correctness lints elevated to deny:
 float_cmp = "deny"
 todo = "deny"
