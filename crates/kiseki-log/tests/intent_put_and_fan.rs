@@ -503,6 +503,57 @@ fn put_intent_and_fan_refuses_what_the_shard_does_not_take() {
     std::env::remove_var("KISEKI_MIN_ACKS");
 }
 
+/// An intent that a store did not keep, because it holds another under the same
+/// key, is no copy: neither the local store nor a peer may count it.
+#[test]
+fn an_intent_that_no_store_kept_is_not_acknowledged() {
+    let _env = MIN_ACKS_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::env::set_var("KISEKI_MIN_ACKS", "2");
+    let ports = find_ports(2);
+    let peers = peers_map(&ports);
+    let addr = |n: usize| format!("127.0.0.1:{}", ports[n]);
+    let (n1, _d1) = spawn_durable_node(1, &addr(0), &peers);
+    let (n2, _d2) = spawn_durable_node(2, &addr(1), &peers);
+    n1.initialize_shard(test_shard()).expect("init membership");
+    let rt = make_runtime();
+    // An ordinary write goes through each node, so a refusal below is not
+    // for want of a leader or a peer.
+    for (n, writer) in [(0, &n1), (1, &n2)] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for ms in 40.. {
+            let write = rich_intent(seq(ms, 0, n + 1), None);
+            if rt
+                .block_on(writer.put_intent_and_fan(test_shard(), write))
+                .is_ok()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no quorum");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    // The other intent waits on a follower, where the leader has not seen it.
+    let follower = if n1.is_shard_leader(test_shard()) {
+        &n2
+    } else {
+        &n1
+    };
+    let store = follower.intent_store(test_shard()).unwrap();
+    for (n, writer) in [(0, &n1), (1, &n2)] {
+        let (first, second) = (seq(50 + n, 0, 1), seq(60 + n, 0, 1));
+        let key = Some([7 + u8::try_from(n).unwrap(); 16]);
+        store.put(rich_intent(first, key)).unwrap();
+        let acked = rt.block_on(writer.put_intent_and_fan(test_shard(), rich_intent(second, key)));
+        let kept = store.pending().unwrap();
+        let kept = kept.iter().any(|i| i.perspective_seq == second);
+        assert!(acked.is_err() || kept, "written through node {}", n + 1);
+    }
+    std::env::remove_var("KISEKI_MIN_ACKS");
+}
+
 /// End-to-end producer → committer → Raft (ADR-047 `LeaderSink`): the
 /// per-shard committer SUPERVISOR on the leader runs election recovery
 /// then drains its local intent store into the Raft log.

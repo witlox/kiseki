@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
+index d22e287b..f31b6ce6 100644
+--- a/crates/kiseki-chunk/src/async_ops.rs
++++ b/crates/kiseki-chunk/src/async_ops.rs
+@@ -398,9 +398,9 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
+     /// Store bytes of the chunk, and keep it for a grace period from the
+     /// answer: as in [`Self::has`], no free comes in between.
+     fn storing<R>(&self, chunk_id: &ChunkId, store: impl FnOnce(&T) -> R) -> R {
++        self.relied_on(chunk_id);
+         let inner = self.inner.read();
+         let stored = store(&inner);
+-        self.relied_on(chunk_id);
+         stored
+     }
+ 

@@ -2915,12 +2915,18 @@ pub async fn run_main(
             }
         }
     }
+    let node_starts = match cfg.data_dir {
+        Some(ref dir) => {
+            crate::starts::count_start(dir).map_err(|e| format!("count this start: {e}"))?
+        }
+        None => crate::starts::random_start(),
+    };
     let mut gw_builder =
         kiseki_gateway::InMemoryGateway::new_keyless(comp_store, Arc::clone(&chunk_store))
             // ADR-047: this node's id seeds the per-node perspective clock
             // (the PerspectiveSeq tie-breaker). Decoupled-ack is THE path for
             // async-eligible surfaces (no capability gate).
-            .with_node_id(cfg.node_id)
+            .with_node_id(cfg.node_id, node_starts)
             .with_view_store(Arc::clone(&view_store))
             // ADR-044: tenant-isolated content-addressed dedup.
             // ADR-044 / #110: chunk ids key on each tenant's dedup key,

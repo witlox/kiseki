@@ -303,7 +303,12 @@ pub fn restore_into(
         if existing.contains(&intent.perspective_seq) {
             continue;
         }
-        let _ = target.put(intent.clone())?;
+        // Without its key: the store may hold another write under that, and
+        // would drop this one, which may be acknowledged.
+        target.put(WriteIntent {
+            idempotency_key: None,
+            ..intent.clone()
+        })?;
         inserted += 1;
     }
     Ok(inserted)
@@ -591,6 +596,17 @@ mod tests {
             .map(|i| i.perspective_seq)
             .collect();
         assert_eq!(pending, vec![seq(1, 0, 1), seq(2, 0, 1), seq(3, 0, 1)]);
+    }
+
+    /// Another node acknowledged the second write under the key of the first.
+    /// Both are restored.
+    #[test]
+    fn a_write_is_restored_beside_one_with_its_key() {
+        let target = InMemIntentStore::new();
+        let key = Some([7; 16]);
+        target.put(intent(seq(1, 0, 1), key)).unwrap();
+        restore_into(&target, &[intent(seq(2, 0, 2), key)]).unwrap();
+        assert_eq!(target.pending_len().unwrap(), 2);
     }
 
     #[test]

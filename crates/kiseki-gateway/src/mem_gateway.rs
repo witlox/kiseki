@@ -626,8 +626,7 @@ pub struct InMemoryGateway {
     /// Per-node hybrid logical clock — the ingress total-order source
     /// (ADR-047 §1). `next_perspective_seq` ticks it with the current
     /// wall-ms and returns the assigned [`kiseki_log::intent::PerspectiveSeq`].
-    /// Initialized `HybridLogicalClock::zero(node_id)`.
-    perspective_clock: std::sync::Mutex<kiseki_common::time::HybridLogicalClock>,
+    perspective_clock: std::sync::Mutex<crate::perspective::PerspectiveClock>,
 }
 
 /// Lock-free snapshot of the namespace metadata fields the write hot
@@ -943,38 +942,38 @@ impl InMemoryGateway {
             // no capability gate (per-surface synchronous semantic is
             // selected via `WriteSurface::is_async_ack_eligible`).
             node_id: kiseki_common::ids::NodeId(0),
-            perspective_clock: std::sync::Mutex::new(
-                kiseki_common::time::HybridLogicalClock::zero(kiseki_common::ids::NodeId(0)),
-            ),
+            perspective_clock: std::sync::Mutex::new(crate::perspective::PerspectiveClock::new(
+                kiseki_common::ids::NodeId(0),
+                0,
+            )),
         }
     }
 
     /// ADR-047 — set this node's Raft id, the tie-breaker for every minted
     /// `PerspectiveSeq`. Re-seeds the per-node perspective clock so the HLC
     /// carries the right `node_id` from t=0. Call BEFORE any write.
+    ///
+    /// `starts` is how often this node has started, counted durably: a node
+    /// that starts again must not mint a sequence that it minted before
+    /// (ADR-047 R3-0).
     #[must_use]
-    pub fn with_node_id(mut self, node_id: u64) -> Self {
+    pub fn with_node_id(mut self, node_id: u64, starts: u32) -> Self {
         let nid = kiseki_common::ids::NodeId(node_id);
         self.node_id = nid;
         self.perspective_clock =
-            std::sync::Mutex::new(kiseki_common::time::HybridLogicalClock::zero(nid));
+            std::sync::Mutex::new(crate::perspective::PerspectiveClock::new(nid, starts));
         self
     }
 
     /// Mint the next ingress total-order [`kiseki_log::intent::PerspectiveSeq`]
-    /// (ADR-047 §1). Ticks the per-node HLC with the current wall-ms; on the
-    /// (practically unreachable) HLC-exhaustion edge it pins to the current
-    /// clock value rather than failing the write — the seq stays unique per
-    /// node because the logical counter has already advanced on prior ticks.
+    /// (ADR-047 §1).
     fn next_perspective_seq(&self) -> kiseki_log::intent::PerspectiveSeq {
         let now_ms = wall_clock_ms();
         let mut clock = self
             .perspective_clock
             .lock()
             .lock_or_die("mem_gateway.perspective_clock");
-        let ticked = clock.tick(now_ms).unwrap_or(*clock);
-        *clock = ticked;
-        kiseki_log::intent::PerspectiveSeq(ticked)
+        clock.mint(now_ms)
     }
 
     /// Attach a shared workflow table (ADR-021 §3.b). The data-path
@@ -3349,19 +3348,16 @@ impl GatewayOps for InMemoryGateway {
         seq: kiseki_log::intent::PerspectiveSeq,
     ) -> Result<(), GatewayError> {
         let now_ms = wall_clock_ms();
-        let ahead = || {
-            GatewayError::ServiceUnavailable(
-                "the presented perspective sequence is too far ahead of this node's clock".into(),
-            )
-        };
         if seq.0.physical_ms > now_ms.saturating_add(MAX_PRESENTED_AHEAD_MS) {
-            return Err(ahead());
+            return Err(GatewayError::ServiceUnavailable(
+                "the presented perspective sequence is too far ahead of this node's clock".into(),
+            ));
         }
         let mut clock = self
             .perspective_clock
             .lock()
             .lock_or_die("mem_gateway.perspective_clock");
-        *clock = clock.merge(seq.0, now_ms).map_err(|_| ahead())?;
+        clock.observe(seq);
         Ok(())
     }
 
@@ -5350,20 +5346,13 @@ impl InMemoryGateway {
                     a.inline_payloads.clone_from(&inline_payloads_for_delta);
                     a
                 });
-                // Idempotency: reuse the request-supplied key when it is
-                // exactly 16 bytes (the intent key width); otherwise `None`
-                // (at-least-once — the committer dedups on the Raft apply).
-                // TODO(ADR-047 §5/O3): the `WriteRequest.idempotency_key`
-                // is a variable-length opaque token (1..=64 B); a stable
-                // 16-byte derivation (e.g. a domain-separated hash) would
-                // give exactly-once across re-ingress. Left as a follow-up.
-                let idempotency_key: Option<[u8; 16]> = req
-                    .idempotency_key
-                    .as_deref()
-                    .and_then(|k| <[u8; 16]>::try_from(k).ok());
+                // The request's own key is not the intent's: a store keeps
+                // one intent per key, and a second write under it has an id
+                // of its own that would be acknowledged and never stored.
+                // Until I-NG5 is built, a retry is a write of its own (#338).
                 let intent = kiseki_log::intent::WriteIntent {
                     perspective_seq: seq,
-                    idempotency_key,
+                    idempotency_key: None,
                     append,
                 };
                 // ADR-047 §"Problem" / §11 — EC/Raft parallelization.

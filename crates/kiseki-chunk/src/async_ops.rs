@@ -395,6 +395,15 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
         has
     }
 
+    /// Store bytes of the chunk, and keep it for a grace period from the
+    /// answer: as in [`Self::has`], no free comes in between.
+    fn storing<R>(&self, chunk_id: &ChunkId, store: impl FnOnce(&T) -> R) -> R {
+        let inner = self.inner.read();
+        let stored = store(&inner);
+        self.relied_on(chunk_id);
+        stored
+    }
+
     /// Refuse physical reclaim (`gc`, `delete_fragment`) while `fence`
     /// is closed.
     #[must_use]
@@ -451,8 +460,8 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
     async fn write_chunk(&self, envelope: Envelope, pool: &str) -> Result<bool, ChunkError> {
         // GH #137: `&self` on the inner store → read lock here so
         // concurrent writers parallelize on the inner interior locks.
-        self.relied_on(&envelope.chunk_id);
-        self.inner.read().write_chunk(envelope, pool)
+        let chunk_id = envelope.chunk_id;
+        self.storing(&chunk_id, |inner| inner.write_chunk(envelope, pool))
     }
 
     async fn read_chunk(
@@ -491,8 +500,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         // Mirrors the `try_increment_if_exists` lock shape: the
         // inner-store method is `&self` (chunk-index critical section
         // only), so a read lock here is enough.
-        self.relied_on(&envelope.chunk_id);
-        self.inner.read().register_ec_chunk(envelope, pool)
+        self.storing(&envelope.chunk_id, |s| s.register_ec_chunk(envelope, pool))
     }
 
     async fn decrement_refcount(&self, chunk_id: &ChunkId) -> Result<u64, ChunkError> {
@@ -546,10 +554,9 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         bytes: Vec<u8>,
     ) -> Result<(), ChunkError> {
         // GH #137: `&self` on the inner store → read lock here.
-        self.relied_on(chunk_id);
-        self.inner
-            .read()
-            .write_fragment(chunk_id, fragment_index, bytes)
+        self.storing(chunk_id, |s| {
+            s.write_fragment(chunk_id, fragment_index, bytes)
+        })
     }
 
     async fn write_fragment_in_pool(
@@ -560,10 +567,9 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         pool: &str,
     ) -> Result<(), ChunkError> {
         // GH #137: `&self` on the inner store → read lock here.
-        self.relied_on(chunk_id);
-        self.inner
-            .read()
-            .write_fragment_in_pool(chunk_id, fragment_index, bytes, pool)
+        self.storing(chunk_id, |s| {
+            s.write_fragment_in_pool(chunk_id, fragment_index, bytes, pool)
+        })
     }
 
     async fn read_fragment(
@@ -698,6 +704,41 @@ mod tests {
             ..Default::default()
         });
         store
+    }
+
+    /// A node that stored bytes said that it has them when it answered. Its
+    /// grace period begins then, however long the write took.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_write_is_kept_for_a_whole_grace_period() {
+        let grace = std::time::Duration::from_millis(200);
+        let id = ChunkId([0xB3; 32]);
+        for way in 0..4 {
+            let dying = std::sync::Arc::new(crate::dying::DyingChunks::new(grace));
+            dying.mark(id);
+            let store = SyncBridge::new(store_with_pool("p"));
+            let bridge = std::sync::Arc::new(store.with_dying(dying.clone()));
+            // What the write waits for, as it would for a slow disk.
+            let inner = bridge.inner();
+            let (held, holds) = std::sync::mpsc::channel();
+            let slow = std::thread::spawn(move || {
+                let _busy = inner.write();
+                held.send(()).unwrap();
+                std::thread::sleep(grace * 2);
+            });
+            holds.recv().unwrap();
+            let (env, bytes) = (make_envelope(0xB3), vec![7; 16]);
+            let stored = match way {
+                0 => bridge.write_chunk(env, "p").await.map(|_| ()),
+                1 => bridge.register_ec_chunk(&env, "p").await.map(|_| ()),
+                2 => bridge.write_fragment(&id, 0, bytes).await,
+                _ => bridge.write_fragment_in_pool(&id, 0, bytes, "p").await,
+            };
+            // The store in memory has no way 1.
+            assert!(stored.is_ok() || way == 1, "way {way}: {stored:?}");
+            let answered = std::time::Instant::now();
+            slow.join().unwrap();
+            assert!(!dying.is_due(&id, answered), "way {way}");
+        }
     }
 
     /// ADR-051 rev 2 Alternative C (D28e): while the fence is closed,

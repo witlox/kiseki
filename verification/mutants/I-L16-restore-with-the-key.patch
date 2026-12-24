@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/intent_committer.rs b/crates/kiseki-log/src/intent_committer.rs
+index da69688e..83e7d7ec 100644
+--- a/crates/kiseki-log/src/intent_committer.rs
++++ b/crates/kiseki-log/src/intent_committer.rs
+@@ -306,7 +306,6 @@ pub fn restore_into(
+         // Without its key: the store may hold another write under that, and
+         // would drop this one, which may be acknowledged.
+         target.put(WriteIntent {
+-            idempotency_key: None,
+             ..intent.clone()
+         })?;
+         inserted += 1;

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/perspective.rs b/crates/kiseki-gateway/src/perspective.rs
+index 9a9ad940..2852798e 100644
+--- a/crates/kiseki-gateway/src/perspective.rs
++++ b/crates/kiseki-gateway/src/perspective.rs
+@@ -40,7 +40,7 @@ impl PerspectiveClock {
+             self.at(next.physical_ms + 1, 0)
+         };
+         PerspectiveSeq(HybridLogicalClock {
+-            logical: (self.hlc.logical << START_BITS) | self.start,
++            logical: self.hlc.logical << START_BITS,
+             ..self.hlc
+         })
+     }

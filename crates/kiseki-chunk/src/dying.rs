@@ -61,9 +61,8 @@ impl DyingChunks {
         self.since.lock().contains_key(chunk_id)
     }
 
-    /// A write may rely on the chunk from now on: its bytes arrive (called
-    /// before they are stored), or this node says that it holds them (called
-    /// under the store's lock).
+    /// A write may rely on the chunk from now on: this node stored bytes of
+    /// it, or says that it holds them. Called under the store's lock.
     pub fn renew(&self, chunk_id: &ChunkId) {
         if let Some(since) = self.since.lock().get_mut(chunk_id) {
             *since = Instant::now();

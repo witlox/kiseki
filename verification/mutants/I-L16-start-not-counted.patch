@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/starts.rs b/crates/kiseki-server/src/starts.rs
+index 6b091742..73cb2277 100644
+--- a/crates/kiseki-server/src/starts.rs
++++ b/crates/kiseki-server/src/starts.rs
+@@ -25,7 +25,7 @@ pub fn count_start(dir: &Path) -> io::Result<u32> {
+                 );
+                 io::Error::new(io::ErrorKind::InvalidData, why)
+             })?;
+-            before.wrapping_add(1)
++            before
+         }
+         Err(e) if e.kind() == io::ErrorKind::NotFound => random_start(),
+         Err(e) => return Err(e),

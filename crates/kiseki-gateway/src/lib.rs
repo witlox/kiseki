@@ -26,6 +26,7 @@ pub mod master_keys;
 pub mod mem_gateway;
 pub mod metrics;
 pub mod ops;
+mod perspective;
 pub mod pnfs_security_kernel;
 pub mod tenant_key_cache;
 #[cfg(test)]
