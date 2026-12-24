@@ -6,6 +6,9 @@
 //! Follows the lattice pattern: seed node calls `initialize()`, followers
 //! join by receiving membership via `AppendEntries` RPCs.
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -14,6 +17,8 @@ use kiseki_log::raft::OpenRaftLogStore;
 use kiseki_log::traits::{AppendDeltaRequest, ReadDeltasRequest};
 use kiseki_log::OperationType;
 use kiseki_raft::tcp_transport::RaftRpcListener;
+
+use ports::find_ports;
 
 fn test_shard() -> ShardId {
     ShardId(uuid::Uuid::from_u128(0xCAFE))
@@ -60,16 +65,6 @@ fn make_append_req(key_byte: u8) -> AppendDeltaRequest {
         payload: vec![0xab; 64],
         has_inline_data: false,
     }
-}
-
-/// Bind TCP listeners and return their ports.
-fn find_ports(n: usize) -> Vec<u16> {
-    let mut ports = Vec::with_capacity(n);
-    for _ in 0..n {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        ports.push(listener.local_addr().unwrap().port());
-    }
-    ports
 }
 
 /// Build peers map: `node_id` (1-based) to `"127.0.0.1:{port}"`.

@@ -316,7 +316,7 @@ fn op_to_u8(op: OperationType) -> u8 {
     }
 }
 
-fn u8_to_op(v: u8) -> OperationType {
+pub(super) fn u8_to_op(v: u8) -> OperationType {
     match v {
         0 => OperationType::Create,
         1 => OperationType::Update,
@@ -418,6 +418,26 @@ impl ShardSmInner {
     fn write_refusal(&self) -> Option<LogResponse> {
         let state = self.effective_state();
         (!state.accepts_writes()).then(|| LogResponse::Refused(state.as_u8()))
+    }
+
+    /// [`Self::write_refusal`], or `Some(OutOfRange)`: the leader checks the
+    /// range before it proposes (`precheck_append`), and the range can be
+    /// narrowed in between (ADR-033 §3a). An intent is not judged by it here:
+    /// it may have been acknowledged.
+    fn append_refusal(&self, operation: u8, hashed_key: &[u8; 32]) -> Option<LogResponse> {
+        self.write_refusal().or_else(|| {
+            (!self.takes(u8_to_op(operation), hashed_key)).then_some(LogResponse::OutOfRange)
+        })
+    }
+
+    /// Whether an entry with `hashed_key` belongs in the shard.
+    pub(crate) fn takes(&self, operation: OperationType, hashed_key: &[u8; 32]) -> bool {
+        !operation.goes_by_key()
+            || kiseki_common::shard_range::key_in_shard_range_bytes32(
+                hashed_key,
+                &self.range_start,
+                &self.range_end,
+            )
     }
 
     pub(crate) fn new(shard_id: ShardId, tenant_id: OrgId) -> Self {
@@ -927,7 +947,7 @@ impl ShardSmInner {
                 payload,
                 has_inline_data,
             } => {
-                if let Some(refused) = self.write_refusal() {
+                if let Some(refused) = self.append_refusal(*operation, hashed_key) {
                     return refused;
                 }
                 // A dedup-hit write lands here (its chunk was not new on
@@ -957,7 +977,7 @@ impl ShardSmInner {
                 new_chunks,
                 inline_payloads,
             } => {
-                if let Some(refused) = self.write_refusal() {
+                if let Some(refused) = self.append_refusal(*operation, hashed_key) {
                     return refused;
                 }
                 // Atomic per D-4 round 2: chunk_meta entries are
@@ -2289,6 +2309,91 @@ mod tests {
         let mut inner = fresh_inner();
         inner.inline_store = Some(Arc::clone(&store) as Arc<dyn InlineStore>);
         (inner, store)
+    }
+
+    /// ADR-033 §3a: an append that passed the leader's check and commits
+    /// behind a narrowed range changes nothing.
+    #[test]
+    fn an_append_behind_a_narrowed_range_changes_nothing() {
+        let append = |key: u8, id: u8| LogCommand::AppendDelta {
+            tenant_id_bytes: org(1),
+            operation: 0,
+            hashed_key: [key; 32],
+            chunk_refs: vec![cref(chunk(id))],
+            payload: vec![1; 4],
+            has_inline_data: false,
+        };
+        let with_chunk = |key: u8, id: u8| LogCommand::ChunkAndDelta {
+            tenant_id_bytes: org(1),
+            operation: 0,
+            hashed_key: [key; 32],
+            chunk_refs: vec![cref(chunk(id))],
+            payload: vec![2; 4],
+            has_inline_data: false,
+            new_chunks: vec![NewChunkMeta {
+                chunk_id: chunk(id),
+                placement: vec![1, 2, 3],
+                original_len: 4,
+            }],
+            inline_payloads: vec![],
+        };
+        let mut inner = ShardSmInner::new(
+            ShardId(uuid::Uuid::from_u128(1)),
+            OrgId(uuid::Uuid::from_bytes(org(1))),
+        );
+        assert_eq!(
+            inner.apply_command(&with_chunk(0x90, 1), 1),
+            LogResponse::Appended(1)
+        );
+        let narrow = LogCommand::UpdateShardRange {
+            range_start: [0x10; 32],
+            range_end: [0x80; 32],
+        };
+        assert_eq!(inner.apply_command(&narrow, 2), LogResponse::Ok);
+        let counts = |i: &ShardSmInner| {
+            let mut c: Vec<_> = i
+                .cluster_chunk_state
+                .iter()
+                .map(|(k, e)| (k.1, e.refcount))
+                .collect();
+            c.sort_by_key(|c| c.0 .0);
+            c
+        };
+        let before = counts(&inner);
+        for cmd in [
+            append(0x80, 1),
+            with_chunk(0x90, 2),
+            append(0x0F, 1),
+            with_chunk(0x0F, 3),
+        ] {
+            assert_eq!(inner.apply_command(&cmd, 3), LogResponse::OutOfRange);
+            assert_eq!((inner.tip, inner.deltas.len()), (1, 1));
+            assert_eq!(counts(&inner), before);
+        }
+        assert_eq!(
+            inner.apply_command(&append(0x10, 1), 4),
+            LogResponse::Appended(2)
+        );
+        // An entry about a namespace goes to the namespace's shard. Its key
+        // says nothing.
+        let mut of_namespace = append(0x90, 1);
+        if let LogCommand::AppendDelta {
+            operation,
+            chunk_refs,
+            ..
+        } = &mut of_namespace
+        {
+            *operation = op_to_u8(OperationType::NamespaceCreate);
+            chunk_refs.clear();
+        }
+        assert_eq!(
+            inner.apply_command(&of_namespace, 4),
+            LogResponse::Appended(3)
+        );
+        assert_eq!(
+            inner.apply_command(&with_chunk(0x7F, 2), 5),
+            LogResponse::Appended(4)
+        );
     }
 
     /// I-O6 at apply time (adversary review of #470, F2b): a write command

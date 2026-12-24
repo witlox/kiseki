@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/store.rs b/crates/kiseki-log/src/store.rs
+index 7251fa74..5aea53c4 100644
+--- a/crates/kiseki-log/src/store.rs
++++ b/crates/kiseki-log/src/store.rs
+@@ -290,7 +290,7 @@ impl MemShardStore {
+         let new_deltas: Vec<Delta> = shard
+             .deltas
+             .iter()
+-            .filter(|d| d.header.operation.goes_by_key() && d.header.hashed_key >= midpoint)
++            .filter(|d| (true || d.header.operation.goes_by_key()) && d.header.hashed_key >= midpoint)
+             .cloned()
+             .collect();
+ 

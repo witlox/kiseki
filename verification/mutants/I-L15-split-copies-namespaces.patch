@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index 11f85fa5..6524a7c5 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3923,7 +3923,7 @@ async fn redistribute_upper_half(
+         for delta in deltas {
+             // Range filter: only deltas in [upper_start, upper_end), and none
+             // about a namespace, which stays with the source (ADR-033 §3a).
+-            if !delta.header.operation.goes_by_key()
++            if false && !delta.header.operation.goes_by_key()
+                 || delta.header.hashed_key < upper_start
+                 || delta.header.hashed_key >= upper_end
+             {

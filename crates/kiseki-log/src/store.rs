@@ -290,7 +290,7 @@ impl MemShardStore {
         let new_deltas: Vec<Delta> = shard
             .deltas
             .iter()
-            .filter(|d| d.header.hashed_key >= midpoint)
+            .filter(|d| d.header.operation.goes_by_key() && d.header.hashed_key >= midpoint)
             .cloned()
             .collect();
 
@@ -385,7 +385,9 @@ impl LogOps for MemShardStore {
 
         shard.reported_state().admit_write(req.shard_id)?;
 
-        if req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end {
+        if req.operation.goes_by_key()
+            && (req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end)
+        {
             // ADR-034: during a split cutover, out-of-range writes that fall
             // into the eventual target's range are buffered, not rejected.
             // Drained by `drain_split_buffer` once the target is ready.
@@ -1546,6 +1548,10 @@ mod tests {
                 .await
                 .expect("pre-split append");
         }
+        // Stays: it is about the namespace, whose shard this is.
+        let mut of_namespace = append_req(shard_id, tenant_id, [0xB0; 32]);
+        of_namespace.operation = OperationType::NamespaceCreate;
+        store.append_delta(of_namespace).await.expect("append");
         let before = shard_sequences(&store, shard_id).await;
         store
             .split_shard(shard_id, new_shard_id, node_id)

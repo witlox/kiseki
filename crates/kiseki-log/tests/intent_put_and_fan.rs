@@ -35,6 +35,9 @@
 #[path = "common/sealed.rs"]
 mod common;
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +50,8 @@ use kiseki_log::raft_store::NewChunkMeta;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps};
 use kiseki_log::RaftShardStore;
+
+use ports::find_ports;
 
 /// Serializes the tests that mutate the process-global `KISEKI_MIN_ACKS` env
 /// var, so a parallel run cannot have one test clear the var while another is
@@ -186,18 +191,6 @@ fn test_shard() -> ShardId {
 
 fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0x0475_b07e_u128))
-}
-
-fn find_ports(n: usize) -> Vec<u16> {
-    (0..n)
-        .map(|_| {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        })
-        .collect()
 }
 
 fn peers_map(ports: &[u16]) -> BTreeMap<u64, String> {

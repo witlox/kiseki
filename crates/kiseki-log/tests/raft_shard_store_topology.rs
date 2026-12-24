@@ -267,6 +267,13 @@ fn split_shard_redistributes_upper_half_deltas_to_new_shard() {
         LogOps::append_delta(&store, make_req(upper_half_key))
             .await
             .expect("append upper-half delta");
+        // About a namespace, whose shard this is and stays.
+        let mut of_namespace = make_req([0xb0; 32]);
+        of_namespace.operation = OperationType::NamespaceCreate;
+        of_namespace.chunk_refs.clear();
+        LogOps::append_delta(&store, of_namespace)
+            .await
+            .expect("append namespace delta");
     });
 
     let new_shard = make_shard_id(50);
@@ -347,6 +354,9 @@ fn split_shard_redistributes_upper_half_deltas_to_new_shard() {
         "new shard has a lower-half delta — redistribution leaked \
          a delta that should have stayed in source.",
     );
+    // A copy there could put an old policy over a newer one on a node that
+    // applies the two logs one after the other.
+    assert_eq!(new_deltas.len(), 1, "the namespace's entry was copied");
 }
 
 /// Helper: build a `RaftShardStore` + a single shard with a real
@@ -462,6 +472,15 @@ fn append_delta_outside_the_shard_range_is_refused() {
         LogOps::append_delta(&store, make_req([0xa0u8; 32]))
             .await
             .expect("an in-range key must still commit");
+
+        // An entry about a namespace belongs in the namespace's shard,
+        // whatever its key is.
+        let mut of_namespace = make_req([0x10u8; 32]);
+        of_namespace.operation = OperationType::NamespaceCreate;
+        of_namespace.chunk_refs.clear();
+        LogOps::append_delta(&store, of_namespace)
+            .await
+            .expect("a namespace entry is not judged by its key");
     });
 }
 

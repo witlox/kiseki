@@ -52,6 +52,10 @@
 mod common;
 
 #[cfg(feature = "hot-path-trace")]
+#[path = "common/ports.rs"]
+mod ports;
+
+#[cfg(feature = "hot-path-trace")]
 mod pif_spans {
     use std::collections::BTreeMap;
     use std::time::Duration;
@@ -65,6 +69,8 @@ mod pif_spans {
     use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
     use kiseki_log::RaftShardStore;
 
+    use super::ports::find_ports;
+
     const HISTOGRAM: &str = "kiseki_hotpath_step_duration_seconds";
 
     /// Slack on the decomposition inequalities. See the comment at the
@@ -77,18 +83,6 @@ mod pif_spans {
 
     fn test_tenant() -> OrgId {
         OrgId(uuid::Uuid::from_u128(0x0475_b07e_u128))
-    }
-
-    fn find_ports(n: usize) -> Vec<u16> {
-        (0..n)
-            .map(|_| {
-                std::net::TcpListener::bind("127.0.0.1:0")
-                    .unwrap()
-                    .local_addr()
-                    .unwrap()
-                    .port()
-            })
-            .collect()
     }
 
     fn peers_map(ports: &[u16]) -> BTreeMap<u64, String> {

@@ -810,7 +810,10 @@ impl RaftShardStore {
         // Its key range too: a writer with an old shard map would put the
         // name's entry in a shard that no longer has the name (I-V2).
         self.get_shard(shard_id)?
-            .precheck_append(&intent.append.delta.hashed_key)
+            .precheck_append(
+                intent.append.delta.operation,
+                &intent.append.delta.hashed_key,
+            )
             .await?;
 
         // W12: the per-shard coalescer owns the local `put_batch` and the
@@ -3918,8 +3921,12 @@ async fn redistribute_upper_half(
             })
             .await?;
         for delta in deltas {
-            // Range filter: only deltas in [upper_start, upper_end).
-            if delta.header.hashed_key < upper_start || delta.header.hashed_key >= upper_end {
+            // Range filter: only deltas in [upper_start, upper_end), and none
+            // about a namespace, which stays with the source (ADR-033 §3a).
+            if !delta.header.operation.goes_by_key()
+                || delta.header.hashed_key < upper_start
+                || delta.header.hashed_key >= upper_end
+            {
                 continue;
             }
             new_store
@@ -4323,6 +4330,36 @@ mod tests {
             ShardState::Healthy,
             "a refused split must leave the source as it was"
         );
+    }
+
+    /// ADR-033 §3a: an intent may have been acknowledged before the range
+    /// narrowed. It enters the log all the same, and does not hold up the
+    /// batch it is in.
+    #[test]
+    fn a_batch_with_an_intent_outside_the_range_enters() {
+        let store = RaftShardStore::new(1, BTreeMap::new(), None);
+        let (id, tenant) = (shard(0x5031), OrgId(uuid::Uuid::from_u128(7)));
+        store.create_shard(id, tenant, NodeId(1), ShardConfig::default(), None);
+        store.initialize_shard(id).unwrap();
+        let mut upper = [0; 32];
+        upper[0] = 0x80;
+        let log = store.get_shard(id).unwrap();
+        // It does nothing before the shard has a leader.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while store.shard_health_blocking(&log).unwrap().range_start != upper {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the range was not set"
+            );
+            LogOps::update_shard_range(&store, id, upper, [0xFF; 32]);
+        }
+        let item = |key: u8, seq: u64| crate::raft_store::IncorporateItem {
+            hashed_key: [key; 32],
+            ..crate::committer_pipeline::intent_to_item(&crate::intent::test_intent(seq))
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tip = rt.block_on(log.append_intents(vec![item(0x10, 1), item(0xa0, 2)]));
+        assert_eq!(tip.expect("both enter").0, 2);
     }
 
     /// A task that gives the state lock to another one and then makes a

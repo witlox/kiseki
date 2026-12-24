@@ -33,6 +33,9 @@
 #[path = "common/sealed.rs"]
 mod common;
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
@@ -46,6 +49,8 @@ use kiseki_log::shard_committer::PeerIntentGatherer;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
 use kiseki_log::RaftShardStore;
 
+use ports::find_ports;
+
 /// A shard id unique to this test process (#274). A node started by another
 /// test binary never hosts it, so a listener that took one of our ports
 /// answers "unknown shard" instead of an empty, successful gather.
@@ -56,18 +61,6 @@ fn test_shard() -> ShardId {
 
 fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0x0475_b07e_u128))
-}
-
-fn find_ports(n: usize) -> Vec<u16> {
-    (0..n)
-        .map(|_| {
-            std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        })
-        .collect()
 }
 
 fn make_runtime() -> tokio::runtime::Runtime {

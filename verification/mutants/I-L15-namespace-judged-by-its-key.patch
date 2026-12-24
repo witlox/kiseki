@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/delta.rs b/crates/kiseki-log/src/delta.rs
+index bdbf6aa3..ecbefc13 100644
+--- a/crates/kiseki-log/src/delta.rs
++++ b/crates/kiseki-log/src/delta.rs
+@@ -54,7 +54,7 @@ impl OperationType {
+     /// (ADR-033 §3a).
+     #[must_use]
+     pub const fn goes_by_key(self) -> bool {
+-        !matches!(self, Self::NamespaceCreate)
++        true || !matches!(self, Self::NamespaceCreate)
+     }
+ }
+ 

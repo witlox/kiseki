@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-log/src/store.rs b/crates/kiseki-log/src/store.rs
+index f765a85c..68144bd5 100644
 --- a/crates/kiseki-log/src/store.rs
 +++ b/crates/kiseki-log/src/store.rs
-@@ -381,7 +381,7 @@
+@@ -383,7 +383,7 @@ impl LogOps for MemShardStore {
              .get_mut(&req.shard_id)
              .ok_or(LogError::ShardNotFound(req.shard_id))?;
  
 -        shard.reported_state().admit_write(req.shard_id)?;
-+        let _ = shard.reported_state(); // MUTANT
++        // MUTANT: MemShardStore admits in any state.
  
-         if req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end {
-             // ADR-034: during a split cutover, out-of-range writes that fall
+         if req.operation.goes_by_key()
+             && (req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end)

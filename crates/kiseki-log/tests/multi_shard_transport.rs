@@ -27,6 +27,9 @@
 #[path = "common/sealed.rs"]
 mod common;
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -36,6 +39,8 @@ use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::RaftShardStore;
 use kiseki_raft::tcp_transport::RaftRpcListener;
+
+use ports::find_ports;
 
 fn shard_a() -> ShardId {
     ShardId(uuid::Uuid::from_u128(0xa1a1_a1a1_u128))
@@ -47,15 +52,6 @@ fn shard_b() -> ShardId {
 
 fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0xe041_0001_u128))
-}
-
-fn find_ports(n: usize) -> Vec<u16> {
-    let mut ports = Vec::with_capacity(n);
-    for _ in 0..n {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        ports.push(listener.local_addr().unwrap().port());
-    }
-    ports
 }
 
 fn peers_map(ports: &[u16]) -> BTreeMap<u64, String> {

@@ -27,6 +27,9 @@
 //!     --test committer_drain_heap --test-threads=1 --no-capture
 //! ```
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +43,8 @@ use kiseki_log::raft::OpenRaftLogStore;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
 use kiseki_raft::tcp_transport::RaftRpcListener;
 
+use ports::find_ports;
+
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
@@ -49,18 +54,6 @@ fn shard_a() -> ShardId {
 
 fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0xe041_0230_u128))
-}
-
-/// Bind-then-drop to get free loopback ports, as the CPU probe does.
-fn find_ports(n: usize) -> Vec<u16> {
-    let mut socks = Vec::with_capacity(n);
-    for _ in 0..n {
-        socks.push(std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    }
-    socks
-        .iter()
-        .map(|s| s.local_addr().unwrap().port())
-        .collect()
 }
 
 fn peers_map(ports: &[u16]) -> BTreeMap<u64, String> {

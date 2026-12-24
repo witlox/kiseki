@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 1e40aaad..3f7cfb6e 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1160,9 +1160,7 @@
+@@ -977,9 +977,7 @@ impl ShardSmInner {
                  new_chunks,
                  inline_payloads,
              } => {
--                if let Some(refused) = self.write_refusal() {
+-                if let Some(refused) = self.append_refusal(*operation, hashed_key) {
 -                    return refused;
 -                }
 +                // MUTANT: no apply-time refusal.
