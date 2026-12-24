@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk-cluster/src/slab_compactor.rs b/crates/kiseki-chunk-cluster/src/slab_compactor.rs
+--- a/crates/kiseki-chunk-cluster/src/slab_compactor.rs
++++ b/crates/kiseki-chunk-cluster/src/slab_compactor.rs
+@@ -100,7 +100,7 @@
+         };
+         let sent = kiseki_composition::log_bridge::emit_migrate_chunk_locations(
+             self.log,
+-            shard,
++            { let _ = shard; ShardId(uuid::Uuid::from_u128(1)) }, // MUTANT
+             row.tenant_id,
+             id,
+             row.hashed_key,

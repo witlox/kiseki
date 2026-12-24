@@ -172,6 +172,9 @@ accepted, the gap is named.
 `hashed_key` was checked for the same kind of leak and is clean: it
 derives from `(namespace_id, composition_id)` (`composition_hash_key`),
 not from the object name, so routing does not allow name confirmation.
+*Changed 2026-12-24:* it is the name's keyed token now (ADR-033 §6). Without
+the tenant's key a token confirms no name; that two entries carry the same
+one is D12 (d), declared since G45.
 
 ### G31–G33 — found by mechanizing the statement (Phase 23a, same day)
 

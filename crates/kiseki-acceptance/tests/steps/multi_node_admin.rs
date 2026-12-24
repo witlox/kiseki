@@ -1672,7 +1672,9 @@ async fn given_sharded_ns_for_s3(w: &mut KisekiWorld, shards: u32, bucket: Strin
         g.nodes().map(|n| (n.node_id, n.ports.metrics)).collect()
     };
     let body = serde_json::json!({
-        "namespace_id": nsid,
+        // Another spelling of the id that S3 derives must not be another
+        // namespace.
+        "namespace_id": nsid.to_uppercase(),
         "tenant_id": FWD_BOOTSTRAP_TENANT,
         "shards": shards,
     });

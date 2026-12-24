@@ -309,6 +309,14 @@ impl KisekiWorld {
         ns_id
     }
 
+    /// Give the gateway the control plane's shard maps.
+    pub fn attach_shard_map(&self) {
+        let default_ns = NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"default"));
+        self.legacy
+            .gateway
+            .set_shard_map(Arc::clone(&self.legacy.shard_map_store), Some(default_ns));
+    }
+
     /// Create a multi-shard namespace via the real shard topology store,
     /// then register each shard in the log store with its key range and
     /// register the namespace in the gateway's composition store.
@@ -345,6 +353,9 @@ impl KisekiWorld {
             .expect("topology namespace creation should succeed");
         // Alias: store under human name too for step definition lookups.
         self.legacy.shard_map_store.alias(name, &ns_key);
+        // From here on the world has a control plane: every namespace but the
+        // one it starts with needs a map.
+        self.attach_shard_map();
 
         // Register each shard in the log store with its specific key range.
         for shard_range in &map.shards {

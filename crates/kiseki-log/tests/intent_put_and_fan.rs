@@ -453,7 +453,7 @@ fn put_intent_and_fan_refuses_non_durable_store() {
 /// checked only durability and backpressure, so a PUT to a shard in
 /// maintenance was stored and acknowledged (adversary review of #470, F2a).
 #[test]
-fn put_intent_and_fan_refuses_a_shard_in_maintenance() {
+fn put_intent_and_fan_refuses_what_the_shard_does_not_take() {
     let _env = MIN_ACKS_ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -486,6 +486,20 @@ fn put_intent_and_fan_refuses_a_shard_in_maintenance() {
         .expect("maintenance off");
     rt.block_on(n1.put_intent_and_fan(test_shard(), rich_intent(seq(41, 0, 1), None)))
         .expect("admitted once maintenance is off");
+
+    // I-V2: nor what lies outside its keys, as after a split.
+    let narrow = |end| kiseki_log::LogOps::update_shard_range(&n1, test_shard(), [0; 32], end);
+    let mut other = rich_intent(seq(42, 0, 1), None);
+    other.append.delta.hashed_key = [0x80; 32];
+    narrow([0x80; 32]);
+    let res = rt.block_on(n1.put_intent_and_fan(test_shard(), other.clone()));
+    assert!(
+        matches!(res, Err(kiseki_log::error::LogError::KeyOutOfRange(_))),
+        "{res:?}"
+    );
+    narrow([0xff; 32]);
+    rt.block_on(n1.put_intent_and_fan(test_shard(), other))
+        .expect("admitted when the shard has the key");
     std::env::remove_var("KISEKI_MIN_ACKS");
 }
 

@@ -523,10 +523,10 @@ theorem applied_is_fold (init : State) (L : List Delta) (w w' : Nat) (σ σ' : S
     is an object's id: which object a name leads to is decided by more than
     the entry itself (a name's perspective, a condition, a rename that touches
     two names), and `apply` has no such entries. So the lookup of a name is
-    not covered. In a namespace with several shards, or with the slab
-    compactor on, `hview` is false in the code (adversary review of
-    2026-12-24, F1 and F2 in `enforcement-parity.md`), which is why the
-    evidence row says WIRED.
+    not covered. What the code does for it: every entry about a name is in
+    the shard of the name's token, every later entry about an object in the
+    shard of its Create (ADR-033 §6), and each node judges them in that
+    shard's order.
 
     The one entry that nodes may read differently is a shredded
     tenant's: a node that applied it before the shred keeps rows that nobody

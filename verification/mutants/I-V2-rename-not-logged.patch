@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4150,7 +4150,7 @@
-                 .await;
-         }
+@@ -4124,7 +4124,7 @@
+             .ok_or_else(|| composition_missing(change.file))?
+             .object;
          let object = self.owned_object(tenant_id, ns, object.id, confirmed)?;
 -        let Some(log) = self.compositions.log() else {
 +        let Some(log) = self.compositions.log().filter(|_| false) else { // MUTANT

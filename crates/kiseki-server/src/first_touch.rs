@@ -19,7 +19,9 @@ use tonic::Status;
 
 use crate::cluster_control::commands::ShardRecord;
 use crate::cluster_control::hold_registry::ControlRaftRegistry;
-use crate::cluster_control::{ControlCommand, NamespaceFidelity, OpenRaftControlStore};
+use crate::cluster_control::{
+    bootstrap_namespace, ControlCommand, NamespaceFidelity, OpenRaftControlStore,
+};
 use crate::control_audit::AbortOnDrop;
 
 /// How long a new namespace's shards may take to elect their leaders.
@@ -167,6 +169,10 @@ impl NamespaceProvisioner for ControlPlaneNamespaces {
         namespace_id: NamespaceId,
         tenant_id: OrgId,
     ) -> Result<(), GatewayError> {
+        // It is there from the start and never gets a map.
+        if namespace_id == bootstrap_namespace() {
+            return Ok(());
+        }
         let nodes = self.active_nodes.clone();
         let action = creation(namespace_id, tenant_id, 1);
         let (control, registry) = (Arc::clone(&self.control), Arc::clone(&self.registry));
@@ -226,10 +232,12 @@ impl NamespaceProvisioner for LocalNamespaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster_control::ControlResponse;
     use crate::control_audit::ControlAuditLog;
     use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
-    use kiseki_common::ids::SequenceNumber;
+    use kiseki_common::ids::{SequenceNumber, ShardId};
     use kiseki_control::retention::{DurableHoldScope, RetentionHoldRegistry};
+    use kiseki_control::shard_topology::NamespaceShardMapStore;
 
     const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
     const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(9));
@@ -284,6 +292,13 @@ mod tests {
     }
 
     async fn control() -> Arc<OpenRaftControlStore> {
+        control_with(Arc::new(crate::cluster_control::NoopApplyHook), None).await
+    }
+
+    async fn control_with(
+        hook: Arc<dyn crate::cluster_control::ApplyHook>,
+        maps: Option<Arc<NamespaceShardMapStore>>,
+    ) -> Arc<OpenRaftControlStore> {
         let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
         let peers = std::collections::BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
         let store = OpenRaftControlStore::new(
@@ -291,10 +306,10 @@ mod tests {
             &peers,
             None,
             &listener.registry(),
-            Arc::new(crate::cluster_control::NoopApplyHook),
+            hook,
             true,
             None,
-            None,
+            maps,
             None,
         )
         .await
@@ -320,6 +335,96 @@ mod tests {
         assert_eq!(place(3, &[1]), n(&[3, 2]));
         assert_eq!(place(1, &[1]), n(&[2, 3]));
         assert_eq!(place(3, &[1, 2, 3]), n(&[3, 1, 2]));
+    }
+
+    /// @lemma I-V2. What is stored in the bootstrap namespace lies in the
+    /// bootstrap shard, which would be in no map made for it later: a file
+    /// stored before would have no order with what is said about it after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bootstrap_namespace_never_gets_a_map() {
+        let default = bootstrap_namespace();
+        let control = control().await;
+        let audit = Arc::new(AuditLog::new());
+        let raft_store = Arc::new(kiseki_log::RaftShardStore::new(
+            1,
+            std::collections::BTreeMap::new(),
+            None,
+        ));
+        let gateway = ControlPlaneNamespaces {
+            control: Arc::clone(&control),
+            registry: Arc::new(ControlRaftRegistry::new(Arc::clone(&control), 1)),
+            audit: recorder(Arc::clone(&audit) as _),
+            raft_runtime: raft_store.raft_runtime_handle(),
+            raft_store,
+            active_nodes: vec![NodeId(1)],
+        };
+        let touched = gateway.provision(default, OrgId(uuid::Uuid::from_u128(1)));
+        let touched = tokio::time::timeout(Duration::from_secs(5), touched).await;
+        touched.expect("it is there already").unwrap();
+        assert!(trail(&audit).is_empty(), "nothing was created");
+
+        for named in ["default".to_owned(), default.0.to_string()] {
+            let ControlCommand::CreateNamespace {
+                tenant_id,
+                shards,
+                fidelity,
+                ..
+            } = first_touch_command(default, TENANT, &[NodeId(1)])
+            else {
+                unreachable!()
+            };
+            let create = ControlCommand::CreateNamespace {
+                namespace_id: named.clone(),
+                tenant_id,
+                shards,
+                fidelity,
+            };
+            let answer = control.submit(create).await.unwrap();
+            assert!(
+                matches!(answer, ControlResponse::NamespaceExists { .. }),
+                "{answer:?}"
+            );
+            assert!(control.state().namespace(&named).await.is_none());
+        }
+        // Its runtime must not be dropped on an async thread.
+        tokio::task::spawn_blocking(move || drop(gateway))
+            .await
+            .unwrap();
+    }
+
+    /// @lemma I-V2. A node learns of a namespace from the hook. By then it has
+    /// the namespace's shards, or it could not say where a write belongs.
+    #[tokio::test]
+    async fn a_node_has_the_map_before_the_namespace() {
+        struct Registrar {
+            maps: Arc<NamespaceShardMapStore>,
+            mapped: std::sync::Mutex<Vec<bool>>,
+        }
+        impl crate::cluster_control::ApplyHook for Registrar {
+            fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {}
+            fn on_namespace_applied(&self, ns: &str, tenant: OrgId, _: &NamespaceFidelity) {
+                let mapped = self.maps.get(ns, tenant).is_ok();
+                self.mapped.lock().unwrap().push(mapped);
+            }
+            fn on_split(&self, _: &str, _: ShardId, _: ShardId, _: NodeId) {}
+            fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
+            fn on_retire(&self, _: &str, _: ShardId) {}
+        }
+        let maps = Arc::new(NamespaceShardMapStore::new());
+        let hook = Arc::new(Registrar {
+            maps: Arc::clone(&maps),
+            mapped: std::sync::Mutex::default(),
+        });
+        let control = control_with(Arc::clone(&hook) as _, Some(maps)).await;
+        let create = first_touch_command(NS, TENANT, &[NodeId(1)]);
+        control.submit(create).await.unwrap();
+        for _ in 0..500 {
+            if !hook.mapped.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*hook.mapped.lock().unwrap(), [true]);
     }
 
     /// Two gateways touch one bucket. Both succeed, the shard map keeps the

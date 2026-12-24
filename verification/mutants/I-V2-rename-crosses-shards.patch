@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4125,7 +4125,7 @@
-         // I-L8: names have no order across shards. Nodes that apply two shards
-         // in a different order would keep different files on the new name.
-         let one_shard = self.shards_of(tenant_id, ns) <= 1;
--        if !one_shard && change.to.is_some() {
-+        if false { // MUTANT
-             return Err(GatewayError::CrossShardRename);
+@@ -4163,7 +4163,7 @@
+         // different one would keep different files on the new name.
+         if let Some(to) = &change.to {
+             let to = key.token(ns, to).0;
+-            if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
++            if false && self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard { // MUTANT
+                 return Err(GatewayError::CrossShardRename);
+             }
          }
-         // As a delete: a write acknowledged before this must be in the log

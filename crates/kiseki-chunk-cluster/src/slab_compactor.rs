@@ -31,9 +31,10 @@ use std::time::Duration;
 
 use kiseki_chunk::slab::{encode_slab, SlabBuilder};
 use kiseki_chunk::AsyncChunkOps;
-use kiseki_common::ids::{ChunkId, NamespaceId, OrgId, ShardId};
-use kiseki_common::ChunkRefLocation;
-use kiseki_composition::composition::CompositionStore;
+use kiseki_common::ids::{ChunkId, CompositionId, NamespaceId, ShardId};
+use kiseki_common::{ChunkRefLocation, SlabId};
+use kiseki_composition::composition::{Composition, CompositionStore};
+use kiseki_composition::CompositionOps as _;
 use kiseki_log::traits::LogOps;
 
 use crate::slab_store::SlabBacklogRegistry;
@@ -60,22 +61,73 @@ pub struct CompactorCfg {
     /// view; the caller (runtime) hands in the namespaces whose
     /// compositions might have pending migrations. Empty → no-op.
     pub namespaces: Vec<NamespaceId>,
-    /// Owning tenant (passed through into emitted deltas; unused for
-    /// migration semantics but kept for log-bridge symmetry).
-    pub tenant_id: OrgId,
-    /// Shard this compactor is responsible for. The migration delta's
-    /// `shard_id` is set to this; the slab id is fresh per slab.
-    pub shard_id: ShardId,
+}
+
+/// The shard an object is in; `None` if this node cannot tell now.
+pub type ShardOf = dyn Fn(&Composition) -> Option<ShardId> + Send + Sync;
+
+/// Where migrations are logged: in the shard of each object, for its tenant
+/// (I-V2). In any other shard nodes would meet one before the object's Create,
+/// or after its Delete, and differ.
+pub struct MigrationLog<'a, L: LogOps + ?Sized> {
+    /// The log.
+    pub log: &'a L,
+    /// This node's objects.
+    pub compositions: &'a CompositionStore,
+    /// Finds an object's shard.
+    pub shard_of: &'a ShardOf,
+}
+
+impl<L: LogOps + ?Sized> MigrationLog<'_, L> {
+    /// Whether the log has it. An object that is gone has nothing to migrate.
+    async fn emit(
+        &self,
+        id: CompositionId,
+        pool: &str,
+        slab: SlabId,
+        entries: &[(u32, u64, u32)],
+    ) -> bool {
+        let row = match self.compositions.get(id) {
+            Ok(row) => row,
+            Err(e) => {
+                tracing::debug!(comp_id = %id.0, error = %e, "slab: no object to migrate");
+                return false;
+            }
+        };
+        let Some(shard) = (self.shard_of)(&row) else {
+            tracing::warn!(comp_id = %id.0, "slab: cannot tell the object's shard");
+            return false;
+        };
+        let sent = kiseki_composition::log_bridge::emit_migrate_chunk_locations(
+            self.log,
+            shard,
+            row.tenant_id,
+            id,
+            row.hashed_key,
+            pool,
+            slab,
+            entries,
+        );
+        if let Err(e) = sent.await {
+            tracing::warn!(
+                comp_id = %id.0,
+                shard_id = %shard.0,
+                error = %e,
+                "slab: migration not logged",
+            );
+            return false;
+        }
+        true
+    }
 }
 
 /// One pass of the compactor's main loop, split out so the runtime
 /// task wrapper can be tested without spawning tokio tasks.
 pub async fn run_one_pass<L>(
     cfg: &CompactorCfg,
-    compositions: &Arc<CompositionStore>,
     local_chunks: &Arc<dyn AsyncChunkOps>,
     slab_store: &dyn SlabStore,
-    log: &L,
+    log: &MigrationLog<'_, L>,
     backlog: Arc<parking_lot::Mutex<kiseki_chunk::slab::SlabBacklog>>,
 ) -> usize
 where
@@ -94,7 +146,7 @@ where
     let mut staged_total_offset: u64 = 0;
 
     for ns_id in &cfg.namespaces {
-        let comps = compositions.list_namespace_compositions(*ns_id);
+        let comps = log.compositions.list_namespace_compositions(*ns_id);
         for comp in comps {
             for (idx, cid) in comp.chunks.iter().map(|r| &r.chunk_id).enumerate() {
                 let loc = comp.location_for(idx);
@@ -150,8 +202,6 @@ where
                         &cfg.pool,
                         cfg.data_shards,
                         cfg.parity_shards,
-                        cfg.tenant_id,
-                        cfg.shard_id,
                         &mut builder,
                         &mut staged_by_comp,
                         slab_store,
@@ -171,8 +221,6 @@ where
             &cfg.pool,
             cfg.data_shards,
             cfg.parity_shards,
-            cfg.tenant_id,
-            cfg.shard_id,
             &mut builder,
             &mut staged_by_comp,
             slab_store,
@@ -189,15 +237,13 @@ async fn flush_slab<L>(
     pool: &str,
     data_shards: u16,
     parity_shards: u16,
-    tenant_id: OrgId,
-    shard_id: ShardId,
     builder: &mut SlabBuilder,
     staged_by_comp: &mut std::collections::HashMap<
         kiseki_common::ids::CompositionId,
         Vec<(u32, u64, u32, ChunkId)>,
     >,
     slab_store: &dyn SlabStore,
-    log: &L,
+    log: &MigrationLog<'_, L>,
 ) -> usize
 where
     L: LogOps + ?Sized,
@@ -251,25 +297,9 @@ where
             .iter()
             .map(|(idx, off, len, _cid)| (*idx, *off, *len))
             .collect();
-        if let Err(e) = kiseki_composition::log_bridge::emit_migrate_chunk_locations(
-            log,
-            shard_id,
-            tenant_id,
-            comp_id,
-            pool,
-            slab_id,
-            &payload_entries,
-        )
-        .await
-        {
-            tracing::warn!(
-                comp_id = %comp_id.0,
-                error = %e,
-                "slab compactor: emit_migrate_chunk_locations failed",
-            );
-            continue;
+        if log.emit(comp_id, pool, slab_id, &payload_entries).await {
+            migrated += entries.len();
         }
-        migrated += entries.len();
     }
     let _ = total_chunks;
     migrated
@@ -290,10 +320,8 @@ pub async fn run_maintenance_pass<L>(
     pool: &str,
     data_shards: u16,
     parity_shards: u16,
-    tenant_id: OrgId,
-    shard_id: ShardId,
     slab_store: &dyn crate::slab_store::SlabStoreMaintainable,
-    log: &L,
+    log: &MigrationLog<'_, L>,
     rewrite_threshold: f64,
 ) -> usize
 where
@@ -439,23 +467,7 @@ where
             );
         }
         for (comp_id, entries) in by_comp {
-            if let Err(e) = kiseki_composition::log_bridge::emit_migrate_chunk_locations(
-                log,
-                shard_id,
-                tenant_id,
-                comp_id,
-                pool,
-                new_slab_id,
-                &entries,
-            )
-            .await
-            {
-                tracing::warn!(
-                    comp_id = %comp_id.0,
-                    error = %e,
-                    "slab maintenance: emit_migrate_chunk_locations failed",
-                );
-            }
+            log.emit(comp_id, pool, new_slab_id, &entries).await;
         }
         rewritten += 1;
     }
@@ -471,6 +483,7 @@ pub fn spawn(
     local_chunks: Arc<dyn AsyncChunkOps>,
     slab_store: Arc<dyn SlabStore>,
     log: Arc<dyn LogOps + Send + Sync>,
+    shard_of: Arc<ShardOf>,
     backlog_registry: Arc<SlabBacklogRegistry>,
 ) {
     let pool = cfg.pool.clone();
@@ -482,21 +495,103 @@ pub fn spawn(
             tick.tick().await;
             let migrated = run_one_pass(
                 &cfg,
-                &compositions,
                 &local_chunks,
                 slab_store.as_ref(),
-                log.as_ref(),
+                &MigrationLog {
+                    log: log.as_ref(),
+                    compositions: &compositions,
+                    shard_of: shard_of.as_ref(),
+                },
                 Arc::clone(&backlog),
             )
             .await;
             if migrated > 0 {
                 tracing::info!(
                     pool = %cfg.pool,
-                    shard_id = %cfg.shard_id.0,
                     migrated_chunks = migrated,
                     "slab compactor: pass complete",
                 );
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiseki_common::ids::{NodeId, OrgId, SequenceNumber};
+    use kiseki_composition::log_bridge::build_chunk_and_delta_request;
+    use kiseki_log::delta::OperationType;
+    use kiseki_log::shard::ShardConfig;
+    use kiseki_log::traits::ReadDeltasRequest;
+    use kiseki_log::MemShardStore;
+
+    /// @lemma I-V2. A migration follows the object's Create in one shard, for
+    /// the object's tenant. Before, every one was logged in shard 1 for
+    /// tenant 1, whatever the object.
+    #[tokio::test]
+    async fn a_migration_is_in_the_objects_shard() {
+        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+        let tenant = OrgId(uuid::Uuid::from_u128(7));
+        let ns = NamespaceId(uuid::Uuid::from_u128(5));
+        let id = CompositionId(uuid::Uuid::from_u128(9));
+        let key = [0x90; 32];
+        let mut half = [0; 32];
+        half[0] = 0x80;
+
+        let log = MemShardStore::new();
+        for (n, start, end) in [(1, [0; 32], half), (2, half, [0xff; 32])] {
+            log.create_shard(shard(n), tenant, NodeId(1), ShardConfig::default());
+            log.update_shard_range(shard(n), start, end);
+        }
+        let create =
+            kiseki_composition::encode_composition_create_payload(id, ns, 0, None, &[], None);
+        let operation = OperationType::Create;
+        let create =
+            build_chunk_and_delta_request(shard(2), tenant, operation, key, vec![], create, vec![]);
+        log.append_chunk_and_delta(create).await.unwrap();
+
+        let store = Arc::new(CompositionStore::new());
+        store.add_namespace(kiseki_composition::namespace::Namespace {
+            id: ns,
+            tenant_id: tenant,
+            shard_id: shard(1),
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
+        });
+        let mut hydrator =
+            kiseki_composition::CompositionHydrator::new(Arc::clone(&store), shard(2));
+        assert_eq!(hydrator.poll(&log).await, 1);
+
+        let migrations = MigrationLog {
+            log: &log,
+            compositions: &store,
+            shard_of: &move |row| Some(shard(if row.hashed_key < half { 1 } else { 2 })),
+        };
+        let slab = SlabId(uuid::Uuid::from_u128(3));
+        assert!(migrations.emit(id, "hot", slab, &[]).await);
+        // Nothing is said about an object that is gone.
+        let gone = CompositionId(uuid::Uuid::from_u128(10));
+        assert!(!migrations.emit(gone, "hot", slab, &[]).await);
+
+        let entries = |n| {
+            log.read_deltas(ReadDeltasRequest {
+                shard_id: shard(n),
+                from: SequenceNumber(1),
+                to: SequenceNumber(10),
+            })
+        };
+        assert_eq!(entries(1).await.unwrap().len(), 0);
+        let there = entries(2).await.unwrap();
+        let [_, migration] = there.as_slice() else {
+            panic!("{there:?}");
+        };
+        let header = &migration.header;
+        assert_eq!(header.operation, OperationType::MigrateChunkLocations);
+        assert_eq!((header.hashed_key, header.tenant_id), (key, tenant));
+    }
 }

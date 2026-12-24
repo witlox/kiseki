@@ -1185,7 +1185,7 @@ async fn an_object_read_confirms_the_namespace_shard_as_well_as_the_mapped_ones(
         }],
     )
     .expect("register");
-    gw.set_shard_map(map);
+    gw.set_shard_map(map, None);
     log.index_of.lock().unwrap().insert(mapped, 0);
     log.index_of.lock().unwrap().insert(test_shard(), 4);
 

@@ -1,0 +1,481 @@
+//! A namespace whose names are spread over several shards. The shards have no
+//! common order, so each node applies them in its own.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+#[path = "common/hydrate.rs"]
+#[allow(dead_code)] // `apply` is for tests whose log is a spy
+mod hydrate;
+
+use kiseki_chunk::store::ChunkStore;
+use kiseki_chunk::AsyncChunkOps;
+use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
+use kiseki_common::tenancy::KeyEpoch;
+use kiseki_composition::composition::{CompositionOps as _, CompositionStore};
+use kiseki_composition::hydrator::CompositionHydrator;
+use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
+use kiseki_composition::HydratorRegistry;
+use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
+use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::error::GatewayError;
+use kiseki_gateway::mem_gateway::InMemoryGateway;
+use kiseki_gateway::ops::{
+    GatewayOps as _, ReadRequest, ReadResponse, WriteRequest, WriteResponse, WriteSurface,
+};
+use kiseki_log::shard::ShardConfig;
+use kiseki_log::traits::LogOps;
+use kiseki_log::MemShardStore;
+
+const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(1));
+const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
+/// Every namespace's own shard. It has its policy and is in no map.
+const HOME: ShardId = ShardId(uuid::Uuid::from_u128(1));
+
+struct Cluster {
+    log: Arc<MemShardStore>,
+    map: Arc<NamespaceShardMapStore>,
+    shards: Vec<ShardId>,
+    chunks: Arc<dyn AsyncChunkOps>,
+}
+
+impl Cluster {
+    fn new() -> Self {
+        let map = Arc::new(NamespaceShardMapStore::new());
+        let nodes = [1, 2, 3].map(NodeId);
+        let config = ShardTopologyConfig::default();
+        let ns = NS.0.to_string();
+        map.create_namespace(&ns, TENANT, &config, &nodes, None)
+            .unwrap();
+        let log = Arc::new(MemShardStore::new());
+        let ranges = map.get(&ns, TENANT).unwrap().shards;
+        assert!(ranges.len() > 2);
+        log.create_shard(HOME, TENANT, NodeId(1), ShardConfig::default());
+        for r in &ranges {
+            log.create_shard(r.shard_id, TENANT, NodeId(1), ShardConfig::default());
+            log.update_shard_range(r.shard_id, r.range_start, r.range_end);
+        }
+        Self {
+            log,
+            map,
+            shards: std::iter::once(HOME)
+                .chain(ranges.iter().map(|r| r.shard_id))
+                .collect(),
+            chunks: kiseki_chunk::arc_async(ChunkStore::new()),
+        }
+    }
+
+    /// A node that has applied nothing.
+    fn node(&self) -> InMemoryGateway {
+        let log = Arc::clone(&self.log) as Arc<dyn LogOps + Send + Sync>;
+        let store = CompositionStore::new().with_log(log);
+        store.add_namespace(kiseki_composition::namespace::Namespace {
+            id: NS,
+            tenant_id: TENANT,
+            shard_id: HOME,
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
+        });
+        let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
+        let gw = InMemoryGateway::new(store, Arc::clone(&self.chunks), key)
+            .with_tenant_keys(hydrate::tenant_keys());
+        gw.set_shard_map(Arc::clone(&self.map), None);
+        gw
+    }
+
+    /// A node that follows every shard.
+    fn live(&self) -> InMemoryGateway {
+        let gw = self.node();
+        let log = Arc::clone(&self.log) as _;
+        let hydrators = HydratorRegistry::new(gw.compositions_handle(), log, None)
+            .with_name_keys(hydrate::tenant_keys());
+        for shard in &self.shards {
+            hydrators.register(*shard);
+        }
+        gw
+    }
+
+    /// What a node has that applies one shard after the other.
+    async fn after<'a>(&self, shards: impl Iterator<Item = &'a ShardId>) -> Names {
+        let gw = self.node();
+        for shard in shards {
+            let mut hydrator = CompositionHydrator::new(gw.compositions_handle(), *shard)
+                .with_name_keys(hydrate::tenant_keys());
+            while hydrator.poll(self.log.as_ref()).await > 0 {}
+        }
+        names(&gw).await
+    }
+
+    /// Two names in one shard, and one in another.
+    async fn three_names(&self, gw: &InMemoryGateway) -> [String; 3] {
+        let mut by_shard: std::collections::HashMap<ShardId, Vec<String>> =
+            std::collections::HashMap::new();
+        for n in 0..40 {
+            let name = format!("probe-{n}");
+            let id = put(gw, &name).await;
+            by_shard.entry(shard_of(gw, id)).or_default().push(name);
+        }
+        let (home, mut two) = by_shard
+            .clone()
+            .into_iter()
+            .find(|(_, n)| n.len() > 1)
+            .unwrap();
+        let other = by_shard
+            .into_iter()
+            .find(|(shard, _)| *shard != home)
+            .unwrap();
+        [two.remove(0), two.remove(0), other.1[0].clone()]
+    }
+}
+
+/// Every name with its object and file.
+type Names = Vec<(String, CompositionId, CompositionId)>;
+
+async fn names(gw: &InMemoryGateway) -> Names {
+    let files = gw.list_files(TENANT, NS).await.unwrap();
+    let mut names: Names = files
+        .into_iter()
+        .map(|f| (f.name, f.object, f.file))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names
+}
+
+fn shard_of(gw: &InMemoryGateway, id: CompositionId) -> ShardId {
+    gw.shard_of(&gw.compositions_handle().get(id).unwrap())
+        .unwrap()
+}
+
+fn write(name: Option<&str>, surface: WriteSurface) -> WriteRequest {
+    WriteRequest {
+        tenant_id: TENANT,
+        namespace_id: NS,
+        data: b"data".to_vec(),
+        name: name.map(str::to_owned),
+        conditional: None,
+        workflow_ref: None,
+        idempotency_key: None,
+        forwarded_from_node: None,
+        comp_id_override: None,
+        tier: None,
+        surface,
+        continues: None,
+        content_type: None,
+    }
+}
+
+/// An S3 PUT that this node has applied.
+async fn put(gw: &InMemoryGateway, name: &str) -> CompositionId {
+    let put = gw.write(write(Some(name), WriteSurface::S3)).await.unwrap();
+    for _ in 0..500 {
+        if gw.compositions_handle().get(put.composition_id).is_ok() {
+            return put.composition_id;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("never applied");
+}
+
+fn change(id: u128, file: CompositionId, name: &str, to: Option<&str>) -> NamedChange {
+    NamedChange {
+        id: uuid::Uuid::from_u128(id),
+        namespace_id: NS,
+        file,
+        name: name.into(),
+        to: to.map(str::to_owned),
+    }
+}
+
+/// @lemma I-V2. What happened to a name is in one shard, so every node has the
+/// same names whatever order it applies the shards in. Before, a Create went by
+/// its object's id: a node that met the first of two after the Delete of the
+/// second had the deleted name for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_agree_in_whatever_order_they_apply_the_shards() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let key = |n: u32, what: &str| format!("{what}-{n}");
+    for n in 0..12 {
+        // Replaced, then deleted.
+        put(&gw, &key(n, "gone")).await;
+        let last = put(&gw, &key(n, "gone")).await;
+        gw.delete(TENANT, NS, last).await.unwrap();
+        // Replaced, and what was replaced deleted by its id.
+        let first = put(&gw, &key(n, "kept")).await;
+        put(&gw, &key(n, "kept")).await;
+        gw.delete(TENANT, NS, first).await.unwrap();
+    }
+    let here = names(&gw).await;
+    assert_eq!(here.len(), 12);
+    let up = cluster.after(cluster.shards.iter()).await;
+    let down = cluster.after(cluster.shards.iter().rev()).await;
+    assert_eq!(up, here);
+    assert_eq!(down, here);
+}
+
+/// @lemma I-V2. The same for objects: none that was deleted by its id, name or
+/// not, comes back with a Create that a node applies later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_object_stays_deleted_on_every_node() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let mut gone = Vec::new();
+    for n in 0..12 {
+        let replaced = put(&gw, &format!("k{n}")).await;
+        put(&gw, &format!("k{n}")).await;
+        let nameless = gw.write(write(None, WriteSurface::Nfs)).await.unwrap();
+        for id in [replaced, nameless.composition_id] {
+            gw.delete(TENANT, NS, id).await.unwrap();
+            gone.push(id);
+        }
+    }
+    let late = cluster.node();
+    for shard in cluster.shards.iter().rev() {
+        let mut hydrator = CompositionHydrator::new(late.compositions_handle(), *shard)
+            .with_name_keys(hydrate::tenant_keys());
+        while hydrator.poll(cluster.log.as_ref()).await > 0 {}
+    }
+    for id in gone {
+        assert!(late.compositions_handle().get(id).is_err());
+    }
+}
+
+/// I-L8: a rename needs both names in one shard. A file keeps its identity in
+/// a namespace with several, and a directory can be made there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_is_refused_only_across_shards() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let [from, near, far] = cluster.three_names(&gw).await;
+    let file = put(&gw, "f").await;
+    let dir = NodeCreate {
+        kind: NodeKind::Directory,
+        condition: NameCondition::Absent,
+        ..NodeCreate::default()
+    };
+    gw.create_node(TENANT, NS, "d", dir).await.unwrap();
+
+    // What NFS creates is where a PUT of the same name would be.
+    for n in 0..8 {
+        let (name, node) = (format!("n{n}"), NodeCreate::default());
+        gw.create_node(TENANT, NS, &name, node).await.unwrap();
+        let made = names(&gw).await.into_iter().find(|n| n.0 == name).unwrap();
+        let shard = shard_of(&gw, made.1);
+        assert_eq!(shard, shard_of(&gw, put(&gw, &name).await), "{name}");
+    }
+
+    let there = names(&gw).await;
+    let file_of = |names: &Names, name: &str| names.iter().find(|n| n.0 == name).map(|n| n.2);
+    let moved = file_of(&there, &from).unwrap();
+    let refused = gw
+        .change_name(TENANT, change(1, moved, &from, Some(&far)))
+        .await;
+    assert!(matches!(refused, Err(GatewayError::CrossShardRename)));
+    gw.change_name(TENANT, change(2, moved, &from, Some(&near)))
+        .await
+        .unwrap();
+
+    // The next version of a file is in the file's shard, whatever its id says.
+    let mut flushed = moved;
+    for n in 0..8 {
+        let mut flush = write(None, WriteSurface::Nfs);
+        flush.continues = Some(moved);
+        flush.data = vec![n; 4];
+        let before = shard_of(&gw, flushed);
+        flushed = gw.write(flush).await.unwrap().composition_id;
+        names(&gw).await;
+        assert_eq!(shard_of(&gw, flushed), before);
+    }
+    gw.change_name(TENANT, change(3, file, "f", None))
+        .await
+        .unwrap();
+
+    let here = names(&gw).await;
+    assert_eq!(file_of(&here, &from), None);
+    assert_eq!(file_of(&here, "f"), None);
+    assert!(here.contains(&(near, flushed, moved)));
+    let down = cluster.after(cluster.shards.iter().rev()).await;
+    assert_eq!(down, here);
+}
+
+/// @lemma I-V2. A node can have a namespace before its shard map. It refuses
+/// what it cannot route: before, it stored it in the namespace's own shard,
+/// which has no order with the shard that the name belongs to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_the_map_takes_no_write() {
+    let cluster = Cluster::new();
+    let ready = cluster.live();
+    let file = put(&ready, "f").await;
+    let no_maps = || Arc::new(NamespaceShardMapStore::new());
+    let gw = cluster.live();
+    names(&gw).await;
+    gw.set_shard_map(no_maps(), Some(NamespaceId(uuid::Uuid::from_u128(2))));
+
+    let refused = |answer: Result<(), GatewayError>| {
+        assert!(
+            matches!(answer, Err(GatewayError::ServiceUnavailable(_))),
+            "{answer:?}"
+        );
+    };
+    let put_f = gw.write(write(Some("f"), WriteSurface::S3)).await;
+    refused(put_f.map(|_| ()));
+    let nameless = gw.write(write(None, WriteSurface::Nfs)).await;
+    refused(nameless.map(|_| ()));
+    refused(gw.delete(TENANT, NS, file).await);
+    refused(gw.change_name(TENANT, change(1, file, "f", None)).await);
+    let made = gw.create_node(TENANT, NS, "d", NodeCreate::default()).await;
+    refused(made.map(|_| ()));
+    assert!(gw
+        .shard_of(&gw.compositions_handle().get(file).unwrap())
+        .is_err());
+
+    // The namespace that has no map by design has its own shard.
+    gw.set_shard_map(no_maps(), Some(NS));
+    let stored = put(&gw, "g").await;
+    assert_eq!(shard_of(&gw, stored), HOME);
+}
+
+/// @lemma I-V2. A multipart completion is in its name's shard. One that is
+/// tried again makes the same object, so it cannot have another name: a first
+/// try that got into the log would be in the shard of the first name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_is_in_the_shard_of_its_one_name() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let [name, _, other] = cluster.three_names(&gw).await;
+    let upload = gw.start_multipart(NS).await.unwrap();
+    gw.upload_part(&upload, 1, b"data").await.unwrap();
+    let default = Some(NamespaceId(uuid::Uuid::from_u128(2)));
+    gw.set_shard_map(Arc::new(NamespaceShardMapStore::new()), default);
+    let refused = gw.complete_multipart(&upload, Some(&name)).await;
+    assert!(
+        matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+        "{refused:?}"
+    );
+
+    gw.set_shard_map(Arc::clone(&cluster.map), default);
+    for wrong in [Some(other.as_str()), None] {
+        gw.complete_multipart(&upload, wrong).await.unwrap_err();
+    }
+    let made = gw.complete_multipart(&upload, Some(&name)).await.unwrap();
+    let named = put(&gw, &name).await;
+    assert_eq!(shard_of(&gw, made), shard_of(&gw, named));
+    assert!(names(&gw).await.iter().any(|n| n.1 == named));
+}
+
+/// One file that a flush replaces right after its name was looked up: the
+/// object found first is gone, and the file was there all the time.
+struct ReplacedMeanwhile(std::sync::atomic::AtomicU32);
+
+#[async_trait::async_trait]
+impl kiseki_gateway::ops::GatewayOps for ReplacedMeanwhile {
+    async fn lookup_object_by_name(
+        &self,
+        _: OrgId,
+        _: NamespaceId,
+        name: &str,
+    ) -> Result<Option<CompositionId>, GatewayError> {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The object of `gone` was deleted and its name stays: no retry helps.
+        let n = if name == "gone" { 0 } else { n.min(1) };
+        Ok(Some(CompositionId(uuid::Uuid::from_u128(n.into()))))
+    }
+    async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
+        if req.composition_id.0.is_nil() {
+            return Err(GatewayError::NotFound("replaced".into()));
+        }
+        Ok(ReadResponse {
+            data: b"new".to_vec(),
+            eof: true,
+            content_type: None,
+        })
+    }
+    async fn write(&self, _: WriteRequest) -> Result<WriteResponse, GatewayError> {
+        unreachable!()
+    }
+    async fn delete(&self, _: OrgId, _: NamespaceId, _: CompositionId) -> Result<(), GatewayError> {
+        unreachable!()
+    }
+}
+
+/// Clause (R). S3 and native answer a read by name with the object that has
+/// the name now, and its `ETag`.
+#[tokio::test]
+async fn a_read_by_name_follows_a_replacement() {
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+    let gw = || ReplacedMeanwhile(std::sync::atomic::AtomicU32::new(0));
+    let now = uuid::Uuid::from_u128(1).to_string();
+    for (method, key, status) in [
+        ("GET", "f", 200),
+        ("HEAD", "f", 200),
+        ("GET", "gone", 404),
+        ("HEAD", "gone", 404),
+    ] {
+        let s3 = kiseki_gateway::s3::S3Gateway::new(gw());
+        let app = kiseki_gateway::s3_server::s3_router(s3, TENANT);
+        let request = Request::builder().method(method).uri(format!("/b/{key}"));
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        let answer = app.oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), status, "{method} {key}");
+        if status == 200 {
+            assert_eq!(answer.headers()["etag"], format!("\"{now}\""));
+        }
+    }
+}
+
+/// The same for the native verbs.
+#[tokio::test]
+async fn a_native_read_by_name_follows_a_replacement() {
+    use kiseki_gateway::native::{tcp_framed::TcpFramedPrincipal, ServerImpl, SigningKeys};
+    use kiseki_gateway::ops::ReadSurface;
+    use kiseki_proto::v1::native::{self as np, get_object_request, head_object_request};
+    let keys = || {
+        Arc::new(SigningKeys::new(
+            &SystemMasterKey::new([1; 32], KeyEpoch(1)),
+            60_000,
+        ))
+    };
+    let server = || {
+        let gw = ReplacedMeanwhile(std::sync::atomic::AtomicU32::new(0));
+        ServerImpl::new(Arc::new(gw), keys())
+    };
+    let who = TcpFramedPrincipal::new("", kiseki_proto::native_contract::ConnectionId(0));
+    let control = || {
+        Some(np::ControlFields {
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: TENANT.0.to_string(),
+            }),
+            idempotency_key: vec![1; 16],
+            workflow_ref: String::new(),
+            cache_hint: None,
+            conditional: None,
+            forwarded_from_node: None,
+        })
+    };
+    let namespace_id = || {
+        Some(kiseki_proto::v1::NamespaceId {
+            value: NS.0.to_string(),
+        })
+    };
+    for (name, there) in [("f", true), ("gone", false)] {
+        let get = np::GetObjectRequest {
+            control: control(),
+            namespace_id: namespace_id(),
+            key: Some(get_object_request::Key::Name(name.into())),
+            ..Default::default()
+        };
+        let got = server().get_object_as(&who, get, ReadSurface::Object).await;
+        assert_eq!(got.is_ok_and(|got| got.data == b"new"), there, "GET {name}");
+        let head = np::HeadObjectRequest {
+            control: control(),
+            namespace_id: namespace_id(),
+            key: Some(head_object_request::Key::Name(name.into())),
+        };
+        assert_eq!(server().head_object(&who, head).await.is_ok(), there);
+    }
+}

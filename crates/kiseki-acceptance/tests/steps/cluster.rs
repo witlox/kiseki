@@ -1233,9 +1233,7 @@ async fn then_key_out_of_range(w: &mut KisekiWorld, _shard: u32) {
 #[then("the gateway refreshes its shard map via GetNamespaceShardMap")]
 async fn then_gateway_refreshes(w: &mut KisekiWorld) {
     // Re-attach the shard map store (simulates cache refresh).
-    w.legacy
-        .gateway
-        .set_shard_map(Arc::clone(&w.legacy.shard_map_store));
+    w.attach_shard_map();
     // Restore the correct ranges on all shards.
     let tenant_id = w.ensure_tenant("org-pharma");
     let map = w

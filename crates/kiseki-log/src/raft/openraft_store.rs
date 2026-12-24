@@ -575,23 +575,7 @@ impl OpenRaftLogStore {
     /// stay inline to keep the two methods diff-comparable during the
     /// ADR-042 §4 review. That review has landed, and six copies of a
     /// correctness check is how the drift above happened.
-    /// Admit a write against this shard's effective state (I-O6): the W4
-    /// maintenance flag, else the replicated lifecycle state, through the
-    /// proven kernel. Advisory: the apply side does not re-check, so a state
-    /// change that commits between this check and the write's commit does
-    /// not refuse it (adversary review of #470, F2b; owed).
-    ///
-    /// # Errors
-    /// As [`ShardState::admit_write`].
-    pub async fn admit_write(&self) -> Result<(), LogError> {
-        self.state
-            .lock()
-            .await
-            .effective_state()
-            .admit_write(self.shard_id)
-    }
-
-    async fn precheck_append(&self, hashed_key: &[u8; 32]) -> Result<(), LogError> {
+    pub(crate) async fn precheck_append(&self, hashed_key: &[u8; 32]) -> Result<(), LogError> {
         let inner = self.state.lock().await;
         inner.effective_state().admit_write(self.shard_id)?;
         if !kiseki_common::shard_range::key_in_shard_range_bytes32(
@@ -1467,6 +1451,10 @@ impl OpenRaftLogStore {
 
     /// Compact deltas: keep only the latest delta per `hashed_key`,
     /// remove tombstones below the GC boundary.
+    ///
+    /// Not for production in this form, and nothing calls it there: a key
+    /// stands for a name (ADR-033 §6), and the deltas about a name are not
+    /// each a newer version of the one before (I-V2).
     ///
     /// Returns the number of deltas removed.
     pub async fn compact_shard(&self) -> Result<u64, LogError> {

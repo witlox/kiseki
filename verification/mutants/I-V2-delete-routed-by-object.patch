@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3070,6 +3070,7 @@
+         // If this fails nothing has changed here, and the client can try again.
+         let mut logged = None;
+         if let Some(ref log) = log {
++            let hashed_key = { let _ = hashed_key; kiseki_composition::composition_hash_key(namespace_id, composition_id) }; // MUTANT
+             let routed_shard = self.write_shard(tenant_id, namespace_id, shard_id, &hashed_key)?;
+             let payload = kiseki_composition::encode_composition_delete_payload(composition_id);
+             tracing::debug!(

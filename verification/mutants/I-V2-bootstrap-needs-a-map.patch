@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2758,7 +2758,7 @@
+         };
+         let map = maps.get(&namespace_id.0.to_string(), tenant_id).ok();
+         map.and_then(|map| kiseki_control::shard_topology::route_to_shard(&map, hashed_key))
+-            .or_else(|| (unmapped == Some(namespace_id)).then_some(home))
++            .or_else(|| { let _ = unmapped; None::<kiseki_common::ids::ShardId> } /* MUTANT */)
+             .ok_or_else(|| {
+                 GatewayError::ServiceUnavailable(format!(
+                     "this node does not know the shards of namespace {} yet",

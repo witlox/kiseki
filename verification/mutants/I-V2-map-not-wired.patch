@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -2973,7 +2973,7 @@
+     // the namespace's primary `comp.shard_id`, which is what the
+     // 2026-05-17 RCA traced "PUT throughput stuck at 1% of GET" to.
+     // Before anything is started that asks the gateway for a shard.
+-    if let Some(sm) = shard_map_store_for_gateway.as_ref() {
++    if let Some(sm) = shard_map_store_for_gateway.as_ref().filter(|_| false) { // MUTANT
+         gw.set_shard_map(Arc::clone(sm), Some(bootstrap_ns));
+         tracing::info!("gateway shard_map: wired (ADR-033 §5 routing engaged)",);
+     }

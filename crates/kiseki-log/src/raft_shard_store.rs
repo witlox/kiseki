@@ -708,7 +708,11 @@ impl RaftShardStore {
         // fanned or acknowledged. Before 2026-12-20 this path checked only
         // durability and backpressure, so a PUT to a shard in maintenance
         // was acked (adversary review of #470, F2a).
-        self.get_shard(shard_id)?.admit_write().await?;
+        // Its key range too: a writer with an old shard map would put the
+        // name's entry in a shard that no longer has the name (I-V2).
+        self.get_shard(shard_id)?
+            .precheck_append(&intent.append.delta.hashed_key)
+            .await?;
 
         // #261 ACK BACKPRESSURE. Park here, BEFORE the write is accepted,
         // while this shard's acked-but-unincorporated backlog is over the

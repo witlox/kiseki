@@ -2792,8 +2792,7 @@ pub async fn run_main(
     // vs. join as a follower) is the only thing gated on
     // `cfg.bootstrap`.
     let bootstrap_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
-    let bootstrap_ns =
-        kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"default"));
+    let bootstrap_ns = crate::cluster_control::bootstrap_namespace();
     let bootstrap_view = kiseki_common::ids::ViewId(uuid::Uuid::from_u128(1));
     comp_store.add_namespace(kiseki_composition::namespace::Namespace {
         id: bootstrap_ns,
@@ -2966,6 +2965,18 @@ pub async fn run_main(
         gw_builder.install_master_keys(ring);
     }
     let gw = Arc::new(gw_builder);
+    // ADR-033 §5: hand the shard map to the gateway so writes route
+    // by hashed_key range across all shards in the namespace's
+    // topology. The map is hydrated by the control-plane apply path
+    // (every node) — without this `set_shard_map` call the gateway's
+    // `route_to_shard` lookup never fires and every write goes to
+    // the namespace's primary `comp.shard_id`, which is what the
+    // 2026-05-17 RCA traced "PUT throughput stuck at 1% of GET" to.
+    // Before anything is started that asks the gateway for a shard.
+    if let Some(sm) = shard_map_store_for_gateway.as_ref() {
+        gw.set_shard_map(Arc::clone(sm), Some(bootstrap_ns));
+        tracing::info!("gateway shard_map: wired (ADR-033 §5 routing engaged)",);
+    }
 
     // GH #192: gateway namespace registry re-hydration from the
     // control-plane topology Raft. Two halves:
@@ -3115,9 +3126,11 @@ pub async fn run_main(
                         .into_iter()
                         .map(|n| n.id)
                         .collect(),
-                    tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),
-                    shard_id: kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
                 };
+                // Weak, as the slab store: the task must not keep the gateway.
+                let gw_for_shards = Arc::downgrade(&gw);
+                let shard_of: Arc<kiseki_chunk_cluster::slab_compactor::ShardOf> =
+                    Arc::new(move |row| gw_for_shards.upgrade()?.shard_of(row).ok());
                 // Carve out a slab-store handle the compactor owns
                 // (separate Arc from the one passed to the gateway).
                 let slab_store_for_task: Arc<dyn kiseki_chunk::slab::SlabStore> =
@@ -3142,6 +3155,7 @@ pub async fn run_main(
                     local_for_task,
                     Arc::clone(&slab_store_for_task),
                     Arc::clone(&log_for_task),
+                    Arc::clone(&shard_of),
                     registry_for_task,
                 );
 
@@ -3153,8 +3167,7 @@ pub async fn run_main(
                 let maintenance_pool = pool.name.clone();
                 let maintenance_store = Arc::clone(&slab_store);
                 let maintenance_log = Arc::clone(&log_for_task);
-                let maintenance_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
-                let maintenance_shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
+                let maintenance_compositions = gw.compositions_handle();
                 let maintenance_threshold = std::env::var("KISEKI_SLAB_REWRITE_RATIO")
                     .ok()
                     .and_then(|s| s.parse::<f64>().ok())
@@ -3169,10 +3182,12 @@ pub async fn run_main(
                             &maintenance_pool,
                             4,
                             2,
-                            maintenance_tenant,
-                            maintenance_shard,
                             &*maintenance_store,
-                            maintenance_log.as_ref(),
+                            &kiseki_chunk_cluster::slab_compactor::MigrationLog {
+                                log: maintenance_log.as_ref(),
+                                compositions: &maintenance_compositions,
+                                shard_of: shard_of.as_ref(),
+                            },
                             maintenance_threshold,
                         )
                         .await;
@@ -3209,17 +3224,6 @@ pub async fn run_main(
     // zero — and the BDD harness has nothing to assert on.
     gw.set_workflow_table(workflow_table.clone());
 
-    // ADR-033 §5: hand the shard map to the gateway so writes route
-    // by hashed_key range across all shards in the namespace's
-    // topology. The map is hydrated by the control-plane apply path
-    // (every node) — without this `set_shard_map` call the gateway's
-    // `route_to_shard` lookup never fires and every write goes to
-    // the namespace's primary `comp.shard_id`, which is what the
-    // 2026-05-17 RCA traced "PUT throughput stuck at 1% of GET" to.
-    if let Some(sm) = shard_map_store_for_gateway.as_ref() {
-        gw.set_shard_map(Arc::clone(sm));
-        tracing::info!("gateway shard_map: wired (ADR-033 §5 routing engaged)",);
-    }
     // I-CS2: object reads confirm the namespace registry and shard map
     // against the control-plane leader within their staleness bound.
     if let Some(ctrl) = cluster_control_store.as_ref() {

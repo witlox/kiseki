@@ -181,8 +181,8 @@ def bridge_reaches(decl: str, preds: set[str]) -> bool:
     blocks = {
         m.group(1): m.group(2)
         for m in re.finditer(
-            r"\n(?:noncomputable |private |protected )*(?:def|theorem|abbrev|lemma|structure) (\w+)\b"
-            r"(.*?)(?=\n(?:noncomputable |private |protected )*(?:def|theorem|abbrev|lemma|structure) |\Z)",
+            r"\n(?:noncomputable |private |protected )*(?:def|theorem|abbrev|lemma|structure|inductive) (\w+)\b"
+            r"(.*?)(?=\n(?:noncomputable |private |protected )*(?:def|theorem|abbrev|lemma|structure|inductive) |\Z)",
             text,
             re.S,
         )

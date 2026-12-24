@@ -181,8 +181,7 @@ impl LegacyState {
         };
         let gateway = Arc::new(
             InMemoryGateway::new(gw_comps, kiseki_chunk::arc_async(gw_chunks), gw_master)
-                .with_tenant_keys(Arc::clone(&tenant_keys))
-                .with_shard_map(Arc::clone(&shard_map_store)),
+                .with_tenant_keys(Arc::clone(&tenant_keys)),
         );
         gateway.set_telemetry_bus(Arc::clone(&telemetry_bus));
         let nfs_gw = NfsGateway::new(Arc::clone(&gateway));

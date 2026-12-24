@@ -21,7 +21,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use kiseki_common::ids::{NodeId, OrgId, ShardId};
+use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::ClusterDeviceCatalog;
 use kiseki_control::shard_topology::{
     NamespaceCreationState, NamespaceShardMap, NamespaceShardMapStore, ShardRange,
@@ -170,9 +170,22 @@ pub const MAPPED_SPLITS_WIRED: bool = false;
 /// split it is implicit, with the full key range.
 pub const BOOTSTRAP_SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
 
-/// The namespace every cluster starts with, and its tenant. It is in no
-/// shard map until something splits or creates it there.
+/// The namespace every cluster starts with, and its tenant. What is stored in
+/// it lies in [`BOOTSTRAP_SHARD`]. It has no shard map and none can be created
+/// for it: what was stored before would be in no shard of that map (I-V2).
 const BOOTSTRAP_NAMESPACE: (&str, OrgId) = ("default", OrgId(uuid::Uuid::from_u128(1)));
+
+/// The id of [`BOOTSTRAP_NAMESPACE`].
+#[must_use]
+pub fn bootstrap_namespace() -> NamespaceId {
+    NamespaceId(namespace_uuid(BOOTSTRAP_NAMESPACE.0))
+}
+
+/// The id that `named` is, or that S3 derives from it as a bucket's name.
+fn namespace_uuid(named: &str) -> uuid::Uuid {
+    uuid::Uuid::parse_str(named)
+        .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, named.as_bytes()))
+}
 
 /// The implicit bootstrap root: the full key range, as the log store's
 /// default shard has.
@@ -437,7 +450,8 @@ impl StateMachineInner {
                 shards,
                 fidelity,
             } => {
-                if self.namespaces.contains_key(namespace_id) {
+                let bootstrap = namespace_uuid(namespace_id) == bootstrap_namespace().0;
+                if bootstrap || self.namespaces.contains_key(namespace_id) {
                     // Changes nothing, and says so: the proposer's record
                     // must not claim a creation (I-A7).
                     return ControlResponse::NamespaceExists {
@@ -952,8 +966,7 @@ impl ControlStateMachine {
     /// by the bucket name the id is derived from (I-A7: whose trail an action
     /// on it belongs in). `None` if the control plane knows no such namespace.
     pub async fn namespace_tenant(&self, named: &str) -> Option<OrgId> {
-        let id = uuid::Uuid::parse_str(named)
-            .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, named.as_bytes()));
+        let id = namespace_uuid(named);
         let inner = self.inner.lock().await;
         if let Some(ns) = [named, &id.to_string()]
             .iter()
@@ -961,9 +974,7 @@ impl ControlStateMachine {
         {
             return Some(ns.tenant_id);
         }
-        let (name, tenant) = BOOTSTRAP_NAMESPACE;
-        let bootstrap = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, name.as_bytes());
-        (id == bootstrap).then_some(tenant)
+        (id == bootstrap_namespace().0).then_some(BOOTSTRAP_NAMESPACE.1)
     }
 
     /// Get a single namespace's shard map. `None` if the namespace
@@ -1089,6 +1100,18 @@ impl RaftStateMachine<C> for ControlStateMachine {
             m.namespaces
                 .set(i64::try_from(namespaces_after).unwrap_or(i64::MAX));
         }
+        // ADR-033 §5: keep the gateway-readable shard map in lockstep
+        // with the state machine. Runs on every node so the gateway's
+        // `route_to_shard` lookup hits a populated map regardless of
+        // which node fields the request. Idempotent against replay
+        // (already-existing → `AlreadyExists` is swallowed below).
+        // Before the hook, which registers a namespace with the gateway:
+        // without its map the gateway cannot route a write.
+        if let Some(shard_map) = self.shard_map.as_ref() {
+            for cmd in &hook_dispatch {
+                Self::hydrate_shard_map(shard_map.as_ref(), cmd);
+            }
+        }
         // Apply hook fires AFTER state mutation. Each method on
         // `ApplyHook` is contracted to be safe against replay
         // (idempotent) and to do its own background spawning when
@@ -1108,16 +1131,6 @@ impl RaftStateMachine<C> for ControlStateMachine {
                 if let Some(m) = self.metrics.as_ref() {
                     m.record_hook_duration(op, started.elapsed());
                 }
-            }
-        }
-        // ADR-033 §5: keep the gateway-readable shard map in lockstep
-        // with the state machine. Runs on every node so the gateway's
-        // `route_to_shard` lookup hits a populated map regardless of
-        // which node fields the request. Idempotent against replay
-        // (already-existing → `AlreadyExists` is swallowed below).
-        if let Some(shard_map) = self.shard_map.as_ref() {
-            for cmd in &hook_dispatch {
-                Self::hydrate_shard_map(shard_map.as_ref(), cmd);
             }
         }
         Ok(())

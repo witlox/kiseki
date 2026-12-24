@@ -241,10 +241,37 @@ implementations: `MemShardStore`, `PersistentShardStore`,
 
 ### 6. Shard key hashing
 
-Composition keys are hashed to `[u8; 32]` using SHA-256 of the
-composition's `(namespace_id, key)` tuple. This is the same
-`hashed_key` already present in `DeltaHeader`. No new hashing is
-introduced — the existing `hashed_key` is used for range routing.
+Composition keys are hashed to `[u8; 32]` over the composition's
+`(namespace_id, key)` tuple. This is the `hashed_key` in `DeltaHeader`,
+and range routing uses it.
+
+*Amended 2026-12-24 (I-V2, architect default).* The hash is the name's
+lookup token (ADR-040 §D1.1), a MAC under a key of the tenant, not a plain
+SHA-256: a delta's header is in clear, and a plain hash would let whoever
+reads it confirm a guessed name (I-L7). Until then the code hashed the
+object's id instead of its key, so what happened to one name was spread
+over shards that have no common order, and nodes could disagree about it.
+
+- All that is said about a name is in the shard of its token.
+- An object without a name is routed by a hash of its namespace and id.
+- What is said about an object later (a new version of the file, a delete,
+  a rename, a migration of its chunks) uses the `hashed_key` of its Create,
+  which the object's row keeps (ADR-040 rev 11), also when the object has
+  lost its name.
+- A rename between names of two shards is refused with `EXDEV` (I-L8). One
+  within a shard leaves the file with the key of its old name. A split has
+  to keep such a file's entries together with it (#223).
+- A node routes only by a map (§1). While it has none for a namespace it
+  refuses the write (503) and the client tries again; it never takes
+  another shard. A node applies a namespace's map before it registers the
+  namespace.
+- The bootstrap namespace is the exception. All of it is in the bootstrap
+  shard, it has no map, and the control plane refuses to create one: what was
+  stored before would be in no shard of that map.
+- A shard refuses a key outside its range before it acknowledges, an intent
+  (ADR-047) as well as an append.
+- A multipart upload has one name. A completion that is tried again under
+  another is refused, because the first may be in the log.
 
 ### 7. Code changes required
 

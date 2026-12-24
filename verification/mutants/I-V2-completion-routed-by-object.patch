@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1587,7 +1587,7 @@
+         // both code paths.
+         if let Some(ref log) = log {
+             let hashed_key = match (name, &name_key) {
+-                (Some(name), Some(key)) => key.token(emit_params.2, name).0,
++                (Some(name), Some(key)) if false => key.token(emit_params.2, name).0, // MUTANT
+                 _ => kiseki_composition::composition_hash_key(emit_params.2, comp_id),
+             };
+             let shard_id =

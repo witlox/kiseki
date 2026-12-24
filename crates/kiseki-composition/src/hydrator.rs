@@ -53,7 +53,7 @@ use crate::metrics::{skip_reason, CompositionMetrics};
 use crate::naming::{NameKeySource, NameToken, SealedName};
 use crate::node::{NameCondition, NamedChange, Node};
 use crate::persistent::storage::lww_accepts_bind;
-use crate::persistent::{FileRule, HydrationBatch, NameOp, PersistentStoreError};
+use crate::persistent::{HydrationBatch, NameOp, PersistentStoreError};
 use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
@@ -207,7 +207,11 @@ impl NamesNow {
                         None => None,
                     };
                     if lww_accepts_bind(stored, *seq) {
-                        let file = file.decide(*id, moved.map(|(_, file)| file), there);
+                        let file = crate::persistent::file_taken(
+                            *file,
+                            moved.map(|(_, file)| file),
+                            there.map(|(_, file)| file),
+                        );
                         if let Some((object, ended)) = there {
                             self.of.insert(object, None);
                             self.files.insert(ended, None);
@@ -366,7 +370,7 @@ impl Staging {
         ns: NamespaceId,
         name: SealedName,
         id: CompositionId,
-        file: FileRule,
+        file: CompositionId,
         perspective_seq: Option<PerspectiveSeq>,
     ) {
         self.name_ops.push(NameOp::Bind {
@@ -674,7 +678,6 @@ impl CompositionHydrator {
         };
         let namespace = staging.namespace(store, namespace_id);
         let condition = create.as_ref().map(|c| c.condition).unwrap_or_default();
-        let starts_file = create.as_ref().is_some_and(|c| c.starts_file);
         let mut create = create.unwrap_or_default();
         let content_type = create.content_type.take();
         let mut node = Node::default();
@@ -726,7 +729,6 @@ impl CompositionHydrator {
             perspective_seq,
             node,
             condition,
-            starts_file,
         })
     }
 
@@ -1293,7 +1295,6 @@ struct CreateRow {
     perspective_seq: Option<PerspectiveSeq>,
     node: Node,
     condition: NameCondition,
-    starts_file: bool,
 }
 
 /// A decoded [`NamedChange`], its names already sealed.
@@ -1322,7 +1323,6 @@ fn stage_create(
         perspective_seq,
         node,
         condition,
-        starts_file,
     } = row;
     let there = match staging.view(store, comp_id) {
         Ok(row) => row.is_some(),
@@ -1349,17 +1349,12 @@ fn stage_create(
     };
     // An object that was there before may have started a file that is elsewhere
     // by now. It starts another one, under an id that no object has.
-    let own = if there {
+    let file = if there {
         CompositionId(uuid::Uuid::from_u128(
             comp_id.0.as_u128() ^ u128::from(at.0),
         ))
     } else {
         comp_id
-    };
-    let file = if starts_file {
-        FileRule::Starts(own)
-    } else {
-        FileRule::GoesOn(own)
     };
     // Idempotent: if the comp is already visible (durable or in-batch
     // from a previous create in the same poll), nothing to do — but
@@ -1416,6 +1411,7 @@ fn stage_create(
         // `MigrateChunkLocations` after a slab is durable.
         chunk_locations: Vec::new(),
         node,
+        hashed_key: delta.header.hashed_key,
     });
     if let Some(name) = name {
         // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create
@@ -1539,7 +1535,7 @@ fn try_change(
         }
     }
     // The store drops the name the object had, and its file goes along.
-    staging.bind_name(ns, to, object, FileRule::GoesOn(object), None);
+    staging.bind_name(ns, to, object, object, None);
     Ok(true)
 }
 
@@ -3868,39 +3864,27 @@ mod tests {
         }
     }
 
-    /// Shards have no common order. A Create that says so starts a file of its
-    /// own, so nodes agree whichever of two they apply first.
+    /// @lemma I-V2. What the log says about an object later goes to the shard
+    /// of its Create, by the key that the row keeps when the name is gone.
     #[tokio::test]
-    async fn shards_do_not_hand_files_to_each_other() {
+    async fn a_row_keeps_the_key_of_its_create() {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
-        let create = |c: u128| {
-            let seq = PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
-                physical_ms: u64::try_from(c).unwrap(),
-                logical: 0,
-                node_id: NodeId(1),
-            });
-            let mut payload =
-                encode_composition_create_payload(id(c), ns_id, 1, Some("n"), &[], Some(seq));
-            let node = crate::node::NodeCreate {
-                starts_file: true,
-                ..Default::default()
-            };
-            crate::composition::describe_object(&mut payload, &node).unwrap();
-            payload
+        let at = |n: u64| {
+            let payload =
+                encode_composition_create_payload(id(n.into()), ns_id, 1, Some("n"), &[], None);
+            let mut delta = build_delta_at_seq(n, payload);
+            delta.header.hashed_key = [u8::try_from(n).unwrap(); 32];
+            delta
         };
-        for order in [[1, 2], [2, 1]] {
-            let store = fresh_store_with_default_ns();
-            let (log, shard) = fresh_log();
-            let mut hydrator =
-                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
-            for c in order {
-                append_create(&log, shard, create(c), vec![]).await;
-            }
-            hydrator.poll(&log).await;
-            let now = [1, 2].map(|f| file_now(&store, f));
-            assert_eq!(now, [None, Some(("n".into(), id(2)))]);
-        }
+        let store = fresh_store_with_default_ns();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        let log = shard_log(vec![at(1), at(2)], 1, 2);
+        assert_eq!(hydrator.poll(&log).await, 2);
+        assert_eq!(store.get(id(1)).unwrap().hashed_key, [1; 32]);
+        assert_eq!(store.get(id(2)).unwrap().hashed_key, [2; 32]);
     }
 
     /// A Create that is applied twice takes the name from nobody, whatever

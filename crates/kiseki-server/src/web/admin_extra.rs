@@ -462,8 +462,11 @@ async fn api_create_sharded_namespace(
     let namespace_id = parsed
         .get("namespace_id")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    // The control plane keeps it as a string, and every gateway asks for it
+    // in this form. In another it would have no shard map for them.
+    let namespace_id = uuid::Uuid::parse_str(namespace_id)
+        .map_or_else(|_| namespace_id.to_owned(), |id| id.to_string());
     if namespace_id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
