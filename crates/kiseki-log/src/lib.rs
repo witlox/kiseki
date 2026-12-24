@@ -31,6 +31,7 @@ pub mod intent_sync;
 pub mod member_watch;
 pub mod merge;
 pub mod metrics;
+pub mod payloads;
 pub mod persistent_store;
 pub mod raft;
 pub mod raft_intent_sink;

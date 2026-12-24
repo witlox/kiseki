@@ -1,0 +1,16 @@
+I-SF5: a node that does not know the shard's members takes it that all of
+them were asked, and forgets what it lacks.
+
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index e1115f63..4ab1a073 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1487,7 +1487,7 @@ impl RaftShardStore {
+         // A member without an address was not asked, nor is anyone while this
+         // node does not know the members.
+         let mut others = round_members(&view).into_iter();
+-        let mut all_heard = !view.voters.is_empty() && others.all(|m| self.peers.contains_key(&m));
++        let mut all_heard = others.all(|m| self.peers.contains_key(&m));
+         let mut left = missing;
+         for addr in self.shard_peer_addrs(shard_id)? {
+             if left.is_empty() {

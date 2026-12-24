@@ -1,0 +1,17 @@
+I-SF5: a small object is not asked for if the chunk store had the same content,
+although that copy is not kept for it.
+
+diff --git a/crates/kiseki-server/src/payload_repair.rs b/crates/kiseki-server/src/payload_repair.rs
+index 6ddbf0c6..1bf5e459 100644
+--- a/crates/kiseki-server/src/payload_repair.rs
++++ b/crates/kiseki-server/src/payload_repair.rs
+@@ -34,6 +34,9 @@ fn small_chunks(
+             }
+             let id = chunk.chunk_id;
+             let only = !in_chunk_store.contains(&(row.tenant_id, id));
++            if !only {
++                continue;
++            }
+             *small.entry(id.0).or_insert(false) |= only;
+         }
+     }

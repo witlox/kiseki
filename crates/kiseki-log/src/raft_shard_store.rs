@@ -541,9 +541,37 @@ impl RaftShardStore {
     /// The `consumer_positions` aux-dispatcher source for `shard_id`
     /// (P3): a closure over the shared node-local report map, re-read
     /// per request.
-    fn positions_fn_for(&self, shard_id: ShardId) -> crate::intent_sync::ConsumerPositionsFn {
+    fn positions_fn_for(
+        &self,
+        shard_id: ShardId,
+        store: &OpenRaftLogStore,
+    ) -> crate::intent_sync::ConsumerPositionsFn {
         let positions = Arc::clone(&self.consumer_positions);
-        Arc::new(move || read_local_positions(&positions, shard_id))
+        let mark = store.payload_mark.clone();
+        Arc::new(move || {
+            let mut list = read_local_positions(&positions, shard_id);
+            if let Some(upto) = mark.as_ref().and_then(|m| m.owed()) {
+                list.push((crate::payloads::PAYLOADS_OWED.to_owned(), upto));
+            }
+            list
+        })
+    }
+
+    /// I-SF5: what this node answers from when another member lacks payloads.
+    fn payload_source(&self, shard: &Arc<OpenRaftLogStore>) -> Option<crate::payloads::Source> {
+        let shard = Arc::clone(shard);
+        Some(crate::payloads::Source {
+            store: self.inline_store.clone()?,
+            holds_upto: Arc::new(move || {
+                let shard = Arc::clone(&shard);
+                Box::pin(async move {
+                    // The tip first: a snapshot is noted before it moves it.
+                    let tip = shard.current_tip().await.0;
+                    let owed = shard.payload_mark.as_ref().and_then(|m| m.owed());
+                    owed.is_none().then_some(tip)
+                })
+            }),
+        })
     }
 
     /// Register this shard's Raft handle + aux dispatcher with the
@@ -588,11 +616,12 @@ impl RaftShardStore {
             shard_id,
             build_shard_aux_dispatcher(
                 Arc::clone(intent_store),
-                self.positions_fn_for(shard_id),
+                self.positions_fn_for(shard_id, store),
                 shard_id,
                 Arc::clone(&self.shard_base_source),
                 barrier,
                 read_index,
+                self.payload_source(store),
             ),
         );
         tracing::info!(shard_id = %shard_id.0, "shard registered with Raft RPC listener");
@@ -1405,10 +1434,92 @@ impl RaftShardStore {
         self.get_shard(shard_id).ok().map(|s| s.membership_view())
     }
 
+    /// Nothing up to `upto`, as [`Self::payloads_owed`] gave it, is missing.
+    ///
+    /// # Errors
+    /// The shard is not hosted here, or the note cannot be removed.
+    pub fn payloads_settled(&self, shard_id: ShardId, upto: u64) -> Result<(), LogError> {
+        let store = self.get_shard(shard_id)?;
+        let Some(mark) = &store.payload_mark else {
+            return Ok(());
+        };
+        mark.settle(upto).map_err(|e| {
+            tracing::warn!(shard_id = %shard_id.0, error = %e, "payload mark not removed");
+            LogError::Unavailable
+        })
+    }
+
+    /// I-SF5: get the bytes of the small objects in `missing` from the shard's
+    /// other members and put them in this node's store. `upto` is what
+    /// [`LogOps::payloads_owed`] gave.
+    ///
+    /// # Errors
+    /// The shard is not hosted here, or the bytes cannot be stored.
+    pub async fn fetch_missing_payloads(
+        &self,
+        shard_id: ShardId,
+        missing: Vec<[u8; 32]>,
+        upto: u64,
+    ) -> Result<crate::payloads::Fetched, LogError> {
+        use crate::payloads::{ask_member, Fetched, Heard, Payload};
+        let shard = self.get_shard(shard_id)?;
+        let store = self.inline_store.clone().ok_or(LogError::Unavailable)?;
+        let mark = shard.payload_mark.clone();
+        let keep =
+            move |found: Vec<Payload>| -> futures::future::BoxFuture<'static, std::io::Result<()>> {
+                let (store, mark) = (Arc::clone(&store), mark.clone());
+                Box::pin(async move {
+                    let count = found.len() as u64;
+                    let put = tokio::task::spawn_blocking(move || {
+                        let items: Vec<(&[u8; 32], &[u8])> =
+                            found.iter().map(|(k, b)| (k, b.as_slice())).collect();
+                        store.put_many(&items)
+                    });
+                    put.await.map_err(std::io::Error::other)??;
+                    if let Some(mark) = mark {
+                        mark.fetched
+                            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+            };
+        let view = shard.membership_view();
+        // A member without an address was not asked, nor is anyone while this
+        // node does not know the members.
+        let mut others = round_members(&view).into_iter();
+        let mut all_heard = !view.voters.is_empty() && others.all(|m| self.peers.contains_key(&m));
+        let mut left = missing;
+        for addr in self.shard_peer_addrs(shard_id)? {
+            if left.is_empty() {
+                break;
+            }
+            let (rest, heard) = ask_member(&addr, shard_id, upto, left, &keep)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(shard_id = %shard_id.0, error = %e, "payloads: not stored");
+                    LogError::Unavailable
+                })?;
+            left = rest;
+            match heard {
+                Heard::All => {
+                    all_heard = true;
+                    break;
+                }
+                Heard::Some => {}
+                Heard::No => all_heard = false,
+            }
+        }
+        Ok(Fetched {
+            nowhere: all_heard || left.is_empty(),
+            left,
+        })
+    }
+
     /// GH #540: which of `nodes` hold `shard_id`'s base, i.e. have applied
-    /// everything the log no longer has. One that does not answer does not
-    /// count. A caught-up Raft log says nothing about it: a member the
-    /// pruning did not wait for has the log and not the base.
+    /// everything the log no longer has, and lack no small object's bytes
+    /// (I-SF5). One that does not answer does not count. A caught-up Raft log
+    /// says nothing about it: a member the pruning did not wait for has the log
+    /// and not the base.
     ///
     /// # Errors
     /// The shard is not hosted here.
@@ -1419,8 +1530,16 @@ impl RaftShardStore {
     ) -> Result<std::collections::BTreeSet<u64>, LogError> {
         let store = self.get_shard(shard_id)?;
         let positions = &self.consumer_positions;
-        let gathered =
-            gather_hydrator_positions(shard_id, nodes, positions, &self.peers, self.node_id).await;
+        let gathered = gather_positions(
+            shard_id,
+            nodes,
+            positions,
+            &self.peers,
+            self.node_id,
+            base_floor,
+        )
+        .await;
+        let short = self.payloads_owed(shard_id).map(|_| self.node_id);
         // Read after the answers: a position never goes back, the boundary
         // moves on.
         let kept_from = store.consumer_watermark(HYDRATOR_CONSUMER).await;
@@ -1429,6 +1548,7 @@ impl RaftShardStore {
             .into_iter()
             .filter(|(_, a)| matches!(a, Answer::At(p) if p.saturating_add(1) >= kept_from))
             .map(|(node, _)| node)
+            .filter(|node| Some(*node) != short)
             .collect())
     }
 
@@ -2102,6 +2222,13 @@ fn node_floor(positions: &[(String, u64)]) -> Option<u64> {
     )
 }
 
+/// [`node_floor`] of a node that holds the shard's data; `None` for one that
+/// lacks bytes of small objects.
+fn base_floor(positions: &[(String, u64)]) -> Option<u64> {
+    let short = |(c, _): &(String, u64)| c == crate::payloads::PAYLOADS_OWED;
+    (!positions.iter().any(short)).then(|| node_floor(positions))?
+}
+
 /// I-V3: how long the read barrier waits for the leader's pending intents
 /// to drain before the read answers unavailable (the client retries).
 const READ_BARRIER_DRAIN_MAX: Duration = Duration::from_secs(5);
@@ -2317,7 +2444,27 @@ async fn gather_hydrator_positions(
     peers: &BTreeMap<u64, String>,
     local_node: u64,
 ) -> Vec<(u64, Answer)> {
-    let floor = |list: &[_]| node_floor(list).map_or(Answer::NoPosition, Answer::At);
+    gather_positions(
+        shard_id,
+        members,
+        local_positions,
+        peers,
+        local_node,
+        node_floor,
+    )
+    .await
+}
+
+/// Ask every member for its positions, and take `floor_of` each answer.
+async fn gather_positions(
+    shard_id: ShardId,
+    members: &[u64],
+    local_positions: &SharedConsumerPositions,
+    peers: &BTreeMap<u64, String>,
+    local_node: u64,
+    floor_of: fn(&[(String, u64)]) -> Option<u64>,
+) -> Vec<(u64, Answer)> {
+    let floor = |list: &[_]| floor_of(list).map_or(Answer::NoPosition, Answer::At);
     let gathers = members.iter().map(|member| {
         let member = *member;
         async move {
@@ -2842,6 +2989,39 @@ impl LogOps for RaftShardStore {
     ) -> Result<Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>, LogError> {
         let store = self.get_shard(shard_id)?;
         Ok(store.cluster_chunk_state_iter().await)
+    }
+
+    fn raft_log_range(&self, shard_id: ShardId) -> Option<(u64, u64)> {
+        Some(self.get_shard(shard_id).ok()?.log_range())
+    }
+
+    fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
+        let store = self.get_shard(shard_id).ok()?;
+        store.payload_mark.as_ref()?.owed()
+    }
+
+    fn payloads_fetched(&self, shard_id: ShardId) -> u64 {
+        let shard = self.get_shard(shard_id).ok();
+        let mark = shard.and_then(|s| s.payload_mark.clone());
+        mark.map_or(0, |m| m.fetched.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    async fn fetch_inline_payload(
+        &self,
+        shard_id: ShardId,
+        chunk_id: ChunkId,
+    ) -> Result<Option<Vec<u8>>, LogError> {
+        // A node that lacks none does not ask: a chunk it cannot read is not
+        // a small object's.
+        let (Some(upto), Some(store)) = (self.payloads_owed(shard_id), &self.inline_store) else {
+            return Ok(None);
+        };
+        let keys = vec![chunk_id.0];
+        self.fetch_missing_payloads(shard_id, keys, upto).await?;
+        store.get(&chunk_id.0).map_err(|e| {
+            tracing::warn!(shard_id = %shard_id.0, error = %e, "payloads: store not readable");
+            LogError::Unavailable
+        })
     }
 
     #[tracing::instrument(skip(self, req), fields(shard_id = %req.shard_id.0, from = req.from.0, to = req.to.0))]

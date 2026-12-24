@@ -103,6 +103,16 @@ where
     Ok(())
 }
 
+/// Whether the snapshot at `path` covers `meta`: then installing `meta` is a
+/// restart that restores this node's own state, and not one that catches up.
+pub fn on_disk_covers<C>(path: &Path, meta: &SnapshotMetaOf<C>) -> bool
+where
+    C: RaftTypeConfig,
+    SnapshotMetaOf<C>: serde::Serialize + serde::de::DeserializeOwned,
+{
+    matches!(load_meta::<C>(path), Ok(Some(m)) if m.last_log_id.index() >= meta.last_log_id.index())
+}
+
 /// Read only the meta of a snapshot file: the header and meta, never the
 /// image, which can be large. `Ok(None)` when there is no file.
 fn load_meta<C>(path: &Path) -> io::Result<Option<SnapshotMetaOf<C>>>

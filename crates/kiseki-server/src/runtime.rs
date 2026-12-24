@@ -3830,6 +3830,13 @@ pub async fn run_main(
                     Arc::clone(&audit_for_ui),
                 );
             }
+            if let Some(ref ss) = small_store {
+                crate::payload_repair::spawn(
+                    Arc::clone(shard_store),
+                    gw.compositions_handle(),
+                    Arc::clone(ss) as Arc<dyn kiseki_common::inline_store::InlineStore>,
+                );
+            }
             let export = Arc::new(kiseki_composition::base_transfer::BaseExportService::new(
                 gw.compositions_handle(),
             ));

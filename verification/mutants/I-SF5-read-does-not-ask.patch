@@ -1,0 +1,16 @@
+I-SF5: a read that finds a small object's bytes missing asks no other member,
+because the sealing log does not pass the question on.
+
+diff --git a/crates/kiseki-composition/src/sealing.rs b/crates/kiseki-composition/src/sealing.rs
+index e6330595..dae40097 100644
+--- a/crates/kiseki-composition/src/sealing.rs
++++ b/crates/kiseki-composition/src/sealing.rs
+@@ -356,6 +356,7 @@ impl LogOps for SealedLog {
+         shard_id: ShardId,
+         chunk_id: ChunkId,
+     ) -> Result<Option<Vec<u8>>, LogError> {
+-        self.inner.fetch_inline_payload(shard_id, chunk_id).await
++        let _ = (shard_id, chunk_id);
++        Ok(None)
+     }
+ }

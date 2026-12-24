@@ -384,6 +384,8 @@ pub struct ShardSmInner {
     /// When set, inline payloads are offloaded to this store on apply
     /// and cleared from in-memory deltas.
     pub(crate) inline_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
+    /// I-SF5: noted when small objects' bytes may be missing on this node.
+    pub(crate) payload_mark: Option<Arc<crate::payloads::PayloadMark>>,
     /// D28k: the node's relocated-placement index, fed on apply.
     pub(crate) placement_overrides:
         Option<Arc<kiseki_common::placement_overrides::PlacementOverrides>>,
@@ -472,6 +474,7 @@ impl ShardSmInner {
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
             inline_store: None,
+            payload_mark: None,
             placement_overrides: None,
             cluster_chunk_state: HashMap::new(),
             // Default range covers the full 256-bit key space — a
@@ -906,13 +909,21 @@ impl ShardSmInner {
                 error = %e,
                 "sm.apply: inline_store.put_many failed; retrying per-item",
             );
+            let mut all_kept = true;
             for (key, payload) in batch {
                 if let Err(e) = store.put(key, payload) {
+                    all_kept = false;
                     tracing::warn!(
                         key = ?key,
                         error = %e,
-                        "sm.apply: inline_store.put retry failed; read path falls back to chunk tier",
+                        "sm.apply: inline_store.put retry failed; other members are asked for it",
                     );
+                }
+            }
+            // The log entry can be purged, and then only others have it.
+            if let Some(mark) = self.payload_mark.as_ref().filter(|_| !all_kept) {
+                if let Err(e) = mark.owe(self.tip) {
+                    tracing::error!(error = %e, "I-SF5: missing payloads not noted on disk");
                 }
             }
         }
@@ -1450,6 +1461,14 @@ impl RaftStateMachine<C> for ShardStateMachine {
         // #372: openraft purges the log up to an installed snapshot, so it
         // must survive a restart as a built one does.
         if let Some(ref path) = self.snapshot_path {
+            // I-SF5: before anything of the snapshot is kept, or a crash
+            // between the two would forget that bytes are missing.
+            let mark = self.inner.lock().await.payload_mark.clone();
+            if let Some(mark) = mark {
+                if !kiseki_raft::snapshot_file::on_disk_covers::<C>(path, meta) {
+                    mark.owe(snap.tip)?;
+                }
+            }
             persist_snapshot(path, meta, &data)?;
         }
         let mut inner = self.inner.lock().await;
@@ -3113,6 +3132,78 @@ mod tests {
             .expect("the persisted snapshot");
         assert_eq!(offered.meta.last_log_id, built.meta.last_log_id);
         assert_eq!(offered.snapshot.get_ref(), built.snapshot.get_ref());
+    }
+
+    /// I-SF5: a snapshot from another member stands for payloads this node
+    /// never saw, which is on disk before the snapshot is. Its own, restored
+    /// at a restart, does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_snapshot_from_another_member_leaves_a_payload_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = |name: &str, inner: ShardSmInner| {
+            let path = dir.path().join(name);
+            let mark = crate::payloads::PayloadMark::open(&path).unwrap();
+            let mut inner = inner;
+            inner.payload_mark = Some(Arc::clone(&mark));
+            let sm = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner)))
+                .with_snapshot_path(path);
+            (sm, mark)
+        };
+        let mut a = fresh_inner();
+        a.tip = 7;
+        a.last_applied_log = Some(openraft::LogId::new(
+            <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
+            1,
+        ));
+        let (mut sm_a, _) = machine("a", a);
+        let built = sm_a.build_snapshot().await.unwrap();
+
+        let (mut restarted, own) = machine("a", fresh_inner());
+        let image = Cursor::new(built.snapshot.get_ref().clone());
+        restarted
+            .install_snapshot(&built.meta, image)
+            .await
+            .unwrap();
+        assert_eq!(own.owed(), None, "its own snapshot");
+
+        let (mut behind, owed) = machine("b", fresh_inner());
+        behind
+            .install_snapshot(&built.meta, built.snapshot)
+            .await
+            .unwrap();
+        assert_eq!(owed.owed(), Some(7));
+        assert_eq!(machine("b", fresh_inner()).1.owed(), Some(7), "on disk");
+    }
+
+    /// I-SF5: a payload that the store does not take is noted as missing, since
+    /// the log entry that has it can be purged.
+    #[test]
+    fn a_payload_that_is_not_stored_leaves_a_mark() {
+        struct Full;
+        impl InlineStore for Full {
+            fn put(&self, _: &[u8; 32], _: &[u8]) -> std::io::Result<bool> {
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn get(&self, _: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn delete(&self, _: &[u8; 32]) -> std::io::Result<bool> {
+                Ok(false)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mark = crate::payloads::PayloadMark::open(&dir.path().join("s")).unwrap();
+        let (mut inner, store) = inner_with_store();
+        inner.payload_mark = Some(Arc::clone(&mark));
+        inner.tip = 3;
+        inner.flush_inline_batch(&[([1; 32], b"kept")]);
+        assert_eq!(
+            (store.get(&[1; 32]).unwrap().is_some(), mark.owed()),
+            (true, None)
+        );
+        inner.inline_store = Some(Arc::new(Full));
+        inner.flush_inline_batch(&[([2; 32], b"lost")]);
+        assert_eq!(mark.owed(), Some(3));
     }
 
     /// An image written before #373 (no topology section) still installs.

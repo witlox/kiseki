@@ -342,4 +342,24 @@ impl LogOps for SealedLog {
     ) -> Result<Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>, LogError> {
         self.inner.cluster_chunk_state_iter(shard_id).await
     }
+
+    fn raft_log_range(&self, shard_id: ShardId) -> Option<(u64, u64)> {
+        self.inner.raft_log_range(shard_id)
+    }
+
+    fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
+        self.inner.payloads_owed(shard_id)
+    }
+
+    fn payloads_fetched(&self, shard_id: ShardId) -> u64 {
+        self.inner.payloads_fetched(shard_id)
+    }
+
+    async fn fetch_inline_payload(
+        &self,
+        shard_id: ShardId,
+        chunk_id: ChunkId,
+    ) -> Result<Option<Vec<u8>>, LogError> {
+        self.inner.fetch_inline_payload(shard_id, chunk_id).await
+    }
 }

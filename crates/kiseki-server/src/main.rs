@@ -32,6 +32,7 @@ pub(crate) mod metrics;
 #[allow(dead_code)] // Wired at startup when data-dir migration is integrated.
 pub(crate) mod migration;
 pub(crate) mod native_audit;
+pub(crate) mod payload_repair;
 pub(crate) mod pool_overrides;
 pub(crate) mod replicated_audit;
 mod runtime;

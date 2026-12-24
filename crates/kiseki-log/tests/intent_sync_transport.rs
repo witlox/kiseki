@@ -35,7 +35,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use kiseki_common::ids::{ChunkId, NodeId, OrgId, ShardId};
+use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_log::delta::OperationType;
 use kiseki_log::intent::{IdempotencyKey, PerspectiveSeq, WriteIntent};
@@ -356,4 +356,97 @@ fn a_foreign_listener_is_not_taken_for_ours_274() {
         !answers_as_us(7, &addr),
         "a foreign node must not pass the identity probe"
     );
+}
+
+/// I-SF5: a member gets the bytes it lacks from the others, learns whether all
+/// of them were asked, and holds the shard's data only once it lacks none.
+#[test]
+fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
+    use kiseki_common::inline_store::InlineStore;
+    use kiseki_log::traits::LogOps as _;
+    use std::sync::Arc;
+
+    let shard = test_shard();
+    let ports = find_ports(3);
+    // Node 3 is down.
+    let peers: BTreeMap<u64, String> = (1..=3)
+        .zip(&ports)
+        .map(|(id, port)| (id, format!("127.0.0.1:{port}")))
+        .collect();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    // Node 1 was stopped while it lacked payloads.
+    std::fs::create_dir_all(dirs[0].path().join("raft")).unwrap();
+    let mark = format!("raft/shard-{}.snapshot.payloads", shard.0);
+    std::fs::write(dirs[0].path().join(mark), "4").unwrap();
+    let stores = [Arc::new(Payloads::default()), Arc::new(Payloads::default())];
+    let nodes: Vec<RaftShardStore> = (1..=2)
+        .zip(dirs.iter().zip(&stores))
+        .map(|(id, (dir, small))| {
+            RaftShardStore::new(id, peers.clone(), Some(dir.path().to_path_buf()))
+                .with_inline_store(Arc::clone(small) as Arc<dyn InlineStore>)
+        })
+        .collect();
+    for (id, node) in (1..).zip(&nodes) {
+        let config = ShardConfig::default();
+        node.create_shard(shard, test_tenant(), NodeId(1), config, Some(&peers[&id]));
+        node.report_consumer_position(shard, "hydrator", SequenceNumber(9));
+    }
+    let _ = stores[1].put(&[7; 32], b"seven");
+
+    let rt = make_runtime();
+    rt.block_on(async {
+        let lacking = &nodes[0];
+        let ask = |keys: &[u8], upto| {
+            let keys = keys.iter().map(|k| [*k; 32]).collect();
+            lacking.fetch_missing_payloads(shard, keys, upto)
+        };
+        assert!(!ask(&[7], 0).await.unwrap().nowhere, "no members known yet");
+        lacking.initialize_shard_async(shard).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let got = loop {
+            let got = ask(&[7, 8], 1000).await.unwrap();
+            if got.left.len() < 2 {
+                break got;
+            }
+            assert!(std::time::Instant::now() < deadline, "node 2 sent nothing");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert_eq!(got.left, [[8; 32]]);
+        let kept = stores[0].get(&[7; 32]).unwrap();
+        assert_eq!(kept.as_deref(), Some(&b"seven"[..]));
+        assert!(!got.nowhere, "node 2 is behind, node 3 was not heard");
+        assert!(ask(&[8], 0).await.unwrap().nowhere, "node 2 has them all");
+
+        stores[0].delete(&[7; 32]).unwrap();
+        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]));
+        assert_eq!(one.await.unwrap().as_deref(), Some(&b"seven"[..]));
+
+        for node in &nodes {
+            let holders = node.base_holders(shard, &[1, 2, 3]).await.unwrap();
+            assert_eq!(holders, [2].into(), "node 1 lacks payloads");
+        }
+        assert_eq!(lacking.payloads_owed(shard), Some(4));
+        lacking.payloads_settled(shard, 4).unwrap();
+        for node in &nodes {
+            let holders = node.base_holders(shard, &[1, 2, 3]).await.unwrap();
+            assert_eq!(holders, [1, 2].into(), "node 1 lacks none");
+        }
+        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]));
+        assert_eq!(one.await.unwrap(), None, "nothing to ask for");
+    });
+}
+
+#[derive(Default)]
+struct Payloads(std::sync::Mutex<BTreeMap<[u8; 32], Vec<u8>>>);
+
+impl kiseki_common::inline_store::InlineStore for Payloads {
+    fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+        Ok(self.0.lock().unwrap().insert(*key, data.to_vec()).is_none())
+    }
+    fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().get(key).cloned())
+    }
+    fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+        Ok(self.0.lock().unwrap().remove(key).is_some())
+    }
 }

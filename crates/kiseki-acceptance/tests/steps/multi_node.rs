@@ -4504,3 +4504,132 @@ async fn then_v2_list_prefix(w: &mut KisekiWorld) {
 async fn then_v2_incorporated(w: &mut KisekiWorld, secs: u64) {
     v2_until(w, secs, &[("v2_old", "second"), ("v2_new", "new")]).await;
 }
+
+// ---------------------------------------------------------------------------
+// I-SF5: a member that catches up by a Raft snapshot gets the bytes of small
+// objects too. They travel in the log entries that it never sees.
+// ---------------------------------------------------------------------------
+
+#[given("a 3-node kiseki cluster that snapshots its shards often")]
+async fn given_3_node_snapshots(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_snapshots()
+        .await
+        .expect("failed to start the snapshotting 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(guard.leader_id().await.is_some(), "no elected leader");
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+/// The bootstrap shard, which holds the bucket `default`.
+async fn default_shard_status(w: &KisekiWorld, id: u64) -> serde_json::Value {
+    shard_status(w, id, &uuid::Uuid::from_u128(1).to_string()).await
+}
+
+/// PUT `count` small objects through node `id`, one after the other: what is
+/// written at once shares a log entry.
+async fn put_small_objects(w: &KisekiWorld, id: u64, keys: &mut Vec<String>, count: usize) {
+    let stamp = unique_key();
+    let guard = cluster(w);
+    let node = guard.node(id);
+    for i in 0..count {
+        let key = format!("sf5-{stamp}-{i}");
+        let url = s3_node_url(node, &key);
+        let put = node.http.put(url).body(format!("body-{key}"));
+        let status = put.send().await.expect("PUT").status();
+        assert!(status.is_success(), "PUT {key}: {status}");
+        keys.push(key);
+    }
+}
+
+#[when(regex = r"^one follower stops while a client writes (\d+) small objects$")]
+async fn when_follower_away_for_small_objects(w: &mut KisekiWorld, n: usize) {
+    let leader = cluster(w).leader_id().await.expect("no leader");
+    let away = (1..=3).find(|id| *id != leader).expect("no follower");
+    {
+        let guard = w.cluster.cluster_guard.as_mut().expect("no cluster");
+        guard.kill_node(away).await.expect("stop the follower");
+    }
+    let status = default_shard_status(w, leader).await;
+    let had = status_seq(&status, leader, "raft_log_last_index");
+    let mut keys = Vec::new();
+    put_small_objects(w, leader, &mut keys, n).await;
+    // Until neither of the others can bring it up to date from its log.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for id in (1..=3).filter(|id| *id != away) {
+        loop {
+            let status = default_shard_status(w, id).await;
+            if status_seq(&status, id, "raft_log_purged_index") > had {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node-{id} still has the log from {had} on: {status}"
+            );
+            put_small_objects(w, leader, &mut keys, 20).await;
+        }
+    }
+    let state = &mut w.cluster.name_index_state;
+    state.insert("sf5_follower".to_owned(), away.to_string());
+    state.insert("sf5_keys".to_owned(), keys.join(","));
+}
+
+#[when("the stopped follower starts again")]
+async fn when_stopped_follower_starts(w: &mut KisekiWorld) {
+    let id = w.cluster.name_index_state["sf5_follower"].parse().unwrap();
+    let guard = w.cluster.cluster_guard.as_mut().expect("no cluster");
+    guard.restart_node(id).await.expect("start the follower");
+}
+
+#[then("it says that it lacks none of their bytes")]
+async fn then_lacks_no_small_object(w: &mut KisekiWorld) {
+    let id: u64 = w.cluster.name_index_state["sf5_follower"].parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = default_shard_status(w, id).await;
+        let owed = status["small_objects_missing_upto"].clone();
+        if owed.is_null() && status["hydrator_applied_seq"].is_u64() {
+            // Zero: it caught up from the log, and nothing was tested.
+            let fetched = status["small_objects_fetched"].as_u64();
+            assert!(fetched > Some(0), "no snapshot was needed: {status}");
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-SF5: node-{id} still lacks small objects' bytes: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+#[then("it serves every one of the small objects")]
+async fn then_serves_small_objects(w: &mut KisekiWorld) {
+    let id: u64 = w.cluster.name_index_state["sf5_follower"].parse().unwrap();
+    let keys = w.cluster.name_index_state["sf5_keys"].clone();
+    let last = keys.rsplit(',').next().expect("a key").to_owned();
+    // Once it serves the newest it has caught up.
+    then_s3_get_keyed_on_node(w, last.clone(), id, format!("body-{last}")).await;
+    let guard = cluster(w);
+    let node = guard.node(id);
+    let mut missing = Vec::new();
+    for k in keys.split(',') {
+        let got = node
+            .http
+            .get(s3_node_url(node, k))
+            .send()
+            .await
+            .expect("GET");
+        let status = got.status();
+        let body = got.text().await.unwrap_or_default();
+        if body != format!("body-{k}") {
+            missing.push(format!("{k}: {status} {body}"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "I-SF5: node-{id} does not serve {} of {} small objects written while it was away, first: {}",
+        missing.len(),
+        keys.split(',').count(),
+        missing[0]
+    );
+}

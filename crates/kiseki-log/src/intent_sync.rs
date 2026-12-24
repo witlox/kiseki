@@ -138,6 +138,10 @@ pub const READ_INDEX_TAG: &str = "read_index";
 /// position, or `None` when this node cannot give one.
 pub type ReadBarrierFn = Arc<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
 
+/// Aux tag (I-SF5): the bytes of small objects by the key they are stored
+/// under, from the peer's own store. See [`crate::payloads`].
+pub const INLINE_PAYLOADS_TAG: &str = "inline_payloads";
+
 /// Serves one [`SHARD_BASE_PAGE_TAG`] request for a shard: request bytes
 /// in, response bytes out (`None` = cannot serve).
 pub type ShardBaseSourceFn =
@@ -391,6 +395,7 @@ pub fn build_shard_aux_dispatcher(
     base_source: SharedShardBaseSource,
     barrier: ReadBarrierFn,
     read_index: ReadBarrierFn,
+    payloads: Option<crate::payloads::Source>,
 ) -> ShardDispatch {
     let intents = build_intent_dispatcher(store);
     Arc::new(
@@ -410,6 +415,22 @@ pub fn build_shard_aux_dispatcher(
                     match barrier().await {
                         Some(tip) => encode_ok(&tip),
                         None => DispatchOutcome::ParseError,
+                    }
+                });
+            }
+            if tag == INLINE_PAYLOADS_TAG {
+                let source = payloads.clone();
+                let keys: Option<Vec<[u8; 32]>> = postcard::from_bytes(payload).ok();
+                return Box::pin(async move {
+                    let (Some(source), Some(keys)) = (source, keys) else {
+                        return DispatchOutcome::ParseError;
+                    };
+                    match source.answer(keys).await {
+                        Ok(answer) => encode_ok(&answer),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "inline payloads not served");
+                            DispatchOutcome::ParseError
+                        }
                     }
                 });
             }
@@ -456,6 +477,19 @@ pub async fn fetch_shard_base_page(
     )
     .await?;
     Ok(resp.into_vec())
+}
+
+/// Client half of [`INLINE_PAYLOADS_TAG`]: those of `keys` that the peer has,
+/// or the first part of them.
+///
+/// # Errors
+/// As [`fetch_shard_base_page`].
+pub async fn fetch_inline_payloads(
+    addr: &str,
+    shard_id: ShardId,
+    keys: &[[u8; 32]],
+) -> std::io::Result<crate::payloads::Answer> {
+    rpc_call_aux(addr, shard_id, INLINE_PAYLOADS_TAG, None, &keys).await
 }
 
 /// Client half of [`CONSUMER_POSITIONS_TAG`]: fetch one peer's
@@ -1056,6 +1090,7 @@ mod tests {
             Arc::clone(&base),
             Arc::new(|| Box::pin(async { None })),
             Arc::new(|| Box::pin(async { None })),
+            None,
         );
         let req = postcard::to_stdvec(&serde_bytes::ByteBuf::from(vec![1u8, 2, 3])).unwrap();
         assert!(matches!(
@@ -1096,6 +1131,7 @@ mod tests {
             Arc::new(std::sync::OnceLock::new()),
             Arc::new(|| Box::pin(async { Some(42) })),
             Arc::new(|| Box::pin(async { Some(7) })),
+            None,
         );
 
         // Round-trip: request body is `()` (empty postcard), response

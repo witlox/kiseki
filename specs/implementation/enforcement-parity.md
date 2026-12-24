@@ -17745,8 +17745,23 @@ exception in the spec, the bridges and the code. Setting `KISEKI_PRUNE_MEMBER_WA
   that only look at the end state should be run against their mutants once more.
 - **New architect defaults:** a drain waits rather than leave a base with less than a majority of the
   voters; learners donate bases; the read retry budget is at most 5 s.
-- **Owed, older:** (high, next) a Raft snapshot leaves out small objects' bytes,
-  `specs/escalations/2026-12-24-a-raft-snapshot-leaves-out-small-objects.md`; (medium) a namespace policy changed
+- **Owed, older:** (medium) a namespace policy changed
   after creation is lost on a node at each restart with a control plane; (low) a suspended host stops the
   gateway's confirmation clock.
 
+### `I-SF5`: a node that catches up by a snapshot gets the bytes of small objects (2026-12-24)
+
+Found by the review of #540 and reproduced on real servers. It moves no verdict: `I-SF5` is ρ → `I-N3`,
+which stays ENFORCED; the drain's list of nodes that hold a shard's data (`base_holders`) now leaves out one
+that may lack bytes. The design, the defaults and the review are in
+`specs/escalations/2026-12-24-a-raft-snapshot-leaves-out-small-objects.md`.
+
+- **Tests:** the scenario "A node that catches up by a Raft snapshot has the bytes of small objects"
+  (failed before), a two-node transport test, and a test through `SealedLog` as a server has it.
+- **Mutants:** `I-SF5-{no-mark,no-repair,read-does-not-ask,settles-early,settles-unasked,member-behind-counts,counted-chunk-skipped,unstored-not-noted}`
+  and `I-N3-incomplete-node-counts`.
+- **Lesson:** a trait method with a default answer is silently lost in a wrapper that does not pass it on.
+  `SealedLog` did that here. *Owed (low):* a gate that lists the methods a `LogOps` wrapper leaves to the default.
+- **Owed, older:** (medium) the shard Raft listener has no TLS and no caller check, for the payload and base
+  transfers too; (low) a lost small-object store beside a kept Raft directory is not noticed; (low) a small
+  object's bytes are never deleted with the object.
