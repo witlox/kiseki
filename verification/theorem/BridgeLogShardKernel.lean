@@ -252,39 +252,62 @@ theorem bridge_I_CS1_kernel (cfg : Cfg) (s0 : ShardId)
     I_CS1 (BridgeDecoupledAckRaft.toExec cfg s0 R) :=
   ⟨bridge_I_CS1_ack_kernel cfg s0 R m hv hk hrest, hposix⟩
 
-/-! ## `I-X3`: the prune boundary never passes a voter -/
+/-! ## `I-X3`: the prune boundary never passes a voter that holds the base -/
 
-/-- The boundary stays at or below every voter's applied position. -/
-theorem boundary_below_voters (E : Exec) (voters : ShardId → List Nat)
+/-- The boundary stays at or below the applied position of every voter in
+    `held`: the voters whose positions bounded the last advance. A round
+    leaves out a voter only after it was unreachable for the configured
+    wait (GH #540), and then `held` is the others. -/
+theorem boundary_below_voters (E : Exec) (held : Nat → ShardId → List Nat)
     (pos : Nat → ShardId → Nat → Nat)
-    (h0 : ∀ s v, v ∈ voters s → ((E.sys 0).shards s).b ≤ pos 0 s v)
+    (h0 : ∀ s v, v ∈ held 0 s → ((E.sys 0).shards s).b ≤ pos 0 s v)
     (hmono : ∀ t s v, pos t s v ≤ pos (t + 1) s v)
-    (hstep : ∀ t s, ((E.sys (t + 1)).shards s).b = ((E.sys t).shards s).b ∨
-      ∀ v, v ∈ voters s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+    (hstep : ∀ t s, (((E.sys (t + 1)).shards s).b = ((E.sys t).shards s).b ∧
+        ∀ v, v ∈ held (t + 1) s → v ∈ held t s) ∨
+      ∀ v, v ∈ held (t + 1) s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
         ((E.sys t).shards s).b (pos t s v) true) :
-    ∀ t s v, v ∈ voters s → ((E.sys t).shards s).b ≤ pos t s v := by
+    ∀ t s v, v ∈ held t s → ((E.sys t).shards s).b ≤ pos t s v := by
   intro t
   induction t with
   | zero => exact h0
   | succ n ih =>
     intro s v hv
     cases hstep n s with
-    | inl hs => rw [hs]; exact Nat.le_trans (ih s v hv) (hmono n s v)
+    | inl hs =>
+      rw [hs.1]
+      exact Nat.le_trans (ih s v (hs.2 v hv)) (hmono n s v)
     | inr ha => exact Nat.le_trans (((ha v hv).mp rfl).2) (hmono n s v)
 
-/-- **`I-X3`** from the kernel, with the store abstraction `hstore`. -/
-theorem bridge_I_X3 (E : Exec) (voters : ShardId → List Nat)
+/-- `held` is a majority of `voters`: distinct, voters each, and enough. -/
+def MajorityOf (maj : Nat) (voters held : List Nat) : Prop :=
+  held.Nodup ∧ (∀ v, v ∈ held → v ∈ voters) ∧ maj ≤ held.length
+
+/-- **`I-X3`** from the kernel, with the store abstraction `hstore`: a shard
+    whose base is held by a majority of its voters, each applied through the
+    boundary, has composition store `κ_b`.
+
+    `hmaj` is a hypothesis at every step, and the shipped code answers for
+    part of it: a round that leaves a voter out asks for the majority when it
+    advances the boundary, and a drain asks for it before it promotes or
+    removes a voter. Between those, that voters keep the store they had is
+    assumed, as `hmono` already does. -/
+theorem bridge_I_X3 (E : Exec) (voters held : Nat → ShardId → List Nat)
     (pos : Nat → ShardId → Nat → Nat)
-    (h0 : ∀ s v, v ∈ voters s → ((E.sys 0).shards s).b ≤ pos 0 s v)
+    (h0 : ∀ s v, v ∈ held 0 s → ((E.sys 0).shards s).b ≤ pos 0 s v)
     (hmono : ∀ t s v, pos t s v ≤ pos (t + 1) s v)
-    (hstep : ∀ t s, ((E.sys (t + 1)).shards s).b = ((E.sys t).shards s).b ∨
-      ∀ v, v ∈ voters s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+    (hstep : ∀ t s, (((E.sys (t + 1)).shards s).b = ((E.sys t).shards s).b ∧
+        ∀ v, v ∈ held (t + 1) s → v ∈ held t s) ∨
+      ∀ v, v ∈ held (t + 1) s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
         ((E.sys t).shards s).b (pos t s v) true)
+    (hmaj : ∀ t s, ((E.sys t).shards s).used = true →
+      MajorityOf (E.cfg.maj (.shard s)) (voters t s) (held t s))
     (hstore : ∀ t s, ((E.sys t).shards s).used = true →
-      (∀ v, v ∈ voters s → ((E.sys t).shards s).b ≤ pos t s v) →
+      MajorityOf (E.cfg.maj (.shard s)) (voters t s) (held t s) →
+      (∀ v, v ∈ held t s → ((E.sys t).shards s).b ≤ pos t s v) →
         ((E.sys t).shards s).cstore = ((E.sys t).shards s).kappa) :
     I_X3 E :=
-  fun t s hu => hstore t s hu (boundary_below_voters E voters pos h0 hmono hstep t s)
+  fun t s hu => hstore t s hu (hmaj t s hu)
+    (boundary_below_voters E held pos h0 hmono hstep t s)
 
 /-! ## `I-L4` from the round's kernel (D27a = (a)) -/
 
@@ -301,17 +324,22 @@ theorem bridge_I_X3 (E : Exec) (voters : ShardId → List Nat)
     (`hpins`, D2: pins are unbuilt), the audit capture point bounds the
     boundary (`haudit`, D1), the advance is a quorum-committed proposal
     (`hquorum`), and the shard base is transferable (`htransfer`,
-    ADR-040 §D6.2). `members s` does not vary with time: it is the
-    membership the round gathered, and a member added between that
-    gather and the commit is not covered by `hstep`; it joins through the
-    transferable base (`htransfer`), so `hderived` is assumed for it. -/
-theorem bridge_I_L4_members (E : Exec) (members : ShardId → List Nat)
+    ADR-040 §D6.2). `members t s` are the bounds of the round that took
+    step `t`: every member it gathered and, when it left out a member that
+    was unreachable for the configured wait (GH #540), one bound more for
+    the members left out. That bound is the log's tip from before any
+    confirmation they may still answer reads on was given; behind it their
+    views serve nothing, so they are not in `derived` until they installed a
+    shard base or caught up. A member added between the gather and the
+    commit is not covered by `hstep`; it joins through the transferable
+    base (`htransfer`), so `hderived` is assumed for it. -/
+theorem bridge_I_L4_members (E : Exec) (members : Nat → ShardId → List Nat)
     (pos : Nat → ShardId → Nat → Nat)
     (hstep : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
-      ∀ v, v ∈ members s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+      ∀ v, v ∈ members t s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
         ((E.sys t).shards s).b (pos t s v) true)
     (hderived : ∀ t s, ∀ X ∈ (E.sys (t + 1)).derived, X.shard = s →
-      ∃ v, v ∈ members s ∧ pos t s v ≤ X.w)
+      ∃ v, v ∈ members t s ∧ pos t s v ≤ X.w)
     (hpins : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
       ∀ p ∈ (E.sys (t + 1)).pins, p.shard ≠ s)
     (haudit : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
@@ -349,22 +377,23 @@ theorem witness_members_admit :
     a node that lost its store restarts at `0`). The boundary advances
     only when the kernel admits it against every member's reported
     position (`hstep`), which is at most the reporting member's watermark
-    (`hderived`). `members s` is static, with the same limit as in
-    `bridge_I_L4_members`.
+    (`hderived`). `members t s` is read as in `bridge_I_L4_members`: a
+    member left out of the round answers only from a view at or above the
+    bound that stands for it.
 
     The model's `b` counts pruned deltas, and `kappa` folds that prefix.
     The shipped `gc_boundary` `G` is the first sequence kept, so `b` is
     `G - 1`. An admission of `G` against a member is then one of `G - 1`
     whenever the boundary moves, and a base installed at `p ≥ G - 1`
     enters at or above `b`. -/
-theorem bridge_I_V1_members (E : Exec) (members : ShardId → List Nat)
+theorem bridge_I_V1_members (E : Exec) (members : Nat → ShardId → List Nat)
     (pos : Nat → ShardId → Nat → Nat)
     (h0 : ∀ X ∈ (E.sys 0).derived, ((E.sys 0).shards X.shard).b ≤ X.w)
     (hstep : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
-      ∀ v, v ∈ members s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+      ∀ v, v ∈ members t s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
         ((E.sys t).shards s).b (pos t s v) true)
     (hderived : ∀ t s, ∀ X ∈ (E.sys (t + 1)).derived, X.shard = s →
-      ∃ v, v ∈ members s ∧ pos t s v ≤ X.w)
+      ∃ v, v ∈ members t s ∧ pos t s v ≤ X.w)
     (hkeep : ∀ t, ∀ X ∈ (E.sys (t + 1)).derived,
       (∃ Y ∈ (E.sys t).derived, Y.shard = X.shard ∧ Y.w ≤ X.w) ∨
         ((E.sys (t + 1)).shards X.shard).b ≤ X.w) :
