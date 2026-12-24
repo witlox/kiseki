@@ -254,6 +254,7 @@ pub(crate) const FIND_TRIES: usize = 8;
 /// version of the file was applied in between, the object found first is gone
 /// although the file was there all the time, so the name is asked again
 /// (clause (R)).
+#[cfg(any(feature = "s3", feature = "native"))]
 pub(crate) async fn read_named<T, L, R>(
     lookup: impl Fn() -> L,
     read: impl Fn(CompositionId) -> R,
