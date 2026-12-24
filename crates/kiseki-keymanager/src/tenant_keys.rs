@@ -180,7 +180,39 @@ impl TenantKeyGroup {
         Ok(Self { store })
     }
 
-    /// This member's view of a tenant's keys.
+    /// The tenant's keys as the group has committed them. Only this may
+    /// answer another process: a member that lags or is cut off does not
+    /// know that a tenant was shredded, and would hand its keys out past
+    /// every bound of I-K15 and I-CC12.
+    ///
+    /// # Errors
+    /// `TenantShredded`, `TenantNotFound`; `Unavailable` if this member
+    /// does not lead or has no quorum.
+    pub async fn committed(&self, tenant: OrgId) -> Result<TenantKeys, KeyManagerError> {
+        // A shred is final, so this member's own word is enough for one.
+        if self.store.state.lock().await.shredded.contains(&tenant.0) {
+            return Err(KeyManagerError::TenantShredded);
+        }
+        self.confirm_leadership().await?;
+        self.fetch(tenant).await
+    }
+
+    /// Every entry committed before this call is applied here once it
+    /// returns `Ok`.
+    async fn confirm_leadership(&self) -> Result<(), KeyManagerError> {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let read = self
+            .store
+            .raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex);
+        match tokio::time::timeout(LIMIT, read).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(KeyManagerError::Unavailable),
+        }
+    }
+
+    /// This member's own view of a tenant's keys, which may lag the group:
+    /// see [`Self::committed`].
     ///
     /// # Errors
     /// `TenantShredded` or `TenantNotFound`.
@@ -206,12 +238,12 @@ impl TenantKeyGroup {
 
     /// The tenant's keys, creating them if it has none: a fresh KEK
     /// (epoch 1) and a fresh root wrapped under it. Idempotent: the first
-    /// committed create wins. Writes succeed on the leader only.
+    /// committed create wins. Answered by the leader only.
     ///
     /// # Errors
     /// `TenantShredded`; `Unavailable` off the leader or without quorum.
     pub async fn ensure(&self, tenant: OrgId) -> Result<TenantKeys, KeyManagerError> {
-        match self.fetch(tenant).await {
+        match self.committed(tenant).await {
             Err(KeyManagerError::TenantNotFound) => {}
             other => return other,
         }
@@ -384,18 +416,10 @@ impl TenantKeyGroup {
         &self,
         id: u64,
     ) -> Result<crate::break_glass::BreakGlassShred, KeyManagerError> {
-        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-        let read = self
-            .store
-            .raft
-            .ensure_linearizable(openraft::ReadPolicy::ReadIndex);
-        match tokio::time::timeout(LIMIT, read).await {
-            Ok(Ok(_)) => self
-                .shred_request(id)
-                .await
-                .ok_or_else(|| KeyManagerError::ShredRefused(format!("no shred request {id}"))),
-            _ => Err(KeyManagerError::Unavailable),
-        }
+        self.confirm_leadership().await?;
+        self.shred_request(id)
+            .await
+            .ok_or_else(|| KeyManagerError::ShredRefused(format!("no shred request {id}")))
     }
 
     /// A break-glass request as this member has applied it.

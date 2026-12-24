@@ -34,8 +34,10 @@ service KeyManagerService {
 // Served by kiseki-keyserver only, over mTLS, to storage-node (fabric)
 // certificates; any other caller gets PERMISSION_DENIED. Holds each
 // tenant's KEKs and its tenant root wrapped under the newest KEK
-// (ADR-044 rev 3). Writes go to the group leader; a follower answers
-// UNAVAILABLE and the caller tries the next keyserver.
+// (ADR-044 rev 3). Only the group's leader answers, once a quorum confirms
+// it still leads: any other member may not know that a tenant was shredded
+// (I-K15, I-CC12). It answers UNAVAILABLE and the caller tries the next
+// keyserver.
 
 service TenantKeyStoreService {
   // The tenant's keys, created on first use (fresh KEK and root).

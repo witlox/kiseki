@@ -769,8 +769,8 @@ async fn keyserver_delivers_tenant_keys_to_storage_nodes_only() {
 }
 
 /// Three keyserver processes run both groups on one Raft port each: they
-/// agree on the system key, and a tenant's keys created through one
-/// keyserver are served identically by every other.
+/// agree on the system key, and a tenant's keys come from the leader and
+/// outlive it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_keyservers_share_one_raft_port_for_both_groups() {
     use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
@@ -811,39 +811,46 @@ async fn three_keyservers_share_one_raft_port_for_both_groups() {
         addrs: grpc.iter().map(|p| format!("127.0.0.1:{p}")).collect(),
         ..client_cfg(dir.path(), &ca, grpc[0], "node-9", Some(ROLE_FABRIC))
     };
-    let created = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let Ok(k) = ensure_tenant_keys(&all, tenant).await {
-                return k;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("no keyserver created the tenant within 20s");
-    for port in &grpc {
-        let one = KeyserverClientConfig {
-            addrs: vec![format!("127.0.0.1:{port}")],
-            ..all.clone()
-        };
-        // Followers answer reads of replicated keys; ensure() on a
-        // follower returns the existing keys without a write.
-        let got = tokio::time::timeout(Duration::from_secs(10), async {
+    // Only the leader answers: a follower cannot tell that the tenant was
+    // shredded a moment ago (I-K15, I-CC12).
+    let served_by = async |among: &[u16]| {
+        tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                if let Ok(k) = ensure_tenant_keys(&one, tenant).await {
-                    return k;
+                let mut served = Vec::new();
+                for port in among {
+                    let one = KeyserverClientConfig {
+                        addrs: vec![format!("127.0.0.1:{port}")],
+                        ..all.clone()
+                    };
+                    if let Ok(k) = ensure_tenant_keys(&one, tenant).await {
+                        served.push((*port, k));
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !served.is_empty() {
+                    return served;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         })
         .await
-        .expect("tenant keys did not reach every keyserver within 10s");
-        assert_eq!(
-            got.current_kek(),
-            created.current_kek(),
-            "keyserver on {port} disagrees"
-        );
-    }
+        .expect("no keyserver served the tenant within 20s")
+    };
+    let mut first = served_by(&grpc).await;
+    let (leader, created) = first.pop().unwrap();
+    assert!(first.is_empty(), "a follower answered too");
+
+    // The keys are the group's: with the leader gone, another member serves
+    // the same ones.
+    procs.remove(grpc.iter().position(|p| *p == leader).unwrap());
+    let rest: Vec<u16> = grpc.iter().copied().filter(|p| *p != leader).collect();
+    let mut then = served_by(&rest).await;
+    let (_, again) = then.pop().unwrap();
+    assert!(then.is_empty(), "a follower answered too");
+    assert_eq!(again.current_kek(), created.current_kek());
+    assert_eq!(
+        *again.unwrap_root().unwrap(),
+        *created.unwrap_root().unwrap()
+    );
     drop(procs);
 }
 

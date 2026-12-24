@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/tenant_keys.rs b/crates/kiseki-keymanager/src/tenant_keys.rs
+index 6cda1897..49374796 100644
+--- a/crates/kiseki-keymanager/src/tenant_keys.rs
++++ b/crates/kiseki-keymanager/src/tenant_keys.rs
+@@ -193,7 +193,6 @@ impl TenantKeyGroup {
+         if self.store.state.lock().await.shredded.contains(&tenant.0) {
+             return Err(KeyManagerError::TenantShredded);
+         }
+-        self.confirm_leadership().await?;
+         self.fetch(tenant).await
+     }
+ 

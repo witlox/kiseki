@@ -288,7 +288,11 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
     ) -> Result<Response<TenantKeysResponse>, Status> {
         require_fabric(&request)?;
         let tenant = tenant_of(request.get_ref())?;
-        let keys = self.group.fetch(tenant).await.map_err(|e| to_status(&e))?;
+        let keys = self
+            .group
+            .committed(tenant)
+            .await
+            .map_err(|e| to_status(&e))?;
         Ok(Response::new(to_response(&keys)))
     }
 
