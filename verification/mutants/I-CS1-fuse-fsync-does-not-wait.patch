@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
+index f1ff334c..7b28fc4a 100644
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -285,7 +285,7 @@ impl<G: GatewayOps> FuseDaemon<G> {
+     fn flush_dirty_buffer(&self, ino: u64, handle: u64, force_fsync: bool) -> Result<(), i32> {
+         // Phase 1: pop dirty buffer.
+         let taken = {
+-            let mut fs = self.settled_mut(ino);
++            let mut fs = self.inner.write().lock_or_die("mutant");
+             fs.unharmed(ino, handle)?;
+             let req = fs.flush_take_buffer(ino);
+             req.map(|req| (req, self.sending.start(ino)))

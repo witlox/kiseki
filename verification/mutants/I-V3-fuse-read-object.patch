@@ -1,13 +1,14 @@
 diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
+index 96fc56ee..e87b0c63 100644
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -291,8 +291,7 @@
+@@ -433,8 +433,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
              composition_id: *composition_id,
              offset,
              length: u64::from(size),
 -            // I-V3: a FUSE read is a POSIX read; it meets the read floor.
 -            surface: kiseki_gateway::ops::ReadSurface::Posix,
-+            surface: kiseki_gateway::ops::ReadSurface::Object, // MUTANT: FUSE read as object
-         }))
++            surface: kiseki_gateway::ops::ReadSurface::Object, // MUTANT
+         }))?
          .map(|r| r.data)
          .map_err(|_| libc_eio())

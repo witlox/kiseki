@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
+index f1ff334c..9fccce59 100644
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -730,7 +730,8 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
+         flags: u32,
+         reply: ReplyEmpty,
+     ) {
+-        if parent != 1 || newparent != 1 {
++        let _ = newparent;
++        if parent != 1 {
+             reply.error(FuseError::NotFound);
+             return;
+         }

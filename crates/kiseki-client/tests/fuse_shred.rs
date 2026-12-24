@@ -449,3 +449,54 @@ fn nothing_is_served_before_the_key_is_confirmed() {
     .is_some());
     m.cached_file("b");
 }
+
+// What programs do to files every day, on the same mount.
+
+/// `echo new > f`: the kernel says only that the file is opened to be
+/// emptied, and leaves the emptying to the daemon.
+#[test]
+fn a_file_opened_to_be_emptied_keeps_nothing() {
+    let Some(m) = mounted() else { return };
+    let f = m.file("a");
+    std::fs::write(&f, b"a long old content").unwrap();
+    std::fs::write(&f, b"new").unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"new");
+    drop(std::fs::File::create(&f).unwrap());
+    assert_eq!(std::fs::metadata(&f).unwrap().len(), 0);
+    assert_eq!(std::fs::read(&f).unwrap(), b"");
+}
+
+/// The mount has files in its root directory only. A rename into another
+/// directory is refused; it does not replace the root's file of that name.
+#[test]
+fn a_rename_leaves_other_files_alone() {
+    let Some(m) = mounted() else { return };
+    let (a, b, dir) = (m.file("a"), m.file("b"), m.file("dir"));
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    assert!(std::fs::rename(&a, dir.join("b")).is_err());
+    let (from, to) = (path_of(&a), path_of(&b));
+    for flag in [libc::RENAME_NOREPLACE, libc::RENAME_EXCHANGE] {
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                flag,
+            )
+        };
+        assert_eq!(rc, -1, "flag {flag}");
+    }
+    assert_eq!(std::fs::read(&a).unwrap(), b"a");
+    assert_eq!(std::fs::read(&b).unwrap(), b"b");
+    std::fs::rename(&a, &b).unwrap();
+    assert_eq!(std::fs::read(&b).unwrap(), b"a");
+    assert!(!a.exists());
+}
+
+fn path_of(path: &Path) -> std::ffi::CString {
+    std::ffi::CString::new(path.to_str().unwrap()).unwrap()
+}

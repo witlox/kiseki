@@ -20,13 +20,15 @@
 //! and the `FOPEN_KEEP_CACHE` / 16 MiB readahead tunings are preserved.
 
 #[cfg(feature = "fuse")]
+use std::collections::HashSet;
+#[cfg(feature = "fuse")]
 use std::ffi::OsStr;
 #[cfg(feature = "fuse")]
 use std::path::Path;
 #[cfg(feature = "fuse")]
 use std::sync::Arc;
 #[cfg(feature = "fuse")]
-use std::sync::RwLock;
+use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(feature = "fuse")]
 use std::time::{Duration, SystemTime};
 
@@ -174,6 +176,51 @@ fn to_kiseki_fuse_attr(ino: u64, attr: &crate::fuse_fs::FileAttr) -> KFuseAttr {
 #[cfg(feature = "fuse")]
 pub struct FuseDaemon<G: GatewayOps> {
     inner: RwLock<KisekiFuse<G>>,
+    sending: Sending,
+}
+
+/// The files whose writes are on their way to the gateway. Until the answer is
+/// there, `KisekiFuse` has only the content stored before them, so whoever
+/// needs the content waits.
+#[cfg(feature = "fuse")]
+#[derive(Default)]
+struct Sending {
+    files: Mutex<HashSet<u64>>,
+    answered: Condvar,
+}
+
+/// One file in [`Sending`], until dropped.
+#[cfg(feature = "fuse")]
+struct Sent<'a>(&'a Sending, u64);
+
+#[cfg(feature = "fuse")]
+impl Sending {
+    fn has(&self, ino: u64) -> bool {
+        let files = self.files.lock().lock_or_die("fuse_daemon.sending");
+        files.contains(&ino)
+    }
+
+    fn start(&self, ino: u64) -> Sent<'_> {
+        let mut files = self.files.lock().lock_or_die("fuse_daemon.sending");
+        files.insert(ino);
+        Sent(self, ino)
+    }
+
+    /// Not while `KisekiFuse` is locked: the answer needs that lock.
+    fn wait(&self, ino: u64) {
+        let files = self.files.lock().lock_or_die("fuse_daemon.sending");
+        let gone = self.answered.wait_while(files, |f| f.contains(&ino));
+        drop(gone.lock_or_die("fuse_daemon.sending.wait"));
+    }
+}
+
+#[cfg(feature = "fuse")]
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        let mut files = self.0.files.lock().lock_or_die("fuse_daemon.sending");
+        files.remove(&self.1);
+        self.0.answered.notify_all();
+    }
 }
 
 #[cfg(feature = "fuse")]
@@ -183,6 +230,34 @@ impl<G: GatewayOps> FuseDaemon<G> {
     pub fn new(fs: KisekiFuse<G>) -> Self {
         Self {
             inner: RwLock::new(fs),
+            sending: Sending::default(),
+        }
+    }
+
+    /// The file system, locked for a change to `ino`, which is not being sent.
+    fn settled_mut(&self, ino: u64) -> RwLockWriteGuard<'_, KisekiFuse<G>> {
+        loop {
+            let fs = self.inner.write();
+            let fs = fs.lock_or_die("fuse_daemon.inner.write.settled");
+            // Only a flush adds to it, with this lock held.
+            if !self.sending.has(ino) {
+                return fs;
+            }
+            drop(fs);
+            self.sending.wait(ino);
+        }
+    }
+
+    /// As [`Self::settled_mut`], to read.
+    fn settled(&self, ino: u64) -> RwLockReadGuard<'_, KisekiFuse<G>> {
+        loop {
+            let fs = self.inner.read();
+            let fs = fs.lock_or_die("fuse_daemon.inner.read.settled");
+            if !self.sending.has(ino) {
+                return fs;
+            }
+            drop(fs);
+            self.sending.wait(ino);
         }
     }
 
@@ -192,7 +267,9 @@ impl<G: GatewayOps> FuseDaemon<G> {
     /// gateway latency (160 ms p99 in the local single-node matrix
     /// — root cause: composition redb fsync stall).
     ///
-    /// Phase 1: write lock — pop the dirty buffer + build request.
+    /// Phase 1: write lock — pop the dirty buffer + build request. If an
+    ///          earlier flush of the file is on its way, wait for it first:
+    ///          its bytes are not stored yet.
     /// Phase 2: read lock — issue the gateway call. Read lock
     ///          allows concurrent gateway calls (other flushes,
     ///          `create_build_request`) to run in parallel.
@@ -207,15 +284,13 @@ impl<G: GatewayOps> FuseDaemon<G> {
     /// has no durability guarantee), `true` for `FUSE_FSYNC`.
     fn flush_dirty_buffer(&self, ino: u64, handle: u64, force_fsync: bool) -> Result<(), i32> {
         // Phase 1: pop dirty buffer.
-        let req = {
-            let mut fs = self
-                .inner
-                .write()
-                .lock_or_die("fuse_daemon.inner.write.flush_take_buffer");
+        let taken = {
+            let mut fs = self.settled_mut(ino);
             fs.unharmed(ino, handle)?;
-            fs.flush_take_buffer(ino)
+            let req = fs.flush_take_buffer(ino);
+            req.map(|req| (req, self.sending.start(ino)))
         };
-        if let Some(req) = req {
+        if let Some((req, _sent)) = taken {
             // Phase 2: gateway call — NO LOCK held. Issue #64: the
             // previous shape held a READ lock across `block_on(
             // gateway.write(...))`. Concurrent FUSE_WRITE handlers
@@ -255,7 +330,7 @@ impl<G: GatewayOps> FuseDaemon<G> {
                 fs.lose_writes(ino);
                 return Err(crate::fuse_fs::libc_eio());
             };
-            fs.flush_apply_response(ino, &resp);
+            fs.flush_apply_response(ino, &resp)?;
         }
         // Phase 4: durability barrier for `fsync(2)` callers. Same
         // lock-free pattern as Phase 2 — clone the Arc out of the
@@ -289,11 +364,39 @@ impl<G: GatewayOps> FuseDaemon<G> {
         offset: u64,
         size: u32,
     ) -> Result<Vec<u8>, i32> {
-        let fs = self
-            .inner
-            .read()
-            .lock_or_die("fuse_daemon.inner.read.test_read");
-        fs.read(ino, offset, size)
+        self.read_at(ino, offset, size)
+    }
+
+    fn read_at(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        self.settled(ino).read(ino, offset, size)
+    }
+
+    /// The number of the new handle. With `O_TRUNC` the file is emptied here:
+    /// the kernel leaves that to the open (`FUSE_ATOMIC_O_TRUNC`).
+    fn open_handle(&self, ino: u64, flags: i32) -> Result<u64, i32> {
+        if flags & libc::O_TRUNC != 0 {
+            let mut fs = self.settled_mut(ino);
+            fs.empty(ino)?;
+            return Ok(fs.handle());
+        }
+        let fs = self.inner.read().lock_or_die("fuse_daemon.inner.read.open");
+        fs.gate_arc().check()?;
+        Ok(fs.handle())
+    }
+
+    fn unlink_settled(&self, name: &str) -> Result<(), i32> {
+        let found = {
+            let fs = self.inner.read();
+            fs.lock_or_die("fuse_daemon.inner.read.unlink").lookup(name)
+        };
+        // What is being sent would be stored after the delete, and stay.
+        self.settled_mut(found?.ino).unlink(name)
+    }
+
+    fn write_at(&self, ino: u64, handle: u64, offset: u64, data: &[u8]) -> Result<u32, i32> {
+        let mut fs = self.settled_mut(ino);
+        fs.unharmed(ino, handle)?;
+        fs.write(ino, offset, data)
     }
 }
 
@@ -317,14 +420,13 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
         conn.want |= conn.capable & caps::EXPORT_SUPPORT;
     }
 
-    fn open(&self, _ctx: &OpContext, _ino: u64, flags: i32, reply: ReplyOpen) {
-        let fh = {
-            let fs = self.inner.read().lock_or_die("fuse_daemon.inner.read.open");
-            if let Err(e) = fs.gate_arc().check() {
+    fn open(&self, _ctx: &OpContext, ino: u64, flags: i32, reply: ReplyOpen) {
+        let fh = match self.open_handle(ino, flags) {
+            Ok(fh) => fh,
+            Err(e) => {
                 reply.error(FuseError::Errno(e));
                 return;
             }
-            fs.handle()
         };
         // GH#37: honor caller-requested O_DIRECT by surfacing
         // FOPEN_DIRECT_IO so the kernel actually bypasses the
@@ -370,12 +472,11 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
     }
 
     fn read(&self, _ctx: &OpContext, ino: u64, _fh: u64, offset: i64, size: u32, reply: ReplyData) {
-        let fs = self.inner.read().lock_or_die("fuse_daemon.inner.read.read");
         // libfuse passes `offset` as i64 (POSIX off_t); kernel never
         // sends a negative value here, so saturating to 0 is safe.
         #[allow(clippy::cast_sign_loss)]
         let off = if offset < 0 { 0 } else { offset as u64 };
-        match fs.read(ino, off, size) {
+        match self.read_at(ino, off, size) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(FuseError::Errno(e)),
         }
@@ -392,13 +493,9 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
         _lock_owner: Option<kiseki_fuse::LockOwner>,
         reply: kiseki_fuse::reply::ReplyWrite,
     ) {
-        let mut fs = self
-            .inner
-            .write()
-            .lock_or_die("fuse_daemon.inner.write.write");
         #[allow(clippy::cast_sign_loss)]
         let off = if offset < 0 { 0 } else { offset as u64 };
-        match fs.unharmed(ino, fh).and_then(|()| fs.write(ino, off, data)) {
+        match self.write_at(ino, fh, off, data) {
             Ok(written) => reply.written(written as usize),
             Err(e) => reply.error(FuseError::Errno(e)),
         }
@@ -576,11 +673,7 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
             reply.error(FuseError::NotFound);
             return;
         }
-        let mut fs = self
-            .inner
-            .write()
-            .lock_or_die("fuse_daemon.inner.write.unlink");
-        match fs.unlink(name.to_str().unwrap_or("")) {
+        match self.unlink_settled(name.to_str().unwrap_or("")) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(FuseError::Errno(e)),
         }
@@ -632,13 +725,19 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
         _ctx: &OpContext,
         parent: u64,
         name: &OsStr,
-        _newparent: u64,
+        newparent: u64,
         newname: &OsStr,
-        _flags: u32,
+        flags: u32,
         reply: ReplyEmpty,
     ) {
-        if parent != 1 {
+        if parent != 1 || newparent != 1 {
             reply.error(FuseError::NotFound);
+            return;
+        }
+        // `RENAME_NOREPLACE`, `RENAME_EXCHANGE`: "not supported by the file
+        // system", rather than a plain rename that replaces the file.
+        if flags != 0 {
+            reply.error(FuseError::Errno(libc::EINVAL));
             return;
         }
         let mut fs = self
@@ -936,7 +1035,7 @@ mod concurrency_tests {
     use super::*;
     use crate::fuse_fs::KisekiFuse;
     use kiseki_chunk::store::ChunkStore;
-    use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
+    use kiseki_common::ids::{CompositionId, NamespaceId, OrgId, ShardId};
     use kiseki_common::tenancy::KeyEpoch;
     use kiseki_composition::composition::CompositionStore;
     use kiseki_composition::namespace::Namespace;
@@ -974,17 +1073,138 @@ mod concurrency_tests {
         }
     }
 
-    /// Bug 8 (GCP 2026-05-04): two concurrent FUSE reads must run
-    /// in parallel. Pre-fix the daemon held a `Mutex<KisekiFuse>` for
-    /// every op so the second reader blocked behind the first; the
-    /// barrier in the spy gateway never released and both threads
-    /// timed out. Post-fix (`RwLock<KisekiFuse>` + `read()` lock on
-    /// the read path), both readers reach the barrier together and
-    /// the test completes.
+    /// Holds each `write` until a permit is given, and says when one arrives.
+    struct HeldGateway {
+        inner: InMemoryGateway,
+        arrived: std::sync::mpsc::Sender<()>,
+        permits: Arc<tokio::sync::Semaphore>,
+        deleted: Ids,
+        stored: Ids,
+    }
+
+    type Ids = Arc<Mutex<Vec<CompositionId>>>;
+
+    #[async_trait::async_trait]
+    impl GatewayOps for HeldGateway {
+        async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
+            self.inner.read(req).await
+        }
+        async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
+            let _ = self.arrived.send(());
+            self.permits.acquire().await.unwrap().forget();
+            let resp = self.inner.write(req).await?;
+            self.stored.lock().unwrap().push(resp.composition_id);
+            Ok(resp)
+        }
+        async fn delete(
+            &self,
+            _: OrgId,
+            _: NamespaceId,
+            id: CompositionId,
+        ) -> Result<(), GatewayError> {
+            self.deleted.lock().unwrap().push(id);
+            Ok(())
+        }
+        async fn fsync_pending(&self) -> Result<(), GatewayError> {
+            Ok(())
+        }
+    }
+
+    /// While a file's writes are on their way to the gateway, neither a write
+    /// nor a read of it starts from the content stored before them, and an
+    /// `fsync` does not report them stored.
     #[test]
-    fn concurrent_reads_do_not_serialize_behind_one_lock() {
+    fn a_file_being_sent_is_not_its_old_content() {
         let tenant = OrgId(uuid::Uuid::from_u128(700));
         let ns = NamespaceId(uuid::Uuid::from_u128(701));
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let (arrived, arrivals) = std::sync::mpsc::channel();
+        let held = HeldGateway {
+            inner: backing(tenant, ns),
+            arrived,
+            permits: Arc::clone(&permits),
+            deleted: Ids::default(),
+            stored: Ids::default(),
+        };
+        let mut fs = KisekiFuse::new(held, tenant, ns);
+        let ino = fs.create("file", b"old-old-old".to_vec()).unwrap();
+        arrivals.recv().unwrap();
+        let daemon = Arc::new(FuseDaemon::new(fs));
+        let handle = 0;
+        daemon.write_at(ino, handle, 0, b"new").unwrap();
+
+        let start = |op: fn(&FuseDaemon<HeldGateway>, u64) -> Result<Vec<u8>, i32>| {
+            let (daemon, (done, result)) = (Arc::clone(&daemon), std::sync::mpsc::channel());
+            std::thread::spawn(move || done.send(op(&daemon, ino)));
+            result
+        };
+        let sync = |d: &FuseDaemon<HeldGateway>, ino| {
+            d.flush_dirty_buffer(ino, 0, true).map(|()| Vec::new())
+        };
+        let first = start(sync);
+        arrivals.recv().unwrap();
+        let second = start(sync);
+        let read = start(|d, ino| d.read_at(ino, 0, 11));
+        let brief = Duration::from_millis(200);
+        let too_early = second.recv_timeout(brief).is_ok();
+        let write = start(|d, ino| d.write_at(ino, 0, 4, b"NEW").map(|_| Vec::new()));
+        std::thread::sleep(brief);
+
+        permits.add_permits(8);
+        let limit = Duration::from_secs(10);
+        for result in [first, write] {
+            result.recv_timeout(limit).unwrap().unwrap();
+        }
+        daemon.flush_dirty_buffer(ino, handle, true).unwrap();
+        let now = daemon.read_at(ino, 0, 11).unwrap();
+        assert_eq!(String::from_utf8_lossy(&now), "new-NEW-old");
+        let seen = read.recv_timeout(limit).unwrap().unwrap();
+        assert!(
+            seen.starts_with(b"new-"),
+            "read {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        assert!(
+            !too_early,
+            "an fsync was answered before the write was stored"
+        );
+    }
+
+    /// A file deleted while its writes are on their way: what is deleted is the
+    /// content being stored, not the one before it.
+    #[test]
+    fn a_delete_waits_for_the_file_to_be_stored() {
+        let tenant = OrgId(uuid::Uuid::from_u128(700));
+        let ns = NamespaceId(uuid::Uuid::from_u128(701));
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let (arrived, arrivals) = std::sync::mpsc::channel();
+        let (deleted, stored) = (Ids::default(), Ids::default());
+        let held = HeldGateway {
+            inner: backing(tenant, ns),
+            arrived,
+            permits: Arc::clone(&permits),
+            deleted: Arc::clone(&deleted),
+            stored: Arc::clone(&stored),
+        };
+        let mut fs = KisekiFuse::new(held, tenant, ns);
+        let ino = fs.create("file", b"old".to_vec()).unwrap();
+        arrivals.recv().unwrap();
+        let daemon = Arc::new(FuseDaemon::new(fs));
+        daemon.write_at(ino, 0, 0, b"new").unwrap();
+        let sender = Arc::clone(&daemon);
+        let sent = std::thread::spawn(move || sender.flush_dirty_buffer(ino, 0, false));
+        arrivals.recv().unwrap();
+        let other = Arc::clone(&daemon);
+        let unlinked = std::thread::spawn(move || other.unlink_settled("file"));
+        std::thread::sleep(Duration::from_millis(200));
+        permits.add_permits(1);
+        sent.join().unwrap().unwrap();
+        unlinked.join().unwrap().unwrap();
+        let last = stored.lock().unwrap().last().copied();
+        assert_eq!(deleted.lock().unwrap().last().copied(), last);
+    }
+
+    fn backing(tenant: OrgId, ns: NamespaceId) -> InMemoryGateway {
         let compositions = CompositionStore::new();
         compositions.add_namespace(Namespace {
             id: ns,
@@ -1000,13 +1220,25 @@ mod concurrency_tests {
         });
         let chunks = ChunkStore::new();
         let master_key = SystemMasterKey::new([0xCC; 32], KeyEpoch(1));
-        let backing =
-            InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
+        InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key)
+    }
+
+    /// Bug 8 (GCP 2026-05-04): two concurrent FUSE reads must run
+    /// in parallel. Pre-fix the daemon held a `Mutex<KisekiFuse>` for
+    /// every op so the second reader blocked behind the first; the
+    /// barrier in the spy gateway never released and both threads
+    /// timed out. Post-fix (`RwLock<KisekiFuse>` + `read()` lock on
+    /// the read path), both readers reach the barrier together and
+    /// the test completes.
+    #[test]
+    fn concurrent_reads_do_not_serialize_behind_one_lock() {
+        let tenant = OrgId(uuid::Uuid::from_u128(700));
+        let ns = NamespaceId(uuid::Uuid::from_u128(701));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let cur_in_flight = Arc::new(AtomicUsize::new(0));
         let spy = BarrierGateway {
-            inner: backing,
+            inner: backing(tenant, ns),
             barrier: Arc::clone(&barrier),
             max_in_flight: Arc::clone(&max_in_flight),
             cur_in_flight: Arc::clone(&cur_in_flight),

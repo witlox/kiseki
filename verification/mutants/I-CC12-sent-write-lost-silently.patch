@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
-index 97dcd959..2a753c79 100644
+index f1ff334c..abbf2cba 100644
 --- a/crates/kiseki-client/src/fuse_daemon.rs
 +++ b/crates/kiseki-client/src/fuse_daemon.rs
-@@ -252,7 +252,7 @@ impl<G: GatewayOps> FuseDaemon<G> {
+@@ -327,7 +327,7 @@ impl<G: GatewayOps> FuseDaemon<G> {
                  .write()
                  .lock_or_die("fuse_daemon.inner.write.flush_apply_response");
              let Ok(Ok(resp)) = resp else {
@@ -10,4 +10,4 @@ index 97dcd959..2a753c79 100644
 +                fs.flush_take_buffer(ino);
                  return Err(crate::fuse_fs::libc_eio());
              };
-             fs.flush_apply_response(ino, &resp);
+             fs.flush_apply_response(ino, &resp)?;

@@ -17713,8 +17713,7 @@ The scenario first missed `I-CC12-pages-kept`: `read` asks the mount once a seco
 
 Why WIRED: names stay in the mount's memory while it is cut off, because FUSE stores files without a name on the server and the mount holds the only copy. ENFORCED needs FUSE names in the log.
 
-Owed, priority raised: **a write to a file while an `fsync` of it is on its way starts from the old stored content**, so what is being stored is lost when the later write is stored (read in
-`fuse_fs.rs::write` and `flush_take_buffer`, not run; older than this branch). Owed: every `getattr` answers "modified now", so the kernel drops a file's pages about once a second under `read`;
+Found here, fixed 2026-12-24 (see "A FUSE file that is being sent"): a write to a file while an `fsync` of it was on its way started from the old stored content. Owed: every `getattr` answers "modified now", so the kernel drops a file's pages about once a second under `read`;
 a host that sleeps stops the client's clock, which lengthens the bound by the sleep; the names of a shredded tenant stay in the kernel's lookup cache (`notify_inval_entry` is not used); the keyserver connection is opened per question (a gateway asks at most once a second
 per tenant); the client library's `KeyHealthChecker` and `DisconnectDetector` still have no shipped caller.
 
@@ -17765,3 +17764,40 @@ that may lack bytes. The design, the defaults and the review are in
 - **Owed, older:** (medium) the shard Raft listener has no TLS and no caller check, for the payload and base
   transfers too; (low) a lost small-object store beside a kept Raft directory is not noticed; (low) a small
   object's bytes are never deleted with the object.
+
+### A FUSE file that is being sent (2026-12-24)
+
+It moves no verdict; it is a data loss on `I-CS1`'s ground, in the client. The mount gives up its lock while a
+file's writes are on their way to the gateway, and until the answer it knew only the content stored before them.
+Reproduced in `fuse_daemon.rs::concurrency_tests`:
+
+- a write in that time started from the old content, so the file ended as `old-NEW-old`: bytes that an `fsync` had
+  confirmed were gone;
+- a second `fsync` found nothing to send and answered success before the bytes were stored;
+- a read got the old content;
+- a delete removed the old object, and the one being sent stayed, with no name.
+
+Now whoever needs the content of a file that is being sent waits for the answer.
+**Architect default:** waiting, rather than keeping a second copy of the content. The cost is that writers and readers
+of one file wait for its `fsync`, for as long as the gateway takes; a wipe (`I-CC12`) ends the wait. Other files are
+not made to wait, but each waiter holds one of libfuse's threads (ten, by the reviewer's reading of the library).
+
+**Adversary review (2026-12-24), 5 findings.** No fault in the waiting; three older data losses beside it, reproduced
+(two on a real mount) and fixed:
+
+1. High: `open(O_TRUNC)` did not empty the file, because the kernel leaves that to the daemon. `echo new > f` over a
+   longer file left the old tail.
+2. High: a rename ignored the target directory and the flags, so `mv a d/b` replaced `/b`, and `RENAME_EXCHANGE` and
+   `RENAME_NOREPLACE` replaced a file. Now `ENOENT` for another directory, as for every other operation there, and
+   `EINVAL` for a flag.
+3. Medium: a wipe between the gateway's answer and the mount noting it left the new content with the old size. The
+   write now counts as lost, as the handles were told.
+
+Not fixed, owed:
+- (medium) content that is replaced, by a flush or by a rename over a file, is never deleted from the store, nor is
+  the empty object a create stores first. Default: delete it once the new one is stored.
+- (medium) a call from the client to a gateway has no time limit, so waiters, and readers before them, can hold all of
+  libfuse's threads while a gateway hangs. Default: a limit on the call, which then counts as failed.
+
+Mutants, all killed: `I-CS1-fuse-{write-from-old-content,fsync-does-not-wait,read-old-content,delete-while-sending,
+open-does-not-empty,rename-other-directory,rename-flags-ignored,late-answer-noted}`.
