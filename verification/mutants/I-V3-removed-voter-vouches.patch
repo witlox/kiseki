@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index e45d902b..848b0062 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2584,7 +2584,7 @@ async fn gather_views<G: PeerIntentGatherer>(
+         add_sealed_views(&mut begin.views, &sealed, &begin.voters.ids);
+     }
+     let voters = &begin.voters.ids;
+-    let counts = |node: &NodeId| Some(node.0) != removing;
++    let counts = |node: &NodeId| Some(node.0) != removing || true;
+     let covered = |peers: &Views| {
+         let peers = peers.iter().filter(|(node, _)| counts(node));
+         let have = crate::round::complete(begin.views.iter().chain(peers), voters);

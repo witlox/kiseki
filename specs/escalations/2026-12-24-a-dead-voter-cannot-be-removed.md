@@ -1,8 +1,8 @@
 # A dead voter cannot be removed
 
-**Status:** open. Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
+**Status:** the part without loss is built (ADR-047 R3-9, 2026-12-24); the part with possible loss waits for the owner. Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
 lose), architect, implementer. **Severity:** high for availability; nothing acknowledged is lost.
-**Found by:** reading. Not reproduced.
+**Found by:** reading.
 
 ## What happens
 A voter is sealed and gathered before it is removed (I-V3, F2), so a drain of a node that never answers again waits for
@@ -16,20 +16,17 @@ ever. `enforcement-parity.md` has this as owed since 2026-12-22. Slice A makes i
 
 Before slice A the shard went on, at the risk of missing an acknowledged write.
 
-## Default (architect, not built)
-An operator declares a node dead: it is switched off and will not return under its id. Then:
-- **From the declaration on** no ingress node counts the node, and no node accepts its messages. "It will not return" is
-  enforced, not only declared: it is removed unsealed, and an ingress node with an old membership could count its copy.
-- **Without loss, and without asking further:** once the settled floor has passed everything that the dead node can have
-  acknowledged, all of it is in the log, and the node can be removed. The bound is the highest max(wall clock,
-  `settled_ms`) of the *other* voters, read at least one put timeout (3 s) after the declaration, plus 20 s
-  (`MAX_AHEAD_MS`): each acknowledgement also needed one of them. If one of them does not answer, wait. The floor gets
-  there if enough other voters are complete, which is the normal case. Used in step 1, this keeps step 2 from blocking
-  the shard. (Gate 2: a floor at the declaration itself is not enough, a sequence may be 20 s ahead.)
-- **If the floor does not move,** as in step 3, the removal can lose writes that were acknowledged only by the dead node
-  and one that lost power. It then needs a second, explicit confirmation that names this, and an audit record.
+## Default (architect)
 
-The last point is the owner's: it lets an operator give up acknowledged writes. Until the owner has agreed, only the
-part without loss is to be built.
+**Without loss: ADR-047 R3-9.** If all other voters answer and none has lost anything, they fence the dead one: its
+copies count for no acknowledgement any more. A recovery round after that finds everything that was ever acknowledged,
+and the dead node is removed. No operator has to declare it dead. A drain in step 1 then completes, and step 2 no
+longer blocks the shard. Test: `a_dead_voter_is_removed_and_its_writes_stay` in `crates/kiseki-log/tests/settled_floor.rs`.
 
-**Until then:** bring the dead node back with its disk. If that is not possible, the shard stays in the state above.
+**With possible loss: the owner's decision, not built.** If one of the others may have lost intents, or does not
+answer, as in step 3, a removal can lose writes that were acknowledged only by the dead node and that one. It would need
+a second, explicit confirmation by the operator that names this, and an audit record. The same holds for **two dead
+voters of one shard**: each needs the other's answer. With 3 placed voters the shard has no quorum then anyway, but the
+bootstrap shard has every node as a voter, so with 5 nodes a quorum is up and neither can be removed.
+
+**Until the owner has decided,** in step 3 the dead node has to be brought back with its disk.

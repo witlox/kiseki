@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index da3a3fd8..3aebbf48 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -82,7 +82,7 @@ pub(crate) fn all_others_complete(
+     let complete = |n: &&u64| views.get(&NodeId(**n)).is_some_and(|v| v.loss.is_none());
+     let others = || voters.ids.iter().filter(|n| **n != gone);
+     let (have, need) = (others().filter(complete).count(), others().count());
+-    if !voters.joint && need > 0 && have == need {
++    if !voters.joint && need > 0 && have + 1 >= need {
+         Ok(())
+     } else {
+         Err(IntentError::InsufficientQuorum { have, need })

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent_sync.rs b/crates/kiseki-log/src/intent_sync.rs
+index 3e09152f..1ba46171 100644
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -618,7 +618,7 @@ pub async fn seal_and_gather(
+     tls_config: Option<&Arc<rustls::ClientConfig>>,
+ ) -> Result<VoterView, IntentError> {
+     let call = rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, tls_config, &());
+-    view_within(INTENT_SEAL_TIMEOUT, "seal_and_gather", addr, call).await
++    view_within(INTENT_SEAL_TIMEOUT * 1000, "seal_and_gather", addr, call).await
+ }
+ 
+ /// How long a voter that is to be removed has to seal itself. After that the

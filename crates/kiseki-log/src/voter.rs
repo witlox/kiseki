@@ -29,6 +29,8 @@ pub struct VoterView {
     pub sealed: bool,
     /// Its wall clock.
     pub wall_ms: u64,
+    /// The voters it has fenced ([`crate::fence`]).
+    pub fenced: Vec<u64>,
 }
 
 /// How a node opens the store of a shard it hosts.
@@ -167,6 +169,7 @@ impl Voter {
             loss: self.loss(),
             promise: self.record.promise,
             wall_ms: wall_ms(),
+            fenced: Vec::new(),
         }
     }
 }

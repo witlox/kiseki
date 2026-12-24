@@ -46,6 +46,18 @@ pub fn overlap(voters: usize, min_acks: usize) -> usize {
         .min(voters.max(1))
 }
 
+/// How many complete voters are among these views, each counted once.
+pub(crate) fn complete<'a>(
+    views: impl Iterator<Item = (&'a NodeId, &'a VoterView)>,
+    voters: &BTreeSet<u64>,
+) -> usize {
+    let complete = views.filter(|(node, v)| voters.contains(&node.0) && v.loss.is_none());
+    complete
+        .map(|(node, _)| node)
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
 /// Refuse unless every intent that `min_acks` of the `voters` acknowledged
 /// is in these views, or in the log: `overlap` of them are complete, or all
 /// voters answered. (A power loss may have taken an intent from some, but
@@ -60,13 +72,49 @@ pub fn require_overlap(
 ) -> Result<(), IntentError> {
     let of_voters = || views.iter().filter(|(node, _)| voters.contains(&node.0));
     let need = overlap(voters.len(), min_acks);
-    let have = of_voters().filter(|(_, v)| v.loss.is_none()).count();
+    let have = complete(views.iter(), voters);
     let all = !voters.is_empty() && of_voters().count() == voters.len();
     if have >= need || all {
         Ok(())
     } else {
         Err(IntentError::InsufficientQuorum { have, need })
     }
+}
+
+/// Whether all voters but `gone` answered and none of them may have lost
+/// anything (ADR-047 R3-9).
+///
+/// # Errors
+/// [`IntentError::InsufficientQuorum`].
+pub(crate) fn all_others_complete(
+    voters: &Voters,
+    gone: u64,
+    views: &Views,
+) -> Result<(), IntentError> {
+    let complete = |n: &&u64| views.get(&NodeId(**n)).is_some_and(|v| v.loss.is_none());
+    let others = || voters.ids.iter().filter(|n| **n != gone);
+    let (have, need) = (others().filter(complete).count(), others().count());
+    if !voters.joint && need > 0 && have == need {
+        Ok(())
+    } else {
+        Err(IntentError::InsufficientQuorum { have, need })
+    }
+}
+
+/// The fences that may be lifted, as (who holds it, whom it is about): those
+/// of voters that have promised the floor. It may have moved without them.
+pub(crate) fn liftable(
+    views: &Views,
+    voters: &BTreeSet<u64>,
+    floor: Option<PerspectiveSeq>,
+) -> Vec<(NodeId, u64)> {
+    let promised = |n: &u64| views.get(&NodeId(*n)).is_some_and(|v| v.promise >= floor);
+    let of = |(by, view): (&NodeId, &VoterView)| {
+        let nodes = view.fenced.iter().copied();
+        let nodes = nodes.filter(|n| voters.contains(n) && promised(n));
+        nodes.map(|n| (*by, n)).collect::<Vec<_>>()
+    };
+    views.iter().flat_map(of).collect()
 }
 
 /// The floor a round may ask for: what a majority of the clocks has passed by
@@ -263,6 +311,42 @@ mod tests {
         assert_eq!(next(&[(1, 90_000), (9, 90_000)], None), None);
         assert_eq!(next(&[(1, 9_000), (2, 9_000)], None), None);
         assert_eq!(next(&[(1, 30_000), (2, 30_000)], Some(at(20_001))), None);
+    }
+
+    #[test]
+    fn a_fence_is_lifted_from_a_voter_that_has_promised_the_floor() {
+        let floor = crate::intent::test_intent(7).perspective_seq;
+        let holder = VoterView {
+            fenced: vec![2, 3, 9],
+            ..VoterView::default()
+        };
+        let promised = VoterView {
+            promise: Some(floor),
+            ..VoterView::default()
+        };
+        let views = |two| Views::from([(NodeId(1), holder.clone()), (NodeId(2), two)]);
+        let lifted = |two, floor| liftable(&views(two), &voters(3), floor);
+        assert_eq!(lifted(promised, Some(floor)), [(NodeId(1), 2)]);
+        assert_eq!(lifted(VoterView::default(), Some(floor)), []);
+        assert_eq!(lifted(VoterView::default(), None), [(NodeId(1), 2)]);
+    }
+
+    #[test]
+    fn a_voter_is_fenced_only_with_all_others_there_and_complete() {
+        let fenced = |views: Views, joint| {
+            let voters = Voters {
+                ids: voters(4),
+                index: 1,
+                joint,
+            };
+            all_others_complete(&voters, 4, &views).is_ok()
+        };
+        let held = |n| (n, view(&[]));
+        assert!(fenced(views([held(1), held(2), held(3)]), false));
+        assert!(!fenced(views([held(1), held(2), held(3)]), true));
+        assert!(!fenced(views([held(1), held(2)]), false));
+        assert!(!fenced(views([held(1), held(2), held(4)]), false));
+        assert!(!fenced(views([held(1), held(2), (3, lost(&[]))]), false));
     }
 
     #[test]

@@ -17970,3 +17970,50 @@ entered twice or missed by a barrier, apart from the open case of a voter that l
 *Not covered:* the drain's admission check (I-N4) does not know a shard's `min_acks`; with `KISEKI_MIN_ACKS` above 3 a
 drain can be accepted and then wait for a voter that no node can become.
 
+*Found after the last review, by the slow tests on CI:* `ack_gate_engages_on_a_real_shard_and_only_that_shard` failed. It
+called only `put_intent_and_fan`, which no longer waits for the backlog. Both write paths of the gateway do wait, and
+the wrappers forward the call. The test now waits as the gateway does. Lesson: before a PR, run **all** slow tests of a
+crate that changed, not only the ones the change is about.
+
+#### Removing a dead voter without loss (2026-12-24)
+
+**Built** (ADR-047 R3-9). No verdict moves: it is a part of `I-V3`'s removal, and `I-L16` stays UNBUILT.
+- A drained voter that does not seal itself within 3 s is fenced by all other voters. They name it in every answer to a
+  put, and no ingress node counts its copy. Then the removal goes on as after a seal: recovery round, barrier, membership.
+- All others are asked first, and must be complete. If not, nobody is fenced and the drain waits.
+- The fence lies beside the Raft log. The leader's 5 s pull lifts it from a voter that stays or has come back.
+- The seal had no time limit, so a machine without power could hold every drain on the leader.
+
+**Gate 1 (adversary): change first.** The first design parked what the others held as the dead voter's view. A voter
+promoted later never fenced it, so the parked view could go stale and lose a write. Now nothing is parked.
+A mutant then showed that restoring the others' intents did nothing: the round after the fences finds them anyway
+(`(a − 1) + T > N − 1`). That part is gone, and the fence is one small request.
+
+**Gate 2 (adversary): change first.** Fixed:
+1. *High.* A machine without power does not refuse connections. The round after the fences waited 10 s for it, and the
+   barrier gives up after 5 s, so it would never have been removed. The test had closed the port. **The same held for
+   every barrier, before this slice too:** with one silent machine of three, no NFS or FUSE read, read with a token or
+   delete went through on its shards. Reproduced (`a_barrier_does_not_wait_for_a_silent_voter`: none in 60 s). A round now
+   ends 0.2 s after enough voters have answered.
+2. *High in effect, unlikely.* That round could count the fenced voter, which may store a copy after its answer. Now a voter
+   that is being removed counts only with the view from its seal.
+3. *Low.* A leader that restarts can lead again in the same term, and its requests began at 0 again. They now begin at the
+   node's count of starts. A fence is lifted only from a voter that has promised the floor.
+4. *Medium, from the fix of 1.* A barrier's round without a slow voter made the leader forget that voter's loss, so
+   constant reads could keep it unsure. The leader now keeps what it knows of a voter that did not answer.
+
+The re-check found no way to lose or miss an acknowledged write beyond the open cases.
+
+**Tests:** `a_dead_voter_is_removed_and_its_writes_stay` (with a machine that takes connections and never answers; also: no fence while a voter is away, the fence outlives the
+intent disk, the dead node returns and its copy does not count) and `the_fence_of_a_voter_that_stays_is_lifted`, both on
+real nodes; unit tests in `fence.rs`, `round.rs`, `intent_fan_coalescer.rs`, `intent_sync.rs`, `raft_shard_store.rs`.
+**Mutants:** 15 new (`I-V3-fence*`, `I-V3-dead-voter-not-fenced`, `I-V3-old-lift-taken`, `I-V3-equal-lift-taken`,
+`I-V3-seal-waits-for-ever`, `I-V3-removed-voter-vouches`, `I-V3-barrier-waits-for-all`, `I-V3-lift-before-the-promise`, `I-V3-loss-forgotten`) and
+6 older ones renewed, all killed.
+
+*Not tested:* that the removal stops when the voters changed after the fence; a leader that restarts within a term; a node
+that is removed, becomes a voter again and then counts.
+*Owed:* lifting a seal when the removal fails; one open gather per voter, because a slow voter with many pending intents now
+gets a request with each barrier round and answers them all.
+*Open, for the owner:* removing a dead voter while another one is away or unsure can lose acknowledged writes
+(`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`).

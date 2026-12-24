@@ -20,6 +20,7 @@ pub mod committer_pipeline;
 pub mod compaction_worker;
 pub mod delta;
 pub mod error;
+pub mod fence;
 pub mod grpc;
 pub mod instrumented;
 pub mod intent;

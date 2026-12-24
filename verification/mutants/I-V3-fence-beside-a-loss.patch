@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index da3a3fd8..8b5f2bbb 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -79,7 +79,7 @@ pub(crate) fn all_others_complete(
+     gone: u64,
+     views: &Views,
+ ) -> Result<(), IntentError> {
+-    let complete = |n: &&u64| views.get(&NodeId(**n)).is_some_and(|v| v.loss.is_none());
++    let complete = |n: &&u64| views.contains_key(&NodeId(**n));
+     let others = || voters.ids.iter().filter(|n| **n != gone);
+     let (have, need) = (others().filter(complete).count(), others().count());
+     if !voters.joint && need > 0 && have == need {

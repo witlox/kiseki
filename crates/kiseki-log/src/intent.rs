@@ -27,6 +27,7 @@ use kiseki_proto::v1::AppendChunkAndDeltaRequest as ProtoChunkAppendReq;
 use prost::Message;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::fence::FenceOrder;
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::traits::AppendChunkAndDeltaRequest;
 use crate::voter::VoterView;
@@ -272,6 +273,22 @@ pub trait IntentStore: Send + Sync {
     /// [`IntentError::NotSealable`] by default; backing-store faults.
     fn seal_and_view(&self) -> BoxFuture<'_, Result<VoterView, IntentError>> {
         Box::pin(std::future::ready(Err(IntentError::NotSealable)))
+    }
+
+    /// Fence a voter or lift its fence, durably (ADR-047 R3-9). The copies of
+    /// a fenced voter count for no acknowledgement.
+    ///
+    /// # Errors
+    /// [`IntentError::NotSealable`] by default; it cannot be stored, or a
+    /// later request was seen.
+    fn set_fence(&self, _order: FenceOrder) -> Result<(), IntentError> {
+        Err(IntentError::NotSealable)
+    }
+
+    /// The fenced voters. Whoever answers a put reads this after the put is
+    /// stored, and passes it on with the answer.
+    fn fenced(&self) -> Vec<u64> {
+        Vec::new()
     }
 
     /// This voter's view (ADR-047 R3-2). With a `promise`, first promise

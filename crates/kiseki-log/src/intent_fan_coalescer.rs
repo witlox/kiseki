@@ -74,6 +74,7 @@
 //! oneshots dropped → they see `Err(Unavailable)`; the gateway
 //! retries.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -87,7 +88,7 @@ use tokio::sync::{oneshot, Notify};
 use crate::error::LogError;
 use crate::intent::{IntentStore, PerspectiveSeq, WriteIntent};
 use crate::intent_metrics;
-use crate::intent_sync::{WireIntent, INTENT_PUT_TAG};
+use crate::intent_sync::{PutAnswer, WireIntent, INTENT_PUT_TAG};
 
 /// One submitted PUT awaiting a coalesced ack.
 struct CoalesceReq {
@@ -146,9 +147,9 @@ struct CoalescerInner {
 pub struct Quorum {
     /// How many voters the shard has.
     pub voters: usize,
-    /// Whether this node is one. A learner keeps a copy that does not count,
+    /// This node, if it is one. A learner keeps a copy that does not count,
     /// because recovery asks voters only (D28g).
-    pub local_is_voter: bool,
+    pub local: Option<NodeId>,
     /// The other voters, those whose address is known.
     pub peers: Vec<(NodeId, String)>,
     /// The leader, if known. It is asked first.
@@ -305,23 +306,29 @@ struct Count {
     shard_id: ShardId,
     voters: usize,
     min_acks: usize,
-    copies: Vec<usize>,
+    /// The voters that hold each intent.
+    copies: Vec<Vec<u64>>,
+    /// The voters that any answer named as fenced (ADR-047 R3-9).
+    fenced: BTreeSet<u64>,
     acks: Vec<Option<oneshot::Sender<Result<(), LogError>>>>,
 }
 
 impl Count {
-    /// A voter answered: `held[i]` says whether it holds intent `i`.
-    /// Acknowledge what has enough copies now (I-CS1, by the verified
-    /// kernel: `min_acks` of them, and a majority of the voters).
-    fn answered(&mut self, held: &[bool]) {
+    /// Voter `node` answered. Acknowledge what has enough copies now (I-CS1,
+    /// by the verified kernel: `min_acks` of them, and a majority of the
+    /// voters). The copy of a fenced voter is none, whoever answered first.
+    fn answered(&mut self, node: NodeId, answer: &PutAnswer) {
         let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
-        if held.len() != self.copies.len() {
+        if answer.held.len() != self.copies.len() {
             return;
         }
-        for (i, held) in held.iter().enumerate() {
-            self.copies[i] += usize::from(*held);
+        self.fenced.extend(&answer.fenced);
+        for (i, held) in answer.held.iter().enumerate() {
+            if *held {
+                self.copies[i].push(node.0);
+            }
             let met = crate::shard_kernel::intent_quorum_met(
-                as_u64(self.copies[i]),
+                as_u64(self.counted(i)),
                 as_u64(self.min_acks),
                 as_u64(self.voters),
             );
@@ -331,6 +338,12 @@ impl Count {
                 }
             }
         }
+    }
+
+    /// How many copies of intent `i` count.
+    fn counted(&self, i: usize) -> usize {
+        let counts = |node: &&u64| !self.fenced.contains(node);
+        self.copies[i].iter().filter(counts).count()
     }
 
     fn done(&self) -> bool {
@@ -375,13 +388,14 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
         shard_id: cfg.shard_id,
         voters: quorum.voters,
         min_acks: quorum.min_acks.unwrap_or(usize::MAX),
-        copies: vec![0; intents.len()],
+        copies: vec![Vec::new(); intents.len()],
+        fenced: BTreeSet::new(),
         acks,
     };
 
     // The wire form is made once per flush, before the store takes the
     // intents, and only if one copy is not enough.
-    let needs_peers = count.min_acks.max(count.voters / 2 + 1) > 1 || !quorum.local_is_voter;
+    let needs_peers = count.min_acks.max(count.voters / 2 + 1) > 1 || quorum.local.is_none();
     let outer_bytes = if needs_peers {
         let wire_batch: Vec<WireIntent> = intents.iter().map(WireIntent::from).collect();
         match kiseki_raft::tcp_transport::encode_aux_outer_tuple(
@@ -409,9 +423,10 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     let put = kiseki_tracing::hot_span!("pif.local_put", { cfg.store.submit_batch(intents).await });
     match put {
         Ok(outcomes) => {
-            if quorum.local_is_voter {
+            if let Some(local) = quorum.local {
                 let held: Vec<bool> = outcomes.iter().map(|o| o.is_held()).collect();
-                count.answered(&held);
+                let fenced = cfg.store.fenced();
+                count.answered(local, &PutAnswer { held, fenced });
             }
         }
         Err(error) => {
@@ -438,7 +453,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
             fan_one_batch(&leader, cfg.shard_id, &outer_bytes, cfg.peer_rpc_timeout).await
         });
         match held {
-            Some(held) => count.answered(&held),
+            Some(answer) => count.answered(leader.0, &answer),
             None => rescue_pool.push(leader),
         }
         if count.done() {
@@ -461,7 +476,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     }
     for peer in candidates {
         match fan_one_batch(&peer, cfg.shard_id, &outer_bytes, cfg.topup_rpc_timeout).await {
-            Some(held) => count.answered(&held),
+            Some(answer) => count.answered(peer.0, &answer),
             None => rescue_pool.push(peer),
         }
         if count.done() {
@@ -476,10 +491,17 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     if !rescue_pool.is_empty() {
         intent_metrics::inc_topup_rescue();
         kiseki_tracing::hot_timer_guard!(_ht_pif_rescue = "pif.rescue_fan");
-        let ask = |p| fan_one_batch(p, cfg.shard_id, &outer_bytes, cfg.peer_rpc_timeout);
+        let bytes = &outer_bytes;
+        let ask = |peer: &(NodeId, String)| {
+            let peer = peer.clone();
+            async move {
+                let answer = fan_one_batch(&peer, cfg.shard_id, bytes, cfg.peer_rpc_timeout).await;
+                (peer.0, answer)
+            }
+        };
         let mut answers: FuturesUnordered<_> = rescue_pool.iter().map(ask).collect();
-        while let Some(held) = answers.next().await {
-            count.answered(&held.unwrap_or_default());
+        while let Some((node, answer)) = answers.next().await {
+            count.answered(node, &answer.unwrap_or_default());
             if count.done() {
                 intent_metrics::inc_topup_rescue_saved();
                 return;
@@ -490,7 +512,8 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     // 5. Shortfall: the caller must not acknowledge the write.
     tracing::warn!(
         shard_id = %cfg.shard_id.0,
-        copies = count.copies.iter().min(),
+        copies = (0..count.copies.len()).map(|i| count.counted(i)).min(),
+        fenced = ?count.fenced,
         refused = count.acks.iter().flatten().count(),
         min_acks = count.min_acks,
         voters = count.voters,
@@ -511,8 +534,8 @@ async fn fan_one_batch(
     shard_id: ShardId,
     outer_bytes: &[u8],
     timeout: Duration,
-) -> Option<Vec<bool>> {
-    let call = kiseki_raft::tcp_transport::rpc_call_aux_raw::<Vec<bool>>(
+) -> Option<PutAnswer> {
+    let call = kiseki_raft::tcp_transport::rpc_call_aux_raw::<PutAnswer>(
         addr,
         shard_id,
         None,
@@ -636,7 +659,7 @@ mod tests {
     fn alone() -> Quorum {
         Quorum {
             voters: 1,
-            local_is_voter: true,
+            local: Some(NodeId(1)),
             min_acks: Some(1),
             ..Quorum::default()
         }
@@ -686,17 +709,49 @@ mod tests {
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             voters: 3,
             min_acks: 2,
-            copies: vec![0; 3],
+            copies: vec![Vec::new(); 3],
+            fenced: BTreeSet::new(),
             acks: acks.into_iter().map(Some).collect(),
         };
-        count.answered(&[true, true, false]);
-        count.answered(&[true, true]);
-        count.answered(&[true, false, false]);
+        let held = |held: &[bool]| PutAnswer {
+            held: held.to_vec(),
+            fenced: Vec::new(),
+        };
+        count.answered(NodeId(1), &held(&[true, true, false]));
+        count.answered(NodeId(2), &held(&[true, true]));
+        count.answered(NodeId(3), &held(&[true, false, false]));
         assert!(answers[0].try_recv().unwrap().is_ok());
         assert!(!count.done());
         count.refuse(|| LogError::Unavailable);
         assert!(answers[1].try_recv().unwrap().is_err());
         assert!(answers[2].try_recv().unwrap().is_err());
+    }
+
+    /// ADR-047 R3-9: a fenced voter's copy counts for nothing, also if it was
+    /// counted before the answer that names it.
+    #[test]
+    fn the_copy_of_a_fenced_voter_does_not_count() {
+        let acknowledged = |answers: &[(u64, &[u64])]| {
+            let (ack, mut answer) = oneshot::channel();
+            let mut count = Count {
+                shard_id: ShardId(uuid::Uuid::from_u128(1)),
+                voters: 3,
+                min_acks: 2,
+                copies: vec![Vec::new()],
+                fenced: BTreeSet::new(),
+                acks: vec![Some(ack)],
+            };
+            for (node, fenced) in answers {
+                let held = vec![true];
+                let fenced = fenced.to_vec();
+                count.answered(NodeId(*node), &PutAnswer { held, fenced });
+            }
+            answer.try_recv().is_ok()
+        };
+        assert!(acknowledged(&[(1, &[]), (2, &[])]));
+        assert!(!acknowledged(&[(1, &[]), (2, &[1])]));
+        assert!(!acknowledged(&[(2, &[1]), (1, &[])]));
+        assert!(acknowledged(&[(1, &[]), (2, &[1]), (3, &[1])]));
     }
 
     /// D28g stage 1: on a learner the local copy is not a voter's copy, so
@@ -710,7 +765,7 @@ mod tests {
                 shard_id: ShardId(uuid::Uuid::from_u128(1)),
                 store: Arc::clone(&store),
                 resolver: quorum(Quorum {
-                    local_is_voter: false,
+                    local: None,
                     ..alone()
                 }),
                 cap_max: 16,

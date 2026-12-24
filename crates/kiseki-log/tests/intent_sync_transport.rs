@@ -195,7 +195,7 @@ fn answers_as_us(node_id: u64, addr: &str) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         if rt
-            .block_on(gatherer.gather(None))
+            .block_on(gatherer.gather(None, &|_| false))
             .is_ok_and(|p| p.len() == 1)
         {
             return true;
@@ -228,7 +228,7 @@ fn a_gather_preserves_appends_over_the_wire() {
     let gatherer = TransportIntentGatherer::new(test_shard(), vec![(NodeId(2), addr_b)], None);
 
     let rt = make_runtime();
-    let result = rt.block_on(gatherer.gather(None)).unwrap();
+    let result = rt.block_on(gatherer.gather(None, &|_| false)).unwrap();
 
     assert_eq!(result.len(), 1, "one reachable peer");
     let intents = &result[&NodeId(2)].pending;
@@ -255,7 +255,7 @@ fn an_unsealed_intent_is_not_gathered() {
     b_store.put(unsealed).unwrap();
 
     let gatherer = TransportIntentGatherer::new(test_shard(), vec![(NodeId(2), addr_b)], None);
-    let gathered = make_runtime().block_on(gatherer.gather(None));
+    let gathered = make_runtime().block_on(gatherer.gather(None, &|_| false));
     let taken = gathered.map_or(0, |peers| {
         peers.values().map(|v| v.pending.len()).sum::<usize>()
     });
@@ -283,7 +283,7 @@ fn unreachable_peer_is_skipped() {
     );
     let rt = make_runtime();
 
-    let pending = rt.block_on(gatherer.gather(None)).unwrap();
+    let pending = rt.block_on(gatherer.gather(None, &|_| false)).unwrap();
     assert_eq!(
         pending.len(),
         1,
@@ -317,7 +317,7 @@ fn two_peers_keyed_distinctly() {
     assert_eq!(gatherer.peer_count(), 2);
 
     let rt = make_runtime();
-    let pending = rt.block_on(gatherer.gather(None)).unwrap();
+    let pending = rt.block_on(gatherer.gather(None, &|_| false)).unwrap();
     assert_eq!(pending.len(), 2, "one entry per distinct peer");
 
     let by_node: BTreeMap<u64, usize> = pending

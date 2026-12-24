@@ -37,13 +37,15 @@ use crate::round::{require_overlap, Views};
 /// Dispatch is generic, not `dyn`: the `async fn` has no object-safe form.
 pub trait PeerIntentGatherer: Send + Sync {
     /// The views of the voters that answered, without the local node's.
-    /// With a `promise`, each promises it before it answers.
+    /// With a `promise`, each promises it before it answers. Once `enough`
+    /// holds for the answers, the others are waited for only briefly.
     ///
     /// # Errors
     /// Transport / peer-store failure rendered into [`IntentError`].
     fn gather(
         &self,
         promise: Option<PerspectiveSeq>,
+        enough: &(dyn Fn(&Views) -> bool + Sync),
     ) -> impl std::future::Future<Output = Result<Views, IntentError>> + Send;
 }
 

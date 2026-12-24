@@ -1212,6 +1212,12 @@ pub async fn run_main(
     // D29a 2d-3c: the multi-node audit group, opened beside the
     // control-plane group below; a single node opens its own further down.
     let mut audit_group: Option<Arc<kiseki_audit::raft::OpenRaftAuditStore>> = None;
+    let node_starts = match cfg.data_dir {
+        Some(ref dir) => {
+            crate::starts::count_start(dir).map_err(|e| format!("count this start: {e}"))?
+        }
+        None => crate::starts::random_start(),
+    };
     let log_store: Arc<dyn kiseki_log::LogOps + Send + Sync> = if runs_multi_node_raft(
         cfg.node_id,
         &cfg.raft_peers,
@@ -1228,7 +1234,8 @@ pub async fn run_main(
         // `WriteSurface::is_async_ack_eligible` (ADR-013/014).
         let mut store =
             kiseki_log::RaftShardStore::new(cfg.node_id, peers.clone(), cfg.data_dir.clone())
-                .with_placement_overrides(Arc::clone(&placement_overrides));
+                .with_placement_overrides(Arc::clone(&placement_overrides))
+                .with_node_starts(node_starts);
         if let Some(ref ss) = small_store {
             store = store.with_inline_store(std::sync::Arc::clone(ss)
                 as std::sync::Arc<dyn kiseki_common::inline_store::InlineStore>);
@@ -2915,12 +2922,6 @@ pub async fn run_main(
             }
         }
     }
-    let node_starts = match cfg.data_dir {
-        Some(ref dir) => {
-            crate::starts::count_start(dir).map_err(|e| format!("count this start: {e}"))?
-        }
-        None => crate::starts::random_start(),
-    };
     let mut gw_builder =
         kiseki_gateway::InMemoryGateway::new_keyless(comp_store, Arc::clone(&chunk_store))
             // ADR-047: this node's id seeds the per-node perspective clock

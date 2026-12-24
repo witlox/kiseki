@@ -19,6 +19,7 @@ use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 
 use crate::delta::Delta;
 use crate::error::LogError;
+use crate::fence::{FenceOrder, FenceStamp};
 use crate::intent::{
     FjallIntentStore, InMemIntentStore, IntentError, IntentStore, PerspectiveSeq, WriteIntent,
 };
@@ -30,7 +31,7 @@ use crate::raft::openraft_store::SettledHere;
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::raft::OpenRaftLogStore;
 use crate::raft_intent_sink::RaftLogIncorporationSink;
-use crate::round::{barred, next_floor, Gathered, Settling, Views, LAG_MS};
+use crate::round::{all_others_complete, barred, next_floor, Gathered, Settling, Views, LAG_MS};
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
 use crate::shard_committer::{PeerIntentGatherer, ShardCommitter};
 use crate::traits::{
@@ -149,6 +150,8 @@ pub struct RaftShardStore {
     /// `data_dir`-relative path) so single-host / dev / CI deployments
     /// keep working without operator setup.
     intent_store_base: Option<PathBuf>,
+    /// How often this node has started.
+    node_starts: u32,
     inline_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
     /// D28k: the node's relocated-placement index, attached to every shard.
     placement_overrides: Option<Arc<kiseki_common::placement_overrides::PlacementOverrides>>,
@@ -320,6 +323,7 @@ impl RaftShardStore {
             rt,
             data_dir,
             intent_store_base: None,
+            node_starts: 0,
             inline_store: None,
             placement_overrides: None,
             listener_registry: Mutex::new(None),
@@ -385,6 +389,15 @@ impl RaftShardStore {
         store: Arc<dyn kiseki_common::inline_store::InlineStore>,
     ) -> Self {
         self.inline_store = Some(store);
+        self
+    }
+
+    /// Tell the store how often this node has started. The number grows by one,
+    /// but is drawn anew when it is lost; requests about fences may then be
+    /// refused until the next term. MUST be called before the first `create_shard`.
+    #[must_use]
+    pub fn with_node_starts(mut self, starts: u32) -> Self {
+        self.node_starts = starts;
         self
     }
 
@@ -1137,7 +1150,13 @@ impl RaftShardStore {
                         opening,
                         Arc::clone(&self.settled_ms),
                     )
-                    .unwrap_or_else(|e| panic!("intent voter record of shard {}: {e}", shard_id.0)),
+                    .and_then(|s| {
+                        s.with_fences_at(
+                            dir.join("raft")
+                                .join(format!("shard-{}.fenced", shard_id.0)),
+                        )
+                    })
+                    .unwrap_or_else(|e| panic!("voter files of shard {}: {e}", shard_id.0)),
                 );
                 if let Some(loss) = intents.loss() {
                     tracing::warn!(shard_id = %shard_id.0, loss, "this voter may have lost intents; it does not vouch for them until the others have answered");
@@ -1299,7 +1318,7 @@ impl RaftShardStore {
                 let others = terms.voters.ids.iter().filter(|id| **id != local);
                 crate::intent_fan_coalescer::Quorum {
                     voters: terms.voters.ids.len(),
-                    local_is_voter: terms.voters.ids.contains(&local),
+                    local: terms.voters.ids.get(&local).map(|id| NodeId(*id)),
                     peers: others
                         .filter_map(|id| Some((NodeId(*id), peers.get(id)?.clone())))
                         .collect(),
@@ -1423,7 +1442,10 @@ impl RaftShardStore {
         // A separate handle to the SAME intent store, for the per-node
         // self-prune (the committer owns its own clone for incorporation).
         let prune_store = Arc::clone(&intent_store);
-        let read_recovery = Arc::new(ReadRecovery::default());
+        let read_recovery = Arc::new(ReadRecovery {
+            fence_requests: AtomicU64::new(u64::from(self.node_starts) << 32),
+            ..ReadRecovery::default()
+        });
         self.read_recovery
             .lock()
             .lock_or_die("raft_shard_store.read_recovery")
@@ -1654,7 +1676,9 @@ impl RaftShardStore {
     ///
     /// For a voter, in order:
     /// 1. Seal its intent store with [`crate::intent_sync::seal_and_gather`]:
-    ///    it acks nothing from now on, and returns what it holds.
+    ///    it acks nothing from now on, and returns what it holds. If it does
+    ///    not answer, the others fence it ([`Self::fence_out`]), and there is
+    ///    no set to park.
     /// 2. Park that set in the shard's recovery state, so every later round
     ///    counts it.
     /// 3. Run the read barrier: a recovery round that started after the
@@ -1666,9 +1690,8 @@ impl RaftShardStore {
     ///
     /// # Errors
     /// - [`LogError::LeaderUnavailable`] when this node does not lead.
-    /// - [`LogError::Unavailable`] when the voter cannot be sealed: it is
-    ///   unreachable, predates the tag, or its store cannot be sealed. The
-    ///   voter is then not removed.
+    /// - [`LogError::Unavailable`] when the voter was neither sealed nor
+    ///   fenced. It is then not removed.
     /// - Any error from the barrier or the membership change.
     pub async fn seal_and_remove_member(
         &self,
@@ -1688,21 +1711,33 @@ impl RaftShardStore {
             return Err(LogError::Unavailable);
         }
         let addr = self.peers.get(&node).ok_or(LogError::Unavailable)?;
-        let view = crate::intent_sync::seal_and_gather(addr, shard_id, None)
-            .await
-            .map_err(|e| {
-                tracing::warn!(shard_id = %shard_id.0, node, error = %e, "drain: voter not sealed; not removed");
-                LogError::Unavailable
-            })?;
-        recovery
-            .sealed_views
-            .lock()
-            .lock_or_die("raft_shard_store.sealed_views")
-            .insert(NodeId(node), view);
+        let _removal = recovery.remove(node).ok_or(LogError::Unavailable)?;
         let intents = self
             .intent_store(shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
+        let mut fenced_by = None;
+        match crate::intent_sync::seal_and_gather(addr, shard_id, None).await {
+            Ok(view) => {
+                let sealed = recovery.sealed_views.lock();
+                let mut sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
+                sealed.insert(NodeId(node), view);
+            }
+            Err(e) => {
+                tracing::warn!(shard_id = %shard_id.0, node, error = %e, "drain: voter not sealed; the others fence it");
+                let fenced = self
+                    .fence_out(shard_id, &store, &recovery, &*intents, node)
+                    .await;
+                fenced_by = Some(fenced.map_err(|e| {
+                    tracing::warn!(shard_id = %shard_id.0, node, error = %e, "drain: voter not fenced; not removed");
+                    LogError::Unavailable
+                })?);
+            }
+        }
         leader_read_barrier(shard_id, &store, intents.as_ref(), Some(&recovery)).await?;
+        if fenced_by.is_some_and(|voters| voters != store.voters()) {
+            tracing::warn!(shard_id = %shard_id.0, node, "drain: the voters changed since the fence; asking again");
+            return Err(LogError::Unavailable);
+        }
         let removed = store.remove_member(node).await;
         // Adversary F-A: the change can commit even when the call errs (a
         // leadership loss mid-change), so drop the parked view whenever the
@@ -1716,6 +1751,54 @@ impl RaftShardStore {
                 .remove(&NodeId(node));
         }
         removed
+    }
+
+    /// ADR-047 R3-9: let no acknowledgement of `shard_id` count voter `gone`
+    /// any more, which does not answer. Every other voter fences it. Answers
+    /// the voters it asked.
+    ///
+    /// An acknowledgement that still counted `gone` has another voter that
+    /// stored the intent before it noted the fence. So a barrier that begins
+    /// after this finds it, as it finds any other.
+    ///
+    /// All are asked for their views first: with one of them away or not
+    /// complete the barrier could fail, and a fence without a removal only
+    /// takes away the copies that `gone` may still give.
+    async fn fence_out(
+        &self,
+        shard_id: ShardId,
+        store: &OpenRaftLogStore,
+        recovery: &ReadRecovery,
+        intents: &dyn IntentStore,
+        gone: u64,
+    ) -> Result<crate::round::Voters, IntentError> {
+        let voters = store.voters();
+        let others = || voters.ids.iter().copied().filter(|n| *n != gone);
+        let views = futures::future::try_join_all(others().map(|node| async move {
+            let view = if node == self.node_id {
+                intents.view(None).await?
+            } else {
+                let addr = self.peers.get(&node).ok_or(IntentError::NotSealable)?;
+                crate::intent_sync::fetch_view(addr, shard_id).await?
+            };
+            Ok::<_, IntentError>((NodeId(node), view))
+        }));
+        all_others_complete(&voters, gone, &views.await?.into_iter().collect())?;
+        let term = store.leading_term().ok_or(IntentError::NotSealable)?;
+        let order = FenceOrder {
+            node: gone,
+            stamp: recovery.fence_stamp(term),
+            fenced: true,
+        };
+        futures::future::try_join_all(others().map(|node| async move {
+            if node == self.node_id {
+                return intents.set_fence(order);
+            }
+            let addr = self.peers.get(&node).ok_or(IntentError::NotSealable)?;
+            crate::intent_sync::set_fence(addr, shard_id, order).await
+        }))
+        .await?;
+        Ok(voters)
     }
 
     /// #342 (I-N2): hand `shard_id`'s leadership to `to`.
@@ -2411,6 +2494,50 @@ struct ReadRecovery {
     /// gather (a sealed voter's set only shrinks, by incorporation) until
     /// the removal is made, so a failed round cannot lose one.
     sealed_views: Mutex<Views>,
+    /// The voter that is being removed. Its fence is not lifted meanwhile.
+    removing: Mutex<Option<u64>>,
+    /// Requests made about fences ([`FenceStamp`]). Begins at a number that
+    /// is higher after each start of the node, which can lead again in the
+    /// same term.
+    fence_requests: AtomicU64,
+}
+
+/// A removal of a voter, from before it is fenced until its outcome is known.
+struct Removal<'a>(&'a ReadRecovery);
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        *self.0.removing() = None;
+    }
+}
+
+impl ReadRecovery {
+    fn removing(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        let removing = self.removing.lock();
+        removing.lock_or_die("raft_shard_store.removing")
+    }
+
+    /// `None` while another voter is being removed.
+    fn remove(&self, node: u64) -> Option<Removal<'_>> {
+        let mut removing = self.removing();
+        if removing.is_some() {
+            return None;
+        }
+        *removing = Some(node);
+        Some(Removal(self))
+    }
+
+    fn fence_stamp(&self, term: u64) -> FenceStamp {
+        let request = self.fence_requests.fetch_add(1, Ordering::AcqRel);
+        FenceStamp { term, request }
+    }
+
+    /// The stamp to lift the fence of `node` with, unless it is being
+    /// removed. A removal that begins later has a later stamp.
+    fn lift_stamp(&self, node: u64, term: u64) -> Option<FenceStamp> {
+        let removing = self.removing();
+        (*removing != Some(node)).then(|| self.fence_stamp(term))
+    }
 }
 
 /// I-V3 (adversary F2): add to a recovery gather the view of every voter
@@ -2430,26 +2557,43 @@ fn add_sealed_views(views: &mut Views, sealed: &Views, voters: &BTreeSet<u64>) {
 }
 
 /// Ask every voter for its view, this node included, and wait for those that
-/// answer. `begin` has what the leader knows before.
+/// answer, or, with an `enough` (the shard's `min_acks`), for as many as cover
+/// every acknowledged intent. `begin` has what the leader knows before.
+///
+/// A voter that is being removed counts only with the view it gave at its
+/// seal. One that is fenced instead may still store a copy after its answer,
+/// so that answer would vouch for too much (ADR-047 R3-9).
 async fn gather_views<G: PeerIntentGatherer>(
     gatherer: &G,
     local: NodeId,
     intents: &dyn IntentStore,
     read_recovery: &ReadRecovery,
+    enough: Option<usize>,
     mut begin: Gathered,
 ) -> Result<Gathered, IntentError> {
-    let (own, peers) = tokio::join!(intents.view(begin.asked), gatherer.gather(begin.asked));
-    begin.views = peers?;
-    match own {
+    let removing = *read_recovery.removing();
+    match intents.view(begin.asked).await {
         Ok(own) => drop(begin.views.insert(local, own)),
         // As a voter that did not answer.
         Err(e) => tracing::warn!(error = %e, "this node's own intents left out of a round"),
     }
     // I-V3 (adversary F2): a voter sealed for removal counts with the view
     // it gave at its seal.
-    let sealed = read_recovery.sealed_views.lock();
-    let sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
-    add_sealed_views(&mut begin.views, &sealed, &begin.voters.ids);
+    {
+        let sealed = read_recovery.sealed_views.lock();
+        let sealed = sealed.lock_or_die("raft_shard_store.sealed_views");
+        add_sealed_views(&mut begin.views, &sealed, &begin.voters.ids);
+    }
+    let voters = &begin.voters.ids;
+    let counts = |node: &NodeId| Some(node.0) != removing;
+    let covered = |peers: &Views| {
+        let peers = peers.iter().filter(|(node, _)| counts(node));
+        let have = crate::round::complete(begin.views.iter().chain(peers), voters);
+        enough.is_some_and(|min_acks| have >= crate::round::overlap(voters.len(), min_acks))
+    };
+    let mut peers = gatherer.gather(begin.asked, &covered).await?;
+    peers.retain(|node, _| counts(node));
+    begin.views.extend(peers);
     Ok(begin)
 }
 
@@ -2546,17 +2690,18 @@ impl FloorRounds {
         }
     }
 
-    /// Keep what the answers say of the voters themselves.
+    /// Keep what the answers say of the voters themselves. What is known of a
+    /// voter that did not answer stays: a round for a barrier does not wait
+    /// for a slow one, and its loss is made good only if it was known before
+    /// the next pull.
     fn learn(&mut self, views: &Views) {
         self.clocks = views.iter().map(|(n, v)| (*n, v.wall_ms)).collect();
-        self.losses = views
-            .iter()
-            .filter_map(|(n, v)| Some((*n, v.loss?)))
-            .collect();
-        self.promises = views
-            .iter()
-            .filter_map(|(n, v)| Some((*n, v.promise?)))
-            .collect();
+        self.losses.retain(|n, _| !views.contains_key(n));
+        self.promises.retain(|n, _| !views.contains_key(n));
+        for (node, view) in views {
+            self.losses.extend(view.loss.map(|loss| (*node, loss)));
+            self.promises.extend(view.promise.map(|seq| (*node, seq)));
+        }
     }
 
     /// Leader, every tick: propose the floor and tell the voters their loss
@@ -2591,6 +2736,54 @@ impl FloorRounds {
             } else if let Some(addr) = self.peers.get(&node.0).cloned() {
                 tokio::spawn(async move {
                     if let Err(e) = crate::intent_sync::tell_restored(&addr, shard_id, loss).await {
+                        tracing::debug!(shard_id = %shard_id.0, error = %e, "the next round tells it again");
+                    }
+                });
+            }
+        }
+    }
+
+    /// Leader: lift the fences of voters that it is not removing. The removal
+    /// failed, or the node was removed and is a voter again. That must be
+    /// applied: with a promotion that is not committed the shard could go on
+    /// without the node, and would miss what it acknowledges. And the node
+    /// must have promised the floor, which may have moved without it.
+    async fn lift_fences(
+        &self,
+        shard_id: ShardId,
+        store: &OpenRaftLogStore,
+        intents: &dyn IntentStore,
+        recovery: &ReadRecovery,
+        views: &Views,
+    ) {
+        if views.values().all(|v| v.fenced.is_empty()) {
+            return;
+        }
+        let crate::raft::openraft_store::Terms { voters, floor, .. } = store.terms().await;
+        let Some(term) = store.leading_term() else {
+            return;
+        };
+        if voters.joint || voters != store.voters() {
+            return;
+        }
+        for (by, node) in crate::round::liftable(views, &voters.ids, floor) {
+            let Some(stamp) = recovery.lift_stamp(node, term) else {
+                continue;
+            };
+            let order = FenceOrder {
+                node,
+                stamp,
+                fenced: false,
+            };
+            tracing::info!(shard_id = %shard_id.0, node, by = by.0, "lifting the fence of a voter that stays");
+            if by == self.local {
+                if let Err(e) = intents.set_fence(order) {
+                    tracing::warn!(shard_id = %shard_id.0, error = %e, "fence not lifted");
+                }
+            } else if let Some(addr) = self.peers.get(&by.0).cloned() {
+                tokio::spawn(async move {
+                    let lifted = crate::intent_sync::set_fence(&addr, shard_id, order).await;
+                    if let Err(e) = lifted {
                         tracing::debug!(shard_id = %shard_id.0, error = %e, "the next round tells it again");
                     }
                 });
@@ -2901,6 +3094,7 @@ async fn run_supervisor_loop<S, G, A>(
                     rounds.local,
                     &*prune_store,
                     &read_recovery,
+                    Some(min_acks),
                     begin,
                 )
                 .await
@@ -2954,6 +3148,10 @@ async fn run_supervisor_loop<S, G, A>(
                 };
                 if let Some(answers) = landed {
                     rounds.learn(&answers.views);
+                    let (store, intents) = (&leadership_store, &*prune_store);
+                    rounds
+                        .lift_fences(shard_id, store, intents, &read_recovery, &answers.views)
+                        .await;
                     if rounds.settling.is_done() {
                         rounds.settling = Settling::of(&answers, min_acks);
                     }
@@ -2977,7 +3175,7 @@ async fn run_supervisor_loop<S, G, A>(
                     let (gatherer, intents) = (Arc::clone(&gatherer), Arc::clone(&prune_store));
                     let (local, recovery) = (rounds.local, Arc::clone(&read_recovery));
                     pull = Some(tokio::spawn(async move {
-                        gather_views(&*gatherer, local, &*intents, &recovery, begin).await
+                        gather_views(&*gatherer, local, &*intents, &recovery, None, begin).await
                     }));
                 }
                 rounds
@@ -3729,12 +3927,82 @@ mod tests {
         assert_eq!([3, 5].map(|n| of(4, n)), [4, 4], "as configured");
     }
 
+    /// A fence is not lifted during the removal it is for, and a lift that was
+    /// decided before it has an earlier stamp.
+    #[test]
+    fn a_fence_is_not_lifted_during_the_removal() {
+        let recovery = ReadRecovery::default();
+        let before = recovery.lift_stamp(4, 1).unwrap();
+        let removal = recovery.remove(4).unwrap();
+        assert!(recovery.fence_stamp(1) > before);
+        assert_eq!(recovery.lift_stamp(4, 1), None);
+        assert!(recovery.lift_stamp(3, 1).is_some());
+        assert!(recovery.remove(3).is_none());
+        drop(removal);
+        assert!(recovery.lift_stamp(4, 1).is_some());
+    }
+
     struct Answers(Views);
 
     impl PeerIntentGatherer for Answers {
-        async fn gather(&self, _promise: Option<PerspectiveSeq>) -> Result<Views, IntentError> {
+        async fn gather(
+            &self,
+            _promise: Option<PerspectiveSeq>,
+            _enough: &(dyn Fn(&Views) -> bool + Sync),
+        ) -> Result<Views, IntentError> {
             Ok(self.0.clone())
         }
+    }
+
+    /// ADR-047 R3-9: a voter that is fenced can answer a round and store a
+    /// copy after that. During its removal only a view from its seal counts.
+    #[tokio::test]
+    async fn a_round_does_not_count_a_voter_that_is_being_removed() {
+        let own = crate::intent::InMemIntentStore::new();
+        let answers = [2, 3].map(|n| (NodeId(n), VoterView::default()));
+        let others = Answers(answers.clone().into());
+        let recovery = ReadRecovery::default();
+        let counted = async || {
+            let round = gather_views(
+                &others,
+                NodeId(1),
+                &own,
+                &recovery,
+                Some(2),
+                Gathered {
+                    voters: crate::round::Voters {
+                        ids: [1, 2, 3].into(),
+                        ..Default::default()
+                    },
+                    ..Gathered::default()
+                },
+            );
+            round.await.unwrap().views.contains_key(&NodeId(3))
+        };
+        assert!(counted().await);
+        let _removal = recovery.remove(3).unwrap();
+        assert!(!counted().await);
+        recovery.sealed_views.lock().unwrap().extend(answers);
+        assert!(counted().await);
+    }
+
+    /// Barriers come often and do not wait for a slow voter. What a pull
+    /// learned of it must last until the next pull.
+    #[test]
+    fn a_round_without_a_voter_does_not_forget_its_loss() {
+        let mut rounds = FloorRounds::default();
+        let view = |loss| VoterView {
+            loss,
+            ..VoterView::default()
+        };
+        let mut learn = |views: &[(u64, Option<u64>)]| {
+            let views = views.iter().map(|(n, loss)| (NodeId(*n), view(*loss)));
+            rounds.learn(&views.collect());
+            rounds.losses.clone()
+        };
+        assert_eq!(learn(&[(2, None), (3, Some(5))]), [(NodeId(3), 5)].into());
+        assert_eq!(learn(&[(2, None)]), [(NodeId(3), 5)].into());
+        assert_eq!(learn(&[(3, None)]), BTreeMap::new());
     }
 
     /// A leader that cannot store its own promise goes on with the answers of
@@ -3760,7 +4028,7 @@ mod tests {
             ..Gathered::default()
         };
         let recovery = ReadRecovery::default();
-        let round = gather_views(&others, NodeId(1), &own, &recovery, begin);
+        let round = gather_views(&others, NodeId(1), &own, &recovery, None, begin);
         let views = round.await.unwrap().views;
         assert_eq!(views.into_keys().collect::<Vec<_>>(), [NodeId(2)]);
     }

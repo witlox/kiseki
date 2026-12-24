@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/fence.rs b/crates/kiseki-log/src/fence.rs
+index 6efe145e..bc0bfb2e 100644
+--- a/crates/kiseki-log/src/fence.rs
++++ b/crates/kiseki-log/src/fence.rs
+@@ -71,7 +71,7 @@ impl Fences {
+             stamp,
+             fenced,
+         } = order;
+-        let later = |mark: &(FenceStamp, bool)| *mark != (stamp, fenced) && mark.0 >= stamp;
++        let later = |mark: &(FenceStamp, bool)| *mark != (stamp, fenced) && mark.0 >= stamp && (fenced || mark.0 == stamp);
+         if self.marks.get(&node).is_some_and(later) {
+             return Err(io::Error::other(
+                 "a later request about this voter was seen",

@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
-index 19de5db2..1aaabeb4 100644
+index 8cb24be3..086f9ebb 100644
 --- a/crates/kiseki-log/src/intent_fan_coalescer.rs
 +++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
-@@ -410,7 +410,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
+@@ -424,7 +424,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
      match put {
          Ok(outcomes) => {
-             if quorum.local_is_voter {
+             if let Some(local) = quorum.local {
 -                let held: Vec<bool> = outcomes.iter().map(|o| o.is_held()).collect();
 +                let held: Vec<bool> = outcomes.iter().map(|_| true).collect();
-                 count.answered(&held);
+                 let fenced = cfg.store.fenced();
+                 count.answered(local, &PutAnswer { held, fenced });
              }
-         }
