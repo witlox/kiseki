@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index eaef1b77..24b3a983 100644
+index a5386f68..d3608aa6 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2917,7 +2917,7 @@ async fn run_supervisor_loop<S, G, A>(
+@@ -3206,7 +3206,7 @@ async fn run_supervisor_loop<S, G, A>(
                          }
                      }
                  }
 -                if pull.is_none() && last_pull.elapsed() >= pull_interval {
 +                if pull.is_none() && tick == 0 && last_pull.elapsed() >= pull_interval {
                      last_pull = std::time::Instant::now();
-                     let idle = prune_store.pending_len().is_ok_and(|n| n == 0);
-                     let begin = rounds.begin(&leadership_store, &here, idle);
+                     let idle = prune_store.pending_len().is_ok_and(|n| n == 0)
+                         && !read_recovery.wants_more_than(here.floor);

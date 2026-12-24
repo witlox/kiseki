@@ -503,6 +503,12 @@ fn put_intent_and_fan_refuses_what_the_shard_does_not_take() {
     std::env::remove_var("KISEKI_MIN_ACKS");
 }
 
+/// A write below the settled floor, 10 s behind the clocks, is refused.
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(now.unwrap().as_millis()).unwrap()
+}
+
 /// An intent that a store did not keep, because it holds another under the same
 /// key, is no copy: neither the local store nor a peer may count it.
 #[test]
@@ -522,8 +528,8 @@ fn an_intent_that_no_store_kept_is_not_acknowledged() {
     // for want of a leader or a peer.
     for (n, writer) in [(0, &n1), (1, &n2)] {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        for ms in 40.. {
-            let write = rich_intent(seq(ms, 0, n + 1), None);
+        loop {
+            let write = rich_intent(seq(now_ms(), 0, n + 1), None);
             if rt
                 .block_on(writer.put_intent_and_fan(test_shard(), write))
                 .is_ok()
@@ -543,7 +549,8 @@ fn an_intent_that_no_store_kept_is_not_acknowledged() {
     };
     let store = follower.intent_store(test_shard()).unwrap();
     for (n, writer) in [(0, &n1), (1, &n2)] {
-        let (first, second) = (seq(50 + n, 0, 1), seq(60 + n, 0, 1));
+        let now = now_ms();
+        let (first, second) = (seq(now, 1, 1), seq(now, 2, 1));
         let key = Some([7 + u8::try_from(n).unwrap(); 16]);
         store.put(rich_intent(first, key)).unwrap();
         let acked = rt.block_on(writer.put_intent_and_fan(test_shard(), rich_intent(second, key)));

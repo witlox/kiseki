@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5c2c6791..c862d016 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1846,7 +1846,7 @@ impl InMemoryGateway {
+     pub async fn abort_multipart_internal(&self, upload_id: &str) -> Result<(), GatewayError> {
+         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+         for sent in self.compositions.completions_sent(upload_id) {
+-            let mut given_up = false;
++            let mut given_up = true;
+             loop {
+                 match self.outcome_of(&sent, deadline).await? {
+                     Outcome::Logged => {

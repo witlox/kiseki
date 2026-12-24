@@ -349,8 +349,13 @@ fn append_error(what: &str, e: &kiseki_log::error::LogError) -> GatewayError {
 fn name_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
     match e {
         kiseki_composition::error::CompositionError::Name(k) => tenant_key_error(*k),
-        kiseki_composition::error::CompositionError::PendingFull => {
+        kiseki_composition::error::CompositionError::PendingFull
+        | kiseki_composition::error::CompositionError::MultipartChanged(_)
+        | kiseki_composition::error::CompositionError::MultipartNotFinalized(_) => {
             GatewayError::ServiceUnavailable(e.to_string())
+        }
+        kiseki_composition::error::CompositionError::MultipartNotFound(_) => {
+            GatewayError::NotFound(e.to_string())
         }
         kiseki_composition::error::CompositionError::NameIsDirectory
         | kiseki_composition::error::CompositionError::NameTaken => {
@@ -390,6 +395,29 @@ impl Drop for HeldRow<'_> {
             (None, _) => {}
         }
     }
+}
+
+use kiseki_composition::multipart::MultipartState;
+
+/// What a completion has to do, given the one before it.
+enum Completion {
+    /// Nothing: that one made this object.
+    Done(kiseki_common::ids::CompositionId),
+    /// Send what that one sent.
+    Repeat(Box<kiseki_log::intent::WriteIntent>),
+    /// Write the object.
+    New,
+}
+
+/// What became of a completion that was sent.
+enum Outcome {
+    /// It is in the log, and applied here.
+    Logged,
+    /// It is not in the log and will not be, or its object is gone from the
+    /// base that replaced the log.
+    Never,
+    /// The log may still take it.
+    Open,
 }
 
 /// Where the system master key is installed (GH #109), shareable with
@@ -1521,6 +1549,17 @@ impl InMemoryGateway {
             _ => None,
         };
 
+        // ADR-047 R3-6: a try before this one may be in the log, or get there.
+        let sent = match self.settle_completion(upload_id, name).await? {
+            Completion::Done(id) => {
+                self.compositions
+                    .retire_multipart(upload_id, MultipartState::InProgress);
+                return Ok(id);
+            }
+            Completion::Repeat(sent) => Some(*sent),
+            Completion::New => None,
+        };
+
         let relied_since = Stopwatch::start();
         let parts = self.compositions.multipart_parts(upload_id);
         let part_chunks: Vec<_> = parts.iter().map(|p| p.chunk_id).collect();
@@ -1536,7 +1575,12 @@ impl InMemoryGateway {
             let comps = self.compositions.as_ref();
             let log = comps.log();
             let comp_id = comps
-                .finalize_upload(upload_id, name, log.is_some())
+                .finalize_upload(
+                    upload_id,
+                    name,
+                    log.is_some(),
+                    sent.as_ref().map(|i| i.perspective_seq),
+                )
                 .map_err(|e| {
                     tracing::warn!(error = %e, "complete_multipart: finalize_multipart failed");
                     name_error(&e)
@@ -1577,6 +1621,13 @@ impl InMemoryGateway {
                     return Err(name_error(&e));
                 }
             }
+            // Applied since the row was held: nothing would drain the name.
+            if comps.is_completion_logged(comp_id) {
+                comps.undo_finalize(upload_id, comp_id);
+                return Err(GatewayError::ServiceUnavailable(
+                    "the completion before this one was just applied".into(),
+                ));
+            }
             (comp_id, log, params, new_chunks_sized)
         };
         let held_row = HeldRow {
@@ -1597,84 +1648,101 @@ impl InMemoryGateway {
         // `write` path above; sharing the boilerplate would muddy
         // both code paths.
         if let Some(ref log) = log {
-            let hashed_key = match (name, &name_key) {
-                (Some(name), Some(key)) => key.token(emit_params.2, name).0,
-                _ => kiseki_composition::composition_hash_key(emit_params.2, comp_id),
-            };
-            let shard_id =
-                self.write_shard(emit_params.1, emit_params.2, emit_params.0, &hashed_key)?;
-            let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = new_chunks_sized
-                .iter()
-                .map(|(chunk_id, original_len)| {
-                    let placement = if self.target_copies > 0 {
-                        kiseki_chunk_cluster::pick_placement(
-                            chunk_id,
-                            &self.cluster_placement,
-                            self.target_copies,
-                        )
-                    } else {
-                        self.cluster_placement.clone()
-                    };
-                    // `original_len` is the part's plaintext length (==
-                    // ciphertext length; the AEAD tag is stored
-                    // separately). Recording it — rather than the old
-                    // `0` punt — gives the EC read AND scrub/repair paths
-                    // the exact decode length from one source
-                    // (`cluster_chunk_state`), closing the GH #107
-                    // corruption on both sides.
-                    kiseki_log::raft_store::NewChunkMeta {
-                        chunk_id: chunk_id.0,
-                        placement,
-                        original_len: *original_len,
-                    }
-                })
-                .collect();
+            let repeated = sent.is_some();
+            let intent = if let Some(sent) = sent {
+                sent
+            } else {
+                let hashed_key = match (name, &name_key) {
+                    (Some(name), Some(key)) => key.token(emit_params.2, name).0,
+                    _ => kiseki_composition::composition_hash_key(emit_params.2, comp_id),
+                };
+                let shard_id =
+                    self.write_shard(emit_params.1, emit_params.2, emit_params.0, &hashed_key)?;
+                let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = new_chunks_sized
+                    .iter()
+                    .map(|(chunk_id, original_len)| {
+                        let placement = if self.target_copies > 0 {
+                            kiseki_chunk_cluster::pick_placement(
+                                chunk_id,
+                                &self.cluster_placement,
+                                self.target_copies,
+                            )
+                        } else {
+                            self.cluster_placement.clone()
+                        };
+                        // `original_len` is the part's plaintext length (==
+                        // ciphertext length; the AEAD tag is stored
+                        // separately). Recording it — rather than the old
+                        // `0` punt — gives the EC read AND scrub/repair paths
+                        // the exact decode length from one source
+                        // (`cluster_chunk_state`), closing the GH #107
+                        // corruption on both sides.
+                        kiseki_log::raft_store::NewChunkMeta {
+                            chunk_id: chunk_id.0,
+                            placement,
+                            original_len: *original_len,
+                        }
+                    })
+                    .collect();
 
-            tracing::debug!(
-                comp_id = %comp_id.0,
-                shard_id = %shard_id.0,
-                "complete_multipart: put_intent_and_fan start",
-            );
-
-            // ADR-047 decoupled-ack: multipart-complete is an S3-surface
-            // write (always async-ack-eligible), so this is THE write path
-            // — no capability gate, no synchronous fallback. Mint a
-            // perspective-seq, record the intent on a quorum, and FAST-ACK.
-            // The parts' chunks are already `min_acks`-durable (uploaded
-            // BEFORE finalize — I-L5); the committer replays the Create delta +
-            // `cluster_chunk_state` asynchronously. On ANY error the error
-            // propagates to the client — pre-production: no legacy fallback.
-            // ADR-047 MF-1: encode the payload with `Some(seq)` so the
-            // hydrator's per-name LWW guard sees it.
-            log.await_intent_room(shard_id).await;
-            let seq = self.next_perspective_seq();
-            let async_comp_payload = kiseki_composition::encode_composition_create_payload(
-                comp_id,
-                emit_params.2,
-                emit_params.4,
-                name,
-                &emit_params.5,
-                Some(seq),
-            );
-            let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
-                shard_id,
-                emit_params.1,
-                kiseki_log::delta::OperationType::Create,
-                hashed_key,
-                emit_params.3,
-                async_comp_payload,
-                new_chunks,
-            );
-            // No idempotency context on the multipart-complete seam today
-            // (the upload_id is the client's retry token, not a 16-byte
-            // intent key) — at-least-once; the committer dedups on Raft
-            // apply. TODO(ADR-047 §5): derive a stable key.
-            let intent = kiseki_log::intent::WriteIntent {
-                perspective_seq: seq,
-                idempotency_key: None,
-                append,
+                // ADR-047 decoupled-ack: multipart-complete is an S3-surface
+                // write (always async-ack-eligible), so this is THE write path
+                // — no capability gate, no synchronous fallback. Mint a
+                // perspective-seq, record the intent on a quorum, and FAST-ACK.
+                // The parts' chunks are already `min_acks`-durable (uploaded
+                // BEFORE finalize — I-L5); the committer replays the Create delta +
+                // `cluster_chunk_state` asynchronously. On ANY error the error
+                // propagates to the client — pre-production: no legacy fallback.
+                // ADR-047 MF-1: encode the payload with `Some(seq)` so the
+                // hydrator's per-name LWW guard sees it.
+                log.await_intent_room(shard_id).await;
+                let seq = self.next_perspective_seq();
+                let async_comp_payload = kiseki_composition::encode_composition_create_payload(
+                    comp_id,
+                    emit_params.2,
+                    emit_params.4,
+                    name,
+                    &emit_params.5,
+                    Some(seq),
+                );
+                let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
+                    shard_id,
+                    emit_params.1,
+                    kiseki_log::delta::OperationType::Create,
+                    hashed_key,
+                    emit_params.3,
+                    async_comp_payload,
+                    new_chunks,
+                );
+                // The upload is the client's retry token: it keeps the intent.
+                let intent = kiseki_log::intent::WriteIntent {
+                    perspective_seq: seq,
+                    idempotency_key: None,
+                    append,
+                };
+                let sealed = log.seal_intent(intent).await;
+                let sealed = sealed.map_err(|e| append_error("multipart intent", &e))?;
+                self.compositions
+                    .completion_sent(upload_id, comp_id, &sealed);
+                sealed
             };
-            if let Err(e) = log.put_intent_and_fan(shard_id, intent).await {
+            let shard_id = intent.append.delta.shard_id;
+            let seq = intent.perspective_seq;
+            if let Err(e) = log.put_sealed_intent(shard_id, intent).await {
+                // These come before anything is stored.
+                let never = matches!(
+                    e,
+                    kiseki_log::error::LogError::ShardNotFound(_)
+                        | kiseki_log::error::LogError::KeyOutOfRange(_)
+                );
+                if never && repeated {
+                    // The shard may still have the first try. If not, the
+                    // next one is a new write.
+                    let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+                    self.give_up(shard_id, seq, deadline).await;
+                } else if never {
+                    self.compositions.completion_failed(upload_id, comp_id);
+                }
                 tracing::warn!(
                     comp_id = %comp_id.0,
                     shard_id = %shard_id.0,
@@ -1698,15 +1766,117 @@ impl InMemoryGateway {
         held_row.accept();
         // #374 item 1: the upload id is retired once the completion has
         // gone through; before, the multipart map was never pruned.
-        self.compositions.as_ref().retire_multipart(upload_id);
+        self.compositions
+            .retire_multipart(upload_id, MultipartState::Finalized);
         Ok(comp_id)
     }
 
-    /// Abort a multipart upload.
+    /// What a completion of `upload_id` has to do about the try before it
+    /// (ADR-047 R3-6).
+    async fn settle_completion(
+        &self,
+        upload_id: &str,
+        name: Option<&str>,
+    ) -> Result<Completion, GatewayError> {
+        let tried = self.compositions.completion_tried(upload_id, name);
+        let Some(sent) = tried.map_err(|e| name_error(&e))? else {
+            return Ok(Completion::New);
+        };
+        let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        match self.outcome_of(&sent, deadline).await? {
+            Outcome::Logged => {
+                let stored = self
+                    .compositions
+                    .with_storage_locked(|s| s.get(sent.object))
+                    .map_err(|e| GatewayError::ServiceUnavailable(e.to_string()))?;
+                // It may be gone by now: it was completed, and deleted since.
+                if let Some(row) = stored {
+                    let parts: Vec<_> = row.chunks.iter().map(|c| c.chunk_id).collect();
+                    self.parts_still_held(&parts).await?;
+                }
+                Ok(Completion::Done(sent.object))
+            }
+            Outcome::Never => {
+                self.compositions.completion_failed(upload_id, sent.object);
+                Ok(Completion::New)
+            }
+            Outcome::Open => Ok(sent
+                .intent
+                .map_or(Completion::New, |i| Completion::Repeat(Box::new(i)))),
+        }
+    }
+
+    /// What became of a completion that was sent, as far as this node knows.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` if the log has decided and this node has not
+    /// applied it up to there by `deadline`.
+    async fn outcome_of(
+        &self,
+        sent: &kiseki_composition::multipart::SentCompletion,
+        deadline: std::time::Instant,
+    ) -> Result<Outcome, GatewayError> {
+        let logged = || self.compositions.is_completion_logged(sent.object);
+        if logged() {
+            return Ok(Outcome::Logged);
+        }
+        let Some(log) = self.compositions.log() else {
+            return Ok(Outcome::Never);
+        };
+        let decided = log.settled_at(sent.shard_id, sent.seq).await;
+        let Some(at) = decided.map_err(|e| append_error("multipart completion", &e))? else {
+            return Ok(Outcome::Open);
+        };
+        let what = "the completion before this one";
+        self.await_applied(sent.shard_id, deadline, what, || async { Ok(at) })
+            .await?;
+        Ok(if logged() {
+            Outcome::Logged
+        } else {
+            Outcome::Never
+        })
+    }
+
+    /// Abort a multipart upload. If its completion was tried before, that can
+    /// still get into the log, and the object would appear after the abort:
+    /// the answer waits until it cannot (ADR-047 R3-6).
+    ///
+    /// # Errors
+    /// `NotFound` if there is no such upload, or it is complete;
+    /// `ServiceUnavailable` while a try is open.
     pub async fn abort_multipart_internal(&self, upload_id: &str) -> Result<(), GatewayError> {
+        let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        for sent in self.compositions.completions_sent(upload_id) {
+            let mut given_up = false;
+            loop {
+                match self.outcome_of(&sent, deadline).await? {
+                    Outcome::Logged => {
+                        self.compositions
+                            .retire_multipart(upload_id, MultipartState::InProgress);
+                        return Err(GatewayError::NotFound(format!(
+                            "multipart upload is complete: {upload_id}"
+                        )));
+                    }
+                    Outcome::Never => break,
+                    Outcome::Open if std::time::Instant::now() >= deadline => {
+                        return Err(GatewayError::ServiceUnavailable(
+                            "a completion of this upload is not decided yet".into(),
+                        ))
+                    }
+                    Outcome::Open => {
+                        if !given_up {
+                            self.give_up(sent.shard_id, sent.seq, deadline).await;
+                            given_up = true;
+                        }
+                        tokio::time::sleep(POSIX_FLOOR_POLL_MAX).await;
+                    }
+                }
+            }
+            self.compositions.completion_failed(upload_id, sent.object);
+        }
         self.compositions
             .abort_multipart(upload_id)
-            .map_err(|e| GatewayError::Upstream(e.to_string()))
+            .map_err(|e| name_error(&e))
     }
 
     /// Attach a shared view store for staleness enforcement (I-K9).
@@ -1714,6 +1884,19 @@ impl InMemoryGateway {
     pub fn with_view_store(mut self, vs: Arc<parking_lot::RwLock<ViewStore>>) -> Self {
         self.view_store = Some(vs);
         self
+    }
+
+    /// [`LogOps::give_up`], without waiting longer for a leader that is silent.
+    async fn give_up(
+        &self,
+        shard: kiseki_common::ids::ShardId,
+        seq: kiseki_log::intent::PerspectiveSeq,
+        deadline: std::time::Instant,
+    ) {
+        if let Some(log) = self.compositions.log() {
+            let asked = log.give_up(shard, seq);
+            let _ = tokio::time::timeout_at(deadline.into(), asked).await;
+        }
     }
 
     /// Shared handle to the composition store.
@@ -2423,11 +2606,7 @@ impl InMemoryGateway {
                 }
             }
         };
-        let applied = || {
-            self.compositions
-                .with_storage_locked(|s| s.last_applied_seq(shard_id))
-                .map_or(0, |seq| seq.0)
-        };
+        let applied = || self.compositions.applied(shard_id).map_or(0, |seq| seq.0);
         let met = self
             .compositions
             .hydration()

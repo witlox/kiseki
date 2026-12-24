@@ -73,6 +73,9 @@ pub mod op {
     /// A voter fences another one, or lifts the fence (ADR-047 R3-9).
     /// `kiseki_log::intent_sync::INTENT_FENCE_TAG`.
     pub const INTENT_FENCE: &str = "intent_fence";
+    /// A leader lets the log decide on a write that nobody will send again
+    /// (ADR-047 R3-6). `kiseki_log::intent_sync::INTENT_GIVE_UP_TAG`.
+    pub const INTENT_GIVE_UP: &str = "intent_give_up";
     /// ADR-047 R3-3 aux tag `intent_restored`: a leader telling a voter that
     /// what it lost is in the log. MUST equal
     /// `kiseki_log::intent_sync::INTENT_RESTORED_TAG`.

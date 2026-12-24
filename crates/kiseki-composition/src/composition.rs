@@ -7,11 +7,12 @@ use std::sync::Arc;
 use kiseki_common::ids::{
     ChunkId, ChunkRef, CompositionId, NamespaceId, OrgId, SequenceNumber, ShardId,
 };
+use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
 use kiseki_log::traits::LogOps;
 use lru::LruCache;
 
 use crate::error::CompositionError;
-use crate::multipart::MultipartUpload;
+use crate::multipart::{MultipartState, MultipartUpload, SentCompletion};
 use crate::namespace::Namespace;
 use crate::naming::{NameKey, NameToken, SealedAttribute, SealedName};
 use crate::node::{NamedChange, Node, NodeCreate};
@@ -907,6 +908,13 @@ pub struct CompositionStore {
     id_locks: Box<[parking_lot::Mutex<()>; ID_LOCK_SHARDS]>,
     namespaces: parking_lot::RwLock<HashMap<NamespaceId, Namespace>>,
     multiparts: parking_lot::Mutex<HashMap<String, (MultipartUpload, NamespaceId)>>,
+    /// The objects of [`MultipartUpload::sent`], and whether this node has
+    /// applied the Create of each. Written under the id's lock.
+    sent_completions: parking_lot::Mutex<HashMap<CompositionId, bool>>,
+    /// Up to where each shard's log is applied, with all that a store in
+    /// memory has to do for it. The stored position is ahead of that while a
+    /// hydrator syncs its batch and drains the rows of it.
+    applied: parking_lot::RwLock<HashMap<ShardId, SequenceNumber>>,
     log: parking_lot::RwLock<Option<Arc<dyn LogOps + Send + Sync>>>,
     /// Composition read cache (post-V3 ADR-042 perf sweep).
     ///
@@ -1197,6 +1205,8 @@ impl CompositionStore {
             id_locks,
             namespaces: parking_lot::RwLock::new(HashMap::new()),
             multiparts: parking_lot::Mutex::new(HashMap::new()),
+            sent_completions: parking_lot::Mutex::new(HashMap::new()),
+            applied: parking_lot::RwLock::new(HashMap::new()),
             log: parking_lot::RwLock::new(None),
             read_cache: parking_lot::Mutex::new(LruCache::new(read_cache_capacity())),
             eviction_sink: parking_lot::RwLock::new(None),
@@ -2150,7 +2160,32 @@ impl CompositionStore {
     #[must_use]
     pub fn awaits_delete(&self, id: CompositionId) -> bool {
         let mark = self.deleted.read().get(&id).copied();
-        mark.is_some_and(|d| d.since.elapsed() < HELD_WAIT_MAX && !self.is_applied(&d))
+        let applied = |d: &Deleted| self.applied(d.shard_id).is_ok_and(|at| at >= d.seq);
+        mark.is_some_and(|d| d.since.elapsed() < HELD_WAIT_MAX && !applied(&d))
+    }
+
+    /// Up to where the log of `shard_id` is applied here: whoever sees a
+    /// position also sees everything up to it, in any way it asks.
+    ///
+    /// # Errors
+    /// `Storage` on backend failure.
+    pub fn applied(&self, shard_id: ShardId) -> Result<SequenceNumber, CompositionError> {
+        // Held while the storage answers: a first batch must not begin then.
+        let applied = self.applied.read();
+        match applied.get(&shard_id) {
+            Some(at) => Ok(*at),
+            None => Ok(self.storage.last_applied_seq(shard_id)?),
+        }
+    }
+
+    /// The hydrator is about to store what comes after `from`.
+    pub fn applying(&self, shard_id: ShardId, from: SequenceNumber) {
+        self.applied.write().entry(shard_id).or_insert(from);
+    }
+
+    /// The hydrator has stored everything up to `to`, and drained it.
+    pub fn set_applied(&self, shard_id: ShardId, to: SequenceNumber) {
+        self.applied.write().insert(shard_id, to);
     }
 
     fn is_applied(&self, delete: &Deleted) -> bool {
@@ -2181,7 +2216,8 @@ impl CompositionStore {
     /// cached here, and their deltas will not come.
     pub fn base_installed(&self) {
         self.read_cache.lock().clear();
-        let held: Vec<CompositionId> = self.pending.read().keys().copied().collect();
+        let mut held: Vec<CompositionId> = self.pending.read().keys().copied().collect();
+        held.extend(self.sent_completions.lock().keys());
         for id in held {
             if matches!(self.storage.get(id), Ok(Some(_))) {
                 self.drain_pending(id);
@@ -2336,6 +2372,9 @@ impl CompositionStore {
     /// lock there.
     pub fn drain_pending(&self, id: CompositionId) {
         let _g = self.id_locks[id_shard(id)].lock();
+        if let Some(logged) = self.sent_completions.lock().get_mut(&id) {
+            *logged = true;
+        }
         self.pending.write().remove(&id);
         self.pending_names.write().stored(id);
         // A `get` may have cached the row it read before the batch.
@@ -2371,12 +2410,15 @@ impl CompositionStore {
     /// # Errors
     /// As `finalize_multipart`; `PendingFull` when `held` at the cap;
     /// `MultipartNotFound` if a completion under another `name` was tried
-    /// before: there is no such upload for this one.
+    /// before: there is no such upload for this one; `MultipartChanged` if
+    /// the try it would repeat is not `repeats`, the one the caller settled,
+    /// or has been applied since.
     pub fn finalize_upload(
         &self,
         upload_id: &str,
         name: Option<&str>,
         held: bool,
+        repeats: Option<PerspectiveSeq>,
     ) -> Result<CompositionId, CompositionError> {
         // Drop the multipart-state lock before calling self.create_with_lens
         // (which takes the storage lock) to keep the critical sections
@@ -2390,6 +2432,10 @@ impl CompositionStore {
             let tried = upload.object.as_ref();
             if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
                 return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+            }
+            let last = upload.last_sent().map(|s| s.seq);
+            if last != repeats {
+                return Err(CompositionError::MultipartChanged(upload_id.to_owned()));
             }
             if !upload.finalize() {
                 return Err(CompositionError::MultipartNotFinalized(
@@ -2425,7 +2471,16 @@ impl CompositionStore {
         // cannot race the create; if the create fails it reopens (#374
         // item 1). On success it stays until the caller, which still
         // reads its parts, retires it (`retire_multipart`).
-        let created = self.create_as(held, id, ns_id, chunks, chunk_plaintext_lens, size);
+        let created = {
+            // As in `drain_pending`: a row whose delta has been applied is
+            // not held again, for nothing would drain it (ADR-047 R3-6).
+            let _g = self.id_locks[id_shard(id)].lock();
+            if self.is_completion_logged(id) {
+                Err(CompositionError::MultipartChanged(upload_id.to_owned()))
+            } else {
+                self.create_as(held, id, ns_id, chunks, chunk_plaintext_lens, size)
+            }
+        };
         if created.is_err() {
             if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
                 upload.reopen();
@@ -2433,6 +2488,67 @@ impl CompositionStore {
         }
         created
     }
+
+    /// The try that a completion under `name` repeats, if there was one.
+    ///
+    /// # Errors
+    /// `MultipartNotFound` as [`Self::finalize_upload`].
+    pub fn completion_tried(
+        &self,
+        upload_id: &str,
+        name: Option<&str>,
+    ) -> Result<Option<SentCompletion>, CompositionError> {
+        let multiparts = self.multiparts.lock();
+        let upload = multiparts.get(upload_id).map(|(upload, _)| upload);
+        let upload =
+            upload.ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
+        let tried = upload.object.as_ref();
+        if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
+            return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+        }
+        Ok(upload.last_sent().cloned())
+    }
+
+    /// Every try that the log may still take, or has.
+    #[must_use]
+    pub fn completions_sent(&self, upload_id: &str) -> Vec<SentCompletion> {
+        let multiparts = self.multiparts.lock();
+        let upload = multiparts.get(upload_id).map(|(upload, _)| upload);
+        upload.map(|u| u.sent.clone()).unwrap_or_default()
+    }
+
+    /// `intent` is about to be given to the log and creates `object`. From
+    /// here on the upload keeps it, whatever the answer (ADR-047 R3-6).
+    pub fn completion_sent(&self, upload_id: &str, object: CompositionId, intent: &WriteIntent) {
+        if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+            self.sent_completions.lock().insert(object, false);
+            upload.sent.push(SentCompletion {
+                object,
+                shard_id: intent.append.delta.shard_id,
+                seq: intent.perspective_seq,
+                intent: Some(intent.clone()),
+            });
+        }
+    }
+
+    /// The log does not have the try that creates `object` and never will:
+    /// the next completion is a new write.
+    pub fn completion_failed(&self, upload_id: &str, object: CompositionId) {
+        if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+            upload.sent.retain(|s| s.object != object);
+            if upload.object.as_ref().is_some_and(|(id, _)| *id == object) {
+                upload.object = None;
+            }
+            self.sent_completions.lock().remove(&object);
+        }
+    }
+
+    /// Whether this node has applied the Create of a completion's `object`.
+    #[must_use]
+    pub fn is_completion_logged(&self, object: CompositionId) -> bool {
+        self.sent_completions.lock().get(&object) == Some(&true)
+    }
+
     /// Take back [`Self::finalize_upload`] of a held object after the log
     /// refused it: its row and name binding go, and the upload is open again
     /// for a retry or an abort.
@@ -2443,16 +2559,22 @@ impl CompositionStore {
         }
     }
 
-    /// Drop a finalized upload once its completion has gone through
-    /// (#374 item 1: the multipart map was never pruned). An upload in
-    /// any other state is left alone.
-    pub fn retire_multipart(&self, upload_id: &str) {
+    /// Drop an upload that has nothing left to do (#374 item 1: the multipart
+    /// map was never pruned). One in another state than `state` is left
+    /// alone: another request has it.
+    pub fn retire_multipart(&self, upload_id: &str, state: MultipartState) {
         let mut multiparts = self.multiparts.lock();
         if multiparts
             .get(upload_id)
-            .is_some_and(|(u, _)| u.state == crate::multipart::MultipartState::Finalized)
+            .is_none_or(|(u, _)| u.state != state)
         {
-            multiparts.remove(upload_id);
+            return;
+        }
+        if let Some((upload, _)) = multiparts.remove(upload_id) {
+            let mut sent = self.sent_completions.lock();
+            for try_ in upload.sent {
+                sent.remove(&try_.object);
+            }
         }
     }
 
@@ -2772,11 +2894,12 @@ impl CompositionOps for CompositionStore {
                 upload_id.to_owned(),
             ));
         }
+        multiparts.remove(upload_id);
         Ok(())
     }
 
     fn finalize_multipart(&self, upload_id: &str) -> Result<CompositionId, CompositionError> {
-        self.finalize_upload(upload_id, None, false)
+        self.finalize_upload(upload_id, None, false, None)
     }
 }
 
@@ -3065,11 +3188,73 @@ mod tests {
             1,
             "the caller still reads the parts after finalize"
         );
-        store.retire_multipart(&upload_id);
+        store.retire_multipart(&upload_id, MultipartState::Finalized);
         assert!(
             store.multipart_namespace(&upload_id).is_none(),
             "a completed upload id is retired"
         );
+    }
+
+    /// ADR-047 R3-6: the hydrator applies a completion's first try just before
+    /// the second one holds the row again. Nothing would drain that row.
+    #[test]
+    fn a_completion_that_was_applied_is_not_held_again() {
+        let store = setup();
+        let upload = store.start_multipart(test_ns()).unwrap();
+        let id = store
+            .finalize_upload(&upload, Some("a"), true, None)
+            .unwrap();
+        let intent = crate::log_bridge::any_intent();
+        let seq = Some(intent.perspective_seq);
+        store.completion_sent(&upload, id, &intent);
+        store.undo_finalize(&upload, id);
+        store.drain_pending(id);
+        assert!(matches!(
+            store.finalize_upload(&upload, Some("a"), true, seq),
+            Err(CompositionError::MultipartChanged(_))
+        ));
+        assert_eq!(store.pending_len(), 0);
+        let tried = store.completion_tried(&upload, Some("a")).unwrap();
+        assert_eq!(tried.unwrap().object, id, "the upload is open again");
+    }
+
+    /// ADR-047 R3-6: between settling the try before it and holding the row, a
+    /// completion asks other nodes. If the upload changed meanwhile, it does
+    /// not go on: it would send the object of another try under a new
+    /// sequence, or the old parts under a new object.
+    #[test]
+    fn a_completion_does_not_go_on_with_an_upload_that_changed() {
+        let store = setup();
+        let upload = store.start_multipart(test_ns()).unwrap();
+        let finalize = |repeats| store.finalize_upload(&upload, Some("a"), true, repeats);
+        let changed = |r| matches!(r, Err(CompositionError::MultipartChanged(_)));
+        // Two settle an upload that was not tried. One is sent and refused.
+        let id = finalize(None).unwrap();
+        let intent = crate::log_bridge::any_intent();
+        let seq = Some(intent.perspective_seq);
+        store.completion_sent(&upload, id, &intent);
+        store.undo_finalize(&upload, id);
+        assert!(changed(finalize(None)));
+
+        // One settles as its repetition, and a part arrives.
+        let chunk = ChunkRef::without_secret(ChunkId([1; 32]));
+        store.upload_part(&upload, 1, chunk, 5).unwrap();
+        assert!(changed(finalize(seq)));
+        assert_eq!(store.pending_len(), 0);
+        assert_ne!(finalize(None).unwrap(), id);
+    }
+
+    /// An upload whose completion another request is about to hold is not
+    /// taken away from it.
+    #[test]
+    fn a_claimed_upload_is_retired_only_by_its_own_completion() {
+        let store = setup();
+        let upload = store.start_multipart(test_ns()).unwrap();
+        store.finalize_upload(&upload, None, true, None).unwrap();
+        store.retire_multipart(&upload, MultipartState::InProgress);
+        assert!(store.multipart_namespace(&upload).is_some());
+        store.retire_multipart(&upload, MultipartState::Finalized);
+        assert!(store.multipart_namespace(&upload).is_none());
     }
 
     #[test]

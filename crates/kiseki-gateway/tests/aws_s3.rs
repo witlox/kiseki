@@ -145,6 +145,26 @@ async fn put_object_returns_200_and_etag() {
     );
 }
 
+/// AWS S3 `CompleteMultipartUpload` and `AbortMultipartUpload` answer 404
+/// `NoSuchUpload` for an upload that does not exist or is complete.
+///
+/// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html>
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_upload_is_no_such_upload() {
+    for method in ["POST", "DELETE"] {
+        let req = Request::builder()
+            .method(method)
+            .uri("/aws-s3-bucket/some-key?uploadId=unknown")
+            .body(Body::empty())
+            .unwrap();
+        let resp = setup_router().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("<Code>NoSuchUpload</Code>"), "{body}");
+    }
+}
+
 // ===========================================================================
 // GetObject — positive
 // ===========================================================================

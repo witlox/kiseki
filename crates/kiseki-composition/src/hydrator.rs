@@ -525,21 +525,23 @@ impl CompositionHydrator {
     }
 
     /// Read where the store is and whether it is halted (per shard, I-CP5b).
+    /// What an earlier hydrator stored but did not give is applied again.
     /// Until that has worked nothing is applied: 0 in place of a position
     /// that could not be read would apply the log again from its start.
     fn read_position(&mut self) -> bool {
         if !self.position_known {
             let shard = self.shard_id;
-            let read = self
-                .compositions
-                .with_storage_locked(|s| Ok((s.last_applied_seq(shard)?, s.halted(shard)?)));
+            let read = self.compositions.applied(shard).and_then(|applied| {
+                let halted = self.compositions.with_storage_locked(|s| s.halted(shard))?;
+                Ok((applied, halted))
+            });
             match read {
                 Ok((applied, halted)) => {
                     self.last_applied_cache = applied;
                     self.halted_cache = halted;
                     self.position_known = true;
                 }
-                Err::<_, PersistentStoreError>(e) => tracing::error!(
+                Err(e) => tracing::error!(
                     shard = %shard.0,
                     error = %e,
                     "composition hydrator: cannot read the store's position; not applying",
@@ -611,6 +613,8 @@ impl CompositionHydrator {
             return 0;
         }
         let rows = base.compositions.len() as u64;
+        self.compositions
+            .applying(shard_id, self.last_applied_cache);
         let namespaces = base.namespaces.clone();
         let installed = self
             .compositions
@@ -623,6 +627,7 @@ impl CompositionHydrator {
             self.compositions.add_namespace(ns);
         }
         self.compositions.base_installed();
+        self.compositions.set_applied(shard_id, p);
         self.last_applied_cache = p;
         self.halted_cache = false;
         if let Some(m) = self.metrics.as_ref() {
@@ -1177,6 +1182,7 @@ impl CompositionHydrator {
         // doesn't release chunks that are still hot-tier-only.
         let migrated_for_eviction = batch.migrated_chunk_evictions.clone();
         store.hydration().note_outcomes(staging.outcomes);
+        store.applying(shard_id, self.last_applied_cache);
         let apply_result = store.with_storage_locked(|s| {
             // ADR-047 hot-path timer (hydrator.persistent_apply_batch)
             // — the backend's atomic commit. On fjall this is one
@@ -1199,6 +1205,8 @@ impl CompositionHydrator {
                     // same name survives (LWW).
                     store.drain_pending(*id);
                 }
+                // Not before: who sees the position relies on all of that.
+                store.set_applied(shard_id, last_applied_in_batch);
             }
             r
         });
@@ -2825,9 +2833,20 @@ mod tests {
         inner: crate::persistent::MemoryStorage,
         fail_halt: Arc<std::sync::atomic::AtomicBool>,
         fail_reads: Arc<std::sync::atomic::AtomicBool>,
+        /// A write is stored, and then the sync fails.
+        fail_sync: Arc<std::sync::atomic::AtomicBool>,
+        /// Who asks for the position waits here twice.
+        gate: Option<Arc<std::sync::Barrier>>,
     }
 
     impl HaltWriteFails {
+        fn sync(&self) -> Result<(), crate::persistent::PersistentStoreError> {
+            if self.fail_sync.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected: sync fails").into());
+            }
+            Ok(())
+        }
+
         fn may_read(&self) -> Result<(), crate::persistent::PersistentStoreError> {
             if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(std::io::Error::other("injected: read fails").into());
@@ -2853,7 +2872,8 @@ mod tests {
             &self,
             base: crate::persistent::ShardBase,
         ) -> Result<(), crate::persistent::PersistentStoreError> {
-            self.inner.install_shard_base(base)
+            self.inner.install_shard_base(base)?;
+            self.sync()
         }
         fn namespaces(&self) -> Result<Vec<Namespace>, crate::persistent::PersistentStoreError> {
             self.inner.namespaces()
@@ -2972,6 +2992,10 @@ mod tests {
         ) -> Result<kiseki_common::ids::SequenceNumber, crate::persistent::PersistentStoreError>
         {
             self.may_read()?;
+            if let Some(gate) = &self.gate {
+                gate.wait();
+                gate.wait();
+            }
             self.inner.last_applied_seq(shard_id)
         }
         fn stuck_state(
@@ -3001,8 +3025,87 @@ mod tests {
             {
                 return Err(std::io::Error::other("injected: halt write fails").into());
             }
-            self.inner.apply_hydration_batch(batch)
+            self.inner.apply_hydration_batch(batch)?;
+            self.sync()
         }
+    }
+
+    /// I-V3, ADR-047 R3-6. The store shows a batch, or a base, before it is
+    /// synced and before the hydrator has drained its rows. The position that
+    /// a read waits for comes last.
+    #[tokio::test]
+    async fn a_position_is_given_after_all_that_belongs_to_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let fail_sync = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let store = CompositionStore::with_storage(Box::new(HaltWriteFails {
+            inner: crate::persistent::MemoryStorage::new(),
+            fail_halt: Arc::default(),
+            fail_reads: Arc::default(),
+            fail_sync: Arc::clone(&fail_sync),
+            gate: None,
+        }));
+        for ns in fresh_store_with_default_ns().list_namespaces() {
+            store.add_namespace(ns);
+        }
+        let store = Arc::new(store);
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = CompositionId(uuid::Uuid::from_u128(7));
+        let upload = store.start_multipart(ns).unwrap();
+        store.completion_sent(&upload, id, &crate::log_bridge::any_intent());
+        let seen = |at: u64| {
+            let stored = store.with_storage_locked(|s| s.last_applied_seq(shard).unwrap());
+            assert_eq!(stored.0, at);
+            store.applied(shard).unwrap().0
+        };
+        let log = shard_log(vec![build_delta_at_seq(1, enc_create(id, ns, 1))], 1, 1);
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        assert_eq!(h.poll(&log).await, 0);
+        assert_eq!(seen(1), 0);
+        assert!(!store.is_completion_logged(id));
+        fail_sync.store(false, SeqCst);
+        // The one of the server's start does not live on.
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        h.poll(&log).await;
+        assert_eq!(seen(1), 1);
+        assert!(store.is_completion_logged(id));
+
+        let (donor, _) = donor_at_9().await;
+        let mut h = h.with_base_fetch(in_process_fetch(donor));
+        let log = shard_log(vec![], 10, 9);
+        fail_sync.store(true, SeqCst);
+        h.halted_cache = true;
+        h.poll(&log).await;
+        assert_eq!(seen(9), 1);
+        fail_sync.store(false, SeqCst);
+        h.last_base_pull = None;
+        assert!(h.poll(&log).await > 0);
+        assert_eq!(seen(9), 9);
+    }
+
+    /// Who asks for the position while the first batch begins must not get the
+    /// one that this batch stores before it is through.
+    #[test]
+    fn a_first_batch_waits_for_who_reads_the_position() {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let store = CompositionStore::with_storage(Box::new(HaltWriteFails {
+            inner: crate::persistent::MemoryStorage::new(),
+            fail_halt: Arc::default(),
+            fail_reads: Arc::default(),
+            fail_sync: Arc::default(),
+            gate: Some(Arc::clone(&gate)),
+        }));
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| store.applied(shard).unwrap());
+            gate.wait();
+            let batch = s.spawn(|| store.applying(shard, SequenceNumber(0)));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let began = batch.is_finished();
+            gate.wait();
+            assert!(!began);
+            assert_eq!(reader.join().unwrap(), SequenceNumber(0));
+        });
     }
 
     /// @lemma I-V2. A node whose disk fails a read must not pass over an entry
@@ -3015,6 +3118,8 @@ mod tests {
             inner: crate::persistent::MemoryStorage::new(),
             fail_halt: Arc::default(),
             fail_reads: Arc::clone(&fail_reads),
+            fail_sync: Arc::default(),
+            gate: None,
         }));
         for ns in fresh_store_with_default_ns().list_namespaces() {
             store.add_namespace(ns);
@@ -3067,6 +3172,8 @@ mod tests {
             inner: crate::persistent::MemoryStorage::new(),
             fail_halt: Arc::clone(&fail_halt),
             fail_reads: Arc::default(),
+            fail_sync: Arc::default(),
+            gate: None,
         }));
         let base = fresh_store_with_default_ns();
         for ns in base.list_namespaces() {
@@ -4363,6 +4470,11 @@ mod tests {
         let not_in_base = CompositionId(uuid::Uuid::new_v4());
         store.hold_at(ids[3], ns, vec![], 100).unwrap();
         store.hold_at(not_in_base, ns, vec![], 100).unwrap();
+        // ADR-047 R3-6: so are completions that were refused, and not held.
+        let upload = store.start_multipart(ns).unwrap();
+        for id in [ids[2], not_in_base] {
+            store.completion_sent(&upload, id, &crate::log_bridge::any_intent());
+        }
         let shard = ShardId(uuid::Uuid::from_u128(1));
         let mut h = CompositionHydrator::new(Arc::clone(&store), shard)
             .with_name_keys(source())
@@ -4374,6 +4486,8 @@ mod tests {
         assert!(store.get(ids[3]).is_ok());
         assert_eq!(store.pending_len(), 1);
         assert!(store.get_written(not_in_base).is_ok());
+        assert!(store.is_completion_logged(ids[2]));
+        assert!(!store.is_completion_logged(not_in_base));
     }
 
     /// I-CP6: the retry budget is time at the loop's interval. A waiting

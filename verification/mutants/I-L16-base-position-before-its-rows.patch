@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index c0e2a88a..a1b28aab 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -611,8 +611,7 @@ impl CompositionHydrator {
+             return 0;
+         }
+         let rows = base.compositions.len() as u64;
+-        self.compositions
+-            .applying(shard_id, self.last_applied_cache);
++        self.compositions.set_applied(shard_id, p);
+         let namespaces = base.namespaces.clone();
+         let installed = self
+             .compositions

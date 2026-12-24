@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 1c93cfa4..34bc7d02 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2583,7 +2583,11 @@ impl InMemoryGateway {
+                 }
+             }
+         };
+-        let applied = || self.compositions.applied(shard_id).map_or(0, |seq| seq.0);
++        let applied = || {
++            self.compositions
++                .with_storage_locked(|s| s.last_applied_seq(shard_id))
++                .map_or(0, |seq| seq.0)
++        };
+         let met = self
+             .compositions
+             .hydration()

@@ -333,6 +333,29 @@ fn now_timestamp() -> DeltaTimestamp {
 }
 
 #[cfg(test)]
+pub(crate) fn any_intent() -> kiseki_log::intent::WriteIntent {
+    use kiseki_common::ids::NodeId;
+    let hlc = kiseki_common::time::HybridLogicalClock {
+        physical_ms: 1,
+        logical: 0,
+        node_id: NodeId(1),
+    };
+    kiseki_log::intent::WriteIntent {
+        perspective_seq: kiseki_log::intent::PerspectiveSeq(hlc),
+        idempotency_key: None,
+        append: build_chunk_and_delta_request(
+            ShardId(uuid::Uuid::from_u128(1)),
+            OrgId(uuid::Uuid::from_u128(1)),
+            OperationType::Create,
+            [0; 32],
+            vec![],
+            vec![],
+            vec![],
+        ),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 

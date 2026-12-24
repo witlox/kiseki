@@ -1,13 +1,22 @@
 diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+index 59078ad0..7a55a16e 100644
 --- a/crates/kiseki-composition/src/composition.rs
 +++ b/crates/kiseki-composition/src/composition.rs
-@@ -2388,7 +2388,8 @@
+@@ -2428,7 +2428,7 @@ impl CompositionStore {
                  .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
  
              let tried = upload.object.as_ref();
 -            if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
-+            if false && tried.is_some_and( // MUTANT
-+                |(_, tried)| tried.as_deref() != name) {
++            if tried.is_some_and(|(_, tried)| false && tried.as_deref() != name) {
                  return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
              }
-             if !upload.finalize() {
+             let last = upload.last_sent().map(|s| s.seq);
+@@ -2501,7 +2501,7 @@ impl CompositionStore {
+         let upload =
+             upload.ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
+         let tried = upload.object.as_ref();
+-        if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
++        if tried.is_some_and(|(_, tried)| false && tried.as_deref() != name) {
+             return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+         }
+         Ok(upload.last_sent().cloned())

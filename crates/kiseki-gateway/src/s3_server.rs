@@ -1104,6 +1104,9 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
                 axum::Json(serde_json::json!({ "etag": resp.etag })),
             )
                 .into_response(),
+            Err(GatewayError::NotFound(msg)) => {
+                s3_error_response(StatusCode::NOT_FOUND, "NoSuchUpload", &msg)
+            }
             Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
@@ -1168,6 +1171,9 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
         let req = AbortMultipartUploadRequest { upload_id };
         return match state.gateway.abort_multipart_upload(&req).await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(GatewayError::NotFound(msg)) => {
+                s3_error_response(StatusCode::NOT_FOUND, "NoSuchUpload", &msg)
+            }
             Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,

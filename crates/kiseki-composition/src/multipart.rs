@@ -3,7 +3,8 @@
 //! A multipart upload goes through: Started → parts uploaded →
 //! Finalized (visible to readers) or Aborted.
 
-use kiseki_common::ids::{ChunkId, CompositionId};
+use kiseki_common::ids::{ChunkId, CompositionId, ShardId};
+use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
 
 /// Multipart upload state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -30,6 +31,23 @@ pub struct MultipartUpload {
     /// survived on some replica is not a second one. Nor may the retry have
     /// another name: the name decides the object's shard (ADR-033 §6).
     pub object: Option<(CompositionId, Option<String>)>,
+    /// The tries that the log was given and may still take, oldest first
+    /// (ADR-047 R3-6).
+    pub sent: Vec<SentCompletion>,
+}
+
+/// A try of a completion: the write that creates `object`.
+#[derive(Clone, Debug)]
+pub struct SentCompletion {
+    /// What it creates.
+    pub object: CompositionId,
+    /// The shard it was sent to.
+    pub shard_id: ShardId,
+    /// Its sequence.
+    pub seq: PerspectiveSeq,
+    /// What was sent, as it was sealed, to send it again. `None` once a part
+    /// was changed: the next completion is another write.
+    pub intent: Option<WriteIntent>,
 }
 
 /// A single part of a multipart upload.
@@ -55,6 +73,7 @@ impl MultipartUpload {
             state: MultipartState::InProgress,
             parts: Vec::new(),
             object: None,
+            sent: Vec::new(),
         }
     }
 
@@ -71,7 +90,17 @@ impl MultipartUpload {
             Err(at) => self.parts.insert(at, part),
         }
         self.object = None;
+        for sent in &mut self.sent {
+            sent.intent = None;
+        }
         true
+    }
+
+    /// The try that the next completion repeats.
+    #[must_use]
+    pub fn last_sent(&self) -> Option<&SentCompletion> {
+        let (object, _) = self.object.as_ref()?;
+        self.sent.iter().find(|s| s.object == *object)
     }
 
     /// Finalize the upload — makes the composition visible (I-L5).
@@ -94,9 +123,10 @@ impl MultipartUpload {
         true
     }
 
-    /// Abort the upload.
+    /// Abort the upload. Not while the log may still take a try of its
+    /// completion.
     pub fn abort(&mut self) -> bool {
-        if self.state != MultipartState::InProgress {
+        if self.state != MultipartState::InProgress || !self.sent.is_empty() {
             return false;
         }
         self.state = MultipartState::Aborted;

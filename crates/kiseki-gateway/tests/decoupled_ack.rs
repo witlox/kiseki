@@ -91,11 +91,19 @@ struct DecoupledSpyLog {
     lost: AtomicBool,
     /// The intent quorum never answers.
     hung: AtomicBool,
+    /// The shard does not take the next intent's key.
+    out_of_range: AtomicBool,
+    /// The sequences that nobody will send again.
+    given_up: Mutex<Vec<kiseki_log::intent::PerspectiveSeq>>,
+    /// `give_up` never returns.
+    silent_leader: AtomicBool,
     /// Where synchronous appends go, for a gateway with a hydrator behind it.
     behind: std::sync::OnceLock<Arc<kiseki_log::MemShardStore>>,
     /// What the shards have settled, now and once there is room for an intent.
     settled_ms: AtomicU64,
     settled_after_wait: AtomicU64,
+    /// The position by which every intent sent so far is decided on.
+    decided: Mutex<Option<u64>>,
     /// The small objects another member of the shard has the bytes of.
     elsewhere: Mutex<Vec<(kiseki_common::ids::ChunkId, Vec<u8>)>>,
 }
@@ -183,6 +191,22 @@ impl LogOps for DecoupledSpyLog {
         self.settled_ms.load(Ordering::SeqCst)
     }
 
+    async fn settled_at(
+        &self,
+        shard_id: ShardId,
+        _seq: kiseki_log::intent::PerspectiveSeq,
+    ) -> Result<Option<SequenceNumber>, LogError> {
+        assert_eq!(shard_id, test_shard());
+        Ok(self.decided.lock().unwrap().map(SequenceNumber))
+    }
+
+    async fn give_up(&self, _shard_id: ShardId, seq: kiseki_log::intent::PerspectiveSeq) {
+        self.given_up.lock().unwrap().push(seq);
+        if self.silent_leader.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    }
+
     async fn put_intent_and_fan(
         &self,
         _shard_id: ShardId,
@@ -191,6 +215,9 @@ impl LogOps for DecoupledSpyLog {
         self.intent_calls.fetch_add(1, Ordering::SeqCst);
         self.intents.lock().unwrap().push(intent);
         self.committing();
+        if self.out_of_range.swap(false, Ordering::SeqCst) {
+            return Err(LogError::KeyOutOfRange(test_shard()));
+        }
         if self.hung.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -1933,6 +1960,246 @@ async fn a_retried_completion_is_one_object_and_is_released_once() {
         })
         .await;
     assert_eq!(left.unwrap().data, b"shared bytes");
+}
+
+/// Seals with a new prefix each time, as a nonce does.
+#[derive(Default)]
+struct FreshCodec(std::sync::atomic::AtomicU8);
+
+#[async_trait::async_trait]
+impl kiseki_composition::sealing::DeltaPayloadCodec for FreshCodec {
+    async fn seal(&self, _: OrgId, plain: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        let nonce = self.0.fetch_add(1, Ordering::SeqCst);
+        Ok([&[nonce], plain].concat())
+    }
+
+    async fn open(&self, _: OrgId, sealed: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        Ok(sealed[1..].to_vec())
+    }
+}
+
+/// An upload of one part whose completion was refused, though the log was
+/// given it.
+async fn refused_completion(log: &DecoupledSpyLog, gw: &InMemoryGateway) -> String {
+    let up = gw.start_multipart(test_namespace()).await.unwrap();
+    gw.upload_part(&up, 1, b"part").await.unwrap();
+    log.intent_ok.store(false, Ordering::SeqCst);
+    let refused = gw.complete_multipart(&up, Some("obj")).await;
+    assert!(
+        matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+        "{refused:?}"
+    );
+    log.intent_ok.store(true, Ordering::SeqCst);
+    up
+}
+
+fn sent(log: &DecoupledSpyLog) -> Vec<WriteIntent> {
+    log.intents.lock().unwrap().clone()
+}
+
+/// @lemma I-L16 (ADR-047 R3-6). While the first try can still get into the
+/// log, the next one sends the same bytes under the same sequence, so the log
+/// takes them once. The server has the log in both wrappers.
+#[tokio::test]
+async fn a_retried_completion_sends_the_same_intent() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let metrics = kiseki_log::metrics::LogMetrics::register(&prometheus::Registry::new());
+    let metered = kiseki_log::instrumented::InstrumentedLogOps::new(
+        Arc::clone(&log) as Arc<dyn LogOps>,
+        Arc::new(metrics.unwrap()),
+    );
+    let codec = Arc::new(FreshCodec::default());
+    let sealed = kiseki_composition::sealing::SealedLog::new(Arc::new(metered), codec);
+    let gw = setup(Arc::new(sealed));
+    let up = refused_completion(&log, &gw).await;
+    gw.complete_multipart(&up, Some("obj")).await.unwrap();
+    let [first, second] = &sent(&log)[..] else {
+        panic!("{} intents", sent(&log).len());
+    };
+    assert_eq!(first.perspective_seq, second.perspective_seq);
+    assert_eq!(first.append.delta.payload, second.append.delta.payload);
+
+    // The same wrappers pass on what the log has decided.
+    let up = refused_completion(&log, &gw).await;
+    *log.decided.lock().unwrap() = Some(0);
+    gw.complete_multipart(&up, Some("obj")).await.unwrap();
+    let [.., first, second] = &sent(&log)[..] else {
+        unreachable!()
+    };
+    assert!(first.perspective_seq < second.perspective_seq);
+}
+
+/// @lemma I-L16 (ADR-047 R3-6). A try that got into the log is the
+/// completion: the next one answers with it and writes nothing, also when the
+/// object was deleted since. Before, that brought back an object whose data
+/// was released.
+#[tokio::test]
+async fn a_completion_in_the_log_is_not_written_again() {
+    for deleted in [false, true] {
+        let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+        let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        let up = refused_completion(&log, &gw).await;
+        hydrate::apply(&gw, sent(&log)[0].append.clone()).await;
+        if deleted {
+            assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+            delete_incorporated(&log, &gw).await;
+        }
+        gw.complete_multipart(&up, Some("other")).await.unwrap_err();
+        let made = gw.complete_multipart(&up, Some("obj")).await.unwrap();
+        assert_eq!(sent(&log).len(), 1, "written again; deleted: {deleted}");
+        assert_eq!(gw.compositions_handle().pending_len(), 0);
+        let found = gw.lookup_object_by_name(tenant, ns, "obj").await.unwrap();
+        assert_eq!(found, (!deleted).then_some(made));
+        let again = gw.complete_multipart(&up, Some("obj")).await;
+        assert!(matches!(again, Err(GatewayError::NotFound(_))), "{again:?}");
+    }
+}
+
+/// @lemma I-L16 (ADR-047 R3-6). A try the log can no longer take is written
+/// anew, as another object. While this node has not applied the log up to
+/// where that was decided, it does not know, and refuses.
+#[tokio::test]
+async fn a_completion_the_log_never_took_is_a_new_write() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    *log.decided.lock().unwrap() = Some(5);
+    let refused = gw.complete_multipart(&up, Some("obj")).await;
+    assert!(
+        matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(sent(&log).len(), 1);
+
+    *log.decided.lock().unwrap() = Some(0);
+    let made = gw.complete_multipart(&up, Some("obj")).await.unwrap();
+    let [first, second] = &sent(&log)[..] else {
+        panic!("{} intents", sent(&log).len());
+    };
+    assert!(first.perspective_seq < second.perspective_seq);
+    let object = |i: &WriteIntent| {
+        kiseki_composition::decode_composition_create_payload(&i.append.delta.payload)
+            .unwrap()
+            .0
+    };
+    assert_ne!(object(first), object(second));
+    assert_eq!(object(second), made);
+}
+
+/// @lemma I-L16 (ADR-047 R3-6). An upload is aborted only when no try of its
+/// completion can appear in the log any more, one with other parts included.
+#[tokio::test]
+async fn an_abort_waits_for_the_tries_before_it() {
+    for changed in [false, true] {
+        let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+        let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+        let up = refused_completion(&log, &gw).await;
+        let landed = refused_completion(&log, &gw).await;
+        if changed {
+            for up in [&up, &landed] {
+                gw.upload_part(up, 1, b"other").await.unwrap();
+            }
+        }
+        let open = gw.abort_multipart(&up).await;
+        assert!(
+            matches!(open, Err(GatewayError::ServiceUnavailable(_))),
+            "{open:?}"
+        );
+        hydrate::apply(&gw, sent(&log)[1].append.clone()).await;
+        let complete = gw.abort_multipart(&landed).await;
+        assert!(
+            matches!(complete, Err(GatewayError::NotFound(_))),
+            "{complete:?}"
+        );
+        *log.decided.lock().unwrap() = Some(0);
+        gw.abort_multipart(&up).await.unwrap();
+        // Not the one that the log has.
+        let given_up = log.given_up.lock().unwrap().clone();
+        assert_eq!(given_up, [sent(&log)[0].perspective_seq]);
+        for ended in [&up, &landed] {
+            let made = gw.complete_multipart(ended, Some("obj")).await;
+            assert!(matches!(made, Err(GatewayError::NotFound(_))), "{made:?}");
+            let again = gw.abort_multipart(ended).await;
+            assert!(matches!(again, Err(GatewayError::NotFound(_))), "{again:?}");
+        }
+    }
+}
+
+/// ADR-047 R3-6: a shard that does not take the key has stored nothing. The
+/// upload does not wait for its log, and the next completion asks the map
+/// again.
+#[tokio::test]
+async fn a_try_the_shard_did_not_take_is_forgotten() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    for aborted in [false, true] {
+        let up = gw.start_multipart(test_namespace()).await.unwrap();
+        gw.upload_part(&up, 1, b"part").await.unwrap();
+        log.out_of_range.store(true, Ordering::SeqCst);
+        gw.complete_multipart(&up, Some("obj")).await.unwrap_err();
+        if aborted {
+            gw.abort_multipart(&up).await.unwrap();
+        } else {
+            gw.complete_multipart(&up, Some("obj")).await.unwrap();
+            let [first, second] = &sent(&log)[..] else {
+                panic!("{} intents", sent(&log).len());
+            };
+            assert!(first.perspective_seq < second.perspective_seq);
+        }
+    }
+}
+
+/// ADR-047 R3-6: the shard was split after a first try that it may have. It
+/// refuses the second one, and without other writes nothing would tell what
+/// became of the first.
+#[tokio::test]
+async fn a_repeated_try_the_shard_refuses_is_given_up() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    log.out_of_range.store(true, Ordering::SeqCst);
+    gw.complete_multipart(&up, Some("obj")).await.unwrap_err();
+    let first = sent(&log)[0].perspective_seq;
+    assert_eq!(*log.given_up.lock().unwrap(), [first]);
+
+    // A leader that does not answer costs no more than a read may wait.
+    log.silent_leader.store(true, Ordering::SeqCst);
+    let limit = std::time::Duration::from_secs(5);
+    log.out_of_range.store(true, Ordering::SeqCst);
+    let again = gw.complete_multipart(&up, Some("obj"));
+    let again = tokio::time::timeout(limit, again).await;
+    again.expect("the completion waits").unwrap_err();
+    let abort = tokio::time::timeout(limit, gw.abort_multipart(&up)).await;
+    abort.expect("the abort waits").unwrap_err();
+    *log.decided.lock().unwrap() = Some(0);
+    gw.complete_multipart(&up, Some("obj")).await.unwrap();
+    assert!(sent(&log).last().unwrap().perspective_seq > first);
+}
+
+/// I-V3, ADR-047 R3-6: the store has the batch, and its hydrator has not
+/// drained it yet. Nobody may rely on the position until then: an upload that
+/// was completed would count as aborted.
+#[tokio::test]
+async fn a_position_counts_once_the_hydrator_is_done_with_it() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    *log.decided.lock().unwrap() = Some(1);
+    let store = gw.compositions_handle();
+    store.applying(test_shard(), SequenceNumber(0));
+    let batch =
+        kiseki_composition::persistent::HydrationBatch::advance(test_shard(), SequenceNumber(1));
+    store
+        .with_storage_locked(|s| s.apply_hydration_batch(batch))
+        .unwrap();
+    let early = gw.abort_multipart(&up).await;
+    assert!(
+        matches!(early, Err(GatewayError::ServiceUnavailable(_))),
+        "{early:?}"
+    );
+    store.set_applied(test_shard(), SequenceNumber(1));
+    gw.abort_multipart(&up).await.unwrap();
 }
 
 /// I-V2: the ingress node does not store its own synchronous write. If it

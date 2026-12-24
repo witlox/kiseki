@@ -365,6 +365,15 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
     let named = put(&gw, &name).await;
     assert_eq!(shard_of(&gw, made), shard_of(&gw, named));
     assert!(names(&gw).await.iter().any(|n| n.1 == named));
+
+    // An object's own id would lead to that shard now and then.
+    for _ in 0..10 {
+        let upload = gw.start_multipart(NS).await.unwrap();
+        gw.upload_part(&upload, 1, b"data").await.unwrap();
+        let made = gw.complete_multipart(&upload, Some(&name)).await.unwrap();
+        assert!(names(&gw).await.iter().any(|n| n.1 == made));
+        assert_eq!(shard_of(&gw, made), shard_of(&gw, named));
+    }
 }
 
 /// One file that a flush replaces right after its name was looked up: the

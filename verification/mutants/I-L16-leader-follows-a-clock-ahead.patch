@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index a5386f68..0e055edd 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2562,7 +2562,7 @@ impl ReadRecovery {
+     /// Whether the floor still has to pass what was given up. Not, if this
+     /// node's clock was set back meanwhile.
+     fn wants_more_than(&self, floor: Option<PerspectiveSeq>) -> bool {
+-        self.given_up().filter(Self::may_be_settled) > floor
++        self.given_up().filter(|_| true) > floor
+     }
+ 
+     fn fence_stamp(&self, term: u64) -> FenceStamp {

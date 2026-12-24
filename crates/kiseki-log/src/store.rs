@@ -368,6 +368,15 @@ impl LogOps for MemShardStore {
         self.append_chunk_and_delta(intent.append).await.map(|_| ())
     }
 
+    /// This store appends before it answers, so nothing is open afterwards.
+    async fn settled_at(
+        &self,
+        shard_id: ShardId,
+        _seq: crate::intent::PerspectiveSeq,
+    ) -> Result<Option<SequenceNumber>, LogError> {
+        Ok(Some(self.shard_health(shard_id).await?.tip))
+    }
+
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
         let mut shards = self.shards.lock().lock_or_die("store.shards");
         let shard = shards

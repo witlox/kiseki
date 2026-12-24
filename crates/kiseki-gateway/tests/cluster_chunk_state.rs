@@ -1288,6 +1288,39 @@ async fn an_upload_completes_only_if_its_parts_are_held() {
     gw.complete_multipart(&upload, None).await.unwrap();
 }
 
+/// @lemma I-L16 (ADR-047 R3-6), I-L5. A completion that got into the log
+/// although it was refused is acknowledged later only while its parts are
+/// held. If one is gone, the client is asked for it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_in_the_log_is_acknowledged_only_whole() {
+    let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
+    let log = Arc::new(RecordingLog::default());
+    let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
+    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let part = gw.compositions_handle().multipart_parts(&upload)[0].chunk_id;
+    *log.then.lock().unwrap() = Some((Arc::clone(&nodes), Then::Alone));
+    gw.complete_multipart(&upload, None).await.unwrap_err();
+    let written = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
+    hydrate::apply(&gw, written).await;
+
+    let done = gw.complete_multipart(&upload, None).await;
+    let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(later, "{done:?}");
+    nodes.all();
+    nodes.free(1, &part).await;
+    nodes.free(2, &part).await;
+    let done = gw.complete_multipart(&upload, None).await;
+    let gone = matches!(done, Err(GatewayError::InvalidArgument(_)));
+    assert!(gone, "{done:?}");
+
+    *log.then.lock().unwrap() = None;
+    gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
+    gw.complete_multipart(&upload, None).await.unwrap();
+    assert_eq!(log.chunk_and_delta_calls.lock().unwrap().len(), 2);
+}
+
 /// I-C2: nodes keep a chunk for a grace period after they said they have it. A
 /// write whose row took longer to get into the log asks them again, and sends
 /// its data again if it must: its object can be found already.

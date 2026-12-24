@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+index 59078ad0..2db749d0 100644
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2473,7 +2473,7 @@ impl CompositionStore {
+             // As in `drain_pending`: a row whose delta has been applied is
+             // not held again, for nothing would drain it (ADR-047 R3-6).
+             let _g = self.id_locks[id_shard(id)].lock();
+-            if self.is_completion_logged(id) {
++            if false {
+                 Err(CompositionError::MultipartChanged(upload_id.to_owned()))
+             } else {
+                 self.create_as(held, id, ns_id, chunks, chunk_plaintext_lens, size)

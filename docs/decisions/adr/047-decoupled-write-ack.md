@@ -237,10 +237,39 @@ that try first:
 2. *Not marked, sequence above the promise:* the next try sends the same intent under the same sequence, and R3-1
    recognises it, however late. The upload keeps the intent as it was sealed: sealed again it has other bytes, and a
    store that holds the first would take it for another write. An abort goes to 3.
-3. *Not marked, sequence at or below the promise:* wait until the node's own floor has passed it and its hydrator has
-   applied up to there, at most as long as a read waits, then answer 503. Marked by then: as 1. Still not marked: the
-   try is not in the log and never will be, or a base replaced it that no longer has the row. A new try gets a new
-   sequence and id, and an abort goes ahead.
+3. *Not marked, sequence settled:* the node's own applied log has the sequence, or its floor has passed it. Wait until
+   the hydrator has applied up to there, at most as long as a read waits, then answer 503. Marked by then: as 1. Still
+   not marked: the try is not in the log and never will be, or a base replaced it that no longer has the row. A new try
+   gets a new sequence and id, and an abort goes ahead.
+
+**As built (2026-12-24).** The node asks only its own applied state, not its promise. A completion whose sequence is
+between the two is sent again, the voters refuse it, and the client gets 503 until the floor has passed. An abort waits
+as long as a read for its tries to be settled, then answers 503: that is usual in the first 10 s after a refused
+completion, because the floor is that far behind the clocks. A shard without writes does not move its floor. So the
+node of an abort asks the shard's leader to let the log decide on the sequence (`intent_give_up`). The leader notes it in
+memory, and its rounds go on until the floor has passed it. The floor itself still comes from a majority of the clocks
+(R3-2). The leader does not note a sequence that is less than 10 s old by its own clock. On a shard without writes an
+abort therefore takes about 20 s and several requests. The node promises nothing itself: no leader would see the promise
+of a learner, and with a fast clock the promise of a voter would refuse the writes of the others until their clocks are
+there. A repeated completion that the shard refuses because its range has changed is given up in the same way.
+
+A changed part does not make the upload forget its earlier tries. The next completion is a new write, but an abort still
+has to settle all of them. If one of them is in the log, the abort answers 404 and the upload is gone. A later try with
+other parts may still be open then, and can replace the object: the client asked for both. An upload that is complete or
+unknown answers 404 `NoSuchUpload`. If the upload changed between settling the last try and holding the row, the
+completion is refused with 503.
+
+**The position a hydrator gives is the last thing it does with a batch,** or with a shard base: after the marks, the
+drained rows and the read cache. The stored position is ahead of that while the batch is synced. Who waits for a position
+(a barrier, a try that is settled) waits for the given one. A hydrator that is created again in the same process goes on
+from there too, and applies again what the one before it stored and did not give. **This relies on the store:** to apply a
+batch twice is not the same as once if an entry of it was refused for something that a later one removes. Fjall takes no
+commit after a failed sync until the process starts again, so it does not happen today. A store that does has to give up
+the batch, not only its position.
+
+**Order.** A completion that is tried again is one operation, from its first request to its answer. It has the sequence of
+the first try. If the same name was written in between, that write is the later one and stays, although the completion is
+answered with success after it.
 
 The mark is looked at in the step that would hold the row again, so a row whose delta has been applied is not held.
 

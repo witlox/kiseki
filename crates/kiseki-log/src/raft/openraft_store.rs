@@ -1283,6 +1283,13 @@ impl OpenRaftLogStore {
         look(&self.state.lock().await.settled)
     }
 
+    /// The position by which this replica's log has decided on `seq`.
+    pub(crate) async fn settled_at(&self, seq: PerspectiveSeq) -> Option<SequenceNumber> {
+        let inner = self.state.lock().await;
+        let settled = inner.settled.covers(seq);
+        settled.then_some(SequenceNumber(inner.tip))
+    }
+
     /// Which of the `pending` intents this replica's log has settled.
     pub(crate) async fn settled_of(&self, pending: Vec<PerspectiveSeq>) -> SettledHere {
         let mut inner = self.state.lock().await;

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 1c93cfa4..9e12f855 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1854,6 +1854,8 @@ impl InMemoryGateway {
+                         )));
+                     }
+                     Outcome::Never => break,
++                    Outcome::Open => break,
++                    #[allow(unreachable_patterns)]
+                     Outcome::Open if std::time::Instant::now() >= deadline => {
+                         return Err(GatewayError::ServiceUnavailable(
+                             "a completion of this upload is not decided yet".into(),

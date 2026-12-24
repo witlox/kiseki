@@ -45,6 +45,11 @@ pub enum CompositionError {
     #[error("multipart not finalized: {0}")]
     MultipartNotFinalized(String),
 
+    /// Another request, or the hydrator, came in between: what the caller
+    /// knew of the upload no longer holds.
+    #[error("multipart upload changed meanwhile: {0}")]
+    MultipartChanged(String),
+
     /// Version not found.
     #[error("version not found: {0:?} v{1}")]
     VersionNotFound(CompositionId, u64),

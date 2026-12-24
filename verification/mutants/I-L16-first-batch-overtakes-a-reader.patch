@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+index 5daf12e4..af583cff 100644
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2171,9 +2171,9 @@ impl CompositionStore {
+     /// `Storage` on backend failure.
+     pub fn applied(&self, shard_id: ShardId) -> Result<SequenceNumber, CompositionError> {
+         // Held while the storage answers: a first batch must not begin then.
+-        let applied = self.applied.read();
+-        match applied.get(&shard_id) {
+-            Some(at) => Ok(*at),
++        let applied = self.applied.read().get(&shard_id).copied();
++        match applied {
++            Some(at) => Ok(at),
+             None => Ok(self.storage.last_applied_seq(shard_id)?),
+         }
+     }
