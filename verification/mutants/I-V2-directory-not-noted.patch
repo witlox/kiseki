@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -322,7 +322,7 @@
+     /// Record (or, with `None`, clear) which log shard last wrote `id`,
+     /// inside the caller's batch (ADR-040 §D6.2).
+     fn note_directory(&self, wb: &mut fjall::OwnedWriteBatch, comp: &Composition) {
+-        if comp.node.is_directory() {
++        if comp.node.is_directory() && false { // MUTANT
+             wb.insert(
+                 &self.meta,
+                 meta_keys::directories(comp.namespace_id),

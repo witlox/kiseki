@@ -594,6 +594,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And a client renames it over NFSv4 on a follower
     Then every node's first NFSv4 answer has the object under its new name only
 
+  # I-V2 falsifier, what has no bytes: a directory or a symlink that only
+  # the node that made it knows is on no other node, and is gone after a
+  # restart.
+  @integration @multi-node @cross-node @lemma:I-V2
+  Scenario: A directory and a symlink made over NFS are on every node and outlast a restart (I-V2)
+    Given a 3-node kiseki cluster
+    When a client makes a directory and a symlink over NFSv4 on a follower
+    Then every node's first NFSv4 answer has both
+    When that follower is killed and restarted
+    Then every node's first NFSv4 answer has both
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

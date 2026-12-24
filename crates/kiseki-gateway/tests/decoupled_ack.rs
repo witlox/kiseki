@@ -2259,9 +2259,9 @@ mod nfs_names {
     /// RFC 8881 §18.26.3.
     #[tokio::test]
     async fn a_file_does_not_replace_a_directory() {
-        let (log, gw) = env();
+        let (_log, gw) = live();
         let a = node(&gw);
-        put(&log, &gw, &a, "f", 64).await;
+        a.write_named("f", vec![1; 64]).await.unwrap();
         a.mkdir("d").await.unwrap();
         for (from, to) in [("f", "d"), ("d", "f")] {
             let refused = a.rename_file(from, to).await;

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -129,7 +129,7 @@
+                 s.name_seq_lookup(ns, token)?,
+             ))
+         })?;
+-        for op in &self.name_ops {
++        for op in self.name_ops.iter().take(0) { // MUTANT
+             match op {
+                 NameOp::Bind {
+                     ns: n,

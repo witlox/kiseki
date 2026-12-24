@@ -27,9 +27,9 @@ use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
 use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
-use kiseki_gateway::nfs_ops::{CreateHow, NfsContext};
+use kiseki_gateway::nfs_ops::{CreateHow, FileType, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
-use kiseki_gateway::ops::GatewayOps as _;
+use kiseki_gateway::ops::{GatewayOps as _, ReadRequest, ReadSurface};
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::MemShardStore;
@@ -1185,8 +1185,7 @@ mod directories {
         assert_eq!(made + gone, 200);
     }
 
-    /// A name in the log is the whole path, as an S3 key is. Another node
-    /// finds the file once it has the directory.
+    /// A name in the log is the whole path, as an S3 key is.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_in_a_directory_has_its_path_as_its_key() {
         let gw = gateway();
@@ -1196,11 +1195,147 @@ mod directories {
         v3.file(&dir, "x", b"data").await.unwrap();
         let named = gw.lookup_object_by_name(TENANT, NS, "a/x").await.unwrap();
         assert!(named.is_some());
-        let there = node(&gw);
-        let [v3, _] = Client::both(&there);
-        assert_eq!(v3.list(&v3.root()).await, [""; 0]);
-        let dir = v3.mkdir(&v3.root(), "a").await.unwrap();
-        assert_eq!(v3.at(&dir, "x").await.unwrap(), "data");
+    }
+
+    /// Two servers, each with its own store, on one log.
+    fn two_servers() -> [Arc<InMemoryGateway>; 2] {
+        let log = Arc::new(MemShardStore::new());
+        log.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default());
+        let chunks: Arc<dyn AsyncChunkOps> = kiseki_chunk::arc_async(ChunkStore::new());
+        [0, 1].map(|_| gateway_on(&log, Arc::clone(&chunks)))
+    }
+
+    /// I-V2: directories and symlinks are in the log. Another node has them,
+    /// and a handle from one server means the same on another, as it does
+    /// after a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_one_node_makes_every_node_has() {
+        for v in [0, 1] {
+            let [here, there] = two_servers().map(|gw| node(&gw));
+            let (here, there) = (&Client::both(&here)[v], &Client::both(&there)[v]);
+            let root = here.root();
+            let dir = here.mkdir(&root, "d").await.unwrap();
+            assert_eq!(here.symlink(&dir, "link", "../f").await, OK);
+            here.file(&dir, "x", b"data").await.unwrap();
+
+            assert_eq!(there.lookup(&root, "d").await, Ok(dir));
+            assert_eq!(there.at(&dir, "x").await.unwrap(), "data");
+            assert_eq!(there.list(&root).await, ["d"]);
+            assert_eq!(there.list(&dir).await, ["link", "x"]);
+            let link = there.lookup(&dir, "link").await.unwrap();
+            assert_eq!(there.ctx().readlink(&link).await.unwrap(), "../f");
+            assert_eq!(here.ctx().readlink(&link).await.unwrap(), "../f");
+            let attrs = there.ctx().getattr(&link).await.unwrap();
+            assert_eq!((attrs.file_type, attrs.size), (FileType::Symlink, 4));
+
+            // Changes there are changes here.
+            assert_eq!(there.mkdir(&root, "d").await, Err(EXIST));
+            assert_eq!(there.rmdir(&root, "d").await, NOTEMPTY);
+            assert_eq!(there.rename((&dir, "link"), (&root, "link")).await, OK);
+            assert_eq!(here.lookup(&root, "link").await, Ok(link));
+            assert_eq!(here.list(&dir).await, ["x"]);
+            assert_eq!(there.remove(&dir, "x").await, OK);
+            assert_eq!(there.rename((&root, "d"), (&root, "e")).await, OK);
+            assert_eq!(here.file(&dir, "y", b"").await.map(|_| ()), Ok(()));
+            here.file(&dir, "z", b"in e").await.unwrap();
+            let e = there.lookup(&root, "e").await.unwrap();
+            assert_eq!((e, there.at(&e, "z").await.unwrap()), (dir, "in e".into()));
+            assert_eq!(there.remove(&root, "link").await, OK);
+            assert_eq!(here.lookup(&root, "link").await, Err(NOENT));
+            assert!(here.ctx().readlink(&link).await.is_err());
+            let empty = here.mkdir(&root, "empty").await.unwrap();
+            assert_eq!(there.rmdir(&root, "empty").await, OK);
+            assert_eq!(here.file(&empty, "x", b"").await, Err(STALE));
+        }
+    }
+
+    /// Of all who make one name at the same moment one succeeds, whatever node
+    /// they ask: the order of the log decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_of_two_nodes_makes_a_name() {
+        let [here, there] = two_servers().map(|gw| Arc::new(node(&gw)));
+        for i in 0..20 {
+            let name = format!("d{i}");
+            let ask = |ctx: &Arc<Ctx>| {
+                let (ctx, name) = (Arc::clone(ctx), name.clone());
+                tokio::spawn(async move { ctx.mkdir(&*name).await.map(|(fh, _)| fh) })
+            };
+            let (a, b) = tokio::join!(ask(&here), ask(&there));
+            let (a, b) = (a.unwrap(), b.unwrap());
+            let (made, refused) = if a.is_ok() { (a, b) } else { (b, a) };
+            assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
+            for ctx in [&here, &there] {
+                ctx.posix_read_floor().await.unwrap();
+                let (fh, _) = ctx.lookup_by_name(&name).await.unwrap().unwrap();
+                assert_eq!(fh, *made.as_ref().unwrap());
+            }
+        }
+    }
+
+    /// A handle that a client made up from a file's is not a directory's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handle_is_only_what_its_row_is() {
+        let ctx = node(&gateway());
+        let [v3, _] = Client::both(&ctx);
+        let root = v3.root();
+        v3.file(&root, "f", b"data").await.unwrap();
+        let dir = v3.mkdir(&root, "d").await.unwrap();
+        let (file, _) = ctx.lookup_by_name("f").await.unwrap().unwrap();
+        let mark = |fh: &Fh, mark| {
+            let mut fh = *fh;
+            fh[16] = mark;
+            fh
+        };
+        for made_up in [mark(&file, dir[16]), mark(&dir, 0xFC), mark(&file, 0xFC)] {
+            assert!(ctx.getattr(&made_up).await.is_err());
+            assert!(ctx.readlink(&made_up).await.is_err());
+            assert!(ctx.readdir(&made_up).await.is_err());
+        }
+        assert!(ctx.read(&mark(&dir, 0), 0, 4).await.is_err());
+    }
+
+    /// S3 has objects only: what NFS made besides them is not there, and an
+    /// object does not take a directory's name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn objects_are_files_only() {
+        let gw = gateway();
+        let ctx = node(&gw);
+        ctx.mkdir("d").await.unwrap();
+        ctx.symlink("l", "d").await.unwrap();
+        ctx.write_named("f", b"data".to_vec()).await.unwrap();
+        ctx.posix_read_floor().await.unwrap();
+        let listed = gw.list_named(TENANT, NS, None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(gw.list(TENANT, NS).await.unwrap().len(), 1);
+        for name in ["d", "l"] {
+            let id = gw.lookup_node(TENANT, NS, name).await.unwrap().unwrap();
+            let named = gw.lookup_object_by_name(TENANT, NS, name).await;
+            assert_eq!(named.unwrap(), None);
+            assert_eq!(gw.object_size(TENANT, NS, id).await.unwrap(), None);
+            assert!(!gw.delete_by_name(TENANT, NS, name).await.unwrap());
+            let deleted = gw.delete(TENANT, NS, id).await;
+            assert!(matches!(deleted, Err(GatewayError::NotFound(_))));
+            let read = gw.read(ReadRequest {
+                tenant_id: TENANT,
+                namespace_id: NS,
+                composition_id: id,
+                offset: 0,
+                length: 1,
+                surface: ReadSurface::default(),
+            });
+            assert!(matches!(read.await, Err(GatewayError::NotFound(_))));
+            assert!(ctx.lookup_by_name(name).await.unwrap().is_some());
+        }
+        let refused = ctx.write_named("d", b"data".to_vec()).await;
+        assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
+        let upload = gw.start_multipart(NS).await.unwrap();
+        gw.upload_part(&upload, 1, b"data").await.unwrap();
+        let refused = gw.complete_multipart(&upload, Some("d")).await;
+        assert!(
+            matches!(refused, Err(GatewayError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        assert!(ctx.lookup_by_name("d").await.unwrap().is_some());
     }
 
     /// Nothing is removed, replaced or moved along with a directory unseen.

@@ -23,9 +23,9 @@ pub struct DirEntry {
     pub composition_id: CompositionId,
     /// File size in bytes.
     pub size: u64,
-    /// The name is kept in this index only: a directory, a symlink,
-    /// or a file nothing was stored of yet. Any other name is in the
-    /// log, and the replicated name index says whether it still exists.
+    /// The name is kept in this index only: nothing was stored of the file
+    /// yet. Any other name is in the log, and the replicated name index says
+    /// whether it still exists.
     pub local: bool,
 }
 

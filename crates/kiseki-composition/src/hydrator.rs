@@ -48,8 +48,10 @@ use crate::composition::{
     decode_composition_update_payload, Composition, CompositionStore, INLINE_DATA_THRESHOLD,
 };
 use crate::metrics::{skip_reason, CompositionMetrics};
-use crate::naming::{NameKeySource, SealedName};
-use crate::persistent::{HydrationBatch, NameOp};
+use crate::naming::{NameKeySource, NameToken, SealedName};
+use crate::node::{NameCondition, Node};
+use crate::persistent::storage::lww_accepts_bind;
+use crate::persistent::{HydrationBatch, NameOp, PersistentStoreError};
 use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
@@ -111,6 +113,42 @@ impl Staging {
         self.owned.remove(&id);
         self.removes.insert(id);
         self.name_ops.push(NameOp::Unbind(id));
+    }
+
+    /// What a name leads to at this point of the batch, as if the changes
+    /// staged so far were applied one by one.
+    fn name_now(
+        &self,
+        store: &CompositionStore,
+        ns: NamespaceId,
+        token: &NameToken,
+    ) -> Result<Option<CompositionId>, PersistentStoreError> {
+        let (mut now, mut stored) = store.with_storage_locked(|s| {
+            Ok::<_, PersistentStoreError>((
+                s.name_lookup(ns, token)?,
+                s.name_seq_lookup(ns, token)?,
+            ))
+        })?;
+        for op in &self.name_ops {
+            match op {
+                NameOp::Bind {
+                    ns: n,
+                    name,
+                    id,
+                    seq,
+                } if (*n, &name.token) == (ns, token) => {
+                    if lww_accepts_bind(stored, *seq) {
+                        (now, stored) = (Some(*id), *seq);
+                    }
+                }
+                // An object has one name: this one moves away.
+                NameOp::Bind { id, .. } | NameOp::Unbind(id) if now == Some(*id) => {
+                    (now, stored) = (None, None);
+                }
+                _ => {}
+            }
+        }
+        Ok(now)
     }
 
     /// Stage a name bind for the hydration batch.
@@ -403,7 +441,8 @@ impl CompositionHydrator {
         let decoded = kiseki_tracing::hot_span!("hydrator.decode_payload", {
             decode_composition_create_payload(&delta.payload.ciphertext)
         });
-        let Some((id, namespace_id, size, name, chunk_plaintext_lens, perspective_seq)) = decoded
+        let Some((id, namespace_id, size, name, chunk_plaintext_lens, perspective_seq, create)) =
+            decoded
         else {
             return Err(DeltaOutcome::PermanentSkip {
                 reason: "create_payload_decode",
@@ -422,6 +461,8 @@ impl CompositionHydrator {
                     .namespace(namespace_id)
                     .map(|n| (n.tenant_id, n.shard_id))
             });
+        let condition = create.as_ref().map(|c| c.condition).unwrap_or_default();
+        let mut node = Node::default();
         let name = match name {
             None => None,
             Some(name) => {
@@ -449,7 +490,12 @@ impl CompositionHydrator {
                     }
                     Err(_) => return Err(unavailable),
                 };
-                match store.seal_name(namespace_id, &name, key.as_ref()) {
+                let sealed = store.seal_name(namespace_id, &name, key.as_ref());
+                let target = |t: &str| key.seal_attribute(id, t);
+                match sealed.and_then(|name| {
+                    node = Node::of(create.unwrap_or_default(), target)?;
+                    Ok(name)
+                }) {
                     Ok(name) => Some(name),
                     Err(e) => {
                         tracing::warn!(
@@ -471,6 +517,8 @@ impl CompositionHydrator {
             name,
             chunk_plaintext_lens,
             perspective_seq,
+            node,
+            condition,
         })
     }
 
@@ -955,6 +1003,8 @@ struct CreateRow {
     name: Option<SealedName>,
     chunk_plaintext_lens: Option<Vec<u32>>,
     perspective_seq: Option<PerspectiveSeq>,
+    node: Node,
+    condition: NameCondition,
 }
 
 fn stage_create(
@@ -971,7 +1021,20 @@ fn stage_create(
         name,
         chunk_plaintext_lens,
         perspective_seq,
+        node,
+        condition,
     } = row;
+    if let (Some(name), true) = (&name, condition != NameCondition::Any) {
+        let now = match staging.name_now(store, namespace_id, &name.token) {
+            Ok(now) => now,
+            Err(e) => return lookup_failed(&e),
+        };
+        if !crate::node::admits(condition, now, comp_id) {
+            // Every node decides this alike, and the gateway that logged it
+            // sees that the name is another's.
+            return DeltaOutcome::Applied;
+        }
+    }
     // Idempotent: if the comp is already visible (durable or in-batch
     // from a previous create in the same poll), nothing to do — but
     // still re-bind the name so a follower that re-applies a Create
@@ -1023,6 +1086,7 @@ fn stage_create(
         // slab-EC compactor flips entries to Cold via
         // `MigrateChunkLocations` after a slab is durable.
         chunk_locations: Vec::new(),
+        node,
     });
     if let Some(name) = name {
         // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create
@@ -1083,11 +1147,28 @@ fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> Delt
     DeltaOutcome::Applied
 }
 
+fn lookup_failed(e: &PersistentStoreError) -> DeltaOutcome {
+    tracing::warn!(error = %e, "composition hydrator: cannot look up a name; will retry");
+    DeltaOutcome::TransientSkip {
+        reason: "name_lookup",
+    }
+}
+
 /// Move an object's name, in delta order. An object that is gone was deleted
 /// before the rename entered the log: its Create is in the same shard.
 fn stage_rename(store: &CompositionStore, staging: &mut Staging, row: CreateRow) -> DeltaOutcome {
     if let Some(name) = row.name {
         if staging.view(store, row.id).is_some() {
+            // A directory or a symlink exists only by its name.
+            let replaced = match staging.name_now(store, row.namespace_id, &name.token) {
+                Ok(now) => now.filter(|id| *id != row.id),
+                Err(e) => return lookup_failed(&e),
+            };
+            if let Some(gone) = replaced.and_then(|id| staging.view(store, id)) {
+                if !gone.node.is_file() {
+                    staging.remove(gone.id);
+                }
+            }
             // The store drops the name the object had.
             staging.bind_name(row.namespace_id, name, row.id, None);
         }
@@ -2364,6 +2445,12 @@ mod tests {
     }
 
     impl crate::persistent::CompositionStorage for HaltWriteFails {
+        fn may_have_directories(
+            &self,
+            ns: NamespaceId,
+        ) -> Result<bool, crate::persistent::PersistentStoreError> {
+            self.inner.may_have_directories(ns)
+        }
         fn export_shard_base(
             &self,
             shard_id: kiseki_common::ids::ShardId,
@@ -2961,6 +3048,131 @@ mod tests {
             store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
             Some(id(15))
         );
+    }
+
+    fn enc_node(c: CompositionId, name: &str, kind: crate::node::NodeKind<String>) -> Vec<u8> {
+        let node = crate::node::NodeCreate {
+            kind,
+            condition: NameCondition::Absent,
+            ..Default::default()
+        };
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        crate::encode_node_create_payload(c, ns, name, &node).unwrap()
+    }
+
+    /// Who has a name when the log reaches a conditional Create does not
+    /// depend on how the replica cut the log into batches. Every sequence of
+    /// three changes of one name before it, in one batch and one by one.
+    #[tokio::test]
+    async fn every_replica_judges_a_conditional_create_alike() {
+        use crate::node::NodeKind;
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let seq = |ms: u64| {
+            PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                physical_ms: ms,
+                logical: 0,
+                node_id: NodeId(1),
+            })
+        };
+        let create = |c, n: &str, s| {
+            let payload = encode_composition_create_payload(id(c), ns_id, 1, Some(n), &[], s);
+            (OperationType::Create, payload)
+        };
+        let rename = |c, n: &str| {
+            let payload = encode_composition_rename_payload(id(c), ns_id, n);
+            (OperationType::Rename, payload)
+        };
+        let delete = |c| {
+            (
+                OperationType::Delete,
+                encode_composition_delete_payload(id(c)),
+            )
+        };
+        let kinds = [
+            create(10, "n", None),
+            create(11, "n", Some(seq(5))),
+            create(12, "n", Some(seq(9))),
+            create(13, "other", None),
+            rename(13, "n"),
+            rename(10, "away"),
+            rename(12, "away"),
+            delete(10),
+            delete(12),
+        ];
+        let (mut made, mut refused) = (0, 0);
+        for case in 0..kinds.len().pow(3) {
+            let k = kinds.len();
+            let ops = [case % k, case / k % k, case / k / k].map(|i| &kinds[i]);
+            let mut outcomes = Vec::new();
+            for one_by_one in [false, true] {
+                let store = fresh_store_with_default_ns();
+                let (log, shard) = fresh_log();
+                let mut hydrator =
+                    CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+                for (op, payload) in ops {
+                    append_delta_op(&log, shard, *op, payload.clone(), vec![]).await;
+                    if one_by_one {
+                        hydrator.poll(&log).await;
+                    }
+                }
+                let taken = store.lookup_by_name(ns_id, "n", &key()).unwrap();
+                append_create(
+                    &log,
+                    shard,
+                    enc_node(id(99), "n", NodeKind::Directory),
+                    vec![],
+                )
+                .await;
+                hydrator.poll(&log).await;
+                let now = store.lookup_by_name(ns_id, "n", &key()).unwrap();
+                let row = store.get(id(99)).ok().map(|r| r.node.is_directory());
+                if one_by_one {
+                    let (name, there) = match taken {
+                        Some(id) => (Some(id), None),
+                        None => (Some(id(99)), Some(true)),
+                    };
+                    assert_eq!((now, row), (name, there), "{case}");
+                    made += usize::from(taken.is_none());
+                    refused += usize::from(taken.is_some());
+                }
+                outcomes.push((now, row));
+            }
+            assert_eq!(outcomes[0], outcomes[1], "{case}");
+        }
+        assert!(made > 50 && refused > 50, "{made} {refused}");
+    }
+
+    /// A directory that another one replaces is gone, and a replaced file's
+    /// row stays: it holds references to chunks.
+    #[tokio::test]
+    async fn a_rename_removes_the_directory_it_replaces() {
+        use crate::node::NodeKind;
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let store = fresh_store_with_default_ns();
+        let (log, shard) = fresh_log();
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        for (c, name) in [(1, "a"), (2, "b")] {
+            let payload = enc_node(id(c), name, NodeKind::Directory);
+            append_create(&log, shard, payload, vec![]).await;
+        }
+        let file = encode_composition_create_payload(id(3), ns_id, 1, Some("f"), &[], None);
+        append_create(&log, shard, file, vec![]).await;
+        let link = enc_node(id(4), "l", NodeKind::Symlink("a".into()));
+        append_create(&log, shard, link, vec![]).await;
+        // Onto itself, onto a directory, onto a file.
+        for (c, name) in [(2, "b"), (1, "b"), (4, "f")] {
+            let payload = encode_composition_rename_payload(id(c), ns_id, name);
+            append_delta_op(&log, shard, OperationType::Rename, payload, vec![]).await;
+        }
+        hydrator.poll(&log).await;
+        let there: Vec<_> = (1..=4).map(|c| store.get(id(c)).is_ok()).collect();
+        assert_eq!(there, [true, false, true, true]);
+        let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
+        assert_eq!((at("a"), at("b")), (None, Some(id(1))));
+        assert_eq!((at("l"), at("f")), (None, Some(id(4))));
     }
 
     /// A rename moves the name in log order: the old name goes, the object

@@ -42,6 +42,14 @@ It is refused with `EXDEV`, on which `mv` copies and removes. Each name below th
 directory is an entry of its own in the log, so they do not move at once yet. An
 empty directory and a file are renamed atomically.
 
+#### Directories and symlinks are rows in the log (ist, 2026-12-24)
+
+MKDIR and SYMLINK answer once the log has them, and of two at one name the first
+in the log wins. They need the namespace in one shard and are refused with more
+(`NOTSUPP`). S3 and the native API do not see them. An S3 PUT to a directory's name is
+refused with 409; a key `a/x` from S3 is not reachable over NFS until the directory
+`a` is made. An empty file that nothing was written to is still in one server's memory only.
+
 #### Hard links are not built (ist, 2026-12-23)
 
 The row above is the target, and it stands. The NFS server refuses LINK with

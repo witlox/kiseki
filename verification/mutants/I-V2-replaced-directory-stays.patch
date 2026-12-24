@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1166,7 +1166,7 @@
+             };
+             if let Some(gone) = replaced.and_then(|id| staging.view(store, id)) {
+                 if !gone.node.is_file() {
+-                    staging.remove(gone.id);
++                    let _ = gone.id; // MUTANT
+                 }
+             }
+             // The store drops the name the object had.

@@ -397,6 +397,10 @@ pub trait CompositionStorage: Send + Sync {
     /// stuck state and halt flag. The caller decides whether the base
     /// may be installed (it closes the gap and does not regress).
     fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError>;
+
+    /// Whether `ns` may have directories. An object PUT asks this before it
+    /// looks its name up, which it does not pay for where only S3 writes.
+    fn may_have_directories(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError>;
 }
 
 /// One name binding carried by a [`ShardBase`]:
@@ -546,6 +550,8 @@ pub struct MemoryStorage {
     /// with the underlying composition mutations on followers via
     /// `name_ops`.
     names: parking_lot::Mutex<HashMap<NameRowKey, (CompositionId, Vec<u8>)>>,
+    /// Set with the first directory, in any namespace.
+    directories: std::sync::atomic::AtomicBool,
     /// Name index reverse: `composition_id` → (`namespace_id`, name). Used
     /// by Delete deltas to find what to unbind. A composition without
     /// a name (NFS path, internal use) has no entry here.
@@ -590,6 +596,7 @@ impl MemoryStorage {
         Self {
             compositions: parking_lot::Mutex::new(HashMap::new()),
             names: parking_lot::Mutex::new(HashMap::new()),
+            directories: std::sync::atomic::AtomicBool::new(false),
             names_reverse: parking_lot::Mutex::new(HashMap::new()),
             name_seqs: parking_lot::Mutex::new(HashMap::new()),
             name_checks: parking_lot::Mutex::new(HashMap::new()),
@@ -605,6 +612,15 @@ impl MemoryStorage {
 impl Default for MemoryStorage {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl MemoryStorage {
+    fn note(&self, comp: &Composition) {
+        if comp.node.is_directory() {
+            self.directories
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -627,7 +643,12 @@ impl CompositionStorage for MemoryStorage {
             .collect())
     }
 
+    fn may_have_directories(&self, _ns: NamespaceId) -> Result<bool, PersistentStoreError> {
+        Ok(self.directories.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn put(&self, comp: Composition) -> Result<(), PersistentStoreError> {
+        self.note(&comp);
         self.compositions.lock().insert(comp.id, comp);
         Ok(())
     }
@@ -811,6 +832,7 @@ impl CompositionStorage for MemoryStorage {
         let mut name_seqs = self.name_seqs.lock();
         let mut owner = self.owner.lock();
         for comp in batch.puts {
+            self.note(&comp);
             owner.insert(comp.id, batch.shard_id);
             compositions.insert(comp.id, comp);
         }
@@ -961,6 +983,7 @@ impl CompositionStorage for MemoryStorage {
             if owner.get(&comp.id).is_some_and(|s| *s != shard) {
                 continue;
             }
+            self.note(&comp);
             owner.insert(comp.id, shard);
             installed.insert(comp.id);
             compositions.insert(comp.id, comp);

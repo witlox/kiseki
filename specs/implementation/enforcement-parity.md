@@ -17282,6 +17282,41 @@ OPEN, MKDIR, SYMLINK, REMOVE, RMDIR, RENAME, READDIR and READDIRPLUS. A name in 
   `a/x` is reachable over NFS. Its bytes are in the log and S3 reads them.
 - *Left for A2:* `whatever_was_created_is_there_on_every_node` still fails and is not in this step.
 
+*First full CI run (51467129530): 428 of 430 scenarios.* The two I-L7 scenarios of `key-management.feature` failed: their NFS steps
+sent 32 zero bytes as the directory, and RENAME now answers `STALE`. The steps ask MOUNT for the root now, as a client does
+(`6907a06e`). No product code changed.
+
 *A step of the chunk scenarios did not check what it claims.* "node-2's local fragment for the chunk is dropped" ignored the answer
 to its requests. In CI run 51447981918 the copy was there again, or still, and the read needed no other node. Which of the two is
 not known. The step now drops until the copy stays away for half a second, and fails otherwise.
+
+**Step A2 (2026-12-24, `parity/i-v2-directories-in-the-log`): directories and symlinks are in the log.** MKDIR and SYMLINK write a Create with a
+kind and a condition, and answer once this node has applied it. Every node judges the condition from the log alone.
+- *Format:* the Create payload has a tail with kind, condition, verifier, mode, uid, gid and mtime; an S3 object's has none.
+  Composition record version 3, store layout 4; an older store is refused at open. Verifier and the POSIX attributes are stored and not used yet.
+- *Handles:* the row's id with a marker, so they mean the same on every node and after a restart. The row says whether the marker is true.
+  Neither kind is in the node's `dir_index` any more; each lookup asks the store.
+- *The condition* `Absent` is judged by the hydrator in log order, against the stored names and the changes staged before it in the same
+  batch. A refused Create is applied without a row. `every_replica_judges_a_conditional_create_alike` runs all 729 sequences of three
+  earlier changes, in one batch and one by one.
+- *Scenario:* "A directory and a symlink made over NFS are on every node and outlast a restart (I-V2)" (`multi-node-raft.feature`).
+
+*Architect defaults (2026-12-24; the owner may reverse any):*
+- MKDIR and SYMLINK do not use the overlay of acknowledged writes. If the entry was refused and the name is free again, or it was made and
+  removed at once, the answer is "ask again".
+- They need the namespace in one shard and are refused with more (names have no order across shards, I-L8).
+- S3 and native see files only: lookup, list, size, read and delete, by name and by id. NFS has calls of its own (`GatewayOps::*_node`).
+- A PUT or a multipart completion over a directory is refused with 409 `ObjectExistsAsDirectory`. The receiving node checks it in its
+  store, and only in a namespace that ever had a directory (a stored mark), so others pay one small lookup.
+  *Accepted:* a directory made at the same moment on another node is not seen; the later of the two has the name, and the
+  directory's row stays behind without one. A PUT over a symlink replaces it, and its row stays behind likewise.
+- A rename removes the row of the directory or symlink it replaces.
+- An operation in a subdirectory asks the leader once more, under its name lock, before it looks at the directory. Not measured.
+
+*Mutants, all killed:* `I-V2-condition-ignored`, `-condition-sees-only-the-store`, `-replaced-directory-stays`,
+`-object-over-directory`, `-directory-not-noted`, `-refused-mkdir-answers-ok`; regenerated: ten of A1's and I-V1's and I-V3's. Removed:
+`-directory-handle-from-its-name`, as a handle is the row's id. `-mkdir-replaces` now drops the condition.
+
+*Left for A2b:* a prefix with names below it as a directory, an index by parent directory, a change value for directories, and retries of
+MKDIR whose answer was lost. *Left for A3:* a file that was created and not written to is still in no log. The test for it is
+`whatever_was_created_is_there_on_every_node`, which comes back with that step; its other half is `what_one_node_makes_every_node_has`.

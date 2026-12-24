@@ -14,6 +14,7 @@ use crate::error::CompositionError;
 use crate::multipart::MultipartUpload;
 use crate::namespace::Namespace;
 use crate::naming::{NameKey, NameToken, SealedAttribute, SealedName};
+use crate::node::{Node, NodeCreate};
 
 /// Default inline data threshold in bytes. Data below this size is
 /// stored inline in the delta payload rather than as a separate chunk.
@@ -349,14 +350,15 @@ pub fn decode_namespace_create_payload(payload: &[u8]) -> Option<crate::namespac
 /// [`decode_composition_create_payload`].
 ///
 /// Tuple: `(comp_id, namespace_id, size, name, chunk_plaintext_lens,
-/// perspective_seq)`. `name` is `Some(_)` when the Create carried a
+/// perspective_seq, node)`. `name` is `Some(_)` when the Create carried a
 /// per-key binding (S3 / FUSE / NFS named PUT) and `None` for nameless
 /// internal creates. `chunk_plaintext_lens` is `Some(_)` only for
 /// multipart uploads (parts have arbitrary plaintext sizes); regular
 /// PUTs leave it `None` and the read path uses the
 /// `MAX_PLAINTEXT_PER_CHUNK` grid math. `perspective_seq` is `Some(_)`
 /// when the async (decoupled-ack) producer minted an ingress HLC for
-/// the per-name LWW guard, and `None` for sync surfaces.
+/// the per-name LWW guard, and `None` for sync surfaces. `node` is
+/// `Some(_)` for what is not an S3 object.
 pub type DecodedCompositionCreate = (
     CompositionId,
     NamespaceId,
@@ -364,6 +366,7 @@ pub type DecodedCompositionCreate = (
     Option<String>,
     Option<Vec<u32>>,
     Option<kiseki_log::intent::PerspectiveSeq>,
+    Option<NodeCreate>,
 );
 
 /// Encode a composition-create delta payload.
@@ -382,6 +385,7 @@ pub type DecodedCompositionCreate = (
 ///   for each: [chunk_plaintext_len u32 LE : 4]
 /// [seq_present u8       : 1 ]
 ///   if 1: [physical_ms u64 LE : 8][logical u32 LE : 4][node_id u64 LE : 8]
+/// [node                 : rest] <- postcard; not there for an S3 object
 /// ```
 ///
 /// `chunk_plaintext_lens` is currently set only by
@@ -552,10 +556,13 @@ pub fn decode_composition_create_payload(payload: &[u8]) -> Option<DecodedCompos
         }
     };
 
-    // Trailing bytes after the seq section are a structural error.
-    if pos != payload.len() {
-        return None;
-    }
+    let node = match &payload[pos..] {
+        [] => None,
+        node => match postcard::take_from_bytes(node) {
+            Ok((node, [])) => Some(node),
+            _ => return None,
+        },
+    };
 
     Some((
         CompositionId(comp_uuid),
@@ -564,7 +571,26 @@ pub fn decode_composition_create_payload(payload: &[u8]) -> Option<DecodedCompos
         name,
         lens,
         perspective_seq,
+        node,
     ))
+}
+
+/// Encode the Create payload of what NFS makes under a name: no chunks, and
+/// the synchronous path, so no sequence.
+///
+/// # Errors
+/// `CompositionError::Storage` if `node` cannot be encoded.
+pub fn encode_node_create_payload(
+    comp_id: CompositionId,
+    namespace_id: NamespaceId,
+    name: &str,
+    node: &NodeCreate,
+) -> Result<Vec<u8>, CompositionError> {
+    let mut out =
+        encode_composition_create_payload(comp_id, namespace_id, 0, Some(name), &[], None);
+    let node = postcard::to_stdvec(node).map_err(crate::persistent::PersistentStoreError::from)?;
+    out.extend_from_slice(&node);
+    Ok(out)
 }
 
 /// Encode a composition-rename delta payload: a Create's, for an object that
@@ -677,6 +703,8 @@ pub struct Composition {
     /// when the slab-EC compactor migrates the chunk to a slab.
     #[serde(default)]
     pub chunk_locations: Vec<kiseki_common::ChunkRefLocation>,
+    /// File, directory or symlink.
+    pub node: Node,
 }
 
 impl Composition {
@@ -1429,6 +1457,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens,
             chunk_locations: Vec::new(),
+            node: Node::default(),
         };
         if held {
             self.hold(comp)?;
@@ -1485,6 +1514,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: Node::default(),
         };
         self.storage.put(comp)?;
         Ok(())
@@ -1656,6 +1686,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: Node::default(),
         };
 
         // Per-name shard lock holds across the lookup + (optional)
@@ -1675,9 +1706,69 @@ impl CompositionStore {
             cond.check(existing)
                 .map_err(CompositionError::PreconditionFailed)?;
         }
+        self.refuse_directory(namespace_id, &name.token)?;
         self.storage
             .put_with_name(comp, namespace_id, name, existing)?;
         Ok(id)
+    }
+
+    /// Refuse to give an object the name of a directory: the names below it
+    /// would lead nowhere over NFS. A directory another node makes at the same
+    /// moment is not seen, and the later one has the name.
+    fn refuse_directory(&self, ns: NamespaceId, name: &NameToken) -> Result<(), CompositionError> {
+        if !self.storage.may_have_directories(ns)? {
+            return Ok(());
+        }
+        let Some(id) = self.storage.name_lookup(ns, name)? else {
+            return Ok(());
+        };
+        match self.storage.get(id)? {
+            Some(row) if row.node.is_directory() => Err(CompositionError::NameIsDirectory),
+            _ => Ok(()),
+        }
+    }
+
+    /// Store what NFS makes under a name that nothing has. Only for a store
+    /// without a log: with one, the hydrator stores it.
+    ///
+    /// # Errors
+    /// `NameTaken`; as [`Self::create_with_name`].
+    pub fn create_node(
+        &self,
+        id: CompositionId,
+        namespace_id: NamespaceId,
+        name: &str,
+        node: NodeCreate,
+        key: &dyn NameKey,
+    ) -> Result<(), CompositionError> {
+        let ns = self
+            .namespace(namespace_id)
+            .ok_or(CompositionError::NamespaceNotFound(namespace_id))?;
+        let node = Node::of(node, |target| key.seal_attribute(id, target))?;
+        let name = self.seal_name(namespace_id, name, key)?;
+        let _g = self.name_locks[name_shard(&name.token)].lock();
+        if self
+            .storage
+            .name_lookup(namespace_id, &name.token)?
+            .is_some()
+        {
+            return Err(CompositionError::NameTaken);
+        }
+        let comp = Composition {
+            id,
+            tenant_id: ns.tenant_id,
+            namespace_id,
+            shard_id: ns.shard_id,
+            chunks: Vec::new(),
+            version: 1,
+            size: 0,
+            has_inline_data: false,
+            content_type: None,
+            chunk_plaintext_lens: Vec::new(),
+            chunk_locations: Vec::new(),
+            node,
+        };
+        Ok(self.storage.put_with_name(comp, namespace_id, name, None)?)
     }
 
     /// Unbind `name` in `ns`. Returns `true` if a binding existed.
@@ -1771,6 +1862,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: Node::default(),
         };
         self.hold(comp)?;
         Ok(id)
@@ -1854,6 +1946,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: Node::default(),
         })
     }
 
@@ -1870,6 +1963,7 @@ impl CompositionStore {
     ) -> Result<(), CompositionError> {
         let name = self.seal_name(namespace_id, name, key)?;
         let _g = self.name_locks[name_shard(&name.token)].lock();
+        self.refuse_directory(namespace_id, &name.token)?;
         self.pending_names
             .write()
             .bind((namespace_id, name.token), id);
@@ -2097,6 +2191,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: Node::default(),
         };
 
         // SAME per-name shard critical section as `create_with_name`:
@@ -2129,6 +2224,7 @@ impl CompositionStore {
             cond.check(existing)
                 .map_err(CompositionError::PreconditionFailed)?;
         }
+        self.refuse_directory(namespace_id, &name.token)?;
         // Row before name: whoever finds the name pending finds the row too.
         self.hold(comp)?;
         self.pending_names.write().bind(pending_key, id);
@@ -2475,6 +2571,7 @@ impl CompositionOps for CompositionStore {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: Node::default(),
         };
         self.storage.put(comp)?;
         Ok(id)
@@ -4180,7 +4277,7 @@ mod tests {
         let comp_id = CompositionId(uuid::Uuid::from_u128(1));
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let bytes = encode_composition_create_payload(comp_id, ns_id, 7, None, &[], None);
-        let (c, n, s, name, lens, seq) =
+        let (c, n, s, name, lens, seq, node) =
             decode_composition_create_payload(&bytes).expect("nameless decode");
         assert_eq!(c, comp_id);
         assert_eq!(n, ns_id);
@@ -4188,6 +4285,7 @@ mod tests {
         assert!(name.is_none());
         assert!(lens.is_none());
         assert!(seq.is_none());
+        assert!(node.is_none());
     }
 
     #[test]
@@ -4197,11 +4295,12 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let bytes =
             encode_composition_create_payload(comp_id, ns_id, 32, Some("named/sync"), &[], None);
-        let (_c, _n, _s, name, lens, seq) =
+        let (_c, _n, _s, name, lens, seq, node) =
             decode_composition_create_payload(&bytes).expect("named-sync decode");
         assert_eq!(name.as_deref(), Some("named/sync"));
         assert!(lens.is_none());
         assert!(seq.is_none());
+        assert!(node.is_none());
     }
 
     #[test]
@@ -4224,7 +4323,7 @@ mod tests {
             &[],
             Some(seq),
         );
-        let (c, n, s, name, lens, decoded_seq) =
+        let (c, n, s, name, lens, decoded_seq, node) =
             decode_composition_create_payload(&bytes).expect("named-async decode");
         assert_eq!(c, comp_id);
         assert_eq!(n, ns_id);
@@ -4232,6 +4331,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("lww/file.bin"));
         assert!(lens.is_none());
         assert_eq!(decoded_seq, Some(seq));
+        assert!(node.is_none());
     }
 
     #[test]
@@ -4255,11 +4355,51 @@ mod tests {
             &lens,
             Some(seq),
         );
-        let (_c, _n, _s, name, decoded_lens, decoded_seq) =
+        let (_c, _n, _s, name, decoded_lens, decoded_seq, node) =
             decode_composition_create_payload(&bytes).expect("named+lens+seq decode");
         assert_eq!(name.as_deref(), Some("multipart/key"));
         assert_eq!(decoded_lens, Some(lens));
         assert_eq!(decoded_seq, Some(seq));
+        assert!(node.is_none());
+    }
+
+    #[test]
+    fn a_node_payload_round_trips_and_is_strict() {
+        use crate::node::{NameCondition, NodeKind, PosixAttrs};
+        let comp_id = CompositionId(uuid::Uuid::from_u128(1));
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let node = NodeCreate {
+            kind: NodeKind::Symlink("../there".into()),
+            condition: NameCondition::Absent,
+            verifier: Some([7; 8]),
+            posix: Some(PosixAttrs {
+                mode: 0o640,
+                uid: 1,
+                gid: 2,
+                mtime_ms: 3,
+            }),
+        };
+        let bytes = encode_node_create_payload(comp_id, ns_id, "a/link", &node).unwrap();
+        let decoded = decode_composition_create_payload(&bytes).unwrap();
+        assert_eq!(
+            decoded,
+            (
+                comp_id,
+                ns_id,
+                0,
+                Some("a/link".into()),
+                None,
+                None,
+                Some(node)
+            )
+        );
+        for len in COMPOSITION_CREATE_PAYLOAD_PREFIX_LEN..bytes.len() {
+            // Without the node it is an S3 object's.
+            let cut = decode_composition_create_payload(&bytes[..len]);
+            assert!(cut.is_none_or(|c| c.6.is_none()), "{len}");
+        }
+        let long = [bytes, vec![0]].concat();
+        assert!(decode_composition_create_payload(&long).is_none());
     }
 
     #[test]
@@ -4695,6 +4835,12 @@ mod tests {
         }
 
         impl crate::persistent::CompositionStorage for CountingStorage {
+            fn may_have_directories(
+                &self,
+                ns: NamespaceId,
+            ) -> Result<bool, crate::persistent::PersistentStoreError> {
+                self.inner.may_have_directories(ns)
+            }
             fn export_shard_base(
                 &self,
                 shard_id: kiseki_common::ids::ShardId,

@@ -448,6 +448,11 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
         crate::error::GatewayError::TenantShredded(msg) => {
             s3_error_response(axum::http::StatusCode::GONE, "TenantShredded", &msg)
         }
+        crate::error::GatewayError::AlreadyExists(msg) => s3_error_response(
+            axum::http::StatusCode::CONFLICT,
+            "ObjectExistsAsDirectory",
+            &msg,
+        ),
         crate::error::GatewayError::InvalidArgument(msg) => {
             s3_error_response(axum::http::StatusCode::BAD_REQUEST, "InvalidArgument", &msg)
         }
@@ -1602,6 +1607,17 @@ mod tests {
         let s3gw = S3Gateway::new(gw);
         let tenant = OrgId(uuid::Uuid::nil());
         s3_router(s3gw, tenant)
+    }
+
+    /// A name that a directory has cannot be an object's (I-V2, step A2).
+    #[tokio::test]
+    async fn an_object_does_not_take_a_directorys_name() {
+        let refused = crate::error::GatewayError::AlreadyExists("d".into());
+        let answer = gateway_error_fallback(refused);
+        assert_eq!(answer.status(), axum::http::StatusCode::CONFLICT);
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("ObjectExistsAsDirectory"), "{body}");
     }
 
     /// A gateway that records which floors it was asked for and answers them

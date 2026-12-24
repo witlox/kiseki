@@ -1,0 +1,118 @@
+//! What a name leads to. An S3 object is a file; NFS also has directories and
+//! symlinks. They are rows without chunks (I-V2, ADR-013).
+
+use kiseki_common::ids::CompositionId;
+use serde::{Deserialize, Serialize};
+
+use crate::naming::SealedAttribute;
+
+/// The kind of a row. `T` is a symlink's target: in clear in a delta, whose
+/// payload is sealed as a whole, and sealed in the store (I-L7).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeKind<T> {
+    /// Bytes.
+    #[default]
+    File,
+    /// Names below it are `<its name>/<name>`.
+    Directory,
+    /// Leads to its target, which this system never follows.
+    Symlink(T),
+}
+
+/// What must hold for the name when the log reaches the Create. The hydrator
+/// judges it, so every node decides alike. This needs the namespace's names
+/// in one shard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NameCondition {
+    /// Nothing: the name is taken from whatever has it.
+    #[default]
+    Any,
+    /// Nothing has the name.
+    Absent,
+}
+
+/// POSIX attributes. Nothing sets them yet (ADR-013); the format has them so
+/// that it changes once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PosixAttrs {
+    /// Permission bits.
+    pub mode: u32,
+    /// Owner.
+    pub uid: u32,
+    /// Group.
+    pub gid: u32,
+    /// Last change, in milliseconds since 1970.
+    pub mtime_ms: u64,
+}
+
+/// What a Create delta says besides an S3 object's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCreate {
+    /// What it is.
+    pub kind: NodeKind<String>,
+    /// When it may be made.
+    pub condition: NameCondition,
+    /// The verifier of an exclusive create: its client can repeat it.
+    pub verifier: Option<[u8; 8]>,
+    /// Attributes a client set.
+    pub posix: Option<PosixAttrs>,
+}
+
+/// The same in the row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    /// What it is.
+    pub kind: NodeKind<SealedAttribute>,
+    /// See [`NodeCreate::verifier`].
+    pub verifier: Option<[u8; 8]>,
+    /// Attributes a client set.
+    pub posix: Option<PosixAttrs>,
+}
+
+impl Node {
+    /// Whether the row is what S3 calls an object.
+    #[must_use]
+    pub fn is_file(&self) -> bool {
+        self.kind == NodeKind::File
+    }
+
+    /// Whether names can be below it.
+    #[must_use]
+    pub fn is_directory(&self) -> bool {
+        self.kind == NodeKind::Directory
+    }
+
+    /// The row of a Create, with a symlink's target sealed by `seal`.
+    ///
+    /// # Errors
+    /// `seal` failed.
+    pub(crate) fn of<E>(
+        create: NodeCreate,
+        seal: impl FnOnce(&str) -> Result<SealedAttribute, E>,
+    ) -> Result<Self, E> {
+        Ok(Self {
+            kind: match create.kind {
+                NodeKind::File => NodeKind::File,
+                NodeKind::Directory => NodeKind::Directory,
+                NodeKind::Symlink(target) => NodeKind::Symlink(seal(&target)?),
+            },
+            verifier: create.verifier,
+            posix: create.posix,
+        })
+    }
+}
+
+/// A name leads to `now` when the log reaches a Create of `id`: whether the
+/// Create may have it.
+#[must_use]
+pub(crate) fn admits(
+    condition: NameCondition,
+    now: Option<CompositionId>,
+    id: CompositionId,
+) -> bool {
+    match condition {
+        NameCondition::Any => true,
+        // Applied before, and again after a restart.
+        NameCondition::Absent => now.is_none_or(|now| now == id),
+    }
+}

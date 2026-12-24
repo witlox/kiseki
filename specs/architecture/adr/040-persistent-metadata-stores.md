@@ -19,6 +19,11 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 9** (2026-12-24, I-V2, architect default): §D1.1. A row says what
+  it is, a file, a directory or a symlink, and can carry a verifier, mode,
+  uid, gid and mtime. A sealed symlink target lies in it. Record version 3
+  and store layout 4; an older store is refused at open, as in rev 8. The
+  store also marks each namespace that ever had a directory.
 - **rev 8** (2026-12-23, #340, owner decision D26e of 2026-12-18): §D1.1.
   No object name and no content type is stored in clear. Record version 2
   and store layout 3; an older store is refused at open. §D8's upgrade

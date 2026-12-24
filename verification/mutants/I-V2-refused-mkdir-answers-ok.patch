@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3715,7 +3715,7 @@
+         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+         self.await_applied(shard, deadline, "I-V2: create", || async { Ok(seq) })
+             .await?;
+-        if self.row(tenant_id, namespace_id, id).await?.is_some() {
++        if self.row(tenant_id, namespace_id, id).await.is_ok() { // MUTANT
+             return Ok(id);
+         }
+         let named = self.named_row(tenant_id, namespace_id, name).await?;

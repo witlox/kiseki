@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1704,7 +1704,7 @@
+@@ -1660,7 +1660,7 @@
      /// between finding its path and locking the name, another one can have come
      /// in its place. The caller has locked the name, so it stays.
-     fn check_parent(&self, at: &Place) -> Result<(), GatewayError> {
+     async fn check_parent(&self, at: &Place) -> Result<(), GatewayError> {
 -        let Some(dir) = &at.dir else {
 +        let Some(dir) = at.dir.as_ref().filter(|_| false) else { // MUTANT
              return Ok(());
          };
-         if self.directory(dir)? != parent_of(at).unwrap_or_default() {
+         let Some(path) = parent_of(at) else {

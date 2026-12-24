@@ -2,7 +2,19 @@
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 
+use kiseki_composition::node::{NodeCreate, NodeKind};
+
 use crate::error::GatewayError;
+
+/// What NFS sees of a row: files, directories and symlinks. The other calls
+/// of [`GatewayOps`] see files only, as S3 does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeInfo {
+    /// What it is; a symlink with its target.
+    pub kind: NodeKind<String>,
+    /// Bytes of a file.
+    pub size: u64,
+}
 
 /// A read request from a protocol client.
 #[derive(Clone, Debug)]
@@ -432,6 +444,70 @@ pub trait GatewayOps: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// What the row `id` is, for NFS; `None` if there is no such row of this
+    /// tenant in the namespace.
+    async fn node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        id: CompositionId,
+    ) -> Result<Option<NodeInfo>, GatewayError> {
+        let size = self.object_size(tenant_id, namespace_id, id).await?;
+        let kind = NodeKind::File;
+        Ok(size.map(|size| NodeInfo { kind, size }))
+    }
+
+    /// [`Self::lookup_object_by_name`] that finds directories and symlinks
+    /// too.
+    async fn lookup_node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<Option<CompositionId>, GatewayError> {
+        self.lookup_object_by_name(tenant_id, namespace_id, name)
+            .await
+    }
+
+    /// [`Self::list_named`] of everything, with directories and symlinks.
+    async fn list_nodes(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
+        self.list_named(tenant_id, namespace_id, None).await
+    }
+
+    /// Make a directory or a symlink. Returns once the log has it, so every
+    /// node has it and a restart keeps it (I-V2).
+    ///
+    /// # Errors
+    /// `AlreadyExists`: something had the name when the log reached this.
+    ///
+    /// Default: refused.
+    async fn create_node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        name: &str,
+        node: NodeCreate,
+    ) -> Result<CompositionId, GatewayError> {
+        let _ = (tenant_id, namespace_id, name, node);
+        Err(GatewayError::OperationNotSupported(
+            "this gateway makes no directories".into(),
+        ))
+    }
+
+    /// [`Self::delete`] of whatever `id` is.
+    async fn delete_node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        id: CompositionId,
+    ) -> Result<(), GatewayError> {
+        self.delete(tenant_id, namespace_id, id).await
+    }
+
     /// Start a multipart upload. Returns upload ID.
     async fn start_multipart(&self, namespace_id: NamespaceId) -> Result<String, GatewayError> {
         let _ = namespace_id;
@@ -710,6 +786,48 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
         prefix: Option<&str>,
     ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
         (**self).list_named(tenant_id, namespace_id, prefix).await
+    }
+    async fn node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        id: CompositionId,
+    ) -> Result<Option<NodeInfo>, GatewayError> {
+        (**self).node(tenant_id, namespace_id, id).await
+    }
+    async fn lookup_node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<Option<CompositionId>, GatewayError> {
+        (**self).lookup_node(tenant_id, namespace_id, name).await
+    }
+    async fn list_nodes(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
+        (**self).list_nodes(tenant_id, namespace_id).await
+    }
+    async fn create_node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        name: &str,
+        node: NodeCreate,
+    ) -> Result<CompositionId, GatewayError> {
+        (**self)
+            .create_node(tenant_id, namespace_id, name, node)
+            .await
+    }
+    async fn delete_node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        id: CompositionId,
+    ) -> Result<(), GatewayError> {
+        (**self).delete_node(tenant_id, namespace_id, id).await
     }
 }
 

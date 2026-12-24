@@ -77,9 +77,10 @@ const KS_OWNER: &str = "owner";
 const KS_OWNER_REV: &str = "owner_rev";
 
 /// Store layout this binary writes and requires. 2 = per-shard row
-/// attribution (ADR-040 §D6.2); 3 = names and attributes sealed (I-L7).
+/// attribution (ADR-040 §D6.2); 3 = names and attributes sealed (I-L7);
+/// 4 = a row says whether it is a file, a directory or a symlink (I-V2).
 /// A store without the stamp is layout 1.
-pub const STORE_LAYOUT: u8 = 3;
+pub const STORE_LAYOUT: u8 = 4;
 
 fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);
@@ -152,6 +153,13 @@ mod meta_keys {
     /// Key check of a namespace's names (I-L7): `b"name_check:" || ns`.
     pub fn name_check(id: kiseki_common::ids::NamespaceId) -> Vec<u8> {
         let mut out = b"name_check:".to_vec();
+        out.extend_from_slice(id.0.as_bytes());
+        out
+    }
+
+    /// There if the namespace had a directory: `b"directories:" || ns`.
+    pub fn directories(id: kiseki_common::ids::NamespaceId) -> Vec<u8> {
+        let mut out = b"directories:".to_vec();
         out.extend_from_slice(id.0.as_bytes());
         out
     }
@@ -314,6 +322,16 @@ impl<'a> StagedKeys<'a> {
 impl FjallStorage {
     /// Record (or, with `None`, clear) which log shard last wrote `id`,
     /// inside the caller's batch (ADR-040 §D6.2).
+    fn note_directory(&self, wb: &mut fjall::OwnedWriteBatch, comp: &Composition) {
+        if comp.node.is_directory() {
+            wb.insert(
+                &self.meta,
+                meta_keys::directories(comp.namespace_id),
+                Vec::new(),
+            );
+        }
+    }
+
     fn attribute(
         &self,
         wb: &mut fjall::OwnedWriteBatch,
@@ -378,7 +396,8 @@ impl FjallStorage {
             }
             // Refuse an older layout (D4): before 2, rows have no owner, so
             // a shard base exported from them would be silently
-            // incomplete; before 3, names lie in clear (I-L7).
+            // incomplete; before 3, names lie in clear (I-L7); before 4,
+            // the rows have record version 2, which this binary cannot read.
             let layout = meta
                 .get(meta_keys::LAYOUT)?
                 .and_then(|l| l.first().copied())
@@ -520,6 +539,10 @@ impl CompositionStorage for FjallStorage {
             }
         }
         Ok(out)
+    }
+
+    fn may_have_directories(&self, ns: NamespaceId) -> Result<bool, PersistentStoreError> {
+        Ok(self.meta.contains_key(meta_keys::directories(ns))?)
     }
 
     fn put(&self, comp: Composition) -> Result<(), PersistentStoreError> {
@@ -758,6 +781,7 @@ impl CompositionStorage for FjallStorage {
 
         for comp in batch.puts {
             let bytes = encode_composition(&comp)?;
+            self.note_directory(&mut wb, &comp);
             wb.insert(&self.comps, comp.id.0.as_bytes().to_vec(), bytes);
             self.attribute(&mut wb, comp.id, Some(batch.shard_id))?;
         }
@@ -967,6 +991,7 @@ impl CompositionStorage for FjallStorage {
                     continue;
                 }
             }
+            self.note_directory(&mut wb, comp);
             wb.insert(
                 &self.comps,
                 comp.id.0.as_bytes().to_vec(),
@@ -1048,6 +1073,7 @@ impl CompositionStorage for FjallStorage {
         };
 
         let mut batch = self.db.batch();
+        self.note_directory(&mut batch, &comp);
         batch.insert(&self.comps, id_bytes.to_vec(), comp_bytes);
         if let Some(prev) = prev_id {
             if prev != id {
@@ -1346,6 +1372,7 @@ mod tests {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: crate::node::Node::default(),
         };
 
         println!();
@@ -1410,7 +1437,7 @@ mod tests {
                     Option<PerspectiveSeq>,
                 )> = Vec::new();
                 for (id, payload) in &payloads {
-                    let (comp_id, ns_id, size, name, _lens, seq) =
+                    let (comp_id, ns_id, size, name, _lens, seq, _node) =
                         crate::composition::decode_composition_create_payload(payload).unwrap();
                     // The hydrator's `Staging::view` miss = one fjall
                     // point read per fresh Create.
@@ -1851,6 +1878,7 @@ mod tests {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
+            node: crate::node::Node::default(),
         }
     }
 
@@ -2065,6 +2093,46 @@ mod tests {
         let base = store.export_shard_base(a).unwrap();
         assert_eq!(base.compositions.len(), 1);
         assert_eq!(base.last_applied, SequenceNumber(8));
+    }
+
+    /// Whichever way a directory comes into the store, and after a restart.
+    #[test]
+    fn a_store_knows_that_it_has_directories() {
+        let shard = ShardId(uuid::Uuid::from_u128(10));
+        let mut directory = make_comp(1);
+        directory.node.kind = crate::node::NodeKind::Directory;
+        let ns = directory.namespace_id;
+        let other = NamespaceId(uuid::Uuid::from_u128(77));
+        let has = |store: &FjallStorage| {
+            assert!(!store.may_have_directories(other).unwrap());
+            store.may_have_directories(ns).unwrap()
+        };
+
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let open = |i: usize| FjallStorage::open(dirs[i].path()).unwrap();
+        let hydrated = open(0);
+        hydrated
+            .apply_hydration_batch(hyd_batch(shard, vec![make_comp(2)], Vec::new(), 1))
+            .unwrap();
+        assert!(!has(&hydrated));
+        hydrated
+            .apply_hydration_batch(hyd_batch(shard, vec![directory.clone()], Vec::new(), 2))
+            .unwrap();
+        assert!(has(&hydrated));
+        let received = open(1);
+        received
+            .install_shard_base(hydrated.export_shard_base(shard).unwrap())
+            .unwrap();
+        assert!(has(&received));
+        let direct = open(2);
+        direct
+            .put_with_name(directory, ns, sealed(ns, "d"), None)
+            .unwrap();
+        assert!(has(&direct));
+        drop((hydrated, received, direct));
+        for i in 0..3 {
+            assert!(has(&open(i)), "{i}");
+        }
     }
 
     #[test]
