@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1216,7 +1216,7 @@
+         // namespaces (GH #192, with their full fidelity, PR #232). All of it
+         // is idempotent.
+         if let Some(shard_map) = self.shard_map.as_ref() {
+-            for cmd in &creations {
++            for cmd in creations.iter().take(0) { // MUTANT
+                 Self::hydrate_shard_map(shard_map.as_ref(), cmd);
+             }
+         }

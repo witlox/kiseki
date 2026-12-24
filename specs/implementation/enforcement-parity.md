@@ -17625,9 +17625,21 @@ stale evidence only: three cited mutants did not apply any more. They are made a
 - **The slab compactor started before the gateway had its shard maps** (low, older). **Fixed:** the maps are attached first.
 - **The scenario did not notice a gateway without shard maps.** **Fixed:** it counts the shards that were used (mutant `I-V2-map-not-wired`).
 - **The control plane does not survive a restart once its log was purged** (high, older). See
-  `specs/escalations/2026-12-24-control-plane-does-not-restart-after-a-purge.md`. **Next item.**
+  `specs/escalations/2026-12-24-control-plane-does-not-restart-after-a-purge.md`. **Fixed, below.**
 - A control-plane snapshot install creates no shard Raft groups on a running node (medium, older, known in the code): it has the map and not the shards, and its writes there are
   refused. Owed, with the item above.
 - Owed, gate: `lemma-obligations.py` checks that `<ID>.patch` applies, not the other mutants a row cites.
 - The gate refused the flip first: its search for the kernel's predicate in a bridge did not know `inductive`, where this bridge has it (`Applied`). It does now, and still
   fails when the predicate is taken out.
+
+**The control plane restarts after a purge (2026-12-24, branch `fix/control-plane-restarts-after-a-purge`, I-L15 stays WIRED).** Its state machine is in memory and its snapshot was never
+on disk, so once openraft had purged the log (first after 4000 entries) the node did not boot, and if every node restarted, the shard maps and retention holds were gone. Reproduced
+on the real store first. The snapshot is kept now as the log shards (#372) and the audit group keep theirs. Installing one also creates the shards' Raft groups, which only applying
+the commands did; that was the owed medium finding above. Mutants `I-L15-snapshot-not-kept`, `I-L15-installed-snapshot-not-kept`, `I-L15-snapshot-without-its-shards`,
+`I-L15-snapshot-without-split-shards`. The key manager never takes a snapshot, so it is not affected. No cluster scenario covers it: openraft keeps the last 1000 entries.
+
+- Adversary review (reading): merge after one change. The hooks ran before the state was set, so a node still booting could miss a namespace or a hydrator; the state is set first now
+  (mutant `I-L15-hook-before-the-state`). Also fixed: no hydrator after a restart for the shards split off the bootstrap shard (older; mutant `I-L15-split-shard-without-hydrator`).
+- **Owed, high, older:** a voter that lost its disk still votes. Its log is empty, so it grants its vote to a voter that only lags, and an acknowledged write can be lost (I-L2,
+  inside F2). Read in openraft's code, not reproduced. `specs/escalations/2026-12-24-a-voter-that-lost-its-disk-still-votes.md`, with the default: it comes back as a learner.
+- Owed, low: a restored snapshot would hydrate a merge's widened survivor beside the retired shard (merges are not wired); a crash between the two batches of `FjallRaftLogStore::purge` was not traced.

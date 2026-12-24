@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1167,7 +1167,7 @@
+             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+         // openraft purges the log up to an installed snapshot, so it must be
+         // on disk before the install is acknowledged.
+-        if let Some(ref path) = self.snapshot_path {
++        if let Some(ref path) = self.snapshot_path.as_ref().filter(|_| false) { // MUTANT
+             kiseki_raft::snapshot_file::persist_snapshot::<C>(path, meta, &data)?;
+         }
+         let creations = snap.namespaces.iter().map(|(ns_id, ns_snap)| {
