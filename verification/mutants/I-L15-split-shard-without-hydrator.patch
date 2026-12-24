@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -1146,7 +1146,7 @@
+             }
+         }
+         // The shards split off the bootstrap shard are in no namespace's map.
+-        for shard in snap.unmapped_shards.values() {
++        for shard in snap.unmapped_shards.values().take(0) { // MUTANT
+             register_shard(shard.shard_id);
+         }
+         snap.namespaces.len()

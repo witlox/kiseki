@@ -742,6 +742,10 @@ impl OpenRaftControlStore {
         if let Some(f) = reclaim_fence {
             state_machine = state_machine.with_reclaim_fence(f);
         }
+        if let Some(dir) = data_dir {
+            let path = dir.join("raft").join("cluster_control.snapshot");
+            state_machine = state_machine.with_snapshot_path(path);
+        }
 
         let members: BTreeMap<u64, KisekiNode> = peers
             .iter()
@@ -1140,6 +1144,10 @@ impl OpenRaftControlStore {
             for shard in &ns.shards {
                 register_shard(shard.shard_id);
             }
+        }
+        // The shards split off the bootstrap shard are in no namespace's map.
+        for shard in snap.unmapped_shards.values() {
+            register_shard(shard.shard_id);
         }
         snap.namespaces.len()
     }
@@ -2023,6 +2031,132 @@ mod tests {
             "restarted with appended {} below its own log's last index {last}",
             fence.appended()
         );
+    }
+
+    /// openraft purges the log behind a snapshot. The control plane has to come
+    /// back from the snapshot then, with the shards it had: before, it was
+    /// never on disk, and the node did not boot.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)] // one restart, checked for all it restores
+    async fn a_restart_after_a_purge_brings_everything_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers = BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let open = |hook: Arc<dyn ApplyHook>, map: Option<Arc<_>>, fence: Option<Arc<_>>| {
+            let listener =
+                kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+            let (registry, peers) = (listener.registry(), peers.clone());
+            let path = dir.path().to_path_buf();
+            async move {
+                OpenRaftControlStore::new(
+                    1,
+                    &peers,
+                    Some(&path),
+                    &registry,
+                    hook,
+                    true,
+                    None,
+                    map,
+                    fence,
+                )
+                .await
+            }
+        };
+        let wait = std::time::Duration::from_secs(10);
+        let first = open(Arc::new(NoopApplyHook), None, None).await;
+        let first = first.expect("first start");
+        let raft = first.raft.clone();
+        let (waiting, trigger) = (raft.wait(Some(wait)), raft.trigger());
+        let elected = waiting.current_leader(1, "elected");
+        elected.await.expect("elected");
+        let tenant = OrgId(Uuid::from_u128(7));
+        let create = two_shard_create("ns-purged", tenant);
+        first.submit(create).await.expect("create");
+        let split = ControlCommand::RecordSplit {
+            namespace_id: String::new(),
+            source_shard_id: super::super::state_machine::BOOTSTRAP_SHARD,
+            new_shard_id: ShardId(Uuid::from_u128(0x12)),
+            midpoint: kiseki_log::auto_split::compute_midpoint(&[0; 32], &[0xff; 32]).unwrap(),
+            new_leader: NodeId(1),
+            new_members: vec![NodeId(1)],
+        };
+        let answer = first.submit(split).await.expect("split");
+        assert!(
+            matches!(answer, ControlResponse::SplitRecorded { .. }),
+            "{answer:?}"
+        );
+        let hold = ControlCommand::SetRetentionHold {
+            hold_id: "h1".to_owned(),
+            record: super::super::commands::RetentionHoldRecord {
+                scope: super::super::commands::RetentionHoldScope::Org(tenant),
+                at_ms: 7,
+                ttl_seconds: 0,
+                reason: "litigation".to_owned(),
+            },
+        };
+        first.submit(hold).await.expect("hold");
+        let devices = ControlCommand::UpsertNodeInventory {
+            node_id: NodeId(1),
+            inventory: super::super::state_machine::tests::inventory(1, 1500, 8000),
+        };
+        first.submit(devices).await.expect("devices");
+        trigger.snapshot().await.expect("snapshot");
+        let built = waiting.metrics(|m| m.snapshot == m.last_applied, "built");
+        let last = built.await.expect("built").snapshot.expect("its id");
+        trigger.purge_log(last.index()).await.expect("purge");
+        let purged = waiting.purged(Some(last), "purged");
+        purged.await.expect("purged");
+        // One more command, which only the log has.
+        let drain = ControlCommand::SetNodeDraining {
+            node_id: NodeId(2),
+            draining: true,
+        };
+        first.submit(drain).await.expect("drain");
+        let before = first.state().snapshot().await;
+        raft.shutdown().await.expect("shutdown");
+        drop((first, waiting, raft));
+
+        // As a restarted server has it: its bootstrap shard, nothing else.
+        let shards = Arc::new(kiseki_log::RaftShardStore::new(1, peers.clone(), None));
+        let bootstrap = super::super::state_machine::BOOTSTRAP_SHARD;
+        let (config, own) = (
+            kiseki_log::ShardConfig::default(),
+            OrgId(Uuid::from_u128(1)),
+        );
+        shards.create_shard(bootstrap, own, NodeId(1), config, None);
+        let runtime = shards.raft_runtime_handle();
+        let hook = Arc::new(ShardStoreApplyHook::new(Arc::clone(&shards), 1, runtime));
+        let map = Arc::new(kiseki_control::shard_topology::NamespaceShardMapStore::new());
+        let fence = Arc::new(kiseki_chunk::ReclaimFence::new());
+        // The first store may still be releasing its files.
+        let deadline = tokio::time::Instant::now() + wait;
+        let second = loop {
+            let (map, fence) = (Arc::clone(&map), Arc::clone(&fence));
+            match open(hook.clone(), Some(map), Some(fence)).await {
+                Ok(store) => break store,
+                Err(e) => assert!(tokio::time::Instant::now() < deadline, "no start: {e}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        let applied = second.raft.wait(Some(wait));
+        let applied = applied.metrics(|m| m.last_applied > Some(last), "the log after it");
+        applied.await.expect("the drain is applied again");
+        assert_eq!(second.state().snapshot().await, before);
+        assert_eq!(map.shard_count("ns-purged"), Some(2));
+        assert_eq!(fence.held(), 1);
+        let recorder = RecordingRegistrar::default();
+        let mut known = Vec::new();
+        let namespaces = second.rehydrate_gateway_namespaces(&recorder, |id| known.push(id));
+        assert_eq!(namespaces.await, 1);
+        for (id, owner) in [(0x10, tenant), (0x11, tenant), (0x12, own)] {
+            let id = ShardId(Uuid::from_u128(id));
+            assert_eq!(shards.shard_tenant(id), Some(owner), "the group of {id:?}");
+            assert!(known.contains(&id), "{id:?} gets no hydrator");
+        }
+        second.raft.shutdown().await.expect("shutdown");
+        drop(second);
+        // The shard store owns a runtime, which must not end in async code.
+        let ended = tokio::task::spawn_blocking(move || drop((hook, shards)));
+        ended.await.expect("the shard store ended");
     }
 
     /// Re-review of the I-C2b fix (M1): losing leadership mid-wait is an

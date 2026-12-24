@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1029,7 +1029,7 @@
+         drop(inner);
+         // On disk before openraft may purge the log behind it. A failed
+         // write fails the build, so nothing is purged.
+-        if let Some(ref path) = self.snapshot_path {
++        if let Some(ref path) = self.snapshot_path.as_ref().filter(|_| false) { // MUTANT
+             kiseki_raft::snapshot_file::persist_snapshot::<C>(path, &meta, &data)?;
+         }
+         Ok(openraft::storage::Snapshot {

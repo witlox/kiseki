@@ -269,6 +269,20 @@ impl StateMachineInner {
         }
     }
 
+    /// The state as a snapshot holds it.
+    fn image(&self) -> ControlSnapshot {
+        ControlSnapshot {
+            namespaces: self.namespaces.clone(),
+            catalog: self.catalog.clone(),
+            draining_nodes: self.draining_nodes.clone(),
+            evicted_nodes: self.evicted_nodes.clone(),
+            retention_holds: self.retention_holds.clone(),
+            access_requests: self.access_requests.clone(),
+            cluster_profile: self.cluster_profile.clone(),
+            unmapped_shards: self.unmapped_shards.clone(),
+        }
+    }
+
     /// The response to `cmd`, and whether its apply hook (and gateway
     /// hydration) may fire. A rejected or duplicate command fires nothing
     /// (D41 architect verdict: the hook used to run for every command,
@@ -722,6 +736,9 @@ pub struct ControlStateMachine {
     /// `None` for unit tests and single-node setups that don't
     /// engage the control plane.
     shard_map: Option<Arc<NamespaceShardMapStore>>,
+    /// Where the latest snapshot is kept (as #372 for the log shards).
+    /// `None` for an in-memory group.
+    snapshot_path: Option<Arc<std::path::PathBuf>>,
     /// ADR-051 rev 2 / D28e: told the hold count after every apply batch
     /// and snapshot install, so the local chunk store's reclaim fence
     /// reads the replicated state. `None` for unit tests.
@@ -744,6 +761,7 @@ impl ControlStateMachine {
             metrics: None,
             shard_map: None,
             reclaim_fence: None,
+            snapshot_path: None,
         }
     }
 
@@ -758,6 +776,7 @@ impl ControlStateMachine {
             metrics: None,
             shard_map: None,
             reclaim_fence: None,
+            snapshot_path: None,
         }
     }
 
@@ -778,6 +797,15 @@ impl ControlStateMachine {
     #[must_use]
     pub fn with_shard_map(mut self, shard_map: Arc<NamespaceShardMapStore>) -> Self {
         self.shard_map = Some(shard_map);
+        self
+    }
+
+    /// Builder: keep every built or installed snapshot at `path`, and offer it
+    /// back after a restart. openraft purges the log behind a snapshot, so
+    /// without this the node could not start again.
+    #[must_use]
+    pub fn with_snapshot_path(mut self, path: std::path::PathBuf) -> Self {
+        self.snapshot_path = Some(Arc::new(path));
         self
     }
 
@@ -934,17 +962,7 @@ impl ControlStateMachine {
     /// Snapshot of the full state — for tests and read-side admin RPCs.
     #[allow(dead_code)] // exposed for future read-side admin RPCs
     pub async fn snapshot(&self) -> ControlSnapshot {
-        let inner = self.inner.lock().await;
-        ControlSnapshot {
-            namespaces: inner.namespaces.clone(),
-            catalog: inner.catalog.clone(),
-            draining_nodes: inner.draining_nodes.clone(),
-            evicted_nodes: inner.evicted_nodes.clone(),
-            retention_holds: inner.retention_holds.clone(),
-            access_requests: inner.access_requests.clone(),
-            cluster_profile: inner.cluster_profile.clone(),
-            unmapped_shards: inner.unmapped_shards.clone(),
-        }
+        self.inner.lock().await.image()
     }
 
     /// Read-only catalog snapshot — used by the ADR-049 resolver,
@@ -994,16 +1012,7 @@ impl Default for ControlStateMachine {
 impl RaftSnapshotBuilder<C> for ControlStateMachine {
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C>, io::Error> {
         let inner = self.inner.lock().await;
-        let snap = ControlSnapshot {
-            namespaces: inner.namespaces.clone(),
-            catalog: inner.catalog.clone(),
-            draining_nodes: inner.draining_nodes.clone(),
-            evicted_nodes: inner.evicted_nodes.clone(),
-            retention_holds: inner.retention_holds.clone(),
-            access_requests: inner.access_requests.clone(),
-            cluster_profile: inner.cluster_profile.clone(),
-            unmapped_shards: inner.unmapped_shards.clone(),
-        };
+        let snap = inner.image();
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
             "snap-{}",
@@ -1017,6 +1026,12 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
             last_membership: inner.last_membership.clone(),
             snapshot_id,
         };
+        drop(inner);
+        // On disk before openraft may purge the log behind it. A failed
+        // write fails the build, so nothing is purged.
+        if let Some(ref path) = self.snapshot_path {
+            kiseki_raft::snapshot_file::persist_snapshot::<C>(path, &meta, &data)?;
+        }
         Ok(openraft::storage::Snapshot {
             meta,
             snapshot: Cursor::new(data),
@@ -1150,91 +1165,94 @@ impl RaftStateMachine<C> for ControlStateMachine {
         let data = snapshot.into_inner();
         let snap: ControlSnapshot = serde_json::from_slice(&data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        // Replay snapshot namespaces into the gateway-readable shard
-        // map. A restarting node receives the snapshot from the leader
-        // and would otherwise have an empty shard_map until the next
-        // CreateNamespace lands — wrong: existing namespaces should
-        // be routable immediately.
+        // openraft purges the log up to an installed snapshot, so it must be
+        // on disk before the install is acknowledged.
+        if let Some(ref path) = self.snapshot_path {
+            kiseki_raft::snapshot_file::persist_snapshot::<C>(path, meta, &data)?;
+        }
+        let creations = snap.namespaces.iter().map(|(ns_id, ns_snap)| {
+            let shards = ns_snap.shards.iter().map(|s| ShardRecord {
+                shard_id: s.shard_id,
+                range_start: s.range_start,
+                range_end: s.range_end,
+                leader_node: s.leader_node,
+                members: s.members.clone(),
+            });
+            ControlCommand::CreateNamespace {
+                namespace_id: ns_id.clone(),
+                tenant_id: ns_snap.tenant_id,
+                shards: shards.collect(),
+                fidelity: ns_snap.fidelity.clone(),
+            }
+        });
+        let creations: Vec<ControlCommand> = creations.collect();
+        let split_off = snap.unmapped_shards.clone();
+        let draining = snap.draining_nodes.clone();
+        // The state first, as in `apply`: while a node boots, the runtime
+        // attaches the hook's parts and then reads this state, so whatever
+        // the hook misses it finds here.
+        {
+            let mut inner = self.inner.lock().await;
+            inner.namespaces = snap.namespaces;
+            inner.catalog = snap.catalog;
+            inner.draining_nodes = snap.draining_nodes;
+            inner.evicted_nodes = snap.evicted_nodes;
+            inner.retention_holds = snap.retention_holds;
+            inner.access_requests = snap.access_requests;
+            inner.cluster_profile = snap.cluster_profile;
+            inner.unmapped_shards = snap.unmapped_shards;
+            if let Some(fence) = self.reclaim_fence.as_ref() {
+                fence.set_held(inner.retention_holds.len());
+                if let Some(id) = meta.last_log_id.as_ref() {
+                    fence.set_applied(openraft::log_id::RaftLogId::index(id));
+                }
+            }
+            inner.last_applied_log = meta.last_log_id;
+            inner.last_membership = meta.last_membership.clone();
+        }
+        // No command behind the snapshot is applied here any more, so what
+        // applying one does on this node happens now: the shard maps (or no
+        // write can be routed), then the shards' Raft groups and the
+        // namespaces (GH #192, with their full fidelity, PR #232). All of it
+        // is idempotent.
         if let Some(shard_map) = self.shard_map.as_ref() {
-            for (ns_id, ns_snap) in &snap.namespaces {
-                let shards: Vec<ShardRecord> = ns_snap
-                    .shards
-                    .iter()
-                    .map(|s| ShardRecord {
-                        shard_id: s.shard_id,
-                        range_start: s.range_start,
-                        range_end: s.range_end,
-                        leader_node: s.leader_node,
-                        members: s.members.clone(),
-                    })
-                    .collect();
-                Self::hydrate_shard_map(
-                    shard_map.as_ref(),
-                    &ControlCommand::CreateNamespace {
-                        namespace_id: ns_id.clone(),
-                        tenant_id: ns_snap.tenant_id,
-                        shards,
-                        fidelity: ns_snap.fidelity.clone(),
-                    },
-                );
+            for cmd in &creations {
+                Self::hydrate_shard_map(shard_map.as_ref(), cmd);
             }
         }
-        // GH #192: snapshot-driven catch-up bypasses the per-command
-        // apply path, so the gateway-side namespace registration
-        // (`ApplyHook::on_namespace_applied`) must fire here too —
-        // otherwise a node that catches up via snapshot install has a
-        // populated shard map but an empty gateway namespace registry
-        // and every write 404s with `NamespaceNotFound`. Idempotent
-        // (the registrar no-ops on already-registered namespaces).
-        // The snapshot record carries the full creation-time fidelity
-        // (PR #232), so snapshot-driven registration restores the
-        // creator's tier policy / size-band pools, not defaults.
-        // Note: per-shard Raft group creation (`on_create_namespace`)
-        // is deliberately NOT dispatched here — snapshot install for
-        // shard-group state is a separate pre-existing gap tracked
-        // with the split/merge BDD scenarios.
         if let Some(hook) = self.apply_hook.as_ref() {
-            for (ns_id, ns_snap) in &snap.namespaces {
-                hook.on_namespace_applied(ns_id, ns_snap.tenant_id, &ns_snap.fidelity);
+            for cmd in &creations {
+                super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
+            }
+            // The bootstrap shard is there from the start; what was split off
+            // it has its tenant.
+            for s in split_off.values() {
+                if s.shard_id != BOOTSTRAP_SHARD {
+                    hook.on_shard_members(s.shard_id, &s.members);
+                    hook.on_split("", BOOTSTRAP_SHARD, s.shard_id, s.leader_node);
+                }
             }
             // #342: a node catching up by snapshot learns the draining set.
-            hook.on_draining_nodes(&snap.draining_nodes);
+            hook.on_draining_nodes(&draining);
         }
-        let mut inner = self.inner.lock().await;
-        inner.namespaces = snap.namespaces;
-        inner.catalog = snap.catalog;
-        inner.draining_nodes = snap.draining_nodes;
-        inner.evicted_nodes = snap.evicted_nodes;
-        inner.retention_holds = snap.retention_holds;
-        inner.access_requests = snap.access_requests;
-        inner.cluster_profile = snap.cluster_profile;
-        inner.unmapped_shards = snap.unmapped_shards;
-        if let Some(fence) = self.reclaim_fence.as_ref() {
-            fence.set_held(inner.retention_holds.len());
-            if let Some(id) = meta.last_log_id.as_ref() {
-                fence.set_applied(openraft::log_id::RaftLogId::index(id));
-            }
-        }
-        inner.last_applied_log = meta.last_log_id;
-        inner.last_membership = meta.last_membership.clone();
         Ok(())
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C>>, io::Error> {
         let inner = self.inner.lock().await;
         let Some(ref last) = inner.last_applied_log else {
-            return Ok(None);
+            // An empty machine is a restart: openraft restores this, then
+            // applies the log after it.
+            let Some(ref path) = self.snapshot_path else {
+                return Ok(None);
+            };
+            let saved = kiseki_raft::snapshot_file::load_snapshot::<C>(path)?;
+            return Ok(saved.map(|(meta, data)| openraft::storage::Snapshot {
+                meta,
+                snapshot: Cursor::new(data),
+            }));
         };
-        let snap = ControlSnapshot {
-            namespaces: inner.namespaces.clone(),
-            catalog: inner.catalog.clone(),
-            draining_nodes: inner.draining_nodes.clone(),
-            evicted_nodes: inner.evicted_nodes.clone(),
-            retention_holds: inner.retention_holds.clone(),
-            access_requests: inner.access_requests.clone(),
-            cluster_profile: inner.cluster_profile.clone(),
-            unmapped_shards: inner.unmapped_shards.clone(),
-        };
+        let snap = inner.image();
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
             last_log_id: Some(*last),
@@ -1253,7 +1271,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use kiseki_common::ids::{NodeId, OrgId, ShardId};
     use uuid::Uuid;
@@ -1451,82 +1469,118 @@ mod tests {
         assert!(sm.access_request("r1").await.is_none());
     }
 
+    /// A node that caught up by a snapshot has no log before it, so it has to
+    /// find the snapshot again after a restart.
     #[tokio::test]
-    async fn install_snapshot_fires_namespace_applied_for_each_namespace() {
+    async fn an_installed_snapshot_is_there_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || ControlStateMachine::new().with_snapshot_path(dir.path().join("c.snapshot"));
+        assert!(start().get_current_snapshot().await.unwrap().is_none());
+        let mut from = ControlStateMachine::new();
+        from.apply_for_tests(&ControlCommand::CreateNamespace {
+            namespace_id: ns(),
+            tenant_id: org(),
+            shards: vec![full_range(shard(1))],
+            fidelity: gold_tier_fidelity(),
+        })
+        .await;
+        let sent = from.build_snapshot().await.unwrap();
+        start()
+            .install_snapshot(&sent.meta, sent.snapshot)
+            .await
+            .unwrap();
+
+        let mut restarted = start();
+        let kept = restarted.get_current_snapshot().await.unwrap();
+        let kept = kept.expect("the installed snapshot");
+        restarted
+            .install_snapshot(&kept.meta, kept.snapshot)
+            .await
+            .unwrap();
+        assert_eq!(restarted.snapshot().await, from.snapshot().await);
+    }
+
+    #[tokio::test]
+    async fn installing_a_snapshot_does_what_its_commands_would_have() {
+        /// What was called, in order, and whether the state was there.
         #[derive(Default)]
-        struct RecordingHook {
-            namespaces: std::sync::Mutex<Vec<(String, OrgId, NamespaceFidelity)>>,
+        struct Calls {
+            state: std::sync::OnceLock<ControlStateMachine>,
+            calls: std::sync::Mutex<Vec<String>>,
         }
-        impl ApplyHook for RecordingHook {
-            fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {}
-            fn on_namespace_applied(
-                &self,
-                ns: &str,
-                tenant_id: OrgId,
-                fidelity: &NamespaceFidelity,
-            ) {
-                self.namespaces
-                    .lock()
-                    .unwrap()
-                    .push((ns.to_owned(), tenant_id, fidelity.clone()));
+        impl Calls {
+            fn note(&self, call: String) {
+                let inner = self.state.get().unwrap().inner.try_lock().unwrap();
+                assert!(inner.namespaces.contains_key(&ns()), "{call}: no state");
+                self.calls.lock().unwrap().push(call);
             }
-            fn on_split(&self, _: &str, _: ShardId, _: ShardId, _: NodeId) {}
+        }
+        impl ApplyHook for Calls {
+            fn on_shard_members(&self, id: ShardId, members: &[NodeId]) {
+                self.note(format!("members {:x} {members:?}", id.0.as_u128()));
+            }
+            fn on_create_namespace(&self, _: &str, _: OrgId, id: ShardId, _: NodeId) {
+                self.note(format!("create {:x}", id.0.as_u128()));
+            }
+            fn on_namespace_applied(&self, _: &str, t: OrgId, fidelity: &NamespaceFidelity) {
+                assert_eq!((t, fidelity), (org(), &gold_tier_fidelity()));
+                self.note("namespace".to_owned());
+            }
+            fn on_split(&self, _: &str, from: ShardId, id: ShardId, _: NodeId) {
+                assert_eq!(from, BOOTSTRAP_SHARD);
+                self.note(format!("split {:x}", id.0.as_u128()));
+            }
+            fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
+                self.note(format!("draining {draining:?}"));
+            }
             fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
             fn on_retire(&self, _: &str, _: ShardId) {}
         }
 
-        let hook = std::sync::Arc::new(RecordingHook::default());
-        let mut sm = ControlStateMachine::with_apply_hook(
-            std::sync::Arc::clone(&hook) as Arc<dyn ApplyHook>
-        );
-
-        let mut namespaces = HashMap::new();
-        namespaces.insert(
-            ns(),
-            NamespaceShardMapSnapshot {
-                namespace_id: ns(),
-                tenant_id: org(),
-                version: 1,
-                shards: vec![ShardSnapshot {
-                    shard_id: shard(1),
-                    range_start: [0u8; 32],
-                    range_end: [0xFFu8; 32],
-                    leader_node: NodeId(1),
-                    members: vec![],
-                    is_retiring: false,
-                }],
-                fidelity: gold_tier_fidelity(),
-            },
-        );
-        let snap = ControlSnapshot {
-            namespaces,
-            catalog: ClusterDeviceCatalog::default(),
-            draining_nodes: std::collections::BTreeSet::new(),
-            evicted_nodes: std::collections::BTreeSet::new(),
-            retention_holds: std::collections::BTreeMap::new(),
-            access_requests: kiseki_control::iam::AccessRequests::default(),
-            cluster_profile: None,
-            unmapped_shards: std::collections::BTreeMap::new(),
+        let part = |id, members| ShardSnapshot {
+            shard_id: ShardId(uuid::Uuid::from_u128(id)),
+            range_start: [0u8; 32],
+            range_end: [0xFFu8; 32],
+            leader_node: NodeId(1),
+            members,
+            is_retiring: false,
         };
-        let data = serde_json::to_vec(&snap).unwrap();
+        let map = NamespaceShardMapSnapshot {
+            namespace_id: ns(),
+            tenant_id: org(),
+            version: 1,
+            shards: vec![part(0x10, vec![NodeId(1)])],
+            fidelity: gold_tier_fidelity(),
+        };
+        let unmapped = [part(1, vec![]), part(0x12, vec![NodeId(2)])];
+        let snap = ControlSnapshot {
+            namespaces: HashMap::from([(ns(), map)]),
+            draining_nodes: [NodeId(3)].into(),
+            unmapped_shards: unmapped.map(|s| (s.shard_id.0, s)).into(),
+            ..ControlSnapshot::default()
+        };
         let meta = SnapshotMetaOf::<C> {
             last_log_id: None,
             last_membership: StoredMembershipOf::<C>::default(),
             snapshot_id: "snap-test".to_owned(),
         };
-        sm.install_snapshot(&meta, Cursor::new(data))
+        let hook = std::sync::Arc::new(Calls::default());
+        let mut sm = ControlStateMachine::with_apply_hook(hook.clone());
+        assert!(hook.state.set(sm.clone()).is_ok());
+        sm.install_snapshot(&meta, Cursor::new(serde_json::to_vec(&snap).unwrap()))
             .await
-            .expect("install ok");
-
+            .expect("install");
         assert_eq!(
-            hook.namespaces.lock().unwrap().as_slice(),
-            &[(ns(), org(), gold_tier_fidelity())],
-            "on_namespace_applied fires once per namespace on snapshot install, \
-             carrying the snapshot record's creation-time fidelity",
+            hook.calls.lock().unwrap().as_slice(),
+            [
+                "members 10 [NodeId(1)]",
+                "create 10",
+                "namespace",
+                "members 12 [NodeId(2)]",
+                "split 12",
+                "draining {NodeId(3)}",
+            ]
         );
-        // The state itself landed too — fidelity included.
-        let post = sm.snapshot().await;
-        assert_eq!(post.namespaces[&ns()].fidelity, gold_tier_fidelity());
     }
 
     #[test]
@@ -1745,7 +1799,11 @@ mod tests {
 
     // ---- ADR-049 phase 1 catalog apply tests ----
 
-    fn inventory(node: u64, fast_gib: u64, slow_gib: u64) -> kiseki_common::NodeDeviceInventory {
+    pub(in crate::cluster_control) fn inventory(
+        node: u64,
+        fast_gib: u64,
+        slow_gib: u64,
+    ) -> kiseki_common::NodeDeviceInventory {
         use kiseki_common::{DeviceEntry, MediaType, NodeDeviceInventory};
         use std::path::PathBuf;
         let gib = 1024 * 1024 * 1024;

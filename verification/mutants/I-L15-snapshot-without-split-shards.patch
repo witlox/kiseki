@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1227,7 +1227,7 @@
+             // The bootstrap shard is there from the start; what was split off
+             // it has its tenant.
+             for s in split_off.values() {
+-                if s.shard_id != BOOTSTRAP_SHARD {
++                if false && s.shard_id != BOOTSTRAP_SHARD { // MUTANT
+                     hook.on_shard_members(s.shard_id, &s.members);
+                     hook.on_split("", BOOTSTRAP_SHARD, s.shard_id, s.leader_node);
+                 }
