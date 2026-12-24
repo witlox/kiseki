@@ -121,9 +121,58 @@ pub const fn hydrator_admits(applied: u64, seq: u64) -> bool {
     }
 }
 
+/// Whether an intent may follow another one in a batch that is incorporated
+/// (`I-L16`): its perspective sequence is the higher one, by clock, then by
+/// counter, then by node.
+#[must_use]
+pub const fn intent_follows(
+    prev_ms: u64,
+    prev_logical: u64,
+    prev_node: u64,
+    ms: u64,
+    logical: u64,
+    node: u64,
+) -> bool {
+    if ms > prev_ms {
+        true
+    } else if ms < prev_ms {
+        false
+    } else if logical > prev_logical {
+        true
+    } else if logical < prev_logical {
+        false
+    } else {
+        node > prev_node
+    }
+}
+
+/// Whether an intent enters the log (`I-L16`): only one that is not there yet
+/// and that the settled floor has not ruled out.
+#[must_use]
+pub const fn intent_enters(below_floor: bool, in_log: bool) -> bool {
+    !below_floor && !in_log
+}
+
 #[cfg(test)]
 mod next_delta_sequence_tests {
-    use super::{hydrator_admits, next_delta_sequence};
+    use super::{hydrator_admits, intent_enters, intent_follows, next_delta_sequence};
+
+    #[test]
+    fn intents_follow_as_their_sequences_are_ordered() {
+        let of = |i: u64| (i / 9, i / 3 % 3, i % 3);
+        for (a, b) in (0..27).flat_map(|a| (0..27).map(move |b| (a, b))) {
+            let ((pm, pl, pn), (m, l, n)) = (of(a), of(b));
+            assert_eq!(intent_follows(pm, pl, pn, m, l, n), a < b, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn an_intent_enters_once_and_not_below_the_floor() {
+        assert!(intent_enters(false, false));
+        assert!(!intent_enters(true, false));
+        assert!(!intent_enters(false, true));
+        assert!(!intent_enters(true, true));
+    }
 
     #[test]
     fn only_the_delta_that_follows_is_admitted() {

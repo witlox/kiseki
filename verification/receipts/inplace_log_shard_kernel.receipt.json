@@ -11,18 +11,18 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "24dd2720b54aaaae14d3cd669b1974f58f5d41bc2df4e2e6f2d4789e1d4ce723",
+      "captureSha256": "6089e98ed96a86024eee41ac8a67a68d1c452132e039d4fedbf9a9be16c18e57",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
       "requestSha256": "33ec5807c498525a86be5a5aae716afeb9ed24048a060028797590555d8147ed",
-      "specificationManifestSha256": "77f0c9471f23269200e326c28ece01e406f7f849337c1c0d4ef55f362c5fd6f2"
+      "specificationManifestSha256": "66e9a06ca7c219b8454e4482b70584a381680820db3fccdd51691733e95a9e97"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 2029,
-    "expectedConeSha256": "a97741f81ed9185f892a6ae6afaba4d05466ff5547e84417885ff71fe30db121",
+    "expectedConeDeclarations": 2042,
+    "expectedConeSha256": "ecf5f35ae7d76ffb0c8bad898a9a434be4532961e167f43aeafe1db57a8c32e2",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -12020,18 +12020,18 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "6baaaf07d6f3eac202e5861922f00e2f825a254b58f9efcd3be4b55bfed2dbec"
+            "sha256": "c83a5593525e1924881a0aeee85a6776e1f69aac76b63f5dfbfcb8188b5a13d3"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "ef9e245cd5933539ff60904c096cdf8c2d57c6b5298c0aede1a0a0c645dd4c04"
+            "sha256": "3f8c81683de4ddb3c09edd2d90f85f2fb32f1b518baf8859fe8eb7ebd9dbb41f"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "a882f21ebad23059857faf4698caf5416aff950f0c90309e1b41d5ab2cbac5bb"
+            "sha256": "d04d91e43819ddbb0bc2529641990f0f33068fee529861d9d8bce4022d501eb4"
           }
         ],
-        "sourceSha256": "2511afedc9f3ef13ac61f98cb7c171006ddf75927bcca1593f1adbe2849c78e0"
+        "sourceSha256": "46ca82523eec2d9e7d1e567f08d91a1da5106d6bbe4874649a459fa964d0cc34"
       },
       "Init.Core": {
         "artifacts": [
@@ -12387,18 +12387,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "f663c77d91caff34e6c9884ce0bed1a7c18d40af0b0a33e53602376c6bbec540"
+            "sha256": "5d0f1b8e920209a34a73f41c80c819691a65d1c3b4ab06bf328df1120c532cd4"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "d1da58c5812654198cee5eb6bb31921b71d6b6e70e0505910344559d9a70e956"
+            "sha256": "8287edb8a2e0d65a66e7d1651e6df996a8ecca5d2d583e73edfc9b447f756351"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "87413ef0d71b993eb20a49909e555d99a2287069d880d61868747d01cb42c1bc"
+            "sha256": "7b6a49a0bec837627765412854c09e1d712d319bc4e281f1d44aeeb6052f29bc"
           }
         ],
-        "sourceSha256": "142c9715889ec3bf5075d574f1d0d43d70685aaec1158ad21636af35c9973826"
+        "sourceSha256": "04cdf36ae445e5d082184bfbcf02456b3f44e8a33ef7c4dbf1f9b769e3143de2"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -12693,9 +12693,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "7af84e8b7c6b042a92bb14883d93a878ce23136d2089035dccbdd4cf175766ed",
+    "proofNdjsonSha256": "c1ea5e0f9e3d09918a06b14f570a303a7df90ba84e6ee4cd6046384defcfe1f9",
     "replay": true,
-    "replayedDeclarations": 3758,
+    "replayedDeclarations": 3792,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -13533,50 +13533,50 @@
       {
         "artifacts": [
           {
-            "sha256": "6baaaf07d6f3eac202e5861922f00e2f825a254b58f9efcd3be4b55bfed2dbec"
+            "sha256": "c83a5593525e1924881a0aeee85a6776e1f69aac76b63f5dfbfcb8188b5a13d3"
           },
           {
-            "sha256": "ef9e245cd5933539ff60904c096cdf8c2d57c6b5298c0aede1a0a0c645dd4c04"
+            "sha256": "3f8c81683de4ddb3c09edd2d90f85f2fb32f1b518baf8859fe8eb7ebd9dbb41f"
           },
           {
-            "sha256": "a882f21ebad23059857faf4698caf5416aff950f0c90309e1b41d5ab2cbac5bb"
+            "sha256": "d04d91e43819ddbb0bc2529641990f0f33068fee529861d9d8bce4022d501eb4"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "2511afedc9f3ef13ac61f98cb7c171006ddf75927bcca1593f1adbe2849c78e0"
+        "sourceSha256": "46ca82523eec2d9e7d1e567f08d91a1da5106d6bbe4874649a459fa964d0cc34"
       },
       {
         "artifacts": [
           {
-            "sha256": "f663c77d91caff34e6c9884ce0bed1a7c18d40af0b0a33e53602376c6bbec540"
+            "sha256": "5d0f1b8e920209a34a73f41c80c819691a65d1c3b4ab06bf328df1120c532cd4"
           },
           {
-            "sha256": "d1da58c5812654198cee5eb6bb31921b71d6b6e70e0505910344559d9a70e956"
+            "sha256": "8287edb8a2e0d65a66e7d1651e6df996a8ecca5d2d583e73edfc9b447f756351"
           },
           {
-            "sha256": "87413ef0d71b993eb20a49909e555d99a2287069d880d61868747d01cb42c1bc"
+            "sha256": "7b6a49a0bec837627765412854c09e1d712d319bc4e281f1d44aeeb6052f29bc"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "142c9715889ec3bf5075d574f1d0d43d70685aaec1158ad21636af35c9973826"
+        "sourceSha256": "04cdf36ae445e5d082184bfbcf02456b3f44e8a33ef7c4dbf1f9b769e3143de2"
       },
       {
         "artifacts": [
           {
-            "sha256": "c0acb6bbb5d80081f8aa662d89cde71096a6f17baee43dbdc66025a2a43a0069"
+            "sha256": "b385fff39c3101f748b74419db451c2375da3f93f0f84c89f12f6298b4accfb3"
           },
           {
-            "sha256": "1231238950b7f4b43f869b643cb370d82174d958d63e979dfb6f5e758847ac9a"
+            "sha256": "b7b21f2ec76d45e8509bbfe63e02372aa1dd758b05c0e31f14ffba61efe4b6ba"
           },
           {
-            "sha256": "f29bb3cfe918be3c93a6b0b23ef49e55a3f41887c2039ab67d76757f754d55f2"
+            "sha256": "96e77f287306d151109e2370c03f4375c4c10e86e8f5bff4afc83b5eb2c90874"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "4e686cf6fa2f52849c02b0f01828c873d56b0d14c4e4efbb065955a1adc4f1f6"
+        "sourceSha256": "4775a8d0ecbf5ef05b3b746f349d015df10d15fc7e72d74595db81336fbbb696"
       },
       {
         "artifacts": [
@@ -15496,6 +15496,26 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.IntentEntersContract"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.IntentEntersContract._sparseCasesOn_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.IntentEntersContract.match_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.IntentFollowsContract"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.IntentFollowsContract.match_1"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.IntentQuorumContract"
       },
       {
@@ -15513,6 +15533,14 @@
       {
         "module": "Spec",
         "name": "Spec.SatisfiesICS1IntentQuorum"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.SatisfiesIL16Enters"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.SatisfiesIL16Follows"
       },
       {
         "module": "Spec",
@@ -15597,6 +15625,14 @@
       {
         "module": "Spec",
         "name": "Spec.idHydratorAdmits"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.idIntentEnters"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.idIntentFollows"
       },
       {
         "module": "Spec",
@@ -20679,6 +20715,14 @@
       },
       {
         "module": "Captured",
+        "name": "Captured.body_10"
+      },
+      {
+        "module": "Captured",
+        "name": "Captured.body_11"
+      },
+      {
+        "module": "Captured",
         "name": "Captured.body_2"
       },
       {
@@ -23614,16 +23658,16 @@
     "sysrootPinsSha256": "c1b3007f9e056a1649c63d445e3c8783435d92413407106ab2d4b94629fc9981",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 3391,
-      "exportExpected": 930,
-      "exportProof": 2535,
+      "conRon": 3315,
+      "exportExpected": 933,
+      "exportProof": 2565,
       "initPrimitives": 0,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 749,
-      "sysrootPins": 722,
+      "rustCompare": 709,
+      "sysrootPins": 628,
       "targetConsts": 1,
-      "total": 5952
+      "total": 5921
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -23632,7 +23676,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "822c0d9f2767ea017ba10ae2851abb5f1c1032b994732d7289c7e2b6745ce923",
-  "capture_sha256": "24dd2720b54aaaae14d3cd669b1974f58f5d41bc2df4e2e6f2d4789e1d4ce723",
+  "capture_sha256": "6089e98ed96a86024eee41ac8a67a68d1c452132e039d4fedbf9a9be16c18e57",
   "census": [
     {
       "def_id": 0,
@@ -23737,6 +23781,22 @@
       "path": "hydrator_admits",
       "required": true,
       "selected": true
+    },
+    {
+      "def_id": 13,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "intent_follows",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 14,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "intent_enters",
+      "required": true,
+      "selected": true
     }
   ],
   "configuration": {
@@ -23839,23 +23899,33 @@
       "body_index": 9,
       "def_id": 12,
       "path": "hydrator_admits"
+    },
+    {
+      "body_index": 10,
+      "def_id": 13,
+      "path": "intent_follows"
+    },
+    {
+      "body_index": 11,
+      "def_id": 14,
+      "path": "intent_enters"
     }
   ],
   "sources": [
     {
       "relative_path": "shard_kernel.rs",
-      "sha256": "d2d52801b2e867239b6002ded741bcbaa35d39895a0691e7682cfc9edc3c6367"
+      "sha256": "914790822f5281ee9536d29e3987de06e7016558368921d06a91c72616c8814b"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "77f0c9471f23269200e326c28ece01e406f7f849337c1c0d4ef55f362c5fd6f2",
+  "specification_manifest_sha256": "66e9a06ca7c219b8454e4482b70584a381680820db3fccdd51691733e95a9e97",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 255,
-    "proof_and_audit": 45039,
-    "total": 45324
+    "capture": 262,
+    "proof_and_audit": 48876,
+    "total": 49172
   },
   "toolchain_identity": {
     "sha256_locked": [

@@ -18,7 +18,7 @@
 > | Invariants | **221** across **22** families (+4 from `theorem.md` G34, +3 from G39, 2026-12-15; +3 Π from the D26 owner decisions, 2026-12-19) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
 > | Invariant roles under the theorem | **45** safety lemmas, all derived (33 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **75** refinements (ρ) · **69** policy obligations = 221 (2026-12-19, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
 > | Verified production fns | **165** across the 25 units (2026-12-21) | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **81** protocol + **13** theorem + **71** bridge (2026-12-24) | `verify.sh` `REPLAY_DECLS`, 165 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
+> | Lean theorems replayed | **81** protocol + **13** theorem + **73** bridge (2026-12-24) | `verify.sh` `REPLAY_DECLS`, 167 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
 > | BDD scenario headers | **433** (37 `@deferred-feature`, 62 `@slow`, 95 `@integration`, 4 `@flaky`), re-measured 2026-12-18 | per-scenario tag census, feature-level tags included |
 > | …scenarios the runner executes | **400** | 433 − 1 outline + 6 `Examples` − 37 deferred − 1 `@e2e-deferred` = 400. Tier 2 run 50348177112 (2026-12-18) executed 399, all passing; its tree predates the drain-abort scenario. Tier 2 was green on `main` the same day (push run 50348130651) |
 > | Workspace tests | **2,976** Tier 1 (2,852 + 124 across CI's two invocations) + **33** slow-marked in Tier 2 — re-measured 2026-12-18 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
@@ -130,13 +130,13 @@
 > and excludes `verification/theorem/` by rule, because a lemma hypothesis
 > naming an ID assumes it.
 >
-> - **Claimed:** 158 of 221 invariants appear in a README claims cell,
+> - **Claimed:** 159 of 221 invariants appear in a README claims cell,
 >   which the attribution gate checks.
 >   - 0 families are fully claimed and 20 partly. Phase 23c's trims took
 >     X, WA and CC from full to partial.
 >   - `I-TQ` and `I-DI` have no claim. Both lost their only module when it
 >     was retired.
-> - **Named:** 183 of 221 (2026-12-18) are named by some `.lean` file. This figure
+> - **Named:** 184 of 221 (2026-12-24) are named by some `.lean` file. This figure
 >   counts docstring mentions, including IDs whose claims the bridge review
 >   dropped.
 >
@@ -149,9 +149,9 @@
 >   surviving rows.
 >
 > Per-module verdicts are in `enforcement-parity.md` Phases 23b and 23c.
-> The 63 unclaimed IDs break down as:
+> The 62 unclaimed IDs break down as:
 > - 9 deliberately not mechanized (`verification/README.md`);
-> - 3 G34 invariants (`I-V5` is claimed since 2026-12-23), named only as lemma hypotheses;
+> - 2 G34 invariants (`I-V5` is claimed since 2026-12-23, `I-L16` since 2026-12-24), named only as lemma hypotheses;
 > - `I-K21` (Phase 23e), named only as a lemma hypothesis;
 > - `I-O10`, `I-Auth6` and `I-K22` (2026-12-19), with no Lean model yet;
 > - 47 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,

@@ -101,6 +101,8 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
+#print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L16
+#print axioms Kiseki.Theorem.BridgeLogShardKernel.witness_incorporation
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
 
 -- Phase 23c bridges: the two modules Phase 23b left waiting for (N).

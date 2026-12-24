@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-log/src/shard_kernel.rs` (10/10 bodies):
+  for `crates/kiseki-log/src/shard_kernel.rs` (12/12 bodies):
   1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
      Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
      writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
@@ -24,6 +24,10 @@
      strictly above the tip, saturating only at `u64::MAX`.
   10. `hydrator_admits` (`I-V2`, `I-CP1`): a composition store that holds every delta through
      `applied` applies `seq` next iff `seq = applied + 1`.
+  11. `intent_follows` (`I-L16`): an intent follows another one in a batch iff its perspective
+     sequence is higher, by clock, then counter, then node.
+  12. `intent_enters` (`I-L16`): an intent enters the log iff it is not in it and the settled
+     floor has not ruled it out.
 -/
 module
 prelude
@@ -46,6 +50,8 @@ def idChunkTombstones : String := "rust-path-v1::chunk_tombstones"
 def idSplitAdmits : String := "rust-path-v1::split_admits"
 def idNextDeltaSeq : String := "rust-path-v1::next_delta_sequence"
 def idHydratorAdmits : String := "rust-path-v1::hydrator_admits"
+def idIntentFollows : String := "rust-path-v1::intent_follows"
+def idIntentEnters : String := "rust-path-v1::intent_enters"
 
 def u64Max : Nat := 18446744073709551615
 
@@ -69,6 +75,27 @@ theorem hydrator_admits_nonvacuous :
   dsimp only [SatisfiesIV2Admits]
   exact ⟨⟨fun _ => rfl, fun _ => rfl⟩,
     ⟨fun h => Bool.noConfusion h, fun h => absurd h (by decide)⟩⟩
+
+def SatisfiesIL16Follows (pm pl pn m l n : Nat) (ok : Bool) : Prop :=
+  ok = true ↔ (pm < m ∨ (pm = m ∧ (pl < l ∨ (pl = l ∧ pn < n))))
+
+/-- Non-vacuity: each of the three parts decides, and equal sequences do not follow. -/
+theorem intent_follows_nonvacuous :
+    SatisfiesIL16Follows 1 9 9 2 0 0 true ∧ SatisfiesIL16Follows 1 1 9 1 2 0 true ∧
+    SatisfiesIL16Follows 1 1 1 1 1 2 true ∧ SatisfiesIL16Follows 1 1 1 1 1 1 false ∧
+    SatisfiesIL16Follows 2 0 0 1 9 9 false := by
+  dsimp only [SatisfiesIL16Follows]
+  exact ⟨by decide, by decide, by decide, by decide, by decide⟩
+
+def SatisfiesIL16Enters (below inLog ok : Bool) : Prop :=
+  ok = true ↔ (below = false ∧ inLog = false)
+
+/-- Non-vacuity: a new intent enters, a second copy and a late one do not. -/
+theorem intent_enters_nonvacuous :
+    SatisfiesIL16Enters false false true ∧ SatisfiesIL16Enters false true false ∧
+    SatisfiesIL16Enters true false false := by
+  dsimp only [SatisfiesIL16Enters]
+  exact ⟨by decide, by decide, by decide⟩
 
 def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
   (code = 6 → accepts = false) ∧
@@ -328,6 +355,41 @@ noncomputable def HydratorAdmitsContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool adm, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def IntentFollowsContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idIntentFollows ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sPm, .scalar sPl, .scalar sPn, .scalar sM, .scalar sL, .scalar sN] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesIL16Follows sPm.bits.toNat sPl.bits.toNat sPn.bits.toNat
+            sM.bits.toNat sL.bits.toNat sN.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def IntentEntersContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idIntentEnters ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.bool below, .bool inLog] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesIL16Enters below inLog ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   ShardAcceptsWritesContract p ∧
   ShardIsBusyContract p ∧
@@ -338,7 +400,9 @@ noncomputable def property (p : Program) : Prop :=
   ChunkTombstoneContract p ∧
   SplitAdmitsContract p ∧
   NextDeltaSeqContract p ∧
-  HydratorAdmitsContract p
+  HydratorAdmitsContract p ∧
+  IntentFollowsContract p ∧
+  IntentEntersContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

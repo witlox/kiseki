@@ -23,6 +23,9 @@ pub enum LogResponse {
     /// stopped admitting writes, and was refused before mutating anything.
     /// Carries the effective state's code (`ShardState::as_u8`).
     Refused(u8),
+    /// `I-L16`: the intents of a batch were not in the order of their
+    /// sequences. Nothing was changed.
+    Disordered,
 }
 
 impl LogResponse {
@@ -43,7 +46,9 @@ impl LogResponse {
                 .admit_write(shard_id)
                 .err()
                 .unwrap_or(crate::error::LogError::MaintenanceMode(shard_id))),
-            Self::Ok | Self::DecrementOutcome(_) => Err(crate::error::LogError::Unavailable),
+            Self::Ok | Self::DecrementOutcome(_) | Self::Disordered => {
+                Err(crate::error::LogError::Unavailable)
+            }
         }
     }
 }
@@ -55,6 +60,7 @@ impl std::fmt::Display for LogResponse {
             Self::Ok => write!(f, "Ok"),
             Self::DecrementOutcome(tomb) => write!(f, "DecrementOutcome({tomb})"),
             Self::Refused(code) => write!(f, "Refused({code})"),
+            Self::Disordered => write!(f, "Disordered"),
         }
     }
 }

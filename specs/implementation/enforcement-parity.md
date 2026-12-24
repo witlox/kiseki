@@ -18078,3 +18078,35 @@ its two writers, then changed to the time of day. Other tests in that file still
 nor aborted is kept until then. Not tested: two requests on one upload through the whole gateway (the store's step is), and
 a row that is applied while its name is bound. The client's list of parts and
 ETags is still ignored.
+
+#### `I-L16`, slice C: the order of a batch, and the proof (2026-12-24)
+
+**Built** (ADR-047 R3-7). Verdict: **UNBUILT → WIRED.**
+- The state machine refuses a batch whose intents are not in the order of their perspective sequences, whole and on every
+  replica (`LogResponse::Disordered`). Before, only the leader's sort stood for it.
+- Whether an intent enters the log, and whether one may follow another, are now two functions of the proven kernel:
+  `intent_enters` and `intent_follows` (`shard_kernel.rs`, unit 6, bodies 10 and 11). `Settled::enter` leaves the decision
+  to the first.
+- `bridge_I_L16` derives the lemma's first two lines from both. The third, that a retired shard has no intents, is a premise.
+
+**Not ENFORCED, because:**
+- a synchronous append that the server sends twice (an NFS flush whose answer was lost) has no sequence, and can enter twice;
+- `theorem.md` D2b names the client's key as a write's identity, and the code has the perspective sequence (N8, analyst);
+- a split does not seal the shard first (slice D, with `I-L17`);
+- a split that is tried again copies twice what the first try had copied (found by the review, by reading; older than
+  this slice). `SplitShard` tries for 15 s with the same new shard, and `redistribute_upper_half` starts at sequence 1
+  each time. Only namespace creations can be there today. Goes into slice D;
+- there is no `@lemma:I-L16` scenario.
+
+**Architect default:** a refused batch is tried again on every tick, so a leader with such a defect stops its shard, and says
+so in the log. The other way, to sort on apply, would hide the defect.
+
+**Tests:** `a_batch_out_of_order_changes_nothing` (red first), `intents_follow_as_their_sequences_are_ordered` (all 729
+pairs of 27 sequences), `an_intent_enters_once_and_not_below_the_floor`. **Mutants:** `I-L16`, `I-L16-order-not-checked`,
+`I-L16-order-without-the-node`, all killed; three older ones renewed.
+
+**Review (adversary):** the Rust is sound: no path sends an unordered batch, and replicas cannot differ. It found that the
+bridge took "in the log" for "in the set", which is false once the floor has passed a write, so the floor half of the
+kernel was not used. The premise now says "below the floor or in the set". It also found old figures in three records.
+Owed: a model of the floor and the set in Lean, so that this premise is proven too; a test that the committer keeps its
+intents after `Disordered` (read, not tested); an issue for the NFS flush that is sent twice.

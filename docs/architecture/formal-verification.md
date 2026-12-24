@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **25 Anneal units** prove per-function contracts of **168 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 38 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**12 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **71 replayed bridge theorems** connect all ten protocol modules, and nine Anneal units, to those lemmas. **158 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **25 Anneal units** prove per-function contracts of **170 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 38 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**13 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **73 replayed bridge theorems** connect all ten protocol modules, and nine Anneal units, to those lemmas. **159 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -19,7 +19,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
   - All ten modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Most bridges are conditional on hypotheses they state.
   - A module claims only the invariants its theorems support.
   - A bridge that contradicts the spec produces a spec finding (`specs/theorem-gaps.md`), never a weaker proof.
-- **"158 of 221"** counts invariants whose ID a gated README row claims. 183 of 221 (2026-12-18) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
+- **"159 of 221"** counts invariants whose ID a gated README row claims. 184 of 221 (2026-12-24) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
 
 Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced** is recorded in `specs/escalations/` and `specs/architecture/enforcement-map.md`, not here.
 
@@ -36,7 +36,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
                     │   (verification/protocols/*.lean)      │  recovery; bridged to the lemmas
                     ├────────────────────────────────────────┤
                     │   Lean 4 + Anneal In-Place MIR Proofs  │  Exhaustive total correctness &
-                    │   (25 units, 168 live Rust functions)  │  memory frame laws over 2^64+ inputs
+                    │   (25 units, 170 live Rust functions)  │  memory frame laws over 2^64+ inputs
                     ├────────────────────────────────────────┤
                     │   BDD & Multi-Node Integration         │  End-to-end Raft, gRPC, S3, NFS &
                     │   (kiseki-acceptance, Docker Compose)  │  FUSE cluster workflows (ADR-037)
@@ -48,7 +48,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
 
 Kiseki's formal verification suite operates at three layers:
 
-1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 25 Anneal units verifying **168 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
+1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 25 Anneal units verifying **170 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
    - **Total termination (`¬ Diverges`)**: Every verified function terminates in a finite number of MIR steps.
    - **Absence of panics and UB (`WellFormed`)**: no division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input. **The trap-checked build is not the proven MIR.** Every receipt records `"overflow_checks": false` and `"panic": "unwind"`. Every workspace profile builds with `overflow-checks = true`, and release also uses `panic = "abort"` (`Cargo.toml`). So no shipped build is the MIR that was proven. What still carries over: where a contract pins an operation's result exactly (for example `endOff = off + len` in `SatisfiesEndSaturating`), a wrapped result would falsify the post, so that operation cannot wrap, and the checked build cannot trap there. Operations whose results no contract pins rest on the hand audit of 2026-12-11, which covered the 21 kernels of that date. Functions appended since were not part of it. See D37 in `specs/implementation/enforcement-parity.md`.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
@@ -94,7 +94,7 @@ Each Anneal unit executes six fail-closed phases inside a `bubblewrap` (`linux_b
 5. **Proof elaboration**: Elaborates `Proof.lean` against `Expected.claim`, discharging `Trusted.MirSemantics.CrateTheorem` (Profile v1 `lean-miri`) or `Trusted.MirSemantics.UnitTheoremV2` (Profile v2 `CallerMemory`).
 6. **Standalone kernel replay & receipt emission**: Replays all compiled `.olean` declarations from scratch in an independent kernel checker (`leanexport` + `nanoda_bin`), verifying **`0 sorry`**, **`[propext]`**-only axioms, and **`taint_reasons: []`**, then emits a cryptographic Receipt v3 JSON artifact under `verification/receipts/`.
 
-In parallel, `./verification/verify.sh` compiles the 10 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 152 theorems listed in `REPLAY_DECLS` (81 protocol, 11 theorem, 60 bridge) (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 36 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 71 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`. The seven `Bridge*Kernel.lean` modules restate Anneal unit predicates, because no one Lean environment can import two units' `Spec` modules. `verify.sh` therefore compiles each unit's `Spec.lean` on its own and has Lean prove every restatement equal to the unit's definition by `rfl`, one environment per (unit, bridge) pair. That makes the link from an Anneal unit to a kernel bridge a Lean check, not a text comparison.
+In parallel, `./verification/verify.sh` compiles the 10 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 167 theorems listed in `REPLAY_DECLS` (81 protocol, 13 theorem, 73 bridge) (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 36 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 86 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`. The nine `Bridge*Kernel.lean` modules restate Anneal unit predicates, because no one Lean environment can import two units' `Spec` modules. `verify.sh` therefore compiles each unit's `Spec.lean` on its own and has Lean prove every restatement equal to the unit's definition by `rfl`, one environment per (unit, bridge) pair. That makes the link from an Anneal unit to a kernel bridge a Lean check, not a text comparison.
 
 ---
 
@@ -154,19 +154,19 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 
 ---
 
-## Coverage: 158 of 221 invariants claimed
+## Coverage: 159 of 221 invariants claimed
 
 `python3 verification/invariant-attribution.py --coverage` computes two figures:
 
-- **158 of 221 invariants are claimed** by a README row, and the attribution gate checks every such claim.
-- **183 of 221 are named** (2026-12-18) by some `.lean` file outside `verification/theorem/`.
+- **159 of 221 invariants are claimed** by a README row, and the attribution gate checks every such claim.
+- **184 of 221 are named** (2026-12-24) by some `.lean` file outside `verification/theorem/`.
 
 Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assumes the invariant rather than proving it.
 
-**The 63 unclaimed invariants:**
+**The 62 unclaimed invariants:**
 
 - 9 are deliberately not mechanized. `verification/README.md` gives the reason for each.
-- 3 are named only as lemma hypotheses (theorem gap G34; the fourth, `I-V5`, is claimed since 2026-12-23).
+- 2 are named only as lemma hypotheses (theorem gap G34; the others, `I-V5` and `I-L16`, are claimed since 2026-12-23 and 2026-12-24).
 - 1 was added in Phase 23e (G39a): `I-K21`, named only as a lemma hypothesis.
 - 3 were added on 2026-12-19 with no Lean model yet: `I-O10`, `I-Auth6` and `I-K22`.
 - 47 are supported by no module or unit theorem. Four of them, `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, were dropped in Phase 24 step 2, when checking each Anneal unit's claims against the Lean lemmas showed the kernel does not support them. No invariant of the `I-TQ` or `I-DI` families is claimed.
@@ -190,7 +190,7 @@ and I-CC6/I-CC12 (no production caller of the wipe triggers).
 | 3 | `inplace_format_versioning` | Profile v2 | `crates/kiseki-common/src/versioning.rs` | `I-CP3`, [ADR-004](../decisions/adr/004-schema-versioning-and-upgrade.md) | `Compatible` iff `r = w`; `ForwardCompatible` iff `w < r`; fail-closed `Incompatible` iff `r < w` with unswapped `{ reader, writer }` fields. |
 | 4 | `inplace_time_and_skew_kernel` | Profile v1 | `crates/kiseki-common/src/time_kernel.rs` | `I-T5`, `I-T6`, `I-T7` | Joint 3-fn HLC lexicographic monotonicity & `(u64::MAX, u32::MAX)` exhaustion; symmetric overflow-free `|local - remote|` skew distance; 3-band classification & write refusal above `hard_limit_ms`. |
 | 5 | `inplace_block_extent_kernel` | Profile v1 | `crates/kiseki-block/src/extent_kernel.rs` | `I-C7`, [ADR-029](../decisions/adr/029-raw-block-device-allocator.md) | Overflow-immune `Extent` bounds, saturating exclusive end, exact `off_a + len_a = off_b` adjacency, bidirectional merge guard, and interval-union start offset. |
-| 6 | `inplace_log_shard_kernel` | Profile v1 | `crates/kiseki-log/src/shard_kernel.rs` | `I-O6`, `F-O6`, `I-L4`, `I-A4`, [ADR-033](../decisions/adr/033-initial-shard-topology.md), [ADR-034](../decisions/adr/034-shard-merge.md) | 7-state `ShardState` write gate (`Maintenance`, `Election`, `QuorumLost`, `Retiring` read-only) & split/merge busy mutex; multi-view + audit GC watermark floor & stalled consumer detection; split admitted only on a `Healthy` shard. |
+| 6 | `inplace_log_shard_kernel` | Profile v1 | `crates/kiseki-log/src/shard_kernel.rs` | `I-O6`, `F-O6`, `I-L4`, `I-L16`, `I-A4`, [ADR-033](../decisions/adr/033-initial-shard-topology.md), [ADR-034](../decisions/adr/034-shard-merge.md) | 7-state `ShardState` write gate (`Maintenance`, `Election`, `QuorumLost`, `Retiring` read-only) & split/merge busy mutex; multi-view + audit GC watermark floor & stalled consumer detection; split admitted only on a `Healthy` shard; an intent enters the log once, and a batch in the order of its sequences. |
 | 7 | `inplace_node_drain_kernel` | Profile v1 | `crates/kiseki-control/src/node_drain_kernel.rs` | `I-N1`..`I-N7`, `I-SF3`, `I-SF4`, [ADR-035](../decisions/adr/035-node-lifecycle-drain.md) | 5-state node lifecycle transition matrix (`Evicted` terminal absorbency), RF-floor drain gate, voter/leader eligibility, caught-up learner promotion gate, and `max(1, N/10)` migration cap. **Not enforced:** `can_promote_caught_up_learner` has no production caller; drain promotes learners with no catch-up wait (I-SF3, escalation 2026-12-11 B4). |
 | 8 | `inplace_client_ffi_kernel` | Profile v2 (FFI) | `crates/kiseki-client/src/ffi_kernel.rs` | [ADR-043](../decisions/adr/043-system-library-ffi.md) FFI boundary contract (no invariant ID) | `unsafe extern "C"` non-null pointer validation, `(ptr, len)` slice validation (`NULL` rejected iff `len > 0`), and `u64` out-pointer read-after-write exactness + universal disjointness frame law wired across all 8 C-ABI exports. |
 | 9 | `inplace_block_alloc_kernel` | Profile v1 | `crates/kiseki-block/src/block_alloc_kernel.rs` | `I-C7`, `I-C8`, [ADR-029](../decisions/adr/029-raw-block-device-allocator.md) | Power-of-two block size (`b & (b - 1) == 0`), extent alignment, overflow-free free-range containment, allocation split conservation, and dual-superblock validation. |
@@ -284,7 +284,7 @@ cargo anneal setup
 # Full gate: zero-duplication check + 25 Anneal MIR units + Receipt v3 taint audit + 10 Lean 4 protocol modules + the theorem and its bridges
 make verify-lean
 
-# Protocol-only gate: compile the 10 protocol modules + aggregator and the 36 theorem modules, axiom audit, nanoda_bin replay of the 152 theorems
+# Protocol-only gate: compile the 10 protocol modules + aggregator and the 38 theorem modules, axiom audit, nanoda_bin replay of the 167 theorems
 ./verification/verify.sh --protocols-only
 
 # Single Anneal MIR unit
