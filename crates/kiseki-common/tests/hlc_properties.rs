@@ -124,7 +124,7 @@ proptest! {
     }
 
     /// Two clocks from different nodes with identical (phys, logical)
-    /// compare by node_id and never cause a tie in the total order.
+    /// compare by `node_id` and never cause a tie in the total order.
     #[test]
     fn node_id_breaks_ties(
         phys in any::<u64>(),

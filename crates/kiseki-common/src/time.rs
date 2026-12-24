@@ -174,6 +174,23 @@ pub enum ClockQuality {
     Unsync,
 }
 
+/// The triple attached to every delta and every event.
+///
+/// `hlc` provides ordering and causality, `wall` provides duration-based
+/// policy values, `quality` qualifies how much trust the receiver may
+/// place in the `wall` component.
+///
+/// Spec: `ubiquitous-language.md#DeltaTimestamp`, I-T5, I-T6, I-T7.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeltaTimestamp {
+    /// Ordering clock (authoritative for causality).
+    pub hlc: HybridLogicalClock,
+    /// Wall clock (authoritative for durations only).
+    pub wall: WallTime,
+    /// Clock quality reported by the node that produced this timestamp.
+    pub quality: ClockQuality,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,21 +220,4 @@ mod tests {
         assert_eq!(hlc2.physical_ms, 1000);
         assert_eq!(hlc2.logical, 1);
     }
-}
-
-/// The triple attached to every delta and every event.
-///
-/// `hlc` provides ordering and causality, `wall` provides duration-based
-/// policy values, `quality` qualifies how much trust the receiver may
-/// place in the `wall` component.
-///
-/// Spec: `ubiquitous-language.md#DeltaTimestamp`, I-T5, I-T6, I-T7.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DeltaTimestamp {
-    /// Ordering clock (authoritative for causality).
-    pub hlc: HybridLogicalClock,
-    /// Wall clock (authoritative for durations only).
-    pub wall: WallTime,
-    /// Clock quality reported by the node that produced this timestamp.
-    pub quality: ClockQuality,
 }
