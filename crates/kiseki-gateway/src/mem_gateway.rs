@@ -1655,7 +1655,7 @@ impl InMemoryGateway {
                 Some(seq),
             );
             let async_comp_payload =
-                self.own_file_if_sharded(emit_params.1, emit_params.2, name, async_comp_payload)?;
+                self.describe_object(emit_params.1, emit_params.2, name, None, async_comp_payload)?;
             let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
                 shard_id,
                 emit_params.1,
@@ -2960,18 +2960,26 @@ impl InMemoryGateway {
         ))
     }
 
-    /// The payload of a Create that takes a name from whatever has it. Shards
-    /// have no common order, so with several of them nodes would disagree about
-    /// whose file it goes on with: it starts one of its own.
-    fn own_file_if_sharded(
+    /// Add to the payload of an object's Create what is not in it yet. A name it
+    /// takes from whatever has it: shards have no common order, so with several
+    /// of them nodes would disagree about whose file it goes on with, and it
+    /// starts one of its own.
+    fn describe_object(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: Option<&str>,
+        content_type: Option<&str>,
         mut payload: Vec<u8>,
     ) -> Result<Vec<u8>, GatewayError> {
-        if name.is_some() && self.shards_of(tenant_id, namespace_id) > 1 {
-            kiseki_composition::starts_file(&mut payload).map_err(|e| name_error(&e))?;
+        let starts_file = name.is_some() && self.shards_of(tenant_id, namespace_id) > 1;
+        if starts_file || content_type.is_some() {
+            let node = NodeCreate {
+                starts_file,
+                content_type: content_type.map(str::to_owned),
+                ..NodeCreate::default()
+            };
+            kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;
         }
         Ok(payload)
     }
@@ -3687,26 +3695,6 @@ impl GatewayOps for InMemoryGateway {
             eof,
             content_type,
         })
-    }
-
-    #[tracing::instrument(skip(self, content_type), fields(composition_id = %composition_id.0))]
-    async fn set_object_content_type(
-        &self,
-        composition_id: kiseki_common::ids::CompositionId,
-        content_type: Option<String>,
-    ) -> Result<(), GatewayError> {
-        let comps = self.compositions.as_ref();
-        let owner = comps
-            .get_written(composition_id)
-            .map_err(|e| GatewayError::Upstream(e.to_string()))?
-            .tenant_id;
-        let key = self.tenant_name_key(owner).await?;
-        comps
-            .set_content_type(composition_id, content_type.as_deref(), key.as_ref())
-            .map_err(|e| {
-                tracing::warn!(error = %e, "gateway set_object_content_type: failed");
-                name_error(&e)
-            })
     }
 
     // tracing::instrument removed from hot path (B3). Same rationale
@@ -5005,6 +4993,14 @@ impl InMemoryGateway {
             upload: None,
         };
 
+        // With a log it is in the object's Create.
+        if let (None, Some(content_type)) = (&log, req.content_type.as_deref()) {
+            let key = self.tenant_name_key(emit_params.1).await?;
+            self.compositions
+                .set_content_type(comp_id, content_type, key.as_ref())
+                .map_err(|e| name_error(&e))?;
+        }
+
         // Emit delta to log (async, slow — Raft consensus).
         if let Some(ref log) = log {
             let hashed_key = kiseki_composition::composition_hash_key(emit_params.2, comp_id);
@@ -5095,7 +5091,13 @@ impl InMemoryGateway {
                     None,
                 );
                 let name = req.name.as_deref();
-                self.own_file_if_sharded(req.tenant_id, req.namespace_id, name, payload)?
+                self.describe_object(
+                    req.tenant_id,
+                    req.namespace_id,
+                    name,
+                    req.content_type.as_deref(),
+                    payload,
+                )?
             };
             tracing::debug!(
                 comp_id = %comp_id.0,
@@ -5141,10 +5143,11 @@ impl InMemoryGateway {
                         Some(seq),
                     )
                 });
-                let async_comp_payload = self.own_file_if_sharded(
+                let async_comp_payload = self.describe_object(
                     req.tenant_id,
                     req.namespace_id,
                     req.name.as_deref(),
+                    req.content_type.as_deref(),
                     async_comp_payload,
                 )?;
                 // ADR-047 hot-path timer (gw.build_append) — covers
@@ -5902,6 +5905,7 @@ mod chunking_tests {
             tier: None,
             surface: crate::ops::WriteSurface::Nfs,
             continues,
+            content_type: None,
         };
         let refused = gw.write(write(Some(id))).await;
         assert!(matches!(
@@ -5980,6 +5984,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .expect("write must succeed");
@@ -6030,6 +6035,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6072,6 +6078,7 @@ mod chunking_tests {
             tier: None,
             surface: WriteSurface::S3,
             continues: None,
+            content_type: None,
         }
     }
 
@@ -6161,6 +6168,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6213,6 +6221,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6258,6 +6267,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6309,6 +6319,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6349,6 +6360,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6388,6 +6400,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6427,6 +6440,7 @@ mod chunking_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .unwrap();
@@ -6614,6 +6628,7 @@ mod inline_ack_path_tests {
             tier: None,
             surface: WriteSurface::S3,
             continues: None,
+            content_type: None,
         }
     }
 
@@ -6779,6 +6794,7 @@ mod phase_duration_tests {
                 tier: None,
                 surface: WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .expect("write must succeed");

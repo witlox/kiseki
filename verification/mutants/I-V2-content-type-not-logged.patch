@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2976,7 +2976,7 @@
+         if starts_file || content_type.is_some() {
+             let node = NodeCreate {
+                 starts_file,
+-                content_type: content_type.map(str::to_owned),
++                content_type: None, // MUTANT
+                 ..NodeCreate::default()
+             };
+             kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;

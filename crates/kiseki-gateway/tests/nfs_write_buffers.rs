@@ -1317,6 +1317,8 @@ mod directories {
             let w = make("w").await.1.unwrap();
             there.ctx().posix_read_floor().await.unwrap();
             let before = there.ctx().getattr(&w).await.unwrap();
+            // Times are in milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             here.store(&w, 0, b"data").await;
             there.ctx().posix_read_floor().await.unwrap();
             let now = there.ctx().getattr(&w).await.unwrap();

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1381,7 +1381,7 @@
+         version: 1,
+         size,
+         has_inline_data,
+-        content_type,
++        content_type: content_type.filter(|_| false), // MUTANT
+         // Per-chunk plaintext lens ride along in the create-delta
+         // payload when the producer carried them (currently only
+         // S3 multipart `complete_multipart`, where parts have

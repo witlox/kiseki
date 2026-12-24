@@ -481,6 +481,7 @@ fn put(namespace_id: NamespaceId, tenant_id: OrgId, name: Option<&str>) -> Write
         tier: None,
         surface: WriteSurface::S3,
         continues: None,
+        content_type: None,
     }
 }
 

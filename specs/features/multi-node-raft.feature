@@ -605,6 +605,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When that follower is killed and restarted
     Then every node's first NFSv4 answer has all three
 
+  # I-V2 falsifier, the attributes: a Content-Type that is not in the log is on
+  # the node that took the PUT only, and is gone after a restart.
+  @integration @multi-node @cross-node @lemma:I-V2
+  Scenario: An S3 object has its Content-Type on every node and keeps it over a restart (I-V2)
+    Given a 3-node kiseki cluster
+    When a client S3 PUTs an object with a Content-Type to a follower
+    Then every node answers a GET of it with that Content-Type
+    When that follower is killed and restarted
+    Then every node answers a GET of it with that Content-Type
+
   # I-V2 falsifier, file identity: which file an object is a version of is in
   # the log. A handle that is the object's, or that only the node which gave it
   # out knows, is stale after the first write through another node, or after a

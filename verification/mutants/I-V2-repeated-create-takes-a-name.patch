@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1285,7 +1285,7 @@
-     } = row;
-     let there = staging.view(store, comp_id).is_some();
+@@ -1330,7 +1330,7 @@
+         Err(e) => return lookup_failed(&e),
+     };
      let at = delta.header.sequence;
 -    if there && condition != NameCondition::Any {
 +    if false && there { // MUTANT

@@ -85,6 +85,7 @@ async fn build_warm_gateway() -> (Arc<InMemoryGateway>, CompositionId) {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("warm-put");

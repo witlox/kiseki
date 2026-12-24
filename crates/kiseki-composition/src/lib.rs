@@ -31,13 +31,12 @@ pub mod sealing;
 
 pub use composition::{
     composition_hash_key, decode_composition_create_payload, decode_composition_delete_payload,
-    decode_composition_update_payload, decode_namespace_create_payload,
+    decode_composition_update_payload, decode_namespace_create_payload, describe_object,
     encode_composition_create_payload, encode_composition_delete_payload,
     encode_composition_update_payload, encode_flush_payload, encode_named_change,
-    encode_namespace_create_payload, encode_node_create_payload, starts_file, Composition,
-    CompositionOps, DeleteResult, COMPOSITION_CREATE_PAYLOAD_PREFIX_LEN,
-    COMPOSITION_DELETE_PAYLOAD_LEN, COMPOSITION_UPDATE_PAYLOAD_LEN, INLINE_DATA_THRESHOLD,
-    NAMESPACE_CREATE_PAYLOAD_LEN,
+    encode_namespace_create_payload, encode_node_create_payload, Composition, CompositionOps,
+    DeleteResult, COMPOSITION_CREATE_PAYLOAD_PREFIX_LEN, COMPOSITION_DELETE_PAYLOAD_LEN,
+    COMPOSITION_UPDATE_PAYLOAD_LEN, INLINE_DATA_THRESHOLD, NAMESPACE_CREATE_PAYLOAD_LEN,
 };
 pub use error::CompositionError;
 pub use hydrator::CompositionHydrator;

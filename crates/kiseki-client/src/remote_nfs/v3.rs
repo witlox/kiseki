@@ -372,6 +372,7 @@ impl GatewayOps for Nfs3Client {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
                 continues: None,
+                content_type: None,
             })
             .await?;
         Ok(resp.composition_id)
@@ -386,14 +387,6 @@ impl GatewayOps for Nfs3Client {
     }
 
     // -- No-ops for NFSv3 --
-
-    async fn set_object_content_type(
-        &self,
-        _composition_id: CompositionId,
-        _content_type: Option<String>,
-    ) -> Result<(), GatewayError> {
-        Ok(()) // NFSv3 has no per-object Content-Type metadata.
-    }
 
     async fn ensure_namespace(
         &self,
@@ -453,12 +446,12 @@ mod tests {
     //!
     //! These cover only the paths that never touch the network — the
     //! in-memory multipart buffer state machine and the explicit
-    //! no-op `GatewayOps` stubs (`list`, `set_object_content_type`,
+    //! no-op `GatewayOps` stubs (`list`,
     //! `ensure_namespace`). The wire-level paths (`read`, `write`,
     //! `delete`) need a running gateway and are exercised by the
     //! e2e Python suite + BDD acceptance crate.
     use super::*;
-    use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+    use kiseki_common::ids::{NamespaceId, OrgId};
     use std::net::SocketAddr;
     use std::str::FromStr;
 
@@ -483,23 +476,6 @@ mod tests {
             "NFSv3 list is intentionally empty; got {} entries",
             got.len()
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn set_object_content_type_is_a_noop_returning_ok() {
-        // NFSv3 has no per-file Content-Type metadata. Callers that
-        // unconditionally set one (S3 PUT translation) must not error
-        // out — the contract is silent acceptance.
-        let c = client();
-        c.set_object_content_type(
-            CompositionId(uuid::Uuid::from_u128(7)),
-            Some("application/octet-stream".into()),
-        )
-        .await
-        .expect("set_object_content_type must succeed");
-        c.set_object_content_type(CompositionId(uuid::Uuid::from_u128(8)), None)
-            .await
-            .expect("set_object_content_type(None) must succeed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

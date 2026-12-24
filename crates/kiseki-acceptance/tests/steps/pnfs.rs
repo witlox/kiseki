@@ -192,6 +192,7 @@ async fn given_composition_with_size(world: &mut KisekiWorld, name: String, kib:
         tier: None,
         surface: kiseki_gateway::ops::WriteSurface::Nfs,
         continues: None,
+        content_type: None,
     };
     let resp = kiseki_gateway::ops::GatewayOps::write(&*world.legacy.gateway, req)
         .await

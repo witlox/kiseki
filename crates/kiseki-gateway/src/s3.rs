@@ -172,14 +172,9 @@ impl<G: GatewayOps> S3Gateway<G> {
                 // semantics, bounded-stale per ADR-014).
                 surface: crate::ops::WriteSurface::S3,
                 continues: None,
+                content_type: req.content_type,
             })
             .await?;
-
-        if req.content_type.is_some() {
-            self.inner
-                .set_object_content_type(write_resp.composition_id, req.content_type)
-                .await?;
-        }
 
         Ok(PutObjectResponse {
             etag: write_resp.composition_id.0.to_string(),

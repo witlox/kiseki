@@ -461,6 +461,7 @@ async fn given_nfs_write_cross(w: &mut KisekiWorld, payload: String) {
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::Nfs,
             continues: None,
+            content_type: None,
         })
         .await
     {
@@ -571,6 +572,7 @@ async fn nfs3_write_helper(w: &mut KisekiWorld, data: Vec<u8>) {
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::Nfs,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("NFSv3 write failed");

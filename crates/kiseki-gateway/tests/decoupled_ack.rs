@@ -351,6 +351,7 @@ fn write_req(surface: WriteSurface, data: Vec<u8>) -> WriteRequest {
         tier: None,
         surface,
         continues: None,
+        content_type: None,
     }
 }
 
@@ -361,6 +362,41 @@ fn surface_async_eligibility() {
     assert!(WriteSurface::Native.is_async_ack_eligible());
     assert!(!WriteSurface::Nfs.is_async_ack_eligible());
     assert!(!WriteSurface::Fuse.is_async_ack_eligible());
+}
+
+/// @lemma I-V2. The Content-Type of an S3 object is in its Create: a node that
+/// did not take the PUT answers with it, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_content_type_is_on_every_node() {
+    use kiseki_gateway::s3::{GetObjectRequest, PutObjectRequest, S3Gateway};
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let spy = || Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>;
+    let (here, there) = (Arc::new(setup(spy())), Arc::new(setup(spy())));
+    for key in [Some("page"), None] {
+        let s3 = S3Gateway::new(Arc::clone(&here));
+        let put = s3.put_object(PutObjectRequest {
+            tenant_id: test_tenant(),
+            namespace_id: test_namespace(),
+            body: Vec::new(),
+            content_type: Some("text/html".into()),
+            key: key.map(str::to_owned),
+            conditional: None,
+            workflow_ref: None,
+        });
+        let id = put.await.unwrap().etag.parse().unwrap();
+        let id = kiseki_common::ids::CompositionId(id);
+        for gw in [&here, &there] {
+            incorporated(&log, gw, id).await;
+            let s3 = S3Gateway::new(Arc::clone(gw));
+            let get = s3.get_object(GetObjectRequest {
+                tenant_id: test_tenant(),
+                namespace_id: test_namespace(),
+                composition_id: id,
+            });
+            let content_type = get.await.unwrap().content_type;
+            assert_eq!(content_type.as_deref(), Some("text/html"));
+        }
+    }
 }
 
 /// S3 with quorum Ok: the gateway fast-acks via `put_intent_and_fan` (no

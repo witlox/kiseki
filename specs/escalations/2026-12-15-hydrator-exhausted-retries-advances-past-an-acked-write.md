@@ -144,4 +144,5 @@ Two questions this raised, for the analyst:
 - `Undecryptable` also advances. A node holding wrong key material for an
   epoch would then skip a live acked delta, which is the advance-without-apply
   that `advance_without_apply_breaks_refinement` forbids. This is inferred,
-  not run.
+  not run. **Closed 2026-12-24:** it stalls and alarms (I-CP6 as amended;
+  test `an_entry_this_node_cannot_decrypt_stalls_the_hydrator`).

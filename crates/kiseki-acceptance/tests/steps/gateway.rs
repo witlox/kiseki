@@ -279,6 +279,7 @@ async fn given_s3_getobject(w: &mut KisekiWorld, _key: String) {
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("S3 write");
@@ -388,6 +389,7 @@ async fn then_gw_write_pipeline(w: &mut KisekiWorld) {
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("S3 write");

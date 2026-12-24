@@ -17540,3 +17540,37 @@ long ago; both are corrected. The gate should at least compare the line with the
 delta of a poll only, so one inside the window would pass. The bridge exists for the protocol model (`hydrator_views_I_V2`). What may keep the lemma WIRED is
 the entry that the hydrator skips for good (undecryptable, on the owed list): the view is then not the fold of the log.
 
+
+### I-V2, the kernel step (started 2026-12-24)
+
+**Selected** by the owner's rule: WIRED → ENFORCED. Lemma `I_V2` (`verification/theorem/TheoremLemmas.lean`): a view holds the fold of its log up to its
+watermark, and a read is answered from such a view. Unit: `inplace_log_shard_kernel`, a tenth function. Bridge: a new `bridge_I_V2`, by induction over
+kernel-admitted steps. Read before it: where a node's store can differ from the fold of the log. Three places:
+
+1. *Content-Type is in no log.* `S3Gateway::put_object` sets it after the write's answer, in the row of the node that took the PUT
+   (`set_object_content_type`). Every other node answers without it, and so does this one if it stops before the row is stored. **Architect default:** it is part
+   of the write (`WriteRequest::content_type`), travels sealed in the Create (`NodeCreate`), and the hydrator stores it. `set_content_type`, the trait method and
+   the overlay's merge at the drain go; with them the owed race of a Content-Type with a delete (review of #535, finding 5).
+2. *An entry that this node cannot decrypt is skipped for good.* **Default, as recorded under #368:** it stalls the shard's hydrator and alarms, like a missing
+   key. Only a shredded tenant's entries are passed, and bytes that are not a sealed payload or do not decode, which every node judges the same. An entry
+   that no node can open stops its shard until the tenant is shredded; reads that must be current are refused meanwhile. I-CP6 (Proposed) says so from now on.
+3. *A gap inside a poll's window is not seen.* Only the first entry of a window is compared with the watermark. **Default:** every entry is asked of the kernel;
+   at one that does not follow, the batch ends before it, and the next poll meets it first, where the halt of I-CP5 decides.
+
+**Adversary review (2026-12-24, of `c7756eaf`, by reading only): I-V2 stays WIRED.** The kernel, its caller and the bridge stand; two premises of the
+bridge, `hview` and `hread`, are false in the code. What I checked again in the code is marked (checked).
+
+| # | Finding | Done or default |
+|---|---|---|
+| F1 | High, older (checked). A Create goes to the shard of the *object's id*, so one name's entries lie in several shards, which have no common order. `unbind` drops the name's perspective, so an older Create from another shard, applied after a newer one and its Delete, brings the name back on that node for good. Writes without a perspective go by arrival | Next step. **Architect default:** the routing key of an object with a name is its name's token (ADR-040 §D1.1), and of one without a name `composition_hash_key`. ADR-033 §4 says "hash the composition key"; `theorem.md` D6 makes σ a disjoint union over keys. D12 (d) already declares that equality of names shows. A rename whose names lie in different shards is `XDEV` (I-L8), and files keep their identity in a sharded namespace |
+| F2 | High where a pool migrates to slabs, older (checked). The compactor logs every migration in shard 1. Applied there before the object's Create it is passed for good, on that node only; it can also put a deleted row back, and it books the row to shard 1 | Next step: into the object's own shard |
+| F3 | Medium, older. S3 and native look a name up and read the row in two steps. A flush in between replaces the object, and the reader answers 404 for a file that exists at every position; a listing leaves it out | Next step: look up again, as `find_file` does |
+| F4 | Medium, older (checked). A store read that failed counted as "no such object", for a migration or an Update a skip on that node only; a position that could not be read counted as 0 | Fixed here: both are tried again (`a_store_that_cannot_be_read_decides_nothing`) |
+| F5 | Medium, new. The bridge covers an object's id, not what a name leads to; its witness had no view and no read | Docstring says so; `witness_I_V2` is an execution with a view that moves and a read it answers |
+| F6 | Medium, new. A node of an older build passes a Create that has the new field, for good | Settled earlier: ADR-047 F-4, no mixed-version log before production. Owed with ADR-004's versioning before the first installation |
+| F7 | Availability, new. One entry that no node can open stops its shard for every tenant in it | Accepted by default 2 above. Owed: an audited operator action that passes one entry *through the log*, so every node passes it |
+| F8 | Low, older. `base_installed` clears the read cache without the id locks; a concurrent read can put a replaced row back | Owed |
+| F9 | Low, older. A shredded tenant's entries are passed from different points on | Stated in the bridge; I-K5 |
+
+Also owed: S3 `CreateMultipartUpload`'s Content-Type is dropped, and HEAD does not return a Content-Type; `bind_object_name` writes the store directly
+and has no production caller; `note_outcomes` runs before the commit.

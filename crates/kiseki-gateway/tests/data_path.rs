@@ -60,6 +60,7 @@ async fn write_then_read_roundtrip() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .unwrap();
@@ -103,6 +104,7 @@ async fn read_with_offset_and_length() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .unwrap();
@@ -143,6 +145,7 @@ async fn read_past_eof_returns_empty() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .unwrap();
@@ -182,6 +185,7 @@ async fn tenant_mismatch_rejected() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .unwrap();
@@ -258,6 +262,7 @@ async fn bucket_isolation_list_returns_only_own_objects() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .unwrap();
@@ -277,6 +282,7 @@ async fn bucket_isolation_list_returns_only_own_objects() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .unwrap();

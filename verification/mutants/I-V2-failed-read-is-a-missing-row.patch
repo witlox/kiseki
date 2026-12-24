@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1572,10 +1572,7 @@
+     };
+     // Apply against the staged-or-durable view; the same composition
+     // can appear in an earlier Create + this Migrate in one batch.
+-    let row = match staging.view(store, decoded.composition_id) {
+-        Ok(row) => row,
+-        Err(e) => return lookup_failed(&e),
+-    };
++    let row = staging.view(store, decoded.composition_id).ok().flatten(); // MUTANT
+     let Some(mut comp) = row else {
+         return DeltaOutcome::PermanentSkip {
+             reason: "migrate_chunk_locations_unknown_composition",

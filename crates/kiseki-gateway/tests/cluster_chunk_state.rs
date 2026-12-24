@@ -338,6 +338,7 @@ async fn fresh_chunk_write_emits_chunk_and_delta_proposal() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .expect("write");
@@ -395,6 +396,7 @@ async fn a_duplicate_write_names_its_chunk_in_the_log() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .expect("write 1");
@@ -414,6 +416,7 @@ async fn a_duplicate_write_names_its_chunk_in_the_log() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .expect("write 2");
@@ -462,6 +465,7 @@ async fn fresh_chunk_write_carries_configured_placement() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .expect("write");
@@ -503,6 +507,7 @@ async fn placement_is_capped_at_target_copies_when_cluster_is_larger() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .expect("write");
@@ -546,6 +551,7 @@ async fn single_node_gateway_emits_empty_placement() {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     })
     .await
     .expect("write");
@@ -586,6 +592,7 @@ async fn composition_delete_emits_decrement_for_each_chunk() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("write");
@@ -729,6 +736,7 @@ async fn a_delete_leaves_the_bytes_to_each_node() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("write");
@@ -789,6 +797,7 @@ async fn delete_on_follower_forwards_refcount_decrement_to_leader() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("write");
@@ -852,6 +861,7 @@ async fn non_tombstone_decrement_does_not_fan_out() {
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("write");
@@ -1122,6 +1132,7 @@ async fn write_to_remote_led_shard_forwards_to_leader() {
             // `AppendForwarder` we wire above.
             surface: kiseki_gateway::WriteSurface::Nfs,
             continues: None,
+            content_type: None,
         })
         .await
         .expect("write must succeed via leader append-forward, not ForwardToLeader error");
@@ -1150,6 +1161,7 @@ fn put(data: Vec<u8>) -> WriteRequest {
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
         continues: None,
+        content_type: None,
     }
 }
 

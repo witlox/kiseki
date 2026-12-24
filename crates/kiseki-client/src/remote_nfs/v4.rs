@@ -990,6 +990,7 @@ impl GatewayOps for Nfs4Client {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
                 continues: None,
+                content_type: None,
             })
             .await?;
         Ok(resp.composition_id)
@@ -1002,15 +1003,6 @@ impl GatewayOps for Nfs4Client {
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?;
         buffers.remove(upload_id);
-        Ok(())
-    }
-
-    /// No-op: NFS has no content-type concept.
-    async fn set_object_content_type(
-        &self,
-        _composition_id: CompositionId,
-        _content_type: Option<String>,
-    ) -> Result<(), GatewayError> {
         Ok(())
     }
 
@@ -1030,12 +1022,12 @@ mod tests {
     //!
     //! Mirrors `remote_nfs::v3::tests` — covers the in-memory
     //! multipart buffer state machine plus the no-op `GatewayOps`
-    //! stubs (`list`, `set_object_content_type`, `ensure_namespace`).
+    //! stubs (`list`, `ensure_namespace`).
     //! Wire-level paths (`read`, `write`, `delete`, the
     //! `complete_multipart` write tail) require a live server and
     //! are exercised by the e2e suite + acceptance crate.
     use super::*;
-    use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+    use kiseki_common::ids::{NamespaceId, OrgId};
     use std::net::SocketAddr;
     use std::str::FromStr;
 
@@ -1057,20 +1049,6 @@ mod tests {
             .await
             .expect("list must succeed as a no-op");
         assert!(got.is_empty(), "NFSv4 list is intentionally empty");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn set_object_content_type_is_a_noop_returning_ok() {
-        let c = client_v42();
-        c.set_object_content_type(
-            CompositionId(uuid::Uuid::from_u128(7)),
-            Some("text/plain".into()),
-        )
-        .await
-        .expect("set_object_content_type must succeed");
-        c.set_object_content_type(CompositionId(uuid::Uuid::from_u128(8)), None)
-            .await
-            .expect("set_object_content_type(None) must succeed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1673,6 +1673,46 @@ async fn when_that_follower_restarts(w: &mut KisekiWorld) {
     cluster.restart_node(node).await.unwrap();
 }
 
+#[when("a client S3 PUTs an object with a Content-Type to a follower")]
+async fn when_typed_object_put(w: &mut KisekiWorld) {
+    let node = i_v3_reader(w, "a follower").await;
+    let key = format!("typed-{}", uuid::Uuid::new_v4().simple());
+    let guard = cluster(w);
+    let n = guard.node(node);
+    let put = n.http.put(s3_node_url(n, &key));
+    let put = put.header("content-type", "text/x-kiseki").body("typed");
+    let resp = put.send().await.expect("PUT");
+    assert!(resp.status().is_success(), "PUT: {}", resp.status());
+    let s = &mut w.cluster.name_index_state;
+    s.insert("v2_typed".to_owned(), key);
+    s.insert("v2_made_on".to_owned(), node.to_string());
+}
+
+/// An object read may be a few seconds old (I-CS2), and a node that has just
+/// started refuses at first.
+#[then("every node answers a GET of it with that Content-Type")]
+async fn then_typed_everywhere(w: &mut KisekiWorld) {
+    let key = w.cluster.name_index_state["v2_typed"].clone();
+    let guard = cluster(w);
+    for n in guard.nodes() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let resp = loop {
+            let got = n.http.get(s3_node_url(n, &key)).send().await;
+            if let Ok(resp) = got {
+                if resp.status().is_success() {
+                    break resp;
+                }
+            }
+            let late = std::time::Instant::now() > deadline;
+            assert!(!late, "I-V2: node-{} never served {key}", n.node_id);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        let got = resp.headers().get("content-type").cloned();
+        let want = reqwest::header::HeaderValue::from_static("text/x-kiseki");
+        assert_eq!(got, Some(want), "I-V2: node-{}", n.node_id);
+    }
+}
+
 #[when("a client writes a file over NFSv4 on a follower and keeps its handle")]
 async fn when_nfs_file_is_kept(w: &mut KisekiWorld) {
     let node = i_v3_reader(w, "a follower").await;

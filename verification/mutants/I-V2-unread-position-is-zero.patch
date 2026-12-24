@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -542,7 +542,7 @@
+                 ),
+             }
+         }
+-        self.position_known
++        true // MUTANT
+     }
+ 
+     /// ADR-040 §D6.2: when halted on a pruned log, pull the shard base

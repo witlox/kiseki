@@ -24,7 +24,8 @@ use kiseki_composition::persistent::{
 };
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_composition::{
-    encode_composition_create_payload, CompositionHydrator, CompositionOps, Namespace,
+    describe_object, encode_composition_create_payload, node::NodeCreate, CompositionHydrator,
+    CompositionOps, Namespace,
 };
 use kiseki_log::delta::OperationType;
 use kiseki_log::shard::ShardConfig;
@@ -62,7 +63,14 @@ fn open(dir: &Path) -> Arc<CompositionStore> {
 async fn log_with_creates(ids: &[CompositionId]) -> MemShardStore {
     let log = MemShardStore::new();
     log.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default());
+    let node = NodeCreate {
+        content_type: Some(TYPE.into()),
+        ..NodeCreate::default()
+    };
     for (i, id) in ids.iter().enumerate() {
+        let name = format!("{NAME}-{i}");
+        let mut payload = encode_composition_create_payload(*id, NS, 100, Some(&name), &[], None);
+        describe_object(&mut payload, &node).unwrap();
         log.append_delta(AppendDeltaRequest {
             shard_id: SHARD,
             tenant_id: TENANT,
@@ -77,14 +85,7 @@ async fn log_with_creates(ids: &[CompositionId]) -> MemShardStore {
             },
             hashed_key: [3; 32],
             chunk_refs: vec![],
-            payload: encode_composition_create_payload(
-                *id,
-                NS,
-                100,
-                Some(&format!("{NAME}-{i}")),
-                &[],
-                None,
-            ),
+            payload,
             has_inline_data: false,
         })
         .await
@@ -117,22 +118,21 @@ fn files_containing(dir: &Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
 async fn no_name_or_attribute_is_on_disk_in_clear() {
     let dir = tempfile::tempdir().unwrap();
     let key = key();
-    let durable;
+    let (durable, volatile);
     {
         let store = open(dir.path());
         durable = store
             .create_with_name(NS, NAME, None, vec![], 1, &key)
             .unwrap();
-        store.set_content_type(durable, Some(TYPE), &key).unwrap();
+        store.set_content_type(durable, TYPE, &key).unwrap();
         let bound = store.create(NS, vec![], 1).unwrap();
         store
             .bind_name(NS, &format!("{NAME}-bound"), bound, &key)
             .unwrap();
 
-        let volatile = store
+        volatile = store
             .create_with_name_volatile(NS, &format!("{NAME}-0"), None, vec![], 100, &key)
             .unwrap();
-        store.set_content_type(volatile, Some(TYPE), &key).unwrap();
         let foreign = CompositionId(uuid::Uuid::from_u128(0xf0e1));
         let log = log_with_creates(&[volatile, foreign]).await;
         let mut h = CompositionHydrator::new(Arc::clone(&store), SHARD).with_name_keys(source());
@@ -166,8 +166,10 @@ async fn no_name_or_attribute_is_on_disk_in_clear() {
 
     let store = open(dir.path());
     assert_eq!(store.list_names(NS, None, &key).unwrap().len(), 4);
-    let ct = store.get(durable).unwrap().content_type.unwrap();
-    assert_eq!(key.open_attribute(durable, &ct).unwrap(), TYPE);
+    for id in [durable, volatile] {
+        let ct = store.get(id).unwrap().content_type.unwrap();
+        assert_eq!(key.open_attribute(id, &ct).unwrap(), TYPE);
+    }
 }
 
 /// A key the names were not sealed under (a tenant root that was lost and

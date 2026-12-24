@@ -223,6 +223,7 @@ impl Driver for S3Driver {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| format!("s3 put: {e}"))?;
@@ -293,6 +294,7 @@ impl Driver for Nfs3Driver {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| format!("nfs3 put: {e}"))?;
@@ -363,6 +365,7 @@ impl Driver for Nfs4Driver {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| format!("nfs4 put: {e}"))?;
@@ -695,6 +698,7 @@ impl Driver for PnfsDriver {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| format!("pnfs put: {e}"))?;
@@ -839,6 +843,7 @@ impl Driver for FuseDriver {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Fuse,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| format!("fuse gateway write: {e}"))?;
@@ -1127,6 +1132,7 @@ impl Driver for InProcessDriver {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Native,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| format!("in-process put: {e}"))?;
@@ -1449,6 +1455,7 @@ impl Driver for InProcessPersistentDriver {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Native,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| format!("in-process-persistent put: {e}"))?;

@@ -634,6 +634,7 @@ impl KisekiWorld {
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::S3,
                 continues: None,
+                content_type: None,
             })
             .await
             .map_err(|e| e.to_string())

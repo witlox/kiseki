@@ -41,6 +41,8 @@ const NAME: &str = "board-minutes-confidential.pdf";
 #[derive(Default)]
 struct TestCodec {
     unavailable: Mutex<HashSet<OrgId>>,
+    /// Tenants for which this node has another key.
+    wrong: Mutex<HashSet<OrgId>>,
     shredded: Mutex<HashSet<OrgId>>,
 }
 
@@ -52,7 +54,8 @@ impl TestCodec {
         if self.unavailable.lock().unwrap().contains(&tenant) {
             return Err(DeltaCodecError::KeyUnavailable);
         }
-        let t = tenant.0.as_bytes()[15];
+        let wrong = self.wrong.lock().unwrap().contains(&tenant);
+        let t = tenant.0.as_bytes()[15] ^ u8::from(wrong);
         Ok((
             SystemMasterKey::new([9; 32], KeyEpoch(1)),
             TenantKek::new([t; 32], KeyEpoch(1)),
@@ -258,6 +261,25 @@ async fn an_unavailable_tenant_key_stalls_the_hydrator() {
         assert_eq!(last_applied(&store), 0, "advanced without the key");
     }
     codec.unavailable.lock().unwrap().clear();
+    assert_eq!(h.poll(inner.as_ref()).await, 1);
+    assert!(store.get(comp).is_ok());
+}
+
+/// @lemma I-V2. A node with a wrong key does not pass what it cannot read:
+/// other nodes read it, and the write was acknowledged (I-CP6).
+#[tokio::test]
+async fn an_entry_this_node_cannot_decrypt_stalls_the_hydrator() {
+    let (inner, codec, log, store) = setup();
+    let comp = CompositionId(uuid::Uuid::new_v4());
+    log.append_delta(create_req(comp)).await.unwrap();
+
+    codec.wrong.lock().unwrap().insert(TENANT);
+    let mut h = hydrator(&store, &codec);
+    for _ in 0..3 {
+        assert_eq!(h.poll(inner.as_ref()).await, 0);
+        assert_eq!(last_applied(&store), 0, "passed what it cannot read");
+    }
+    codec.wrong.lock().unwrap().clear();
     assert_eq!(h.poll(inner.as_ref()).await, 1);
     assert!(store.get(comp).is_ok());
 }

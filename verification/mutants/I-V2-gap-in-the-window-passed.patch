@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -957,7 +957,7 @@
+             }
+             // I-V2: the store is the fold of the log without a gap. What
+             // comes before one is stored, and the next poll starts at it.
+-            if !hydrator_admits(last_applied_in_batch.0, delta.header.sequence.0) {
++            if false && !hydrator_admits(last_applied_in_batch.0, delta.header.sequence.0) { // MUTANT
+                 tracing::error!(
+                     shard = %shard_id.0,
+                     applied = last_applied_in_batch.0,
