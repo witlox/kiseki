@@ -383,6 +383,18 @@ async fn an_open_file_is_the_one_that_is_there_now() {
     assert_eq!(a.open_file(&created).await, theirs);
 }
 
+/// A client can make a file's handle of a directory's or a symlink's.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_file_has_a_layout() {
+    let [a] = nodes();
+    let (dir, _) = a.mds.mkdir("d").await.unwrap();
+    let (link, _) = a.mds.symlink("l", "target").await.unwrap();
+    for mut fh in [dir, link] {
+        fh[16] = 0;
+        assert_eq!(a.layout(&fh, READ).await, Err(UNAVAILABLE));
+    }
+}
+
 /// What a file of another tenant gets, a file that is not there gets too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_layout_does_not_tell_of_another_tenants_file() {

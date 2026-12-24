@@ -377,19 +377,21 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,
         E::DirectoryNotEmpty => nfs4_status::NFS4ERR_NOTEMPTY,
         E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,
+        E::OperationNotSupported(_) => nfs4_status::NFS4ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
 }
 
 /// The path of `name` in the directory `dir`, or the status that says why
 /// there is none.
-fn path_in<G: GatewayOps>(
+async fn path_in<G: GatewayOps>(
     ctx: &NfsContext<G>,
     dir: Option<FileHandle>,
     name: &str,
 ) -> Result<Place, u32> {
     let dir = dir.ok_or(nfs4_status::NFS4ERR_NOFILEHANDLE)?;
-    ctx.path_in(&dir, name).map_err(|e| path_failure(&e))
+    let path = ctx.path_in(&dir, name).await;
+    path.map_err(|e| path_failure(&e))
 }
 
 /// The status of a directory and a name in it that lead nowhere.
@@ -427,6 +429,8 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::InsufficientStorage(_) => nfs4_status::NFS4ERR_NOSPC,
         E::ReadOnlyNamespace => nfs4_status::NFS4ERR_ROFS,
         E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,
+        E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,
+        E::OperationNotSupported(_) => nfs4_status::NFS4ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
 }
@@ -2082,7 +2086,7 @@ async fn op_open<G: GatewayOps>(
         }
         Place::from("")
     } else {
-        match path_in(ctx, state.current_fh, &name) {
+        match path_in(ctx, state.current_fh, &name).await {
             Ok(path) => path,
             Err(status) => return failed(w, status),
         }
@@ -2111,11 +2115,12 @@ async fn op_open<G: GatewayOps>(
                     "nfs4 op_open: CREATE failed",
                 );
                 // RFC 8881 §18.16.4: what is there is not a file.
+                let exists = matches!(e, crate::error::GatewayError::AlreadyExists(_));
                 let there = match &how {
-                    CreateHow::Unchecked { .. } => ctx.dir_index.lookup(ctx.namespace_id, &path),
-                    _ => None,
+                    CreateHow::Unchecked { .. } if exists => ctx.lookup_by_name(&path).await,
+                    _ => Ok(None),
                 };
-                let status = match there.map(|entry| entry.file_handle) {
+                let status = match there.ok().flatten().map(|(fh, _)| fh) {
                     Some(fh) if ctx.handles.is_directory(&fh) => nfs4_status::NFS4ERR_ISDIR,
                     Some(fh) if ctx.handles.is_symlink(&fh) => nfs4_status::NFS4ERR_SYMLINK,
                     _ => write_failure(&e),
@@ -2317,7 +2322,7 @@ async fn op_lookup<G: GatewayOps>(
         return (nfs4_status::NFS4_OK, w.into_bytes());
     }
 
-    let path = match path_in(ctx, state.current_fh, &name) {
+    let path = match path_in(ctx, state.current_fh, &name).await {
         Ok(path) => path,
         Err(status) => return failed(w, status),
     };
@@ -2352,7 +2357,7 @@ async fn op_remove<G: GatewayOps>(
     let mut w = XdrWriter::new();
     w.write_u32(op::REMOVE);
 
-    let path = match path_in(ctx, state.current_fh, &name) {
+    let path = match path_in(ctx, state.current_fh, &name).await {
         Ok(path) => path,
         Err(status) => return failed(w, status),
     };
@@ -2527,11 +2532,11 @@ async fn op_rename<G: GatewayOps>(
     let mut w = XdrWriter::new();
     w.write_u32(op::RENAME);
 
-    let from = match path_in(ctx, state.saved_fh, &old_name) {
+    let from = match path_in(ctx, state.saved_fh, &old_name).await {
         Ok(path) => path,
         Err(status) => return failed(w, status),
     };
-    let to = match path_in(ctx, state.current_fh, &new_name) {
+    let to = match path_in(ctx, state.current_fh, &new_name).await {
         Ok(path) => path,
         Err(status) => return failed(w, status),
     };
@@ -2650,7 +2655,7 @@ async fn op_create<G: GatewayOps>(
         w.write_u32(0); // count
     };
 
-    let path = match path_in(ctx, state.current_fh, &name) {
+    let path = match path_in(ctx, state.current_fh, &name).await {
         Ok(path) => path,
         Err(status) => return failed(w, status),
     };

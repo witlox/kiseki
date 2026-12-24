@@ -297,9 +297,12 @@ done
 
 **Cause**: automatic split (I-L6) is not wired — the planner in
 `kiseki-log/src/auto_split.rs` has no production caller. Shards split
-only on request.
+only on request, and only while they are empty: since 2026-12-24 a shard
+with data is refused with `FAILED_PRECONDITION`, because a split would bring
+overwritten and deleted objects back (issue #223).
 
-**Resolution**:
+**Resolution**: for a shard with data there is none yet. Give a namespace that
+will grow more shards when it is created. For an empty shard:
 
 ```bash
 kiseki-admin shard split <shard-id> [--pivot <64-hex-char key>]

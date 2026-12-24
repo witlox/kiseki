@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1500,7 +1500,7 @@
+                     .seal_name(ns_id, n, key.as_ref())
+                     .map_err(|e| name_error(&e))?;
+                 // As a PUT: the name may be a directory's on another node.
+-                if self.may_have_directories(ns_id)? && !self.await_posix_read_floor(ns_id).await? {
++                if false { // MUTANT
+                     return Err(GatewayError::NamespaceNotFound(ns_id.0.to_string()));
+                 }
+                 Some(key)

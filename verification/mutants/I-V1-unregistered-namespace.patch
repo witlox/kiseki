@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2531,7 +2531,7 @@
-             );
+@@ -3248,7 +3248,7 @@
+         if !comp.node.is_file() {
              return Err(composition_missing(req.composition_id));
          }
 -        if !confirmed {
-+        if false && !confirmed {
++        if false && !confirmed { // MUTANT
              return Err(unconfirmed_namespace(req.namespace_id));
          }
  

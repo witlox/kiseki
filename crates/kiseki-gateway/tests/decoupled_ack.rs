@@ -137,11 +137,11 @@ impl LogOps for DecoupledSpyLog {
         if let Some(hook) = hook {
             hook();
         }
-        if let Some(log) = self.behind.get() {
-            return log.read_index(shard_id).await;
-        }
         if let Some(i) = self.index_of.lock().unwrap().get(&shard_id) {
             return Ok(SequenceNumber(*i));
+        }
+        if let Some(log) = self.behind.get() {
+            return log.read_index(shard_id).await;
         }
         Ok(SequenceNumber(self.index.load(Ordering::SeqCst)))
     }
@@ -1782,14 +1782,16 @@ async fn an_nfs_rename_goes_through_the_log() {
     assert!(before.lookup_by_name("old").await.unwrap().is_some());
     log.keyless.store(false, Ordering::SeqCst);
 
+    // Without the hydrator this node's store never has it: no answer.
     let written = log.appended.lock().unwrap().len();
-    before.rename_file("old", "new").await.unwrap();
+    let wait = std::time::Duration::from_millis(100);
+    let answer = tokio::time::timeout(wait, before.rename_file("old", "new")).await;
+    assert!(answer.is_err(), "{answer:?}");
     let renames = log.appended.lock().unwrap().split_off(written);
     assert_eq!(renames.len(), 1);
     assert_eq!(renames[0].delta.operation, OperationType::Rename);
-
-    // A node that starts now has neither name until it applied the delta.
     assert!(nfs().lookup_by_name("new").await.unwrap().is_none());
+
     hydrate::apply(&gw, renames[0].clone()).await;
     assert!(nfs().lookup_by_name("new").await.unwrap().is_some());
     assert!(nfs().lookup_by_name("old").await.unwrap().is_none());
@@ -1989,16 +1991,44 @@ mod nfs_names {
         assert_eq!(size(&n, "old").await, None);
     }
 
+    /// A change that this node has applied is answered, although others write
+    /// on and this node falls behind the shard's end meanwhile: "ask again"
+    /// would make the client find its own change and take it for another's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_known_outcome_is_answered_by_a_node_that_falls_behind() {
+        let (log, gw) = live();
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        let falls_behind = || {
+            log.index_of.lock().unwrap().clear();
+            let shard = Arc::clone(&log);
+            *log.on_commit.lock().unwrap() = Some(Box::new(move || {
+                shard.index_of.lock().unwrap().insert(test_shard(), 1000);
+            }));
+        };
+        let node = kiseki_composition::node::NodeCreate {
+            kind: kiseki_composition::node::NodeKind::Directory,
+            ..Default::default()
+        };
+        falls_behind();
+        let id = gw.create_node(tenant, ns, "d", node).await.unwrap();
+        falls_behind();
+        gw.rename_object(tenant, ns, id, "d", "e").await.unwrap();
+        falls_behind();
+        gw.delete_node(tenant, ns, id, "e").await.unwrap();
+        assert!(!stored(&gw, id));
+    }
+
     /// Another node renamed the file: its old name is gone here too, for
     /// every operation, although this node wrote the file.
     #[tokio::test]
     async fn a_name_that_another_node_renamed_is_gone() {
-        let (log, gw) = env();
+        let (_log, gw) = live();
         let (a, b) = (node(&gw), node(&gw));
-        let id = put(&log, &gw, &a, "old", 64).await;
-        let other = put(&log, &gw, &b, "other", 32).await;
+        let id_of =
+            |(fh, _): ([u8; 32], _)| CompositionId(uuid::Uuid::from_slice(&fh[..16]).unwrap());
+        let id = id_of(a.write_named("old", vec![1; 64]).await.unwrap());
+        let other = id_of(b.write_named("other", vec![1; 32]).await.unwrap());
         b.rename_file("old", "new").await.unwrap();
-        apply_rename(&log, &gw).await;
 
         assert_eq!(size(&a, "old").await, None);
         let mut names: Vec<_> = a.readdir(&a.handles.pseudo_root_handle()).await.unwrap();
@@ -2220,25 +2250,6 @@ mod nfs_names {
         assert_eq!(size(&node(&gw), "f").await, Some(12));
     }
 
-    /// A LOOKUP of the old name on a node that has not applied the rename yet
-    /// does not take the writer's handle back to it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_lookup_before_the_rename_is_applied_leaves_the_handle() {
-        let (log, gw) = env();
-        let a = node(&gw);
-        put(&log, &gw, &a, "old", 64).await;
-        let (fh, _) = a.lookup_by_name("old").await.unwrap().unwrap();
-        a.rename_file("old", "new").await.unwrap();
-        let (l, g) = (Arc::clone(&log), Arc::clone(&gw));
-        let rt = tokio::runtime::Handle::current();
-        *log.on_barrier.lock().unwrap() = Some(Box::new(move || {
-            tokio::task::block_in_place(|| rt.block_on(apply_rename(&l, &g)));
-        }));
-        assert!(a.lookup_by_name("old").await.unwrap().is_none());
-        assert_eq!(name_of(&a, &fh).as_deref(), Some("new"));
-        assert_eq!(size(&a, "new").await, Some(64));
-    }
-
     /// A node whose store is behind its own flush must not find the older
     /// object under the name and rename or serve that one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2259,9 +2270,9 @@ mod nfs_names {
     /// RFC 8881 §18.26.3.
     #[tokio::test]
     async fn a_file_does_not_replace_a_directory() {
-        let (log, gw) = env();
+        let (_log, gw) = live();
         let a = node(&gw);
-        put(&log, &gw, &a, "f", 64).await;
+        a.write_named("f", vec![1; 64]).await.unwrap();
         a.mkdir("d").await.unwrap();
         for (from, to) in [("f", "d"), ("d", "f")] {
             let refused = a.rename_file(from, to).await;

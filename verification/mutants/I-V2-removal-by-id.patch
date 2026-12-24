@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1255,7 +1255,7 @@
+ ) -> DeltaOutcome {
+     if let Some(name) = row.name {
+         match staging.name_now(store, row.namespace_id, &name.token) {
+-            Ok(now) if now == Some(row.id) => staging.remove(row.id),
++            Ok(_) if true => staging.remove(row.id), // MUTANT
+             Ok(_) => {}
+             Err(e) => return lookup_failed(&e),
+         }

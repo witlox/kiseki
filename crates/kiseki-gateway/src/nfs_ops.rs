@@ -7,13 +7,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_composition::node::{NameCondition, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
 use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, NfsWriteResponse};
 use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, DirectoryIndex};
 use crate::nfs_lock::LockManager;
-use crate::ops::GatewayOps;
+use crate::ops::{GatewayOps, NodeInfo};
 use kiseki_common::locks::LockOrDie;
 
 /// NFS file handle — 32-byte opaque identifier.
@@ -72,36 +73,28 @@ enum HandleEntry {
         namespace_id: NamespaceId,
         tenant_id: OrgId,
     },
-    /// Subdirectory created via `mkdir` (NFSv3 MKDIR / NFSv4 CREATE
-    /// type=NF4DIR). Behaves like `Root` for handle-lookup purposes
-    /// (no composition_id, namespace+tenant ownership) but is
-    /// distinct so `getattr` reports `FileType::Directory` and
-    /// readdir routes correctly. Pre-2026-05-07 the mkdir path
-    /// minted the 32-byte handle (`0xFE` marker byte) but never
-    /// registered it in `HandleRegistry::handles`, so every
-    /// follow-up op (kernel does GETATTR on the freshly-created
-    /// handle to verify) returned `NFS3ERR_BADHANDLE` → errno 521.
-    Directory {
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-    },
     File {
         namespace_id: NamespaceId,
         tenant_id: OrgId,
         composition_id: CompositionId,
     },
-    /// Symbolic link — composition_id points at storage holding the
-    /// target path bytes. Distinct from `File` so READLINK can reject
-    /// non-symlink handles (RFC 1813 §3.3.5 + RFC 7530 §16.11.6 both
-    /// mandate NFS3ERR_INVAL / NFS4ERR_INVAL for READLINK on a
-    /// non-symlink target). Pre-2026-05-15 symlinks were stored as
-    /// `File`, so READLINK on any composition handle succeeded with
-    /// the file's raw contents — silent type-confusion.
-    Symlink {
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-        composition_id: CompositionId,
-    },
+}
+
+/// The byte after the row's id in the handle of a directory or a symlink. Such
+/// a handle says all there is to know, so it means the same on every node and
+/// after a restart. A client can make one: the row says whether it is true.
+const DIRECTORY_MARK: u8 = 0xFE;
+const SYMLINK_MARK: u8 = 0xFC;
+
+fn marked_handle(id: CompositionId, mark: u8) -> FileHandle {
+    let mut fh = [0u8; 32];
+    fh[..16].copy_from_slice(id.0.as_bytes());
+    fh[16] = mark;
+    fh
+}
+
+fn has_mark(fh: &FileHandle, mark: u8) -> bool {
+    fh[16] == mark && fh[17..] == [0; 15]
 }
 
 impl HandleRegistry {
@@ -183,14 +176,16 @@ impl HandleRegistry {
 
     /// Look up a handle. Returns `None` if not found.
     pub fn lookup(&self, fh: &FileHandle) -> Option<(NamespaceId, OrgId, Option<CompositionId>)> {
+        let mut fh = *fh;
+        if has_mark(&fh, DIRECTORY_MARK) || has_mark(&fh, SYMLINK_MARK) {
+            // In the namespace that this registry serves.
+            let roots = self.root_handles.lock().lock_or_die("nfs_ops.unknown");
+            fh = *roots.values().next()?;
+        }
         let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        handles.get(fh).and_then(|entry| match entry {
+        handles.get(&fh).and_then(|entry| match entry {
             HandleEntry::PseudoRoot => None, // pseudo-root has no namespace
             HandleEntry::Root {
-                namespace_id,
-                tenant_id,
-            }
-            | HandleEntry::Directory {
                 namespace_id,
                 tenant_id,
             } => Some((*namespace_id, *tenant_id, None)),
@@ -198,41 +193,13 @@ impl HandleRegistry {
                 namespace_id,
                 tenant_id,
                 composition_id,
-            }
-            | HandleEntry::Symlink {
-                namespace_id,
-                tenant_id,
-                composition_id,
             } => Some((*namespace_id, *tenant_id, Some(*composition_id))),
         })
     }
 
-    /// Register a fh as a symbolic link. Mirrors `file_handle` but
-    /// the entry is `Symlink`, so `readlink` accepts it and other
-    /// callers can distinguish via `is_symlink`.
-    pub fn symlink_handle(
-        &self,
-        namespace_id: NamespaceId,
-        tenant_id: OrgId,
-        composition_id: CompositionId,
-    ) -> FileHandle {
-        let mut fh = [0u8; 32];
-        fh[..16].copy_from_slice(composition_id.0.as_bytes());
-        self.handles.lock().lock_or_die("nfs_ops.unknown").insert(
-            fh,
-            HandleEntry::Symlink {
-                namespace_id,
-                tenant_id,
-                composition_id,
-            },
-        );
-        fh
-    }
-
     /// Is this handle a symbolic link?
     pub fn is_symlink(&self, fh: &FileHandle) -> bool {
-        let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        matches!(handles.get(fh), Some(HandleEntry::Symlink { .. }))
+        has_mark(fh, SYMLINK_MARK)
     }
 
     /// Check if a handle is a root directory.
@@ -247,27 +214,12 @@ impl HandleRegistry {
     /// `FATTR4_TYPE`.
     pub fn is_directory(&self, fh: &FileHandle) -> bool {
         let handles = self.handles.lock().lock_or_die("nfs_ops.unknown");
-        matches!(
-            handles.get(fh),
-            Some(
-                HandleEntry::Root { .. } | HandleEntry::Directory { .. } | HandleEntry::PseudoRoot
-            ),
-        )
-    }
-
-    /// Register a subdirectory handle minted by `mkdir`. The handle
-    /// bytes are produced by the caller (deterministic UUIDv5 with a
-    /// `0xFE` marker so the byte pattern is distinguishable from
-    /// `Root` handles' `0xFF` marker), but only landing it in the
-    /// registry makes follow-up ops resolve.
-    pub fn register_dir_handle(&self, fh: FileHandle, namespace_id: NamespaceId, tenant_id: OrgId) {
-        self.handles.lock().lock_or_die("nfs_ops.unknown").insert(
-            fh,
-            HandleEntry::Directory {
-                namespace_id,
-                tenant_id,
-            },
-        );
+        let root = handles.get(fh);
+        has_mark(fh, DIRECTORY_MARK)
+            || matches!(
+                root,
+                Some(HandleEntry::Root { .. } | HandleEntry::PseudoRoot)
+            )
     }
 
     /// Repoint a `File` handle entry at a new `composition_id`.
@@ -343,8 +295,8 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// I-L7: whether the names in `dir_index` may still be used. They are
     /// in clear, so they end with the tenant's keys: while a key is only
-    /// missing they stay but are not answered from (directories, symlinks
-    /// and pending creates exist nowhere else); a shred removes them.
+    /// missing they stay but are not answered from (pending creates exist
+    /// nowhere else); a shred removes them.
     ///
     /// # Errors
     /// `ServiceUnavailable` or `TenantShredded`.
@@ -413,38 +365,14 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// Get attributes for a file handle.
     pub async fn getattr(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
-        // Both `Root` (namespace root, `0xFF` marker) and `Directory`
-        // (mkdir-created subdir, `0xFE` marker) share the same attrs
-        // shape. `is_directory` matches both, so a single early return
-        // covers both cases. Pre-2026-05-07 only `Root` had this
-        // branch; `Directory` fell through into the `Some(comp_id)`
-        // let-else, returned an error, and the dispatcher mapped it
-        // to NFS3ERR_IO — kernel ext4 dentry cache marked the new
-        // entry as `??????????` and `mkdir(1)` returned non-zero.
         if self.handles.is_directory(fh) {
-            self.directory(fh)?;
-            return Ok(NfsAttrs {
-                file_type: FileType::Directory,
-                size: 4096,
-                mode: 0o755,
-                nlink: 2,
-                uid: 0,
-                gid: 0,
-                fileid: number(fh),
-                change: number(fh),
-            });
+            self.directory(fh).await?;
+            return Ok(directory_attrs(fh));
         }
-
-        // #53: symlinks share the regular-file size/composition shape
-        // (target path is stored as inline composition data) but the
-        // file_type MUST be Symlink so the kernel calls READLINK
-        // instead of READ when resolving `ln -s` output. Pre-fix
-        // `getattr` returned Regular for every non-directory fh and
-        // the kernel saw symlinks as regular files (mode -rw- + size
-        // matching the target-path length, with READ returning the
-        // target-path bytes — Group V #1 saved us from EIO but the
-        // link was unusable).
-        let is_symlink = self.handles.is_symlink(fh);
+        if self.handles.is_symlink(fh) {
+            let target = self.readlink(fh).await?;
+            return Ok(symlink_attrs(fh, &target));
+        }
         // Phase 15c.3 (B1): a client does not read a file whose size is 0, so
         // that is the answer only for one that is empty.
         let floor = crate::ops::ReadSurface::PosixFloorMet;
@@ -457,13 +385,9 @@ impl<G: GatewayOps> NfsContext<G> {
         };
 
         Ok(NfsAttrs {
-            file_type: if is_symlink {
-                FileType::Symlink
-            } else {
-                FileType::Regular
-            },
+            file_type: FileType::Regular,
             size,
-            mode: if is_symlink { 0o777 } else { 0o644 },
+            mode: 0o644,
             nlink: 1,
             uid: 0,
             gid: 0,
@@ -576,6 +500,14 @@ impl<G: GatewayOps> NfsContext<G> {
             OpenFile::Empty => Ok(None),
             OpenFile::Unnamed(object) => {
                 let (ns, tenant, id) = object;
+                // The handle can be made up from a directory's or a symlink's.
+                if !self
+                    .node(id)
+                    .await?
+                    .is_some_and(|n| n.kind == NodeKind::File)
+                {
+                    return Ok(None);
+                }
                 let name = self.gateway.current_name(tenant, ns, id, floor).await?;
                 Ok(name.map(|_| object))
             }
@@ -1081,7 +1013,7 @@ impl<G: GatewayOps> NfsContext<G> {
         };
         let (fh, new) = {
             let _name = self.names.lock(name).await;
-            self.check_parent(&at)?;
+            self.check_parent(&at).await?;
             match (self.lookup_locked(name).await?, how) {
                 (None, _) => {
                     let (fh, _) = self.create_locked(name, how);
@@ -1262,6 +1194,20 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: &str,
     ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
+        let there = self.lookup_file_locked(name).await?;
+        let file = |(_, attrs): &(FileHandle, NfsAttrs)| attrs.file_type == FileType::Regular;
+        if there.as_ref().is_some_and(|t| !file(t)) {
+            // `dir_index` has files only. One it had here was replaced on
+            // another node.
+            self.dir_index.remove(self.namespace_id, name);
+        }
+        Ok(there)
+    }
+
+    async fn lookup_file_locked(
+        &self,
+        name: &str,
+    ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
         let mut found = self.resolve(name).await?;
         if matches!(found, Resolved::Differs(_)) {
             // This node's store may be the one that is behind: a flush or a
@@ -1294,44 +1240,19 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(entry.map(|e| (e.file_handle, regular_attrs(&e))))
     }
 
+    /// What the row `id` is; `None` if there is none.
+    async fn node(&self, id: CompositionId) -> Result<Option<NodeInfo>, GatewayError> {
+        let node = self.gateway.node(self.tenant_id, self.namespace_id, id);
+        Ok(answered(node.await)?.flatten())
+    }
+
     async fn resolve(&self, name: &str) -> Result<Resolved, GatewayError> {
-        // 1) NFS-CREATE'd files and `mkdir`'d subdirs are tracked in
-        // `dir_index`. The index alone doesn't carry type info — we
-        // ask the handle registry whether the resolved handle is a
-        // directory and pick the right mode + nlink + size shape.
-        // A `dir_index` hit is authoritative for directories and symlinks.
-        // Any other file is asked of the replicated index (1b), which knows
-        // what other nodes and surfaces did to the name: an S3 PUT, a rename
-        // or a delete there never touches this node's `dir_index` (I-V2,
-        // I-V3). Only a name kept here alone (`DirEntry::local`), such as an
-        // empty `create`d file, is served when that finds nothing.
-        let mut found: Option<crate::nfs_dir::DirEntry> = None;
-        if let Some(entry) = self.dir_index.lookup(self.namespace_id, name) {
-            let fileid = u64::from_le_bytes(entry.file_handle[..8].try_into().unwrap_or([0; 8]));
-            let is_dir = self.handles.is_directory(&entry.file_handle);
-            // #53: report Symlink so the kernel's GETATTR sees ftype=NF4LNK
-            // and calls READLINK after `ln -s target lnk`.
-            let is_lnk = self.handles.is_symlink(&entry.file_handle);
-            if is_dir || is_lnk {
-                let (file_type, size, mode, nlink) = if is_dir {
-                    (FileType::Directory, 4096, 0o755, 2)
-                } else {
-                    (FileType::Symlink, entry.size, 0o777, 1)
-                };
-                let attrs = NfsAttrs {
-                    file_type,
-                    size,
-                    mode,
-                    nlink,
-                    uid: 0,
-                    gid: 0,
-                    fileid,
-                    change: fileid,
-                };
-                return Ok(Resolved::Answer(Some((entry.file_handle, attrs))));
-            }
-            found = Some(entry);
-        }
+        // The replicated index (1b) knows what other nodes and surfaces did to
+        // the name: an S3 PUT, a rename or a delete there never touches this
+        // node's `dir_index` (I-V2, I-V3). Only a name kept here alone
+        // (`DirEntry::local`), an empty `create`d file, is served when that
+        // finds nothing.
+        let found = self.dir_index.lookup(self.namespace_id, name);
 
         // 1b) #127: replicated name index. Resolves a name written on
         // ANOTHER node (or by this node before a restart) — its binding
@@ -1348,10 +1269,21 @@ impl<G: GatewayOps> NfsContext<G> {
         .flatten();
         if let Some(comp_id) = replicated {
             let known = found.filter(|e| e.composition_id == comp_id && !e.local);
-            return Ok(match known {
-                Some(e) => Resolved::Answer(Some((e.file_handle, regular_attrs(&e)))),
-                None => Resolved::Differs(Some(comp_id)),
-            });
+            if let Some(e) = known {
+                return Ok(Resolved::Answer(Some((e.file_handle, regular_attrs(&e)))));
+            }
+            let there = match self.node(comp_id).await?.map(|n| n.kind) {
+                Some(NodeKind::Directory) => {
+                    let fh = marked_handle(comp_id, DIRECTORY_MARK);
+                    (fh, directory_attrs(&fh))
+                }
+                Some(NodeKind::Symlink(target)) => {
+                    let fh = marked_handle(comp_id, SYMLINK_MARK);
+                    (fh, symlink_attrs(&fh, &target))
+                }
+                Some(NodeKind::File) | None => return Ok(Resolved::Differs(Some(comp_id))),
+            };
+            return Ok(Resolved::Answer(Some(there)));
         }
         if found.as_ref().is_some_and(|e| !e.local) {
             return Ok(Resolved::Differs(None));
@@ -1413,7 +1345,7 @@ impl<G: GatewayOps> NfsContext<G> {
     /// yet; a listing without the replicated names would be a wrong one.
     pub async fn readdir(&self, dir: &[u8]) -> Result<Vec<ReadDirEntry>, GatewayError> {
         let dir = FileHandle::try_from(dir).map_err(|_| gone())?;
-        let dir = self.directory(&dir)?;
+        let dir = self.directory(&dir).await?;
         let mut entries: Vec<ReadDirEntry> = Vec::new();
 
         // NFS-CREATE'd files (named via dir_index). Their backing
@@ -1513,18 +1445,17 @@ impl<G: GatewayOps> NfsContext<G> {
         // I-V3, I-L7: a store that cannot answer is not "absent".
         let missing = || GatewayError::NotFound("file not found".into());
         let _name = self.names.lock(name).await;
-        self.check_parent(&at)?;
-        let (fh, _) = self.lookup_locked(name).await?.ok_or_else(missing)?;
+        self.check_parent(&at).await?;
+        let (fh, attrs) = self.lookup_locked(name).await?.ok_or_else(missing)?;
+        if attrs.file_type != FileType::Regular {
+            return self.remove_node(name, &fh).await;
+        }
         let entry = self.dir_index.lookup(self.namespace_id, name);
         let entry = entry.ok_or_else(missing)?;
         let composition_id = entry.composition_id;
 
-        // Nothing is stored for a directory or a file without data.
-        let is_dir = self.handles.is_directory(&fh);
-        if is_dir {
-            self.check_empty(name).await?;
-        }
-        if entry.local && entry.size == 0 || is_dir {
+        // Nothing is stored for a file without data.
+        if entry.local && entry.size == 0 {
             self.dir_index.remove(self.namespace_id, name);
             return Ok(());
         }
@@ -1563,6 +1494,17 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(())
     }
 
+    /// Remove a symlink or an empty directory, for a caller that has locked
+    /// `name`, which leads to `fh`.
+    async fn remove_node(&self, name: &str, fh: &FileHandle) -> Result<(), GatewayError> {
+        if self.handles.is_directory(fh) {
+            self.check_empty(name).await?;
+        }
+        self.gateway
+            .delete_node(self.tenant_id, self.namespace_id, object_of(fh), name)
+            .await
+    }
+
     /// Rename a file within the namespace: through the log if its name is
     /// there, so that every node has it (I-V2), in `dir_index` alone if not.
     ///
@@ -1580,8 +1522,8 @@ impl<G: GatewayOps> NfsContext<G> {
         let ns = self.namespace_id;
         let missing = || GatewayError::NotFound("source file not found".into());
         let _names = self.names.lock_both(old_name, new_name).await;
-        self.check_parent(&from)?;
-        self.check_parent(&to)?;
+        self.check_parent(&from).await?;
+        self.check_parent(&to).await?;
         // Buffered data becomes an object under the old name first.
         for fh in self.dir_index.handles(ns, old_name) {
             self.flush_locked(&fh, Some(old_name.to_owned())).await?;
@@ -1589,7 +1531,7 @@ impl<G: GatewayOps> NfsContext<G> {
         // Brings a file another node or another surface wrote into `dir_index`.
         let source = self.lookup_locked(old_name).await?;
         let known = self.dir_index.lookup(ns, old_name);
-        let Some((source_fh, _)) = source else {
+        let Some((source_fh, source_attrs)) = source else {
             // This node knew the file by the old name, and it has the new one.
             let Some(known) = known.filter(|e| !e.local) else {
                 return Err(missing());
@@ -1601,15 +1543,16 @@ impl<G: GatewayOps> NfsContext<G> {
             self.dir_index.rename(self.namespace_id, old_name, new_name);
             return Ok(());
         };
-        let entry = known.ok_or_else(missing)?;
+        let is_file = source_attrs.file_type == FileType::Regular;
         let target = self.lookup_locked(new_name).await?;
         if old_name == new_name {
             return Ok(());
         }
         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
         let from_dir = self.handles.is_directory(&source_fh);
-        let replaces = target.map(|(fh, _)| self.handles.is_directory(&fh));
-        if replaces.is_some_and(|dir| dir != from_dir) {
+        let replaces = target.map(|(fh, _)| fh);
+        let replaces_dir = replaces.map(|fh| self.handles.is_directory(&fh));
+        if replaces_dir.is_some_and(|dir| dir != from_dir) {
             return Err(GatewayError::AlreadyExists(
                 "a directory and a file cannot replace each other".into(),
             ));
@@ -1628,14 +1571,25 @@ impl<G: GatewayOps> NfsContext<G> {
                 e => e,
             })?;
         }
+        if !is_file {
+            let id = object_of(&source_fh);
+            self.gateway
+                .rename(self.tenant_id, ns, id, old_name, new_name)
+                .await?;
+            // A file it replaces has no name any more.
+            self.dir_index.remove(ns, new_name);
+            return Ok(());
+        }
+        let entry = known.ok_or_else(missing)?;
         if !entry.local {
             let id = entry.composition_id;
             self.gateway
                 .rename(self.tenant_id, ns, id, old_name, new_name)
                 .await?;
-        } else if !from_dir {
-            // What a file without data or a symlink replaces must not come
-            // back.
+        } else if let Some(link) = replaces.filter(|fh| self.handles.is_symlink(fh)) {
+            self.remove_node(new_name, &link).await?;
+        } else {
+            // What a file without data replaces must not come back.
             self.gateway
                 .delete_name(self.tenant_id, ns, new_name)
                 .await?;
@@ -1664,7 +1618,7 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// `NotFound` for a handle whose directory is gone, or that this server
     /// did not make; `NotADirectory` for one of something else.
-    fn directory(&self, fh: &FileHandle) -> Result<String, GatewayError> {
+    async fn directory(&self, fh: &FileHandle) -> Result<String, GatewayError> {
         let root = self.handles.root_handle(self.namespace_id, self.tenant_id);
         // The pseudo-root has the names of the root, and `default` besides.
         if *fh == root || *fh == self.handles.pseudo_root_handle() {
@@ -1676,8 +1630,15 @@ impl<G: GatewayOps> NfsContext<G> {
                 None => gone(),
             });
         }
-        let path = self.dir_index.name_for(self.namespace_id, fh);
-        path.ok_or_else(gone)
+        let id = object_of(fh);
+        if self.node(id).await?.map(|n| n.kind) != Some(NodeKind::Directory) {
+            return Err(gone());
+        }
+        let floor = crate::ops::ReadSurface::PosixFloorMet;
+        let name = self
+            .gateway
+            .current_name(self.tenant_id, self.namespace_id, id, floor);
+        name.await?.ok_or_else(gone)
     }
 
     /// The path of `name` in a directory: what the file is called in the log.
@@ -1685,9 +1646,9 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// As [`Self::directory`]; `InvalidArgument` or `NameTooLong` for what
     /// cannot be a name.
-    pub(crate) fn path_in(&self, dir: &[u8], name: &str) -> Result<Place, GatewayError> {
+    pub(crate) async fn path_in(&self, dir: &[u8], name: &str) -> Result<Place, GatewayError> {
         let fh = FileHandle::try_from(dir).map_err(|_| gone())?;
-        let dir = self.directory(&fh)?;
+        let dir = self.directory(&fh).await?;
         if !is_name(name) {
             return Err(GatewayError::InvalidArgument("not a name".into()));
         }
@@ -1703,11 +1664,16 @@ impl<G: GatewayOps> NfsContext<G> {
     /// The directory of a name is still there and is the one the client named:
     /// between finding its path and locking the name, another one can have come
     /// in its place. The caller has locked the name, so it stays.
-    fn check_parent(&self, at: &Place) -> Result<(), GatewayError> {
+    async fn check_parent(&self, at: &Place) -> Result<(), GatewayError> {
         let Some(dir) = &at.dir else {
             return Ok(());
         };
-        if self.directory(dir)? != parent_of(at).unwrap_or_default() {
+        let Some(path) = parent_of(at) else {
+            return Ok(());
+        };
+        // A rename of it may have ended after this request's own barrier.
+        self.posix_read_floor().await?;
+        if self.directory(dir).await? != path {
             // The client sends it again, and then this finds the new path.
             let moved = "the directory was renamed meanwhile";
             return Err(GatewayError::ServiceUnavailable(moved.into()));
@@ -1741,48 +1707,27 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: impl Into<Place> + Send,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
-        let at = name.into();
+        let id = self.make(name.into(), NodeKind::Directory).await?;
+        let fh = marked_handle(id, DIRECTORY_MARK);
+        Ok((fh, directory_attrs(&fh)))
+    }
+
+    /// Put a directory or a symlink on a name that nothing has.
+    async fn make(&self, at: Place, kind: NodeKind<String>) -> Result<CompositionId, GatewayError> {
         let name = &*at;
         let _name = self.names.lock(name).await;
-        self.check_parent(&at)?;
+        self.check_parent(&at).await?;
         if self.lookup_locked(name).await?.is_some() {
             return Err(GatewayError::AlreadyExists(name.to_owned()));
         }
-        // Not made from the name: a directory that is renamed keeps its
-        // handle, and its old name is free for another one.
-        let mut fh = [0u8; 32];
-        fh[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        fh[16] = 0xFE; // marker for subdirectory
-
-        self.dir_index.insert(
-            self.namespace_id,
-            name,
-            fh,
-            CompositionId(uuid::Uuid::nil()), // dirs have no composition
-            0,
-        );
-
-        // Register the new fh in the handle registry. Pre-2026-05-07
-        // the dir_index insert above was the only effect — any
-        // follow-up op (kernel does GETATTR on the freshly-returned
-        // handle to verify) would `handles.lookup(&fh)` and miss,
-        // returning `NFS3ERR_BADHANDLE` → kernel errno 521.
-        self.handles
-            .register_dir_handle(fh, self.namespace_id, self.tenant_id);
-
-        Ok((
-            fh,
-            NfsAttrs {
-                file_type: FileType::Directory,
-                size: 4096,
-                mode: 0o755,
-                nlink: 2,
-                uid: 0,
-                gid: 0,
-                fileid: number(&fh),
-                change: number(&fh),
-            },
-        ))
+        let node = NodeCreate {
+            kind,
+            condition: NameCondition::Absent,
+            ..NodeCreate::default()
+        };
+        self.gateway
+            .create_node(self.tenant_id, self.namespace_id, name, node)
+            .await
     }
 
     /// Remove a directory by name.
@@ -1790,15 +1735,13 @@ impl<G: GatewayOps> NfsContext<G> {
         let at = name.into();
         let name = &*at;
         let _name = self.names.lock(name).await;
-        self.check_parent(&at)?;
+        self.check_parent(&at).await?;
         let missing = || GatewayError::NotFound("directory not found".into());
         let (fh, _) = self.lookup_locked(name).await?.ok_or_else(missing)?;
         if !self.handles.is_directory(&fh) {
             return Err(GatewayError::NotADirectory);
         }
-        self.check_empty(name).await?;
-        self.dir_index.remove(self.namespace_id, name);
-        Ok(())
+        self.remove_node(name, &fh).await
     }
 
     /// Check access permissions. Returns allowed access bits.
@@ -1812,69 +1755,38 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(0x3F)
     }
 
-    /// Create a symbolic link. Stores target as inline data and
-    /// registers the resulting fh as `HandleEntry::Symlink` so
-    /// `readlink` can later distinguish it from a regular file
-    /// (RFC 1813 §3.3.5 / RFC 7530 §16.11.6 require READLINK on a
-    /// non-symlink to return INVAL).
+    /// Create a symbolic link. Its row holds the target.
     pub async fn symlink(
         &self,
         name: impl Into<Place> + Send,
         target: &str,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
-        let at = name.into();
-        let name = &*at;
-        let _name = self.names.lock(name).await;
-        self.check_parent(&at)?;
-        if self.lookup_locked(name).await?.is_some() {
-            return Err(GatewayError::AlreadyExists(name.to_owned()));
+        if target.len() > MAX_SYMLINK_BYTES {
+            return Err(GatewayError::NameTooLong);
         }
-        // `self.write` calls `handles.file_handle(...)` which registers
-        // the new fh as `File`. Re-register the same fh as `Symlink`
-        // so the entry reflects the actual file type.
-        let (fh, resp) = self.write(target.as_bytes().to_vec()).await?;
-        let _ = self
-            .handles
-            .symlink_handle(self.namespace_id, self.tenant_id, resp.composition_id);
-        self.dir_index.insert(
-            self.namespace_id,
-            name,
-            fh,
-            resp.composition_id,
-            target.len() as u64,
-        );
-        Ok((
-            fh,
-            NfsAttrs {
-                file_type: FileType::Symlink,
-                size: target.len() as u64,
-                mode: 0o777,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                fileid: number(&fh),
-                change: number(&fh),
-            },
-        ))
+        let kind = NodeKind::Symlink(target.to_owned());
+        let id = self.make(name.into(), kind).await?;
+        let fh = marked_handle(id, SYMLINK_MARK);
+        Ok((fh, symlink_attrs(&fh, target)))
     }
 
-    /// Read a symbolic link target. Capped at 4096 bytes (NFS3 MAXPATHLEN).
+    /// Read a symbolic link target.
     ///
-    /// RFC 1813 §3.3.5 + RFC 7530 §16.11.6: READLINK on a non-symlink
-    /// target MUST return NFS3ERR_INVAL / NFS4ERR_INVAL. Pre-2026-05-15
-    /// any `File` handle returned `Ok(file_contents)`, silently
-    /// type-confusing a regular file as a symlink. The handle-registry
-    /// `is_symlink` gate enforces the RFC contract; callers surface the
-    /// `InvalidArgument` error in the wire response.
+    /// RFC 1813 §3.3.5 + RFC 7530 §16.11.6: READLINK on what is no symlink
+    /// is NFS3ERR_INVAL / NFS4ERR_INVAL.
+    ///
+    /// # Errors
+    /// `InvalidArgument` for that; `NotFound`: the symlink is gone.
     pub async fn readlink(&self, fh: &FileHandle) -> Result<String, GatewayError> {
         if !self.handles.is_symlink(fh) {
             return Err(GatewayError::InvalidArgument(
                 "READLINK on a non-symlink".into(),
             ));
         }
-        let resp = self.read(fh, 0, 4096).await?;
-        String::from_utf8(resp.data)
-            .map_err(|_| GatewayError::ProtocolError("invalid symlink target".into()))
+        match self.node(object_of(fh)).await?.map(|n| n.kind) {
+            Some(NodeKind::Symlink(target)) => Ok(target),
+            _ => Err(gone()),
+        }
     }
 }
 
@@ -1950,6 +1862,10 @@ impl From<&String> for Place {
 
 /// The longest component of a path, as PATHCONF and `FATTR4_MAXNAME` say.
 pub const MAX_NAME_BYTES: usize = 255;
+
+/// The longest target of a symlink: the row holds it, and a client follows no
+/// longer path (`PATH_MAX`).
+const MAX_SYMLINK_BYTES: usize = 4096;
 
 /// Whether this can be the name of an entry in a directory.
 fn is_name(name: &str) -> bool {
@@ -2052,6 +1968,32 @@ enum Resolved {
     /// `dir_index` has another object for the name, or none, or has one that
     /// this node's store does not. This is what the store has.
     Differs(Option<CompositionId>),
+}
+
+fn directory_attrs(fh: &FileHandle) -> NfsAttrs {
+    NfsAttrs {
+        file_type: FileType::Directory,
+        size: 4096,
+        mode: 0o755,
+        nlink: 2,
+        uid: 0,
+        gid: 0,
+        fileid: number(fh),
+        change: number(fh),
+    }
+}
+
+fn symlink_attrs(fh: &FileHandle, target: &str) -> NfsAttrs {
+    NfsAttrs {
+        file_type: FileType::Symlink,
+        size: target.len() as u64,
+        mode: 0o777,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        fileid: number(fh),
+        change: number(fh),
+    }
 }
 
 /// The attributes of a regular file served from its `dir_index` entry.
@@ -2482,7 +2424,7 @@ mod tests {
         let ctx = context_over(std::sync::Arc::new(gateway()));
         let (dir, _) = ctx.mkdir("d").await.unwrap();
         ctx.create_pending_named("file").await.unwrap();
-        let path = ctx.path_in(&dir, "x").unwrap();
+        let path = ctx.path_in(&dir, "x").await.unwrap();
         ctx.rmdir("d").await.unwrap();
         let gone = |failed: Option<GatewayError>| matches!(failed, Some(GatewayError::NotFound(_)));
         let made = ctx
@@ -2500,7 +2442,7 @@ mod tests {
     async fn a_name_is_not_looked_for_in_the_directory_that_came_instead() {
         let ctx = context_over(std::sync::Arc::new(gateway()));
         let (dir, _) = ctx.mkdir("d").await.unwrap();
-        let path = ctx.path_in(&dir, "x").unwrap();
+        let path = ctx.path_in(&dir, "x").await.unwrap();
         ctx.rename_file("d", "e").await.unwrap();
         ctx.mkdir("d").await.unwrap();
         ctx.create_pending_named("d/x").await.unwrap();
@@ -2516,6 +2458,6 @@ mod tests {
         assert!(again(ctx.symlink(&path, "file").await.err()));
         assert!(again(ctx.rename_file(&path, "other").await.err()));
         assert!(again(ctx.rename_file("file", &path).await.err()));
-        assert_eq!(&*ctx.path_in(&dir, "x").unwrap(), "e/x");
+        assert_eq!(&*ctx.path_in(&dir, "x").await.unwrap(), "e/x");
     }
 }

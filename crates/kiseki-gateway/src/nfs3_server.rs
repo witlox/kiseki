@@ -143,6 +143,7 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::NotADirectory => status::NFS3ERR_NOTDIR,
         E::DirectoryNotEmpty => status::NFS3ERR_NOTEMPTY,
         E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
+        E::OperationNotSupported(_) => status::NFS3ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
 }
@@ -191,6 +192,8 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::InsufficientStorage(_) => status::NFS3ERR_NOSPC,
         E::ReadOnlyNamespace => status::NFS3ERR_ROFS,
         E::NotADirectory => status::NFS3ERR_NOTDIR,
+        E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
+        E::OperationNotSupported(_) => status::NFS3ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
 }
@@ -492,7 +495,7 @@ async fn reply_lookup<G: GatewayOps>(
 
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
-    let path = ctx.path_in(&dir, &name);
+    let path = ctx.path_in(&dir, &name).await;
 
     let path = match path {
         Ok(path) => path,
@@ -528,7 +531,7 @@ async fn reply_create<G: GatewayOps>(
 
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
-    let path = ctx.path_in(&dir, &name);
+    let path = ctx.path_in(&dir, &name).await;
 
     let how = match reader.read_u32().unwrap_or(0) {
         1 => CreateHow::Guarded,
@@ -609,7 +612,7 @@ async fn reply_remove<G: GatewayOps>(
 
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
-    let path = ctx.path_in(&dir, &name);
+    let path = ctx.path_in(&dir, &name).await;
 
     let path = match path {
         Ok(path) => path,
@@ -644,10 +647,9 @@ async fn reply_rename<G: GatewayOps>(
     let to_dir = reader.read_opaque().unwrap_or_default();
     let to_name = reader.read_string().unwrap_or_default();
 
-    let paths = ctx
-        .path_in(&from_dir, &from_name)
-        .and_then(|from| Ok((from, ctx.path_in(&to_dir, &to_name)?)));
-    let (from, to) = match paths {
+    let from = ctx.path_in(&from_dir, &from_name).await;
+    let to = ctx.path_in(&to_dir, &to_name).await;
+    let (from, to) = match from.and_then(|from| Ok((from, to?))) {
         Ok(paths) => paths,
         Err(e) => return failed(w, path_failure(&e), 4),
     };
@@ -867,7 +869,7 @@ async fn reply_mkdir<G: GatewayOps>(
 
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
-    let path = ctx.path_in(&dir, &name);
+    let path = ctx.path_in(&dir, &name).await;
     // Skip sattr3 (mode, uid, gid, size, atime, mtime — all optional).
     for _ in 0..6 {
         if reader.read_bool().unwrap_or(false) {
@@ -911,7 +913,7 @@ async fn reply_symlink<G: GatewayOps>(
 
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
-    let path = ctx.path_in(&dir, &name);
+    let path = ctx.path_in(&dir, &name).await;
     // Skip sattr3 (6 optional fields).
     for _ in 0..6 {
         if reader.read_bool().unwrap_or(false) {
@@ -964,7 +966,7 @@ async fn reply_rmdir<G: GatewayOps>(
 
     let dir = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
-    let path = ctx.path_in(&dir, &name);
+    let path = ctx.path_in(&dir, &name).await;
 
     let path = match path {
         Ok(path) => path,

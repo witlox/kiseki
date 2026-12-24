@@ -643,17 +643,71 @@ impl Nfs4Client {
             (op::RENAME, w.into_bytes()),
         ];
         let reply = sess.sequenced_compound(self.minor_version, &ops)?;
-        let rename = op::RENAME.to_be_bytes();
-        let status = reply
-            .windows(4)
-            .rposition(|x| x == rename)
-            .and_then(|p| reply.get(p + 4..p + 8))
-            .map(|b| u32::from_be_bytes(b.try_into().expect("fixed len")));
-        match status {
-            Some(NFS4_OK) => Ok(()),
-            Some(st) => Err(GatewayError::ProtocolError(format!("RENAME: {st}"))),
-            None => Err(GatewayError::ProtocolError("RENAME: no result".into())),
+        result_of(&reply, op::RENAME, "RENAME").map(|_| ())
+    }
+
+    /// Make a directory in the export root, or a symlink if there is a target.
+    ///
+    /// # Errors
+    /// [`GatewayError::ProtocolError`] naming the status the server gave.
+    pub async fn make_by_name(
+        &self,
+        name: &str,
+        link_to: Option<&str>,
+    ) -> Result<(), GatewayError> {
+        let mut w = XdrWriter::new();
+        if let Some(target) = link_to {
+            w.write_u32(5); // NF4LNK
+            w.write_string(target);
+        } else {
+            w.write_u32(2); // NF4DIR
         }
+        w.write_string(name);
+        w.write_u32(0); // attributes: none
+        w.write_opaque(&[]);
+        let ops = [(op::PUTROOTFH, Vec::new()), (op::CREATE, w.into_bytes())];
+        let mut guard = self.ensure_session().await?;
+        let sess = guard.as_mut().ok_or_else(no_session)?;
+        let reply = sess.sequenced_compound(self.minor_version, &ops)?;
+        result_of(&reply, op::CREATE, "CREATE").map(|_| ())
+    }
+
+    /// The target of a symlink in the export root.
+    ///
+    /// # Errors
+    /// [`GatewayError::ProtocolError`] naming the status the server gave.
+    pub async fn read_link_by_name(&self, name: &str) -> Result<String, GatewayError> {
+        let mut w = XdrWriter::new();
+        w.write_string(name);
+        let ops = [
+            (op::PUTROOTFH, Vec::new()),
+            (op::LOOKUP, w.into_bytes()),
+            (op::READLINK, Vec::new()),
+        ];
+        let mut guard = self.ensure_session().await?;
+        let sess = guard.as_mut().ok_or_else(no_session)?;
+        let reply = sess.sequenced_compound(self.minor_version, &ops)?;
+        let looked_up = result_of(&reply, op::LOOKUP, "LOOKUP")?;
+        let target = result_of(looked_up, op::READLINK, "READLINK")?;
+        XdrReader::new(target)
+            .read_string()
+            .map_err(|e| xdr_err(&e))
+    }
+}
+
+fn no_session() -> GatewayError {
+    GatewayError::ProtocolError("no session".into())
+}
+
+/// What follows the status of the last `op` in a COMPOUND's reply.
+fn result_of<'a>(reply: &'a [u8], op: u32, what: &str) -> Result<&'a [u8], GatewayError> {
+    let op = op.to_be_bytes();
+    let at = reply.windows(4).rposition(|x| x == op);
+    let result = at.and_then(|p| reply.get(p + 4..)?.split_first_chunk::<4>());
+    match result.map(|(status, rest)| (u32::from_be_bytes(*status), rest)) {
+        Some((NFS4_OK, rest)) => Ok(rest),
+        Some((st, _)) => Err(GatewayError::ProtocolError(format!("{what}: {st}"))),
+        None => Err(GatewayError::ProtocolError(format!("{what}: no result"))),
     }
 }
 

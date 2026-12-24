@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1089,7 +1089,6 @@
-     if let Some(name) = row.name {
-         if staging.view(store, row.id).is_some() {
-             // The store drops the name the object had.
--            staging.bind_name(row.namespace_id, name, row.id, None);
+@@ -1293,7 +1293,7 @@
          }
      }
-     DeltaOutcome::Applied
+     // The store drops the name the object had.
+-    staging.bind_name(row.namespace_id, name, row.id, None);
++    let _ = name; // MUTANT
+     Ok(())
+ }
+ 

@@ -202,6 +202,36 @@ impl StorageAdminGrpc {
         self
     }
 
+    /// Refuse to split a shard with data (#223). The new shard gets a replay of
+    /// half of the log, and that half gives names away again: an object that was
+    /// overwritten or deleted comes back if what replaced it, or its successor's
+    /// name, is in the other half (I-L8). A payload is sealed, so a delta
+    /// that names nothing cannot be told apart.
+    async fn refuse_data(log: &dyn LogOps, shard: ShardId, tip: u64) -> Result<(), Status> {
+        const BATCH: usize = 1024;
+        for from in (1..=tip).step_by(BATCH) {
+            let deltas = log
+                .read_deltas(kiseki_log::traits::ReadDeltasRequest {
+                    shard_id: shard,
+                    from: kiseki_common::ids::SequenceNumber(from),
+                    to: kiseki_common::ids::SequenceNumber((from + BATCH as u64 - 1).min(tip)),
+                })
+                .await
+                .map_err(|e| Status::internal(format!("split: read source: {e}")))?;
+            let data = |d: &kiseki_log::delta::Delta| {
+                d.header.operation != kiseki_log::delta::OperationType::NamespaceCreate
+            };
+            if deltas.iter().any(data) {
+                return Err(Status::failed_precondition(format!(
+                    "shard {} has data, and a split would bring back what was \
+                     overwritten or deleted (#223)",
+                    shard.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Builder: attach the bootstrap shard id (the single shard the
     /// cluster runs today). W5's `SplitShard` will add dynamic
     /// enumeration; for now `ListShards` returns this single entry.
@@ -1660,6 +1690,8 @@ impl StorageAdminService for StorageAdminGrpc {
                             .to_string(),
                         ));
                     }
+
+                    Self::refuse_data(log.as_ref(), shard, source_info.tip.0).await?;
 
                     if self.cluster_control.is_some() {
                         // 1. Replicate the topology mutation. Apply hook on
@@ -5336,6 +5368,55 @@ mod tests {
         );
         let grpc = StorageAdminGrpc::for_tests().with_log_store(log);
         (grpc, shard)
+    }
+
+    /// A split replays half of the log, and would bring old names back.
+    #[tokio::test]
+    async fn a_shard_with_data_is_not_split() {
+        use kiseki_log::delta::OperationType;
+        for (last, code) in [
+            (OperationType::NamespaceCreate, None),
+            (OperationType::Create, Some(tonic::Code::FailedPrecondition)),
+            (OperationType::Rename, Some(tonic::Code::FailedPrecondition)),
+        ] {
+            let (grpc, shard) = fixture_with_log();
+            let log = grpc.log_store.clone().unwrap();
+            // More than one read of the log.
+            for n in 0..=1024 {
+                let append = kiseki_log::traits::AppendDeltaRequest {
+                    shard_id: shard,
+                    tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::nil()),
+                    operation: if n == 1024 {
+                        last
+                    } else {
+                        OperationType::NamespaceCreate
+                    },
+                    timestamp: kiseki_common::time::DeltaTimestamp {
+                        hlc: kiseki_common::time::HybridLogicalClock {
+                            physical_ms: 0,
+                            logical: 0,
+                            node_id: kiseki_common::ids::NodeId(1),
+                        },
+                        wall: kiseki_common::time::WallTime {
+                            millis_since_epoch: 0,
+                            timezone: "UTC".into(),
+                        },
+                        quality: kiseki_common::time::ClockQuality::Ntp,
+                    },
+                    hashed_key: [1; 32],
+                    chunk_refs: vec![],
+                    payload: vec![1],
+                    has_inline_data: false,
+                };
+                log.append_delta(append).await.unwrap();
+            }
+            let request = pb::SplitShardRequest {
+                shard_id: shard.0.to_string(),
+                pivot_key: String::new(),
+            };
+            let answer = grpc.split_shard(Request::new(request)).await;
+            assert_eq!(answer.err().map(|e| e.code()), code, "{last:?}");
+        }
     }
 
     #[tokio::test]

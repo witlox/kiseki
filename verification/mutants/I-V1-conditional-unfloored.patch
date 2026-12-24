@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3927,7 +3927,7 @@
-         // writes racing on different nodes; see
+@@ -4364,7 +4364,7 @@
          // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
+         // The same for a name that may be a directory's, on any node.
          let barrier = std::time::Instant::now();
--        if req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? {
-+        if false && req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? { // MUTANT
+-        let judged = req.conditional.is_some()
++        let judged = false // MUTANT
+             || (req.name.is_some() && self.may_have_directories(req.namespace_id)?);
+         if judged && !self.await_posix_read_floor(req.namespace_id).await? {
              // Confirmed unknown: the answer `create` gives without a condition.
-             return Err(GatewayError::NamespaceNotFound(
-                 kiseki_composition::error::CompositionError::NamespaceNotFound(req.namespace_id)

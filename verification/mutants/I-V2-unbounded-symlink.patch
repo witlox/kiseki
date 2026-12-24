@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1761,7 +1761,7 @@
+         name: impl Into<Place> + Send,
+         target: &str,
+     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
+-        if target.len() > MAX_SYMLINK_BYTES {
++        if target.len() > usize::MAX - 1 { // MUTANT
+             return Err(GatewayError::NameTooLong);
+         }
+         let kind = NodeKind::Symlink(target.to_owned());

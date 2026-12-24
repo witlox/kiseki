@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -221,7 +221,7 @@
+             let data = |d: &kiseki_log::delta::Delta| {
+                 d.header.operation != kiseki_log::delta::OperationType::NamespaceCreate
+             };
+-            if deltas.iter().any(data) {
++            if false && deltas.iter().any(data) { // MUTANT
+                 return Err(Status::failed_precondition(format!(
+                     "shard {} has data, and a split would bring back what was \
+                      overwritten or deleted (#223)",

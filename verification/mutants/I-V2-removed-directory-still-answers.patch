@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -422,7 +422,7 @@
-         // to NFS3ERR_IO — kernel ext4 dentry cache marked the new
-         // entry as `??????????` and `mkdir(1)` returned non-zero.
+@@ -369,7 +369,7 @@
+     /// Get attributes for a file handle.
+     pub async fn getattr(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
          if self.handles.is_directory(fh) {
--            self.directory(fh)?;
-+            let _ = self.directory(fh); // MUTANT
-             return Ok(NfsAttrs {
-                 file_type: FileType::Directory,
-                 size: 4096,
+-            self.directory(fh).await?;
++            let _ = self.directory(fh).await; // MUTANT
+             return Ok(directory_attrs(fh));
+         }
+         if self.handles.is_symlink(fh) {

@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1611,10 +1611,7 @@
+@@ -1561,10 +1561,7 @@
              }
              // Each name in it has its own entry in the log, so they cannot
              // move at once yet. `mv` copies on this answer.
@@ -11,5 +11,5 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 -            })?;
 +            // MUTANT: what is in it stays behind.
          }
-         if !entry.local {
-             let id = entry.composition_id;
+         if !is_file {
+             let id = object_of(&source_fh);

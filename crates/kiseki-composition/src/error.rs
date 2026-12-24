@@ -29,6 +29,14 @@ pub enum CompositionError {
     #[error("too many writes are waiting to enter the log")]
     PendingFull,
 
+    /// A directory has the name, and an object does not take it.
+    #[error("a directory has this name")]
+    NameIsDirectory,
+
+    /// Something has the name already.
+    #[error("the name is taken")]
+    NameTaken,
+
     /// Multipart upload not found.
     #[error("multipart upload not found: {0}")]
     MultipartNotFound(String),

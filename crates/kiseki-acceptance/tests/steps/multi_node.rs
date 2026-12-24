@@ -1614,6 +1614,59 @@ async fn then_rename_is_everywhere(w: &mut KisekiWorld) {
     }
 }
 
+/// The first answer that is not "retry later".
+async fn nfs_answer<T, F>(ask: impl Fn() -> F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, kiseki_gateway::error::GatewayError>>,
+{
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match ask().await {
+            Err(e) if is_delay(&e) && std::time::Instant::now() < deadline => {}
+            answer => return answer.map_err(|e| e.to_string()),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[when("a client makes a directory and a symlink over NFSv4 on a follower")]
+async fn when_nfs_makes_nodes(w: &mut KisekiWorld) {
+    let node = i_v3_reader(w, "a follower").await;
+    let name = format!("made-{}", uuid::Uuid::new_v4().simple());
+    let nfs = nfs_client(w, node);
+    let dir = nfs_answer(|| nfs.make_by_name(&name, None)).await;
+    assert_eq!(dir, Ok(()), "I-V2: node-{node} made no directory");
+    let link = format!("{name}-link");
+    let link = nfs_answer(|| nfs.make_by_name(&link, Some(&name))).await;
+    assert_eq!(link, Ok(()), "I-V2: node-{node} made no symlink");
+    let s = &mut w.cluster.name_index_state;
+    s.insert("v2_made".to_owned(), name);
+    s.insert("v2_made_on".to_owned(), node.to_string());
+}
+
+/// A directory is seen by the refusal to make it again.
+#[then("every node's first NFSv4 answer has both")]
+async fn then_nodes_are_everywhere(w: &mut KisekiWorld) {
+    let name = w.cluster.name_index_state["v2_made"].clone();
+    let link = format!("{name}-link");
+    for node in 1..=3 {
+        let nfs = nfs_client(w, node);
+        let target = nfs_answer(|| nfs.read_link_by_name(&link)).await;
+        assert_eq!(target.as_ref(), Ok(&name), "I-V2: node-{node}");
+        let again = nfs_answer(|| nfs.make_by_name(&name, None)).await;
+        let there = again.as_ref().is_err_and(|e| e.ends_with("failed: 17"));
+        assert!(there, "I-V2: node-{node} has no directory: {again:?}");
+    }
+}
+
+#[when("that follower is killed and restarted")]
+async fn when_that_follower_restarts(w: &mut KisekiWorld) {
+    let node = w.cluster.name_index_state["v2_made_on"].parse().unwrap();
+    let cluster = cluster_mut(w);
+    cluster.kill_node(node).await.unwrap();
+    cluster.restart_node(node).await.unwrap();
+}
+
 #[then(regex = r"^within (\d+) seconds the acknowledged object is readable from the new leader$")]
 async fn then_acked_object_readable(w: &mut KisekiWorld, secs: u64) {
     let key = w.cluster.name_index_state["l2_key"].clone();

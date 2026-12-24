@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -159,7 +159,7 @@
+                     let key = (*ns, name.token);
+                     let (holder, stored) = self.at(store, key)?;
+                     let before = self.of(store, *id)?;
+-                    if lww_accepts_bind(stored, *seq) {
++                    let _ = stored; if true { // MUTANT
+                         if let Some(holder) = holder {
+                             self.of.insert(holder, None);
+                         }

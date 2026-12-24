@@ -188,6 +188,35 @@ impl<G: GatewayOps> NfsGateway<G> {
             .await
     }
 
+    /// See [`GatewayOps::node`].
+    ///
+    /// # Errors
+    /// The store or the tenant's key cannot answer.
+    pub async fn node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        id: CompositionId,
+    ) -> Result<Option<crate::ops::NodeInfo>, GatewayError> {
+        self.inner.node(tenant_id, namespace_id, id).await
+    }
+
+    /// See [`GatewayOps::create_node`].
+    ///
+    /// # Errors
+    /// `AlreadyExists`: the name is taken.
+    pub async fn create_node(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        name: &str,
+        node: kiseki_composition::node::NodeCreate,
+    ) -> Result<CompositionId, GatewayError> {
+        self.inner
+            .create_node(tenant_id, namespace_id, name, node)
+            .await
+    }
+
     /// See [`GatewayOps::current_name`].
     ///
     /// # Errors
@@ -215,9 +244,7 @@ impl<G: GatewayOps> NfsGateway<G> {
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<Option<kiseki_common::ids::CompositionId>, GatewayError> {
-        self.inner
-            .lookup_object_by_name(tenant_id, namespace_id, name)
-            .await
+        self.inner.lookup_node(tenant_id, namespace_id, name).await
     }
 
     /// Enumerate replicated `(name, composition_id, size)` bindings for
@@ -228,7 +255,7 @@ impl<G: GatewayOps> NfsGateway<G> {
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
-        self.inner.list_named(tenant_id, namespace_id, None).await
+        self.inner.list_nodes(tenant_id, namespace_id).await
     }
 
     /// Mirrors `GatewayOps::rename_object`.
@@ -269,6 +296,19 @@ impl<G: GatewayOps> NfsGateway<G> {
     ) -> Result<(), GatewayError> {
         self.inner
             .delete(tenant_id, namespace_id, composition_id)
+            .await
+    }
+
+    /// Mirrors `GatewayOps::delete_node`.
+    pub async fn delete_node(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        id: kiseki_common::ids::CompositionId,
+        name: &str,
+    ) -> Result<(), GatewayError> {
+        self.inner
+            .delete_node(tenant_id, namespace_id, id, name)
             .await
     }
 }

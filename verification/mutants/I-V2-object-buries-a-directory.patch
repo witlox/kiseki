@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4365,7 +4365,7 @@
+         // The same for a name that may be a directory's, on any node.
+         let barrier = std::time::Instant::now();
+         let judged = req.conditional.is_some()
+-            || (req.name.is_some() && self.may_have_directories(req.namespace_id)?);
++            || false; // MUTANT
+         if judged && !self.await_posix_read_floor(req.namespace_id).await? {
+             // Confirmed unknown: the answer `create` gives without a condition.
+             return Err(GatewayError::NamespaceNotFound(

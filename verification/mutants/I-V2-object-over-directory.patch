@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -1723,7 +1723,7 @@
+             return Ok(());
+         };
+         match self.storage.get(id)? {
+-            Some(row) if row.node.is_directory() => Err(CompositionError::NameIsDirectory),
++            Some(row) if row.node.is_directory() => Ok(()), // MUTANT
+             _ => Ok(()),
+         }
+     }
