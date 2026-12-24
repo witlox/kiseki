@@ -256,6 +256,15 @@ and at 2 million writes in that state the shard refuses new S3 and
 native writes. A node that is stopped with SIGTERM before a reboot is
 not in this state.
 
+**A node that never comes back** has to be drained, and while all the
+other nodes are up and none is in the state above. Each of its shards
+then stops counting it and removes it, and no acknowledged write is
+lost. As long as another voter of a shard is away or unsure, that shard
+keeps the dead node as a voter, the drain waits, and the leader logs
+`drain: voter not fenced; not removed`. So drain a dead node soon: a
+second loss before that can block the shard until one of the two is
+back with its disk.
+
 **After restoring a node's data directory from a backup,** delete the
 file `starts` in it before the first start. It counts the node's
 starts, so that a node never orders two writes at the same position.

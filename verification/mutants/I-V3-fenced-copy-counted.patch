@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
+index 8cb24be3..4afe53cb 100644
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -342,7 +342,7 @@ impl Count {
+ 
+     /// How many copies of intent `i` count.
+     fn counted(&self, i: usize) -> usize {
+-        let counts = |node: &&u64| !self.fenced.contains(node);
++        let counts = |_: &&u64| true;
+         self.copies[i].iter().filter(counts).count()
+     }
+ 

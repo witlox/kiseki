@@ -624,6 +624,12 @@ impl OpenRaftLogStore {
         self.raft.is_leader()
     }
 
+    /// The term in which this node leads the shard, if it does.
+    pub(crate) fn leading_term(&self) -> Option<u64> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        (metrics.current_leader == Some(metrics.id)).then_some(metrics.current_term)
+    }
+
     /// The node id this shard's Raft group currently regards as leader, if any
     /// (ADR-047 `LeaderSink` — the `put_intent_and_fan` fan-includes-leader
     /// target). `None` during an election (no committed leader). Read from the

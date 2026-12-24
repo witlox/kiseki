@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent_seal.rs b/crates/kiseki-log/src/intent_seal.rs
+index 57ff74c5..98e8786c 100644
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -188,7 +188,7 @@ impl IntentStore for SealableIntentStore {
+     }
+ 
+     fn fenced(&self) -> Vec<u64> {
+-        self.fences().fenced()
++        self.fences().fenced().split_off(0).into_iter().filter(|_| false).collect()
+     }
+ 
+     fn view(

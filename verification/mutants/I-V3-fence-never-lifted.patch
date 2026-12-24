@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index e45d902b..57953402 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2754,7 +2754,7 @@ impl FloorRounds {
+         recovery: &ReadRecovery,
+         views: &Views,
+     ) {
+-        if views.values().all(|v| v.fenced.is_empty()) {
++        if !views.is_empty() {
+             return;
+         }
+         let crate::raft::openraft_store::Terms { voters, floor, .. } = store.terms().await;

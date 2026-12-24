@@ -40,6 +40,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
 use kiseki_common::ids::{NodeId, ShardId};
 use kiseki_common::time::HybridLogicalClock;
 use kiseki_proto::v1::AppendChunkAndDeltaRequest as ProtoChunkAppendReq;
@@ -48,6 +49,7 @@ use serde::{Deserialize, Serialize};
 
 use kiseki_raft::tcp_transport::{rpc_call_aux, DispatchOutcome, ShardDispatch};
 
+use crate::fence::FenceOrder;
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
 use crate::round::Views;
@@ -132,6 +134,13 @@ pub const READ_BARRIER_TAG: &str = "read_barrier";
 /// `kiseki_raft::transport_metrics::op::INTENT_SEAL_AND_GATHER` MUST equal
 /// this string verbatim.
 pub const INTENT_SEAL_AND_GATHER_TAG: &str = "intent_seal_and_gather";
+
+/// Ask a voter to fence another one that does not answer, or to lift such a
+/// fence (ADR-047 R3-9). The request is a [`FenceOrder`]; the answer says
+/// whether it is noted.
+///
+/// `kiseki_raft::transport_metrics::op::INTENT_FENCE` MUST equal this.
+pub const INTENT_FENCE_TAG: &str = "intent_fence";
 
 /// I-CS2 aux tag: an object read whose node's confirmation is older than
 /// its staleness bound asks the shard leader for a tip confirmed by
@@ -228,6 +237,16 @@ impl WireIntent {
     }
 }
 
+/// A voter's answer to a put.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct PutAnswer {
+    /// For each intent of the batch, whether the voter holds it.
+    pub(crate) held: Vec<bool>,
+    /// The voters whose copies must not count (ADR-047 R3-9), read after the
+    /// batch was stored.
+    pub(crate) fenced: Vec<u64>,
+}
+
 /// Wire form of a [`VoterView`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WireView {
@@ -236,6 +255,7 @@ struct WireView {
     promise: Option<PerspectiveSeq>,
     sealed: bool,
     wall_ms: u64,
+    fenced: Vec<u64>,
 }
 
 impl From<&VoterView> for WireView {
@@ -246,6 +266,7 @@ impl From<&VoterView> for WireView {
             promise: view.promise,
             sealed: view.sealed,
             wall_ms: view.wall_ms,
+            fenced: view.fenced.clone(),
         }
     }
 }
@@ -261,6 +282,7 @@ impl WireView {
             promise: self.promise,
             sealed: self.sealed,
             wall_ms: self.wall_ms,
+            fenced: self.fenced,
         })
     }
 }
@@ -303,6 +325,7 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
             Box::pin(async move {
                 match tag.as_str() {
                     INTENT_SEAL_AND_GATHER_TAG => encode_view(&tag, store.seal_and_view().await),
+                    INTENT_FENCE_TAG => serve_fence(&payload, &*store),
                     INTENT_GATHER_PENDING_TAG => {
                         match postcard::from_bytes::<Option<PerspectiveSeq>>(&payload) {
                             Ok(promise) => encode_view(&tag, store.view(promise).await),
@@ -324,8 +347,8 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                     }
                     INTENT_PUT_TAG => {
                         // W12 (2026-06-02): the wire is now a BATCH —
-                        // `Vec<WireIntent>` in, `Vec<bool>` out (one bool per
-                        // input intent, true = durable on this replica). The
+                        // `Vec<WireIntent>` in, `PutAnswer` out (one bool per
+                        // input intent, true = held by this replica). The
                         // producer-side coalescer fans up to
                         // KISEKI_INTENT_FAN_BATCH_MAX intents per RPC; the
                         // receiver decodes the whole batch and does ONE
@@ -380,7 +403,10 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                         let n = intents.len();
                         if INTENT_PUT_DENY_INCOMING.load(std::sync::atomic::Ordering::Relaxed) {
                             tracing::warn!(n, "IntentSync intent_put refused: test deny knob set");
-                            return encode_ok(&vec![false; n]);
+                            return encode_ok(&PutAnswer {
+                                held: vec![false; n],
+                                fenced: Vec::new(),
+                            });
                         }
                         // ADR-047 hot-path timer (aux.store_put) — local
                         // IntentStore write on the peer, submit-to-complete.
@@ -406,7 +432,10 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                                     "put_batch must return one outcome per input"
                                 );
                                 kiseki_tracing::hot_span!("aux.encode_response", {
-                                    encode_ok(&acks)
+                                    encode_ok(&PutAnswer {
+                                        held: acks,
+                                        fenced: store.fenced(),
+                                    })
                                 })
                             }
                             Err(e) => {
@@ -422,6 +451,18 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
             })
         },
     )
+}
+
+/// Serve [`INTENT_FENCE_TAG`].
+fn serve_fence(payload: &[u8], store: &dyn IntentStore) -> DispatchOutcome {
+    let Ok(order) = postcard::from_bytes::<FenceOrder>(payload) else {
+        return DispatchOutcome::ParseError;
+    };
+    let noted = store.set_fence(order);
+    if let Err(e) = &noted {
+        tracing::warn!(error = %e, ?order, "fence not noted");
+    }
+    encode_ok(&noted.is_ok())
 }
 
 /// A voter that cannot answer truthfully does not answer.
@@ -577,10 +618,52 @@ pub async fn seal_and_gather(
     shard_id: ShardId,
     tls_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> Result<VoterView, IntentError> {
-    let wire: WireView = rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, tls_config, &())
-        .await
-        .map_err(|e| IntentError::Fjall(format!("seal_and_gather {addr}: {e}")))?;
-    wire.into_view()
+    let call = rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, tls_config, &());
+    view_within(INTENT_SEAL_TIMEOUT, "seal_and_gather", addr, call).await
+}
+
+/// How long a voter that is to be removed has to seal itself. After that the
+/// others fence it. A drain waits at least this long for each shard of a node that is
+/// off the network.
+const INTENT_SEAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The view of the voter at `addr`.
+///
+/// # Errors
+/// It did not answer in time.
+pub(crate) async fn fetch_view(addr: &str, shard_id: ShardId) -> Result<VoterView, IntentError> {
+    let promise = None::<PerspectiveSeq>;
+    let call = rpc_call_aux(addr, shard_id, INTENT_GATHER_PENDING_TAG, None, &promise);
+    view_within(INTENT_GATHER_PEER_TIMEOUT, "gather", addr, call).await
+}
+
+/// Client half of [`INTENT_FENCE_TAG`].
+///
+/// # Errors
+/// The voter at `addr` did not answer in time, or could not note it.
+pub(crate) async fn set_fence(
+    addr: &str,
+    shard_id: ShardId,
+    order: FenceOrder,
+) -> Result<(), IntentError> {
+    let call = rpc_call_aux::<_, bool>(addr, shard_id, INTENT_FENCE_TAG, None, &order);
+    match tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await {
+        Ok(Ok(true)) => Ok(()),
+        other => Err(IntentError::Fjall(format!("fence {addr}: {other:?}"))),
+    }
+}
+
+async fn view_within(
+    limit: std::time::Duration,
+    what: &str,
+    addr: &str,
+    call: impl std::future::Future<Output = std::io::Result<WireView>>,
+) -> Result<VoterView, IntentError> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(Ok(wire)) => wire.into_view(),
+        Ok(Err(e)) => Err(IntentError::Fjall(format!("{what} {addr}: {e}"))),
+        Err(_) => Err(IntentError::Fjall(format!("{what} {addr}: no answer"))),
+    }
 }
 
 /// Client half of [`INTENT_RESTORED_TAG`]: tell the voter at `addr` that its
@@ -779,8 +862,17 @@ impl TransportIntentGatherer {
 /// the recovery threshold.
 const INTENT_GATHER_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a gather that has enough answers waits for each further one. A
+/// machine without power must not hold up every read barrier for
+/// [`INTENT_GATHER_PEER_TIMEOUT`].
+const INTENT_GATHER_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
 impl PeerIntentGatherer for TransportIntentGatherer {
-    async fn gather(&self, promise: Option<PerspectiveSeq>) -> Result<Views, IntentError> {
+    async fn gather(
+        &self,
+        promise: Option<PerspectiveSeq>,
+        enough: &(dyn Fn(&Views) -> bool + Sync),
+    ) -> Result<Views, IntentError> {
         // Concurrent, each under its own timeout: a peer that hangs is
         // omitted like one that is down, and costs the round one timeout.
         let ask = |peer: Peer| async move {
@@ -794,9 +886,17 @@ impl PeerIntentGatherer for TransportIntentGatherer {
             let answer = tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await;
             (peer, answer)
         };
-        let answers = futures::future::join_all(self.current_peers().into_iter().map(ask)).await;
+        let mut asked: FuturesUnordered<_> = self.current_peers().into_iter().map(ask).collect();
         let mut views = Views::new();
-        for (peer, answer) in answers {
+        loop {
+            let limit = if enough(&views) {
+                INTENT_GATHER_GRACE
+            } else {
+                INTENT_GATHER_PEER_TIMEOUT
+            };
+            let Ok(Some((peer, answer))) = tokio::time::timeout(limit, asked.next()).await else {
+                break;
+            };
             match answer {
                 // A decode fault of a peer that did answer is a protocol
                 // fault, not an absent peer: the round fails.
@@ -883,10 +983,27 @@ mod tests {
             "intent_seal_and_gather tag drift — metric label out of sync"
         );
         assert_eq!(
+            INTENT_FENCE_TAG,
+            kiseki_raft::transport_metrics::op::INTENT_FENCE,
+            "intent_fence tag drift — metric label out of sync"
+        );
+        assert_eq!(
             INTENT_RESTORED_TAG,
             kiseki_raft::transport_metrics::op::INTENT_RESTORED,
             "intent_restored tag drift — metric label out of sync"
         );
+    }
+
+    /// A machine that is gone may leave its connections open. The removal of
+    /// its voter must not wait for them.
+    #[tokio::test]
+    async fn a_voter_that_accepts_and_never_answers_is_not_waited_for() {
+        let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = hang.local_addr().unwrap().to_string();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let asked = seal_and_gather(&addr, shard, None);
+        let answer = tokio::time::timeout(INTENT_SEAL_TIMEOUT * 2, asked).await;
+        assert!(answer.expect("it waits").is_err());
     }
 
     /// A non-trivial append: real `chunk_refs`, payload, operation, and a

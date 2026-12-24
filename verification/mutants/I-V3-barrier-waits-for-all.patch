@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index e45d902b..bc188012 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3092,7 +3092,7 @@ async fn run_supervisor_loop<S, G, A>(
+                     rounds.local,
+                     &*prune_store,
+                     &read_recovery,
+-                    Some(min_acks),
++                    None,
+                     begin,
+                 )
+                 .await

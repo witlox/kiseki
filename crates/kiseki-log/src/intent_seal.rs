@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::fence::{FenceOrder, Fences};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, PutOutcome, WriteIntent};
 use crate::voter::{wall_ms, Opening, Voter, VoterView};
 use futures::future::BoxFuture;
@@ -48,6 +49,7 @@ pub struct SealableIntentStore {
     gate: tokio::sync::RwLock<()>,
     marker: Option<PathBuf>,
     voter: Mutex<Voter>,
+    fences: Mutex<Fences>,
     /// The time the settled floors of the node's shards have reached. It
     /// counts as the node's clock where the wall clock is behind it, or a
     /// correction of the clocks backwards would stop the acks.
@@ -65,6 +67,7 @@ impl SealableIntentStore {
             gate: tokio::sync::RwLock::new(()),
             marker: None,
             voter: Mutex::default(),
+            fences: Mutex::default(),
             settled_ms: Arc::default(),
         }
     }
@@ -99,6 +102,30 @@ impl SealableIntentStore {
 
     fn voter(&self) -> MutexGuard<'_, Voter> {
         self.voter.lock().lock_or_die("intent_seal.voter")
+    }
+
+    fn fences(&self) -> MutexGuard<'_, Fences> {
+        self.fences.lock().lock_or_die("intent_seal.fences")
+    }
+
+    /// This voter's view.
+    fn answer(&self) -> Result<VoterView, IntentError> {
+        let pending = self.inner.pending()?;
+        let view = self.voter().view(pending, self.is_sealed());
+        Ok(VoterView {
+            fenced: self.fenced(),
+            ..view
+        })
+    }
+
+    /// Keep the fences in the file at `path`, which has to be on the disk of
+    /// the shard's Raft log ([`crate::fence`]).
+    ///
+    /// # Errors
+    /// The file cannot be read. The voter must not serve then.
+    pub fn with_fences_at(mut self, path: PathBuf) -> std::io::Result<Self> {
+        self.fences = Mutex::new(Fences::open(path)?);
+        Ok(self)
     }
 
     fn persist_marker(&self) -> Result<(), IntentError> {
@@ -152,9 +179,16 @@ impl IntentStore for SealableIntentStore {
                 self.persist_marker()?;
                 self.sealed.store(true, Ordering::Release);
             }
-            let pending = self.inner.pending()?;
-            Ok(self.voter().view(pending, true))
+            self.answer()
         })
+    }
+
+    fn set_fence(&self, order: FenceOrder) -> Result<(), IntentError> {
+        Ok(self.fences().set(order)?)
+    }
+
+    fn fenced(&self) -> Vec<u64> {
+        self.fences().fenced()
     }
 
     fn view(
@@ -167,8 +201,7 @@ impl IntentStore for SealableIntentStore {
                 self.voter().promise(floor)?;
             }
             // Acks given since are in it too, which does no harm.
-            let pending = self.inner.pending()?;
-            Ok(self.voter().view(pending, self.is_sealed()))
+            self.answer()
         })
     }
 

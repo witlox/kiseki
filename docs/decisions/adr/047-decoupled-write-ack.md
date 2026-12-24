@@ -203,7 +203,8 @@ before `F'`.
   also those above `F'`, is in the log. The leader then tells it so, naming the number it answered under. Under any
   other number the voter ignores the message. The leader must have known the number *before* it asked: a voter that
   rebooted while the others were answering lost what it acknowledged after they had answered.
-- **Election recovery and read barriers count complete voters too,** the same `T`, or all `N`. Otherwise one voter
+- **Election recovery and read barriers count complete voters too,** the same `T`, or all `N`. They end 0.2 s after `T`
+  have answered: one machine without power must not hold up every barrier. Otherwise one voter
   that lost power and one that is cut off hide an acknowledged write from a barrier
   (`specs/escalations/2026-12-24-a-barrier-counts-a-voter-that-lost-its-last-writes.md`).
 - **A voter that lost its disk does not vote** (`2026-12-24-a-voter-that-lost-its-disk-still-votes.md`, not built; this
@@ -214,7 +215,7 @@ before `F'`.
   same applied state, not from Raft's metrics, which can be ahead of what is applied. A voter
   added after the round promised nothing, so without this rule two new voters could acknowledge an old `s`.
 - A removed voter is sealed and gathered first. Built for the drain (I-V3, F2). The unsealed `remove_member` becomes
-  private.
+  private. One that does not answer is fenced by the others (R3-9).
 - It mints the sequence after it has waited for the backlog, not before. The payload carries the sequence and is sealed
   above the log, so the wait becomes a call of its own that the gateway makes first.
 - Applying `SettleFloor`, or a snapshot that carries `F`, merges `F + lag` into the node's clock. A node with a slow
@@ -256,6 +257,49 @@ and incorporates what they hold, moves the range, and then unseals. That is not 
 it would take away what `I-L15` is tested with, for a gap that is there today, that only a shard without data has, and
 that no installation can meet.
 
+### R3-9. Removing a voter that does not answer
+ADR-035 §3 removes a failed node without its participation. A voter `D` cannot simply be removed: a write acknowledged
+by `D` and one other voter would be on one of the voters that are left, and the overlap (R3-2) would miss it. But every
+acknowledgement that counts `D` also counts another voter, because it needs a majority of at least two. So the others
+can end `D`'s part. If `D` has not sealed itself within 3 s, the leader does this:
+1. It asks **every other voter**, itself included, for its view. All must answer and be complete (R3-3), or it stops
+   here: the barrier of step 3 could fail, and a fence that leads to no removal only takes away copies that `D` may still
+   give to others.
+2. It asks them all to *fence* `D`: each notes `D` durably and then says so. All must.
+3. The removal goes on as after a seal: a recovery round that begins now, and a barrier, bring everything acknowledged
+   into the log. The round does not count `D`: it may answer, and store a copy after that. Then the membership changes,
+   if it is still the one that was asked.
+
+**Every answer to a put names the voters that the answering one has fenced,** read after the put is stored. An ingress
+node does not count the copy of a voter that any answer for the write names, whichever came first, and also if the
+copy is its own.
+
+**The fence lies beside the Raft log,** not beside the intent store, which may be on another disk: a voter that loses
+its intents goes on voting, and must still name `D`. It stays when `D` is removed, because `D` can come back with the old
+membership and acknowledge with one of the others.
+
+**It is lifted** by the leader's next pull once `D` is a voter in the applied membership, is not being removed, and has
+promised the shard's floor: the removal failed, the drain was cancelled, or `D` became a voter again. The floor may have
+moved without `D` in the meantime. Each request carries the leader's term and a number that also grows over restarts of
+the leader, which can lead again in the same term. A voter refuses one that is older than what it has seen.
+
+**Why nothing is lost.** `D` can be counted together with any other voter, so all of them have to fence it. Let `s` be
+acknowledged by a set `A` with `D`, at least `a` voters (R3-2). None of the other `a − 1` named `D`, so each stored `s`
+before it noted the fence, and so before the round of step 3 began. That round has `T` complete voters among the `N − 1`
+others, and `(a − 1) + T > N − 1`, so it finds `s`, also if `D` stored it later. An acknowledgement that does not count
+`D` has all its copies on voters that stay.
+
+**Limits.**
+- If one of the others is not complete or does not answer, `D` is not removed, and the drain waits. Then a write
+  acknowledged by `D` and that voter only could be lost. So **two dead voters of one shard block each other**, also with 5
+  voters, where a quorum is still up. That can happen to the bootstrap shard, which every node votes in. What an operator
+  may accept here is open (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`).
+- While `D` is fenced and still a voter, the others need a majority without it. With `{D,2,3,4}` that is all three.
+- A voter that loses the disk of its Raft log loses its fences too. It must not vote then (R3-3, last point; not built).
+- A fence can outlast its reason for a while: on a shard without writes, until the next write moves the floor; and while
+  the drain tries again and another voter is silent.
+- A seal is not lifted when the removal fails. That is owed.
+
 ### Costs and limits
 - One synced promise per voter, round and shard, only when there is something to settle. Puts wait for that sync.
 - `S` holds about 15–20 s of writes, some 400,000 sequences at 20,000 writes/s, a few MB. A voter that hangs stretches
@@ -264,8 +308,8 @@ that no installation can meet.
   `N = 3, a = 2` this happens with one voter gone and another back from a power loss: both acknowledge writes, and the
   second cannot become complete without the first. With `a = 1`, or 5 voters and `a = 2`, one or two voters away are
   enough. At 500,000 entries the leader alarms. At 2,000,000 the ingress refuses new intents (503), which is 100 s at
-  20,000 writes/s. It never forgets an entry. The way out is to bring back the missing voter. One that is dead cannot be
-  replaced yet (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`).
+  20,000 writes/s. It never forgets an entry. The way out is to bring back the missing voter. One that is dead can
+  be drained while all others are up and complete (R3-9).
 - With `N = 3, a = 2`, a voter that is gone and another back from a power loss also stop barriers and election recovery
   until the first is back: POSIX reads and reads with a token answer unavailable. After a leader change nothing is
   incorporated until then either.

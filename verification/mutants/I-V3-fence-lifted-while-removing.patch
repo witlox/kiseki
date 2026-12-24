@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index 5e8f1a14..7e77c1af 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2519,7 +2519,7 @@ impl ReadRecovery {
+     /// removed. A removal that begins later has a later stamp.
+     fn lift_stamp(&self, node: u64, term: u64) -> Option<FenceStamp> {
+         let removing = self.removing();
+-        (*removing != Some(node)).then(|| self.fence_stamp(term))
++        (*removing != None || removing.is_none()).then(|| self.fence_stamp(term))
+     }
+ }
+ 

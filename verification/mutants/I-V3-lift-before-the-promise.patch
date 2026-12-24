@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index d867c108..a9cfa7a4 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -108,7 +108,7 @@ pub(crate) fn liftable(
+     voters: &BTreeSet<u64>,
+     floor: Option<PerspectiveSeq>,
+ ) -> Vec<(NodeId, u64)> {
+-    let promised = |n: &u64| views.get(&NodeId(*n)).is_some_and(|v| v.promise >= floor);
++    let promised = |n: &u64| views.get(&NodeId(*n)).is_some_and(|v| v.promise >= floor || floor.is_some());
+     let of = |(by, view): (&NodeId, &VoterView)| {
+         let nodes = view.fenced.iter().copied();
+         let nodes = nodes.filter(|n| voters.contains(n) && promised(n));

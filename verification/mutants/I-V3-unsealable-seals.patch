@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-log/src/intent.rs b/crates/kiseki-log/src/intent.rs
-index 2ce0d115..7db6fde0 100644
+index 2cc2cca5..2375fd75 100644
 --- a/crates/kiseki-log/src/intent.rs
 +++ b/crates/kiseki-log/src/intent.rs
-@@ -271,7 +271,12 @@ pub trait IntentStore: Send + Sync {
+@@ -272,7 +272,12 @@ pub trait IntentStore: Send + Sync {
      /// # Errors
      /// [`IntentError::NotSealable`] by default; backing-store faults.
      fn seal_and_view(&self) -> BoxFuture<'_, Result<VoterView, IntentError>> {
@@ -15,4 +15,4 @@ index 2ce0d115..7db6fde0 100644
 +        Box::pin(std::future::ready(self.pending().map(sealed)))
      }
  
-     /// This voter's view (ADR-047 R3-2). With a `promise`, first promise
+     /// Fence a voter or lift its fence, durably (ADR-047 R3-9). The copies of

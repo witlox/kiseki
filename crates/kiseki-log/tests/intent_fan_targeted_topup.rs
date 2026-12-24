@@ -192,7 +192,7 @@ fn coalescer_config(
         resolver: Arc::new(move || {
             let quorum = Quorum {
                 voters: peers.len() + 1,
-                local_is_voter: true,
+                local: Some(NodeId(1)),
                 peers: peers.clone(),
                 leader: leader_id,
                 min_acks: Some(2),

@@ -112,6 +112,14 @@ impl Cluster {
         drop(self.up.remove(&node));
     }
 
+    /// Stop a node the way a machine without power does: it takes
+    /// connections, or seems to, and answers nothing, until the listener is
+    /// dropped.
+    fn silence(&mut self, node: u64) -> std::net::TcpListener {
+        self.stop(node);
+        std::net::TcpListener::bind(&self.peers[&node]).unwrap()
+    }
+
     fn intents(&self, node: u64) -> PathBuf {
         self.dirs[&node]
             .path()
@@ -306,4 +314,114 @@ fn min_acks_is_not_fixed_before_the_shard_has_the_voters() {
     }
     eventually("a write", || cluster.write(1, intent(now_ms(), 2)).is_ok());
     assert_eq!(cluster.up[&1].shard_min_acks(SHARD), Some(2));
+}
+
+/// ADR-047 R3-9: node D dies with a write that it and B acknowledged, and that
+/// the leader never got. D is removed all the same, the write is in the log
+/// first, and a copy of D counts no more when it comes back.
+#[test]
+#[ignore = "slow: 4-node Raft with a membership change"]
+fn a_dead_voter_is_removed_and_its_writes_stay() {
+    let mut cluster = Cluster::new(4);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let others: Vec<u64> = (1..=4).filter(|n| *n != leader).collect();
+    let (dead, b, c) = (others[0], others[1], others[2]);
+    let acknowledged = intent(now_ms(), 2);
+    for node in [dead, b] {
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        store.put(acknowledged.clone()).unwrap();
+    }
+    let silent = cluster.silence(dead);
+
+    let remove = |cluster: &Cluster| {
+        let store = &cluster.up[&leader];
+        let removal = store.seal_and_remove_member(SHARD, dead);
+        cluster.rt.block_on(removal)
+    };
+    // C does not answer: what it and D held would be unknown.
+    // And nobody fences D then: its copies may be needed.
+    let draining = [dead].into();
+    cluster.up[&leader].set_draining_nodes(draining);
+    let fenced = |cluster: &Cluster, node| {
+        let store = cluster.up[&node].intent_store(SHARD).unwrap();
+        store.fenced()
+    };
+    cluster.stop(c);
+    remove(&cluster).unwrap_err();
+    assert_eq!([leader, b].map(|n| fenced(&cluster, n)), [[0; 0]; 2]);
+    cluster.start(c);
+    eventually("the removal", || remove(&cluster).is_ok());
+    let view = cluster.up[&leader].membership_view(SHARD).unwrap();
+    assert_eq!(view.voters, [leader, b, c].into());
+    assert_eq!(cluster.log(leader), [1, 2]);
+    // The fence outlives a voter's intent disk.
+    cluster.stop(b);
+    cluster.lose_intents(b);
+    cluster.start(b);
+    for node in [leader, b, c] {
+        assert_eq!(fenced(&cluster, node), [dead], "node {node}");
+    }
+
+    cluster.stop(c);
+    eventually("a write without D and C", || {
+        cluster.write(leader, intent(now_ms(), 3)).is_ok()
+    });
+    // D still takes itself for a voter. Its own copy does not count.
+    drop(silent);
+    cluster.start(dead);
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        cluster.write(dead, intent(now_ms(), 4)).unwrap_err();
+    }
+}
+
+/// One machine without power does not stop the reads that need a barrier.
+#[test]
+#[ignore = "slow: 3-node Raft"]
+fn a_barrier_does_not_wait_for_a_silent_voter() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let _silent = cluster.silence((1..=3).find(|n| *n != leader).unwrap());
+    eventually("a barrier", || {
+        let barrier = cluster.up[&leader].posix_read_barrier(SHARD);
+        cluster.rt.block_on(barrier).is_ok()
+    });
+    let start = Instant::now();
+    for _ in 0..5 {
+        let barrier = cluster.up[&leader].posix_read_barrier(SHARD);
+        cluster.rt.block_on(barrier).unwrap();
+    }
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// ADR-047 R3-9: a voter that is fenced and not removed counts again soon.
+#[test]
+#[ignore = "slow: 3-node Raft, waits for the leader's pull"]
+fn the_fence_of_a_voter_that_stays_is_lifted() {
+    let cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let stores = [1, 2, 3].map(|n| cluster.up[&n].intent_store(SHARD).unwrap());
+    let gone = (1..=3).find(|n| *n != leader).unwrap();
+    for store in &stores {
+        let stamp = kiseki_log::fence::FenceStamp::default();
+        let order = kiseki_log::fence::FenceOrder {
+            node: gone,
+            stamp,
+            fenced: true,
+        };
+        store.set_fence(order).unwrap();
+        assert_eq!(store.fenced(), [gone]);
+    }
+    eventually("the fences are lifted", || {
+        stores.iter().all(|s| s.fenced().is_empty())
+    });
 }

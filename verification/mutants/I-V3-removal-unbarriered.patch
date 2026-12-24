@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index 5e8f1a14..56afec92 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1471,7 +1471,7 @@
-         let intents = self
-             .intent_store(shard_id)
-             .ok_or(LogError::ShardNotFound(shard_id))?;
+@@ -1718,7 +1718,7 @@ impl RaftShardStore {
+                 })?);
+             }
+         }
 -        leader_read_barrier(shard_id, &store, intents.as_ref(), Some(&recovery)).await?;
-+        let _ = (&intents, &recovery); // MUTANT: removed without the barrier
-         let removed = store.remove_member(node).await;
-         // Adversary F-A: the change can commit even when the call errs (a
-         // leadership loss mid-change), so drop the parked view whenever the
++        let _ = &intents; // MUTANT: removed without the barrier
+         if fenced_by.is_some_and(|voters| voters != store.voters()) {
+             tracing::warn!(shard_id = %shard_id.0, node, "drain: the voters changed since the fence; asking again");
+             return Err(LogError::Unavailable);
