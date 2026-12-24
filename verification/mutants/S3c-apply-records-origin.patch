@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+index fe36b9e3..3b29a386 100644
 --- a/crates/kiseki-audit/src/raft/state_machine.rs
 +++ b/crates/kiseki-audit/src/raft/state_machine.rs
-@@ -234,7 +234,7 @@
+@@ -271,7 +271,7 @@ impl AuditSmInner {
              tenant_id: org_id,
-             actor: actor.clone(),
-             description: description.clone(),
+             actor: AuditText::of_record(actor.clone()),
+             description: AuditText::of_record(description.clone()),
 -            origin_node,
 +            origin_node: None,
          });

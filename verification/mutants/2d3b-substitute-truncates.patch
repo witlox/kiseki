@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+index 8240ed61..17c3694e 100644
 --- a/crates/kiseki-server/src/replicated_audit.rs
 +++ b/crates/kiseki-server/src/replicated_audit.rs
-@@ -160,7 +160,7 @@
+@@ -159,7 +159,7 @@ fn substitute_for(event: &AuditEvent, what: &'static str, why: &str) -> AuditEve
          },
          event_type: event.event_type.clone(),
          tenant_id: event.tenant_id,
--        actor: truncated(&event.actor, MAX_ACTOR_BYTES),
+-        actor: event.actor.clone().cut(MAX_ACTOR_BYTES),
 +        actor: event.actor.clone(), // MUTANT
-         description: truncated(&format!("a record {what}: {why}"), MAX_DESCRIPTION_BYTES),
+         description: audit_text!["a record ", what, ": ", Reported(why)].cut(MAX_DESCRIPTION_BYTES),
          origin_node: None,
      }

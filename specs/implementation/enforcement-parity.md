@@ -17643,3 +17643,21 @@ the commands did; that was the owed medium finding above. Mutants `I-L15-snapsho
 - **Owed, high, older:** a voter that lost its disk still votes. Its log is empty, so it grants its vote to a voter that only lags, and an acknowledged write can be lost (I-L2,
   inside F2). Read in openraft's code, not reproduced. `specs/escalations/2026-12-24-a-voter-that-lost-its-disk-still-votes.md`, with the default: it comes back as a learner.
 - Owed, low: a restored snapshot would hydrate a merge's widened survivor beside the retired shard (merges are not wired); a crash between the two batches of `FjallRaftLogStore::purge` was not traced.
+
+### I-A3: no audit record holds what a tenant stores (2026-12-24, `parity/i-a3-audit-text`)
+
+**I-A3 goes from UNBUILT to WIRED: 17 / 20 / 8.** The lemma is plaintext confinement of audit artifacts (read 2026-12-15); it held because no emitter happened to copy tenant
+data. A record's text is a type now, `kiseki_audit::AuditText` (architect default, ADR-009's amendment of today). The compiler found two emitters that a search had missed, both
+in the native gateway's refusals.
+
+- Scenario `@lemma:I-A3` on a three-node mTLS cluster: a tenant writes, reads, lists, leases and deletes objects whose names and bytes carry a marker, another tenant asks for one by
+  name, and the admin reads one's record. Every node holds the three records those make, and neither a record nor a file holds the marker. Mutant `I-A3` killed.
+- New gate `verification/audit-sources.py`, a step in the existing CI job and part of `make`: the labelled sources are a list, and a new one fails until it is accepted.
+- Adversary review (reading): no execution makes the lemma false; it followed the labelled sources to their origin, except the I/O and openraft errors behind three `Reported`
+  labels. Its findings were ways round the rule, all closed: the type could be deserialized from a request (only the log reads one back now); the gate skipped `text.rs`, where new
+  pieces are added, and missed a label without an argument, under another name, or in a submodule. The scenario reads the refused tenant's trail too.
+- Limits: what `ControlCommand` prints is audit text, and neither compiler nor gate looks into it. The scenario makes no failing repair, split, hold or policy change, so those
+  error texts were followed by reading only. Hold ids, pool names and device ids are typed by admins and not quoted, as before.
+- 24 mutants of other lemmas touched changed lines. All were made again and killed (I-N6 twice).
+- No kernel or Lean moved, so `make verify-lean` was not run.
+- Not in it: the rest of I-NG7 (accepted data-plane operations are not recorded). A record of such an operation now has to use the type.

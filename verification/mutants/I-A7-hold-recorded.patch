@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
+index 4921f3e9..76cdb9cf 100644
 --- a/crates/kiseki-server/src/control_audit.rs
 +++ b/crates/kiseki-server/src/control_audit.rs
-@@ -55,7 +55,7 @@
+@@ -56,7 +56,7 @@ pub(crate) fn describe(
              };
              (
                  AuditEventType::PolicyChange,
 -                *tenant,
 +                tenant.and(None), // MUTANT: not tenant-attributed
-                 format!(
-                     "SetRetentionHold {} on {scope} (ttl {}s, reason {:?}): {outcome}",
-                     h.hold_id, h.ttl_seconds, h.reason
+                 audit_text![
+                     "SetRetentionHold ",
+                     Named(&h.hold_id),

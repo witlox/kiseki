@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+index 5a511575..9473cc5a 100644
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -902,7 +902,7 @@
+@@ -1484,7 +1484,7 @@ impl AuditForwarder {
              event_type: event_type_to_wire(&event.event_type).into(),
              tenant_id: event
                  .tenant_id
 -                .map(|t| t.0.as_bytes().to_vec())
 +                .map(|t| t.0.to_bytes_le().to_vec()) // MUTANT
                  .unwrap_or_default(),
-             actor: event.actor.clone(),
-             description: event.description.clone(),
+             actor: event.actor.to_string(),
+             description: event.description.to_string(),

@@ -4,6 +4,7 @@
 //! Every [`ControlAuditAction`] maps to an `AuditEventType` in one
 //! exhaustive `match`, so a new action does not compile until it is mapped.
 
+use kiseki_audit::{audit_text, AuditText, Named, Principal, Reported, Typed};
 use std::sync::Arc;
 
 use kiseki_audit::event::{AuditEvent, AuditEventType};
@@ -38,28 +39,36 @@ impl ControlAuditLog {
 pub(crate) fn describe(
     action: &ControlAuditAction,
     phase: &AuditPhase,
-) -> (AuditEventType, Option<kiseki_common::ids::OrgId>, String) {
+) -> (AuditEventType, Option<kiseki_common::ids::OrgId>, AuditText) {
     let outcome = match phase {
-        AuditPhase::Requested => "requested".to_owned(),
-        AuditPhase::Applied => "applied".to_owned(),
+        AuditPhase::Requested => "requested".into(),
+        AuditPhase::Applied => "applied".into(),
         // The registry errs both when it refused and when a committed
         // change was not confirmed in time (adversary review F2), so the
         // record does not claim the change did not happen.
-        AuditPhase::Refused(why) => format!("failed, outcome unconfirmed: {why}"),
+        AuditPhase::Refused(why) => audit_text!["failed, outcome unconfirmed: ", Reported(why)],
     };
     match action {
         ControlAuditAction::SetRetentionHold { hold: h, tenant } => {
             let scope = match &h.scope {
-                DurableHoldScope::Org(org) => format!("org {}", org.0),
-                DurableHoldScope::Namespace(ns) => format!("namespace {ns}"),
+                DurableHoldScope::Org(org) => audit_text!["org ", org],
+                DurableHoldScope::Namespace(ns) => audit_text!["namespace ", Named(ns)],
             };
             (
                 AuditEventType::PolicyChange,
                 *tenant,
-                format!(
-                    "SetRetentionHold {} on {scope} (ttl {}s, reason {:?}): {outcome}",
-                    h.hold_id, h.ttl_seconds, h.reason
-                ),
+                audit_text![
+                    "SetRetentionHold ",
+                    Named(&h.hold_id),
+                    " on ",
+                    scope,
+                    " (ttl ",
+                    h.ttl_seconds,
+                    "s, reason ",
+                    Typed(&h.reason),
+                    "): ",
+                    outcome
+                ],
             )
         }
         ControlAuditAction::ReleaseRetentionHold {
@@ -68,15 +77,15 @@ pub(crate) fn describe(
             tenant,
         } => {
             let on = match scope {
-                Some(DurableHoldScope::Org(org)) => format!(" on org {}", org.0),
-                Some(DurableHoldScope::Namespace(ns)) => format!(" on namespace {ns}"),
-                None => String::new(),
+                Some(DurableHoldScope::Org(org)) => audit_text![" on org ", org],
+                Some(DurableHoldScope::Namespace(ns)) => audit_text![" on namespace ", Named(ns)],
+                None => AuditText::default(),
             };
             (
                 AuditEventType::PolicyChange,
                 // In the trail its hold was set in (review F3).
                 *tenant,
-                format!("ReleaseRetentionHold {hold_id}{on}: {outcome}"),
+                audit_text!["ReleaseRetentionHold ", Named(hold_id), on, ": ", outcome],
             )
         }
         // A topology change (route (a), R1 rev 4), in the owning tenant's
@@ -91,7 +100,16 @@ pub(crate) fn describe(
         } => (
             AuditEventType::AdminAction,
             Some(*tenant),
-            format!("CreateNamespace {namespace_id} ({shards} shards, via {via}): {outcome}"),
+            audit_text![
+                "CreateNamespace ",
+                Named(namespace_id),
+                " (",
+                *shards,
+                " shards, via ",
+                *via,
+                "): ",
+                outcome
+            ],
         ),
         // I-T4: access to a tenant's data, in that tenant's trail.
         ControlAuditAction::RequestAccess {
@@ -101,7 +119,14 @@ pub(crate) fn describe(
         } => (
             AuditEventType::AdminAction,
             *tenant,
-            format!("RequestAccess {request_id} to {scope}: {outcome}"),
+            audit_text![
+                "RequestAccess ",
+                Named(request_id),
+                " to ",
+                Named(scope),
+                ": ",
+                outcome
+            ],
         ),
         ControlAuditAction::AnswerAccess {
             request_id,
@@ -112,29 +137,40 @@ pub(crate) fn describe(
         } => (
             AuditEventType::AdminAction,
             *tenant,
-            format!(
-                "{} {request_id} of {requester:?}{}: {outcome}",
+            audit_text![
                 if *approve {
-                    "ApproveAccess"
+                    "ApproveAccess "
                 } else {
-                    "DenyAccess"
+                    "DenyAccess "
                 },
+                Named(request_id),
+                " of ",
+                Typed(requester),
                 if reason.is_empty() {
-                    String::new()
+                    AuditText::default()
                 } else {
-                    format!(" (reason {reason:?})")
-                }
-            ),
+                    audit_text![" (reason ", Typed(reason), ")"]
+                },
+                ": ",
+                outcome
+            ],
         ),
         ControlAuditAction::RegisterPeer { site, endpoint } => (
             AuditEventType::PolicyChange,
             None,
-            format!("RegisterPeer {site:?} at {endpoint:?}: {outcome}"),
+            audit_text![
+                "RegisterPeer ",
+                Typed(site),
+                " at ",
+                Typed(endpoint),
+                ": ",
+                outcome
+            ],
         ),
         ControlAuditAction::SetMaintenanceMode { enabled } => (
             AuditEventType::MaintenanceMode,
             None,
-            format!("SetMaintenanceMode enabled={enabled}: {outcome}"),
+            audit_text!["SetMaintenanceMode enabled=", *enabled, ": ", outcome],
         ),
         ControlAuditAction::SetNamespacePolicy {
             namespace_id,
@@ -143,7 +179,14 @@ pub(crate) fn describe(
         } => (
             AuditEventType::PolicyChange,
             Some(*tenant),
-            format!("SetNamespacePolicy {namespace_id} {change}: {outcome}"),
+            audit_text![
+                "SetNamespacePolicy ",
+                Named(namespace_id),
+                " ",
+                Named(change),
+                ": ",
+                outcome
+            ],
         ),
         ControlAuditAction::SetShardMaintenance {
             shard,
@@ -152,10 +195,14 @@ pub(crate) fn describe(
         } => (
             AuditEventType::MaintenanceMode,
             Some(*tenant),
-            format!(
-                "SetShardMaintenance {} log read-only={enabled}: {outcome}",
-                shard.0
-            ),
+            audit_text![
+                "SetShardMaintenance ",
+                shard,
+                " log read-only=",
+                *enabled,
+                ": ",
+                outcome
+            ],
         ),
         ControlAuditAction::CreateTenancy {
             rpc,
@@ -165,7 +212,7 @@ pub(crate) fn describe(
         } => (
             AuditEventType::PolicyChange,
             *tenant,
-            format!("{rpc} {id} ({policy}): {outcome}"),
+            audit_text![*rpc, " ", Named(id), " (", Named(policy), "): ", outcome],
         ),
     }
 }
@@ -196,7 +243,7 @@ impl ControlAuditRecorder for ControlAuditLog {
                 },
                 event_type,
                 tenant_id,
-                actor: actor.to_owned(),
+                actor: audit_text![Principal(actor)],
                 description,
                 origin_node: None,
             })
@@ -554,7 +601,7 @@ mod tests {
             (
                 AuditEventType::PolicyChange,
                 Some(org),
-                format!("ReleaseRetentionHold h on org {}: applied", org.0)
+                audit_text!["ReleaseRetentionHold h on org ", org, ": applied"]
             )
         );
         assert_eq!(
@@ -702,7 +749,7 @@ mod tests {
         ] {
             assert_eq!(
                 describe(&action, &AuditPhase::Applied),
-                (kind, tenant, text.to_owned())
+                (kind, tenant, AuditText::of_record(text.to_owned()))
             );
         }
     }

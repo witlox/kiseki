@@ -157,3 +157,29 @@ What each stream keeps of the per-tenant design:
 
 Throughput, or isolation beyond one group, is a future amendment, to be
 revisited when measured.
+
+---
+
+## Amendment (2026-12-24) — What may be in a record's text (I-A3)
+
+The mechanized I-A3 says that no audit artifact holds a tenant's plaintext,
+and an object's name is plaintext (`theorem.md` D12). Until now nothing
+checked that: the text was a string, and each emitter formatted its own.
+
+Architect default:
+
+- A record's actor and description are `kiseki_audit::AuditText`. It is put
+  together from pieces with `audit_text!`. A piece is fixed wording, a number,
+  an id, or a string under a label that says where it comes from: `Typed`
+  (somebody typed it for the record, such as a reason; it is quoted), `Named`
+  (a name of the control plane or the hardware), `Reported` (a component's
+  error or refusal) and `Principal` (who called). A string without a label
+  does not compile.
+- The label is a statement by whoever writes the emitter, and the compiler
+  cannot check it. `verification/audit-sources.py` lists every labelled source
+  and fails when one is added, until it is accepted there. The question to
+  answer is: can this hold an object's name, a path, an attribute or content?
+- The log's format does not change: the text is stored and sent as a string.
+- A bucket's name may be in a record. A bucket is a namespace, which is
+  control-plane configuration. The plaintexts of D12 are chunks and delta
+  payloads.

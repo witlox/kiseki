@@ -14,6 +14,7 @@
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use kiseki_audit::{audit_text, AuditText, Named, Typed};
 use kiseki_common::ids::OrgId;
 use kiseki_control::iam::{AccessRequest, AccessScope};
 use serde_json::{json, Value};
@@ -118,21 +119,24 @@ impl Permit {
         &self,
         state: &UiState,
         tenant: OrgId,
-        what: &str,
+        what: AuditText,
     ) -> Result<(), Refused> {
         let basis = match self {
             Self::Approved(r) => {
-                format!(
-                    "access request {} by {:?}, approved by the tenant",
-                    r.id, r.requester_id
-                )
+                audit_text![
+                    "access request ",
+                    Named(&r.id),
+                    " by ",
+                    Typed(&r.requester_id),
+                    ", approved by the tenant"
+                ]
             }
-            Self::OptIn(_) => "permitted by KISEKI_AUDIT_CROSS_TENANT_READ".to_owned(),
+            Self::OptIn(_) => "permitted by KISEKI_AUDIT_CROSS_TENANT_READ".into(),
         };
         let recorded = append_read_record(
             state,
             tenant,
-            format!("cluster-admin read {what} ({basis})"),
+            audit_text!["cluster-admin read ", what, " (", basis, ")"],
         )
         .await;
         recorded.map_err(|why| {
@@ -154,7 +158,7 @@ impl Permit {
 pub(super) async fn append_read_record(
     state: &UiState,
     tenant: OrgId,
-    description: String,
+    description: AuditText,
 ) -> Result<(), String> {
     use kiseki_audit::event::{AuditEvent, AuditEventType};
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
@@ -177,7 +181,7 @@ pub(super) async fn append_read_record(
         },
         event_type: AuditEventType::AdminAction,
         tenant_id: Some(tenant),
-        actor: "cluster-admin".to_owned(),
+        actor: "cluster-admin".into(),
         description,
         origin_node: None,
     };
@@ -214,7 +218,7 @@ fn refusal(why: &str) -> Response {
 async fn list(
     state: &UiState,
     params: &AccessParams,
-    key: &str,
+    key: &'static str,
     rows: impl FnOnce() -> Option<Vec<(String, Option<String>, Value)>>,
 ) -> Result<Response, Refused> {
     let permit = Permit::judge(state, params).await?;
@@ -234,7 +238,7 @@ async fn list(
         .map(|(_, _, row)| row)
         .collect();
     permit
-        .record(state, tenant, &format!("the {key} list"))
+        .record(state, tenant, audit_text!["the ", key, " list"])
         .await?;
     Ok(axum::Json(json!({key: rows, "available": true})).into_response())
 }
@@ -390,7 +394,7 @@ async fn describe(state: &UiState, params: DescribeParams) -> Result<Response, R
     };
     let owner = tenant_id(&org).ok_or_else(|| Box::new(refusal("the object names no tenant")))?;
     permit
-        .record(state, owner, &format!("{kind} {id:?}"))
+        .record(state, owner, audit_text![kind, " ", Typed(&id)])
         .await?;
     Ok(axum::Json(row).into_response())
 }
@@ -614,7 +618,9 @@ mod tests {
         fn recorded(&self) -> Vec<String> {
             let of = |t| -> Vec<String> {
                 let all = self.trail.log.tenant_export(t);
-                all.into_iter().map(|e| e.description).collect()
+                all.into_iter()
+                    .map(|e| e.description.into_string())
+                    .collect()
             };
             let t = of(T);
             assert_eq!(self.trail.log.total_events(), t.len(), "in another trail");

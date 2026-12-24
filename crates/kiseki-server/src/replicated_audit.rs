@@ -16,6 +16,7 @@
 //! stamps a zero timestamp (ADR-057 §4) and records the origin from the
 //! command, never from the event (D32c), on both paths.
 
+use kiseki_audit::{audit_text, Reported};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -139,7 +140,7 @@ async fn commit_background(forwarder: &AuditForwarder, event: &AuditEvent) {
 
 /// A record that says `event` was not committed, and why. It keeps the
 /// event's type and tenant, so the same filters find it.
-fn substitute_for(event: &AuditEvent, what: &str, why: &str) -> AuditEvent {
+fn substitute_for(event: &AuditEvent, what: &'static str, why: &str) -> AuditEvent {
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
     AuditEvent {
         sequence: SequenceNumber(0),
@@ -158,19 +159,10 @@ fn substitute_for(event: &AuditEvent, what: &str, why: &str) -> AuditEvent {
         },
         event_type: event.event_type.clone(),
         tenant_id: event.tenant_id,
-        actor: truncated(&event.actor, MAX_ACTOR_BYTES),
-        description: truncated(&format!("a record {what}: {why}"), MAX_DESCRIPTION_BYTES),
+        actor: event.actor.clone().cut(MAX_ACTOR_BYTES),
+        description: audit_text!["a record ", what, ": ", Reported(why)].cut(MAX_DESCRIPTION_BYTES),
         origin_node: None,
     }
-}
-
-/// `s` cut to at most `max` bytes, on a character boundary.
-fn truncated(s: &str, max: usize) -> String {
-    let mut end = s.len().min(max);
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
 }
 
 impl AuditOps for ReplicatedAudit {
@@ -355,7 +347,7 @@ mod tests {
             },
             event_type: AuditEventType::AdminAction,
             tenant_id: Some(OrgId(uuid::Uuid::from_u128(7))),
-            actor: actor.into(),
+            actor: audit_text![kiseki_audit::Principal(actor)],
             description: "2d-1".into(),
             origin_node: Some("forged.example.org".into()),
         }
@@ -472,7 +464,11 @@ mod tests {
             limit: 100,
             event_type: None,
         };
-        let got: Vec<String> = audit.query(&q).into_iter().map(|e| e.actor).collect();
+        let got: Vec<String> = audit
+            .query(&q)
+            .into_iter()
+            .map(|e| e.actor.into_string())
+            .collect();
         assert_eq!(got, actors);
         assert_eq!(audit.pending(), 0);
     }

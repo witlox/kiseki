@@ -112,6 +112,22 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And a system-scoped audit query on the same node still succeeds
     And without a tenant's approval the same node refuses the lists of projects, workloads and namespaces
 
+  # I-A3 falsifier: what a tenant stores never becomes audit text. The tenant
+  # writes, reads, lists, leases and deletes objects whose names and bytes
+  # carry a marker, another tenant asks for one by name, and the cluster admin
+  # reads one's record. The step first waits for the records those produce, so
+  # an empty log cannot pass, and then searches the records and the files of
+  # every node. Mutant: verification/mutants/I-A3.patch (a plain string becomes
+  # audit text, and the native read records the name it was asked for).
+  @integration @multi-node @cross-node @lemma:I-A3
+  Scenario: No audit record holds what a tenant stores or what it is called (I-A3)
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    When a tenant writes, reads, lists, leases and deletes objects whose names and bytes carry a marker
+    And another tenant asks for one of them by its name and is refused
+    And the cluster admin reads the record of one of them
+    Then every node's audit log holds the lease, the refusal and the admin's read
+    And no audit record and no file of any node contains the marker
+
   # I-A2 falsifier: tenant-scoped audit export never carries another
   # tenant's events. Tenant exports exist on the shipped server only
   # under the KISEKI_AUDIT_CROSS_TENANT_READ opt-in, so this runs on a

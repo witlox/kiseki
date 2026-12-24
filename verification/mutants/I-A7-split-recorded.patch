@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index f953db18..c63dea37 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1543,7 +1543,7 @@
+@@ -1660,7 +1660,7 @@ impl StorageAdminService for StorageAdminGrpc {
                  // The new shard is named up front: a failure after
                  // `RecordSplit` commits is recorded as refused, and the trail
                  // must still identify the shard that now exists in topology.
--                format!("SplitShard {} into {}", shard.0, new_shard.0),
-+                format!("SplitShard {}", shard.0), // MUTANT: the record does not name the new shard
+-                audit_text!["SplitShard ", shard, " into ", new_shard],
++                audit_text!["SplitShard ", shard] /* MUTANT: the record does not name the new shard */,
                  async {
                      // ADR-033 §4 path: read source range, submit RecordSplit
                      // through control-plane consensus so every node's apply

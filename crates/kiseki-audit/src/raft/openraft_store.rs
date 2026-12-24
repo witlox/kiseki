@@ -357,8 +357,8 @@ impl OpenRaftAuditStore {
                     &event.event_type,
                 )
                 .to_owned(),
-                actor: event.actor,
-                description: event.description,
+                actor: event.actor.into_string(),
+                description: event.description.into_string(),
                 timestamp: event.timestamp,
             })
             .await
@@ -402,8 +402,8 @@ impl OpenRaftAuditStore {
                 )
                 .to_owned(),
                 timestamp: event.timestamp,
-                actor: event.actor,
-                description: event.description,
+                actor: event.actor.into_string(),
+                description: event.description.into_string(),
             })
             .await
             .map_err(|_| AuditError::Unavailable)?;

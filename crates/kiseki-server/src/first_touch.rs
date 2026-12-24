@@ -251,7 +251,7 @@ mod tests {
                 event_type: None,
             })
             .into_iter()
-            .map(|e| e.description)
+            .map(|e| e.description.into_string())
             .collect()
     }
 

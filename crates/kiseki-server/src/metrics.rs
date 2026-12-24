@@ -937,10 +937,10 @@ fn emit_cross_tenant_audit_posture(
         },
         event_type: AuditEventType::SecurityDowngradeEnabled,
         tenant_id: None,
-        actor: "kiseki-server".to_string(),
+        actor: "kiseki-server".into(),
         description: "cluster-admin cross-tenant audit reads permitted \
 (I-A3 downgrade) — operator opted in via KISEKI_AUDIT_CROSS_TENANT_READ=true"
-            .to_string(),
+            .into(),
         origin_node: None,
     };
     let pending = std::sync::Arc::clone(&auth.cross_tenant_posture_pending);

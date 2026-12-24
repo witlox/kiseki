@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index f953db18..e8b34bd4 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2063,8 +2063,9 @@
+@@ -2162,8 +2162,9 @@ impl StorageAdminService for StorageAdminGrpc {
                  Some(log) => log.shard_health(shard).await.ok().map(|i| i.tenant_id),
                  None => None,
              };
--            self.audited(&admin, tenant, action, set, |()| String::new())
+-            self.audited(&admin, tenant, action, set, |()| AuditText::default())
 -                .await?;
 +            let _ = (&admin, tenant, action);
 +            let done: Result<(), Status> = set.await;

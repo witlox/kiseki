@@ -875,8 +875,8 @@ async fn admin_inspect_composition(
     let Some(comp) = reached else {
         return composition_not_found(&state, &comp_id_str).into_response();
     };
-    let what = format!("the record of object {}", comp.id.0);
-    if let Err(refused) = permit.record(&state, comp.tenant_id, &what).await {
+    let what = kiseki_audit::audit_text!["the record of object ", comp.id];
+    if let Err(refused) = permit.record(&state, comp.tenant_id, what).await {
         return *refused;
     }
     axum::Json(composition_row(&state, &comp)).into_response()

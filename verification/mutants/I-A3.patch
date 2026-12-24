@@ -1,0 +1,36 @@
+diff --git a/crates/kiseki-audit/src/text.rs b/crates/kiseki-audit/src/text.rs
+index a15c9626..f1b8b8a4 100644
+--- a/crates/kiseki-audit/src/text.rs
++++ b/crates/kiseki-audit/src/text.rs
+@@ -153,6 +153,12 @@ impl<T: Auditable + ?Sized> Auditable for &T {
+ }
+ 
+ /// A fixed text. (`str` itself is not a piece: any `&String` would be one.)
++impl Auditable for String {
++    fn append_to(&self, out: &mut String) {
++        out.push_str(self);
++    }
++}
++
+ impl Auditable for &'static str {
+     fn append_to(&self, text: &mut String) {
+         text.push_str(self);
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index eadb7277..21ac5510 100644
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1055,6 +1055,14 @@ impl ServerImpl {
+         let cf = require_control(&req.control)?;
+         validate_idempotency_key(&cf.idempotency_key)?;
+         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
++        if let Some(np::get_object_request::Key::Name(name)) = req.key.clone() {
++            self.audit_lease(
++                tenant,
++                principal.cert_san_canonical(),
++                audit_text!["GetObject requested: ", name],
++            )
++            .await?;
++        }
+         self.enforce_tenant(principal, &tenant).await?;
+         let ns = ns_from_proto(req.namespace_id.as_ref())?;
+         let length = if req.range_end == 0 || req.range_end <= req.range_start {

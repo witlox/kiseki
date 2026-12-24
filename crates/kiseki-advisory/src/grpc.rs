@@ -7,6 +7,7 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use kiseki_audit::{audit_text, AuditText, Reported};
 use kiseki_common::advisory::{PhaseId, WorkflowRef, WorkloadProfile};
 use kiseki_proto::v1::{
     declare_workflow_response, end_workflow_response, get_workflow_status_response,
@@ -92,7 +93,7 @@ fn proto_profile_to_domain(val: i32) -> Result<WorkloadProfile, Status> {
 fn advisory_event(
     tenant: Option<kiseki_common::ids::OrgId>,
     event_type: kiseki_audit::AuditEventType,
-    description: String,
+    description: AuditText,
 ) -> kiseki_audit::AuditEvent {
     use kiseki_common::ids::{NodeId, SequenceNumber};
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
@@ -113,16 +114,17 @@ fn advisory_event(
         event_type,
         tenant_id: tenant,
         actor: tenant.map_or_else(
-            || "advisory:unauthenticated".to_owned(),
-            |t| format!("tenant:{}", t.0),
+            || "advisory:unauthenticated".into(),
+            |t| audit_text!["tenant:", t],
         ),
         description,
         origin_node: None,
     }
 }
 
-fn wf_hex(r: &WorkflowRef) -> String {
-    uuid::Uuid::from_bytes(r.0).simple().to_string()
+/// A workflow's id in a record: 32 hex digits.
+fn wf_text(r: &WorkflowRef) -> AuditText {
+    audit_text![uuid::Uuid::from_bytes(r.0).simple()]
 }
 
 // ============================================================================
@@ -298,7 +300,7 @@ impl AdvisoryGrpc {
         &self,
         req: &Request<T>,
         event_type: kiseki_audit::AuditEventType,
-        description: String,
+        description: AuditText,
     ) -> Result<(), Status> {
         let Some(slot) = self.audit.as_ref() else {
             return Ok(());
@@ -403,7 +405,7 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
             self.record(
                 &request,
                 kiseki_audit::AuditEventType::AdvisoryBudgetExceeded,
-                format!("budget-exceeded: declare-workflow refused: {e}"),
+                audit_text!["budget-exceeded: declare-workflow refused: ", Reported(&e)],
             )
             .await?;
             return Ok(Response::new(DeclareWorkflowResponse {
@@ -424,11 +426,12 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         self.record(
             &request,
             kiseki_audit::AuditEventType::AdvisoryWorkflow,
-            format!(
-                "declare-workflow: workflow={} phase={}",
-                wf_hex(&wf_ref),
+            audit_text![
+                "declare-workflow: workflow=",
+                wf_text(&wf_ref),
+                " phase=",
                 phase.0
-            ),
+            ],
         )
         .await?;
 
@@ -464,7 +467,7 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
             self.record(
                 &request,
                 kiseki_audit::AuditEventType::AdvisoryWorkflow,
-                format!("end-workflow: workflow={}", wf_hex(&wf_ref)),
+                audit_text!["end-workflow: workflow=", wf_text(&wf_ref)],
             )
             .await?;
         }
@@ -502,16 +505,20 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
             probe.advance_phase(next)
         };
         let description = match &outcome {
-            Ok(()) => format!(
-                "phase-advance: workflow={} phase={}",
-                wf_hex(&wf_ref),
+            Ok(()) => audit_text![
+                "phase-advance: workflow=",
+                wf_text(&wf_ref),
+                " phase=",
                 next.0
-            ),
-            Err(e) => format!(
-                "phase-advance-rejected: workflow={} phase={} reason={e}",
-                wf_hex(&wf_ref),
-                next.0
-            ),
+            ],
+            Err(e) => audit_text![
+                "phase-advance-rejected: workflow=",
+                wf_text(&wf_ref),
+                " phase=",
+                next.0,
+                " reason=",
+                Reported(e)
+            ],
         };
         self.record(
             &request,

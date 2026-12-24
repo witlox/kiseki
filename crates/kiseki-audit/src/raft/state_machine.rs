@@ -18,6 +18,7 @@ use super::types::{AuditResponse, AuditTypeConfig};
 use crate::event::{AuditEvent, AuditEventType};
 use crate::raft_store::AuditCommand;
 use crate::store::AuditQuery;
+use crate::text::AuditText;
 
 type C = AuditTypeConfig;
 
@@ -268,8 +269,8 @@ impl AuditSmInner {
             timestamp,
             event_type: event_type_from_str(event_type),
             tenant_id: org_id,
-            actor: actor.clone(),
-            description: description.clone(),
+            actor: AuditText::of_record(actor.clone()),
+            description: AuditText::of_record(description.clone()),
             origin_node,
         });
         shard.tip = next_seq;

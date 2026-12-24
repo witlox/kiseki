@@ -47,6 +47,8 @@ pub struct NativeWorld {
     pub buckets: HashMap<String, String>,
     /// Object name of the last successful PUT.
     pub last_name: Option<String>,
+    /// I-A3: an object whose name and bytes carry the marker.
+    pub(crate) marked_object: Option<crate::steps::native_gateway::MarkedObject>,
     /// Last gRPC error captured by a `When` step. The matching `Then`
     /// step asserts on its code / message.
     pub last_status: Option<tonic::Status>,

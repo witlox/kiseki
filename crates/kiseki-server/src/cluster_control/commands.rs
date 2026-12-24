@@ -259,8 +259,17 @@ impl RetentionHoldRecord {
     }
 }
 
+/// Its `Display` names the command and what it is about: ids and the names
+/// the control plane keeps (I-A3).
+impl kiseki_audit::Auditable for ControlCommand {
+    fn append_to(&self, text: &mut String) {
+        text.push_str(&self.to_string());
+    }
+}
+
 // I-K8-style courtesy: Display omits payload bytes (key ranges) so
 // trace logs don't dump 32-byte boundaries on every consensus event.
+// What it prints is in the audit log too: ids and control-plane names only.
 impl std::fmt::Display for ControlCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

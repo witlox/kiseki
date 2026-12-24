@@ -33,6 +33,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use kiseki_audit::{audit_text, AuditText, Principal, Reported};
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_proto::v1::native as np;
 use tonic::Status;
@@ -179,7 +180,7 @@ impl ServerImpl {
         &self,
         tenant: OrgId,
         principal: &str,
-        description: String,
+        description: AuditText,
     ) -> Result<(), Status> {
         let Some(audit) = self.audit.as_ref() else {
             return Ok(());
@@ -208,7 +209,7 @@ impl ServerImpl {
             let mut event = Self::lease_event(
                 *payload_tenant,
                 principal.cert_san_canonical(),
-                format!("native request refused: {}", refusal.message()),
+                audit_text!["native request refused: ", Reported(refusal.message())],
             );
             event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
             event.tenant_id = None;
@@ -221,7 +222,7 @@ impl ServerImpl {
 
     /// The outcome record after the lease table changed. A failure is
     /// logged, not returned: the change has happened.
-    async fn audit_lease_outcome(&self, tenant: OrgId, principal: &str, description: String) {
+    async fn audit_lease_outcome(&self, tenant: OrgId, principal: &str, description: AuditText) {
         if let Err(e) = self.audit_lease(tenant, principal, description).await {
             tracing::warn!(error = %e, "audit: lease outcome record failed");
         }
@@ -230,7 +231,7 @@ impl ServerImpl {
     fn lease_event(
         tenant: OrgId,
         principal: &str,
-        description: String,
+        description: AuditText,
     ) -> kiseki_audit::event::AuditEvent {
         kiseki_audit::event::AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
@@ -248,7 +249,7 @@ impl ServerImpl {
             },
             event_type: kiseki_audit::event::AuditEventType::NativeLease,
             tenant_id: Some(tenant),
-            actor: principal.to_owned(),
+            actor: audit_text![Principal(principal)],
             description,
             origin_node: None,
         }
@@ -352,7 +353,7 @@ impl ServerImpl {
             let mut event = Self::lease_event(
                 OrgId(uuid::Uuid::nil()),
                 principal.cert_san_canonical(),
-                format!("native stream refused: {}", refusal.message()),
+                audit_text!["native stream refused: ", Reported(refusal.message())],
             );
             event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
             event.tenant_id = None;
@@ -410,7 +411,7 @@ impl ServerImpl {
                     let mut event = Self::lease_event(
                         tenant,
                         principal.cert_san_canonical(),
-                        format!("native write refused: {}", refusal.message()),
+                        audit_text!["native write refused: ", Reported(refusal.message())],
                     );
                     event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
                     // A refusal has no effect to withhold; a failed
@@ -1459,10 +1460,15 @@ impl ServerImpl {
         self.audit_lease(
             tenant,
             &actor,
-            format!(
-                "AcquireLease requested: namespace {} inode {} ttl {ttl_ms} ms",
-                ns.0, req.inode
-            ),
+            audit_text![
+                "AcquireLease requested: namespace ",
+                ns,
+                " inode ",
+                req.inode,
+                " ttl ",
+                ttl_ms,
+                " ms"
+            ],
         )
         .await?;
         let outcome = self.lease_store.acquire(
@@ -1479,14 +1485,19 @@ impl ServerImpl {
                 self.audit_lease_outcome(
                     tenant,
                     &actor,
-                    format!(
-                        "AcquireLease granted: namespace {} inode {} lease {} fencing {} ttl {} ms",
-                        ns.0,
+                    audit_text![
+                        "AcquireLease granted: namespace ",
+                        ns,
+                        " inode ",
                         req.inode,
+                        " lease ",
                         uuid::Uuid::from_bytes(g.lease_id),
+                        " fencing ",
                         g.fencing_token,
-                        g.ttl_ms
-                    ),
+                        " ttl ",
+                        g.ttl_ms,
+                        " ms"
+                    ],
                 )
                 .await;
                 np::AcquireLeaseResponse {
@@ -1505,10 +1516,13 @@ impl ServerImpl {
                 self.audit_lease_outcome(
                     tenant,
                     &actor,
-                    format!(
-                        "AcquireLease refused: inode {} held, {ttl_remaining_ms} ms remaining",
-                        req.inode
-                    ),
+                    audit_text![
+                        "AcquireLease refused: inode ",
+                        req.inode,
+                        " held, ",
+                        ttl_remaining_ms,
+                        " ms remaining"
+                    ],
                 )
                 .await;
                 np::AcquireLeaseResponse {
@@ -1524,7 +1538,7 @@ impl ServerImpl {
                 self.audit_lease_outcome(
                     tenant,
                     &actor,
-                    format!("AcquireLease refused: inode {} node draining", req.inode),
+                    audit_text!["AcquireLease refused: inode ", req.inode, " node draining"],
                 )
                 .await;
                 np::AcquireLeaseResponse {
@@ -1621,20 +1635,24 @@ impl ServerImpl {
         self.audit_lease(
             tenant,
             &lease_holder_principal,
-            format!("ReleaseLease requested: lease {lease}"),
+            audit_text!["ReleaseLease requested: lease ", lease],
         )
         .await?;
         let (outcome, result) = match self.lease_store.release(lid, &lease_holder_principal) {
             ReleaseOutcome::Released => (
-                format!("ReleaseLease released: lease {lease}"),
+                audit_text!["ReleaseLease released: lease ", lease],
                 Ok(np::ReleaseLeaseResponse {}),
             ),
             ReleaseOutcome::NotFound => (
-                format!("ReleaseLease refused: lease {lease} not found"),
+                audit_text!["ReleaseLease refused: lease ", lease, " not found"],
                 Err(Status::not_found("lease_id not found")),
             ),
             ReleaseOutcome::NotHolder => (
-                format!("ReleaseLease refused: lease {lease} not held by the caller"),
+                audit_text![
+                    "ReleaseLease refused: lease ",
+                    lease,
+                    " not held by the caller"
+                ],
                 Err(Status::permission_denied("release_lease: not the holder")),
             ),
         };

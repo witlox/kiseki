@@ -3,6 +3,7 @@
 //! connection refused at the proto-handler boundary left no record (I-NG7's
 //! rejection half; I-A7's authentication failures).
 
+use kiseki_audit::{audit_text, AuditText, Named, Principal, Reported};
 use std::sync::Arc;
 
 use kiseki_audit::event::{AuditEvent, AuditEventType};
@@ -23,7 +24,7 @@ impl AuditLogSink {
 }
 
 impl AuditLogSink {
-    fn record(&self, actor: &str, description: String) {
+    fn record(&self, actor: &str, description: AuditText) {
         self.audit.append(AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
             timestamp: kiseki_common::time::DeltaTimestamp {
@@ -40,7 +41,7 @@ impl AuditLogSink {
             },
             event_type: AuditEventType::AuthFailure,
             tenant_id: None,
-            actor: actor.to_owned(),
+            actor: audit_text![Principal(actor)],
             description,
             origin_node: None,
         });
@@ -51,7 +52,10 @@ impl AuditSink for AuditLogSink {
     fn emit_security_failure(&self, reason: &str, peer_principal: Option<&str>) {
         self.record(
             peer_principal.unwrap_or("unidentified"),
-            format!("native data path refused at the SAN interceptor: {reason}"),
+            audit_text![
+                "native data path refused at the SAN interceptor: ",
+                Reported(reason)
+            ],
         );
     }
 
@@ -61,7 +65,14 @@ impl AuditSink for AuditLogSink {
     fn emit_security_failure_at(&self, reason: &str, listener: &str, peer_addr: &str) {
         self.record(
             "unidentified",
-            format!("native {listener} listener refused peer {peer_addr}: {reason}"),
+            audit_text![
+                "native ",
+                Named(listener),
+                " listener refused peer ",
+                Principal(peer_addr),
+                ": ",
+                Reported(reason)
+            ],
         );
     }
 }

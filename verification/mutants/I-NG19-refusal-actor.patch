@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index eadb7277..8591feff 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -380,6 +380,9 @@
+@@ -413,6 +413,9 @@ impl ServerImpl {
                          principal.cert_san_canonical(),
-                         format!("native write refused: {}", refusal.message()),
+                         audit_text!["native write refused: ", Reported(refusal.message())],
                      );
-+                    let mut event = kiseki_audit::event::AuditEvent { actor: String::new(), ..event }; // MUTANT (F7)
++                    let mut event = kiseki_audit::event::AuditEvent { actor: kiseki_audit::AuditText::default(), ..event }; // MUTANT (F7)
 +                    let _ = (
 +                    );
                      event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
