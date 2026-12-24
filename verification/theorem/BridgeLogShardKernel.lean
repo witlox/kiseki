@@ -61,6 +61,12 @@
   view, are hypotheses about the code. Replace the kernel predicate by
   `True` and the induction fails.
 
+  **`I-L16` (2026-12-24), `bridge_I_L16`.** The state machine appends an
+  intent only if `intent_enters(below_floor, in_log)`, and takes a batch only
+  if each intent in it `intent_follows` the one before. The first gives "at
+  most once", the second the order. The lemma's third line, that a retired
+  shard has no intents, is a hypothesis: no kernel decides it.
+
   The predicates are restated byte-identical under `kernel-bridge-sync`
   markers. The view-pin ones are imported from `BridgeViewPinKernel`.
 -/
@@ -85,6 +91,14 @@ def SatisfiesIL3NextSeq (tip next : Nat) : Prop :=
 -- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIV2Admits
 def SatisfiesIV2Admits (applied seq : Nat) (admits : Bool) : Prop :=
   admits = true ↔ seq = applied + 1
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIL16Follows
+def SatisfiesIL16Follows (pm pl pn m l n : Nat) (ok : Bool) : Prop :=
+  ok = true ↔ (pm < m ∨ (pm = m ∧ (pl < l ∨ (pl = l ∧ pn < n))))
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIL16Enters
+def SatisfiesIL16Enters (below inLog ok : Bool) : Prop :=
+  ok = true ↔ (below = false ∧ inLog = false)
 
 -- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesICS1IntentQuorum
 def SatisfiesICS1IntentQuorum (durable minAcks voters : Nat) (met : Bool) : Prop :=
@@ -661,5 +675,138 @@ theorem witness_I_V2 : I_V2 viewExec := by
       cases ha
       exact ⟨_, .head _, rfl, rfl, rfl⟩
     | t + 2 => cases hl
+
+/-! ## `I-L16`: a write enters the log once, and a batch in its order
+
+`state_machine.rs` applies a batch of intents only if every intent in it
+`intent_follows` the one before (`LogCommand::IncorporateIntents`), and each of
+them only if `intent_enters(below_floor, in_log)` (`Settled::enter`). -/
+
+/-- A perspective sequence as the code has it. -/
+structure Seq where
+  ms : Nat
+  logical : Nat
+  node : Nat
+
+/-- The order of the code's sequences (ADR-047 §1). -/
+def Seq.before (a b : Seq) : Prop :=
+  a.ms < b.ms ∨ (a.ms = b.ms ∧ (a.logical < b.logical ∨
+    (a.logical = b.logical ∧ a.node < b.node)))
+
+/-- Each intent of a batch follows the one before it, by the kernel. -/
+def InOrder (seq : Delta → Seq) : List Delta → Prop
+  | [] => True
+  | [_] => True
+  | a :: b :: l =>
+    SatisfiesIL16Follows (seq a).ms (seq a).logical (seq a).node
+      (seq b).ms (seq b).logical (seq b).node true ∧ InOrder seq (b :: l)
+
+/-- Each delta enters behind the ones before it, by the kernel. A write that
+    is in the log by then is `below` the settled floor or `inLog`, in the set
+    above it: the floor takes a sequence out of the set only by passing it
+    (`Settled::settle`). So both halves of the kernel are needed. -/
+def Entered : List Delta → List Delta → Prop
+  | _, [] => True
+  | log, d :: l =>
+    (∃ below inLog, SatisfiesIL16Enters below inLog true ∧
+      (d.idem ∈ log.map Delta.idem → below = true ∨ inLog = true)) ∧ Entered (log ++ [d]) l
+
+/-- The check of neighbours orders the whole batch. -/
+theorem in_order_pairwise (seq : Delta → Seq)
+    (hflat : ∀ a b : Delta, (seq a).before (seq b) → a.persp ≤ b.persp) :
+    ∀ l, InOrder seq l → l.Pairwise (fun a b => a.persp ≤ b.persp)
+  | [], _ => List.Pairwise.nil
+  | [_], _ => List.Pairwise.cons (fun _ h => nomatch h) List.Pairwise.nil
+  | a :: b :: l, h => by
+    have ih := in_order_pairwise seq hflat (b :: l) h.2
+    have hab : a.persp ≤ b.persp := hflat a b (h.1.mp rfl)
+    refine List.Pairwise.cons ?_ ih
+    intro x hx
+    cases hx with
+    | head => exact hab
+    | tail _ hx => exact Nat.le_trans hab ((List.pairwise_cons.mp ih).1 x hx)
+
+/-- What enters by the kernel is not there twice. -/
+theorem entered_nodup : ∀ (batch log : List Delta), (log.map Delta.idem).Nodup →
+    Entered log batch → ((log ++ batch).map Delta.idem).Nodup
+  | [], log, h, _ => by rw [List.append_nil]; exact h
+  | d :: l, log, h, he => by
+    obtain ⟨⟨below, inLog, hk, hin⟩, hrest⟩ := he
+    have hnew : d.idem ∉ log.map Delta.idem := fun hm =>
+      match hin hm with
+      | Or.inl h => Bool.noConfusion (h.symm.trans (hk.mp rfl).1)
+      | Or.inr h => Bool.noConfusion (h.symm.trans (hk.mp rfl).2)
+    have h' : ((log ++ [d]).map Delta.idem).Nodup := by
+      rw [List.map_append]
+      refine List.nodup_append.mpr ⟨h, List.nodup_cons.mpr ⟨(fun hx => nomatch hx), List.nodup_nil⟩, ?_⟩
+      intro a ha b hb hab
+      have hb' : b = d.idem := List.mem_singleton.mp hb
+      exact hnew (hb' ▸ hab ▸ ha)
+    have := entered_nodup l (log ++ [d]) h' hrest
+    rw [List.append_assoc] at this
+    exact this
+
+/-- **Bridge to `I_L16`** from `intent_enters` and `intent_follows`.
+    - `hflat`: `persp` is the code's triple, flattened in its order.
+    - `h0`: a shard begins without a write that is there twice.
+    - `hstep`: whatever a step appends enters by the kernel. An incorporation
+      appends a part of the batch that was `sent`, in its order, and that
+      batch is in order by the kernel. That a write in the log is below the
+      floor or in the set is part of this premise: it is how `settled.rs`
+      keeps its two fields, and no kernel says it.
+    - `hretired`: a retired shard has no intents. **Not the kernel's**, and
+      not enforced by a check: no shard is retired today, because a merge is
+      refused and a split keeps its parent (#338, `I-L17`).
+
+    `hstep` reads `idem` as what `in_log` looks at, the perspective sequence.
+    A write that the server itself sends again under a new sequence, after it
+    lost the answer, is two writes here (ADR-047, "Not covered"). And a
+    synchronous append (`AppendDelta`, `ChunkAndDelta`) has no sequence, so
+    for it `hstep` is a premise about its sender. Two senders are known to
+    break it: an NFS flush whose answer was lost, and a split that is tried
+    again after it had copied a part (`redistribute_upper_half`). -/
+theorem bridge_I_L16 (E : Exec) (seq : Delta → Seq)
+    (hflat : ∀ a b : Delta, (seq a).before (seq b) → a.persp ≤ b.persp)
+    (h0 : ∀ s, (((E.sys 0).shards s).log.map Delta.idem).Nodup)
+    (hstep : ∀ t s, ∃ sent batch,
+      ((E.sys (t + 1)).shards s).log = ((E.sys t).shards s).log ++ batch ∧
+      Entered ((E.sys t).shards s).log batch ∧
+      (E.label t = .incorporate s → InOrder seq sent ∧ batch.Sublist sent))
+    (hretired : ∀ t s, ((E.sys t).shards s).retired = true →
+      ((E.sys t).shards s).intents = []) :
+    I_L16 E := by
+  refine ⟨?_, ?_, hretired⟩
+  · intro t s
+    induction t with
+    | zero => exact h0 s
+    | succ t ih =>
+      obtain ⟨_, batch, hlog, hent, _⟩ := hstep t s
+      rw [hlog]
+      exact entered_nodup batch _ ih hent
+  · intro t s hl
+    obtain ⟨sent, batch, hlog, _, hord⟩ := hstep t s
+    rw [hlog, List.drop_left]
+    exact List.Pairwise.sublist (hord hl).2 (in_order_pairwise seq hflat sent (hord hl).1)
+
+/-- The premises can be met by a batch that changes the log, and a batch out
+    of order or with a second copy does not meet them, whether the first copy
+    is in the set or below the floor. -/
+theorem witness_incorporation :
+    let d : Nat → Delta := fun i => ⟨i, (0, i), 0, i, 0, [], false⟩
+    let seq : Delta → Seq := fun x => ⟨x.persp, 0, 0⟩
+    (Entered [d 1] [d 2, d 3] ∧ InOrder seq [d 2, d 3]) ∧
+      ¬ InOrder seq [d 3, d 2] ∧ ¬ Entered [d 1] [d 1] := by
+  refine ⟨⟨⟨⟨false, false, by simp [SatisfiesIL16Enters], by decide⟩,
+    ⟨false, false, by simp [SatisfiesIL16Enters], by decide⟩, trivial⟩, ?_⟩, ?_, ?_⟩
+  · exact ⟨by simp [SatisfiesIL16Follows], trivial⟩
+  · intro h
+    have := h.1.mp rfl
+    revert this
+    decide
+  · intro h
+    obtain ⟨⟨_, _, hk, hin⟩, _⟩ := h
+    cases hin (by decide) with
+    | inl h => exact Bool.noConfusion (h.symm.trans (hk.mp rfl).1)
+    | inr h => exact Bool.noConfusion (h.symm.trans (hk.mp rfl).2)
 
 end Kiseki.Theorem.BridgeLogShardKernel

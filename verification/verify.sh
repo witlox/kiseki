@@ -443,6 +443,8 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L16
+  Kiseki.Theorem.BridgeLogShardKernel.witness_incorporation
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7

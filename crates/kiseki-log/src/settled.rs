@@ -35,7 +35,12 @@ impl Settled {
     /// [`Self::covers`] it: the caller must not append it then.
     #[must_use]
     pub fn enter(&mut self, seq: PerspectiveSeq) -> bool {
-        !self.is_below(seq) && self.above.insert(seq)
+        let in_log = self.above.contains(&seq);
+        let enters = crate::shard_kernel::intent_enters(self.is_below(seq), in_log);
+        if enters {
+            self.above.insert(seq);
+        }
+        enters
     }
 
     /// Raise the floor to `floor`; it never goes down. Returns the sequences

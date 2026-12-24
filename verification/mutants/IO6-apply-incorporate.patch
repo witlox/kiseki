@@ -1,7 +1,8 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index c2850782..e8cc8cec 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1249,9 +1249,7 @@
+@@ -1036,9 +1036,7 @@ impl ShardSmInner {
              // Raft round absorbs at most 1 000 intents. Returns the final tip
              // (post-batch), matching the single-variant shape.
              LogCommand::IncorporateIntents { items } => {
@@ -9,6 +10,6 @@ diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src
 -                    return refused;
 -                }
 +                // MUTANT: no apply-time refusal.
-                 let mut last_tip = self.tip;
-                 // ONE inline-store commit for the whole entry (#212):
-                 // each item accumulates its payloads (borrowed from
+                 if !items.windows(2).all(|pair| follows(&pair[0], &pair[1])) {
+                     tracing::error!(
+                         shard = %self.shard_id.0, intents = items.len(),

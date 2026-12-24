@@ -1,13 +1,13 @@
-diff --git a/crates/kiseki-log/src/settled.rs b/crates/kiseki-log/src/settled.rs
-index 07f0bb12..c253811e 100644
---- a/crates/kiseki-log/src/settled.rs
-+++ b/crates/kiseki-log/src/settled.rs
-@@ -35,7 +35,7 @@ impl Settled {
-     /// [`Self::covers`] it: the caller must not append it then.
-     #[must_use]
-     pub fn enter(&mut self, seq: PerspectiveSeq) -> bool {
--        !self.is_below(seq) && self.above.insert(seq)
-+        !self.is_below(seq) && (self.above.insert(seq) || true)
-     }
+diff --git a/crates/kiseki-log/src/shard_kernel.rs b/crates/kiseki-log/src/shard_kernel.rs
+index 6fd12361..fbac4789 100644
+--- a/crates/kiseki-log/src/shard_kernel.rs
++++ b/crates/kiseki-log/src/shard_kernel.rs
+@@ -150,7 +150,7 @@ pub const fn intent_follows(
+ /// and that the settled floor has not ruled out.
+ #[must_use]
+ pub const fn intent_enters(below_floor: bool, in_log: bool) -> bool {
+-    !below_floor && !in_log
++    !below_floor && (true || !in_log)
+ }
  
-     /// Raise the floor to `floor`; it never goes down. Returns the sequences
+ #[cfg(test)]

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index c2850782..176c4984 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1039,7 +1039,7 @@ impl ShardSmInner {
+                 if let Some(refused) = self.write_refusal() {
+                     return refused;
+                 }
+-                if !items.windows(2).all(|pair| follows(&pair[0], &pair[1])) {
++                if false && !items.windows(2).all(|pair| follows(&pair[0], &pair[1])) {
+                     tracing::error!(
+                         shard = %self.shard_id.0, intents = items.len(),
+                         "a batch of intents out of order is refused; the leader that sent it has a defect",

@@ -278,11 +278,17 @@ Each batch is ascending in `s`. The state machine checks it and refuses a batch 
 smaller `s`. `I-L16` asks for the order of the intents incorporated together, and last-writer-wins by `s` settles names
 (§3).
 
+**As built (2026-12-24).** The check compares neighbours (`intent_follows`), and whether an intent enters is one decision
+(`intent_enters`). Both are proven functions in `shard_kernel.rs`, and the bridge `bridge_I_L16` derives the first
+two lines of the lemma from them. The third, that a retired shard has no intents, is a premise. A batch out of order is refused whole, on every replica, and logged as an error. The committer sorts what it sends,
+so a refusal means that the leader has a defect. It is then refused again on every tick, and the shard incorporates
+nothing until that is repaired. A wrong order would be there for good.
+
 ### R3-8. Retiring a shard
 Merge is refused today. **Split is not:** it moves the upper half of a shard that holds only namespace creations, and
 an intent acknowledged just before it can be incorporated on the wrong side. A split first seals the voters, gathers
 and incorporates what they hold, moves the range, and then unseals. That is not built (#338, `I-L17`), and until it is,
-`I-L16` stays below ENFORCED. `SplitShard` is not refused in the meantime, as an earlier version of this section had it:
+`I-L16` stays WIRED. `SplitShard` is not refused in the meantime, as an earlier version of this section had it:
 it would take away what `I-L15` is tested with, for a gap that is there today, that only a shard without data has, and
 that no installation can meet.
 

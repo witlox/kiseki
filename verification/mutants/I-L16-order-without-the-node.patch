@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/shard_kernel.rs b/crates/kiseki-log/src/shard_kernel.rs
+index 6fd12361..95770f5b 100644
+--- a/crates/kiseki-log/src/shard_kernel.rs
++++ b/crates/kiseki-log/src/shard_kernel.rs
+@@ -142,7 +142,7 @@ pub const fn intent_follows(
+     } else if logical < prev_logical {
+         false
+     } else {
+-        node > prev_node
++        node > prev_node || node < prev_node
+     }
+ }
+ 

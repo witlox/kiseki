@@ -25,6 +25,19 @@ use crate::round::Voters;
 use crate::settled::Settled;
 use crate::watermark::ConsumerWatermarks;
 
+/// Whether `next` may follow `prev` in one batch (`I-L16`).
+fn follows(prev: &IncorporateItem, next: &IncorporateItem) -> bool {
+    let (a, b) = (&prev.perspective_seq, &next.perspective_seq);
+    crate::shard_kernel::intent_follows(
+        a.physical_ms,
+        a.logical.into(),
+        a.node_id.0,
+        b.physical_ms,
+        b.logical.into(),
+        b.node_id.0,
+    )
+}
+
 /// Intents that came to the log at or below the settled floor. They are late
 /// copies of writes that the log has, or of writes never acknowledged.
 fn below_floor_counter() -> &'static IntCounterVec {
@@ -1025,6 +1038,13 @@ impl ShardSmInner {
             LogCommand::IncorporateIntents { items } => {
                 if let Some(refused) = self.write_refusal() {
                     return refused;
+                }
+                if !items.windows(2).all(|pair| follows(&pair[0], &pair[1])) {
+                    tracing::error!(
+                        shard = %self.shard_id.0, intents = items.len(),
+                        "a batch of intents out of order is refused; the leader that sent it has a defect",
+                    );
+                    return LogResponse::Disordered;
                 }
                 let mut last_tip = self.tip;
                 // ONE inline-store commit for the whole entry (#212):
@@ -2464,6 +2484,43 @@ mod tests {
         };
         let _ = inner.apply_command(&single, 2);
         assert_eq!(store.put_many_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    /// @lemma I-L16 (ADR-047 R3-7). A batch enters the log in the order of its
+    /// sequences or not at all.
+    #[test]
+    fn a_batch_out_of_order_changes_nothing() {
+        let item = |ms: u64, node: u64| IncorporateItem {
+            tenant_id_bytes: org(1),
+            operation: 0,
+            hashed_key: [1; 32],
+            chunk_refs: vec![],
+            payload: vec![1],
+            has_inline_data: false,
+            new_chunks: vec![],
+            perspective_seq: hlc(ms, 0, node),
+            inline_payloads: vec![],
+        };
+        let (mut inner, _store) = inner_with_store();
+        for items in [
+            vec![item(2, 1), item(1, 1)],
+            vec![item(1, 1), item(3, 1), item(2, 1)],
+            vec![item(1, 2), item(1, 1)],
+            vec![item(1, 1), item(1, 1)],
+        ] {
+            let batch = LogCommand::IncorporateIntents { items };
+            let answer = inner.apply_command(&batch, 1);
+            assert!(answer.appended(ShardId(uuid::Uuid::nil())).is_err());
+            assert_eq!((inner.tip, inner.deltas.len()), (0, 0));
+            assert_eq!(inner.settled, Settled::default());
+        }
+        let items = vec![item(1, 1), item(1, 2), item(2, 1)];
+        let _ = inner.apply_command(&LogCommand::IncorporateIntents { items }, 1);
+        assert_eq!(inner.tip, 3);
+        // A later batch may be older: it was acknowledged by other nodes.
+        let items = vec![item(0, 1)];
+        let _ = inner.apply_command(&LogCommand::IncorporateIntents { items }, 2);
+        assert_eq!(inner.tip, 4);
     }
 
     /// P3a — applying the replicated `AdvanceWatermark` command prunes

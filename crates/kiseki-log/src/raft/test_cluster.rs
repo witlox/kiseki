@@ -422,6 +422,7 @@ impl RaftTestCluster {
                 .admit_write(self.shard_id)
                 .err()
                 .unwrap_or(LogError::MaintenanceMode(self.shard_id))),
+            LogResponse::Disordered => Err(LogError::Unavailable),
         }
     }
 

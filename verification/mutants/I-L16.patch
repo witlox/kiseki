@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/settled.rs b/crates/kiseki-log/src/settled.rs
+index e5947602..e0a6469c 100644
+--- a/crates/kiseki-log/src/settled.rs
++++ b/crates/kiseki-log/src/settled.rs
+@@ -36,7 +36,7 @@ impl Settled {
+     #[must_use]
+     pub fn enter(&mut self, seq: PerspectiveSeq) -> bool {
+         let in_log = self.above.contains(&seq);
+-        let enters = crate::shard_kernel::intent_enters(self.is_below(seq), in_log);
++        let enters = crate::shard_kernel::intent_enters(self.is_below(seq), false && in_log);
+         if enters {
+             self.above.insert(seq);
+         }
