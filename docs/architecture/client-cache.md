@@ -158,24 +158,30 @@ zeroizes it:
 ### Crypto-shred detection (I-CC12)
 
 Crypto-shred destroys the tenant KEK (I-K5). A cache can be wiped only
-after the shred is detected. The client watches three signals:
+after the shred is detected. The client asks its gateway for the state of
+the tenant's key every `key_health_interval` (30 s). The gateway asks the
+key source and never answers from its key cache. The client does not ask
+the key source itself: it holds no key (I-T3).
 
-1. a notification on the advisory channel, if one is open (fast path,
-   best effort);
-2. a KMS error reporting the KEK destroyed, on the next key operation;
-3. a periodic key health check (default every 30 s).
+A connected client detects a shred within the interval. One that is cut
+off cannot, and drops its cache after `max_disconnect_seconds` without an
+answer (I-CC6, 300 s). So detection takes at most the larger of the two.
 
-Detection latency is bounded by `min(key_health_interval,
-max_disconnect_seconds)`. Once a shred is detected, no cached data of
-that tenant is served.
+**What ships (2026-12-24):** `kiseki-client mount` does this. Its cache is
+the kernel's page cache, plus the mount's unsent writes. When the key is
+destroyed, the pages, the unsent writes and the file names go, and the
+mount answers `EIO` from then on. Without an answer for too long, the
+pages and unsent writes go and the mount answers `EIO` until the key is
+confirmed. The next `fsync` or `close` of a file whose write was dropped
+answers `EIO`. The L1/L2 cache library has no shipped caller.
 
 ### Disconnect (I-CC6)
 
 Cached entries stay authoritative across disconnects shorter than
-`max_disconnect_seconds` (default 300 s). A disconnect means no
-successful RPC to any canonical endpoint. A background heartbeat RPC,
-every 60 s, keeps the last-success timestamp current. Past the
-threshold, the whole cache is wiped.
+`max_disconnect_seconds` (default 300 s). A disconnect means no answer
+that the tenant's key still exists, counted from when the last such answer
+was asked for. A gateway that cannot reach the key source counts too. Past
+the threshold, the whole cache is wiped.
 
 This also covers a KMS that is unreachable *because* the KEK was
 destroyed (ADR-031 §7).

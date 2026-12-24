@@ -34,7 +34,9 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
+use kiseki_gateway::ops::{
+    GatewayOps, ReadRequest, ReadResponse, TenantKeyState, WriteRequest, WriteResponse,
+};
 
 use crate::native::{TcpFramedClient, TcpFramedClientError};
 
@@ -56,17 +58,32 @@ pub struct NativeRemoteGateway {
     /// reader task; with N connections the server processes up to N
     /// in-flight requests in parallel. Pool size is taken from
     /// `KISEKI_NATIVE_GATEWAY_POOL` (default 16) at construction.
-    clients: Vec<Arc<TcpFramedClient>>,
+    slots: Arc<[Slot]>,
+    /// Opens another connection to the same server.
+    connect: Connect,
     /// Per-call selector — atomic so concurrent callers don't all
     /// hash to slot 0. `Arc`-wrapped so cheap clones share the
     /// counter.
     next: Arc<AtomicUsize>,
 }
 
+type Connecting = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<Arc<TcpFramedClient>>> + Send>,
+>;
+type Connect = Arc<dyn Fn() -> Connecting + Send + Sync>;
+
+/// One place in the pool. A connection that died is replaced by the next
+/// call that draws it; `reconnect` lets one call do so at a time.
+struct Slot {
+    client: parking_lot::RwLock<Arc<TcpFramedClient>>,
+    reconnect: tokio::sync::Mutex<()>,
+}
+
 impl Clone for NativeRemoteGateway {
     fn clone(&self) -> Self {
         Self {
-            clients: self.clients.clone(),
+            slots: Arc::clone(&self.slots),
+            connect: Arc::clone(&self.connect),
             next: Arc::clone(&self.next),
         }
     }
@@ -92,24 +109,43 @@ impl NativeRemoteGateway {
     /// failure mode obvious (one connection error vs N "what is
     /// going on" connection errors at first call).
     pub async fn connect_plaintext(
-        addr: impl tokio::net::ToSocketAddrs + Clone,
+        addr: impl tokio::net::ToSocketAddrs + Clone + Send + Sync + 'static,
         pool: usize,
     ) -> std::io::Result<Self> {
+        let connect: Connect =
+            Arc::new(move || Box::pin(TcpFramedClient::connect_plaintext(addr.clone())));
         let pool = pool.max(1);
-        let mut clients = Vec::with_capacity(pool);
+        let mut slots = Vec::with_capacity(pool);
         for _ in 0..pool {
-            let c = TcpFramedClient::connect_plaintext(addr.clone()).await?;
-            clients.push(c);
+            slots.push(Slot {
+                client: parking_lot::RwLock::new(connect().await?),
+                reconnect: tokio::sync::Mutex::new(()),
+            });
         }
         Ok(Self {
-            clients,
+            slots: slots.into(),
+            connect,
             next: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    fn pick(&self) -> Arc<TcpFramedClient> {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
-        Arc::clone(&self.clients[idx])
+    /// The next connection of the pool, opened anew if it has died.
+    async fn pick(&self) -> Result<Arc<TcpFramedClient>, GatewayError> {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let slot = &self.slots[idx];
+        let usable = || Some(Arc::clone(&slot.client.read())).filter(|c| c.is_usable());
+        if let Some(c) = usable() {
+            return Ok(c);
+        }
+        let _one = slot.reconnect.lock().await;
+        if let Some(c) = usable() {
+            return Ok(c);
+        }
+        let c = (self.connect)()
+            .await
+            .map_err(|e| GatewayError::ServiceUnavailable(format!("native reconnect: {e}")))?;
+        *slot.client.write() = Arc::clone(&c);
+        Ok(c)
     }
 
     /// The tcp-framed verb for a write on `surface`. A POSIX write (FUSE)
@@ -189,6 +225,7 @@ impl GatewayOps for NativeRemoteGateway {
             .map_err(|e| GatewayError::ProtocolError(format!("native read encode: {e}")))?;
         let (resp_meta, resp_bulk) = self
             .pick()
+            .await?
             .call_ok(Self::get_verb(req.surface), req_meta, Vec::new())
             .await
             .map_err(|e| map_native_err("get_object", &e))?;
@@ -231,6 +268,7 @@ impl GatewayOps for NativeRemoteGateway {
             .map_err(|e| GatewayError::ProtocolError(format!("native write encode: {e}")))?;
         let (resp_meta, _resp_bulk) = self
             .pick()
+            .await?
             .call_ok(verb, req_meta, req.data)
             .await
             .map_err(|e| map_native_err(verb, &e))?;
@@ -272,10 +310,38 @@ impl GatewayOps for NativeRemoteGateway {
             .map_err(|e| GatewayError::ProtocolError(format!("native delete encode: {e}")))?;
         let _ = self
             .pick()
+            .await?
             .call_ok("delete_object", req_meta, Vec::new())
             .await
             .map_err(|e| map_native_err("delete_object", &e))?;
         Ok(())
+    }
+
+    async fn tenant_key_state(&self, tenant_id: OrgId) -> Result<TenantKeyState, GatewayError> {
+        use kiseki_proto::v1::native as np;
+        const VERB: &str = "get_tenant_key_state";
+        let bad = |e: String| GatewayError::ProtocolError(format!("native {VERB}: {e}"));
+        let req = np::GetTenantKeyStateRequest {
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: tenant_id.0.to_string(),
+            }),
+        };
+        let meta = postcard::to_allocvec(&req).map_err(|e| bad(e.to_string()))?;
+        let (meta, _) = self
+            .pick()
+            .await?
+            .call_ok(VERB, meta, Vec::new())
+            .await
+            .map_err(|e| map_native_err(VERB, &e))?;
+        let resp: np::GetTenantKeyStateResponse =
+            postcard::from_bytes(&meta).map_err(|e| bad(e.to_string()))?;
+        match resp.state() {
+            np::TenantKeyState::Healthy => Ok(TenantKeyState::Healthy {
+                age: std::time::Duration::from_millis(resp.age_ms),
+            }),
+            np::TenantKeyState::Destroyed => Ok(TenantKeyState::Destroyed),
+            np::TenantKeyState::Unspecified => Err(bad("no state in the answer".into())),
+        }
     }
 }
 
@@ -309,5 +375,30 @@ mod surface_verb_tests {
             NativeRemoteGateway::get_verb(ReadSurface::Object),
             "get_object"
         );
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// The server restarts: the pool opens a new connection to it.
+    #[tokio::test]
+    async fn a_dead_connection_is_replaced() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let gw = NativeRemoteGateway::connect_plaintext(addr, 1)
+            .await
+            .unwrap();
+        let (first, _) = server.accept().await.unwrap();
+        let before = gw.pick().await.unwrap();
+        assert!(Arc::ptr_eq(&before, &gw.pick().await.unwrap()));
+        drop(first);
+        while before.is_usable() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let after = gw.pick().await.unwrap();
+        assert!(after.is_usable());
+        assert!(!Arc::ptr_eq(&before, &after));
     }
 }

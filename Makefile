@@ -198,6 +198,7 @@ test-fast: check-tools bdd-tmpdir runtime-bins ## Tier 1: fast unit + BDD @smoke
 test-slow: test-fast bdd-tmpdir ## Tier 2: Tier 1 + slow-marked unit + full BDD
 	$(NEXTEST_SLOW_UNIT_MAIN)
 	$(NEXTEST_SLOW_UNIT_TLS_PEER)
+	$(CARGO) build --locked -p kiseki-client --features fuse,native --bin kiseki-client
 	$(NEXTEST_SLOW_BDD)
 
 test-full: test-slow e2e ## Tier 3: Tier 2 + Python e2e via docker compose

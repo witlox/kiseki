@@ -277,6 +277,18 @@ where
     ))
 }
 
+/// What a gateway knows of a tenant's key (I-CC12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantKeyState {
+    /// The keys existed when they were asked for, `age` ago.
+    Healthy {
+        /// Time since the key source was asked.
+        age: std::time::Duration,
+    },
+    /// Crypto-shredded. Final.
+    Destroyed,
+}
+
 /// Protocol-agnostic gateway operations.
 ///
 /// All methods take `&self` (not `&mut self`) because implementations
@@ -648,6 +660,21 @@ pub trait GatewayOps: Send + Sync {
         Ok(())
     }
 
+    /// I-CC12: whether `tenant_id` still has its keys, for a client that
+    /// caches its plaintext (ADR-031 §7).
+    ///
+    /// Default: unknown. A client that never gets an answer drops its cache
+    /// at its disconnect limit.
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] when nobody can tell.
+    async fn tenant_key_state(&self, tenant_id: OrgId) -> Result<TenantKeyState, GatewayError> {
+        let _ = tenant_id;
+        Err(GatewayError::ServiceUnavailable(
+            "this gateway cannot tell the state of a tenant's key".into(),
+        ))
+    }
+
     /// Ensure a namespace exists in the composition store.
     ///
     /// Called by `create_bucket` to register the namespace before any
@@ -728,6 +755,9 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         (**self).ensure_namespace(tenant_id, namespace_id).await
+    }
+    async fn tenant_key_state(&self, tenant_id: OrgId) -> Result<TenantKeyState, GatewayError> {
+        (**self).tenant_key_state(tenant_id).await
     }
     async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).posix_read_floor(namespace_id).await

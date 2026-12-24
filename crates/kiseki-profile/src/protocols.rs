@@ -790,10 +790,12 @@ impl FuseDriver {
         tenant_id: OrgId,
         namespace_id: NamespaceId,
     ) -> Result<Self, String> {
-        let gateway =
-            kiseki_client::native_remote::NativeRemoteGateway::connect_plaintext(addr, pool_size)
-                .await
-                .map_err(|e| format!("native-remote connect: {e}"))?;
+        let gateway = kiseki_client::native_remote::NativeRemoteGateway::connect_plaintext(
+            addr.to_owned(),
+            pool_size,
+        )
+        .await
+        .map_err(|e| format!("native-remote connect: {e}"))?;
         // Hand KisekiFuse a peer clone so it satisfies the API but
         // never actually drives the connection pool — the FuseDriver
         // hits `gateway` directly.

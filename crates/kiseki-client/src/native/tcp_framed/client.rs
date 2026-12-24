@@ -16,7 +16,7 @@
 //!    `TcpFramedClientError::ConnectionClosed`.
 
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -128,8 +128,30 @@ pub struct TcpFramedClient {
     write_half: AsyncMutex<Box<dyn AsyncWrite + Send + Unpin>>,
     pending: Arc<PendingMap>,
     next_request_id: AtomicU64,
+    /// Set for good once no further call can succeed: the reader has ended,
+    /// or a caller left while its frame was half written.
+    dead: Arc<AtomicBool>,
     /// Reader task handle. Aborted on drop.
     reader_task: JoinHandle<()>,
+}
+
+/// Takes the request off the pending list if its caller leaves early.
+struct Pending<'a>(&'a PendingMap, u64);
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
+}
+
+/// Marks the connection dead unless the whole frame went out. The next
+/// frame would land inside this one, and the server would take it for data.
+struct WholeFrame<'a>(&'a AtomicBool);
+
+impl Drop for WholeFrame<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl TcpFramedClient {
@@ -143,13 +165,29 @@ impl TcpFramedClient {
         let (read_half, write_half) = tokio::io::split(stream);
         let pending: Arc<PendingMap> = Arc::new(DashMap::new());
         let pending_for_reader = Arc::clone(&pending);
-        let reader_task = tokio::spawn(reader_loop(read_half, pending_for_reader));
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_for_reader = Arc::clone(&dead);
+        let reader_task = tokio::spawn(async move {
+            reader_loop(read_half, &pending_for_reader).await;
+            // First the mark, then the waiting calls: a call that puts
+            // itself on the list after this sees the mark.
+            dead_for_reader.store(true, Ordering::SeqCst);
+            pending_for_reader.clear();
+        });
         Arc::new(Self {
             write_half: AsyncMutex::new(Box::new(write_half)),
             pending,
             next_request_id: AtomicU64::new(1),
+            dead,
             reader_task,
         })
+    }
+
+    /// Whether a call can still succeed on this connection. Once `false`,
+    /// it stays so, and the caller needs a new connection.
+    #[must_use]
+    pub fn is_usable(&self) -> bool {
+        !self.dead.load(Ordering::SeqCst)
     }
 
     /// Connect to a kiseki-server's TCP-framed listener in plaintext
@@ -208,6 +246,9 @@ impl TcpFramedClient {
     /// `Io` / `WireDecode` / `ConnectionClosed`. Non-Ok statuses do
     /// NOT error here — they ride through `meta`; use [`call_ok`] for
     /// the convenience wrapping.
+    ///
+    /// Dropping the future is safe: if its frame was half written, the
+    /// connection is given up ([`Self::is_usable`]).
     pub async fn call(
         &self,
         verb_tag: &str,
@@ -217,6 +258,10 @@ impl TcpFramedClient {
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.insert(request_id, tx);
+        let _pending = Pending(&self.pending, request_id);
+        if !self.is_usable() {
+            return Err(TcpFramedClientError::ConnectionClosed);
+        }
 
         // Build the small request header (length prefix + version +
         // request_id + verb_tag + meta_len). Vectored write below
@@ -224,23 +269,17 @@ impl TcpFramedClient {
         let header =
             match build_request_header(request_id, verb_tag, req_meta.len(), req_bulk.len()) {
                 Ok(h) => h,
-                Err(e) => {
-                    self.pending.remove(&request_id);
-                    return Err(TcpFramedClientError::Io(io::Error::other(e.to_string())));
-                }
+                Err(e) => return Err(TcpFramedClientError::Io(io::Error::other(e.to_string()))),
             };
         {
             let mut guard = self.write_half.lock().await;
-            if let Err(e) =
-                write_request_vectored3(&mut *guard, &header, &req_meta, &req_bulk).await
-            {
-                self.pending.remove(&request_id);
-                return Err(e.into());
+            if !self.is_usable() {
+                return Err(TcpFramedClientError::ConnectionClosed);
             }
-            if let Err(e) = guard.flush().await {
-                self.pending.remove(&request_id);
-                return Err(e.into());
-            }
+            let whole = WholeFrame(&self.dead);
+            write_request_vectored3(&mut *guard, &header, &req_meta, &req_bulk).await?;
+            guard.flush().await?;
+            std::mem::forget(whole);
         }
 
         let (status, meta, bulk) = rx
@@ -343,7 +382,7 @@ async fn write_request_vectored3<S: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
-async fn reader_loop<R>(mut read_half: R, pending: Arc<PendingMap>)
+async fn reader_loop<R>(mut read_half: R, pending: &PendingMap)
 where
     R: AsyncRead + Unpin,
 {
@@ -370,9 +409,8 @@ where
         if let Some((_, sender)) = pending.remove(&view.request_id) {
             let _ = sender.send((view.status, view.meta.to_vec(), view.bulk.to_vec()));
         }
-        // Unmatched response (server bug): drop silently.
+        // Unmatched response (the caller left): drop silently.
     }
-    pending.clear();
 }
 
 #[cfg(test)]
@@ -398,6 +436,58 @@ mod tests {
             view.meta.to_vec(),
             view.bulk.to_vec(),
         )
+    }
+
+    /// A caller that leaves while its frame is half written: the next call
+    /// must not write into that frame, nor wait for an answer to it.
+    #[tokio::test]
+    async fn a_call_dropped_mid_frame_gives_the_connection_up() {
+        let (client_side, _server_side) = duplex(1024);
+        let client = TcpFramedClient::from_stream(client_side);
+        let big = client.call("put_object", Vec::new(), vec![7; 1 << 20]);
+        assert!(tokio::time::timeout(Duration::from_millis(50), big)
+            .await
+            .is_err());
+        assert!(!client.is_usable());
+        assert!(client.pending.is_empty());
+        let next = client.call("ping", Vec::new(), Vec::new());
+        let got = tokio::time::timeout(Duration::from_secs(5), next).await;
+        assert!(matches!(
+            got,
+            Ok(Err(TcpFramedClientError::ConnectionClosed))
+        ));
+    }
+
+    /// A caller that leaves while waiting for its answer harms nobody.
+    #[tokio::test]
+    async fn a_call_dropped_after_its_frame_leaves_the_connection_usable() {
+        let (client_side, _server_side) = duplex(1024);
+        let client = TcpFramedClient::from_stream(client_side);
+        let call = client.call("ping", Vec::new(), Vec::new());
+        assert!(tokio::time::timeout(Duration::from_millis(50), call)
+            .await
+            .is_err());
+        assert!(client.is_usable());
+        assert!(client.pending.is_empty());
+    }
+
+    /// The server goes away between two calls. The write may still succeed;
+    /// no reader is left to end the wait for an answer.
+    #[tokio::test]
+    async fn a_call_on_a_dead_connection_fails_at_once() {
+        let (client_side, server_side) = duplex(1024);
+        let client = TcpFramedClient::from_stream(client_side);
+        assert!(client.is_usable());
+        drop(server_side);
+        while client.is_usable() {
+            tokio::task::yield_now().await;
+        }
+        let call = client.call("ping", Vec::new(), Vec::new());
+        let got = tokio::time::timeout(Duration::from_secs(5), call).await;
+        assert!(matches!(
+            got,
+            Ok(Err(TcpFramedClientError::ConnectionClosed))
+        ));
     }
 
     /// Minimal in-memory loopback test: spawn a fake server that

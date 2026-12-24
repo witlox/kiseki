@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/native/tcp_framed/client.rs b/crates/kiseki-client/src/native/tcp_framed/client.rs
+index 875c6560..71fb8fe8 100644
+--- a/crates/kiseki-client/src/native/tcp_framed/client.rs
++++ b/crates/kiseki-client/src/native/tcp_framed/client.rs
+@@ -276,7 +276,7 @@ impl TcpFramedClient {
+             if !self.is_usable() {
+                 return Err(TcpFramedClientError::ConnectionClosed);
+             }
+-            let whole = WholeFrame(&self.dead);
++            let whole = std::mem::ManuallyDrop::new(WholeFrame(&self.dead));
+             write_request_vectored3(&mut *guard, &header, &req_meta, &req_bulk).await?;
+             guard.flush().await?;
+             std::mem::forget(whole);

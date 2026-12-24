@@ -111,8 +111,54 @@ pub struct KisekiFuse<G: GatewayOps> {
     /// every pwrite read-modify-wrote the entire file, producing
     /// O(N²) wire traffic under streaming writes.
     dirty: HashMap<Ino, Vec<u8>>,
+    /// The stored size of each file with writes that are not stored yet: in
+    /// a dirty buffer, or being sent.
+    stored_size: HashMap<Ino, u64>,
+    /// How often a wipe has dropped unsent writes. A file handle carries the
+    /// count it was opened at.
+    losses: u64,
+    /// Files whose unsent writes a wipe dropped, with the count at the time:
+    /// a handle opened before must hear of it.
+    lost: HashMap<Ino, u64>,
+    /// Closed while the tenant's key is destroyed or not confirmed.
+    gate: std::sync::Arc<Gate>,
     /// Tokio runtime handle for bridging sync FUSE → async gateway ops.
     rt: tokio::runtime::Handle,
+}
+
+/// I-CC12: whether the mount may handle plaintext. Closing it also ends the
+/// gateway calls under way: one that hangs holds the mount's lock and the
+/// kernel's pages, and the wipe needs both.
+pub(crate) struct Gate(tokio::sync::watch::Sender<bool>);
+
+impl Gate {
+    fn new() -> Self {
+        Self(tokio::sync::watch::Sender::new(false))
+    }
+
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn set_closed(&self, closed: bool) {
+        self.0.send_replace(closed);
+    }
+
+    /// `EIO` while closed.
+    pub(crate) fn check(&self) -> Result<(), i32> {
+        if *self.0.borrow() {
+            Err(libc_eio())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `f`, or `EIO` as soon as the gate closes.
+    pub(crate) async fn run<T>(&self, f: impl std::future::Future<Output = T>) -> Result<T, i32> {
+        let mut closed = self.0.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|c| *c) => Err(libc_eio()),
+            r = f => Ok(r),
+        }
+    }
 }
 
 impl<G: GatewayOps> KisekiFuse<G> {
@@ -161,6 +207,10 @@ impl<G: GatewayOps> KisekiFuse<G> {
             children: HashMap::new(),
             next_ino: 2,
             dirty: HashMap::new(),
+            stored_size: HashMap::new(),
+            losses: 0,
+            lost: HashMap::new(),
+            gate: std::sync::Arc::new(Gate::new()),
             rt,
         }
     }
@@ -171,6 +221,90 @@ impl<G: GatewayOps> KisekiFuse<G> {
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn gateway_arc(&self) -> std::sync::Arc<G> {
         std::sync::Arc::clone(&self.gateway)
+    }
+
+    /// Like [`Self::gateway_arc`], for the gate its calls run under.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn gate_arc(&self) -> std::sync::Arc<Gate> {
+        std::sync::Arc::clone(&self.gate)
+    }
+
+    /// The tenant this mount serves.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn tenant(&self) -> OrgId {
+        self.tenant_id
+    }
+
+    /// I-CC12: drop the unsent writes ([`Self::unharmed`] tells their
+    /// handles); with `destroyed`, every name too. A mount holds
+    /// the only copy of its names, so they stay when the key may come back.
+    /// Close the gate first. Returns the inode numbers ever handed out.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn wipe(&mut self, destroyed: bool) -> std::ops::Range<Ino> {
+        use zeroize::Zeroize as _;
+        // A write on its way when the gate closed counts too: whether it
+        // arrived is not known.
+        let unsent: Vec<Ino> = self.stored_size.keys().copied().collect();
+        for ino in unsent {
+            self.lose_writes(ino);
+        }
+        if destroyed {
+            for ((_, mut name), _) in self.children.drain() {
+                name.zeroize();
+            }
+            for (_, entry) in self.inodes.drain() {
+                match entry {
+                    InodeEntry::Root => {}
+                    InodeEntry::File { mut name, .. } | InodeEntry::Dir { mut name, .. } => {
+                        name.zeroize();
+                    }
+                    InodeEntry::Symlink {
+                        mut name,
+                        mut target,
+                        ..
+                    } => {
+                        name.zeroize();
+                        target.zeroize();
+                    }
+                }
+            }
+            self.inodes.insert(1, InodeEntry::Root);
+        }
+        2..self.next_ino
+    }
+
+    /// The writes to `ino` that are not stored are gone: its size goes back
+    /// to what is stored, and every handle open now hears of it.
+    pub(crate) fn lose_writes(&mut self, ino: Ino) {
+        use zeroize::Zeroize as _;
+        if let Some(mut buf) = self.dirty.remove(&ino) {
+            buf.zeroize();
+        }
+        let Some(stored) = self.stored_size.remove(&ino) else {
+            return;
+        };
+        self.losses += 1;
+        self.lost.insert(ino, self.losses);
+        if let Some(InodeEntry::File { size, .. }) = self.inodes.get_mut(&ino) {
+            *size = stored;
+        }
+    }
+
+    /// The number a file handle opened now carries.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn handle(&self) -> u64 {
+        self.losses
+    }
+
+    /// `EIO` if a wipe dropped unsent writes to `ino` while `handle` was
+    /// open. For as long as the handle lives: another handle's `close` must
+    /// not use the error up, and a writer that goes on would leave a gap.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn unharmed(&self, ino: Ino, handle: u64) -> Result<(), i32> {
+        match self.lost.get(&ino) {
+            Some(at) if *at > handle => Err(libc_eio()),
+            _ => Ok(()),
+        }
     }
 
     /// Clone the tokio runtime handle out of the lock for the same
@@ -198,10 +332,13 @@ impl<G: GatewayOps> KisekiFuse<G> {
     /// Block on an async gateway call. Uses `block_in_place` when on a
     /// tokio multi-thread runtime (tests), or `block_on` when on an OS
     /// thread (FUSE daemon).
-    fn block_gateway<F, T>(&self, f: F) -> T
+    ///
+    /// `EIO` as soon as the gate closes (I-CC12).
+    fn block_gateway<F, T>(&self, f: F) -> Result<T, i32>
     where
         F: std::future::Future<Output = T>,
     {
+        let f = self.gate.run(f);
         if tokio::runtime::Handle::try_current().is_ok() {
             // On a tokio worker — use block_in_place so we don't panic.
             tokio::task::block_in_place(|| self.rt.block_on(f))
@@ -222,6 +359,9 @@ impl<G: GatewayOps> KisekiFuse<G> {
 
     /// Get file attributes.
     pub fn getattr(&self, ino: Ino) -> Result<FileAttr, i32> {
+        if ino != 1 {
+            self.gate.check()?;
+        }
         let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
         Ok(match entry {
             InodeEntry::Root | InodeEntry::Dir { .. } => FileAttr {
@@ -259,6 +399,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
 
     /// Look up a child by name within a specific parent directory.
     pub fn lookup_in(&self, parent: Ino, name: &str) -> Result<FileAttr, i32> {
+        self.gate.check()?;
         self.require_dir(parent)?;
         let ino = self
             .children
@@ -273,6 +414,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
     /// from that buffer so reads see the in-flight modifications.
     /// Otherwise fall through to the gateway read.
     pub fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        self.gate.check()?;
         let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
         let InodeEntry::File { composition_id, .. } = entry else {
             return Err(libc_eisdir());
@@ -293,7 +435,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             length: u64::from(size),
             // I-V3: a FUSE read is a POSIX read; it meets the read floor.
             surface: kiseki_gateway::ops::ReadSurface::Posix,
-        }))
+        }))?
         .map(|r| r.data)
         .map_err(|_| libc_eio())
     }
@@ -311,6 +453,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
     /// round-tripped the entire file through the gateway on every
     /// kernel pwrite, producing O(N²) wire traffic.
     pub fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<u32, i32> {
+        self.gate.check()?;
         let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
         let (old_size, old_composition_id) = match entry {
             InodeEntry::File {
@@ -333,12 +476,13 @@ impl<G: GatewayOps> KisekiFuse<G> {
                     length: old_size,
                     // I-V3: the read-modify-write base is a POSIX read.
                     surface: kiseki_gateway::ops::ReadSurface::Posix,
-                }))
+                }))?
                 .map(|r| r.data)
                 .map_err(|_| libc_eio())?
             } else {
                 Vec::new()
             };
+            self.stored_size.insert(ino, initial.len() as u64);
             self.dirty.insert(ino, initial);
         }
         let buf = self.dirty.get_mut(&ino).expect("inserted above");
@@ -373,9 +517,10 @@ impl<G: GatewayOps> KisekiFuse<G> {
         let Some(req) = self.flush_take_buffer(ino) else {
             return Ok(());
         };
-        let resp = self
-            .block_gateway(self.gateway.write(req))
-            .map_err(|_| libc_eio())?;
+        let Ok(Ok(resp)) = self.block_gateway(self.gateway.write(req)) else {
+            self.lose_writes(ino);
+            return Err(libc_eio());
+        };
         self.flush_apply_response(ino, &resp);
         Ok(())
     }
@@ -419,6 +564,12 @@ impl<G: GatewayOps> KisekiFuse<G> {
         if let Some(InodeEntry::File { composition_id, .. }) = self.inodes.get_mut(&ino) {
             *composition_id = resp.composition_id;
         }
+        if self.dirty.contains_key(&ino) {
+            // Written to while this was being sent.
+            self.stored_size.insert(ino, resp.bytes_written);
+        } else {
+            self.stored_size.remove(&ino);
+        }
     }
 
     /// POSIX `fsync(2)` semantics: drain the dirty buffer through
@@ -443,7 +594,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         // and any other recent writes. One fsync call covers all
         // pending writes — fjall's persist is per-database, not
         // per-row.
-        self.block_gateway(self.gateway.fsync_pending())
+        self.block_gateway(self.gateway.fsync_pending())?
             .map_err(|_| libc_eio())?;
         Ok(())
     }
@@ -466,7 +617,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         let req = self.create_build_request(parent, name, data)?;
         let size = req.data.len() as u64;
         let resp = self
-            .block_gateway(self.gateway.write(req))
+            .block_gateway(self.gateway.write(req))?
             .map_err(|e| gateway_err_to_errno(&e))?;
         self.create_apply_response(parent, name, size, &resp)
     }
@@ -487,6 +638,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         name: &str,
         data: Vec<u8>,
     ) -> Result<WriteRequest, i32> {
+        self.gate.check()?;
         self.require_dir(parent)?;
         if self.children.contains_key(&(parent, name.to_owned())) {
             return Err(17); // EEXIST
@@ -534,6 +686,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         size: u64,
         resp: &WriteResponse,
     ) -> Result<Ino, i32> {
+        self.gate.check()?;
         if self.children.contains_key(&(parent, name.to_owned())) {
             return Err(17); // EEXIST raced
         }
@@ -587,13 +740,13 @@ impl<G: GatewayOps> KisekiFuse<G> {
                 self.tenant_id,
                 self.namespace_id,
                 composition_id,
-            ))
+            ))?
             .map_err(|e| gateway_err_to_errno(&e))?;
         }
 
         self.children.remove(&(parent, name.to_owned()));
         self.inodes.remove(&ino);
-        self.dirty.remove(&ino);
+        self.lose_writes(ino);
         Ok(())
     }
 
@@ -661,6 +814,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
 
     /// Create a directory under a specific parent.
     pub fn mkdir_in(&mut self, parent: Ino, name: &str) -> Result<Ino, i32> {
+        self.gate.check()?;
         self.require_dir(parent)?;
 
         if self.children.contains_key(&(parent, name.to_owned())) {
@@ -701,7 +855,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         }
         self.children.remove(&(parent, name.to_owned()));
         self.inodes.remove(&ino);
-        self.dirty.remove(&ino);
+        self.lose_writes(ino);
         Ok(())
     }
 
@@ -718,6 +872,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         new_parent: Ino,
         new_name: &str,
     ) -> Result<(), i32> {
+        self.gate.check()?;
         self.require_dir(old_parent)?;
         self.require_dir(new_parent)?;
 
@@ -760,6 +915,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
 
     /// Create a symbolic link under a specific parent.
     pub fn symlink_in(&mut self, parent: Ino, name: &str, target: &str) -> Result<Ino, i32> {
+        self.gate.check()?;
         self.require_dir(parent)?;
         if self.children.contains_key(&(parent, name.to_owned())) {
             return Err(17); // EEXIST
@@ -779,6 +935,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
 
     /// Read a symbolic link target.
     pub fn readlink(&self, ino: Ino) -> Result<String, i32> {
+        self.gate.check()?;
         let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
         match entry {
             InodeEntry::Symlink { target, .. } => Ok(target.clone()),

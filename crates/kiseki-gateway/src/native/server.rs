@@ -1761,6 +1761,38 @@ impl ServerImpl {
 
     // ----- Topology -----
 
+    /// Native `GetTenantKeyState` (I-CC12, ADR-031 §7): whether the caller's
+    /// own tenant still has its keys.
+    ///
+    /// # Errors
+    /// `Status::InvalidArgument` for a malformed tenant;
+    /// `Status::PermissionDenied` on SAN mismatch;
+    /// `Status::Unavailable` when no key source answers.
+    pub async fn get_tenant_key_state(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        req: np::GetTenantKeyStateRequest,
+    ) -> Result<np::GetTenantKeyStateResponse, Status> {
+        let tenant = org_from_proto(req.tenant_id.as_ref())?;
+        self.enforce_tenant(principal, &tenant).await?;
+        let (state, age) = match self
+            .ops
+            .tenant_key_state(tenant)
+            .await
+            .map_err(map_gateway_error)?
+        {
+            crate::ops::TenantKeyState::Healthy { age } => (np::TenantKeyState::Healthy, age),
+            crate::ops::TenantKeyState::Destroyed => {
+                (np::TenantKeyState::Destroyed, std::time::Duration::ZERO)
+            }
+        };
+        Ok(np::GetTenantKeyStateResponse {
+            state: state as i32,
+            // Rounded up: a client may think an answer older, never newer.
+            age_ms: u64::try_from(age.as_micros().div_ceil(1000)).unwrap_or(u64::MAX),
+        })
+    }
+
     /// Native `GetTopology` handler — returns the cluster topology
     /// snapshot the client uses to drive shard-aware routing. The
     /// response carries the current topology version + the per-
@@ -1882,6 +1914,23 @@ mod tests {
     fn principal_with_san(san: &str) -> super::super::grpc::TonicPrincipal {
         use kiseki_proto::native_contract::ConnectionId;
         super::super::grpc::TonicPrincipal::new(san.into(), ConnectionId(0))
+    }
+
+    /// I-CC12, I-T1: whether a tenant was shredded is its own business.
+    #[tokio::test]
+    async fn the_key_state_is_told_to_its_own_tenant_only() {
+        let (_gw, svc) = make_server();
+        let ask = || np::GetTenantKeyStateRequest {
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: org().0.to_string(),
+            }),
+        };
+        let own = principal_with_san(&format!("spiffe://kiseki/tenant/{}", org().0));
+        let got = svc.get_tenant_key_state(&own, ask()).await.unwrap();
+        assert_eq!(got.state(), np::TenantKeyState::Healthy);
+        let other = principal_with_san(&format!("spiffe://kiseki/tenant/{}", uuid::Uuid::max()));
+        let err = svc.get_tenant_key_state(&other, ask()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     async fn register_namespace(gw: &InMemoryGateway) {

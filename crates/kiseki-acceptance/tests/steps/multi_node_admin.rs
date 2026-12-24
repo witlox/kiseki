@@ -1422,7 +1422,7 @@ async fn when_create_bench_namespace(w: &mut KisekiWorld, shards: u32) {
 
 /// Locate the host-built `kiseki-client` binary (native feature) the
 /// bench runs from. Mirrors `find_server_binary` in the harness.
-fn find_kiseki_client() -> Option<std::path::PathBuf> {
+pub(super) fn find_kiseki_client() -> Option<std::path::PathBuf> {
     if let Ok(p) = std::env::var("KISEKI_CLIENT_BIN") {
         let path = std::path::PathBuf::from(p);
         if path.exists() {

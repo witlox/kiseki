@@ -387,6 +387,9 @@ impl SessionThread {
     /// before falling back to abort.
     #[must_use = "the watchdog handle owns the session thread; dropping it joins immediately"]
     pub fn with_watchdog(self, behavior: CrashBehavior) -> WatchdogHandle {
+        let pages = PageCache {
+            session: std::sync::Weak::clone(&self.session),
+        };
         let join = std::thread::Builder::new()
             .name("kiseki-fuse-watchdog".into())
             .spawn(move || {
@@ -417,7 +420,10 @@ impl SessionThread {
                 result
             })
             .expect("kiseki-fuse: spawn watchdog thread");
-        WatchdogHandle { join: Some(join) }
+        WatchdogHandle {
+            join: Some(join),
+            pages,
+        }
     }
 }
 
@@ -452,9 +458,46 @@ pub enum CrashBehavior {
 /// thread's result.
 pub struct WatchdogHandle {
     join: Option<JoinHandle<Result<(), FuseError>>>,
+    pages: PageCache,
+}
+
+/// The kernel's cached pages of this mount's files.
+#[derive(Clone)]
+pub struct PageCache {
+    session: std::sync::Weak<SessionInner>,
+}
+
+impl PageCache {
+    /// Drop every cached page of `ino`; mapped pages are unmapped. Nothing
+    /// to do for an inode the kernel does not know, or after the unmount.
+    ///
+    /// Waits for reads of the file that are under way and for its dirty
+    /// pages to be written back. Never call it from a [`Filesystem`]
+    /// method, or while holding a lock one needs.
+    ///
+    /// # Errors
+    /// `Errno` as the kernel reports it.
+    pub fn drop_pages(&self, ino: u64) -> Result<(), FuseError> {
+        let Some(inner) = self.session.upgrade() else {
+            return Ok(());
+        };
+        // SAFETY: the session lives as long as `inner`; libfuse allows
+        // notifications from any thread. Offset 0 and length 0: all of it.
+        let rc = unsafe { sys::fuse_lowlevel_notify_inval_inode(inner.ptr().0, ino, 0, 0) };
+        match -rc {
+            0 | libc::ENOENT => Ok(()),
+            e => Err(FuseError::Errno(e)),
+        }
+    }
 }
 
 impl WatchdogHandle {
+    /// This mount's pages in the kernel's cache.
+    #[must_use]
+    pub fn page_cache(&self) -> PageCache {
+        self.pages.clone()
+    }
+
     /// Block until the watchdog completes. Returns the session
     /// thread's result.
     pub fn join(mut self) -> Result<(), FuseError> {

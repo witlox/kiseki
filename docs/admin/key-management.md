@@ -311,7 +311,9 @@ This prevents a race between crypto-shred and GC (I-C2b).
 ### Detection latency
 
 Crypto-shred detection is bounded by:
-`min(key_health_interval, max_disconnect_seconds)`.
+the larger of `key_health_interval` and `max_disconnect_seconds`. A
+connected client learns of it within the interval (30 s); one that is cut
+off drops its cache when it has had no answer for the latter (300 s).
 
 Default key health check interval: 30 seconds. Configurable per tenant
 within [5s, 300s], default 60s (I-K15).

@@ -46,6 +46,8 @@ use kiseki_fuse::{caps, ConnectionInfo, FuseError, KisekiFuseConfig, OpenOptions
 #[cfg(feature = "fuse")]
 use crate::fuse_fs::{FileKind, KisekiFuse};
 #[cfg(feature = "fuse")]
+use crate::key_watch::{CacheLimits, PlaintextCache};
+#[cfg(feature = "fuse")]
 use kiseki_gateway::ops::GatewayOps;
 
 #[cfg(feature = "fuse")]
@@ -203,13 +205,16 @@ impl<G: GatewayOps> FuseDaemon<G> {
     ///
     /// `force_fsync = false` for `FUSE_FLUSH` (POSIX says close
     /// has no durability guarantee), `true` for `FUSE_FSYNC`.
-    fn flush_dirty_buffer(&self, ino: u64, force_fsync: bool) -> Result<(), i32> {
+    fn flush_dirty_buffer(&self, ino: u64, handle: u64, force_fsync: bool) -> Result<(), i32> {
         // Phase 1: pop dirty buffer.
-        let req = self
-            .inner
-            .write()
-            .lock_or_die("fuse_daemon.inner.write.flush_take_buffer")
-            .flush_take_buffer(ino);
+        let req = {
+            let mut fs = self
+                .inner
+                .write()
+                .lock_or_die("fuse_daemon.inner.write.flush_take_buffer");
+            fs.unharmed(ino, handle)?;
+            fs.flush_take_buffer(ino)
+        };
         if let Some(req) = req {
             // Phase 2: gateway call — NO LOCK held. Issue #64: the
             // previous shape held a READ lock across `block_on(
@@ -227,41 +232,48 @@ impl<G: GatewayOps> FuseDaemon<G> {
             // (the gateway is shared via Arc whether we deref through
             // a guard or through a clone), no lock held during the
             // blocking call.
-            let (gateway, rt) = {
+            let (gateway, rt, gate) = {
                 let fs = self
                     .inner
                     .read()
                     .lock_or_die("fuse_daemon.inner.read.gateway_write");
-                (fs.gateway_arc(), fs.rt_arc())
+                (fs.gateway_arc(), fs.rt_arc(), fs.gate_arc())
             };
+            let sent = gate.run(gateway.write(req));
             let resp = if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::task::block_in_place(|| rt.block_on(gateway.write(req)))
+                tokio::task::block_in_place(|| rt.block_on(sent))
             } else {
-                rt.block_on(gateway.write(req))
-            }
-            .map_err(|_| crate::fuse_fs::libc_eio())?;
-            // Phase 3: persist composition_id.
-            self.inner
+                rt.block_on(sent)
+            };
+            // Phase 3: persist composition_id, or let every open handle
+            // know that the write is lost.
+            let mut fs = self
+                .inner
                 .write()
-                .lock_or_die("fuse_daemon.inner.write.flush_apply_response")
-                .flush_apply_response(ino, &resp);
+                .lock_or_die("fuse_daemon.inner.write.flush_apply_response");
+            let Ok(Ok(resp)) = resp else {
+                fs.lose_writes(ino);
+                return Err(crate::fuse_fs::libc_eio());
+            };
+            fs.flush_apply_response(ino, &resp);
         }
         // Phase 4: durability barrier for `fsync(2)` callers. Same
         // lock-free pattern as Phase 2 — clone the Arc out of the
         // guard, drop the guard, then block.
         if force_fsync {
-            let (gateway, rt) = {
+            let (gateway, rt, gate) = {
                 let fs = self
                     .inner
                     .read()
                     .lock_or_die("fuse_daemon.inner.read.fsync_pending");
-                (fs.gateway_arc(), fs.rt_arc())
+                (fs.gateway_arc(), fs.rt_arc(), fs.gate_arc())
             };
+            let synced = gate.run(gateway.fsync_pending());
             if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::task::block_in_place(|| rt.block_on(gateway.fsync_pending()))
+                tokio::task::block_in_place(|| rt.block_on(synced))
             } else {
-                rt.block_on(gateway.fsync_pending())
-            }
+                rt.block_on(synced)
+            }?
             .map_err(|_| crate::fuse_fs::libc_eio())?;
         }
         Ok(())
@@ -306,12 +318,23 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
     }
 
     fn open(&self, _ctx: &OpContext, _ino: u64, flags: i32, reply: ReplyOpen) {
+        let fh = {
+            let fs = self.inner.read().lock_or_die("fuse_daemon.inner.read.open");
+            if let Err(e) = fs.gate_arc().check() {
+                reply.error(FuseError::Errno(e));
+                return;
+            }
+            fs.handle()
+        };
         // GH#37: honor caller-requested O_DIRECT by surfacing
         // FOPEN_DIRECT_IO so the kernel actually bypasses the
         // page cache for this fd. Otherwise `fio --direct=1`
         // either errors with EINVAL or silently routes through
         // the cache and reports 0 MB/s.
-        reply.opened(open_options_for_flags(flags));
+        reply.opened(OpenOptions {
+            fh,
+            ..open_options_for_flags(flags)
+        });
     }
 
     fn opendir(&self, _ctx: &OpContext, _ino: u64, _flags: i32, reply: ReplyOpen) {
@@ -362,7 +385,7 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
         &self,
         _ctx: &OpContext,
         ino: u64,
-        _fh: u64,
+        fh: u64,
         offset: i64,
         data: &[u8],
         _write_flags: u32,
@@ -375,7 +398,7 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
             .lock_or_die("fuse_daemon.inner.write.write");
         #[allow(clippy::cast_sign_loss)]
         let off = if offset < 0 { 0 } else { offset as u64 };
-        match fs.write(ino, off, data) {
+        match fs.unharmed(ino, fh).and_then(|()| fs.write(ino, off, data)) {
             Ok(written) => reply.written(written as usize),
             Err(e) => reply.error(FuseError::Errno(e)),
         }
@@ -393,6 +416,10 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
             .inner
             .read()
             .lock_or_die("fuse_daemon.inner.read.readdir");
+        if let Err(e) = fs.gate_arc().check() {
+            reply.error(FuseError::Errno(e));
+            return;
+        }
         let entries = fs.readdir();
         #[allow(clippy::cast_sign_loss)]
         let start = if offset < 0 { 0 } else { offset as usize };
@@ -451,21 +478,26 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
         // concurrent FUSE_WRITE handlers (write guard) and could
         // deadlock under `sync(2)`. Clone the Arc out, drop the
         // guard, then block.
-        let (gateway, rt) = {
+        let (gateway, rt, gate) = {
             let fs = self
                 .inner
                 .read()
                 .lock_or_die("fuse_daemon.inner.read.create_gateway_write");
-            (fs.gateway_arc(), fs.rt_arc())
+            (fs.gateway_arc(), fs.rt_arc(), fs.gate_arc())
         };
+        let sent = gate.run(gateway.write(req));
         let fut_resp = if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| rt.block_on(gateway.write(req)))
+            tokio::task::block_in_place(|| rt.block_on(sent))
         } else {
-            rt.block_on(gateway.write(req))
+            rt.block_on(sent)
         };
         let resp = match fut_resp {
-            Ok(r) => r,
+            Ok(Ok(r)) => r,
             Err(e) => {
+                reply.error(FuseError::Errno(e));
+                return;
+            }
+            Ok(Err(e)) => {
                 reply.error(FuseError::Errno(crate::fuse_fs::gateway_err_to_errno(&e)));
                 return;
             }
@@ -493,7 +525,10 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
                 reply.created(
                     &to_kiseki_fuse_attr(ino, &attr),
                     0,
-                    open_options_for_flags(flags),
+                    OpenOptions {
+                        fh: fs.handle(),
+                        ..open_options_for_flags(flags)
+                    },
                 );
             }
             Err(e) => reply.error(FuseError::Errno(e)),
@@ -504,18 +539,18 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
         &self,
         _ctx: &OpContext,
         ino: u64,
-        _fh: u64,
+        fh: u64,
         _lock_owner: kiseki_fuse::LockOwner,
         reply: ReplyEmpty,
     ) {
-        match self.flush_dirty_buffer(ino, false) {
+        match self.flush_dirty_buffer(ino, fh, false) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(FuseError::Errno(e)),
         }
     }
 
-    fn fsync(&self, _ctx: &OpContext, ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        match self.flush_dirty_buffer(ino, true) {
+    fn fsync(&self, _ctx: &OpContext, ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        match self.flush_dirty_buffer(ino, fh, true) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(FuseError::Errno(e)),
         }
@@ -525,14 +560,14 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
         &self,
         _ctx: &OpContext,
         ino: u64,
-        _fh: u64,
+        fh: u64,
         _flags: i32,
         _lock_owner: Option<kiseki_fuse::LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
         // Best-effort flush: kernel ignores errors from release.
-        let _ = self.flush_dirty_buffer(ino, false);
+        let _ = self.flush_dirty_buffer(ino, fh, false);
         reply.ok();
     }
 
@@ -705,7 +740,35 @@ pub fn mount<G: GatewayOps + Send + Sync + 'static>(
     mountpoint: &Path,
     read_write: bool,
 ) -> Result<(), std::io::Error> {
-    let daemon: Arc<dyn kiseki_fuse::Filesystem> = Arc::new(FuseDaemon::new(fs));
+    mount_with(fs, mountpoint, read_write, CacheLimits::from_env())
+}
+
+/// [`mount`] with its own limits on how long the mount may cache plaintext
+/// without word that the tenant's key still exists (I-CC12, I-CC6).
+#[cfg(feature = "fuse")]
+pub fn mount_with<G: GatewayOps + Send + Sync + 'static>(
+    fs: KisekiFuse<G>,
+    mountpoint: &Path,
+    read_write: bool,
+    limits: CacheLimits,
+) -> Result<(), std::io::Error> {
+    let (gateway, gate, rt, tenant) = (fs.gateway_arc(), fs.gate_arc(), fs.rt_arc(), fs.tenant());
+    let ask = move || {
+        let gateway = Arc::clone(&gateway);
+        async move { gateway.tenant_key_state(tenant).await }
+    };
+    // Nothing is served before the key is confirmed once: the tenant may
+    // have been shredded while the gateway still holds its keys.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let first = crate::key_watch::first_answer(ask.clone(), limits);
+    rt.spawn(async move { tx.send(first.await) });
+    let confirmed = rx.recv().ok().flatten();
+    if confirmed.is_none() {
+        tracing::warn!("the tenant's key is not confirmed; the mount answers EIO until it is");
+        gate.set_closed(true);
+    }
+    let own = Arc::new(FuseDaemon::new(fs));
+    let daemon: Arc<dyn kiseki_fuse::Filesystem> = Arc::clone(&own) as _;
     let mut mount_options = vec!["-o".to_owned(), "fsname=kiseki".to_owned()];
     if read_write {
         tracing::info!(
@@ -755,9 +818,50 @@ pub fn mount<G: GatewayOps + Send + Sync + 'static>(
     };
     let watchdog =
         mount_result.map_err(|e| std::io::Error::other(format!("FUSE mount failed: {e}")))?;
-    watchdog
-        .join()
-        .map_err(|e| std::io::Error::other(format!("FUSE session exited with error: {e}")))
+    let cache: Arc<dyn PlaintextCache> = Arc::new(MountCache {
+        daemon: own,
+        gate,
+        pages: watchdog.page_cache(),
+    });
+    let watch = rt.spawn(crate::key_watch::watch(ask, limits, cache, confirmed));
+    let ended = watchdog.join();
+    watch.abort();
+    ended.map_err(|e| std::io::Error::other(format!("FUSE session exited with error: {e}")))
+}
+
+/// The plaintext a mount holds: the kernel's pages of its files, unsent
+/// writes, and names.
+#[cfg(feature = "fuse")]
+struct MountCache<G: GatewayOps> {
+    daemon: Arc<FuseDaemon<G>>,
+    /// Outside the daemon's lock, which a hanging call may hold.
+    gate: Arc<crate::fuse_fs::Gate>,
+    pages: kiseki_fuse::PageCache,
+}
+
+#[cfg(feature = "fuse")]
+impl<G: GatewayOps + Send + Sync + 'static> PlaintextCache for MountCache<G> {
+    fn wipe(&self, destroyed: bool) {
+        // In this order: no new plaintext, then what is here, then the
+        // pages. The kernel waits for a read under way before it drops the
+        // page, so none slips in afterwards.
+        self.gate.set_closed(true);
+        let inodes = self
+            .daemon
+            .inner
+            .write()
+            .lock_or_die("fuse_daemon.inner.write.wipe")
+            .wipe(destroyed);
+        for ino in inodes {
+            if let Err(e) = self.pages.drop_pages(ino) {
+                tracing::error!(ino, error = %e, "cached pages not dropped; tried again");
+            }
+        }
+    }
+
+    fn resume(&self) {
+        self.gate.set_closed(false);
+    }
 }
 
 #[cfg(all(test, feature = "fuse"))]

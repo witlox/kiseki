@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
+index 97dcd959..b8309ccb 100644
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -765,7 +765,6 @@ pub fn mount_with<G: GatewayOps + Send + Sync + 'static>(
+     let confirmed = rx.recv().ok().flatten();
+     if confirmed.is_none() {
+         tracing::warn!("the tenant's key is not confirmed; the mount answers EIO until it is");
+-        gate.set_closed(true);
+     }
+     let own = Arc::new(FuseDaemon::new(fs));
+     let daemon: Arc<dyn kiseki_fuse::Filesystem> = Arc::clone(&own) as _;

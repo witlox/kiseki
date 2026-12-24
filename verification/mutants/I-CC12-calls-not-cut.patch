@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
+index e23e480d..c965c11c 100644
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -154,7 +154,7 @@ impl Gate {
+         let mut closed = self.0.subscribe();
+         tokio::select! {
+             biased;
+-            _ = closed.wait_for(|c| *c) => Err(libc_eio()),
++            _ = closed.wait_for(|_| false) => Err(libc_eio()),
+             r = f => Ok(r),
+         }
+     }

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
+index 794ec305..6f666412 100644
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -838,7 +838,7 @@ impl<G: GatewayOps + Send + Sync + 'static> PlaintextCache for MountCache<G> {
+             .lock_or_die("fuse_daemon.inner.write.wipe")
+             .wipe(destroyed);
+         for ino in inodes {
+-            if let Err(e) = self.pages.drop_pages(ino) {
++            if let Err(e) = Ok::<(), FuseError>(()).inspect(|()| _ = ino) {
+                 tracing::error!(ino, error = %e, "cached pages not dropped; tried again");
+             }
+         }

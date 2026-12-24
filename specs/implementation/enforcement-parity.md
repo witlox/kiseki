@@ -17684,6 +17684,40 @@ Next item: UNBUILT, #341. The unit (`inplace_client_cache_kernel`) and the bridg
 
 Target: UNBUILT to ENFORCED, if the bridge's hypothesis holds for all of it; else WIRED.
 
+**Built (2026-12-24), UNBUILT to WIRED.** What was found and decided on the way:
+- **The keyserver answered alone (I-K15, ENFORCED, was weaker than its row said).** A keyserver cut off from its group handed out tenant keys from its own copy, so a shred the group had
+  committed could go unnoticed. Now the leader answers, after a quorum confirms it leads. Tests: `a_member_cut_off_from_its_group_hands_out_no_keys` and
+  `three_keyservers_share_one_raft_port_for_both_groups`, which had asserted the defect. Mutant `I-K15-keyserver-answers-alone`.
+- **The bound was wrong in the spec (G46).** A client that is cut off cannot learn of a shred, so detection takes the larger of the two limits, not the smaller. Kernel, unit, bridge, ADR-031 and
+  the docs are corrected.
+- **A hanging call would have held up the wipe.** The network that hides the shred also leaves reads hanging, and those hold the mount's lock and the kernel's pages. A gate now ends them first.
+- **A dropped write is a loss, and is reported.** Every handle that was open answers `EIO` to `write`, `fsync` and `close`; a new handle goes on from what is stored. The same now holds when the
+  gateway refuses a write: before, only the one caller heard, the file kept its unsent length, and the next writer filled the gap with zeros.
+- **No CI job ran the client's FUSE tests.** The feature matrix only checked that they compile. The `client-fuse` job now runs them, and a machine that cannot mount fails it.
+
+**Adversary review (2026-12-24), 10 findings, all traced; fixed unless said otherwise:**
+1. High: ending a call could leave half a frame on a pooled connection, and the next call was written into it. Such a connection is now given up. Found on the way: a call on a connection whose
+   reader had ended waited for ever.
+2. High: a write on its way when the gate closed was reported to one handle only (above).
+3. Medium, broke the bound: a mount counted from its own start without any healthy answer, so a tenant shredded shortly before could be served. Now nothing is served before the first answer.
+4. Medium: the FUSE tests ignored `KISEKI_REQUIRE_FUSE`, so CI would have passed without mounting.
+5. Medium: I-CC6 defined a disconnect as "no RPC to any endpoint", while ADR-031 §7 lets an unreachable key source start the same timer. **Analyst default:** I-CC6 follows §7. The cost is that a
+   keyserver outage longer than the limit drops unsent writes.
+6. Medium: a mount never reconnected, so after a gateway restart it could not resume. The pool now replaces a dead connection; the scenario restarts the node.
+7. Low (I-K15): the gateway's key TTL counted from the answer, not the question. Fixed.
+8. Low: questions asked at the same time each went to the keyserver. Now one per tenant at a time.
+9. Low, owed in part: names and symlink targets are zeroized; a buffer that is being sent, and the old allocation when a buffer grows, are freed without it.
+10. A placeholder in the row. Fixed.
+
+The scenario first missed `I-CC12-pages-kept`: `read` asks the mount once a second, so it never showed the pages. The program now maps the file too.
+
+Why WIRED: names stay in the mount's memory while it is cut off, because FUSE stores files without a name on the server and the mount holds the only copy. ENFORCED needs FUSE names in the log.
+
+Owed, priority raised: **a write to a file while an `fsync` of it is on its way starts from the old stored content**, so what is being stored is lost when the later write is stored (read in
+`fuse_fs.rs::write` and `flush_take_buffer`, not run; older than this branch). Owed: every `getattr` answers "modified now", so the kernel drops a file's pages about once a second under `read`;
+a host that sleeps stops the client's clock, which lengthens the bound by the sleep; the names of a shredded tenant stay in the kernel's lookup cache (`notify_inval_entry` is not used); the keyserver connection is opened per question (a gateway asks at most once a second
+per tenant); the client library's `KeyHealthChecker` and `DisconnectDetector` still have no shipped caller.
+
 **Owner decision (2026-12-24, #540): how long pruning waits for an unreachable node is a setting with a default.** Default 24 h, `0` = for ever; details and what it amends are in
 `specs/escalations/2026-12-22-a-dead-node-stalls-pruning-on-every-namespace-shard.md`. Not built. It moves no verdict, so it is queued after I-CC12; it touches the kernel and bridges of I-L4 and
 I-V1, so it needs `make verify-lean` and an adversary review.

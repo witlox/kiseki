@@ -161,6 +161,14 @@ Defaults are from `kiseki-client/src/bin/kiseki_client.rs` and
 | `KISEKI_CACHE_L1_MAX` | `268435456` (256 MiB) | Maximum bytes for the in-memory L1 cache (decrypted plaintext chunks). Read by the `kiseki-client` binary; the C FFI ignores it and uses the same 256 MiB default. |
 | `KISEKI_CACHE_L2_MAX` | `53687091200` (50 GB) | Maximum bytes for the on-disk L2 cache on local NVMe. |
 
+Read by `kiseki-client mount` (I-CC12). They can only shorten a limit; a
+longer value is taken as the default:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `KISEKI_KEY_HEALTH_INTERVAL_MS` | 30000 | How often the mount asks whether the tenant's key still exists |
+| `KISEKI_MAX_DISCONNECT_SECONDS` | 300 | How long it keeps cached content without an answer |
+
 Specified (ADR-031), **not read by any shipped code**:
 
 | Variable | Status |
@@ -181,13 +189,11 @@ Specified (ADR-031), **not read by any shipped code**:
   scrub logic exists as a library (`kiseki-client/src/scrub.rs`), but no
   `kiseki-cache-scrub` binary ships, so nothing runs it on node boot —
   clean `KISEKI_CACHE_DIR` yourself (e.g. a boot-time `tmpfiles.d` rule).
-- Disconnects longer than `max_disconnect_seconds` (compiled-in default
-  300) are specified to wipe the entire cache.
-- Crypto-shred events are specified to wipe cached plaintext for the
-  affected tenant (I-CC12). Crypto-shred itself has no production
-  caller today (#6 in
-  [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)),
-  so do not rely on this path.
+- A mount that gets no answer about the tenant's key for longer than
+  `KISEKI_MAX_DISCONNECT_SECONDS` drops its cached content and its unsent
+  writes, and answers `EIO` until the key is confirmed again (I-CC6).
+- After a crypto-shred it drops them within
+  `KISEKI_KEY_HEALTH_INTERVAL_MS`, and answers `EIO` for good (I-CC12).
 
 ---
 

@@ -28,6 +28,8 @@ struct Fetcher {
     /// Newest KEK epoch the keyserver reports.
     epoch: AtomicU64,
     verdict: Mutex<Option<DeltaCodecError>>,
+    /// How far the test's clock moves while an answer is on its way.
+    slow: Mutex<Option<(Duration, Arc<Clock>)>>,
 }
 
 #[async_trait::async_trait]
@@ -35,6 +37,11 @@ impl TenantKeyFetcher for Fetcher {
     async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError> {
         assert_eq!(tenant, T);
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let slow = self.slow.lock().unwrap().clone();
+        if let Some((d, clock)) = slow {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            clock.advance(d);
+        }
         if let Some(e) = *self.verdict.lock().unwrap() {
             return Err(e);
         }
@@ -227,4 +234,52 @@ async fn stored_names_outlive_a_kek_rotation_and_not_a_shred() {
         cache.name_key(T).await.err(),
         Some(DeltaCodecError::TenantShredded)
     );
+}
+
+/// I-CC12: never answered from the cached keys, which may outlive a shred.
+#[tokio::test]
+async fn the_key_state_is_asked_of_the_key_source() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(300));
+    cache.tenant(T).await.unwrap();
+    *fetcher.verdict.lock().unwrap() = Some(DeltaCodecError::KeyUnavailable);
+    assert_eq!(
+        cache.key_age(T).await,
+        Err(DeltaCodecError::KeyUnavailable),
+        "answered from the cached keys"
+    );
+    assert!(
+        cache.is_resident(T),
+        "no answer says nothing about the keys"
+    );
+    *fetcher.verdict.lock().unwrap() = Some(DeltaCodecError::TenantShredded);
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(cache.key_age(T).await, Err(DeltaCodecError::TenantShredded));
+    assert!(!cache.is_resident(T), "a shredded tenant's keys stay");
+}
+
+/// A node's mounts share an answer for a second, and it says its age.
+#[tokio::test]
+async fn a_healthy_key_state_is_shared_for_a_second_with_its_age() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(300));
+    *fetcher.slow.lock().unwrap() = Some((Duration::from_millis(300), Arc::clone(&clock)));
+    // At the same time: one question.
+    let (a, b) = tokio::join!(cache.key_age(T), cache.key_age(T));
+    assert_eq!((a, b), (Ok(Duration::from_millis(300)), a));
+    clock.advance(Duration::from_millis(600));
+    assert_eq!(cache.key_age(T).await, Ok(Duration::from_millis(900)));
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+    clock.advance(Duration::from_millis(100));
+    assert_eq!(cache.key_age(T).await, Ok(Duration::from_millis(300)));
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+}
+
+/// I-K15: a shred may be committed while the answer is on its way, so the
+/// TTL counts from the question.
+#[tokio::test]
+async fn the_ttl_counts_from_the_question() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(60));
+    *fetcher.slow.lock().unwrap() = Some((Duration::from_secs(10), Arc::clone(&clock)));
+    let asked = *clock.0.lock().unwrap();
+    let (_, until) = cache.tenant_until(T).await.unwrap();
+    assert_eq!(until, asked + Duration::from_secs(60));
 }

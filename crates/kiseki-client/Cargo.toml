@@ -103,11 +103,16 @@ required-features = ["fuse"]
 name = "fuse_o_direct"
 required-features = ["fuse"]
 
+[[test]]
+name = "fuse_shred"
+required-features = ["fuse"]
+
 [dev-dependencies]
 async-trait = "0.1"
 kiseki-chunk-cluster = { workspace = true }
 kiseki-proto = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = "0.1"
 tonic = { workspace = true }

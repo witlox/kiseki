@@ -3235,6 +3235,20 @@ impl GatewayOps for InMemoryGateway {
         }
     }
 
+    async fn tenant_key_state(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+    ) -> Result<crate::ops::TenantKeyState, GatewayError> {
+        use kiseki_composition::sealing::DeltaCodecError;
+        let unknown = || GatewayError::ServiceUnavailable("no key source answers".into());
+        let keys = self.tenant_keys.as_ref().ok_or_else(unknown)?;
+        match keys.key_age(tenant_id).await {
+            Ok(age) => Ok(crate::ops::TenantKeyState::Healthy { age }),
+            Err(DeltaCodecError::TenantShredded) => Ok(crate::ops::TenantKeyState::Destroyed),
+            Err(_) => Err(unknown()),
+        }
+    }
+
     /// Run all registered fsync hooks. Each drives a real `fsync(2)`
     /// on its backing store (composition fjall, chunk-store block
     /// device). FUSE / NFS callers invoke this from their

@@ -215,10 +215,10 @@ every client value clamped to the policy ceilings.
 - **Metadata**: TTL only (default 5 s); write-through updates the local
   metadata cache for read-your-writes within a process.
 - **Crypto-shred**: on KEK destruction, wipe all cached plaintext for
-  that tenant. Detection by periodic key-health check (default 30 s),
-  advisory notification, or KMS error.
-- **Disconnect**: wipe everything if no canonical endpoint is reachable
-  for `max_disconnect_seconds` (default 300 s); heartbeats every 60 s.
+  that tenant. Detection by a periodic question to the gateway (default
+  every 30 s).
+- **Disconnect**: wipe everything if nothing confirms the tenant's key
+  for `max_disconnect_seconds` (default 300 s).
 
 `policy::check_key_health_and_wipe` and `check_disconnect_and_wipe` exist
 but nothing calls them. Today no crypto-shred or disconnect wipe happens.

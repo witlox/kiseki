@@ -23,6 +23,7 @@ pub mod error;
 pub mod fuse_daemon;
 #[allow(missing_docs)]
 pub mod fuse_fs;
+pub mod key_watch;
 pub mod policy;
 pub mod prefetch;
 pub mod scrub;

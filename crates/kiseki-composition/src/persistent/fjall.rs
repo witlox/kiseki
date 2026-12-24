@@ -1799,6 +1799,7 @@ mod tests {
     #[test]
     #[ignore = "slow: perf instrument — contrasts a serialized arm with a PARALLEL one, so it                 needs real idle cores; measured 1.72x under workspace-parallel load vs 6.7-7.6x                 standalone. Not a gate; the count gate is."]
     #[allow(clippy::cast_precision_loss)] // N and REPS are small literals
+    #[allow(clippy::too_many_lines)]
     fn gateway_put_serializes_on_the_journal_mutex() {
         use std::sync::Arc;
         use std::sync::Barrier;
@@ -1899,10 +1900,10 @@ mod tests {
         }
         // N barriers in a row cannot take twice the parallel arm's time where
         // a barrier is nearly free (CI's virtual disk: 0.5 ms for the arm).
-        let barriers_ms = barrier_ms() * N as f64;
-        if ratio <= 2.0 && barriers_ms <= 2.0 * parallel_ms {
+        let eight_syncs_ms = barrier_ms() * N as f64;
+        if ratio <= 2.0 && eight_syncs_ms <= 2.0 * parallel_ms {
             println!(
-                "not measurable on this disk: {N} barriers take {barriers_ms:.2} ms, \
+                "not measurable on this disk: {N} barriers take {eight_syncs_ms:.2} ms, \
                  the parallel arm {parallel_ms:.2} ms"
             );
             return;

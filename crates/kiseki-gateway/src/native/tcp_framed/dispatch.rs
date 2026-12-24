@@ -226,6 +226,12 @@ pub async fn dispatch_verb(
             req_meta,
             |req: np::BatchFetchDekRequest| server.batch_fetch_dek(principal, req)
         ),
+        // ---------------- Key state ----------------
+        "get_tenant_key_state" => unary_verb!(
+            "get_tenant_key_state",
+            req_meta,
+            |req: np::GetTenantKeyStateRequest| server.get_tenant_key_state(principal, req)
+        ),
         // ---------------- Topology ----------------
         "get_topology" => unary_verb!("get_topology", req_meta, |req: np::GetTopologyRequest| {
             server.get_topology(principal, req)

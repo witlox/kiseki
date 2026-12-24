@@ -65,7 +65,10 @@ jobs:
           - name: gateway-all
             cmd: cargo check -p kiseki-gateway --all-features --locked
           - name: client-fuse
-            cmd: cargo check -p kiseki-client --features fuse --locked
+            # The only job that runs the client's FUSE tests: every other one
+            # builds the crate without the feature. They mount for real, and
+            # KISEKI_REQUIRE_FUSE turns "cannot mount here" into a failure.
+            cmd: cargo check -p kiseki-client --features fuse --locked && KISEKI_REQUIRE_FUSE=1 cargo test -p kiseki-client --features fuse,native --locked
           - name: server-default
             cmd: cargo check -p kiseki-server --locked
           - name: transport-verbs
@@ -94,9 +97,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: features-${{ matrix.name }}
-      - name: Install libfuse3-dev + libclang-dev (for client-fuse feature)
+      - name: Install fuse3, libfuse3-dev and libclang-dev (for client-fuse feature)
         if: matrix.name == 'client-fuse'
         uses: ./.github/actions/install-deps
         with:
-          packages: libfuse3-dev libclang-dev
+          packages: fuse3 libfuse3-dev libclang-dev
       - run: ${{ matrix.cmd }}

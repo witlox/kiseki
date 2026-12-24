@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "remote-nfs"), allow(missing_docs))]
 #![cfg(feature = "remote-nfs")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! The `NFSv3` client against the NFS server, over TCP.
