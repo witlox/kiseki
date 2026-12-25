@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/placement_overrides.rs
++++ b/crates/kiseki-common/src/placement_overrides.rs
+@@ -60,7 +60,7 @@
+             }
+             self.in_order.pop_front();
+             // It can have died again since.
+-            if self.places.get(&old).is_some_and(|(last, _)| *last == at) {
++            if self.places.get(&old).is_some_and(|(last, _)| *last >= at) {
+                 self.places.remove(&old);
+             }
+         }

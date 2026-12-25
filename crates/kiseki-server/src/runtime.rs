@@ -1218,10 +1218,22 @@ pub async fn run_main(
     } else {
         kiseki_chunk::ReclaimFence::open_without_holds()
     });
-    // D28k (`I-N5`): chunk placements a drain relocated. The log state
-    // machine of every shard writes it on apply; the chunk store reads it.
+    // Phase 16b step 3: pick durability defaults (copies + min_acks)
+    // from the cluster size. 1-node → local-only (min_acks=1, won't
+    // deadlock single-node tests). 2-node → Replication-2, both peers
+    // ack. 3+ nodes → Replication-3 with 2-of-3 quorum.
+    let cluster_size = cfg.raft_peers.len().max(1);
+    let durability = kiseki_chunk_cluster::defaults_for(cluster_size);
+    // D28k (`I-N5`), `I-L5`: the chunks that are not where this node would
+    // compute them to be, because a drain moved them or the cluster had other
+    // nodes when they were stored. The log state machine of every shard writes
+    // it on apply; the chunk store reads it.
+    let nodes: Vec<u64> = cfg.raft_peers.iter().map(|(id, _)| *id).collect();
+    let computed = move |c: &kiseki_common::ids::ChunkId| {
+        kiseki_chunk_cluster::pick_placement(c, &nodes, usize::from(durability.copies))
+    };
     let placement_overrides =
-        Arc::new(kiseki_common::placement_overrides::PlacementOverrides::new());
+        Arc::new(kiseki_common::placement_overrides::PlacementOverrides::beside(computed));
     // D29a 2d-3c: the multi-node audit group, opened beside the
     // control-plane group below; a single node opens its own further down.
     let mut audit_group: Option<Arc<kiseki_audit::raft::OpenRaftAuditStore>> = None;
@@ -1913,8 +1925,7 @@ pub async fn run_main(
     // GH #36 — the periodic chunk sweep, which is what gives device space
     // back. Where the log counts chunk references (every Raft store), the
     // rows of all shards decide what is freed (`ReclaimSweep`). `gc` frees what
-    // the node's own refcount says is unused: chunks that moved into a slab
-    // (ADR-048), and everything where no log counts references.
+    // the node's own refcount says is unused, where no log counts references.
     //
     // Cadence: 60 s default, override via `KISEKI_CHUNK_GC_INTERVAL_S`.
     // Cheap when there's nothing to do — `gc()` is an in-memory
@@ -2432,12 +2443,6 @@ pub async fn run_main(
             "cross-node fabric is empty despite raft_peers > 1 — cluster running in local-only mode",
         );
     }
-    // Phase 16b step 3: pick durability defaults (copies + min_acks)
-    // from the cluster size. 1-node → local-only (min_acks=1, won't
-    // deadlock single-node tests). 2-node → Replication-2, both peers
-    // ack. 3+ nodes → Replication-3 with 2-of-3 quorum.
-    let cluster_size = cfg.raft_peers.len().max(1);
-    let durability = kiseki_chunk_cluster::defaults_for(cluster_size);
     tracing::info!(
         cluster_size,
         copies = durability.copies,
@@ -2494,7 +2499,7 @@ pub async fn run_main(
             peers_and_self.extend(own);
             crate::drain_driver::ChunkEvacuation {
                 nodes: cfg.raft_peers.iter().map(|(n, _)| *n).collect(),
-                strategy: durability.strategy,
+                durability,
                 oracle: Arc::new(
                     kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
                         .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),

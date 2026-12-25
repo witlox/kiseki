@@ -1,0 +1,412 @@
+//! Clusters that got more nodes, or others, since a chunk was stored (I-L5).
+//! Every node has the store that ships, behind the handlers that ship.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use kiseki_chunk::{AsyncChunkOps, ChunkError, Held, PersistentChunkStore, WHOLE_COPY};
+use kiseki_common::ids::{ChunkId, OrgId, ShardId};
+use kiseki_common::placement_overrides::PlacementOverrides;
+use kiseki_common::tenancy::KeyEpoch;
+use kiseki_crypto::envelope::Envelope;
+
+use crate::peer::{FabricPeer, FabricPeerError};
+use crate::scrub::{FragmentAvailabilityOracle, Repairer};
+use crate::scrub_adapters::{FabricAvailabilityOracle, FabricRepairer};
+use crate::server::{ChunkEnvelopeRegistry, ClusterChunkServer};
+use crate::{defaults_for, pick_placement, ClusterCfg, ClusteredChunkStore};
+
+const LEN: usize = 512;
+
+struct Node {
+    local: Arc<dyn AsyncChunkOps>,
+    crypto: ChunkEnvelopeRegistry,
+    server: ClusterChunkServer,
+}
+
+struct Peer {
+    name: String,
+    id: u64,
+    node: Arc<Node>,
+    away: Arc<Mutex<HashSet<u64>>>,
+    /// Who was asked for a fragment, in this order.
+    asked: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Peer {
+    fn reach(&self) -> Result<(), FabricPeerError> {
+        if self.away.lock().unwrap().contains(&self.id) {
+            return Err(FabricPeerError::Unavailable("away".into()));
+        }
+        Ok(())
+    }
+}
+
+fn answer<T>(result: Result<T, ChunkError>) -> Result<T, FabricPeerError> {
+    result.map_err(|e| match e {
+        ChunkError::NotFound(_) => FabricPeerError::NotFound,
+        e => FabricPeerError::Unavailable(e.to_string()),
+    })
+}
+
+#[async_trait::async_trait]
+impl FabricPeer for Peer {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    async fn put_fragment(
+        &self,
+        _id: ChunkId,
+        index: u32,
+        _tenant: OrgId,
+        pool: String,
+        envelope: Envelope,
+    ) -> Result<bool, FabricPeerError> {
+        self.reach()?;
+        let put = self.node.server.handle_put_fragment(index, pool, envelope);
+        answer(put.await)
+    }
+    async fn get_fragment(&self, id: ChunkId, index: u32) -> Result<Envelope, FabricPeerError> {
+        self.asked.lock().unwrap().push(self.id);
+        self.reach()?;
+        answer(self.node.server.handle_get_fragment(id, index).await)
+    }
+    async fn delete_fragment(
+        &self,
+        id: ChunkId,
+        index: u32,
+        _tenant: OrgId,
+    ) -> Result<bool, FabricPeerError> {
+        self.reach()?;
+        answer(self.node.server.handle_delete_fragment(id, index).await)
+    }
+    async fn has_fragment(&self, id: ChunkId, index: u32) -> Result<bool, FabricPeerError> {
+        self.reach()?;
+        answer(self.node.server.handle_has_fragment(id, index).await)
+    }
+}
+
+struct Cluster {
+    nodes: Vec<Arc<Node>>,
+    away: Arc<Mutex<HashSet<u64>>>,
+    asked: Arc<Mutex<Vec<u64>>>,
+    _dir: tempfile::TempDir,
+}
+
+fn tenant() -> OrgId {
+    OrgId(uuid::Uuid::from_u128(1))
+}
+
+fn owner(shard: u128) -> (ShardId, OrgId) {
+    (ShardId(uuid::Uuid::from_u128(shard)), tenant())
+}
+
+impl Cluster {
+    fn new(n: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let node = |i: usize| {
+            let at = dir.path().join(i.to_string());
+            std::fs::create_dir(&at).unwrap();
+            let store = PersistentChunkStore::init(&at.join("device"), &at.join("meta"), 64 << 20);
+            let local = kiseki_chunk::arc_async(store.unwrap());
+            let crypto = ChunkEnvelopeRegistry::default();
+            let server = ClusterChunkServer::with_envelope_registry(
+                Arc::clone(&local),
+                "default",
+                crypto.clone(),
+            );
+            Arc::new(Node {
+                local,
+                crypto,
+                server,
+            })
+        };
+        Self {
+            nodes: (0..n).map(node).collect(),
+            away: Arc::default(),
+            asked: Arc::default(),
+            _dir: dir,
+        }
+    }
+
+    fn node(&self, id: u64) -> &Arc<Node> {
+        &self.nodes[usize::try_from(id - 1).unwrap()]
+    }
+
+    fn peers(&self, ids: &[u64]) -> Vec<Arc<dyn FabricPeer>> {
+        let peer = |id: &u64| {
+            Arc::new(Peer {
+                name: format!("node-{id}"),
+                id: *id,
+                node: Arc::clone(self.node(*id)),
+                away: Arc::clone(&self.away),
+                asked: Arc::clone(&self.asked),
+            }) as Arc<dyn FabricPeer>
+        };
+        ids.iter().map(peer).collect()
+    }
+
+    /// The chunk store of node `id` in a cluster of the nodes `members`.
+    fn store(
+        &self,
+        id: u64,
+        members: &[u64],
+        rows: &Arc<PlacementOverrides>,
+    ) -> impl AsyncChunkOps {
+        let form = defaults_for(members.len());
+        let cfg = ClusterCfg::new(tenant(), "default")
+            .with_ec_strategy(form.strategy)
+            .with_min_acks(form.min_acks)
+            .with_self_node_id(id)
+            .with_cluster_nodes(members.to_vec());
+        let others: Vec<u64> = members.iter().copied().filter(|m| *m != id).collect();
+        let node = self.node(id);
+        ClusteredChunkStore::new(Arc::clone(&node.local), self.peers(&others), cfg)
+            .with_envelope_registry(node.crypto.clone())
+            .with_placement_overrides(Arc::clone(rows))
+    }
+
+    fn away(&self, ids: &[u64]) {
+        *self.away.lock().unwrap() = ids.iter().copied().collect();
+    }
+}
+
+/// The index of a node that knows no rows yet.
+fn no_rows(members: &[u64]) -> Arc<PlacementOverrides> {
+    let (members, copies) = (members.to_vec(), defaults_for(members.len()).copies);
+    Arc::new(PlacementOverrides::beside(move |c| {
+        pick_placement(c, &members, usize::from(copies))
+    }))
+}
+
+fn place(id: &ChunkId, members: &[u64]) -> Vec<u64> {
+    let copies = usize::from(defaults_for(members.len()).copies);
+    pick_placement(id, members, copies)
+}
+
+fn chunk(n: u8) -> Envelope {
+    let byte = |b: usize| u8::try_from((b * 7 + usize::from(n)) & 0xff).unwrap();
+    Envelope {
+        chunk_id: ChunkId([n; 32]),
+        ciphertext: (0..LEN).map(byte).collect(),
+        auth_tag: [3; 16],
+        nonce: [4; 12],
+        system_epoch: KeyEpoch(1),
+        tenant_epoch: None,
+        tenant_wrapped_material: None,
+    }
+}
+
+async fn reads(store: &impl AsyncChunkOps, chunk: &Envelope) {
+    let read = store.read_chunk(&chunk.chunk_id, Some(LEN as u64)).await;
+    let read = read.expect("readable");
+    assert_eq!(read.ciphertext, chunk.ciphertext);
+    assert_eq!(read.auth_tag, chunk.auth_tag);
+}
+
+const SIX: [u64; 6] = [1, 2, 3, 4, 5, 6];
+const THREE: [u64; 3] = [1, 2, 3];
+
+/// The writer of an EC chunk has fragment 0 and a record of the chunk. The
+/// same fragment that another node sends is one that it has.
+#[tokio::test]
+async fn a_second_writer_finds_fragment_0_on_the_first() {
+    let cluster = Cluster::new(6);
+    let rows = no_rows(&SIX);
+    let env = chunk(1);
+    let at = place(&env.chunk_id, &SIX);
+    let first = cluster.store(at[0], &SIX, &rows);
+    first.write_chunk(env.clone(), "default").await.unwrap();
+    cluster.away(&at[4..]);
+    let second = cluster.store(at[1], &SIX, &rows);
+    let written = second.write_chunk(env.clone(), "default").await;
+    written.expect("four nodes have their fragments");
+    reads(&second, &env).await;
+}
+
+/// Three nodes stored it, and it was deleted. Their copies are still there when
+/// a cluster of six stores the same content, as fragments: a node has both.
+#[tokio::test]
+async fn content_that_was_deleted_is_stored_as_today() {
+    let cluster = Cluster::new(6);
+    let env = chunk(2);
+    let old = cluster.store(1, &THREE, &no_rows(&THREE));
+    old.write_chunk(env.clone(), "default").await.unwrap();
+
+    let rows = no_rows(&SIX);
+    rows.row(owner(1), env.chunk_id, Some(&place(&env.chunk_id, &THREE)));
+    let new = cluster.store(1, &SIX, &rows);
+    assert_eq!(new.is_held(&env.chunk_id).await, Held::Yes);
+    rows.row(owner(1), env.chunk_id, None);
+    assert_eq!(
+        new.is_held(&env.chunk_id).await,
+        Held::No,
+        "not as fragments"
+    );
+    new.write_chunk(env.clone(), "default").await.unwrap();
+    reads(&new, &env).await;
+    for (i, id) in (0..).zip(place(&env.chunk_id, &SIX)) {
+        let here = &cluster.node(id).local;
+        assert!(here.holds_fragment(&env.chunk_id, i).await);
+        let whole = here.holds_chunk_bytes(&env.chunk_id).await;
+        assert_eq!(whole, THREE.contains(&id), "node {id}");
+    }
+}
+
+/// The nodes of a dead row are gone. The content can be stored again.
+#[tokio::test]
+async fn a_dead_row_does_not_name_the_nodes_of_a_new_write() {
+    let cluster = Cluster::new(9);
+    let env = chunk(3);
+    let old = cluster.store(1, &SIX, &no_rows(&SIX));
+    old.write_chunk(env.clone(), "default").await.unwrap();
+    let members = [4, 5, 6, 7, 8, 9];
+    let rows = no_rows(&members);
+    rows.row(owner(1), env.chunk_id, Some(&place(&env.chunk_id, &SIX)));
+    rows.row(owner(1), env.chunk_id, None);
+    let new = cluster.store(4, &members, &rows);
+    new.write_chunk(env.clone(), "default").await.unwrap();
+    reads(&new, &env).await;
+}
+
+/// The writer looks where the chunk belongs once, and its row says that. The
+/// row that it goes by can come or go while it writes.
+#[tokio::test]
+async fn a_write_goes_where_its_row_will_say() {
+    let cluster = Cluster::new(6);
+    let rows = no_rows(&SIX);
+    for (n, at) in [
+        (4, place(&ChunkId([4; 32]), &THREE)),
+        (5, place(&ChunkId([5; 32]), &SIX)),
+    ] {
+        let env = chunk(n);
+        let other = if at.len() == 3 { &SIX[..] } else { &THREE[..] };
+        rows.row(owner(1), env.chunk_id, Some(&place(&env.chunk_id, other)));
+        let store = cluster.store(1, &SIX, &rows);
+        let write = store.write_chunk_at(env.clone(), "default", &at);
+        write.await.unwrap();
+        assert_eq!(store.is_held_at(&env.chunk_id, &at).await, Held::Yes);
+        assert_eq!(store.is_held(&env.chunk_id).await, Held::No, "elsewhere");
+        rows.row(owner(1), env.chunk_id, Some(&at));
+        reads(&store, &env).await;
+    }
+}
+
+/// A node that has only fragments of a chunk, or the record of having written
+/// it, stores a whole copy when it is sent one, and only then says that it has
+/// one.
+#[tokio::test]
+async fn only_a_whole_copy_counts_as_one() {
+    let cluster = Cluster::new(6);
+    let env = chunk(6);
+    let as_fragments = cluster.store(1, &SIX, &no_rows(&SIX));
+    as_fragments
+        .write_chunk(env.clone(), "default")
+        .await
+        .unwrap();
+    let whole = |id: u64| {
+        let local = Arc::clone(&cluster.node(id).local);
+        async move { local.holds_chunk_bytes(&ChunkId([6; 32])).await }
+    };
+    let all = cluster.peers(&SIX);
+    let oracle = FabricAvailabilityOracle::new(&all);
+    let copies = oracle.check_replicas(env.chunk_id, &SIX).await;
+    assert_eq!(copies, [false; 6], "one of them has fragment 0");
+
+    // One other node can be reached, and two copies are a quorum.
+    cluster.away(&[3, 4, 5, 6]);
+    let store = cluster.store(1, &SIX, &no_rows(&SIX));
+    let write = store.write_chunk_at(env.clone(), "default", &THREE);
+    write.await.unwrap();
+    assert!(whole(1).await && whole(2).await);
+    let read = cluster.node(1).local.read_chunk(&env.chunk_id, None).await;
+    assert_eq!(read.unwrap().ciphertext, env.ciphertext);
+
+    // The repair brings the third a whole copy, and takes it from one.
+    cluster.away(&[]);
+    let copies = oracle.check_replicas(env.chunk_id, &THREE).await;
+    assert_eq!(copies, [true, true, false]);
+    let repairer = FabricRepairer::new(&all, tenant(), "default".into());
+    let from_fragments = repairer.repair(env.chunk_id, 4, 3).await;
+    assert!(from_fragments.is_err(), "node 4 has no copy");
+    assert!(!whole(3).await);
+    repairer.repair(env.chunk_id, 1, 3).await.unwrap();
+    assert!(whole(3).await);
+    let peer = &all[2];
+    let copy = peer.get_fragment(env.chunk_id, WHOLE_COPY).await.unwrap();
+    assert_eq!(copy.ciphertext, env.ciphertext);
+}
+
+/// A deleted object is still there for a while. Who reads it meanwhile, or has
+/// not heard of the deletion, goes on reading, though its row says nothing.
+#[tokio::test]
+async fn a_read_outlives_the_row() {
+    let members: [&[u64]; 3] = [&THREE, &SIX, &[1, 2, 3, 4, 5, 6, 7]];
+    for grown in members.windows(2) {
+        let (before, now) = (grown[0], grown[1]);
+        for n in 20..28 {
+            let cluster = Cluster::new(now.len());
+            let env = chunk(n);
+            let old = cluster.store(1, before, &no_rows(before));
+            old.write_chunk(env.clone(), "default").await.unwrap();
+            let rows = no_rows(now);
+            let at = place(&env.chunk_id, before);
+            rows.row(owner(1), env.chunk_id, Some(&at));
+            let last = *now.last().unwrap();
+            let reader = cluster.store(last, now, &rows);
+            reads(&reader, &env).await;
+            rows.row(owner(1), env.chunk_id, None);
+            reads(&reader, &env).await;
+        }
+    }
+}
+
+/// Two living rows say different places. A chunk is lost when it can be read
+/// at neither.
+#[tokio::test]
+async fn a_read_tries_every_living_row() {
+    let cluster = Cluster::new(6);
+    let env = chunk(28);
+    let old = cluster.store(1, &THREE, &no_rows(&THREE));
+    old.write_chunk(env.clone(), "default").await.unwrap();
+    let rows = no_rows(&SIX);
+    let new = cluster.store(1, &SIX, &rows);
+    new.write_chunk(env.clone(), "default").await.unwrap();
+    // The computed place is in no index.
+    rows.row(owner(1), env.chunk_id, Some(&[1, 2, 3]));
+    for id in THREE {
+        let copy = cluster.node(id).local.decrement_refcount(&env.chunk_id);
+        copy.await.unwrap();
+    }
+    cluster.away(&[2, 3]);
+    reads(&cluster.store(6, &SIX, &rows), &env).await;
+    // Another row, of fragments that were moved.
+    let moved = [6, 5, 4, 3, 2, 1];
+    cluster.away(&[]);
+    for id in SIX {
+        let local = &cluster.node(id).local;
+        local.delete_chunk_force(&env.chunk_id).await.unwrap();
+    }
+    let elsewhere = no_rows(&SIX);
+    elsewhere.row(owner(1), env.chunk_id, Some(&moved));
+    let new = cluster.store(1, &SIX, &elsewhere);
+    new.write_chunk(env.clone(), "default").await.unwrap();
+    rows.row(owner(2), env.chunk_id, Some(&moved));
+    reads(&cluster.store(6, &SIX, &rows), &env).await;
+}
+
+/// The nodes that the row names are asked first.
+#[tokio::test]
+async fn a_whole_copy_is_looked_for_where_its_row_says() {
+    let cluster = Cluster::new(9);
+    let env = chunk(29);
+    let old = cluster.store(8, &[7, 8, 9], &no_rows(&[7, 8, 9]));
+    old.write_chunk(env.clone(), "default").await.unwrap();
+    let members = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let rows = no_rows(&members);
+    rows.row(owner(1), env.chunk_id, Some(&[9, 8, 7]));
+    let reader = cluster.store(1, &members, &rows);
+    cluster.asked.lock().unwrap().clear();
+    reads(&reader, &env).await;
+    assert_eq!(*cluster.asked.lock().unwrap(), [7]);
+}

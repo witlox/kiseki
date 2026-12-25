@@ -1,20 +1,17 @@
-diff --git a/crates/kiseki-chunk-cluster/src/lib.rs b/crates/kiseki-chunk-cluster/src/lib.rs
-index 881a948..06e4c14 100644
 --- a/crates/kiseki-chunk-cluster/src/lib.rs
 +++ b/crates/kiseki-chunk-cluster/src/lib.rs
-@@ -273,12 +273,9 @@ impl ClusteredChunkStore {
-     /// kernel's decision over `min_acks` and the EC read minimum
-     /// (`0` for replication). Every ack gate below calls this.
-     fn write_durable(&self, acks: usize, min_fragments: usize) -> bool {
--        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
--        kiseki_chunk::crush_placement_kernel::chunk_write_durable(
--            n(acks),
--            n(self.quorum_required()),
--            n(min_fragments),
--        )
-+        // MUTANT (I-L5): the kernel's decision is ignored; every write is durable.
-+        let _ = (acks, min_fragments, kiseki_chunk::crush_placement_kernel::chunk_write_durable);
-+        true
-     }
+@@ -246,12 +246,8 @@
+ /// decision over `min_acks` and the EC read minimum (`0` for replication).
+ /// Every ack gate below calls this.
+ fn write_durable(acks: usize, min_acks: usize, min_fragments: usize) -> bool {
+-    let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+-    kiseki_chunk::crush_placement_kernel::chunk_write_durable(
+-        n(acks),
+-        n(min_acks),
+-        n(min_fragments),
+-    )
++    let _ = (acks, min_acks, min_fragments);
++    true
+ }
  
-     fn quorum_required(&self) -> usize {
+ impl ClusteredChunkStore {

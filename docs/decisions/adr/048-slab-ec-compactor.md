@@ -223,6 +223,22 @@ the flip, reads see it via the cold-tier slab path. Both yield the
 same bytes (cold-tier reconstruction returns the exact chunk that was
 written).
 
+### What ships (2026-12-25)
+
+The hot copy is **not** evicted. Until 2026-12-25 every node released its copy
+as soon as a composition's location was `Cold`, as in rev 1, by its own count.
+Two objects can name the same chunk, and that count does not show the second
+one. The cold copy could not take its place either: the compactor packs an
+envelope as JSON, the gateway decodes postcard, and on an EC pool the compactor
+packs this node's fragment instead of the chunk. So an object that had been
+moved was lost at the next sweep (`I-L5`; test `a_move_into_a_slab_frees_nothing`).
+
+Now a pool with `requires_migration` uses the space of both copies, and reads
+use the hot one. Before the hot copy may go (rule 1, `I-SE4`), these are needed:
+the compactor packs the whole chunk in the form that the gateway reads; a read
+from the slab is tested; and the release goes through the log, so that the rows
+of all shards decide, as for a delete (`ReclaimSweep`).
+
 ### Hot-tier eviction policy
 
 Hot-tier capacity is bounded; it cannot grow without bound or it

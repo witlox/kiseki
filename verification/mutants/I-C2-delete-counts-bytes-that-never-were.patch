@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1312,7 +1312,7 @@
+             self.release(&entry.extents);
+             // Nothing was added for a record without bytes.
+             let pool = self.pools.get_mut(entry.record.pool_name.as_str());
+-            if let Some(mut p) = pool.filter(|_| !entry.is_without_bytes()) {
++            if let Some(mut p) = pool.filter(|_| !entry.record.pool_name.is_empty()) {
+                 p.used_bytes = p.used_bytes.saturating_sub(entry.record.data_bytes);
+             }
+         }

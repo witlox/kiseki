@@ -58,8 +58,10 @@ service ClusterChunkService {
 
 message PutFragmentRequest {
   ChunkId chunk_id = 1;
-  // Fragment index within the chunk (0..N for EC; always 0 for
-  // Replication-N where each peer holds the whole envelope).
+  // Fragment index within the chunk: 0..N for EC, 0xFFFFFFFF for a whole
+  // copy (Replication-N). A node can have both a whole copy and fragment 0 of
+  // one chunk, if the cluster got more nodes in between. The same in the
+  // other requests.
   uint32 fragment_index = 2;
   // Tenant scope. Required so the receiving node can route to the
   // correct affinity pool even if `cluster_chunk_state` hasn't yet

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/placement_overrides.rs
++++ b/crates/kiseki-common/src/placement_overrides.rs
+@@ -55,7 +55,7 @@
+ impl Dead {
+     fn add(&mut self, chunk: ChunkId, place: Vec<u64>, now: Instant) {
+         while let Some((at, old)) = self.in_order.front().copied() {
+-            if now.duration_since(at) < READ_AFTER_DEATH {
++            if now.duration_since(at) < READ_AFTER_DEATH * 9 {
+                 break;
+             }
+             self.in_order.pop_front();

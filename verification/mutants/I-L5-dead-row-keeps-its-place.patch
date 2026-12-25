@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -957,7 +957,7 @@
+                 // Existing row: keep its placement; its references are
+                 // added below. A dead one keeps nothing: this write sent the
+                 // bytes, or found them, where it says.
+-                if row.tombstoned && !nc.placement.is_empty() {
++                if false && row.tombstoned && !nc.placement.is_empty() {
+                     row.placement.clone_from(&nc.placement);
+                 }
+                 continue;

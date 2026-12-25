@@ -18722,3 +18722,28 @@ ADR-047 R3-11; item 3 of `specs/escalations/2026-12-22-late-and-stale-intents-vs
   - Medium, older: a migration into slabs lowers a node's own count and frees at zero, without the grace period (opt-in pools, `requires_migration`). Default: the same path as the reclaim sweep.
   - Suspected, not run: the slab compactor packs envelopes as JSON and the gateway decodes postcard, so a read of a cold object falls back to the hot copy (same pools).
   - Low, suspected: the intent of a write that was refused for its *intent* quorum can stay on one follower that is away, and be put in the log when that node returns, if the settled floor has not passed it. A chunk that was dying may be freed by then.
+
+### A cluster that has grown (`I-L5`, 2026-12-25)
+
+ADR-005 "A chunk keeps its form and its place"; `specs/escalations/2026-12-25-a-grown-cluster-does-not-find-its-chunks.md`.
+
+- **Before:** a node computed from today's number of nodes how a chunk is stored (three copies up to 5 nodes, EC 4+2 from 6) and where. After a sixth node was added as the manual says, a read of an older object answered 500 on real
+  servers. A second write of the same content could be acknowledged on nodes that had dropped the bytes they were sent.
+- **Built:** the chunk's living row decides. Each node keeps the living rows that differ from what it computes, per shard, in the index that the drain had already (`PlacementOverrides`). The read, the question whether a chunk is held, the second write and its row,
+  the repair and the drain go by it. A whole copy has its own index on the wire and in the store, so a node can have both forms, and neither is taken for the other. A write looks once where its chunk belongs; the bytes, the held question and the row all use that.
+- **A row that died** says nothing any more and leaves the index: its bytes may be gone, and its nodes too. It takes the place that the new write says.
+- **Adversary review of the first version: must not merge.** It told the two forms apart by length under one number, looked the place up twice, and kept dead rows in the index. Six findings, one of them a regression in clusters that never
+  grew (a second write with two nodes away was refused). They are listed in the escalation. The version here removes their causes rather than each finding.
+- **Second review: may merge, with small changes.** No lost data, nothing worse in a cluster that never changed. Fixed from it: a read failed as soon as the row was dead, or when only the second of two living rows could be read. A read now tries the living rows, the computed place, and for
+  10 minutes the place of the row that died last. **Open from it:** a whole copy goes to every node and any two answers count, but the row names three nodes, so a quorum can be on nodes that the row does not name (medium, older for 4 and 5 nodes; default: only the nodes of the row; before `I-L5` → ENFORCED). A multipart
+  upload looks twice for a part's place (low; the client is told to send the part again). A relocation planned for the old form can be applied to the new one (low; default: the command says the number of slots). Suspected, not run: a node that was added never frees fragments of deleted chunks, because it joins no shard; and
+  the index is walked as a whole for each shard at the start.
+- **Found there, older, also on `main`, open, next item:** after a rotation of the system key, content that is stored a second time on six or more nodes cannot be read, if the first was deleted, or if one node was away: `specs/escalations/2026-12-25-a-second-write-after-a-key-rotation-breaks-a-chunk.md`. `I-L5` stays WIRED until it is
+  closed. *Architect default:* the writer seals under the epoch that the holders have, and a reader takes fragments of one epoch only.
+- **Slab pools** (`requires_migration`, off by default): found on the way. A chunk that was moved into a slab lost its hot copy at the next sweep, by each node's own count, and the copy in the slab cannot be read: it is packed as JSON and read as
+  postcard, and on an EC pool only a fragment is packed. So the object was lost. The hot copy stays now (ADR-048 "What ships"). *Architect default:* no eviction until the slab can be read back and the release goes through the log.
+- **Tests:** the scenario "A cluster that has grown from 5 to 6 nodes still finds its objects" (500 on the old servers); in process 5 → 6, 6 → 7, 3 → 7 and 7 → 5 nodes; on stores and handlers that ship, one test for each finding (`changed_cluster_tests.rs`); one test each for the repair, the drain, the log's rows and
+  the gateway's one look; `a_move_into_a_slab_frees_nothing`.
+- **Not covered:** from one node to more; a new node serves no clients, because it joins no shard (`I-SF3`, not built); nothing is moved to it. Any growth makes a node keep most older rows in the index as well; they are in memory anyway.
+- **Owed:** content whose living row names nodes that were taken away without a drain cannot be written again until its objects are deleted (default: refuse, as now; repairing such rows belongs to the lost-node item). The slab path has to be
+  repaired before it can free anything (above). For `I-L5` → ENFORCED, `bridge_I_L5` has one `m` for all chunks and the code one for each.

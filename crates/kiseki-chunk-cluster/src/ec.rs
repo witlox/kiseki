@@ -21,7 +21,7 @@
 //! Spec: ADR-005 EC defaults table; Phase 16b plan §"EC fragment
 //! distribution".
 
-use kiseki_chunk::ChunkError;
+use kiseki_chunk::{ChunkError, WHOLE_COPY};
 
 /// Durability strategy at the cluster fabric layer. Distinct from
 /// `kiseki_chunk::pool::DurabilityStrategy` — that one is per local
@@ -101,7 +101,7 @@ pub enum EcDistributionError {
 /// `Vec<FragmentRoute>` ready for fan-out via `PutFragment`.
 ///
 /// Replication-N: every peer receives the **whole** ciphertext at
-/// `fragment_index = 0`.
+/// index [`WHOLE_COPY`].
 /// EC X+Y: peer `i` receives shard `i` of the encoded fragment set.
 pub fn encode_for_placement(
     strategy: EcStrategy,
@@ -120,7 +120,7 @@ pub fn encode_for_placement(
             .iter()
             .map(|&peer_id| FragmentRoute {
                 peer_id,
-                fragment_index: 0,
+                fragment_index: WHOLE_COPY,
                 bytes: ciphertext.to_vec(),
             })
             .collect()),
@@ -220,7 +220,7 @@ mod tests {
         .unwrap();
         assert_eq!(routes.len(), 3);
         for r in &routes {
-            assert_eq!(r.fragment_index, 0, "Replication-N always uses index 0");
+            assert_eq!(r.fragment_index, WHOLE_COPY);
             assert_eq!(r.bytes, b"hello cluster");
         }
         assert_eq!(routes[0].peer_id, 1);

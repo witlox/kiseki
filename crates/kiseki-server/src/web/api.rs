@@ -822,8 +822,7 @@ async fn admin_test_chunk(
             // empty even when has_chunk == true). Both are useful for
             // operators — emit both.
             let frags = store.list_fragments(&chunk_id).await;
-            // What a peer's `GetFragment(0)` is served (fragment form
-            // first, then the whole chunk). `has_chunk_local` alone is
+            // Fragment 0, or else the whole copy. `has_chunk_local` alone is
             // also true for the EC writer's dataless dedup record (D28k).
             let f0 = match store.read_fragment(&chunk_id, 0).await {
                 Ok(b) => Some(b.len()),

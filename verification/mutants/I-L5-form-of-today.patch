@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -302,7 +302,7 @@
+             min_acks: self.cfg.min_acks,
+             strategy: self.cfg.ec_strategy,
+         };
+-        let form = crate::defaults::stored_as(place.len(), today);
++        let form = today;
+         let placement = if place.is_empty() {
+             self.ec_placement(chunk_id, form.strategy.total_fragments())
+         } else {

@@ -291,8 +291,8 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct ChunkEvacuation {
     /// Every node id in the cluster (the rendezvous universe).
     pub nodes: Vec<u64>,
-    /// The cluster's durability strategy (Replication-N or EC).
-    pub strategy: kiseki_chunk_cluster::EcStrategy,
+    /// How the cluster stores new chunks. A row can say another form.
+    pub durability: kiseki_chunk_cluster::ClusterDurabilityDefaults,
     /// Presence probe, with the local node included.
     pub oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle>,
     /// Copies a fragment between nodes, the local node included.
@@ -308,7 +308,8 @@ async fn copy_slot(
     to: u64,
 ) -> Result<(), String> {
     let i = usize::try_from(slot).map_err(|e| e.to_string())?;
-    if let kiseki_chunk_cluster::EcStrategy::Ec { .. } = ev.strategy {
+    let strategy = kiseki_chunk_cluster::stored_as(entry.placement.len(), ev.durability).strategy;
+    if let kiseki_chunk_cluster::EcStrategy::Ec { .. } = strategy {
         let healthy: Vec<(u64, u32)> = entry
             .placement
             .iter()
@@ -317,7 +318,7 @@ async fn copy_slot(
             .collect();
         let len = usize::try_from(entry.original_len).unwrap_or(0);
         ev.repairer
-            .repair_ec(chunk_id, &healthy, (to, slot), ev.strategy, len)
+            .repair_ec(chunk_id, &healthy, (to, slot), strategy, len)
             .await?;
         // `check` probes position j for fragment j: put `to` at `slot`.
         let mut probe = entry.placement.clone();
@@ -757,6 +758,68 @@ mod tests {
 
     fn set(ids: &[u64]) -> BTreeSet<u64> {
         ids.iter().copied().collect()
+    }
+
+    /// Everything is where it is looked for; keeps how a copy was made.
+    #[derive(Default)]
+    struct How(std::sync::Mutex<Vec<&'static str>>);
+
+    #[async_trait::async_trait]
+    impl kiseki_chunk_cluster::FragmentAvailabilityOracle for How {
+        async fn check(&self, _: kiseki_common::ids::ChunkId, nodes: &[u64]) -> Vec<bool> {
+            vec![true; nodes.len()]
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl kiseki_chunk_cluster::Repairer for How {
+        async fn repair(
+            &self,
+            _: kiseki_common::ids::ChunkId,
+            _: u64,
+            _: u64,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push("whole");
+            Ok(())
+        }
+
+        async fn repair_ec(
+            &self,
+            _: kiseki_common::ids::ChunkId,
+            _: &[(u64, u32)],
+            _: (u64, u32),
+            _: kiseki_chunk_cluster::EcStrategy,
+            _: usize,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push("fragment");
+            Ok(())
+        }
+    }
+
+    /// I-L5: a drain in a cluster that has grown moves whole copies of what
+    /// was stored as whole copies, and fragments of the rest.
+    #[tokio::test]
+    async fn a_drain_moves_a_chunk_in_the_form_it_was_stored() {
+        let how = Arc::new(How::default());
+        let ev = ChunkEvacuation {
+            nodes: (1..=7).collect(),
+            durability: kiseki_chunk_cluster::defaults_for(7),
+            oracle: Arc::clone(&how) as _,
+            repairer: Arc::clone(&how) as _,
+        };
+        for slots in [3, 6] {
+            let row = kiseki_log::raft::state_machine::ClusterChunkStateEntry {
+                refcount: 1,
+                placement: (1..=slots).collect(),
+                tombstoned: false,
+                created_ms: 0,
+                original_len: 512,
+                relocated: false,
+            };
+            let chunk = kiseki_common::ids::ChunkId([1; 32]);
+            copy_slot(&ev, chunk, &row, 1, 7).await.expect("copied");
+        }
+        assert_eq!(*how.0.lock().unwrap(), ["whole", "fragment"]);
     }
 
     /// GH #540: a member that pruning did not wait for can have the whole

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kiseki_chunk::AsyncChunkOps;
+use kiseki_chunk::{AsyncChunkOps, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 
 use crate::peer::FabricPeer;
@@ -131,13 +131,13 @@ impl FragmentAvailabilityOracle for FabricAvailabilityOracle {
         out
     }
 
-    /// Replicas sit at `fragment_index = 0` on every node. Probing slot
+    /// Every node of the row has a whole copy. Probing slot
     /// `i` for index `i`, as `check` does for EC, read every replica
     /// past the first as missing.
     async fn check_replicas(&self, chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
         let mut out = Vec::with_capacity(peer_ids.len());
         for peer_id in peer_ids {
-            out.push(self.probe(*peer_id, chunk_id, 0).await);
+            out.push(self.probe(*peer_id, chunk_id, WHOLE_COPY).await);
         }
         out
     }
@@ -189,15 +189,20 @@ impl Repairer for FabricRepairer {
             .get(&to_peer)
             .ok_or_else(|| format!("repair destination peer {to_peer} unknown"))?;
 
-        // Replication-N: every peer holds the whole envelope at
-        // fragment_index=0; a simple GET+PUT is sufficient.
+        // Every peer has the whole copy; a simple GET+PUT is sufficient.
         let envelope = src
-            .get_fragment(chunk_id, 0)
+            .get_fragment(chunk_id, WHOLE_COPY)
             .await
             .map_err(|e| format!("get_fragment: {e}"))?;
-        dst.put_fragment(chunk_id, 0, self.tenant_id, self.pool.clone(), envelope)
-            .await
-            .map_err(|e| format!("put_fragment: {e}"))?;
+        dst.put_fragment(
+            chunk_id,
+            WHOLE_COPY,
+            self.tenant_id,
+            self.pool.clone(),
+            envelope,
+        )
+        .await
+        .map_err(|e| format!("put_fragment: {e}"))?;
         Ok(())
     }
 
@@ -326,18 +331,19 @@ impl Repairer for FabricRepairer {
     }
 }
 
-/// Whether `store` holds fragment `index` of `chunk_id`. Fragment 0 is held
-/// as an EC fragment or as the whole envelope; an EC writer's dataless
-/// dedup record holds neither (D28k: before 2026-12-19 a live record was
-/// enough, so `HasFragment(0)` and the scrub's local probe answered
-/// "present" for that record).
+/// Whether `store` holds fragment `index` of `chunk_id`, or its whole copy
+/// ([`WHOLE_COPY`]). The dedup record of a node that wrote an EC chunk is
+/// neither (D28k).
 pub(crate) async fn holds_fragment(
     store: &dyn AsyncChunkOps,
     chunk_id: &ChunkId,
     index: u32,
 ) -> bool {
-    store.holds_fragment(chunk_id, index).await
-        || (index == 0 && store.holds_chunk_bytes(chunk_id).await)
+    if index == WHOLE_COPY {
+        store.holds_chunk_bytes(chunk_id).await
+    } else {
+        store.holds_fragment(chunk_id, index).await
+    }
 }
 
 #[cfg(test)]
@@ -485,7 +491,7 @@ mod tests {
     /// Phase 16d step 4: oracle reports `[true, false, true]` when
     /// the corresponding peers report present / absent / present.
     /// Uses `MockPeer`'s "p{N}" naming so the `by_id` parser hits.
-    /// A replicated chunk held whole (index 0) by this node and two peers
+    /// A replicated chunk held whole by this node and two peers
     /// reads as present on all three. Before, the local copy was never
     /// probed and the peers in slots 1 and 2 were asked for indexes 1
     /// and 2, so a healthy chunk read as one copy and the scrub tried,
@@ -511,8 +517,8 @@ mod tests {
             .unwrap();
         let p2 = EcTestPeer::new("node-2");
         let p3 = EcTestPeer::new("node-3");
-        p2.preload(c, 0, b"whole".to_vec());
-        p3.preload(c, 0, b"whole".to_vec());
+        p2.preload(c, WHOLE_COPY, b"whole".to_vec());
+        p3.preload(c, WHOLE_COPY, b"whole".to_vec());
         let peers: Vec<Arc<dyn FabricPeer>> = vec![p2 as _, p3 as _];
         let oracle = FabricAvailabilityOracle::new(&peers).with_local(1, store);
         assert_eq!(

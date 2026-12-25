@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -828,7 +828,7 @@
+         let living = rows.filter(|(_, e)| !e.tombstoned);
+         overrides.shard(
+             self.shard_id,
+-            living.map(|((tenant, chunk), e)| (*tenant, *chunk, &e.placement[..])),
++            living.take(0).map(|((tenant, chunk), e)| (*tenant, *chunk, &e.placement[..])),
+         );
+         self.placement_overrides = Some(overrides);
+     }

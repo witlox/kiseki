@@ -9,7 +9,7 @@
 //! ## Replication model (16a)
 //!
 //! Only **Replication-N** (N=3 default) is shipped in 16a. Each peer
-//! holds the **whole envelope** at `fragment_index = 0`. EC fragment
+//! holds the **whole envelope** ([`WHOLE_COPY`]). EC fragment
 //! distribution lands in 16b.
 //!
 //! ## Write semantics — D-5 quorum
@@ -55,7 +55,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
-use kiseki_chunk::{AsyncChunkOps, ChunkError, Held};
+use kiseki_chunk::{AsyncChunkOps, ChunkError, Held, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 
@@ -83,7 +83,7 @@ pub mod slab_compactor;
 pub mod slab_store;
 
 pub use auth::{verify_fabric_san, FabricAuthError};
-pub use defaults::{defaults_for, ClusterDurabilityDefaults};
+pub use defaults::{defaults_for, stored_as, ClusterDurabilityDefaults};
 pub use ec::{
     decode_from_responses, encode_for_placement, EcDistributionError, EcStrategy, FragmentResponse,
     FragmentRoute,
@@ -235,6 +235,31 @@ pub struct ClusteredChunkStore {
     placement_overrides: Option<Arc<kiseki_common::placement_overrides::PlacementOverrides>>,
 }
 
+/// How one chunk is stored: `placement[i]` holds fragment `i` of an EC chunk.
+struct Stored {
+    strategy: crate::ec::EcStrategy,
+    min_acks: usize,
+    placement: Vec<u64>,
+}
+
+/// Whether the peer of this name is `node`.
+fn is_node(name: &str, node: u64) -> bool {
+    let number = name.strip_prefix("node-").or(name.strip_prefix('p'));
+    number.is_some_and(|n| n.parse() == Ok(node))
+}
+
+/// I-L5: whether `acks` make a chunk write durable: the verified kernel's
+/// decision over `min_acks` and the EC read minimum (`0` for replication).
+/// Every ack gate below calls this.
+fn write_durable(acks: usize, min_acks: usize, min_fragments: usize) -> bool {
+    let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    kiseki_chunk::crush_placement_kernel::chunk_write_durable(
+        n(acks),
+        n(min_acks),
+        n(min_fragments),
+    )
+}
+
 impl ClusteredChunkStore {
     /// Wire a local async store + a list of peers.
     #[must_use]
@@ -264,21 +289,149 @@ impl ClusteredChunkStore {
         self
     }
 
-    /// The chunk's placement over `cluster_nodes`: the relocated one if a
-    /// drain moved it (D28k), else the computed one.
-    fn placement_for(&self, chunk_id: &ChunkId, total: usize) -> Vec<u64> {
-        self.placement_overrides
-            .as_ref()
-            .and_then(|o| o.get(chunk_id))
-            .unwrap_or_else(|| {
-                crate::placement::pick_placement(chunk_id, &self.cfg.cluster_nodes, total)
-            })
+    /// How `chunk_id` is stored, and where: as its row says, or as this
+    /// cluster stores a chunk that has none yet. The cluster can have had
+    /// fewer nodes when the chunk was stored, and a drain can have moved it.
+    fn stored(&self, chunk_id: &ChunkId) -> Stored {
+        let row = self.placement_overrides.as_ref();
+        self.stored_at(
+            chunk_id,
+            &row.and_then(|o| o.get(chunk_id)).unwrap_or_default(),
+        )
+    }
+
+    /// How `chunk_id` is stored if its row says `place`. Without one, as this
+    /// cluster stores a chunk today.
+    fn stored_at(&self, chunk_id: &ChunkId, place: &[u64]) -> Stored {
+        let today = crate::defaults::ClusterDurabilityDefaults {
+            copies: 0,
+            min_acks: self.cfg.min_acks,
+            strategy: self.cfg.ec_strategy,
+        };
+        let form = crate::defaults::stored_as(place.len(), today);
+        let placement = if place.is_empty() {
+            self.ec_placement(chunk_id, form.strategy.total_fragments())
+        } else {
+            place.to_vec()
+        };
+        Stored {
+            strategy: form.strategy,
+            min_acks: form.min_acks,
+            placement,
+        }
+    }
+
+    /// Read a chunk that is stored like this.
+    async fn read_stored(
+        &self,
+        chunk_id: &ChunkId,
+        stored: Stored,
+        original_len: Option<u64>,
+    ) -> Result<Envelope, ChunkError> {
+        // A whole copy that is here is the answer. Of an EC chunk this node
+        // has a fragment at most.
+        // What this node says if no other one has the chunk.
+        let mut here = None;
+        let Stored {
+            strategy,
+            placement,
+            ..
+        } = stored;
+        if !matches!(strategy, crate::ec::EcStrategy::Ec { .. }) {
+            match self.local.read_chunk(chunk_id, original_len).await {
+                Ok(env) => return Ok(env),
+                Err(ChunkError::NotFound(_)) => {}
+                // One copy that cannot be read is what the others are for.
+                Err(e) => {
+                    tracing::warn!(chunk_id = %chunk_id, error = %e, "this node's copy cannot be read, asking the others");
+                    here = Some(e);
+                }
+            }
+        }
+
+        // Phase 16d step 5: dispatch on the strategy. Replication
+        // path keeps the existing first-success peer ladder; EC
+        // path fetches ≥X fragments + decodes via read_chunk_ec.
+        // Symmetry with the write_chunk dispatch added in step 1.
+        if let crate::ec::EcStrategy::Ec { .. } = strategy {
+            // GH #107: `original_len` is the chunk's exact ciphertext
+            // length, threaded from the gateway (which reads it from the
+            // Raft-replicated object composition — available on every
+            // node, not just the ~data+parity fragment holders, so this
+            // is correct at 100-node scale where the reader is usually
+            // NOT a holder). When present, `read_chunk_ec` trims the
+            // reassembled stripe to exactly this length instead of the
+            // strip-trailing-zeros heuristic that corrupts ciphertext
+            // ending in 0x00. `None` keeps the heuristic for callers that
+            // don't carry the length (tests).
+            return self
+                .read_chunk_ec(chunk_id, &placement, strategy, original_len)
+                .await;
+        }
+
+        // Fabric fallback. Replication-N: any whole copy is
+        // sufficient. Walk peers in order, those of the row first; first
+        // success wins.
+        //
+        // Track whether we saw any *non-NotFound* peer error along the
+        // way (timeout, transport, unavailable, etc.). 2026-05-08
+        // finding: under concurrent fan-out a peer that has the chunk
+        // can intermittently time out; pre-fix the wrapper warned +
+        // fell through, then peer N+1 / N+2 legitimately returned
+        // NotFound, then the wrapper surfaced
+        // `ChunkError::NotFound` to the caller — masking a transient
+        // peer-side stall as data loss. Kernel-FUSE/NFS see the
+        // phantom NotFound, retry, and escalate to the indefinite
+        // hangs we observed on the 3-node compose. Surfacing the
+        // real error class lets the caller decide retry/give-up
+        // policy instead of inferring "data is gone".
+        let mut transient_error: Option<ChunkError> = here;
+        let mut peers: Vec<_> = self.peers.iter().collect();
+        peers.sort_by_key(|p| !placement.iter().any(|node| is_node(p.name(), *node)));
+        for peer in peers {
+            let copy = peer.get_fragment(*chunk_id, WHOLE_COPY);
+            match tokio::time::timeout(self.cfg.get_timeout, copy).await {
+                Ok(Ok(env)) => return Ok(env),
+                Ok(Err(FabricPeerError::NotFound)) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(peer = peer.name(), error=%e, "peer GetFragment errored, trying next");
+                    // First non-NotFound error wins — preserves the
+                    // original peer's diagnosis through the fall-
+                    // through. Subsequent NotFounds don't overwrite
+                    // it; subsequent errors do (so the LAST peer's
+                    // error surfaces if multiple peers errored).
+                    transient_error = Some(ChunkError::Io(format!(
+                        "peer {} GetFragment failed: {e}",
+                        peer.name(),
+                    )));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        peer = peer.name(),
+                        "peer GetFragment timed out, trying next"
+                    );
+                    transient_error = Some(ChunkError::Io(format!(
+                        "peer {} GetFragment exceeded {:?}",
+                        peer.name(),
+                        self.cfg.get_timeout,
+                    )));
+                }
+            }
+        }
+
+        // No peer satisfied the read. If any peer had a non-NotFound
+        // error along the way, surface that — otherwise it's a
+        // genuine cluster-wide miss.
+        if let Some(e) = transient_error {
+            return Err(e);
+        }
+        Err(ChunkError::NotFound(*chunk_id))
     }
 
     /// The nodes of an EC chunk's fragments: `placement[i]` holds fragment `i`.
     fn ec_placement(&self, chunk_id: &ChunkId, total: usize) -> Vec<u64> {
         if !self.cfg.cluster_nodes.is_empty() {
-            return self.placement_for(chunk_id, total);
+            return crate::placement::pick_placement(chunk_id, &self.cfg.cluster_nodes, total);
         }
         // Best-effort: derive node ids from peer names. Keeps unit tests
         // using "p1".."pN" working without setting `cluster_nodes`.
@@ -295,29 +448,29 @@ impl ClusteredChunkStore {
     /// I-L5: whether enough nodes hold `chunk_id` now for a write that adds
     /// no copy of it to be acknowledged. That this node has it says nothing:
     /// a write that lost its quorum leaves what it wrote behind.
-    async fn held_durably(&self, chunk_id: ChunkId) -> Held {
+    async fn held_durably(&self, chunk_id: ChunkId, stored: Stored) -> Held {
         // Nodes that did not answer, among them those this node has no way to ask.
         let mut silent = 0;
+        let Stored {
+            strategy,
+            min_acks,
+            placement,
+        } = stored;
         let (nodes, min_fragments): (Vec<HolderSlot<'_>>, usize) =
-            if let crate::ec::EcStrategy::Ec { data, parity } = self.cfg.ec_strategy {
-                let placement =
-                    self.ec_placement(&chunk_id, usize::from(data) + usize::from(parity));
+            if let crate::ec::EcStrategy::Ec { .. } = strategy {
                 let slot = |(index, node): (u32, u64)| {
                     let here = self.cfg.self_node_id != 0 && node == self.cfg.self_node_id;
-                    let names = [format!("node-{node}"), format!("p{node}")];
-                    let peer = self
-                        .peers
-                        .iter()
-                        .find(|p| names.iter().any(|n| n == p.name()));
+                    let peer = self.peers.iter().find(|p| is_node(p.name(), node));
                     (here || peer.is_some()).then_some((peer.filter(|_| !here), index))
                 };
                 let slots = placement.len();
                 let nodes: Vec<_> = (0..).zip(placement).filter_map(slot).collect();
                 silent = slots - nodes.len();
-                (nodes, self.cfg.ec_strategy.min_fragments_for_read())
+                (nodes, strategy.min_fragments_for_read())
             } else {
-                let peers = self.peers.iter().map(|p| (Some(p), 0));
-                (std::iter::once((None, 0)).chain(peers).collect(), 0)
+                let peers = self.peers.iter().map(|p| (Some(p), WHOLE_COPY));
+                let here = std::iter::once((None, WHOLE_COPY));
+                (here.chain(peers).collect(), 0)
             };
 
         let mut held = 0;
@@ -332,13 +485,13 @@ impl ClusteredChunkStore {
             asked.push(tokio::time::timeout(self.cfg.get_timeout, has));
         }
         loop {
-            if self.write_durable(held, min_fragments) {
+            if write_durable(held, min_acks, min_fragments) {
                 return Held::Yes;
             }
-            if !self.write_durable(held + silent + asked.len(), min_fragments) {
+            if !write_durable(held + silent + asked.len(), min_acks, min_fragments) {
                 return Held::No;
             }
-            if !self.write_durable(held + asked.len(), min_fragments) {
+            if !write_durable(held + asked.len(), min_acks, min_fragments) {
                 return Held::Unknown;
             }
             match asked.next().await {
@@ -373,18 +526,6 @@ impl ClusteredChunkStore {
     #[must_use]
     pub fn replication_factor(&self) -> usize {
         1 + self.peers.len()
-    }
-
-    /// I-L5: whether `acks` make a chunk write durable — the verified
-    /// kernel's decision over `min_acks` and the EC read minimum
-    /// (`0` for replication). Every ack gate below calls this.
-    fn write_durable(&self, acks: usize, min_fragments: usize) -> bool {
-        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
-        kiseki_chunk::crush_placement_kernel::chunk_write_durable(
-            n(acks),
-            n(self.quorum_required()),
-            n(min_fragments),
-        )
     }
 
     fn quorum_required(&self) -> usize {
@@ -546,13 +687,13 @@ impl ClusteredChunkStore {
         while let Some(joined) = futs.next().await {
             if matches!(joined, Ok(Ok(Ok(_)))) {
                 acks += 1;
-                if self.write_durable(acks, min_fragments) {
+                if write_durable(acks, self.quorum_required(), min_fragments) {
                     drop(futs);
                     return Ok(());
                 }
             }
         }
-        if self.write_durable(acks, min_fragments) {
+        if write_durable(acks, self.quorum_required(), min_fragments) {
             Ok(())
         } else {
             if let Some(m) = self.metrics.as_ref() {
@@ -660,6 +801,10 @@ impl ClusteredChunkStore {
                 (fragment_index, slot)
             }));
         }
+        let data_count = match strategy {
+            crate::ec::EcStrategy::Ec { data, .. } => usize::from(data),
+            crate::ec::EcStrategy::Replication { .. } => 1,
+        };
         while let Some(joined) = futs.next().await {
             // JoinError (panicked fetch task) → skip that fragment.
             let Ok((fragment_index, Some((bytes, crypto_opt)))) = joined else {
@@ -688,10 +833,6 @@ impl ClusteredChunkStore {
         // fallback is preserved for tests / 16c-style callers that
         // don't yet read the metadata.
         let shard_size = responses[0].bytes.len();
-        let data_count = match strategy {
-            crate::ec::EcStrategy::Ec { data, .. } => usize::from(data),
-            crate::ec::EcStrategy::Replication { .. } => 1,
-        };
         let decode_len = original_len.map_or(shard_size * data_count, |n| {
             usize::try_from(n).unwrap_or(usize::MAX)
         });
@@ -795,7 +936,7 @@ impl ClusteredChunkStore {
         for peer in &self.peers {
             let peer = Arc::clone(peer);
             futs.push(tokio::spawn(async move {
-                peer.delete_fragment(chunk_id, 0, tenant_id).await
+                peer.delete_fragment(chunk_id, WHOLE_COPY, tenant_id).await
             }));
         }
         for fut in futs {
@@ -838,18 +979,34 @@ pub struct DeleteDistributedReport {
 
 #[async_trait]
 impl AsyncChunkOps for ClusteredChunkStore {
+    async fn write_chunk(&self, envelope: Envelope, pool: &str) -> Result<bool, ChunkError> {
+        let place = self.stored(&envelope.chunk_id).placement;
+        self.write_chunk_at(envelope, pool, &place).await
+    }
+
     // Stays just over the 100-line clippy threshold after adding the
     // EC-dedup-registration step (the alternative — extracting the EC
     // branch into a helper — splits a tightly-coupled
     // "fan + register-as-dedup-source" sequence across two functions
     // for no readability gain).
     #[allow(clippy::too_many_lines)]
-    async fn write_chunk(&self, envelope: Envelope, pool: &str) -> Result<bool, ChunkError> {
-        // Phase 16d step 1: dispatch on cfg.ec_strategy. Replication
+    async fn write_chunk_at(
+        &self,
+        envelope: Envelope,
+        pool: &str,
+        place: &[u64],
+    ) -> Result<bool, ChunkError> {
+        // Phase 16d step 1: dispatch on the strategy. Replication
         // path keeps the 16a fan-out semantics; EC path delegates
         // to write_chunk_ec with a pick_placement-derived placement.
-        if let crate::ec::EcStrategy::Ec { data, parity } = self.cfg.ec_strategy {
-            let total = usize::from(data) + usize::from(parity);
+        // Content that is stored already is written the way it was (I-L5):
+        // its row stays, and readers go by the row.
+        let Stored {
+            strategy,
+            min_acks,
+            placement,
+        } = self.stored_at(&envelope.chunk_id, place);
+        if let crate::ec::EcStrategy::Ec { .. } = strategy {
             // Pre-Phase-16e: leader stored the *whole* envelope here
             // for local read short-circuiting. That's wrong under EC
             // — get_fragment(idx=0) on a leader configured with the
@@ -861,7 +1018,6 @@ impl AsyncChunkOps for ClusteredChunkStore {
             // leader's fragment is now written via write_chunk_ec
             // below, addressed by (chunk_id, fragment_index).
             let stored = true;
-            let placement = self.ec_placement(&envelope.chunk_id, total);
             // Snapshot the crypto metadata + ciphertext length BEFORE
             // moving `envelope` into the EC fan. We don't need to
             // keep the bytes around — the EC fragments are already
@@ -884,7 +1040,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
                 tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
             };
             let ciphertext_len = envelope.ciphertext.len();
-            self.write_chunk_ec(envelope, &placement, self.cfg.ec_strategy, pool)
+            self.write_chunk_ec(envelope, &placement, strategy, pool)
                 .await?;
             // Without this registration step, EC-mode writes only
             // populate the per-fragment index in
@@ -938,7 +1094,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
         // `gw.encode_payload`); no chunk-cluster site exists today.
 
         // 2. Fan out to peers in parallel. Replication-N: each peer
-        //    holds the whole envelope at fragment_index=0.
+        //    holds the whole envelope.
         // ADR-047 hot-path timer (chunk.fan_put_fragment) — covers
         // construction + the parallel-fan await loop. Stops on
         // first-min-acks-met early exit (the drop(futs)+return path
@@ -960,7 +1116,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
                 futs.push(tokio::spawn(async move {
                     let result = tokio::time::timeout(
                         put_timeout,
-                        peer.put_fragment(chunk_id, 0, tenant_id, pool_id, env),
+                        peer.put_fragment(chunk_id, WHOLE_COPY, tenant_id, pool_id, env),
                     )
                     .await;
                     // Self-log so post-quorum (early-exit'd) failures
@@ -988,7 +1144,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
             while let Some(joined) = futs.next().await {
                 if matches!(joined, Ok(Ok(Ok(_)))) {
                     acks += 1;
-                    if self.write_durable(acks, 0) {
+                    if write_durable(acks, min_acks, 0) {
                         drop(futs);
                         return Ok(stored);
                     }
@@ -997,7 +1153,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
         }
 
         // 3. Quorum gate.
-        if self.write_durable(acks, 0) {
+        if write_durable(acks, min_acks, 0) {
             Ok(stored)
         } else {
             if let Some(m) = self.metrics.as_ref() {
@@ -1005,7 +1161,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
             }
             Err(ChunkError::QuorumLost {
                 acks,
-                required: self.quorum_required(),
+                required: min_acks,
             })
         }
     }
@@ -1015,108 +1171,22 @@ impl AsyncChunkOps for ClusteredChunkStore {
         chunk_id: &ChunkId,
         original_len: Option<u64>,
     ) -> Result<Envelope, ChunkError> {
-        // GCP 2026-05-02: in EC mode, the local fast path returns the
-        // wrong thing. A peer that received `PutFragment(idx=0, env)`
-        // stored the WHOLE envelope (server.rs branches on
-        // `fragment_index == 0` to take the legacy `write_chunk` path),
-        // but the envelope's ciphertext is only ONE shard's worth
-        // (~ciphertext_len / data_count bytes). Returning that here
-        // skips EC reconstruction entirely; the caller sees a
-        // shard-sized ciphertext and AES-GCM verify fails as
-        // "AEAD authentication failed". The EC path below correctly
-        // collects ≥data shards from peers and decodes the original
-        // ciphertext. Replication mode keeps the local fast-path —
-        // there the local store has the WHOLE chunk by construction.
-        // What this node says if no other one has the chunk.
-        let mut here = None;
-        if !matches!(self.cfg.ec_strategy, crate::ec::EcStrategy::Ec { .. }) {
-            match self.local.read_chunk(chunk_id, original_len).await {
+        let rows = self.placement_overrides.as_ref();
+        let places = rows.map_or_else(|| vec![Vec::new()], |rows| rows.to_read(chunk_id));
+        // What the most likely place says, if no place has the chunk.
+        let mut failed = None;
+        for place in places {
+            let stored = self.stored_at(chunk_id, &place);
+            match self.read_stored(chunk_id, stored, original_len).await {
                 Ok(env) => return Ok(env),
-                Err(ChunkError::NotFound(_)) => {}
-                // One copy that cannot be read is what the others are for.
-                Err(e) => {
-                    tracing::warn!(chunk_id = %chunk_id, error = %e, "this node's copy cannot be read, asking the others");
-                    here = Some(e);
-                }
+                Err(e) => failed = failed.or(Some(e)),
             }
         }
+        Err(failed.unwrap_or(ChunkError::NotFound(*chunk_id)))
+    }
 
-        // Phase 16d step 5: dispatch on cfg.ec_strategy. Replication
-        // path keeps the existing first-success peer ladder; EC
-        // path fetches ≥X fragments + decodes via read_chunk_ec.
-        // Symmetry with the write_chunk dispatch added in step 1.
-        if let crate::ec::EcStrategy::Ec { data, parity } = self.cfg.ec_strategy {
-            let total = usize::from(data) + usize::from(parity);
-            let placement = self.ec_placement(chunk_id, total);
-            // GH #107: `original_len` is the chunk's exact ciphertext
-            // length, threaded from the gateway (which reads it from the
-            // Raft-replicated object composition — available on every
-            // node, not just the ~data+parity fragment holders, so this
-            // is correct at 100-node scale where the reader is usually
-            // NOT a holder). When present, `read_chunk_ec` trims the
-            // reassembled stripe to exactly this length instead of the
-            // strip-trailing-zeros heuristic that corrupts ciphertext
-            // ending in 0x00. `None` keeps the heuristic for callers that
-            // don't carry the length (tests).
-            return self
-                .read_chunk_ec(chunk_id, &placement, self.cfg.ec_strategy, original_len)
-                .await;
-        }
-
-        // Fabric fallback. Replication-N: any 1 fragment_index=0 is
-        // sufficient. Walk peers in order; first success wins.
-        //
-        // Track whether we saw any *non-NotFound* peer error along the
-        // way (timeout, transport, unavailable, etc.). 2026-05-08
-        // finding: under concurrent fan-out a peer that has the chunk
-        // can intermittently time out; pre-fix the wrapper warned +
-        // fell through, then peer N+1 / N+2 legitimately returned
-        // NotFound, then the wrapper surfaced
-        // `ChunkError::NotFound` to the caller — masking a transient
-        // peer-side stall as data loss. Kernel-FUSE/NFS see the
-        // phantom NotFound, retry, and escalate to the indefinite
-        // hangs we observed on the 3-node compose. Surfacing the
-        // real error class lets the caller decide retry/give-up
-        // policy instead of inferring "data is gone".
-        let mut transient_error: Option<ChunkError> = here;
-        for peer in &self.peers {
-            match tokio::time::timeout(self.cfg.get_timeout, peer.get_fragment(*chunk_id, 0)).await
-            {
-                Ok(Ok(env)) => return Ok(env),
-                Ok(Err(FabricPeerError::NotFound)) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(peer = peer.name(), error=%e, "peer GetFragment errored, trying next");
-                    // First non-NotFound error wins — preserves the
-                    // original peer's diagnosis through the fall-
-                    // through. Subsequent NotFounds don't overwrite
-                    // it; subsequent errors do (so the LAST peer's
-                    // error surfaces if multiple peers errored).
-                    transient_error = Some(ChunkError::Io(format!(
-                        "peer {} GetFragment failed: {e}",
-                        peer.name(),
-                    )));
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        peer = peer.name(),
-                        "peer GetFragment timed out, trying next"
-                    );
-                    transient_error = Some(ChunkError::Io(format!(
-                        "peer {} GetFragment exceeded {:?}",
-                        peer.name(),
-                        self.cfg.get_timeout,
-                    )));
-                }
-            }
-        }
-
-        // No peer satisfied the read. If any peer had a non-NotFound
-        // error along the way, surface that — otherwise it's a
-        // genuine cluster-wide miss.
-        if let Some(e) = transient_error {
-            return Err(e);
-        }
-        Err(ChunkError::NotFound(*chunk_id))
+    fn placed_elsewhere(&self, chunk_id: &ChunkId) -> Option<Vec<u64>> {
+        self.placement_overrides.as_ref()?.get(chunk_id)
     }
 
     async fn increment_refcount(&self, chunk_id: &ChunkId) -> Result<u64, ChunkError> {
@@ -1126,8 +1196,17 @@ impl AsyncChunkOps for ClusteredChunkStore {
     }
 
     async fn try_increment_if_exists(&self, chunk_id: &ChunkId) -> Result<Option<u64>, ChunkError> {
+        let place = self.stored(chunk_id).placement;
+        self.try_increment_at(chunk_id, &place).await
+    }
+
+    async fn try_increment_at(
+        &self,
+        chunk_id: &ChunkId,
+        place: &[u64],
+    ) -> Result<Option<u64>, ChunkError> {
         if self.local.refcount(chunk_id).await.is_err()
-            || self.held_durably(*chunk_id).await != Held::Yes
+            || self.is_held_at(chunk_id, place).await != Held::Yes
         {
             return Ok(None);
         }
@@ -1163,7 +1242,12 @@ impl AsyncChunkOps for ClusteredChunkStore {
     }
 
     async fn is_held(&self, chunk_id: &ChunkId) -> Held {
-        self.held_durably(*chunk_id).await
+        self.held_durably(*chunk_id, self.stored(chunk_id)).await
+    }
+
+    async fn is_held_at(&self, chunk_id: &ChunkId, place: &[u64]) -> Held {
+        let stored = self.stored_at(chunk_id, place);
+        self.held_durably(*chunk_id, stored).await
     }
 
     async fn delete_distributed(
@@ -1178,6 +1262,9 @@ impl AsyncChunkOps for ClusteredChunkStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod changed_cluster_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1307,11 +1394,7 @@ mod tests {
             if let Some(e) = self.fail_put.lock().unwrap().clone() {
                 return Err(e);
             }
-            // Phase 16c step 7: route to the fragment map when EC
-            // mode marks the put with a non-zero index. Index 0
-            // remains the Replication-N whole-envelope path so 16a
-            // tests stay green.
-            if fragment_index == 0 {
+            if fragment_index == WHOLE_COPY {
                 self.store.lock().unwrap().insert(chunk_id, envelope);
             } else {
                 self.fragments
@@ -1333,7 +1416,7 @@ mod tests {
             if let Some(e) = self.fail_get.lock().unwrap().clone() {
                 return Err(e);
             }
-            if fragment_index == 0 {
+            if fragment_index == WHOLE_COPY {
                 self.store
                     .lock()
                     .unwrap()
@@ -1365,9 +1448,16 @@ mod tests {
         async fn has_fragment(
             &self,
             chunk_id: ChunkId,
-            _fragment_index: u32,
+            fragment_index: u32,
         ) -> Result<bool, FabricPeerError> {
-            Ok(self.store.lock().unwrap().contains_key(&chunk_id))
+            let whole = self.store.lock().unwrap().contains_key(&chunk_id);
+            let fragments = self.fragments.lock().unwrap();
+            let fragment = fragments.contains_key(&(chunk_id, fragment_index));
+            Ok(if fragment_index == WHOLE_COPY {
+                whole
+            } else {
+                fragment
+            })
         }
     }
 
@@ -1766,21 +1856,23 @@ mod tests {
                 "peer {i} should receive exactly one put",
             );
         }
-        // Across all 6 peers: exactly 1 has the whole envelope at
-        // index=0 (legacy `store` map), and exactly 5 hold a single
-        // EC fragment in the per-fragment map. Which specific peer
-        // gets which index depends on the HRW hash output — we
-        // don't pin that here.
-        let store_total: usize = [&p1, &p2, &p3, &p4, &p5, &p6]
+        // Which peer gets which index depends on the hash; nobody has the
+        // whole chunk.
+        let peers = [&p1, &p2, &p3, &p4, &p5, &p6];
+        let mut indices: Vec<u32> = peers
             .iter()
-            .map(|p| p.store.lock().unwrap().len())
-            .sum();
-        let frag_total: usize = [&p1, &p2, &p3, &p4, &p5, &p6]
-            .iter()
-            .map(|p| p.fragments.lock().unwrap().len())
-            .sum();
-        assert_eq!(store_total, 1, "exactly one peer holds index=0");
-        assert_eq!(frag_total, 5, "the other five hold index 1..5");
+            .flat_map(|p| {
+                p.fragments
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|k| k.1)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        indices.sort_unstable();
+        assert_eq!(indices, [0, 1, 2, 3, 4, 5]);
+        assert!(peers.iter().all(|p| p.store.lock().unwrap().is_empty()));
     }
 
     /// RED: when `cfg.ec_strategy == Ec` and the local read misses,
@@ -1936,7 +2028,7 @@ mod tests {
 
     /// RED: with `EcStrategy::Replication`, the trait-level
     /// `write_chunk` keeps using the legacy fan-out (every peer at
-    /// index=0 with the whole envelope). 16a's behavior unchanged.
+    /// the whole envelope). 16a's behavior unchanged.
     #[tokio::test]
     async fn write_chunk_keeps_replication_path_when_strategy_is_replication() {
         let local = local_bridge("p");
@@ -1957,7 +2049,7 @@ mod tests {
         let chunk_id = env.chunk_id;
         store.write_chunk(env, "p").await.expect("rep write");
 
-        // Every peer holds the whole envelope at index=0.
+        // Every peer holds the whole envelope.
         for peer in [&p1, &p2, &p3] {
             assert!(
                 peer.store.lock().unwrap().contains_key(&chunk_id),
@@ -2014,16 +2106,11 @@ mod tests {
                 "peer {i} should receive exactly one put"
             );
         }
-        // Peers 2..6 should have non-empty fragments map (peer p1
-        // got index=0 which lands in the whole-envelope `store`).
-        let frag_total: usize = [&p2, &p3, &p4, &p5, &p6]
-            .iter()
-            .map(|p| p.fragments.lock().unwrap().len())
-            .sum();
-        assert_eq!(
-            frag_total, 5,
-            "5 peers receive distinct EC fragments (p1 holds index=0 in `store`)",
-        );
+        for (i, peer) in (0..).zip([&p1, &p2, &p3, &p4, &p5, &p6]) {
+            let fragments = peer.fragments.lock().unwrap();
+            let has: Vec<u32> = fragments.keys().map(|k| k.1).collect();
+            assert_eq!(has, [i]);
+        }
         let _ = chunk_id;
     }
 
@@ -2179,5 +2266,61 @@ mod tests {
             .expect("no peers, no problem");
         assert_eq!(summary.peers_called, 0);
         assert_eq!(summary.peers_actually_deleted, 0);
+    }
+
+    /// I-L5, clause (D): a cluster that got more nodes, or fewer, reads what
+    /// it stored before, says that it is held, and writes the same content
+    /// again as the row says, not as it would store it now.
+    #[tokio::test]
+    async fn what_was_stored_before_the_cluster_changed_is_found() {
+        use kiseki_common::placement_overrides::PlacementOverrides;
+        for (before, after) in [(5_u64, 6_u64), (6, 7), (3, 7), (7, 5)] {
+            let most = before.max(after);
+            let peers: Vec<_> = (1..=most)
+                .map(|i| MockPeer::new(Box::leak(format!("p{i}").into_boxed_str())))
+                .collect();
+            let rows = |n: u64| {
+                let copies = usize::from(defaults_for(usize::try_from(n).unwrap()).copies);
+                let nodes: Vec<u64> = (1..=n).collect();
+                PlacementOverrides::beside(move |c| pick_placement(c, &nodes, copies))
+            };
+            // A node that is no longer in the list is not asked.
+            let store = |n: u64, rows: &Arc<PlacementOverrides>| {
+                let d = defaults_for(usize::try_from(n).unwrap());
+                let there = peers.iter().take(usize::try_from(n).unwrap());
+                let there = there.map(|p| Arc::clone(p) as Arc<dyn FabricPeer>);
+                let cfg = ClusterCfg::new(OrgId(uuid::Uuid::nil()), "p")
+                    .with_ec_strategy(d.strategy)
+                    .with_min_acks(d.min_acks)
+                    .with_cluster_nodes((1..=n).collect());
+                ClusteredChunkStore::new(local_bridge("p"), there.collect(), cfg)
+                    .with_placement_overrides(Arc::clone(rows))
+            };
+            let (old_rows, new_rows) = (Arc::new(rows(before)), Arc::new(rows(after)));
+            for i in 0..20_u8 {
+                let mut env = make_envelope(i);
+                let byte = |b: u32| u8::try_from((b * 7 + u32::from(i)) & 0xff).unwrap();
+                env.ciphertext = (0..512).map(byte).collect();
+                let (id, bytes) = (env.chunk_id, env.ciphertext.clone());
+                let what = format!("{before} -> {after}, chunk {i}");
+                let old = store(before, &old_rows);
+                old.write_chunk(env.clone(), "p").await.expect("write");
+                let place = old.stored(&id).placement;
+                let owner = (
+                    kiseki_common::ids::ShardId(uuid::Uuid::nil()),
+                    OrgId(uuid::Uuid::nil()),
+                );
+                new_rows.row(owner, id, Some(&place));
+
+                let new = store(after, &new_rows);
+                let read = new.read_chunk(&id, Some(512)).await;
+                assert_eq!(read.expect(&what).ciphertext, bytes, "{what}");
+                let held = new.is_held(&id).await;
+                assert_eq!(held, kiseki_chunk::Held::Yes, "{what}");
+                new.write_chunk(env, "p").await.expect("written again");
+                let again = store(after, &new_rows).read_chunk(&id, Some(512)).await;
+                assert_eq!(again.expect(&what).ciphertext, bytes, "{what}");
+            }
+        }
     }
 }

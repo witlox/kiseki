@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1604,7 +1604,7 @@
+                     // corruption on both sides.
+                     kiseki_log::raft_store::NewChunkMeta {
+                         chunk_id: chunk_id.0,
+-                        placement: place.clone(),
++                        placement: { let _ = place; self.placement_of(chunk_id) },
+                         original_len: *original_len,
+                     }
+                 })

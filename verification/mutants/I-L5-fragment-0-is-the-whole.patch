@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
+@@ -340,7 +340,7 @@
+     index: u32,
+ ) -> bool {
+     if index == WHOLE_COPY {
+-        store.holds_chunk_bytes(chunk_id).await
++        store.holds_chunk_bytes(chunk_id).await || store.holds_fragment(chunk_id, 0).await
+     } else {
+         store.holds_fragment(chunk_id, index).await
+     }

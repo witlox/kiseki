@@ -69,6 +69,18 @@ pub fn defaults_for(cluster_size: usize) -> ClusterDurabilityDefaults {
     }
 }
 
+/// How a chunk is stored whose row names `slots` nodes, in a cluster that
+/// stores new chunks as `today`. The number of nodes says which row of
+/// [`defaults_for`]'s table the chunk was stored by.
+#[must_use]
+pub fn stored_as(slots: usize, today: ClusterDurabilityDefaults) -> ClusterDurabilityDefaults {
+    if slots == 0 || slots == today.strategy.total_fragments() {
+        today
+    } else {
+        defaults_for(slots)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

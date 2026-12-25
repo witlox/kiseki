@@ -245,6 +245,56 @@ async fn a_deleted_object_stays_deleted_on_every_node() {
     }
 }
 
+/// I-L5: an object that was moved into a slab leaves its bytes where they are.
+/// Another object can have the same ones, and nobody has read them back from
+/// the slab. Before, every node released its copy: this object was gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_into_a_slab_frees_nothing() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let moved = put(&gw, "moved").await;
+    let row = gw.compositions_handle().get(moved).unwrap();
+    let slab = kiseki_common::SlabId(uuid::Uuid::from_u128(3));
+    kiseki_composition::log_bridge::emit_migrate_chunk_locations(
+        cluster.log.as_ref(),
+        shard_of(&gw, moved),
+        TENANT,
+        moved,
+        row.hashed_key,
+        "hot",
+        slab,
+        &[(0, 0, 4)],
+    )
+    .await
+    .unwrap();
+    let is_cold = || {
+        let row = gw.compositions_handle().get(moved).unwrap();
+        matches!(
+            row.location_for(0),
+            kiseki_common::ChunkRefLocation::Cold { .. }
+        )
+    };
+    while !is_cold() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Time for a release that would come after; then what each node does every
+    // minute.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    cluster.chunks.gc().await;
+    let chunk = row.chunks[0].chunk_id;
+    let held = cluster.chunks.read_chunk(&chunk, None).await;
+    assert!(held.is_ok(), "the object's bytes: {held:?}");
+    let read = gw.read(ReadRequest {
+        tenant_id: TENANT,
+        namespace_id: NS,
+        composition_id: moved,
+        offset: 0,
+        length: u64::MAX,
+        surface: kiseki_gateway::ops::ReadSurface::Object,
+    });
+    assert_eq!(read.await.unwrap().data, b"data");
+}
+
 /// I-L8: a rename needs both names in one shard. A file keeps its identity in
 /// a namespace with several, and a directory can be made there.
 #[tokio::test(flavor = "multi_thread")]

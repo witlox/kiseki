@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -813,7 +813,7 @@
+     fn show_place(&self, key: (OrgId, ChunkId)) {
+         if let Some(o) = &self.placement_overrides {
+             let row = self.cluster_chunk_state.get(&key);
+-            let place = row.filter(|e| !e.tombstoned).map(|e| &e.placement[..]);
++            let place = row.map(|e| &e.placement[..]);
+             o.row((self.shard_id, key.0), key.1, place);
+         }
+     }

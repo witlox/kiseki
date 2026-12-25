@@ -353,6 +353,16 @@ pub struct UnderReplicationReport {
 }
 
 impl UnderReplicationReport {
+    /// Add what another part of the same pass found.
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.scanned += other.scanned;
+        self.healthy += other.healthy;
+        self.repaired += other.repaired;
+        self.critical += other.critical;
+        self.lost += other.lost;
+        self.repair_errors += other.repair_errors;
+    }
+
     /// What came of storing the missing copies of one chunk. If some were
     /// stored and some not, it counts as repaired and as an error.
     fn count(&mut self, before: ReplicationDecision, stored: &[Result<(), String>]) {

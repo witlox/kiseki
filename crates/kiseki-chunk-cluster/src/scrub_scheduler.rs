@@ -25,9 +25,9 @@ use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 use kiseki_log::traits::LogOps;
 
 use crate::scrub::{
-    ChunkPlacement, ChunkPlacementWithLen, ChunkScrubInfo, ClusterChunkOracle,
-    FragmentAvailabilityOracle, OrphanDeleter, OrphanScrub, OrphanScrubPolicy, OrphanScrubReport,
-    Repairer, UnderReplicationPolicy, UnderReplicationReport, UnderReplicationScrub,
+    ChunkPlacementWithLen, ChunkScrubInfo, ClusterChunkOracle, FragmentAvailabilityOracle,
+    OrphanDeleter, OrphanScrub, OrphanScrubPolicy, OrphanScrubReport, Repairer,
+    UnderReplicationPolicy, UnderReplicationReport, UnderReplicationScrub,
 };
 
 /// Result of one scrub pass — orphan + under-replication combined.
@@ -225,44 +225,54 @@ impl ScrubScheduler {
 
     async fn repair_pass(&self, rows: ChunkRows) -> UnderReplicationReport {
         // Under-replication scrub: ask the peer oracle about each row's
-        // placement. Phase 16e step 3: dispatch on configured strategy —
-        // EC mode uses run_ec with original_len from each row,
-        // Replication-N uses run.
-        if let Some(strategy) = self.strategy {
-            let candidates: Vec<ChunkPlacementWithLen> = rows
-                .into_iter()
-                .filter(|(_, _, e)| !e.tombstoned && !e.placement.is_empty())
-                .map(|(_, chunk_id, e)| ChunkPlacementWithLen {
-                    chunk_id,
-                    placement: e.placement,
-                    original_len: usize::try_from(e.original_len).unwrap_or(0),
-                })
-                .collect();
-            UnderReplicationScrub::new(self.under_replication_policy)
-                .with_strategy(strategy)
-                .run_ec(
-                    &candidates,
-                    self.peer_oracle.as_ref(),
-                    self.repairer.as_ref(),
-                )
-                .await
-        } else {
-            let candidates: Vec<ChunkPlacement> = rows
-                .into_iter()
-                .filter(|(_, _, e)| !e.tombstoned && !e.placement.is_empty())
-                .map(|(_, chunk_id, e)| ChunkPlacement {
-                    chunk_id,
-                    placement: e.placement,
-                })
-                .collect();
-            UnderReplicationScrub::new(self.under_replication_policy)
-                .run(
-                    &candidates,
-                    self.peer_oracle.as_ref(),
-                    self.repairer.as_ref(),
-                )
-                .await
+        // placement.
+        let live = rows
+            .into_iter()
+            .filter(|(_, _, e)| !e.tombstoned && !e.placement.is_empty());
+        let candidates = live.map(|(_, chunk_id, e)| ChunkPlacementWithLen {
+            chunk_id,
+            placement: e.placement,
+            original_len: usize::try_from(e.original_len).unwrap_or(0),
+        });
+        self.repair(candidates).await
+    }
+
+    /// Look for the missing pieces of each chunk and store them again, in the
+    /// form its row says. A row that is older than the cluster's last growth
+    /// can say another form than the cluster has now (I-L5): whole copies in
+    /// an EC cluster.
+    async fn repair(
+        &self,
+        candidates: impl Iterator<Item = ChunkPlacementWithLen>,
+    ) -> UnderReplicationReport {
+        let UnderReplicationPolicy {
+            target_copies: copies,
+            min_acks,
+        } = self.under_replication_policy;
+        let strategy = self
+            .strategy
+            .unwrap_or(crate::ec::EcStrategy::Replication { copies });
+        let today = crate::defaults::ClusterDurabilityDefaults {
+            copies,
+            min_acks,
+            strategy,
+        };
+        let mut by_form = std::collections::BTreeMap::<usize, Vec<_>>::new();
+        for c in candidates {
+            by_form.entry(c.placement.len()).or_default().push(c);
         }
+        let mut report = UnderReplicationReport::default();
+        for (slots, chunks) in by_form {
+            let form = crate::defaults::stored_as(slots, today);
+            let policy = UnderReplicationPolicy {
+                target_copies: form.copies,
+                min_acks: form.min_acks,
+            };
+            let scrub = UnderReplicationScrub::new(policy).with_strategy(form.strategy);
+            let (oracle, repairer) = (self.peer_oracle.as_ref(), self.repairer.as_ref());
+            report.add(&scrub.run_ec(&chunks, oracle, repairer).await);
+        }
+        report
     }
 
     /// Trigger a scrub pass *now* without disrupting the periodic
@@ -332,38 +342,12 @@ impl ScrubScheduler {
         if entry.placement.is_empty() {
             return Err(format!("chunk {chunk_id:?} has empty placement"));
         }
-        // Reuse the under-replication scrub on a one-element
-        // candidate list so the dispatch + repair logic stays in
-        // one place.
-        let chunk_id_local = chunk_id;
-        let placement = entry.placement.clone();
-        let report = if let Some(strategy) = self.strategy {
-            let candidates = vec![ChunkPlacementWithLen {
-                chunk_id: chunk_id_local,
-                placement,
-                original_len: usize::try_from(entry.original_len).unwrap_or(0),
-            }];
-            UnderReplicationScrub::new(self.under_replication_policy)
-                .with_strategy(strategy)
-                .run_ec(
-                    &candidates,
-                    self.peer_oracle.as_ref(),
-                    self.repairer.as_ref(),
-                )
-                .await
-        } else {
-            let candidates = vec![ChunkPlacement {
-                chunk_id: chunk_id_local,
-                placement,
-            }];
-            UnderReplicationScrub::new(self.under_replication_policy)
-                .run(
-                    &candidates,
-                    self.peer_oracle.as_ref(),
-                    self.repairer.as_ref(),
-                )
-                .await
+        let candidate = ChunkPlacementWithLen {
+            chunk_id,
+            placement: entry.placement,
+            original_len: usize::try_from(entry.original_len).unwrap_or(0),
         };
+        let report = self.repair(std::iter::once(candidate)).await;
         // Read the whole report: `repaired == 0` alone also holds for a
         // chunk the scrub could not repair (lost or still critical).
         if report.healthy > 0 {
@@ -1101,5 +1085,85 @@ mod tests {
         let r = scheduler.run_once().await.expect("scrub pass");
         assert_eq!(r.under_replication.scanned, 1, "{r:?}");
         assert_eq!(r.under_replication.lost, 1, "{r:?}");
+    }
+
+    /// Says that the second node of every row has nothing, in either form.
+    struct OneIsMissing;
+
+    #[async_trait]
+    impl FragmentAvailabilityOracle for OneIsMissing {
+        async fn check(&self, _chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
+            (0..peer_ids.len()).map(|i| i != 1).collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct WhichRepair {
+        copies: Mutex<Vec<ChunkId>>,
+        fragments: Mutex<Vec<(ChunkId, usize)>>,
+    }
+
+    #[async_trait]
+    impl Repairer for WhichRepair {
+        async fn repair(&self, chunk_id: ChunkId, _from: u64, _to: u64) -> Result<(), String> {
+            self.copies.lock().unwrap().push(chunk_id);
+            Ok(())
+        }
+
+        async fn repair_ec(
+            &self,
+            chunk_id: ChunkId,
+            _healthy: &[(u64, u32)],
+            _missing: (u64, u32),
+            strategy: crate::ec::EcStrategy,
+            _original_len: usize,
+        ) -> Result<(), String> {
+            let total = strategy.total_fragments();
+            self.fragments.lock().unwrap().push((chunk_id, total));
+            Ok(())
+        }
+    }
+
+    /// I-L5: a cluster that has grown repairs each chunk in the form its row
+    /// says, whichever form it stores new chunks in.
+    #[tokio::test]
+    async fn each_chunk_is_repaired_in_the_form_it_was_stored() {
+        let (old, new) = (cid(0xD1), cid(0xD2));
+        let entry = |n: u64| ClusterChunkStateEntry {
+            refcount: 1,
+            placement: (1..=n).collect(),
+            tombstoned: false,
+            created_ms: 0,
+            original_len: 512,
+            relocated: false,
+        };
+        let rows = vec![(tenant(), old, entry(3)), (tenant(), new, entry(6))];
+        for size in [5, 6, 9] {
+            let today = crate::defaults_for(size);
+            let which = Arc::new(WhichRepair::default());
+            let scheduler = ScrubScheduler::new(
+                Arc::new(FakeLog {
+                    single: HashMap::new(),
+                    iter: rows.clone(),
+                    by_shard: HashMap::new(),
+                }),
+                Arc::new(FakeLocalChunks { chunk_ids: vec![] }),
+                Arc::new(OneIsMissing),
+                Arc::new(FakeDeleter::default()),
+                Arc::clone(&which) as Arc<dyn Repairer>,
+                one_shard(),
+                OrphanScrubPolicy::default(),
+                UnderReplicationPolicy {
+                    target_copies: today.copies,
+                    min_acks: today.min_acks,
+                },
+            )
+            .with_strategy(today.strategy);
+            let report = scheduler.run_once().await.unwrap().under_replication;
+            assert_eq!((report.scanned, report.repaired), (2, 2), "{size} nodes");
+            assert_eq!(scheduler.repair_one_chunk(old).await, Ok(false));
+            assert_eq!(*which.copies.lock().unwrap(), [old, old], "{size} nodes");
+            assert_eq!(*which.fragments.lock().unwrap(), [(new, 6)], "{size} nodes");
+        }
     }
 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -308,7 +308,7 @@
+     to: u64,
+ ) -> Result<(), String> {
+     let i = usize::try_from(slot).map_err(|e| e.to_string())?;
+-    let strategy = kiseki_chunk_cluster::stored_as(entry.placement.len(), ev.durability).strategy;
++    let strategy = ev.durability.strategy;
+     if let kiseki_chunk_cluster::EcStrategy::Ec { .. } = strategy {
+         let healthy: Vec<(u64, u32)> = entry
+             .placement

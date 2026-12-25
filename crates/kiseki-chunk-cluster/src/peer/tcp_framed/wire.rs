@@ -117,8 +117,7 @@ pub struct PutFragmentMeta {
     /// Chunk id (also embedded in [`EnvelopeMeta::chunk_id`]; carried
     /// here too for early routing/inspection before bulk read).
     pub chunk_id: ChunkId,
-    /// EC fragment index. `0` means whole-envelope (legacy
-    /// Replication-N path, not a true EC shard).
+    /// EC fragment index, or [`kiseki_chunk::WHOLE_COPY`].
     pub fragment_index: u32,
     /// Tenant scope for placement.
     pub tenant_id: OrgId,

@@ -729,6 +729,22 @@ async fn when_restarted_without_chunk_device(w: &mut KisekiWorld, node_id: u64) 
     // Whether the first repair pass has run already does not matter.
 }
 
+#[given("a 5-node kiseki cluster that will grow")]
+async fn given_5_node_that_grows(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_5_grows()
+        .await
+        .expect("failed to start the 5-node cluster");
+    w.cluster.cluster_guard = Some(cluster_arc.lock_owned().await);
+    w.cluster.bucket = Some("default".to_owned());
+    w.cluster.key = Some(unique_key());
+}
+
+#[when("a sixth node is added, and every node is restarted with the longer list")]
+async fn when_a_sixth_node_is_added(w: &mut KisekiWorld) {
+    let grown = cluster_mut(w).grow().await;
+    assert_eq!(grown.expect("the cluster grows"), 6);
+}
+
 #[then(regex = r"^node-(\d+) has every chunk of the object again within (\d+) seconds$")]
 async fn then_chunks_are_back(w: &mut KisekiWorld, node_id: u64, seconds: u64) {
     let etag = w.cluster.last_etag.clone().expect("etag missing");

@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use kiseki_chunk::{AsyncChunkOps, ChunkError};
+use kiseki_chunk::{AsyncChunkOps, ChunkError, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId as RustChunkId, OrgId as RustOrgId};
 use kiseki_crypto::envelope::Envelope as RustEnvelope;
 use kiseki_proto::v1 as pb;
@@ -481,21 +481,8 @@ impl ClusterChunkServer {
         }
 
         let write_started = std::time::Instant::now();
-        let stored = if fragment_index == 0 {
-            if !envelope.ciphertext.is_empty() && self.holds_dataless_ec_record(&chunk_id).await {
-                // The node that wrote an EC chunk keeps a dataless dedup
-                // record for it (`register_ec_chunk`). `write_chunk` would
-                // only bump that record's refcount and drop these bytes, and
-                // `GetFragment(0)` would then serve an empty envelope. A
-                // drain relocation or repair that targets such a node must
-                // store fragment 0 for real (D28k found this).
-                self.local
-                    .write_fragment_in_pool(&chunk_id, 0, envelope.ciphertext, &pool)
-                    .await?;
-                true
-            } else {
-                self.local.write_chunk(envelope, &pool).await?
-            }
+        let stored = if fragment_index == WHOLE_COPY {
+            self.local.write_chunk(envelope, &pool).await?
         } else {
             self.local
                 .write_fragment_in_pool(&chunk_id, fragment_index, envelope.ciphertext, &pool)
@@ -510,25 +497,8 @@ impl ClusterChunkServer {
         Ok(stored)
     }
 
-    /// Whether this node holds a chunk record without data and no fragment 0:
-    /// the dedup record the EC write path registers on the writing node.
-    async fn holds_dataless_ec_record(&self, chunk_id: &RustChunkId) -> bool {
-        if self.local.refcount(chunk_id).await.is_err()
-            || self.local.read_fragment(chunk_id, 0).await.is_ok()
-        {
-            return false;
-        }
-        self.local
-            .read_chunk(chunk_id, None)
-            .await
-            .is_ok_and(|env| env.ciphertext.is_empty())
-    }
-
-    /// Shared handler for `GetFragment`. Reads a fragment (EC index
-    /// greater than 0) or whole envelope (index 0). For index 0 it
-    /// tries the EC fragment path first, falling back to the
-    /// whole-envelope path (necessary because the leader picks the
-    /// storage shape).
+    /// Shared handler for `GetFragment`: a fragment, or the whole copy
+    /// ([`WHOLE_COPY`]).
     ///
     /// # Errors
     /// `ChunkError::NotFound` if no record. Adapter maps to wire status.
@@ -537,27 +507,16 @@ impl ClusterChunkServer {
         chunk_id: RustChunkId,
         fragment_index: u32,
     ) -> Result<kiseki_crypto::envelope::Envelope, ChunkError> {
-        if fragment_index == 0 {
-            // Try EC fragment path first; fall back to whole-envelope.
-            // Discovered 2026-05-02 — the prior unconditional read_chunk
-            // path returned NotFound for EC chunks (leader never wrote
-            // a whole envelope under EC).
-            match self.local.read_fragment(&chunk_id, 0).await {
-                Ok(bytes) => Ok(self.envelope_from_bytes(chunk_id, bytes)),
-                // Only then. The writer of an EC chunk has a record without
-                // data: that is not the answer for a fragment that is broken.
-                Err(ChunkError::NotFound(_)) => self.local.read_chunk(&chunk_id, None).await,
-                Err(e) => Err(e),
-            }
-        } else {
-            let bytes = self.local.read_fragment(&chunk_id, fragment_index).await?;
-            Ok(self.envelope_from_bytes(chunk_id, bytes))
+        if fragment_index == WHOLE_COPY {
+            return self.local.read_chunk(&chunk_id, None).await;
         }
+        let bytes = self.local.read_fragment(&chunk_id, fragment_index).await?;
+        Ok(self.envelope_from_bytes(chunk_id, bytes))
     }
 
     /// Shared handler for `DeleteFragment`. Idempotent — deleting an
     /// absent fragment returns `Ok(false)` rather than `NotFound`.
-    /// For `fragment_index == 0` decrements the chunk's refcount;
+    /// For the whole copy it decrements the chunk's refcount;
     /// reports `deleted=true` on a 0-transition.
     ///
     /// # Errors
@@ -567,7 +526,7 @@ impl ClusterChunkServer {
         chunk_id: RustChunkId,
         fragment_index: u32,
     ) -> Result<bool, ChunkError> {
-        if fragment_index == 0 {
+        if fragment_index == WHOLE_COPY {
             // `Ok(0)` (refcount hit zero, this was the last hold) and
             // `Err(NotFound)` (already gone) are NOT identical outcomes
             // even though both currently report `deleted=false` on
@@ -1069,7 +1028,7 @@ mod tests {
             chunk_id: Some(pb::ChunkId {
                 value: env.chunk_id.0.to_vec(),
             }),
-            fragment_index: 0,
+            fragment_index: WHOLE_COPY,
             tenant_id: None,
             pool_id: Some(pb::AffinityPoolId {
                 value: pool.as_bytes().to_vec(),
@@ -1124,7 +1083,10 @@ mod tests {
             .expect("EC writer's dedup record");
         let server = ClusterChunkServer::new(Arc::clone(&local), "p");
         server
-            .put_fragment(Request::new(put_req(&env, "p")))
+            .put_fragment(Request::new(pb::PutFragmentRequest {
+                fragment_index: 0,
+                ..put_req(&env, "p")
+            }))
             .await
             .expect("put");
         let got = server
@@ -1147,7 +1109,7 @@ mod tests {
 
     /// D28k: `HasFragment(0)` on the EC writer's dataless dedup record is
     /// "absent"; after fragment 0 is put there it is "present"; a
-    /// genuinely empty chunk (an empty file) holds its fragment 0.
+    /// genuinely empty chunk (an empty file) is a whole copy.
     #[tokio::test]
     async fn has_fragment_zero_is_false_for_a_dataless_ec_record() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1180,10 +1142,15 @@ mod tests {
             "a dataless EC record was reported as holding fragment 0"
         );
         server
-            .put_fragment(Request::new(put_req(&env, "p")))
+            .put_fragment(Request::new(pb::PutFragmentRequest {
+                fragment_index: 0,
+                ..put_req(&env, "p")
+            }))
             .await
             .expect("put");
         assert!(server.handle_has_fragment(env.chunk_id, 0).await.unwrap());
+        let whole = server.handle_has_fragment(env.chunk_id, WHOLE_COPY).await;
+        assert!(!whole.unwrap(), "a fragment is not a whole copy");
 
         let empty = Envelope {
             ciphertext: Vec::new(),
@@ -1192,7 +1159,10 @@ mod tests {
         let empty_id = empty.chunk_id;
         local.write_chunk(empty, "p").await.expect("empty chunk");
         assert!(
-            server.handle_has_fragment(empty_id, 0).await.unwrap(),
+            server
+                .handle_has_fragment(empty_id, WHOLE_COPY)
+                .await
+                .unwrap(),
             "an empty file's chunk holds its fragment 0"
         );
     }
@@ -1214,7 +1184,7 @@ mod tests {
                 chunk_id: Some(pb::ChunkId {
                     value: chunk_id.0.to_vec(),
                 }),
-                fragment_index: 0,
+                fragment_index: WHOLE_COPY,
             }))
             .await
             .expect("get ok")
@@ -1233,7 +1203,7 @@ mod tests {
                 chunk_id: Some(pb::ChunkId {
                     value: vec![0u8; 32],
                 }),
-                fragment_index: 0,
+                fragment_index: WHOLE_COPY,
             }))
             .await
             .expect_err("must fail");
@@ -1249,7 +1219,7 @@ mod tests {
                 chunk_id: Some(pb::ChunkId {
                     value: vec![0u8; 32],
                 }),
-                fragment_index: 0,
+                fragment_index: WHOLE_COPY,
                 tenant_id: None,
             }))
             .await
@@ -1271,7 +1241,7 @@ mod tests {
                 chunk_id: Some(pb::ChunkId {
                     value: chunk_id.0.to_vec(),
                 }),
-                fragment_index: 0,
+                fragment_index: WHOLE_COPY,
             }))
             .await
             .expect("has ok")
@@ -1288,7 +1258,7 @@ mod tests {
                 chunk_id: Some(pb::ChunkId {
                     value: chunk_id.0.to_vec(),
                 }),
-                fragment_index: 0,
+                fragment_index: WHOLE_COPY,
             }))
             .await
             .expect("has ok")
@@ -1296,11 +1266,8 @@ mod tests {
         assert!(resp2.present, "stored fragment must report present=true");
     }
 
-    /// Phase 16d step 2: the server now accepts `fragment_index > 0`
-    /// for EC-mode writes — the 16a `InvalidArgument` reject is
-    /// gone. Index=0 still routes to the legacy `write_chunk` path
-    /// (whole-envelope, refcounted); index>0 stores via
-    /// `write_fragment` keyed by `(chunk_id, fragment_index)`.
+    /// Phase 16d step 2: a fragment is stored via `write_fragment`, keyed
+    /// by `(chunk_id, fragment_index)`.
     #[tokio::test]
     async fn put_fragment_at_nonzero_index_stores_via_write_fragment() {
         let local = local_bridge("p");

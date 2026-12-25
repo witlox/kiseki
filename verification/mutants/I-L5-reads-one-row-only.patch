@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1175,7 +1175,7 @@
+         let places = rows.map_or_else(|| vec![Vec::new()], |rows| rows.to_read(chunk_id));
+         // What the most likely place says, if no place has the chunk.
+         let mut failed = None;
+-        for place in places {
++        for place in places.into_iter().take(1) {
+             let stored = self.stored_at(chunk_id, &place);
+             match self.read_stored(chunk_id, stored, original_len).await {
+                 Ok(env) => return Ok(env),

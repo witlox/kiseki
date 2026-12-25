@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/placement_overrides.rs
++++ b/crates/kiseki-common/src/placement_overrides.rs
+@@ -183,7 +183,7 @@
+         drop(chunks);
+         places.push(Vec::new());
+         let dead = self.dead.read().lock_or_die("placement_overrides.read");
+-        places.extend(dead.places.get(chunk_id).map(|(_, place)| place.clone()));
++        drop(dead);
+         places
+     }
+ 

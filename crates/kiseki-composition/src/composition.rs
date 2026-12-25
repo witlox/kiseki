@@ -1234,9 +1234,9 @@ impl CompositionStore {
         self
     }
 
-    /// ADR-048 — register the gateway-side chunk eviction sink. Called
-    /// once at startup. Subsequent registrations replace the previous
-    /// sink (useful for tests that swap a stub sink in mid-run).
+    /// ADR-048 — register the gateway-side chunk eviction sink. The server
+    /// registers none, so that the hot copy of a migrated chunk stays (I-L5):
+    /// this node's own count does not say that no other object needs it.
     pub fn set_eviction_sink(&self, sink: Arc<dyn ChunkEvictionSink + Send + Sync>) {
         *self.eviction_sink.write() = Some(sink);
     }

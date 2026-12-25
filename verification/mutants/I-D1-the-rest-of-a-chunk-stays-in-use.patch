@@ -1,8 +1,8 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -922,7 +922,6 @@
-         } else {
-             record.retention_holds = self.holds_of_away(&chunk_id);
+@@ -952,7 +952,6 @@
+                 one_more(&mut record)?;
+             }
              self.meta.put_chunk(&record)?;
 -            self.replaced_away_chunk(&chunk_id);
              // DashMap shard lock — a writer for pool A doesn't

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -974,7 +974,6 @@
+                     relocated: false,
+                 },
+             );
+-            self.show_place(key);
+         }
+         for (chunk_id, n) in references {
+             let key = (tenant, ChunkId(chunk_id));
