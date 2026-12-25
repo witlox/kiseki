@@ -138,13 +138,17 @@ history, and history gives names away again: an object that was overwritten or d
 came back if what replaced it was in the lower half. `SplitShard` refuses until step 3
 moves the current rows instead (§3a); owed with #223.
 
-#### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; not built)
+#### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; the log's part built 2026-12-25)
 
 This replaces step 3 above, and answers D28f (ordering and rollback). D28f's note preferred the copy-then-cutover of ADR-034.
 A cut is used instead because the new shard starts on the nodes of the old one: each of them has the state already, so
 there is no copy that has to catch up.
 
 **Words.** `S` is the shard that is split, `N` the new one, `m` the midpoint. Keys `>= m` are the upper half.
+
+**Built (2026-12-25):** steps 2 to 5 and 7 in the shard's log, `kiseki-log`: the entries, the voters' note, the leader that cuts or
+gives up, and the birth. **Not built:** steps 1 and 6, the rows at `P`, the read barriers and the gateway's wait. So nothing outside
+tests begins such a split, and `SplitShard` still works the old way, for shards without data.
 
 **The one deciding log is S's.** Begin, abort and cut are entries there, and the first of abort and cut wins. The control
 plane carries the decision out. It never makes it, so an abort cannot overtake a cut that was proposed before.
@@ -157,13 +161,14 @@ plane carries the decision out. It never makes it, so an abort cannot overtake a
    that has no cut and that nobody drives, also after a change of leader.
 2. **Begin** (S's log): `{number, N, m}`, once N has a leader and a majority of its voters have opened it. S is `Splitting`.
    S keeps the highest number it has seen in a begin or an abort, and refuses a begin that is not above it. An abort is valid
-   without a begin. Until the cut neither voters nor learners of S change; the removal of a dead voter (ADR-047 R3-9)
-   first aborts the split. After the cut they may change, and N removes a dead voter by itself. A drain counts N as hosted
+   without a begin. Until the cut neither voters nor learners of S change: the leader refuses it, and the cut or the abort
+   follows within seconds, so the removal of a dead voter (ADR-047 R3-9) waits that long. A change that slips in all the same is
+   harmless: the cut names the membership it was counted with. After the cut they may change, and N removes a dead voter by itself. A drain counts N as hosted
    from the preparation on.
 3. **Stop the upper half.** Each voter notes durably `barred {number, m, index of the begin}` and acknowledges no intent with a
-   key `>= m`. It gives the note only after it has applied that begin, and while its state is `Splitting` for that split. The leader
+   key `>= m`. Nobody asks for the note: the voter takes it from the begin that its own replica has applied. The leader
    counts only answers that carry the note and the voter's intents together, from complete voters (ADR-047 R3-3), as many as
-   R3-2 asks for. It puts every intent of the upper half in those answers into the log, also one that only one voter holds, and
+   R3-2 asks for. A seal does not stand in for the note, because it can be lifted before the cut. The leader puts every intent of the upper half in those answers into the log, also one that only one voter holds, and
    goes on when it has applied them all. A new leader begins this step again. The lower half goes on as before.
 4. **Cut** (S's log): a delta, at sequence `P`. It carries the membership under which the notes were counted. Under another one it
    changes nothing and takes no sequence. S's range becomes `[start, m)`. S keeps a child record: `N, m, end, P`, and the settled
@@ -175,12 +180,15 @@ plane carries the decision out. It never makes it, so an abort cannot overtake a
    intent before it has applied the birth, also after a restart. An unborn N answers a read barrier with `P` once its leader
    has confirmed that it leads: nothing can have been acknowledged in N yet.
 6. **Map** (control plane): `RecordSplit` narrows S's entry and adds N's in one command.
-7. **End** (S's log). S is `Healthy`. The child record stays.
+7. **End** (S's log), only after N's birth has been seen: S is `Healthy`, and the child record stays without the set of step 4, which
+   the birth needs. No birth is proposed after it.
 
-**What a voter refuses.** A voter acknowledges no intent outside the range it has applied. The cut does not lift the note: it
+**What a voter refuses.** What its notes cover, and nothing by range: the range of a shard without data can be changed in other ways, and
+a voter that lags behind would then refuse what the shard has. A voter also notes every cut in its applied state, so one
+that joined after the cut has the note too. The cut does not lift a note: it
 stays as a durable bound, because S's range never grows again, and because a voter that restarts has the old range until it has replayed
-the cut. The note goes only when the voter's applied state, by entry or by snapshot, is at or past the index of the begin, is not
-`Splitting` for that split, and has no child record for it. The node that takes the write checks the range once more when it
+the cut. The note goes only when the voter's applied state, by entry or by snapshot, is at or past the index of the begin, has no
+such split in progress, and has no child record for it: then the split was aborted. The node that takes the write checks the range once more when it
 counts the copies, in the same applied state from which it takes the voters and the floor (ADR-047 R3-4).
 
 **The range is checked when an entry is applied,** not only before it is proposed (*built 2026-12-24 for appends*).
@@ -214,7 +222,7 @@ after it has caught up, and frees nothing while a child is not hosted.
 **If it stops halfway.** Before the cut: abort. After it: only forward, by whoever leads S, from the child record.
 
 **Pause (I-O1, A-O1).** The lower half is not blocked. A write to the upper half waits from step 3 to step 6. Step 3 has 2 s, then
-the split is aborted. After the cut the wait has no bound of its own: it lasts as long as the control plane or N has no leader. The
+the split is aborted. A new leader starts the 2 s again, and a recovery round that gets too few answers can hold the leader up for 10 s. After the cut the wait has no bound of its own: it lasts as long as the control plane or N has no leader. The
 gateway waits up to 10 s and then answers 503. It sends an intent again under a new sequence only if it was refused before
 anything was stored (the one exception to ADR-047 R3-4); a voter that did not answer counts as one that may have it.
 

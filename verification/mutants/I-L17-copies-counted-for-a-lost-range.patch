@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
+index 80601ed6..a4e5d97b 100644
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -172,7 +172,7 @@ impl Quorum {
+             let key = &delta.hashed_key;
+             kiseki_common::shard_range::key_in_shard_range_bytes32(key, &start, &end)
+         };
+-        !delta.operation.goes_by_key() || self.range.is_none_or(within)
++        !delta.operation.goes_by_key() || self.range.is_none_or(within) || self.voters > 0
+     }
+ }
+ 

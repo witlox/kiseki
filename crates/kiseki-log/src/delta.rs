@@ -46,6 +46,11 @@ pub enum OperationType {
     /// local chunk-store refcount on the migrated chunks (I-SE1,
     /// I-SE4).
     MigrateChunkLocations,
+    /// The upper half of the shard is another shard's from here on
+    /// (ADR-033 §3a). The payload is a [`crate::splitting::CutNote`].
+    ShardCut,
+    /// The first entry of a shard that a split made (ADR-033 §3a).
+    ShardBirth,
 }
 
 impl OperationType {
@@ -54,7 +59,45 @@ impl OperationType {
     /// (ADR-033 §3a).
     #[must_use]
     pub const fn goes_by_key(self) -> bool {
-        !matches!(self, Self::NamespaceCreate)
+        !matches!(
+            self,
+            Self::NamespaceCreate | Self::ShardCut | Self::ShardBirth
+        )
+    }
+
+    /// The kind's code in the Raft log, in snapshots and on disk. A code is
+    /// never given to another kind.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Create => 0,
+            Self::Update => 1,
+            Self::Delete => 2,
+            Self::Rename => 3,
+            Self::SetAttribute => 4,
+            Self::Finalize => 5,
+            Self::NamespaceCreate => 6,
+            Self::MigrateChunkLocations => 7,
+            Self::ShardCut => 8,
+            Self::ShardBirth => 9,
+        }
+    }
+
+    /// The kind with this [`Self::code`].
+    #[must_use]
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Create,
+            1 => Self::Update,
+            2 => Self::Delete,
+            3 => Self::Rename,
+            4 => Self::SetAttribute,
+            5 => Self::Finalize,
+            6 => Self::NamespaceCreate,
+            8 => Self::ShardCut,
+            9 => Self::ShardBirth,
+            _ => Self::MigrateChunkLocations,
+        }
     }
 }
 

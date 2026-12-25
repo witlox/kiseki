@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/splitting.rs b/crates/kiseki-log/src/splitting.rs
+index 3df67646..391c6044 100644
+--- a/crates/kiseki-log/src/splitting.rs
++++ b/crates/kiseki-log/src/splitting.rs
+@@ -77,7 +77,7 @@ impl Splits {
+     /// The part that is to be the new shard `shard`, while its split is not
+     /// over. Afterwards it lacks what a birth has to know.
+     pub(crate) fn to_be_born(&self, shard: ShardId) -> Option<&Child> {
+-        let part = self.child(self.begun()?.number)?;
++        let part = self.children.last()?;
+         (part.shard == shard).then_some(part)
+     }
+ 

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
+index 806b9220..ea61d5ba 100644
+--- a/crates/kiseki-log/src/voter.rs
++++ b/crates/kiseki-log/src/voter.rs
+@@ -250,7 +250,7 @@ impl Voter {
+     }
+ 
+     fn takes(&self, key: &[u8; 32]) -> bool {
+-        self.record.splits.bars.iter().all(|b| *key < b.from)
++        *key < [0xff; 32] || self.record.splits.bars.is_empty()
+     }
+ 
+     /// The last loss, if it is not made good.

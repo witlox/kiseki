@@ -490,6 +490,20 @@ fn put_intent_and_fan_refuses_what_the_shard_does_not_take() {
         matches!(res, Err(kiseki_log::error::LogError::KeyOutOfRange(_))),
         "{res:?}"
     );
+    // Nor is it stored: it would get into the log of the wrong shard.
+    std::thread::sleep(Duration::from_millis(500));
+    let all = kiseki_log::traits::ReadDeltasRequest {
+        shard_id: test_shard(),
+        from: kiseki_common::ids::SequenceNumber(1),
+        to: kiseki_common::ids::SequenceNumber(u64::MAX),
+    };
+    let log = rt.block_on(kiseki_log::LogOps::read_deltas(&n1, all));
+    let keys: Vec<u8> = log
+        .unwrap()
+        .iter()
+        .map(|d| d.header.hashed_key[0])
+        .collect();
+    assert!(!keys.is_empty() && !keys.contains(&0x80), "{keys:?}");
     narrow([0xff; 32]);
     rt.block_on(n1.put_intent_and_fan(test_shard(), other))
         .expect("admitted when the shard has the key");

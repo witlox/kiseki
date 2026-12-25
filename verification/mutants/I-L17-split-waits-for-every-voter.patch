@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index a6abe24e..1c01a95c 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3399,7 +3399,7 @@ async fn run_supervisor_loop<S, G, A>(
+                     let (gatherer, intents) = (Arc::clone(&gatherer), Arc::clone(&prune_store));
+                     let (local, recovery) = (rounds.local, Arc::clone(&read_recovery));
+                     pull_for_split = for_split;
+-                    let enough = for_split.then_some(min_acks);
++                    let enough = (false && for_split).then_some(min_acks);
+                     pull = Some(tokio::spawn(async move {
+                         gather_views(&*gatherer, local, &*intents, &recovery, enough, begin).await
+                     }));

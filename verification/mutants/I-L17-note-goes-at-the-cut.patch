@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
+index 806b9220..39ec4afa 100644
+--- a/crates/kiseki-log/src/voter.rs
++++ b/crates/kiseki-log/src/voter.rs
+@@ -68,7 +68,7 @@ impl Applied {
+     /// The notes this state asks for. Also for a split that was cut before
+     /// this node was a voter.
+     fn bars(&self) -> impl Iterator<Item = &Bar> {
+-        self.cut.iter().chain(&self.to_cut)
++        self.cut[..0].iter().chain(&self.to_cut)
+     }
+ 
+     /// Whether `bar` still has a reason: this state asks for it, or is older

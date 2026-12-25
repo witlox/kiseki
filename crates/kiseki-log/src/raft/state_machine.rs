@@ -23,6 +23,7 @@ use crate::intent::PerspectiveSeq;
 use crate::raft_store::{IncorporateItem, LogCommand, NewChunkMeta};
 use crate::round::Voters;
 use crate::settled::Settled;
+use crate::splitting::{Begun, Child, CutNote, Splits};
 use crate::watermark::ConsumerWatermarks;
 
 /// Whether `next` may follow `prev` in one batch (`I-L16`).
@@ -196,26 +197,39 @@ struct SnapshotChunks {
     pending_decrements: Vec<(ChunkKeyBytes, u64)>,
 }
 
-fn decode_snapshot(
-    data: &[u8],
-) -> io::Result<(
+/// The shard's splits, a fourth section after [`SnapshotChunks`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SnapshotSplits {
+    splits: Splits,
+    unborn: bool,
+}
+
+/// What an image holds. A section that an older one lacks is `None`.
+type Sections = (
     ShardSnapshot,
     Option<SnapshotTopology>,
     Option<SnapshotChunks>,
-)> {
+    Option<SnapshotSplits>,
+);
+
+fn decode_snapshot(data: &[u8]) -> io::Result<Sections> {
     let bad = |e| io::Error::new(io::ErrorKind::InvalidData, e);
     let (snap, rest): (ShardSnapshot, &[u8]) = postcard::take_from_bytes(data).map_err(bad)?;
     if rest.is_empty() {
-        return Ok((snap, None, None));
+        return Ok((snap, None, None, None));
     }
     let (topology, rest): (SnapshotTopology, &[u8]) =
         postcard::take_from_bytes(rest).map_err(bad)?;
-    let chunks = if rest.is_empty() {
+    if rest.is_empty() {
+        return Ok((snap, Some(topology), None, None));
+    }
+    let (chunks, rest) = postcard::take_from_bytes(rest).map_err(bad)?;
+    let splits = if rest.is_empty() {
         None
     } else {
         Some(postcard::from_bytes(rest).map_err(bad)?)
     };
-    Ok((snap, Some(topology), chunks))
+    Ok((snap, Some(topology), Some(chunks), splits))
 }
 
 /// #372's durable snapshot file, shared with the audit group (D29a-i).
@@ -256,7 +270,7 @@ impl SerializableDelta {
             sequence: d.header.sequence.0,
             shard_id: *d.header.shard_id.0.as_bytes(),
             tenant_id: *d.header.tenant_id.0.as_bytes(),
-            operation: op_to_u8(d.header.operation),
+            operation: d.header.operation.code(),
             hashed_key: d.header.hashed_key,
             tombstone: d.header.tombstone,
             chunk_refs: d.header.chunk_refs.clone(),
@@ -272,7 +286,7 @@ impl SerializableDelta {
                 sequence: SequenceNumber(self.sequence),
                 shard_id: ShardId(uuid::Uuid::from_bytes(self.shard_id)),
                 tenant_id: OrgId(uuid::Uuid::from_bytes(self.tenant_id)),
-                operation: u8_to_op(self.operation),
+                operation: OperationType::from_code(self.operation),
                 timestamp: kiseki_common::time::DeltaTimestamp {
                     hlc: kiseki_common::time::HybridLogicalClock {
                         physical_ms: 0,
@@ -300,32 +314,6 @@ impl SerializableDelta {
                 tenant_wrapped_material: Vec::new(),
             },
         }
-    }
-}
-
-fn op_to_u8(op: OperationType) -> u8 {
-    match op {
-        OperationType::Create => 0,
-        OperationType::Update => 1,
-        OperationType::Delete => 2,
-        OperationType::Rename => 3,
-        OperationType::SetAttribute => 4,
-        OperationType::Finalize => 5,
-        OperationType::NamespaceCreate => 6,
-        OperationType::MigrateChunkLocations => 7,
-    }
-}
-
-pub(super) fn u8_to_op(v: u8) -> OperationType {
-    match v {
-        0 => OperationType::Create,
-        1 => OperationType::Update,
-        2 => OperationType::Delete,
-        3 => OperationType::Rename,
-        4 => OperationType::SetAttribute,
-        5 => OperationType::Finalize,
-        6 => OperationType::NamespaceCreate,
-        _ => OperationType::MigrateChunkLocations,
     }
 }
 
@@ -376,6 +364,11 @@ pub struct ShardSmInner {
     pub(crate) settled: Settled,
     /// The copies an acknowledged intent has (`LogCommand::SetMinAcks`).
     pub(crate) min_acks: Option<u32>,
+    /// The shard's splits (ADR-033 §3a).
+    pub(crate) splits: Splits,
+    /// The shard was made by a split, and its log has no birth yet. The nodes
+    /// that open it then know so; its log takes nothing else before.
+    pub(crate) unborn: bool,
     /// The sequences the floor has passed since the node's prune last asked
     /// ([`Self::take_passed`]). Local, not replicated. `None` after a
     /// snapshot: which ones it passed is not known then.
@@ -426,7 +419,8 @@ impl ShardSmInner {
     /// it may have been acknowledged.
     fn append_refusal(&self, operation: u8, hashed_key: &[u8; 32]) -> Option<LogResponse> {
         self.write_refusal().or_else(|| {
-            (!self.takes(u8_to_op(operation), hashed_key)).then_some(LogResponse::OutOfRange)
+            (!self.takes(OperationType::from_code(operation), hashed_key))
+                .then_some(LogResponse::OutOfRange)
         })
     }
 
@@ -463,8 +457,30 @@ impl ShardSmInner {
             config: crate::shard::ShardConfig::default(),
             settled: Settled::default(),
             min_acks: None,
+            splits: Splits::default(),
+            unborn: false,
             passed: Some(BTreeSet::new()),
             newly_tombstoned: Vec::new(),
+        }
+    }
+
+    /// What the shard's voter on this node has to know.
+    pub(crate) fn for_voter(&self) -> crate::voter::Applied {
+        let bar = |number, from, index| crate::voter::Bar {
+            number,
+            from,
+            index,
+        };
+        let begun = self.splits.begun();
+        let to_cut = begun.filter(|b| self.splits.child(b.number).is_none());
+        crate::voter::Applied {
+            floor: self.settled.floor(),
+            index: self.last_applied_log.as_ref().map_or(0, |id| id.index),
+            to_cut: to_cut.map(|b| bar(b.number, b.midpoint, b.index)),
+            cut: (self.splits.children().iter())
+                .map(|c| bar(c.number, c.start, c.index))
+                .collect(),
+            unborn: self.unborn,
         }
     }
 
@@ -482,14 +498,125 @@ impl ShardSmInner {
     /// Apply `SettleFloor` (ADR-047 R3-2). No effect under another
     /// membership than the one the round was counted with.
     fn settle_floor(&mut self, floor: PerspectiveSeq, membership_index: u64) -> LogResponse {
-        let applied = self.last_membership.log_id().as_ref().map(|id| id.index);
-        if applied == Some(membership_index) {
+        if self.membership_is(membership_index) {
             let passed = self.settled.settle(floor);
             if let Some(all) = &mut self.passed {
                 all.extend(passed);
             }
         }
         LogResponse::Ok
+    }
+
+    /// Whether the applied membership is the one at `index`.
+    fn membership_is(&self, index: u64) -> bool {
+        let applied = self.last_membership.log_id().as_ref();
+        applied.is_some_and(|id| id.index == index)
+    }
+
+    /// Whether the shard's range may become this one: not while it is split,
+    /// and never larger once it has given a part away.
+    fn range_may_become(&self, start: &[u8; 32], end: &[u8; 32]) -> bool {
+        let within = *start >= self.range_start && *end <= self.range_end;
+        self.splits.begun().is_none() && (within || self.splits.children().is_empty())
+    }
+
+    /// Apply `BeginSplit`.
+    fn begin_split(&mut self, split: Begun) -> LogResponse {
+        let inside = split.midpoint > self.range_start && split.midpoint < self.range_end;
+        let free = crate::shard_kernel::split_admits(self.effective_state().as_u8());
+        if !(inside && free && self.splits.may_begin(split.number)) {
+            return LogResponse::SplitForbids;
+        }
+        self.splits.begin(split);
+        self.state = crate::shard::ShardState::Splitting;
+        LogResponse::Ok
+    }
+
+    /// Apply `AbortSplit`.
+    fn abort_split(&mut self, number: u64) -> LogResponse {
+        let Some(was_begun) = self.splits.abort(number) else {
+            return LogResponse::SplitForbids;
+        };
+        if was_begun {
+            self.state = crate::shard::ShardState::Healthy;
+        }
+        LogResponse::Ok
+    }
+
+    /// Apply `CutSplit`: a delta at the cut, and in the same step the shard is
+    /// the lower half.
+    fn cut_split(&mut self, number: u64, membership_index: u64, log_index: u64) -> LogResponse {
+        if let Some(refused) = self.write_refusal() {
+            return refused;
+        }
+        let begun = self.splits.to_cut(number).cloned();
+        let Some(begun) = begun.filter(|_| self.membership_is(membership_index)) else {
+            return LogResponse::SplitForbids;
+        };
+        let note = CutNote {
+            child: begun.child,
+            start: begun.midpoint,
+            end: self.range_end,
+        };
+        let cut = self.append_own(OperationType::ShardCut, &note, log_index);
+        self.splits.cut(Child {
+            number,
+            index: begun.index,
+            shard: note.child,
+            start: note.start,
+            end: note.end,
+            cut: SequenceNumber(cut),
+            settled: self.settled.clone(),
+            min_acks: self.min_acks,
+        });
+        self.range_end = note.start;
+        LogResponse::Appended(cut)
+    }
+
+    /// Apply `EndSplit`.
+    fn end_split(&mut self, number: u64) -> LogResponse {
+        if !self.splits.end(number) {
+            return LogResponse::SplitForbids;
+        }
+        self.state = crate::shard::ShardState::Healthy;
+        LogResponse::Ok
+    }
+
+    /// Apply `Birth`: the log goes on where the other one was cut. That its
+    /// tip is 0 is what makes it the first, and not `unborn`: a node that
+    /// joins later opens the shard as any other.
+    fn birth(&mut self, part: &Child, log_index: u64) -> LogResponse {
+        if self.tip != 0 {
+            return LogResponse::Ok;
+        }
+        self.unborn = false;
+        self.tip = part.cut.0;
+        self.range_start = part.start;
+        self.range_end = part.end;
+        self.settled = part.settled.clone();
+        self.min_acks = part.min_acks;
+        let note = CutNote {
+            child: part.shard,
+            start: part.start,
+            end: part.end,
+        };
+        LogResponse::Appended(self.append_own(OperationType::ShardBirth, &note, log_index))
+    }
+
+    /// Append an entry that the log itself makes.
+    fn append_own(&mut self, kind: OperationType, note: &CutNote, log_index: u64) -> u64 {
+        let payload = postcard::to_stdvec(note).unwrap_or_default();
+        let tenant = *self.tenant_id.0.as_bytes();
+        self.append_delta_inner(
+            &tenant,
+            kind.code(),
+            &note.start,
+            &[],
+            &payload,
+            false,
+            log_index,
+            &mut Vec::new(),
+        )
     }
 
     /// Apply one `IncorporateItem` (single or batch element). Returns the tip
@@ -514,6 +641,13 @@ impl ShardSmInner {
                     .with_label_values(&[&self.shard_id.0.to_string()])
                     .inc();
             }
+            return self.tip;
+        }
+        // ADR-033 §3a: the voters had stopped taking it before the cut, so
+        // nobody was told that it is stored. It is settled all the same, or
+        // the floor would wait for it.
+        let by_key = OperationType::from_code(item.operation).goes_by_key();
+        if by_key && self.splits.gave_away(&item.hashed_key) {
             return self.tip;
         }
         // Chunk rows, the delta and `settled` change in one hold of the lock.
@@ -637,7 +771,7 @@ impl ShardSmInner {
         #[allow(clippy::cast_possible_truncation)]
         let payload_size = payload.len() as u32;
 
-        let op = u8_to_op(operation);
+        let op = OperationType::from_code(operation);
 
         let timestamp = kiseki_common::time::DeltaTimestamp {
             hlc: kiseki_common::time::HybridLogicalClock {
@@ -717,7 +851,7 @@ impl ShardSmInner {
         let tenant = OrgId(uuid::Uuid::from_bytes(*tenant_id_bytes));
         let mut references: std::collections::BTreeMap<[u8; 32], u64> =
             std::collections::BTreeMap::new();
-        if u8_to_op(operation) == crate::delta::OperationType::Create {
+        if OperationType::from_code(operation) == crate::delta::OperationType::Create {
             for c in chunk_refs {
                 *references.entry(c.chunk_id.0).or_insert(0) += 1;
             }
@@ -921,6 +1055,11 @@ impl ShardSmInner {
         let mut data = postcard::to_stdvec(&snap).map_err(io::Error::other)?;
         data.extend(postcard::to_stdvec(&topology).map_err(io::Error::other)?);
         data.extend(postcard::to_stdvec(&chunks).map_err(io::Error::other)?);
+        let splits = SnapshotSplits {
+            splits: self.splits.clone(),
+            unborn: self.unborn,
+        };
+        data.extend(postcard::to_stdvec(&splits).map_err(io::Error::other)?);
         if data.len() > snapshot_size_cap() {
             snapshot_over_cap_counter()
                 .with_label_values(&[&self.shard_id.0.to_string()])
@@ -938,6 +1077,11 @@ impl ShardSmInner {
 
     #[allow(clippy::too_many_lines)] // Big match per LogCommand variant
     pub(crate) fn apply_command(&mut self, cmd: &LogCommand, log_index: u64) -> LogResponse {
+        // The leader proposes nothing before the birth either, so a node that
+        // does not know the shard as unborn applies the same.
+        if self.unborn && !matches!(cmd, LogCommand::Birth { .. }) {
+            return LogResponse::SplitForbids;
+        }
         match cmd {
             LogCommand::AppendDelta {
                 tenant_id_bytes,
@@ -1101,6 +1245,23 @@ impl ShardSmInner {
                 self.min_acks.get_or_insert(*min_acks);
                 LogResponse::Ok
             }
+            LogCommand::BeginSplit {
+                number,
+                child,
+                midpoint,
+            } => self.begin_split(Begun {
+                number: *number,
+                child: *child,
+                midpoint: *midpoint,
+                index: log_index,
+            }),
+            LogCommand::AbortSplit { number } => self.abort_split(*number),
+            LogCommand::CutSplit {
+                number,
+                membership_index,
+            } => self.cut_split(*number, *membership_index, log_index),
+            LogCommand::EndSplit { number } => self.end_split(*number),
+            LogCommand::Birth { part } => self.birth(part, log_index),
             LogCommand::RelocateChunkFragment {
                 tenant_id_bytes,
                 chunk_id,
@@ -1156,6 +1317,9 @@ impl ShardSmInner {
                 LogResponse::Ok
             }
             LogCommand::SetShardState { state } => {
+                if self.splits.begun().is_some() {
+                    return LogResponse::SplitForbids;
+                }
                 if let Some(s) = crate::shard::ShardState::from_u8(*state) {
                     self.state = s;
                 } else {
@@ -1171,6 +1335,9 @@ impl ShardSmInner {
                 range_start,
                 range_end,
             } => {
+                if !self.range_may_become(range_start, range_end) {
+                    return LogResponse::SplitForbids;
+                }
                 self.range_start = *range_start;
                 self.range_end = *range_end;
                 LogResponse::Ok
@@ -1307,7 +1474,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         snapshot: <C as openraft::RaftTypeConfig>::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let (snap, topology, chunks) = decode_snapshot(&data)?;
+        let (snap, topology, chunks, splits) = decode_snapshot(&data)?;
         // #372: openraft purges the log up to an installed snapshot, so it
         // must survive a restart as a built one does.
         if let Some(ref path) = self.snapshot_path {
@@ -1331,6 +1498,10 @@ impl RaftStateMachine<C> for ShardStateMachine {
             let dead = inner.cluster_chunk_state.iter();
             let dead = dead.filter(|(_, e)| e.tombstoned).map(|(k, _)| *k);
             inner.newly_tombstoned = dead.collect();
+        }
+        if let Some(s) = splits {
+            inner.splits = s.splits;
+            inner.unborn = s.unborn;
         }
         if let Some(t) = topology {
             inner.range_start = t.range_start;
@@ -1431,6 +1602,10 @@ impl RaftStateMachine<C> for ShardStateMachine {
         self.clone()
     }
 }
+
+#[cfg(test)]
+#[path = "split_tests.rs"]
+mod split_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2383,7 +2558,7 @@ mod tests {
             ..
         } = &mut of_namespace
         {
-            *operation = op_to_u8(OperationType::NamespaceCreate);
+            *operation = OperationType::NamespaceCreate.code();
             chunk_refs.clear();
         }
         assert_eq!(
@@ -2935,7 +3110,7 @@ mod tests {
             ..ShardSnapshot::default()
         };
         let bytes = postcard::to_stdvec(&snap).unwrap();
-        let (decoded, topo, _chunks) = decode_snapshot(&bytes).unwrap();
+        let (decoded, topo, _chunks, _splits) = decode_snapshot(&bytes).unwrap();
         assert_eq!(decoded.tip, 5);
         assert!(topo.is_none());
     }

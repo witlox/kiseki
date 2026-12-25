@@ -253,6 +253,7 @@ fn proto_op_to_domain_str(op: i32) -> Result<crate::delta::OperationType, String
                 .into(),
         ),
         8 => Ok(crate::delta::OperationType::MigrateChunkLocations),
+        9 | 10 => Err("only a shard's own log cuts or opens it (ADR-033 §3a)".into()),
         _ => Err(format!("unknown operation type: {op}")),
     }
 }
@@ -294,6 +295,8 @@ fn domain_op_to_proto(op: crate::delta::OperationType) -> i32 {
         crate::delta::OperationType::Finalize => 6,
         crate::delta::OperationType::NamespaceCreate => 7,
         crate::delta::OperationType::MigrateChunkLocations => 8,
+        crate::delta::OperationType::ShardCut => 9,
+        crate::delta::OperationType::ShardBirth => 10,
     }
 }
 

@@ -31,12 +31,16 @@ use crate::raft::openraft_store::SettledHere;
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::raft::OpenRaftLogStore;
 use crate::raft_intent_sink::RaftLogIncorporationSink;
-use crate::round::{all_others_complete, barred, next_floor, Gathered, Settling, Views, LAG_MS};
+use crate::round::{
+    all_others_complete, barred, next_floor, Cutting, Gathered, Settling, Views, LAG_MS,
+};
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
 use crate::shard_committer::{PeerIntentGatherer, ShardCommitter};
+use crate::splitting::Splits;
 use crate::traits::{
     AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest, HYDRATOR_CONSUMER,
 };
+use crate::voter::Bar;
 use kiseki_common::locks::LockOrDie;
 
 /// Default min durable copies for an acked decoupled write when
@@ -102,7 +106,7 @@ impl crate::raft_intent_sink::IntentLogAppender for OpenRaftAppender {
 /// `spawn_rpc_server` on its own — the second call hit `EADDRINUSE`
 /// silently and that shard's cross-node messages never arrived.
 pub struct RaftShardStore {
-    shards: Mutex<HashMap<ShardId, Arc<OpenRaftLogStore>>>,
+    shards: SharedShards,
     /// Per-shard ADR-047 [`IntentStore`]s. Populated by `create_shard`
     /// alongside the Raft group so a peer can SERVE its intent state via the
     /// `IntentSync` aux dispatcher. Empty + inert in production this phase (no
@@ -310,7 +314,7 @@ impl RaftShardStore {
         .join()
         .expect("Raft runtime thread panicked");
         Self {
-            shards: Mutex::new(HashMap::new()),
+            shards: Arc::default(),
             intent_stores: Mutex::new(HashMap::new()),
             read_recovery: Arc::new(Mutex::new(HashMap::new())),
             durable_intent_shards: Mutex::new(HashSet::new()),
@@ -1012,6 +1016,33 @@ impl RaftShardStore {
         _config: ShardConfig,
         raft_addr: Option<&str>,
     ) {
+        self.open_shard(shard_id, tenant_id, None, raft_addr);
+    }
+
+    /// Open the shard that a split makes out of `parent` (ADR-033 §3a). It
+    /// takes no writes before its birth, also after a restart. The parent has
+    /// to be open on this node.
+    pub fn create_child_shard(
+        &self,
+        shard_id: ShardId,
+        tenant_id: OrgId,
+        parent: ShardId,
+        raft_addr: Option<&str>,
+    ) {
+        self.open_shard(shard_id, tenant_id, Some(parent), raft_addr);
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one shard's stores, listener and tasks in the order they depend on each other"
+    )]
+    fn open_shard(
+        &self,
+        shard_id: ShardId,
+        tenant_id: OrgId,
+        child_of: Option<ShardId>,
+        raft_addr: Option<&str>,
+    ) {
         let peers = self.peers.clone();
         let node_id = self.node_id;
         let data_dir = self.data_dir.clone();
@@ -1154,6 +1185,7 @@ impl RaftShardStore {
                     boot: crate::voter::boot_id(),
                     new_log: matches!(new_log, Ok(Ok(true))),
                     synced_puts,
+                    child_of,
                 };
                 let intents: Arc<dyn IntentStore> = Arc::new(
                     crate::intent_seal::SealableIntentStore::open(
@@ -1201,6 +1233,12 @@ impl RaftShardStore {
                 .insert(shard_id);
         }
 
+        if child_of.or(intent_store.awaits_birth()).is_some() {
+            let (rt, log) = (self.rt.handle().clone(), Arc::clone(&store));
+            let waits = std::thread::spawn(move || rt.block_on(log.await_birth()));
+            waits.join().expect("shard state");
+        }
+
         self.register_listener_dispatchers(registry, shard_id, &store, &intent_store);
 
         {
@@ -1223,7 +1261,7 @@ impl RaftShardStore {
         // has already applied.
         if intent_store_durable {
             let (backlog, floor) =
-                self.spawn_supervisor(shard_id, &store, Arc::clone(&intent_store));
+                self.spawn_supervisor(shard_id, child_of, &store, Arc::clone(&intent_store));
             // W12 (2026-06-02): producer-side intent-fan coalescer. Same
             // F-P5b-rpc-1 gate as the supervisor — only durable intent
             // stores get batching (a non-durable store refuses
@@ -1337,6 +1375,7 @@ impl RaftShardStore {
                     leader: store.current_leader_id(),
                     min_acks: terms.min_acks,
                     floor: terms.floor,
+                    range: Some(terms.range),
                 }
             })
         });
@@ -1398,9 +1437,14 @@ impl RaftShardStore {
     /// `cluster_size` is the configured voter count (`self.peers.len()`, incl.
     /// self): the authoritative membership size, stable even before the shard's
     /// Raft membership is initialized. `min_acks` sets the recovery threshold.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "what the supervisor's thread takes with it, one by one"
+    )]
     fn spawn_supervisor(
         &self,
         shard_id: ShardId,
+        child_of: Option<ShardId>,
         store: &Arc<OpenRaftLogStore>,
         intent_store: Arc<dyn IntentStore>,
     ) -> (Arc<AtomicU64>, Arc<FloorSignals>) {
@@ -1444,6 +1488,8 @@ impl RaftShardStore {
             settled_ms: Arc::clone(&self.settled_ms),
             ..FloorRounds::default()
         };
+        let parent = child_of.or(intent_store.awaits_birth());
+        let parent = parent.map(|id| (id, Arc::clone(&self.shards)));
         // The drain thread takes one handle; the other is returned to the
         // caller for the ack gate. Same cell, two owners — that sharing IS
         // the mechanism.
@@ -1515,6 +1561,7 @@ impl RaftShardStore {
                         watermark,
                         read_recovery,
                         rounds,
+                        parent,
                         COMMITTER_INTERVAL,
                         shutdown_rx,
                     )
@@ -1727,6 +1774,8 @@ impl RaftShardStore {
         let intents = self
             .intent_store(shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
+        // A seal stays, so none for a removal that would be refused.
+        store.members_may_change().await?;
         let mut fenced_by = None;
         match crate::intent_sync::seal_and_gather(addr, shard_id, None).await {
             Ok(view) => {
@@ -1969,6 +2018,31 @@ impl RaftShardStore {
         })?
     }
 
+    /// Begin split `number` of `shard_id` ([`OpenRaftLogStore::begin_split`]),
+    /// on its leader. Only tests call this until the map and the rows follow a
+    /// cut (`I-L17`).
+    ///
+    /// # Errors
+    /// As there.
+    pub async fn begin_split(
+        &self,
+        shard_id: ShardId,
+        number: u64,
+        child: ShardId,
+        midpoint: [u8; 32],
+    ) -> Result<(), LogError> {
+        let shard = self.get_shard(shard_id)?;
+        shard.begin_split(number, child, midpoint).await
+    }
+
+    /// What this node's replica knows of the splits of `shard_id`.
+    ///
+    /// # Errors
+    /// [`LogError::ShardNotFound`].
+    pub async fn splits(&self, shard_id: ShardId) -> Result<Splits, LogError> {
+        Ok(self.get_shard(shard_id)?.splits().await)
+    }
+
     /// Look up a shard's Raft store.
     fn get_shard(&self, shard_id: ShardId) -> Result<Arc<OpenRaftLogStore>, LogError> {
         let shards = self.shards.lock().lock_or_die("raft_shard_store.shards");
@@ -2078,6 +2152,10 @@ const WATERMARK_SKIP_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// I-L2 (ADR-047 Finding D) — default time between the leader's intent
 /// pulls, and so between two moves of the settled floor (R3-2).
 const INTENT_PULL_DEFAULT_INTERVAL_MS: u64 = 5_000;
+
+/// How long a split may take to stop the voters for its upper half before it
+/// is given up (ADR-033 §3a).
+const SPLIT_STOP_MAX: Duration = Duration::from_secs(2);
 
 /// `KISEKI_INTENT_PULL_INTERVAL_MS`, else the default. A duration, not a
 /// tick count: under load one supervisor tick can take seconds, and a
@@ -2677,6 +2755,9 @@ struct FloorRounds {
     losses: BTreeMap<NodeId, u64>,
     promises: BTreeMap<NodeId, PerspectiveSeq>,
     settling: Settling,
+    /// The split in progress, and when this leader first saw it.
+    split: Option<(u64, std::time::Instant)>,
+    cutting: Option<Cutting>,
     proposal: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -2698,11 +2779,15 @@ impl FloorRounds {
                 "the settled floor passed intents the log never had; if one of them was acknowledged, it is lost",
             );
         }
-        intents.settled(here.floor);
+        if let Err(e) = intents.applied(&here.applied).await {
+            // The voter does not count for a split then, and if its record
+            // cannot be stored, it acknowledges nothing. The shard goes on.
+            tracing::warn!(shard_id = %shard_id.0, error = %e, "this voter has not noted the shard's state; trying again");
+        }
         if !here.gone.is_empty() {
             intents.remove_seqs(&here.gone)?;
         }
-        if let Some(floor) = here.floor {
+        if let Some(floor) = here.applied.floor {
             let reached = floor.0.physical_ms.saturating_add(LAG_MS);
             self.settled_ms.fetch_max(reached, Ordering::AcqRel);
         }
@@ -2718,10 +2803,10 @@ impl FloorRounds {
     fn begin(&self, store: &OpenRaftLogStore, here: &SettledHere, idle: bool) -> Gathered {
         let voters = store.voters();
         let promised = self.promises.values().max().copied();
-        let work = !idle || here.above > 0 || promised > here.floor;
+        let work = !idle || here.above > 0 || promised > here.applied.floor;
         let barred = barred(&self.promises, &voters.ids, here.min_acks.unwrap_or(0));
         let asked = (work && !voters.joint && self.settling.is_done())
-            .then(|| next_floor(&self.clocks, &voters.ids, here.floor, barred))
+            .then(|| next_floor(&self.clocks, &voters.ids, here.applied.floor, barred))
             .flatten();
         Gathered {
             voters,
@@ -2865,8 +2950,80 @@ impl FloorRounds {
         self.losses.clear();
         self.promises.clear();
         self.settling = Settling::default();
+        self.split = None;
+        self.cutting = None;
+    }
+
+    /// Leader, every tick: cut the split in progress once the log has all that
+    /// the voters acknowledged for its upper half, or give it up after
+    /// [`SPLIT_STOP_MAX`]: writes to that half wait meanwhile.
+    async fn cut_or_abort(
+        &mut self,
+        shard_id: ShardId,
+        store: &Arc<OpenRaftLogStore>,
+        to_cut: Option<&Bar>,
+    ) {
+        let Some(number) = to_cut.map(|b| b.number) else {
+            self.split = None;
+            self.cutting = None;
+            return;
+        };
+        let since = match self.split {
+            Some((known, since)) if known == number => since,
+            _ => {
+                let now = std::time::Instant::now();
+                self.split = Some((number, now));
+                now
+            }
+        };
+        let membership = store.voters().index;
+        self.cutting.take_if(|c| !c.is_for(number, membership));
+        let store = Arc::clone(store);
+        if since.elapsed() > SPLIT_STOP_MAX {
+            tracing::warn!(shard_id = %shard_id.0, split = number, "the voters did not stop in time; the split is given up");
+            self.propose(async move {
+                if let Err(e) = store.abort_split(number).await {
+                    tracing::debug!(shard_id = %shard_id.0, error = %e, "split not aborted; trying again");
+                }
+            });
+            return;
+        }
+        let Some(cutting) = &mut self.cutting else {
+            return;
+        };
+        let due = store.with_settled(|log| cutting.due(log)).await;
+        if let Some((number, membership)) = due {
+            self.propose(async move {
+                if let Err(e) = store.cut_split(number, membership).await {
+                    tracing::warn!(shard_id = %shard_id.0, split = number, error = %e, "split not cut; trying again");
+                }
+            });
+        }
+    }
+
+    /// Leader of a shard without a birth: give it the part that its parent's
+    /// log, as this node has it, has cut off.
+    async fn birth(
+        &mut self,
+        shard_id: ShardId,
+        store: &Arc<OpenRaftLogStore>,
+        parent: &OpenRaftLogStore,
+    ) {
+        let splits = parent.splits().await;
+        let Some(part) = splits.to_be_born(shard_id).cloned() else {
+            return;
+        };
+        let store = Arc::clone(store);
+        self.propose(async move {
+            if let Err(e) = store.birth(part).await {
+                tracing::debug!(shard_id = %shard_id.0, error = %e, "shard not born; trying again");
+            }
+        });
     }
 }
+
+/// The shards this node hosts.
+type SharedShards = Arc<Mutex<HashMap<ShardId, Arc<OpenRaftLogStore>>>>;
 
 /// I-V3: the per-shard [`ReadRecovery`] map (durable shards only).
 type SharedReadRecovery = Arc<Mutex<HashMap<ShardId, Arc<ReadRecovery>>>>;
@@ -3011,6 +3168,7 @@ async fn run_supervisor_loop<S, G, A>(
     watermark: WatermarkAdvanceCtx,
     read_recovery: Arc<ReadRecovery>,
     mut rounds: FloorRounds,
+    parent: Option<(ShardId, SharedShards)>,
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
@@ -3033,6 +3191,7 @@ async fn run_supervisor_loop<S, G, A>(
     let pull_interval = intent_pull_interval();
     let mut last_pull = std::time::Instant::now();
     let mut pull: Option<tokio::task::JoinHandle<Result<Gathered, IntentError>>> = None;
+    let mut pull_for_split = false;
 
     loop {
         tick = tick.wrapping_add(1);
@@ -3049,6 +3208,7 @@ async fn run_supervisor_loop<S, G, A>(
             }
         };
         let min_acks = here.as_ref().and_then(|h| h.min_acks);
+        let unborn = here.as_ref().is_some_and(|h| h.applied.unborn);
 
         // --- (2) Leadership transition ------------------------------------
         let is_leader = leadership_store.is_leader();
@@ -3092,9 +3252,22 @@ async fn run_supervisor_loop<S, G, A>(
         }
         was_leader = is_leader;
 
-        if let (true, Some(here), None) = (is_leader, &here, min_acks) {
+        // Also before the recovery of this term: a leader that cannot count its
+        // voters has to give the split up.
+        if let (true, Some(here)) = (is_leader, &here) {
+            rounds
+                .cut_or_abort(shard_id, &leadership_store, here.applied.to_cut.as_ref())
+                .await;
+        }
+        if let (true, true, Some((parent, shards))) = (is_leader, unborn, &parent) {
+            let shards = shards.lock().lock_or_die("raft_shard_store.shards").clone();
+            if let Some(parent) = shards.get(parent) {
+                rounds.birth(shard_id, &leadership_store, parent).await;
+            }
+        }
+        if let (true, false, Some(here), None) = (is_leader, unborn, &here, min_acks) {
             if tick % 200 == 0 {
-                tracing::warn!(shard_id = %shard_id.0, floor = ?here.floor, min_acks = rounds.new_min_acks,
+                tracing::warn!(shard_id = %shard_id.0, floor = ?here.applied.floor, min_acks = rounds.new_min_acks,
                     "the shard has no min_acks yet; with fewer voters than KISEKI_MIN_ACKS, not counting draining ones, it takes no S3 or native writes, and refuses deletes and reads that must see the latest write");
             }
             let draining = watermark.draining.read().map_or_else(
@@ -3189,6 +3362,9 @@ async fn run_supervisor_loop<S, G, A>(
                 };
                 if let Some(answers) = landed {
                     rounds.learn(&answers.views);
+                    if let Some(bar) = here.applied.to_cut.as_ref() {
+                        rounds.cutting = Cutting::of(&answers, bar, min_acks);
+                    }
                     let (store, intents) = (&leadership_store, &*prune_store);
                     rounds
                         .lift_fences(shard_id, store, intents, &read_recovery, &answers.views)
@@ -3209,15 +3385,23 @@ async fn run_supervisor_loop<S, G, A>(
                         }
                     }
                 }
-                if pull.is_none() && last_pull.elapsed() >= pull_interval {
+                // A split waits for no more answers than it needs, nor for a
+                // round that does: a voter that hangs would end every split.
+                let for_split = here.applied.to_cut.is_some() && rounds.cutting.is_none();
+                if let Some(other) = pull.take_if(|_| for_split && !pull_for_split) {
+                    other.abort();
+                }
+                if pull.is_none() && (for_split || last_pull.elapsed() >= pull_interval) {
                     last_pull = std::time::Instant::now();
                     let idle = prune_store.pending_len().is_ok_and(|n| n == 0)
-                        && !read_recovery.wants_more_than(here.floor);
+                        && !read_recovery.wants_more_than(here.applied.floor);
                     let begin = rounds.begin(&leadership_store, &here, idle);
                     let (gatherer, intents) = (Arc::clone(&gatherer), Arc::clone(&prune_store));
                     let (local, recovery) = (rounds.local, Arc::clone(&read_recovery));
+                    pull_for_split = for_split;
+                    let enough = for_split.then_some(min_acks);
                     pull = Some(tokio::spawn(async move {
-                        gather_views(&*gatherer, local, &*intents, &recovery, None, begin).await
+                        gather_views(&*gatherer, local, &*intents, &recovery, enough, begin).await
                     }));
                 }
                 rounds
@@ -4111,6 +4295,7 @@ mod tests {
                 boot: [1; 16],
                 new_log: true,
                 synced_puts: false,
+                child_of: None,
             },
             Arc::default(),
         )

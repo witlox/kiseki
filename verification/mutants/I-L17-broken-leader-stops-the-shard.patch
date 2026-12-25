@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index a6abe24e..86b6cc08 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2779,11 +2779,7 @@ impl FloorRounds {
+                 "the settled floor passed intents the log never had; if one of them was acknowledged, it is lost",
+             );
+         }
+-        if let Err(e) = intents.applied(&here.applied).await {
+-            // The voter does not count for a split then, and if its record
+-            // cannot be stored, it acknowledges nothing. The shard goes on.
+-            tracing::warn!(shard_id = %shard_id.0, error = %e, "this voter has not noted the shard's state; trying again");
+-        }
++        intents.applied(&here.applied).await?;
+         if !here.gone.is_empty() {
+             intents.remove_seqs(&here.gone)?;
+         }

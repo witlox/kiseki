@@ -172,7 +172,7 @@ pub fn min_pipeline_batch_from_env() -> usize {
 pub fn intent_to_item(intent: &WriteIntent) -> IncorporateItem {
     IncorporateItem {
         tenant_id_bytes: *intent.append.delta.tenant_id.0.as_bytes(),
-        operation: crate::raft::openraft_store::op_to_u8_pub(intent.append.delta.operation),
+        operation: intent.append.delta.operation.code(),
         hashed_key: intent.append.delta.hashed_key,
         chunk_refs: intent.append.delta.chunk_refs.clone(),
         payload: intent.append.delta.payload.clone(),

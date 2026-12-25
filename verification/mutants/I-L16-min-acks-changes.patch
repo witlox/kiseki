@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index 20b1fb04..4a43223f 100644
+index 4fc0dd30..afec8bc9 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1058,7 +1058,7 @@ impl ShardSmInner {
+@@ -1242,7 +1242,7 @@ impl ShardSmInner {
                  membership_index,
              } => self.settle_floor(PerspectiveSeq(*floor), *membership_index),
              LogCommand::SetMinAcks { min_acks } => {
@@ -10,4 +10,4 @@ index 20b1fb04..4a43223f 100644
 +                self.min_acks = Some(*min_acks);
                  LogResponse::Ok
              }
-             LogCommand::RelocateChunkFragment {
+             LogCommand::BeginSplit {

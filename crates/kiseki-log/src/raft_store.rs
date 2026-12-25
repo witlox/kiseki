@@ -7,7 +7,10 @@
 //! its apply had drifted from the real one (no I-O6 refusal at apply), so it
 //! was removed on 2026-12-20.
 
+use kiseki_common::ids::ShardId;
 use serde::{Deserialize, Serialize};
+
+use crate::splitting::Child;
 
 /// Commands applied to a shard's state machine via the Raft log.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -232,6 +235,43 @@ pub enum LogCommand {
         /// The number of voters.
         min_acks: u32,
     },
+    /// ADR-033 §3a: split `number` begins. The shard is `Splitting` until its
+    /// [`Self::EndSplit`] or [`Self::AbortSplit`].
+    BeginSplit {
+        /// Its number; a later split of the shard has a higher one.
+        number: u64,
+        /// The new shard, which exists and has a leader.
+        child: ShardId,
+        /// The first key that goes to it.
+        midpoint: [u8; 32],
+    },
+    /// ADR-033 §3a: split `number` does not happen, whether it has begun or
+    /// not. Refused once it is cut.
+    AbortSplit {
+        /// The split's number.
+        number: u64,
+    },
+    /// ADR-033 §3a: the upper half is the new shard's from here on. Applies
+    /// only under the membership with which the leader counted the voters that
+    /// stopped taking intents for it.
+    CutSplit {
+        /// The split's number.
+        number: u64,
+        /// Log index of the membership.
+        membership_index: u64,
+    },
+    /// ADR-033 §3a: the new shard has its place in the map, and split `number`
+    /// is over.
+    EndSplit {
+        /// The split's number.
+        number: u64,
+    },
+    /// ADR-033 §3a: the first command of a shard that a split made. A second
+    /// one changes nothing.
+    Birth {
+        /// The part it takes over, as the shard that was split recorded it.
+        part: Child,
+    },
 }
 
 /// One element of a batched [`LogCommand::IncorporateIntents`] (PART 8 §U).
@@ -357,6 +397,13 @@ impl std::fmt::Display for LogCommand {
             } => write!(f, "SetShardConfig(max_delta_count={max_delta_count})"),
             Self::SettleFloor { floor, .. } => write!(f, "SettleFloor({floor:?})"),
             Self::SetMinAcks { min_acks } => write!(f, "SetMinAcks({min_acks})"),
+            Self::BeginSplit { number, child, .. } => {
+                write!(f, "BeginSplit({number}, child={})", child.0)
+            }
+            Self::AbortSplit { number } => write!(f, "AbortSplit({number})"),
+            Self::CutSplit { number, .. } => write!(f, "CutSplit({number})"),
+            Self::EndSplit { number } => write!(f, "EndSplit({number})"),
+            Self::Birth { part } => write!(f, "Birth(split={}, cut={})", part.number, part.cut.0),
         }
     }
 }

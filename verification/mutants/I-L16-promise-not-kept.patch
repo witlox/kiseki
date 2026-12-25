@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
-index f783033e..b1d2c54d 100644
+index 806b9220..4ba78b17 100644
 --- a/crates/kiseki-log/src/voter.rs
 +++ b/crates/kiseki-log/src/voter.rs
-@@ -147,7 +147,7 @@ impl Voter {
-     /// Whether an acknowledgement of `seq` may be given at `now_ms`.
-     pub(crate) fn accepts(&self, seq: PerspectiveSeq, now_ms: u64) -> bool {
+@@ -245,7 +245,7 @@ impl Voter {
          !self.broken
+             && self.awaits_birth().is_none()
+             && (!delta.operation.goes_by_key() || self.takes(&delta.hashed_key))
 -            && Some(seq) > self.record.promise.max(self.floor)
 +            && Some(seq) > self.floor
              && seq.0.physical_ms <= now_ms.saturating_add(MAX_AHEAD_MS)

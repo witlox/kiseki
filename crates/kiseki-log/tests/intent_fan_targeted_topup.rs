@@ -190,6 +190,7 @@ fn coalescer_config(
                 leader: leader_id,
                 min_acks: Some(2),
                 floor: None,
+                range: None,
             };
             Box::pin(std::future::ready(quorum))
         }),

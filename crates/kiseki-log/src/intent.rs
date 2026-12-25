@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode};
 use futures::future::BoxFuture;
-use kiseki_common::ids::NodeId;
+use kiseki_common::ids::{NodeId, ShardId};
 use kiseki_common::locks::LockOrDie;
 use kiseki_common::time::HybridLogicalClock;
 use kiseki_proto::v1::AppendChunkAndDeltaRequest as ProtoChunkAppendReq;
@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::fence::FenceOrder;
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::traits::AppendChunkAndDeltaRequest;
-use crate::voter::VoterView;
+use crate::voter::{Applied, VoterView};
 
 /// Errors from a durable [`IntentStore`].
 ///
@@ -312,10 +312,20 @@ pub trait IntentStore: Send + Sync {
         Box::pin(std::future::ready(view))
     }
 
-    /// The shard's settled floor, as applied here. Nothing at or below it is
-    /// acknowledged any more.
-    fn settled(&self, floor: Option<PerspectiveSeq>) {
-        let _ = floor;
+    /// The shard's state, as applied here. Nothing at or below its floor or in
+    /// the half that a split moves is acknowledged any more.
+    ///
+    /// # Errors
+    /// The voter's record cannot be stored. It acknowledges nothing then.
+    fn applied<'a>(&'a self, here: &'a Applied) -> BoxFuture<'a, Result<(), IntentError>> {
+        let _ = here;
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// The shard that this one is split from, while it has no birth (ADR-033
+    /// §3a). Nothing is acknowledged before.
+    fn awaits_birth(&self) -> Option<ShardId> {
+        None
     }
 
     /// The number of a loss that is not made good: intents this voter was

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent_seal.rs b/crates/kiseki-log/src/intent_seal.rs
+index 7eeee494..fcc8995b 100644
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -43,7 +43,7 @@ const STOP_WAIT: Duration = Duration::from_secs(1);
+ 
+ /// How long a voter waits for the acks that are being given before it notes a
+ /// split. The shard's supervisor waits with it, and asks again.
+-const NOTE_WAIT: Duration = Duration::from_millis(200);
++const NOTE_WAIT: Duration = Duration::from_secs(3600);
+ 
+ /// An [`IntentStore`] that can be sealed against new acks (see the module
+ /// docs).

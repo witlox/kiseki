@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 4fc0dd30..a85d441e 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -517,7 +517,7 @@ impl ShardSmInner {
+     /// and never larger once it has given a part away.
+     fn range_may_become(&self, start: &[u8; 32], end: &[u8; 32]) -> bool {
+         let within = *start >= self.range_start && *end <= self.range_end;
+-        self.splits.begun().is_none() && (within || self.splits.children().is_empty())
++        self.splits.begun().is_none() && (within || self.splits.children().len() < 99)
+     }
+ 
+     /// Apply `BeginSplit`.

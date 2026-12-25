@@ -1,7 +1,8 @@
 diff --git a/crates/kiseki-log/src/grpc.rs b/crates/kiseki-log/src/grpc.rs
+index 07a4a5e7..9c471a31 100644
 --- a/crates/kiseki-log/src/grpc.rs
 +++ b/crates/kiseki-log/src/grpc.rs
-@@ -236,11 +236,7 @@
+@@ -247,11 +247,7 @@ fn proto_op_to_domain_str(op: i32) -> Result<crate::delta::OperationType, String
          4 => Ok(crate::delta::OperationType::Rename),
          5 => Ok(crate::delta::OperationType::SetAttribute),
          6 => Ok(crate::delta::OperationType::Finalize),
@@ -12,5 +13,5 @@ diff --git a/crates/kiseki-log/src/grpc.rs b/crates/kiseki-log/src/grpc.rs
 -        ),
 +        7 => Ok(crate::delta::OperationType::NamespaceCreate), // MUTANT
          8 => Ok(crate::delta::OperationType::MigrateChunkLocations),
+         9 | 10 => Err("only a shard's own log cuts or opens it (ADR-033 §3a)".into()),
          _ => Err(format!("unknown operation type: {op}")),
-     }

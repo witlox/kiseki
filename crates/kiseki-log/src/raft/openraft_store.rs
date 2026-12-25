@@ -30,6 +30,7 @@ use crate::raft_store::LogCommand;
 use crate::round::Voters;
 use crate::settled::Settled;
 use crate::shard::{ShardInfo, ShardState};
+use crate::splitting::{Child, Splits};
 use crate::traits::{AppendDeltaRequest, ReadDeltasRequest};
 use kiseki_common::locks::LockOrDie;
 
@@ -42,7 +43,8 @@ pub(crate) struct SettledHere {
     /// How many of them the floor passed though the log never had them. An
     /// acknowledged one among them is lost (ADR-047 R3-1).
     pub never_in_the_log: usize,
-    pub floor: Option<PerspectiveSeq>,
+    /// The state as the voter has to know it.
+    pub applied: crate::voter::Applied,
     /// How many sequences are held above the floor.
     pub above: usize,
     pub min_acks: Option<usize>,
@@ -54,6 +56,8 @@ pub(crate) struct Terms {
     pub voters: Voters,
     pub floor: Option<PerspectiveSeq>,
     pub min_acks: Option<usize>,
+    /// The shard's key range.
+    pub range: ([u8; 32], [u8; 32]),
 }
 
 fn min_acks_of(inner: &ShardSmInner) -> Option<usize> {
@@ -203,27 +207,6 @@ fn map_raft_error_with_forwarding(
         },
         _ => LogError::Unavailable,
     }
-}
-
-fn op_to_u8(op: crate::delta::OperationType) -> u8 {
-    match op {
-        crate::delta::OperationType::Create => 0,
-        crate::delta::OperationType::Update => 1,
-        crate::delta::OperationType::Delete => 2,
-        crate::delta::OperationType::Rename => 3,
-        crate::delta::OperationType::SetAttribute => 4,
-        crate::delta::OperationType::Finalize => 5,
-        crate::delta::OperationType::NamespaceCreate => 6,
-        crate::delta::OperationType::MigrateChunkLocations => 7,
-    }
-}
-
-/// Re-export of the operation-code mapper so sibling modules
-/// ([`crate::raft_intent_sink`]) can build `IncorporateItem`s without
-/// duplicating the table.
-#[must_use]
-pub fn op_to_u8_pub(op: crate::delta::OperationType) -> u8 {
-    op_to_u8(op)
 }
 
 impl OpenRaftLogStore {
@@ -472,7 +455,7 @@ impl OpenRaftLogStore {
     /// every other node so local reads, hydration and forwarding still work.
     /// Idempotent; a no-op on a follower. Returns how many were added.
     pub async fn ensure_learners(&self, peers: &BTreeMap<u64, String>) -> usize {
-        if !self.is_leader() {
+        if !self.is_leader() || self.members_may_change().await.is_err() {
             return 0;
         }
         let known: std::collections::BTreeSet<u64> = self
@@ -562,11 +545,26 @@ impl OpenRaftLogStore {
             > 1
     }
 
+    /// ADR-033 §3a: from the begin of a split to its cut the members stay, or
+    /// the cut would not be taken. It is cut or aborted within seconds.
+    pub(crate) async fn members_may_change(&self) -> Result<(), LogError> {
+        let inner = self.state.lock().await;
+        let begun = inner.splits.begun().map(|b| b.number);
+        if begun.is_some_and(|number| inner.splits.child(number).is_none()) {
+            return Err(LogError::ShardBusy {
+                shard_id: self.shard_id,
+                reason: "split in progress",
+            });
+        }
+        Ok(())
+    }
+
     /// #342 (I-N3 step 4): promote a caught-up learner to voter.
     ///
     /// # Errors
     /// [`LogError::Unavailable`] when the change is refused.
     pub async fn promote_learner(&self, node: u64) -> Result<(), LogError> {
+        self.members_may_change().await?;
         let ids = std::collections::BTreeSet::from([node]);
         self.raft
             .change_membership(openraft::ChangeMembers::AddVoterIds(ids), true)
@@ -584,6 +582,7 @@ impl OpenRaftLogStore {
     /// # Errors
     /// [`LogError::Unavailable`] when the change is refused.
     pub async fn remove_member(&self, node: u64) -> Result<(), LogError> {
+        self.members_may_change().await?;
         let ids = std::collections::BTreeSet::from([node]);
         let is_voter = self.voter_ids().contains(&node);
         let change = if is_voter {
@@ -663,6 +662,7 @@ impl OpenRaftLogStore {
         operation: crate::delta::OperationType,
         hashed_key: &[u8; 32],
     ) -> Result<(), LogError> {
+        self.born().await?;
         let inner = self.state.lock().await;
         inner.effective_state().admit_write(self.shard_id)?;
         if !inner.takes(operation, hashed_key) {
@@ -687,7 +687,7 @@ impl OpenRaftLogStore {
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
-            operation: op_to_u8(req.operation),
+            operation: req.operation.code(),
             hashed_key: req.hashed_key,
             chunk_refs: req.chunk_refs.clone(),
             payload: req.payload,
@@ -745,7 +745,7 @@ impl OpenRaftLogStore {
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
-            operation: op_to_u8(req.operation),
+            operation: req.operation.code(),
             hashed_key: req.hashed_key,
             chunk_refs: req.chunk_refs.clone(),
             payload: req.payload,
@@ -774,8 +774,11 @@ impl OpenRaftLogStore {
         payload: Vec<u8>,
         has_inline_data: bool,
     ) -> Result<SequenceNumber, LogError> {
-        self.precheck_append(crate::raft::state_machine::u8_to_op(operation), &hashed_key)
-            .await?;
+        self.precheck_append(
+            crate::delta::OperationType::from_code(operation),
+            &hashed_key,
+        )
+        .await?;
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes,
@@ -815,7 +818,7 @@ impl OpenRaftLogStore {
 
         let cmd = LogCommand::ChunkAndDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
-            operation: op_to_u8(req.operation),
+            operation: req.operation.code(),
             hashed_key: req.hashed_key,
             chunk_refs: req.chunk_refs.clone(),
             payload: req.payload,
@@ -950,7 +953,7 @@ impl OpenRaftLogStore {
 
         let cmd = LogCommand::ChunkAndDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
-            operation: op_to_u8(req.operation),
+            operation: req.operation.code(),
             hashed_key: req.hashed_key,
             chunk_refs: req.chunk_refs.clone(),
             payload: req.payload,
@@ -1149,23 +1152,7 @@ impl OpenRaftLogStore {
 
     /// Set or clear maintenance mode through Raft consensus.
     pub async fn set_maintenance(&self, enabled: bool) -> Result<(), LogError> {
-        self.raft
-            .client_write(LogCommand::SetMaintenance { enabled })
-            .await
-            .map_err(|e| {
-                if matches!(
-                    e,
-                    openraft::errors::RaftError::APIError(
-                        openraft::error::ClientWriteError::ForwardToLeader(_)
-                    )
-                ) {
-                    LogError::LeaderUnavailable(self.shard_id)
-                } else {
-                    LogError::Unavailable
-                }
-            })?;
-
-        Ok(())
+        self.commit(LogCommand::SetMaintenance { enabled }).await
     }
 
     /// Update the shard's `[range_start, range_end)` key range
@@ -1181,25 +1168,11 @@ impl OpenRaftLogStore {
         range_start: [u8; 32],
         range_end: [u8; 32],
     ) -> Result<(), LogError> {
-        self.raft
-            .client_write(LogCommand::UpdateShardRange {
-                range_start,
-                range_end,
-            })
-            .await
-            .map_err(|e| {
-                if matches!(
-                    e,
-                    openraft::errors::RaftError::APIError(
-                        openraft::error::ClientWriteError::ForwardToLeader(_)
-                    )
-                ) {
-                    LogError::LeaderUnavailable(self.shard_id)
-                } else {
-                    LogError::Unavailable
-                }
-            })?;
-        Ok(())
+        self.commit(LogCommand::UpdateShardRange {
+            range_start,
+            range_end,
+        })
+        .await
     }
 
     /// Transition the shard's lifecycle state through Raft consensus
@@ -1209,24 +1182,10 @@ impl OpenRaftLogStore {
     /// # Errors
     /// As `set_shard_range`.
     pub async fn set_shard_state(&self, state: ShardState) -> Result<(), LogError> {
-        self.raft
-            .client_write(LogCommand::SetShardState {
-                state: state.as_u8(),
-            })
-            .await
-            .map_err(|e| {
-                if matches!(
-                    e,
-                    openraft::errors::RaftError::APIError(
-                        openraft::error::ClientWriteError::ForwardToLeader(_)
-                    )
-                ) {
-                    LogError::LeaderUnavailable(self.shard_id)
-                } else {
-                    LogError::Unavailable
-                }
-            })?;
-        Ok(())
+        self.commit(LogCommand::SetShardState {
+            state: state.as_u8(),
+        })
+        .await
     }
 
     /// Replace the shard's `ShardConfig` through Raft consensus.
@@ -1240,28 +1199,14 @@ impl OpenRaftLogStore {
         &self,
         config: crate::shard::ShardConfig,
     ) -> Result<(), LogError> {
-        self.raft
-            .client_write(LogCommand::SetShardConfig {
-                max_delta_count: config.max_delta_count,
-                max_byte_size: config.max_byte_size,
-                inline_threshold_bytes: config.inline_threshold_bytes,
-                inline_floor_bytes: config.inline_floor_bytes,
-                inline_ceiling_bytes: config.inline_ceiling_bytes,
-            })
-            .await
-            .map_err(|e| {
-                if matches!(
-                    e,
-                    openraft::errors::RaftError::APIError(
-                        openraft::error::ClientWriteError::ForwardToLeader(_)
-                    )
-                ) {
-                    LogError::LeaderUnavailable(self.shard_id)
-                } else {
-                    LogError::Unavailable
-                }
-            })?;
-        Ok(())
+        self.commit(LogCommand::SetShardConfig {
+            max_delta_count: config.max_delta_count,
+            max_byte_size: config.max_byte_size,
+            inline_threshold_bytes: config.inline_threshold_bytes,
+            inline_floor_bytes: config.inline_floor_bytes,
+            inline_ceiling_bytes: config.inline_ceiling_bytes,
+        })
+        .await
     }
 
     /// See [`crate::traits::LogOps::raft_log_range`].
@@ -1300,7 +1245,7 @@ impl OpenRaftLogStore {
         };
         SettledHere {
             never_in_the_log: pending.iter().filter(lost).count(),
-            floor: settled.floor(),
+            applied: inner.for_voter(),
             above: settled.len_above(),
             min_acks: min_acks_of(&inner),
             gone: pending.into_iter().filter(|s| settled.covers(*s)).collect(),
@@ -1315,6 +1260,7 @@ impl OpenRaftLogStore {
             voters: inner.applied_voters(),
             floor: inner.settled.floor(),
             min_acks: min_acks_of(&inner),
+            range: (inner.range_start, inner.range_end),
         }
     }
 
@@ -1344,14 +1290,102 @@ impl OpenRaftLogStore {
         self.commit(LogCommand::SetMinAcks { min_acks }).await
     }
 
+    /// Begin split `number`, which gives the keys from `midpoint` on to `child`
+    /// (ADR-033 §3a). The leader then stops the voters for them and cuts, or
+    /// gives the split up.
+    ///
+    /// # Errors
+    /// [`LogError::ShardBusy`] if the shard's state does not allow it.
+    pub async fn begin_split(
+        &self,
+        number: u64,
+        child: ShardId,
+        midpoint: [u8; 32],
+    ) -> Result<(), LogError> {
+        self.commit(LogCommand::BeginSplit {
+            number,
+            child,
+            midpoint,
+        })
+        .await
+    }
+
+    /// Take split `number` back, begun or not.
+    ///
+    /// # Errors
+    /// [`LogError::ShardBusy`] if it is cut.
+    pub async fn abort_split(&self, number: u64) -> Result<(), LogError> {
+        self.commit(LogCommand::AbortSplit { number }).await
+    }
+
+    /// Cut split `number`, under the membership at `membership_index`.
+    pub(crate) async fn cut_split(
+        &self,
+        number: u64,
+        membership_index: u64,
+    ) -> Result<(), LogError> {
+        let cut = LogCommand::CutSplit {
+            number,
+            membership_index,
+        };
+        self.commit(cut).await
+    }
+
+    /// Split `number` is over: the new shard is in the map.
+    ///
+    /// # Errors
+    /// [`LogError::ShardBusy`] if it is not cut, or over already.
+    pub async fn end_split(&self, number: u64) -> Result<(), LogError> {
+        self.commit(LogCommand::EndSplit { number }).await
+    }
+
+    /// Open this shard's log with the part of another shard that a cut gave it.
+    pub(crate) async fn birth(&self, part: Child) -> Result<(), LogError> {
+        self.commit_unborn(LogCommand::Birth { part }).await
+    }
+
+    /// What this replica's log knows of the shard's splits.
+    pub async fn splits(&self) -> Splits {
+        self.state.lock().await.splits.clone()
+    }
+
+    /// The shard was made by a split: its log takes nothing before its birth
+    /// (ADR-033 §3a). No effect once it has that.
+    pub(crate) async fn await_birth(&self) {
+        let mut inner = self.state.lock().await;
+        inner.unborn = inner.tip == 0;
+    }
+
+    /// Refuse to propose to a shard that has no birth yet.
+    async fn born(&self) -> Result<(), LogError> {
+        if self.state.lock().await.unborn {
+            return Err(LogError::LeaderUnavailable(self.shard_id));
+        }
+        Ok(())
+    }
+
+    /// Commit a command that says only whether it was carried out.
     async fn commit(&self, command: LogCommand) -> Result<(), LogError> {
+        self.born().await?;
+        self.commit_unborn(command).await
+    }
+
+    /// [`Self::commit`] for the one command that comes before the birth: it.
+    async fn commit_unborn(&self, command: LogCommand) -> Result<(), LogError> {
         use openraft::error::ClientWriteError::ForwardToLeader;
         use openraft::errors::RaftError::APIError;
         let done = self.raft.client_write(command).await;
-        done.map(|_| ()).map_err(|e| match e {
+        let done = done.map_err(|e| match e {
             APIError(ForwardToLeader(_)) => LogError::LeaderUnavailable(self.shard_id),
             _ => LogError::Unavailable,
-        })
+        })?;
+        match done.data {
+            crate::raft::types::LogResponse::SplitForbids => Err(LogError::ShardBusy {
+                shard_id: self.shard_id,
+                reason: "the state of its splits does not allow it",
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// PART 8 §W — the SM's last-applied Raft log index. Used by the
