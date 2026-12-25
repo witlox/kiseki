@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/shard_range.rs
++++ b/crates/kiseki-common/src/shard_range.rs
+@@ -49,7 +49,7 @@
+     let [e0, e1, e2, e3] = words(range_end);
+     key_in_range(
+         key_before(k0, k1, k2, k3, s0, s1, s2, s3),
+-        key_before(k0, k1, k2, k3, e0, e1, e2, e3),
++        !key_before(e0, e1, e2, e3, k0, k1, k2, k3),
+         *range_end == [0xFF; 32],
+     )
+ }

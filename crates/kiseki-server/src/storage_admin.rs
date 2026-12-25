@@ -2326,6 +2326,10 @@ impl StorageAdminGrpc {
     ) -> Result<Response<pb::SplitShardResponse>, Status> {
         use crate::cluster_control::state_machine::ShardOwner;
         let (id, refused) = (shard.0, Status::failed_precondition);
+        let deadline = std::time::Instant::now() + SPLIT_ANSWER_WAIT;
+        // An older map could still have the range before the last split.
+        let current = control.catch_up(MAP_SEEN_WITHIN).await;
+        current.map_err(|e| Status::unavailable(format!("SplitShard: {e}")))?;
         let ShardOwner::Mapped(namespace_id) = control.state().split_owner(shard).await else {
             return Err(refused(format!(
                 "SplitShard: shard {id} is in no namespace's map, or in several; nothing would \
@@ -2334,10 +2338,7 @@ impl StorageAdminGrpc {
         };
         let raft_store = self.raft_store.as_ref();
         let raft_store = raft_store.ok_or_else(|| refused("SplitShard: no shard store".into()))?;
-        let health = LogOps::shard_health(raft_store.as_ref(), shard).await;
-        let health = health.map_err(|e| Status::internal(format!("SplitShard: {e}")))?;
-        let midpoint =
-            kiseki_log::auto_split::compute_midpoint(&health.range_start, &health.range_end);
+        let midpoint = control.state().split_midpoint(shard).await;
         let midpoint = midpoint.ok_or_else(|| {
             refused(kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string())
         })?;
@@ -2355,7 +2356,6 @@ impl StorageAdminGrpc {
                 .map(kiseki_common::ids::NodeId)
                 .collect(),
         };
-        let deadline = std::time::Instant::now() + SPLIT_ANSWER_WAIT;
         let state = control.state();
         let mut seen = false;
         if let Err(refused) = self.submit_control(cmd, "SplitShard").await {
@@ -2628,6 +2628,11 @@ const SPLIT_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(18
 /// How far this node's replica of a shard's log may be behind the shard's
 /// leader when that reports the outcome of a split.
 const SPLIT_SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long `SplitShard` waits for this node to have the current map. A node
+/// that opens the shard of the split before applies nothing meanwhile: up to
+/// 3 s were seen.
+const MAP_SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a forwarded `wait_for_voters` command waits for every voter.
 pub(crate) const CONTROL_VOTER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);

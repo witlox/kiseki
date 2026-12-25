@@ -1,8 +1,6 @@
-diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
-index 51132d38..b6b5a477 100644
 --- a/crates/kiseki-server/src/cluster_control/splits.rs
 +++ b/crates/kiseki-server/src/cluster_control/splits.rs
-@@ -227,7 +227,7 @@ impl StateMachineInner {
+@@ -227,7 +227,7 @@
          let Some(source) = self.shard_record(split.source) else {
              return Err(format!("unknown source shard {id:?}"));
          };
@@ -10,4 +8,4 @@ index 51132d38..b6b5a477 100644
 +        if false && source.is_retiring {
              return Err(format!("source shard {id:?} is retiring"));
          }
-         let midpoint =
+         if source.midpoint() != Some(split.midpoint) {

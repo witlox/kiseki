@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/shard_topology.rs
++++ b/crates/kiseki-control/src/shard_topology.rs
+@@ -248,8 +248,7 @@
+ 
+     let shard = &map.shards[idx - 1];
+     // The same check as the shard's own log makes, and the cut (I-L17).
+-    key_in_shard_range_bytes32(hashed_key, &shard.range_start, &shard.range_end)
+-        .then_some(shard.shard_id)
++    Some(shard.shard_id)
+ }
+ 
+ /// Check whether the ratio floor is violated for a namespace and compute

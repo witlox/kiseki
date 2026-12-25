@@ -390,7 +390,11 @@ impl LogOps for MemShardStore {
         shard.reported_state().admit_write(req.shard_id)?;
 
         if req.operation.goes_by_key()
-            && (req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end)
+            && !kiseki_common::shard_range::key_in_shard_range_bytes32(
+                &req.hashed_key,
+                &shard.info.range_start,
+                &shard.info.range_end,
+            )
         {
             // ADR-034: during a split cutover, out-of-range writes that fall
             // into the eventual target's range are buffered, not rejected.

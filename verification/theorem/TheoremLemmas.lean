@@ -86,7 +86,7 @@ def I_L14 (E : Exec) : Prop :=
   ∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     fresh.length = 1 → (E.sys t).sigma = (E.sys (t + 1)).sigma
 
-/-- **I-L17**: Shard split preserves state. Immediately after a split, every key reads the same state through the new shard map as it did through the old one: each new shard is created with the parent's state restricted to the range it owns (`theorem.md` D4, `σ⁰_s`), and the map change and the creation are one atomic control-plane update (I-L15). I-L14 is the same rule for merge. Added 2026-12-15 (`theorem.md` §7 G34): (T)'s topology line had a merge lemma and no split lemma. Enforcement UNVERIFIED. -/
+/-- **I-L17**: Shard split preserves state. Immediately after a split, every key reads the same state through the new shard map as it did through the old one: each new shard is created with the parent's state restricted to the range it owns (`theorem.md` D4, `σ⁰_s`), and no write of a key that moves is acknowledged between the position of the parent's log that this state is taken at and the map change; a read in between answers with that state. So the two are one step to every client (ADR-033 §3a). The map change is one entry of the control plane's log (I-L15). I-L14 is the same rule for merge. Added 2026-12-15 (`theorem.md` §7 G34): (T)'s topology line had a merge lemma and no split lemma. -/
 def I_L17 (E : Exec) : Prop :=
   ∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     retire.length = 1 → (E.sys t).sigma = (E.sys (t + 1)).sigma

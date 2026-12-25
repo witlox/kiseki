@@ -1,9 +1,7 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
-index 1a184c4c..96852a7f 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2358,7 +2358,8 @@ impl StorageAdminGrpc {
-         let deadline = std::time::Instant::now() + SPLIT_ANSWER_WAIT;
+@@ -2358,7 +2358,8 @@
+         };
          let state = control.state();
          let mut seen = false;
 -        if let Err(refused) = self.submit_control(cmd, "SplitShard").await {

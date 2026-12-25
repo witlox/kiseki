@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2338,7 +2338,10 @@
+         };
+         let raft_store = self.raft_store.as_ref();
+         let raft_store = raft_store.ok_or_else(|| refused("SplitShard: no shard store".into()))?;
+-        let midpoint = control.state().split_midpoint(shard).await;
++        let health = LogOps::shard_health(raft_store.as_ref(), shard).await;
++        let health = health.map_err(|e| Status::internal(format!("SplitShard: {e}")))?;
++        let midpoint =
++            kiseki_log::auto_split::compute_midpoint(&health.range_start, &health.range_end);
+         let midpoint = midpoint.ok_or_else(|| {
+             refused(kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string())
+         })?;

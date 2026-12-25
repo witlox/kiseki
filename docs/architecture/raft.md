@@ -179,7 +179,7 @@ Migrations are rate-limited per shard and capped cluster-wide (I-SF4).
 | Event | Rule |
 |---|---|
 | Create | A namespace is created with an initial shard topology; leaders are placed best-effort round-robin (I-L10, I-L12, ADR-033) |
-| Split | Mandatory when a shard exceeds its ceiling (I-L6) or the ratio floor would be violated (I-L11). Each child starts with the parent's state restricted to its range; map change and creation are one atomic control-plane update (I-L17, I-L15) |
+| Split | Mandatory when a shard exceeds its ceiling (I-L6) or the ratio floor would be violated (I-L11). Each child starts with the parent's state restricted to its range; no write of a key that moves is acknowledged between the cut and the map change (I-L17, ADR-033 §3a) |
 | Merge | Adjacent underused shards merge (I-L13); total order is preserved across the merged range (I-L14, ADR-034) |
 | Maintenance | Shard set read-only; writes rejected with a retriable error; no new split, merge or GC triggers fire (I-O6) |
 | Compaction | Header-only; tenant-encrypted payloads are carried opaquely (I-L7, I-O2, I-O5) |

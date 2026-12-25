@@ -1068,8 +1068,8 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @shard-mgmt @cross-node @lemma:I-L17
   Scenario: A shard is split while clients write, replace and delete (I-L17, GH #223)
     Given a 3-node kiseki cluster of its own for split routing
-    And a 1-shard namespace "split-under-load" with leaders distributed across the cluster
-    When clients write, replace and delete objects on every node while the admin splits the namespace's shard
+    And a 3-shard namespace "split-under-load" with leaders distributed across the cluster
+    When clients write, replace and delete objects on every node while the admin splits each of the namespace's shards, and a new one
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And every node has exactly the objects that the clients were told of
 

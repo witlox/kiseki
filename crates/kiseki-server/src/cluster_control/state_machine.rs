@@ -90,6 +90,13 @@ pub struct ShardSnapshot {
     pub split_from: Option<ShardId>,
 }
 
+impl ShardSnapshot {
+    /// Where a split cuts this shard. `None`: it cannot be divided.
+    pub(crate) fn midpoint(&self) -> Option<[u8; 32]> {
+        kiseki_log::auto_split::compute_midpoint(&self.range_start, &self.range_end)
+    }
+}
+
 impl NamespaceShardMapSnapshot {
     /// Convert this snapshot to the production
     /// `kiseki_control::NamespaceShardMap`. Caller-side use only —
@@ -921,6 +928,12 @@ impl ControlStateMachine {
     /// verdict). The same function apply checks the claim against.
     pub async fn split_owner(&self, source: ShardId) -> ShardOwner {
         self.inner.lock().await.owner_of(source)
+    }
+
+    /// I-L17: where `source` is split. By the map: the range that its log
+    /// knows contains the map's, and can be larger.
+    pub(crate) async fn split_midpoint(&self, source: ShardId) -> Option<[u8; 32]> {
+        self.inner.lock().await.shard_record(source)?.midpoint()
     }
 
     /// I-L17: the split of `source` that is in progress.
@@ -2665,6 +2678,16 @@ mod split_rule_tests {
 
     /// Review M5: the map stays ordered by range when a shard that is not
     /// the last one splits.
+    #[test]
+    fn a_shard_is_split_in_the_middle_of_its_range_in_the_map() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        assert!(recorded(&mut sm, &split("ns", 10, 11, m)).1);
+        let half = |shard| sm.shard_record(sid(shard)).unwrap().midpoint();
+        assert_eq!(half(10), Some(mid([0u8; 32], m)));
+        assert_eq!(half(11), Some(mid(m, [0xFFu8; 32])));
+    }
+
     #[test]
     fn a_split_keeps_a_multi_shard_map_in_range_order() {
         let m = mid([0u8; 32], [0xFFu8; 32]);
