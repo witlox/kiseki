@@ -1,11 +1,9 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..2b3f6897 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2962,7 +2962,7 @@ impl InMemoryGateway {
+@@ -2999,7 +2999,7 @@
              .await?;
              // A completed barrier is also a leader-confirmed tip (I-CS2).
-             self.shard_confirmed(shard_id, asked_at)?;
+             self.shard_confirmed(shard, asked_at)?;
 -            self.with_children(shard_id, &mut shards);
 +            let _ = &mut shards;
          }

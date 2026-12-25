@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -184,7 +184,7 @@
+                 continue;
+             }
+             if !told {
+-                told = self.tell_range(shard).await;
++                told = true;
+             }
+             let joined = self.join(shard).await;
+             if let Err(e) = joined.and(self.step(shard, &mut at).await) {

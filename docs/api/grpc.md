@@ -174,7 +174,7 @@ There are no delete RPCs, and no advisory-policy RPCs, in `ControlService`.
 | `RebalancePool` | Unary | Trigger pool rebalance; returns rebalance_id |
 | `ListShards` / `GetShard` | Unary | Query shard state (members, leader, last_applied) |
 | `SplitShard` | Unary | Shard split per ADR-033 |
-| `MergeShards` | Unary | Shard merge per ADR-034. **Refused today** with `FailedPrecondition` until its copy and retire phases are wired (GH #338); the shards are left unchanged |
+| `MergeShards` | Unary | Merges two adjacent shards, named in either order (ADR-034 §2a). The upper one takes the keys of both and is the answer; the lower one stays listed with an empty range. Refused if it would leave fewer than 1.5 shards per node (I-L11), or without a control plane |
 | `SetShardMaintenance` | Unary | Per-shard atomic flag — gates writes (`PutFragment` returns `FailedPrecondition`); reads stay served |
 | `GetTuningParams` / `SetTuningParams` | Unary | Cluster-wide tuning (8 parameters; persisted to fjall when KISEKI_DATA_DIR is set) |
 | `TriggerScrub` / `RepairChunk` / `ListRepairs` | Unary | On-demand integrity ops + history ring (4096 records) |

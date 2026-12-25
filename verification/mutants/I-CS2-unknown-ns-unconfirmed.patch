@@ -1,14 +1,12 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 87af727e..2ef1107b 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2486,14 +2486,7 @@ impl InMemoryGateway {
+@@ -2735,14 +2735,7 @@
              ns
          } else {
              let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
 -            self.confirm_shard(
 -                log.as_ref(),
--                bootstrap,
+-                (bootstrap, NOT_MAPPED),
 -                read_bound_ms(Self::staleness_terms(control.as_ref(), None).await),
 -                answer_by,
 -                deadline,

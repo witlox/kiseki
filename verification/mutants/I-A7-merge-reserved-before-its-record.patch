@@ -1,0 +1,19 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1782,14 +1782,8 @@
+             };
+             // I-A7: the request before the merge is reserved, the outcome by
+             // the split driver.
+-            self.audited(
+-                &admin,
+-                tenant,
+-                audit_text!["MergeShards ", lower, " into ", upper],
+-                self.merge_in_cluster(control, lower, upper),
+-                |_: &Response<pb::MergeShardsResponse>| AuditText::default(),
+-            )
+-            .await
++            let _ = (&admin, tenant);
++            self.merge_in_cluster(control, lower, upper).await
+         })
+         .await
+     }

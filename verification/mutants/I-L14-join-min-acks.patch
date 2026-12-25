@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -660,7 +660,7 @@
+         if !below || self.splits.begun().is_some() || !self.settled.join(&part.settled) {
+             return LogResponse::SplitForbids;
+         }
+-        self.min_acks = self.min_acks.max(part.min_acks);
++        
+         self.range_start = part.start;
+         let note = JoinNote {
+             from: from.of,

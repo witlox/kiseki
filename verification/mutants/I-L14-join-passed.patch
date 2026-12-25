@@ -1,0 +1,13 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1179,7 +1179,9 @@
+                         },
+                         OperationType::ShardJoin => match JoinNote::of(delta) {
+                             Some(note) => {
+-                                return self.take_rows(log, &note, delta.header.sequence).await
++                                // MUTANT: the join is passed, and the rows stay where they were.
++                                let _ = note;
++                                DeltaOutcome::Applied
+                             }
+                             None => DeltaOutcome::TransientSkip {
+                                 reason: skip_reason::CUT_UNREADABLE,

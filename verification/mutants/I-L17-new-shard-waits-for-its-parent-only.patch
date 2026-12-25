@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 392e1286..d3ac0572 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1465,7 +1465,7 @@ impl CompositionHydrator {
-     /// behind the cut, only a base brings them.
-     async fn awaits_its_rows(&mut self, log: &(impl LogOps + ?Sized), born: &[Born]) -> bool {
-         let here = self.last_applied_cache;
--        for split in born.iter().filter(|b| here < b.cut) {
-+        for split in born.iter().rev().take(1).filter(|b| here < b.cut) {
+@@ -1585,7 +1585,7 @@
+         // Also the cut of a shard that a merged one came from: until this node
+         // is past it, that shard has rows here which the merge brought along.
+         // The rows of a merged shard itself go with the base.
+-        let cuts = born.iter().filter(|b| !b.whole);
++        let cuts = born.iter().rev().take(1).filter(|b| !b.whole);
+         for split in cuts.filter(|b| here < b.at) {
              let Ok(there) = self.compositions.applied(split.of) else {
                  return true;
-             };

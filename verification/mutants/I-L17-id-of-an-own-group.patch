@@ -1,8 +1,6 @@
-diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
-index 51132d38..8c24c0b7 100644
 --- a/crates/kiseki-server/src/cluster_control/splits.rs
 +++ b/crates/kiseki-server/src/cluster_control/splits.rs
-@@ -180,8 +180,7 @@ impl StateMachineInner {
+@@ -181,8 +181,7 @@
  
      /// Whether nothing has the id `shard`, or had it.
      pub(super) fn is_new(&self, shard: ShardId) -> bool {
@@ -10,5 +8,5 @@ index 51132d38..8c24c0b7 100644
 -            && self.shard_record(shard).is_none()
 +        self.shard_record(shard).is_none()
              && !self.is_of_a_split(shard)
+             && !self.is_merged(shard)
      }
- 

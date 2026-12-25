@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -155,7 +155,7 @@
+     /// `AbandonMerge`: whether it ended a reservation.
+     pub(super) fn abandon_merge(&mut self, number: u64, lower: ShardId) -> bool {
+         let there = self.prepared_merges.get(&lower.0);
+-        let ends = there.is_some_and(|p| p.number == number);
++        let ends = there.is_some();
+         if ends {
+             self.prepared_merges.remove(&lower.0);
+         }

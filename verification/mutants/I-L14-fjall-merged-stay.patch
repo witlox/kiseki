@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1151,7 +1151,7 @@
+         }
+         let line = line_up_to(base.last_applied, born);
+         let merged = line.clone().filter(|b| b.whole);
+-        let gone: Vec<ShardId> = merged.clone().map(|b| b.of).chain([shard]).collect();
++        let gone: Vec<ShardId> = merged.clone().map(|b| b.of).take(0).chain([shard]).collect();
+         let mut wb = self.db.batch();
+         for (ns, check) in &base.name_checks {
+             if self.name_check(*ns)?.is_some_and(|c| c != *check) {

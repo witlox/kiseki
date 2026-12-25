@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -179,7 +179,7 @@
+             return (ControlResponse::Applied, false);
+         }
+         let reserved = self.prepared_merges.get(&lower.0);
+-        let merge = reserved.filter(|p| p.number == number && p.upper == upper);
++        let merge = reserved.filter(|p| p.number == number);
+         let Some(merge) = merge.cloned() else {
+             return refuse(format!(
+                 "the merge of shard {:?} into {:?} is not prepared",

@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
-index 1a184c4c..54364a1f 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2284,7 +2284,7 @@ impl StorageAdminGrpc {
-         let unknown = state.is_new_shard(new).await;
-         let reserved = state.prepared_split(source).await;
-         let Some(split) = reserved.filter(|p| p.new == new) else {
--            if unknown {
-+            if unknown && self.raft_store.is_none() && self.self_node_id == 0 {
-                 return Err(Status::unavailable(format!(
-                     "no split that makes shard {} is known here",
-                     new.0
+@@ -2222,7 +2222,7 @@
+             _ => return Ok(()),
+         };
+         let Some(number) = number else {
+-            if over {
++            if over || self.self_node_id != 0 {
+                 return Ok(());
+             }
+             return Err(Status::unavailable(format!(

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -203,7 +203,7 @@
+             into: upper,
+             record,
+         };
+-        self.merged_shards.insert(lower.0, merged);
++        let _ = merged;
+         (ControlResponse::Applied, true)
+     }
+ }

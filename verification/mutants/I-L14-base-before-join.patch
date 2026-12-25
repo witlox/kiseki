@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -572,7 +572,7 @@
+     base: SequenceNumber,
+     born: &[Born],
+ ) -> impl Iterator<Item = &Born> + Clone {
+-    born.iter().filter(move |b| b.at <= base)
++    born.iter().filter(move |b| b.at <= base || true)
+ }
+ 
+ /// The file of an object once it takes a name (I-V2). `own` is the one it

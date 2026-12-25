@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1492,7 +1492,7 @@
+         });
+         let given = match seen {
+             // Taken, but it may not be durable yet.
+-            Ok((_, here)) if here >= at => Some(None),
++            Ok((_, here)) if here > at => Some(None),
+             Ok((given, _)) => given,
+             Err(e) => {
+                 tracing::warn!(shard = %to.0, error = %e, "composition hydrator: cannot read the store; will retry");

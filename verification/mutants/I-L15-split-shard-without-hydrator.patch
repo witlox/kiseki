@@ -1,10 +1,8 @@
-diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
-index 527ab8f0..1111c932 100644
 --- a/crates/kiseki-server/src/cluster_control/store.rs
 +++ b/crates/kiseki-server/src/cluster_control/store.rs
-@@ -1151,7 +1151,6 @@ impl OpenRaftControlStore {
-                 register_shard(shard.shard_id);
-             }
+@@ -1138,7 +1138,6 @@
+         for merged in snap.merged_shards.values() {
+             register_shard(merged.record.shard_id);
          }
 -        self.state.for_each_prepared(&mut register_shard).await;
          snap.namespaces.len()

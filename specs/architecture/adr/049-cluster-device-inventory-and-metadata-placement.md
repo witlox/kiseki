@@ -302,7 +302,7 @@ The concrete types are in `crates/kiseki-server/src/cluster_control/`:
 
 - Enum: `ControlCommand` at `commands.rs:20-87` — variants today
   are `CreateNamespace`, `RecordSplit`, `RecordMerge`,
-  `RetireShard`. **NOT** the per-shard `LogCommand` enum.
+  `RetireShard` (gone since 2026-12-25, ADR-034 §2a). **NOT** the per-shard `LogCommand` enum.
 - State machine: `ControlStateMachine` at `state_machine.rs:285-438`,
   `apply_command()` at `state_machine.rs:139`.
 - Snapshot: `ControlSnapshot` at `state_machine.rs:113` — encoding

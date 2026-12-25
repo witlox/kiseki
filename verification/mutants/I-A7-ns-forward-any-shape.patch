@@ -1,12 +1,10 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
-index 1a184c4c..301d1715 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1947,7 +1947,6 @@ impl StorageAdminService for StorageAdminGrpc {
+@@ -1866,7 +1866,6 @@
                      "SubmitControlCommand: this node is not the control-plane leader",
                  ));
              }
 -            first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
-             self.split_is_decided(&ctrl.state(), &cmd).await?;
+             self.is_decided(ctrl, &cmd).await?;
              let cmd = cmd
                  .stamped_by_leader(kiseki_control::iam::wall_clock_ms())

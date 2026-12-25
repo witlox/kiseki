@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1585,7 +1585,7 @@
+         // Also the cut of a shard that a merged one came from: until this node
+         // is past it, that shard has rows here which the merge brought along.
+         // The rows of a merged shard itself go with the base.
+-        let cuts = born.iter().filter(|b| !b.whole);
++        let cuts = born.iter().filter(|b| !b.whole && b.at == b.cut);
+         for split in cuts.filter(|b| here < b.at) {
+             let Ok(there) = self.compositions.applied(split.of) else {
+                 return true;

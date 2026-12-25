@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -100,7 +100,7 @@
+         let (Some(below), Some(above)) = records else {
+             return Err(format!("shard {:?} or {:?} is unknown", lower.0, upper.0));
+         };
+-        if lower == upper || below.range_end != above.range_start {
++        if lower == upper {
+             return Err(format!(
+                 "shard {:?} does not begin where {:?} ends",
+                 upper.0, lower.0

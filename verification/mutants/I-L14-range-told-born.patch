@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -521,7 +521,7 @@
+     /// has made it what it is.
+     fn range_may_be_told(&self) -> bool {
+         let splits = &self.splits;
+-        splits.begun().is_none() && splits.children().is_empty() && self.born.is_empty()
++        splits.begun().is_none() && splits.children().is_empty()
+     }
+ 
+     /// Apply `BeginSplit`.

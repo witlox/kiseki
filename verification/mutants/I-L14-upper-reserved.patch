@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -71,7 +71,7 @@
+     /// Whether a merge of `shard` is reserved.
+     pub(super) fn is_being_merged(&self, shard: ShardId) -> bool {
+         let mut merges = self.prepared_merges.values();
+-        merges.any(|p| p.lower == shard || p.upper == shard)
++        merges.any(|p| p.lower == shard)
+     }
+ 
+     /// Whether a split of `shard` is reserved.

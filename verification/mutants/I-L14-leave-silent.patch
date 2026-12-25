@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1463,7 +1463,7 @@
+     /// here until that one's hydrator takes them. A reader has to learn at once
+     /// that it must ask there too.
+     fn leave(&mut self, into: ShardId, cut: SequenceNumber) -> u64 {
+-        let part = GivenPart::whole(self.shard_id, into, cut, None);
++        let part = GivenPart::whole(self.shard_id, into, cut, Some(SequenceNumber(0)));
+         let store: &CompositionStore = self.compositions.as_ref();
+         store.applying(self.shard_id, self.last_applied_cache);
+         if let Err(e) = store.with_storage_locked(|s| s.give_rows(&part)) {

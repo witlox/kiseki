@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -562,7 +562,7 @@
+     for part in base.iter_mut().filter(|part| part.at.is_none()) {
+         let mut taken = here.iter().filter(|g| g.cut == part.cut);
+         part.at = taken.find_map(|g| g.at);
+-        stale |= part.at.is_some();
++        
+     }
+     stale
+ }

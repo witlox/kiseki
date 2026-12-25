@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -274,7 +274,6 @@
+         above.leader.is_some()
+             && above.voters.iter().all(has)
+             && min_acks.is_some_and(|acks| above.voters.len() >= acks)
+-            && self.is_settled(upper).await
+     }
+ 
+     /// What is known here of the taker of a part of `shard`.

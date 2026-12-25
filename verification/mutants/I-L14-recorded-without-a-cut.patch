@@ -1,0 +1,16 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -333,7 +333,12 @@
+                 begun.await
+             }
+             (Step::Begin, Some(Reserved::Merge(_))) => {
+-                self.store.begin_merge(shard, number, taker).await
++                // MUTANT: the map changes, and the shard's log is not cut.
++                let state = self.control.state();
++                let reserved = state.prepared_merge(shard).await.map(Reserved::Merge);
++                let reserved = reserved.ok_or("not reserved")?;
++                let [record, _] = reserved.ends();
++                return self.carry_out(shard, &reserved, record, "made").await;
+             }
+             (Step::GiveUp, Some(_)) => self.store.abort_split(shard, number).await,
+             (Step::Abandon, Some(r)) => {

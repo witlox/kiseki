@@ -1,15 +1,13 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..f2e94faa 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2805,9 +2805,7 @@ impl InMemoryGateway {
-             })?;
-             *children = given.into_iter().map(|part| part.to).collect();
-         }
+@@ -2844,9 +2844,7 @@
+             GatewayError::ServiceUnavailable(text)
+         })?;
+         seen.children = given.into_iter().map(|part| part.to).collect();
 -        confirm
 -            .confirmed_at_ms
 -            .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
 +        let _ = asked_at; // MUTANT: shard confirmation never stamped
+         seen.from = Some(seen.from.map_or(start, |from| from.min(start)));
          Ok(())
      }
- 

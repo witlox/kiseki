@@ -367,8 +367,8 @@ reach the server's control-plane Raft group. The surface is 27 RPCs.
 > gives way:
 > - The RPC carries only the commands a follower forwards: `PrepareSplit`,
 >   `RecordSplit` and `AbandonSplit` (ADR-033 §3a, 2026-12-25),
->   `SetRetentionHold`, `ReleaseRetentionHold`, and `RecordMerge` once
->   merge is wired. Anything else is refused (PERMISSION_DENIED).
+>   `SetRetentionHold`, `ReleaseRetentionHold`, and `PrepareMerge`,
+>   `RecordMerge` and `AbandonMerge` (ADR-034 §2a, 2026-12-25). Anything else is refused (PERMISSION_DENIED).
 > - A production leader **refuses a plaintext call**, as it does for
 >   `ForwardAuditEvent`. A dev or test leader still admits one, unbound.
 > - Under TLS the caller's one fabric id must bind to exactly one current

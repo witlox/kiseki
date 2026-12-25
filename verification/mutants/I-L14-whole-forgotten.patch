@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -113,7 +113,7 @@
+ fn current(reserved: Option<&Reserved>, log: &Splits) -> Option<(u64, ShardId, bool)> {
+     let whole = |r: &Reserved| matches!(r, Reserved::Merge(_));
+     let reserved = reserved.map(|r| (r.number(), r.taker(), whole(r)));
+-    let begun = log.begun().map(|b| (b.number, b.child, b.whole));
++    let begun = log.begun().map(|b| (b.number, b.child, false));
+     begun.or(reserved)
+ }
+ 

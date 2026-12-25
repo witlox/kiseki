@@ -1,12 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..30ca56b6 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2727,7 +2727,7 @@ impl InMemoryGateway {
+@@ -2762,7 +2762,7 @@
              next += 1;
-             self.confirm_shard(log.as_ref(), shard_id, bound, answer_by, deadline)
+             self.confirm_shard(log.as_ref(), shard, bound, answer_by, deadline)
                  .await?;
--            self.with_children(shard_id, &mut shards);
+-            self.with_children(shard.0, &mut shards);
 +            let _ = &mut shards;
          }
          Ok(met(true))

@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
-index 0d7f1376..16121eba 100644
 --- a/crates/kiseki-composition/src/persistent/fjall.rs
 +++ b/crates/kiseki-composition/src/persistent/fjall.rs
-@@ -1197,7 +1197,7 @@ impl CompositionStorage for FjallStorage {
+@@ -1216,8 +1216,6 @@
+             encode_stuck_state(None),
          );
          wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
-         let given = postcard::to_stdvec(&base.given)?;
+-        let given = postcard::to_stdvec(&base.given)?;
 -        wb.insert(&self.meta, meta_keys::given(shard), given);
-+        drop(given);
-         for split in born {
-             let from = split.cut.max(self.base_from(split.of)?);
-             let key = meta_keys::base_from(split.of);
+         for b in merged {
+             let mut given = self.given(b.of)?;
+             let part = GivenPart::whole(b.of, shard, b.cut, Some(b.at));

@@ -1,5 +1,8 @@
 # Clause (T): shard merge copies no deltas, and split is not atomic
 
+**Status** (2026-12-25): **resolved.** The split is built (ADR-033 §3a, I-L17), and the merge too (ADR-034 §2a, I-L14, GH #338). What follows is
+the history; the names it cites are gone.
+
 **Status** (2026-12-16): **merge refused in code; merge itself and split
 atomicity still owed.** Tracked as GH #338. The owner's refusal decision
 is implemented (see "Refusal built" below); the copy and retire phases,
