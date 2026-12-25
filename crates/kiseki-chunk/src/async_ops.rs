@@ -25,7 +25,7 @@ use kiseki_common::ids::ChunkId;
 use kiseki_crypto::envelope::Envelope;
 
 use crate::error::ChunkError;
-use crate::store::ChunkOps;
+use crate::store::{ChunkOps, FragmentSet};
 
 /// The answer to [`AsyncChunkOps::is_held`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,36 +169,29 @@ pub trait AsyncChunkOps: Send + Sync {
         Vec::new()
     }
 
-    /// Phase 16c step 6: write one EC fragment.
+    /// See `ChunkOps::write_fragment`.
     async fn write_fragment(
         &self,
-        _chunk_id: &ChunkId,
-        _fragment_index: u32,
-        _bytes: Vec<u8>,
+        _index: u32,
+        _fragment: Envelope,
+        _pool: &str,
     ) -> Result<(), ChunkError> {
         Err(ChunkError::Io("write_fragment not implemented".into()))
     }
 
-    /// Write one EC fragment with a placement-tier hint from `pool`
-    /// (ADR-045 §D4). Default ignores `pool` and delegates to
-    /// [`write_fragment`](Self::write_fragment).
-    async fn write_fragment_in_pool(
-        &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: Vec<u8>,
-        _pool: &str,
-    ) -> Result<(), ChunkError> {
-        self.write_fragment(chunk_id, fragment_index, bytes).await
-    }
-
-    /// Phase 16c step 6: read one EC fragment.
+    /// See `ChunkOps::read_fragment`.
     async fn read_fragment(
         &self,
         chunk_id: &ChunkId,
-        _fragment_index: u32,
-    ) -> Result<Vec<u8>, ChunkError> {
+        _index: u32,
+        _set: Option<FragmentSet>,
+    ) -> Result<Envelope, ChunkError> {
         Err(ChunkError::NotFound(*chunk_id))
+    }
+
+    /// See `ChunkOps::fragment_sets`.
+    async fn fragment_sets(&self, _chunk_id: &ChunkId, _index: u32) -> Vec<FragmentSet> {
+        Vec::new()
     }
 
     /// Phase 16c step 6: delete one EC fragment. Idempotent.
@@ -217,14 +210,8 @@ pub trait AsyncChunkOps: Send + Sync {
 
     /// See `ChunkOps::holds_fragment`.
     async fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
-        self.list_fragments(chunk_id)
-            .await
-            .contains(&fragment_index)
-    }
-
-    /// See `ChunkOps::holds_chunk_bytes`.
-    async fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
-        self.refcount(chunk_id).await.is_ok_and(|rc| rc > 0)
+        let sets = self.fragment_sets(chunk_id, fragment_index);
+        !sets.await.is_empty()
     }
 
     /// Test-only: hard-remove a chunk from local storage regardless
@@ -372,7 +359,7 @@ pub trait AsyncChunkOps: Send + Sync {
 /// concurrently.
 ///
 /// GH #137: the data-path writes (`write_chunk`, `increment_refcount`,
-/// `decrement_refcount`, `write_fragment`, `write_fragment_in_pool`)
+/// `decrement_refcount`, `write_fragment`)
 /// now take `&self` on the inner store, so they take a **read** lock
 /// here too — concurrent writers share the read lock and parallelize,
 /// relying on the inner store's fine-grained interior locks for
@@ -582,35 +569,22 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
 
     async fn write_fragment(
         &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: Vec<u8>,
-    ) -> Result<(), ChunkError> {
-        // GH #137: `&self` on the inner store → read lock here.
-        self.storing(chunk_id, |s| {
-            s.write_fragment(chunk_id, fragment_index, bytes)
-        })
-    }
-
-    async fn write_fragment_in_pool(
-        &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: Vec<u8>,
+        index: u32,
+        fragment: Envelope,
         pool: &str,
     ) -> Result<(), ChunkError> {
         // GH #137: `&self` on the inner store → read lock here.
-        self.storing(chunk_id, |s| {
-            s.write_fragment_in_pool(chunk_id, fragment_index, bytes, pool)
-        })
+        let chunk_id = fragment.chunk_id;
+        self.storing(&chunk_id, |s| s.write_fragment(index, fragment, pool))
     }
 
     async fn read_fragment(
         &self,
         chunk_id: &ChunkId,
-        fragment_index: u32,
-    ) -> Result<Vec<u8>, ChunkError> {
-        self.inner.read().read_fragment(chunk_id, fragment_index)
+        index: u32,
+        set: Option<FragmentSet>,
+    ) -> Result<Envelope, ChunkError> {
+        self.inner.read().read_fragment(chunk_id, index, set)
     }
 
     async fn delete_fragment(
@@ -637,8 +611,13 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         self.has(chunk_id, |s| s.holds_fragment(chunk_id, fragment_index))
     }
 
-    async fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
-        self.has(chunk_id, |s| s.holds_chunk_bytes(chunk_id))
+    async fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<FragmentSet> {
+        let mut sets = Vec::new();
+        self.has(chunk_id, |s| {
+            sets = s.fragment_sets(chunk_id, index);
+            !sets.is_empty()
+        });
+        sets
     }
 
     async fn free_dying(
@@ -745,7 +724,7 @@ mod tests {
     async fn a_slow_write_is_kept_for_a_whole_grace_period() {
         let grace = std::time::Duration::from_millis(200);
         let id = ChunkId([0xB3; 32]);
-        for way in 0..4 {
+        for way in 0..3 {
             let dying = std::sync::Arc::new(crate::dying::DyingChunks::new(grace));
             dying.mark(id);
             let store = SyncBridge::new(store_with_pool("p"));
@@ -759,12 +738,11 @@ mod tests {
                 std::thread::sleep(grace * 2);
             });
             holds.recv().unwrap();
-            let (env, bytes) = (make_envelope(0xB3), vec![7; 16]);
+            let env = make_envelope(0xB3);
             let stored = match way {
                 0 => bridge.write_chunk(env, "p").await.map(|_| ()),
                 1 => bridge.register_ec_chunk(&env, "p").await.map(|_| ()),
-                2 => bridge.write_fragment(&id, 0, bytes).await,
-                _ => bridge.write_fragment_in_pool(&id, 0, bytes, "p").await,
+                _ => bridge.write_fragment(0, env, "p").await,
             };
             // The store in memory has no way 1.
             assert!(stored.is_ok() || way == 1, "way {way}: {stored:?}");
@@ -792,7 +770,7 @@ mod tests {
             .expect("decrement");
         let frag = ChunkId([0xB2; 32]);
         bridge
-            .write_fragment(&frag, 0, vec![7; 16])
+            .write_fragment(0, make_envelope(0xB2), "p")
             .await
             .expect("write fragment");
 
@@ -803,8 +781,8 @@ mod tests {
             Err(crate::ChunkError::RetentionHoldActive(_))
         ));
         assert_eq!(
-            bridge.read_fragment(&frag, 0).await.expect("kept"),
-            vec![7; 16]
+            bridge.read_fragment(&frag, 0, None).await.expect("kept"),
+            make_envelope(0xB2)
         );
 
         // Caught up but lagging again: still closed.

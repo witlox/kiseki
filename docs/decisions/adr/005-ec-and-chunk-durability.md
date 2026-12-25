@@ -57,18 +57,27 @@ did not (`specs/escalations/2026-12-25-a-grown-cluster-does-not-find-its-chunks.
   finish.
 - A chunk without a living row, whose write is on its way, goes by the computed
   place.
-- A write looks once where a chunk belongs. It sends the fragments there, asks there
-  whether they are held, and says that place in its row. A multipart upload looks
+- A write looks once where a chunk belongs. It sends the fragments or the whole
+  copies there and nowhere else, asks there whether they are held, and says that place in its row. A multipart upload looks
   when a part is sent and again when it is completed. If the place changed in
   between, the completion asks for the part once more.
-- A whole copy is sent to every node, and the answers of any `min_acks` of them
-  count, as before 2026-12-25. The row names three nodes. So with more than three
-  nodes a chunk can have its quorum on nodes that its row does not name, if those
-  that it names are away. Not solved, the next step: the nodes of the row get the
-  copies, and only they count.
+- Until 2026-12-25 a whole copy went to every node, and the answers of any
+  `min_acks` of them counted, though the row names three. On 4 and 5 nodes a chunk
+  could so have its quorum on nodes that its row does not name, where no scrub and
+  no drain looks for it. A node outside the row that writes a chunk has none of its
+  bytes now and reads it from the others, as with EC. New content whose row has two
+  nodes that are away cannot be written on 4 and 5 nodes until one is back. With two
+  of five away that is 3 rows of 10. It was acknowledged before, on copies that no
+  scrub looked for.
 - A whole copy has its own index on the wire and in the store (`0xFFFFFFFF`), and
   a node can have both that and fragment 0 of the same chunk. Until 2026-12-25
   both were number 0, and a node that had the one said it had the other.
+- A node can have fragments of two ciphertexts of a chunk, because the same content
+  that is stored again after a rotation of the system key has the same id and other
+  bytes. They are different *sets*, named by the ciphertext's authentication tag. A
+  fragment's record says what it was sealed with. A write never replaces a fragment
+  of another set, and a read, a repair, and the question whether a chunk is held go
+  by one set (`specs/escalations/2026-12-25-a-second-write-after-a-key-rotation-breaks-a-chunk.md`).
 - Any new profile must have its own number of slots, or the row must say more.
 - Old chunks are not moved to new nodes and not stored again in the new form.
 - Not solved: content whose living row names nodes that were taken away without a

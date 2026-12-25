@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
+@@ -127,7 +127,7 @@
+             held.push(self.ask(*node, chunk_id, index).await);
+         }
+         let best = most_complete(&held);
+-        best.map_or_else(|| vec![false; held.len()], |(_, has)| has)
++        best.map_or_else(|| vec![false; held.len()], |_| held.iter().map(|h| !h.is_empty()).collect())
+     }
+ 
+     /// Every node of the row has a whole copy. Probing slot

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::persistent_store::PersistentChunkStore;
-use kiseki_chunk::{AsyncChunkOps, WHOLE_COPY};
+use kiseki_chunk::{AsyncChunkOps, FragmentSet, WHOLE_COPY};
 use kiseki_chunk_cluster::ec::EcStrategy;
 use kiseki_chunk_cluster::peer::{FabricPeer, FabricPeerError};
 use kiseki_chunk_cluster::{ClusterCfg, ClusteredChunkStore};
@@ -74,14 +74,17 @@ impl FabricPeer for NodePeer {
             }
             return put.map_err(|e| FabricPeerError::Unavailable(e.to_string()));
         }
-        let bytes = envelope.ciphertext;
-        let put = self.local.write_fragment_in_pool(&id, index, bytes, &pool);
+        let put = self.local.write_fragment(index, envelope, &pool);
         put.await.unwrap();
         Ok(true)
     }
-    async fn get_fragment(&self, id: ChunkId, index: u32) -> Result<Envelope, FabricPeerError> {
+    async fn get_fragment(
+        &self,
+        _id: ChunkId,
+        _index: u32,
+        _set: Option<FragmentSet>,
+    ) -> Result<Envelope, FabricPeerError> {
         self.reach()?;
-        let _ = (id, index);
         Err(FabricPeerError::NotFound)
     }
     async fn delete_fragment(
@@ -93,18 +96,13 @@ impl FabricPeer for NodePeer {
         self.reach()?;
         Ok(matches!(self.local.decrement_refcount(&id).await, Ok(0)))
     }
-    async fn has_fragment(&self, id: ChunkId, index: u32) -> Result<bool, FabricPeerError> {
+    async fn fragment_sets(
+        &self,
+        id: ChunkId,
+        index: u32,
+    ) -> Result<Vec<FragmentSet>, FabricPeerError> {
         self.reach()?;
-        Ok(self.holds(&id, index).await)
-    }
-}
-
-impl NodePeer {
-    async fn holds(&self, id: &ChunkId, index: u32) -> bool {
-        if index == WHOLE_COPY {
-            return self.local.holds_chunk_bytes(id).await;
-        }
-        self.local.holds_fragment(id, index).await
+        Ok(self.local.fragment_sets(&id, index).await)
     }
 }
 
@@ -171,11 +169,19 @@ impl Nodes {
 
     /// Every node's device fills up with other data.
     pub async fn fill(&self) {
-        let other = ChunkId([0xEE; 32]);
+        let other = |size| Envelope {
+            chunk_id: ChunkId([0xEE; 32]),
+            ciphertext: vec![1; size],
+            auth_tag: [0; 16],
+            nonce: [0; 12],
+            system_epoch: kiseki_common::tenancy::KeyEpoch(1),
+            tenant_epoch: None,
+            tenant_wrapped_material: None,
+        };
         for local in &self.locals {
             let mut index = 0;
             for size in [1 << 20, 1 << 16, 1 << 12] {
-                let put = |i| local.write_fragment_in_pool(&other, i, vec![1; size], "default");
+                let put = |i| local.write_fragment(i, other(size), "default");
                 while put(index).await.is_ok() {
                     index += 1;
                 }
@@ -189,7 +195,7 @@ impl Nodes {
         for i in 0..self.locals.len() {
             let peer = self.peer(i);
             for index in (0..).take(self.locals.len()).chain([WHOLE_COPY]) {
-                if peer.holds(id, index).await {
+                if peer.local.holds_fragment(id, index).await {
                     n += 1;
                     break;
                 }

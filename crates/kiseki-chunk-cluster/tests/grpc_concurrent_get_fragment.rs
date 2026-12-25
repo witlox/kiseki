@@ -211,7 +211,7 @@ async fn concurrent_get_fragment_completes_within_deadline() {
             chunk_id[0] = peer_idx_u8;
             chunk_id[1] = frag_idx;
             handles.push(tokio::spawn(async move {
-                peer.get_fragment(ChunkId(chunk_id), 0).await
+                peer.get_fragment(ChunkId(chunk_id), 0, None).await
             }));
         }
     }

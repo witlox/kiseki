@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kiseki_chunk::dying::DyingChunks;
 use kiseki_chunk::persistent_store::PersistentChunkStore;
-use kiseki_chunk::{AsyncChunkOps, Held, ReclaimFence, SyncBridge};
+use kiseki_chunk::{AsyncChunkOps, Held, ReclaimFence, SyncBridge, WHOLE_COPY};
 use kiseki_chunk_cluster::ReclaimSweep;
 use kiseki_common::ids::{ChunkId, ChunkRef, NodeId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
@@ -80,7 +80,8 @@ impl Node {
         );
         rt.block_on(async {
             local.write_chunk(envelope(), "default").await.unwrap();
-            local.write_fragment(&CHUNK, 3, vec![1; 64]).await.unwrap();
+            let fragment = local.write_fragment(3, envelope(), "default");
+            fragment.await.unwrap();
             for n in [1, 2] {
                 while log.read_barrier(shard(n)).await.is_err() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -192,7 +193,7 @@ fn a_node_keeps_what_it_said_it_has() {
             tokio::time::sleep(GRACE).await;
             let said = match way {
                 0 => node.local.is_held(&CHUNK).await == Held::Yes,
-                1 => node.local.holds_chunk_bytes(&CHUNK).await,
+                1 => node.local.holds_fragment(&CHUNK, WHOLE_COPY).await,
                 2 => node.local.holds_fragment(&CHUNK, 3).await,
                 3 => {
                     let n = node.local.try_increment_if_exists(&CHUNK).await;

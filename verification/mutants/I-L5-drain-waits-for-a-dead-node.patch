@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
+@@ -248,7 +248,8 @@
+             }
+         });
+         let held = futures::future::join_all(asked).await;
+-        let held: Vec<_> = held.into_iter().map(Result::unwrap_or_default).collect();
++        let held: Result<Vec<_>, _> = held.into_iter().collect();
++        let held = held.map_err(|e| e.to_string())?;
+         let Some((set, has)) = most_complete(&held) else {
+             return Err("ec repair: no source has a fragment".into());
+         };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/peer/grpc.rs
++++ b/crates/kiseki-chunk-cluster/src/peer/grpc.rs
+@@ -297,7 +297,7 @@
+                     value: chunk_id.0.to_vec(),
+                 }),
+                 fragment_index,
+-                auth_tag: set.map_or_else(Vec::new, Vec::from),
++                auth_tag: set.filter(|_| false).map_or_else(Vec::new, Vec::from),
+             };
+             async move { client.get_fragment(req).await }
+         })

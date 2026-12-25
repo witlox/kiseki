@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use kiseki_chunk::FragmentSet;
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 use kiseki_proto::native_contract::wire_tcp_framed::{
@@ -394,10 +395,12 @@ impl FabricPeer for TcpFramedFabricPeer {
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
+        set: Option<FragmentSet>,
     ) -> Result<Envelope, FabricPeerError> {
         let meta = GetFragmentMeta {
             chunk_id,
             fragment_index,
+            set,
         };
         let meta_bytes = postcard::to_allocvec(&meta)
             .map_err(|e| FabricPeerError::Transport(format!("encode meta: {e}")))?;
@@ -434,11 +437,11 @@ impl FabricPeer for TcpFramedFabricPeer {
         Ok(resp.deleted)
     }
 
-    async fn has_fragment(
+    async fn fragment_sets(
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
-    ) -> Result<bool, FabricPeerError> {
+    ) -> Result<Vec<FragmentSet>, FabricPeerError> {
         let meta = HasFragmentMeta {
             chunk_id,
             fragment_index,
@@ -452,7 +455,7 @@ impl FabricPeer for TcpFramedFabricPeer {
         let resp: HasFragmentResponse = postcard::from_bytes(&resp_meta).map_err(|e| {
             FabricPeerError::Transport(format!("decode has_fragment response: {e}"))
         })?;
-        Ok(resp.present)
+        Ok(resp.sets)
     }
 }
 
@@ -512,7 +515,7 @@ mod tests {
         let started = std::time::Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            peer.has_fragment(kiseki_common::ids::ChunkId([7; 32]), 0),
+            peer.fragment_sets(kiseki_common::ids::ChunkId([7; 32]), 0),
         )
         .await
         .expect("the call itself must give up, not the test");
@@ -542,7 +545,7 @@ mod tests {
         ));
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            peer.has_fragment(kiseki_common::ids::ChunkId([7; 32]), 0),
+            peer.fragment_sets(kiseki_common::ids::ChunkId([7; 32]), 0),
         )
         .await
         .expect("the connect itself must give up, not the test");

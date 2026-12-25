@@ -1,10 +1,10 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -456,7 +456,6 @@
-             let extent = Extent::new(record.extent_offset, record.extent_length);
-             let (index, data_bytes) = (record.fragment_index, record.data_bytes);
+@@ -462,7 +462,6 @@
+             let id = ChunkId(record.chunk_id);
+             let (index, extent) = (record.fragment_index, extent_of(&record));
              if pool.has(&extent) {
 -                in_use.push(extent);
-                 frag_map.insert((id, index), FragmentEntry { extent, data_bytes });
+                 frag_map.entry((id, index)).or_default().push(record);
              } else {
-                 away.entry(id).or_default().fragments.push(index);
+                 let of_chunk = away.entry(id).or_default();

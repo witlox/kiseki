@@ -1,11 +1,11 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -1076,7 +1076,7 @@
-         };
-         let bytes = self.device.read(&extent);
-         let bytes = bytes.map_err(|e| ChunkError::Io(e.to_string()))?;
--        as_long_as_recorded(&bytes, data_bytes)?;
-+        as_long_as_recorded(&[], data_bytes.min(0))?;
-         Ok(bytes)
-     }
- 
+@@ -1226,7 +1226,7 @@
+             .ok_or(ChunkError::NotFound(*chunk_id))?;
+         let ciphertext = self.device.read(&extent_of(&fragment));
+         let ciphertext = ciphertext.map_err(|e| ChunkError::Io(e.to_string()))?;
+-        as_long_as_recorded(&ciphertext, fragment.data_bytes)?;
++        as_long_as_recorded(&[], fragment.data_bytes.min(0))?;
+         Ok(Envelope {
+             ciphertext,
+             auth_tag: fragment.auth_tag,

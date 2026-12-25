@@ -1,11 +1,11 @@
---- a/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
-+++ b/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
-@@ -340,7 +340,7 @@
-     index: u32,
- ) -> bool {
-     if index == WHOLE_COPY {
--        store.holds_chunk_bytes(chunk_id).await
-+        store.holds_chunk_bytes(chunk_id).await || store.holds_fragment(chunk_id, 0).await
-     } else {
-         store.holds_fragment(chunk_id, index).await
-     }
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1243,7 +1243,7 @@
+             let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+             // An empty file is a whole copy of nothing.
+             let copy = chunks.get(chunk_id);
+-            let copy = copy.filter(|e| e.record.refcount > 0 && !e.is_without_bytes());
++            let copy = copy.filter(|e| e.record.refcount > 0);
+             return copy.map(|e| e.record.auth_tag).into_iter().collect();
+         }
+         let fragments = self

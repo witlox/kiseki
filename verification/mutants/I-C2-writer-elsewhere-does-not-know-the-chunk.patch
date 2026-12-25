@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1089,7 +1089,7 @@
+ 
+         // 3. Quorum gate.
+         if write_durable(acks, min_acks, 0) {
+-            if let Some((sealed, len)) = elsewhere {
++            if let Some((sealed, len)) = elsewhere.filter(|(_, len)| *len == 0) {
+                 self.register_for_dedup(sealed, len, pool).await;
+             }
+             Ok(stored)

@@ -69,8 +69,7 @@ pub struct FabricMetrics {
     pub put_send_phase_duration: HistogramVec,
     /// Receiver-side `PutFragment` phase latency. Labels:
     /// `phase` ∈ {`decode`, `write_chunk`}. `decode` covers
-    /// `proto_envelope_to_rust` plus the chunk-envelope-registry
-    /// record (memory copies); `write_chunk` covers the local
+    /// making an envelope of the request (memory copies); `write_chunk` covers the local
     /// `AsyncChunkOps::write_chunk` / `write_fragment` call.
     pub put_recv_phase_duration: HistogramVec,
     /// Per-peer current health: `true` after a successful op, `false`

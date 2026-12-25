@@ -55,16 +55,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
-use kiseki_chunk::{AsyncChunkOps, ChunkError, Held, WHOLE_COPY};
+use kiseki_chunk::{AsyncChunkOps, ChunkError, FragmentSet, Held, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
-
-/// One fragment-fetch result on the EC read path:
-/// `(fragment_index, Some((ciphertext, crypto_template)))` on success,
-/// `(fragment_index, None)` on miss/timeout. `crypto_template` is `Some`
-/// only for peer responses (the local store returns bytes without the
-/// chunk-level crypto fields).
-type FragmentFetch = (u32, Option<(Vec<u8>, Option<Envelope>)>);
 
 pub mod auth;
 pub mod defaults;
@@ -79,6 +72,7 @@ pub mod scrub;
 pub mod scrub_adapters;
 pub mod scrub_scheduler;
 pub mod server;
+mod sets;
 pub mod slab_compactor;
 pub mod slab_store;
 
@@ -103,8 +97,7 @@ pub use scrub::{
 pub use scrub_adapters::{FabricAvailabilityOracle, FabricRepairer, LocalChunkDeleter};
 pub use scrub_scheduler::{ScrubReport, ScrubScheduler, ShardSource};
 pub use server::{
-    fabric_san_interceptor, set_fabric_deny_incoming, set_fabric_slow_ms, ChunkEnvelopeRegistry,
-    ClusterChunkServer,
+    fabric_san_interceptor, set_fabric_deny_incoming, set_fabric_slow_ms, ClusterChunkServer,
 };
 
 /// Default per-peer timeout for `PutFragment` (write-side fan-out).
@@ -207,8 +200,13 @@ impl ClusterCfg {
     }
 }
 
-/// Who should hold a fragment, and which: a peer, or this node (`None`).
-type HolderSlot<'a> = (Option<&'a Arc<dyn FabricPeer>>, u32);
+/// Who should have a fragment.
+enum Holder<'a> {
+    Here,
+    Peer(&'a Arc<dyn FabricPeer>),
+    /// This node has no way to ask it.
+    Unknown,
+}
 
 /// `AsyncChunkOps` implementation that fans writes out to peer nodes
 /// via [`FabricPeer`] and falls back to peer reads on local miss.
@@ -221,14 +219,6 @@ pub struct ClusteredChunkStore {
     peers: Vec<Arc<dyn FabricPeer>>,
     cfg: ClusterCfg,
     metrics: Option<Arc<FabricMetrics>>,
-    /// Shared registry for chunk-level envelope crypto. Hand the same
-    /// `ChunkEnvelopeRegistry` to the local-node `ClusterChunkServer`
-    /// so peer fetches of the leader's local fragment carry the right
-    /// `auth_tag` / `nonce` / epochs. Without this, the GCP 6-node EC
-    /// 4+2 reader sees "AEAD authentication failed" for chunks whose
-    /// first peer fetch lands on the leader. See
-    /// `crate::server::ChunkEnvelopeRegistry`.
-    envelope_registry: Option<crate::server::ChunkEnvelopeRegistry>,
     /// D28k: placements a drain has relocated. Consulted before the
     /// computed placement, so reads follow a fragment moved off a
     /// drained node.
@@ -273,7 +263,6 @@ impl ClusteredChunkStore {
             peers,
             cfg,
             metrics: None,
-            envelope_registry: None,
             placement_overrides: None,
         }
     }
@@ -389,7 +378,7 @@ impl ClusteredChunkStore {
         let mut peers: Vec<_> = self.peers.iter().collect();
         peers.sort_by_key(|p| !placement.iter().any(|node| is_node(p.name(), *node)));
         for peer in peers {
-            let copy = peer.get_fragment(*chunk_id, WHOLE_COPY);
+            let copy = peer.get_fragment(*chunk_id, WHOLE_COPY, None);
             match tokio::time::timeout(self.cfg.get_timeout, copy).await {
                 Ok(Ok(env)) => return Ok(env),
                 Ok(Err(FabricPeerError::NotFound)) => {}
@@ -445,6 +434,37 @@ impl ClusteredChunkStore {
         self.peers.iter().enumerate().map(id).take(total).collect()
     }
 
+    /// How to ask `node` for what it has.
+    fn holder(&self, node: u64) -> Holder<'_> {
+        if self.cfg.self_node_id != 0 && node == self.cfg.self_node_id {
+            return Holder::Here;
+        }
+        let peer = self.peers.iter().find(|p| is_node(p.name(), node));
+        peer.map_or(Holder::Unknown, Holder::Peer)
+    }
+
+    /// Who has the whole copies of a chunk that is placed there. Without a list
+    /// of the cluster's nodes (unit tests) it is this node and every peer.
+    fn whole_copy_holders(&self, placement: &[u64]) -> Vec<Holder<'_>> {
+        if self.cfg.cluster_nodes.is_empty() {
+            let peers = self.peers.iter().map(Holder::Peer);
+            return std::iter::once(Holder::Here).chain(peers).collect();
+        }
+        placement.iter().map(|node| self.holder(*node)).collect()
+    }
+
+    /// The next write of this content finds here that it is stored, though this
+    /// node has only a fragment of it, or nothing.
+    async fn register_for_dedup(&self, mut envelope: Envelope, len: usize, pool: &str) {
+        // `data_bytes` is recorded without a copy of the bytes.
+        envelope.ciphertext.resize(len, 0);
+        if let Err(e) = self.local.register_ec_chunk(&envelope, pool).await {
+            // The write itself is durable. The next one is sent again.
+            tracing::warn!(chunk_id = ?envelope.chunk_id, error = %e,
+                "chunk dedup registration failed (write succeeded, dedup will miss)");
+        }
+    }
+
     /// I-L5: whether enough nodes hold `chunk_id` now for a write that adds
     /// no copy of it to be acknowledged. That this node has it says nothing:
     /// a write that lost its quorum leaves what it wrote behind.
@@ -456,33 +476,38 @@ impl ClusteredChunkStore {
             min_acks,
             placement,
         } = stored;
-        let (nodes, min_fragments): (Vec<HolderSlot<'_>>, usize) =
+        let (nodes, min_fragments): (Vec<(Holder<'_>, u32)>, usize) =
             if let crate::ec::EcStrategy::Ec { .. } = strategy {
-                let slot = |(index, node): (u32, u64)| {
-                    let here = self.cfg.self_node_id != 0 && node == self.cfg.self_node_id;
-                    let peer = self.peers.iter().find(|p| is_node(p.name(), node));
-                    (here || peer.is_some()).then_some((peer.filter(|_| !here), index))
-                };
-                let slots = placement.len();
-                let nodes: Vec<_> = (0..).zip(placement).filter_map(slot).collect();
-                silent = slots - nodes.len();
-                (nodes, strategy.min_fragments_for_read())
+                let slots = placement.into_iter().zip(0..);
+                let slots = slots.map(|(node, index)| (self.holder(node), index));
+                (slots.collect(), strategy.min_fragments_for_read())
             } else {
-                let peers = self.peers.iter().map(|p| (Some(p), WHOLE_COPY));
-                let here = std::iter::once((None, WHOLE_COPY));
-                (here.chain(peers).collect(), 0)
+                let holders = self.whole_copy_holders(&placement).into_iter();
+                (holders.map(|holder| (holder, WHOLE_COPY)).collect(), 0)
             };
 
+        // Fragments of two sets do not make a chunk. Every whole copy does.
+        let mut sets: std::collections::HashMap<Option<FragmentSet>, usize> = [(None, 0)].into();
+        let mut answered = |has: Vec<FragmentSet>| {
+            for set in has {
+                let set = (min_fragments > 0).then_some(set);
+                *sets.entry(set).or_default() += 1;
+            }
+            sets.values().copied().max().unwrap_or(0)
+        };
         let mut held = 0;
         let mut asked: FuturesUnordered<_> = FuturesUnordered::new();
-        for (peer, index) in nodes {
-            let Some(peer) = peer else {
-                let local = self.local.as_ref();
-                held += usize::from(scrub_adapters::holds_fragment(local, &chunk_id, index).await);
-                continue;
-            };
-            let has = peer.has_fragment(chunk_id, index);
-            asked.push(tokio::time::timeout(self.cfg.get_timeout, has));
+        for (holder, index) in nodes {
+            match holder {
+                Holder::Unknown => silent += 1,
+                Holder::Here => {
+                    held = answered(self.local.fragment_sets(&chunk_id, index).await);
+                }
+                Holder::Peer(peer) => {
+                    let has = peer.fragment_sets(chunk_id, index);
+                    asked.push(tokio::time::timeout(self.cfg.get_timeout, has));
+                }
+            }
         }
         loop {
             if write_durable(held, min_acks, min_fragments) {
@@ -495,7 +520,7 @@ impl ClusteredChunkStore {
                 return Held::Unknown;
             }
             match asked.next().await {
-                Some(Ok(Ok(has))) => held += usize::from(has),
+                Some(Ok(Ok(has))) => held = answered(has),
                 Some(_) => silent += 1,
                 None => return Held::Unknown,
             }
@@ -506,19 +531,6 @@ impl ClusteredChunkStore {
     #[must_use]
     pub fn with_metrics(mut self, metrics: Arc<FabricMetrics>) -> Self {
         self.metrics = Some(metrics);
-        self
-    }
-
-    /// Attach the shared envelope registry. The same registry handle
-    /// must be passed to the local-node `ClusterChunkServer` (via
-    /// `with_envelope_registry`) so leader-local-write crypto fields
-    /// are visible to subsequent peer `GetFragment` requests.
-    #[must_use]
-    pub fn with_envelope_registry(
-        mut self,
-        registry: crate::server::ChunkEnvelopeRegistry,
-    ) -> Self {
-        self.envelope_registry = Some(registry);
         self
     }
 
@@ -581,35 +593,14 @@ impl ClusteredChunkStore {
             // side (surfaced as "insufficient fragments for
             // reconstruction" on the GCP perf cluster).
             if self.cfg.self_node_id != 0 && route.peer_id == self.cfg.self_node_id {
-                let chunk_id = envelope.chunk_id;
-                let local = Arc::clone(&self.local);
-                let bytes = route.bytes;
-                let fragment_index = route.fragment_index;
-                if local
-                    .write_fragment_in_pool(&chunk_id, fragment_index, bytes, pool)
-                    .await
-                    .is_ok()
-                {
+                let fragment = Envelope {
+                    ciphertext: route.bytes,
+                    ..without_bytes(&envelope)
+                };
+                let index = route.fragment_index;
+                let written = self.local.write_fragment(index, fragment, pool);
+                if written.await.is_ok() {
                     acks += 1;
-                    // GCP 2026-05-02 fix: leader's local-write
-                    // path must mirror the peer-side put_fragment
-                    // RPC's side-effect of recording chunk-level
-                    // crypto in the envelope registry. Without
-                    // this, peers fetching the leader's local
-                    // fragment via GetFragment receive an envelope
-                    // with zero auth_tag/nonce/epochs and AES-GCM
-                    // verify on the reassembled ciphertext fails
-                    // with "AEAD authentication failed".
-                    if let Some(reg) = &self.envelope_registry {
-                        reg.record(
-                            chunk_id,
-                            envelope.auth_tag,
-                            envelope.nonce,
-                            envelope.system_epoch,
-                            envelope.tenant_epoch,
-                            envelope.tenant_wrapped_material.clone(),
-                        );
-                    }
                 }
                 continue;
             }
@@ -632,13 +623,8 @@ impl ClusteredChunkStore {
             let tenant = self.cfg.tenant_id;
             let pool_id = pool.to_owned();
             let env = Envelope {
-                chunk_id,
                 ciphertext: route.bytes,
-                auth_tag: envelope.auth_tag,
-                nonce: envelope.nonce,
-                system_epoch: envelope.system_epoch,
-                tenant_epoch: envelope.tenant_epoch,
-                tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
+                ..without_bytes(&envelope)
             };
             let put_timeout = self.cfg.put_timeout;
             let fragment_index = route.fragment_index;
@@ -717,7 +703,6 @@ impl ClusteredChunkStore {
     /// function falls back to the trim-trailing-zeros heuristic
     /// (correct for AES-GCM ciphertext, wrong for sparse plaintext);
     /// callers wire `Some` in production.
-    #[allow(clippy::too_many_lines)]
     // Hot path (per EC chunk READ — the GET fast path); no per-op
     // `#[instrument]`/`debug!`. Errors still surface via `warn!`.
     pub async fn read_chunk_ec(
@@ -727,116 +712,52 @@ impl ClusteredChunkStore {
         strategy: crate::ec::EcStrategy,
         original_len: Option<u64>,
     ) -> Result<Envelope, ChunkError> {
-        let by_id: std::collections::HashMap<&str, &Arc<dyn FabricPeer>> =
-            self.peers.iter().map(|p| (p.name(), p)).collect();
-
-        let mut responses: Vec<crate::ec::FragmentResponse> = Vec::new();
-        // Chunk-level crypto fields (auth_tag, nonce, epochs, tenant-
-        // wrapped material). Only peer GetFragment responses carry them
-        // (the local store returns bytes only); the assembled envelope
-        // below would otherwise have zeroed crypto and AES-GCM verify
-        // would fail "AEAD authentication failed". Captured from the first
-        // peer response WITHOUT cloning its (~ chunk/data_count) ciphertext
-        // — pre-fix did `env.clone()` (a ~16 MiB copy per read just for a
-        // few crypto bytes); now we keep only the crypto fields.
-        let mut crypto: Option<Envelope> = None;
-        let cid = *chunk_id;
-        // Fetch every fragment CONCURRENTLY. The old loop awaited one
-        // GetFragment at a time — up to 6 sequential network RTTs for
-        // EC-4+2, the single-stream bulk-read bottleneck. Launching them
-        // together makes read latency ≈ the slowest fragment, not the sum.
-        // We still collect all responses (decode robustness; unchanged).
-        let mut futs: FuturesUnordered<tokio::task::JoinHandle<FragmentFetch>> =
-            FuturesUnordered::new();
-        for (i, peer_id) in placement.iter().enumerate() {
-            let fragment_index = u32::try_from(i).unwrap_or(u32::MAX);
-            // Local-fragment path: a placement slot on this node reads from
-            // the local store (Phase-16e: don't skip self).
-            if self.cfg.self_node_id != 0 && *peer_id == self.cfg.self_node_id {
-                let local = Arc::clone(&self.local);
-                futs.push(tokio::spawn(async move {
-                    let bytes = local.read_fragment(&cid, fragment_index).await.ok();
-                    (fragment_index, bytes.map(|b| (b, None)))
-                }));
-                continue;
-            }
-            let label = format!("node-{peer_id}");
-            let alt_label = format!("p{peer_id}");
-            let Some(peer) = by_id
-                .get(label.as_str())
-                .or_else(|| by_id.get(alt_label.as_str()))
-            else {
-                continue;
-            };
-            let peer = Arc::clone(peer);
-            let timeout = self.cfg.get_timeout;
-            futs.push(tokio::spawn(async move {
-                let env = tokio::time::timeout(timeout, peer.get_fragment(cid, fragment_index))
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                let slot = env.map(|e| {
-                    // Move the ciphertext into the response; keep only the
-                    // crypto fields for the assembled envelope (no clone).
-                    let Envelope {
-                        ciphertext,
-                        auth_tag,
-                        nonce,
-                        system_epoch,
-                        tenant_epoch,
-                        tenant_wrapped_material,
-                        ..
-                    } = e;
-                    let crypto = Envelope {
-                        chunk_id: cid,
-                        ciphertext: Vec::new(),
-                        auth_tag,
-                        nonce,
-                        system_epoch,
-                        tenant_epoch,
-                        tenant_wrapped_material,
-                    };
-                    (ciphertext, Some(crypto))
-                });
-                (fragment_index, slot)
-            }));
+        let slots: Vec<(u32, u64)> = (0..).zip(placement.iter().copied()).collect();
+        let need = strategy.min_fragments_for_read();
+        let mut fragments = self.fetch(chunk_id, &slots, None).await;
+        let mut got = 0;
+        // Each node gave the fragment with its newest key. The newest set of
+        // which there are enough is the chunk.
+        let of = |set: FragmentSet| fragments.iter().filter(move |(_, f)| f.auth_tag == set);
+        let whole = fragments
+            .iter()
+            .map(|(_, f)| (f.system_epoch.0, f.auth_tag))
+            .filter(|(_, set)| of(*set).count() >= need)
+            .max();
+        if let Some((_, set)) = whole {
+            fragments.retain(|(_, f)| f.auth_tag == set);
+        } else {
+            // A write under a newer key did not reach all of them, or what it
+            // wrote is broken (I-L5). A node that has a broken fragment, or
+            // that did not answer in time, can still give an older one.
+            got = fragments.len();
+            fragments = self.fetch_older(chunk_id, &slots, need).await;
         }
-        let data_count = match strategy {
-            crate::ec::EcStrategy::Ec { data, .. } => usize::from(data),
-            crate::ec::EcStrategy::Replication { .. } => 1,
-        };
-        while let Some(joined) = futs.next().await {
-            // JoinError (panicked fetch task) → skip that fragment.
-            let Ok((fragment_index, Some((bytes, crypto_opt)))) = joined else {
-                continue;
-            };
-            if crypto.is_none() {
-                if let Some(c) = crypto_opt {
-                    crypto = Some(c);
-                }
-            }
-            responses.push(crate::ec::FragmentResponse {
-                fragment_index,
-                bytes,
-            });
-        }
-        if responses.len() < strategy.min_fragments_for_read() {
+        if fragments.len() < need {
             tracing::warn!(
-                got = responses.len(),
-                required = strategy.min_fragments_for_read(),
+                got,
+                required = need,
                 "read_chunk_ec: insufficient fragments — ChunkLost",
             );
             return Err(ChunkError::ChunkLost);
         }
+        let sealed = without_bytes(&fragments[0].1);
+        let responses: Vec<crate::ec::FragmentResponse> = fragments
+            .into_iter()
+            .map(|(fragment_index, f)| crate::ec::FragmentResponse {
+                fragment_index,
+                bytes: f.ciphertext,
+            })
+            .collect();
         // Phase 16d step 3: prefer the cluster_chunk_state-stored
         // original_len when the caller supplies it. Heuristic
         // fallback is preserved for tests / 16c-style callers that
         // don't yet read the metadata.
         let shard_size = responses[0].bytes.len();
-        let decode_len = original_len.map_or(shard_size * data_count, |n| {
+        let decode_len = original_len.map_or(shard_size * need, |n| {
             usize::try_from(n).unwrap_or(usize::MAX)
         });
-        let plaintext = crate::ec::decode_from_responses(strategy, &responses, decode_len)
+        let mut bytes = crate::ec::decode_from_responses(strategy, &responses, decode_len)
             .map_err(|e| {
                 let got: Vec<(u32, usize)> = responses
                     .iter()
@@ -846,71 +767,93 @@ impl ClusteredChunkStore {
                     "read_chunk_ec: decode failed");
                 ChunkError::Io(e.to_string())
             })?;
-        let bytes = if original_len.is_some() {
-            // Authoritative length from cluster_chunk_state — no
-            // trimming needed; decode_from_responses already trims
-            // to original_len.
-            plaintext
-        } else {
+        if original_len.is_none() {
             // Fallback: strip trailing zeros (the encoder padded
             // each data shard to uniform size). Correct for
             // AES-GCM ciphertext; not safe for sparse plaintext.
-            let trimmed_len = plaintext.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
-            let mut bytes = plaintext;
+            let trimmed_len = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
             bytes.truncate(trimmed_len);
-            bytes
-        };
-        // Issue #92: when every fragment came from the local store
-        // (placement happened to put everything on self_node_id, or all
-        // remote peers timed out but local satisfied min_fragments),
-        // `crypto` is still `None` because the local-fragment path
-        // only fetches bytes, not envelope metadata. Pre-fix the code
-        // fell back to zeroed crypto here, which caused AEAD verify
-        // to fail on the caller with "AEAD authentication failed" —
-        // misleading the operator into thinking ciphertext was
-        // tampered when really the side-table-vs-fragment-bytes
-        // coverage was incomplete.
-        //
-        // Recovery: consult the local envelope registry as the
-        // last-resort source of crypto. The leader populates the
-        // registry on every chunk it issues a PutFragment fan-out
-        // for (`ClusteredChunkStore` write path), so for any chunk
-        // the leader wrote there's an authoritative entry here.
-        // If neither remote peers NOR the local registry have
-        // metadata, surface a clean error instead of zeroing —
-        // the previous behavior buried the real failure under an
-        // AEAD-tampering symptom.
-        let crypto = crypto.or_else(|| {
-            self.envelope_registry.as_ref().and_then(|reg| {
-                reg.lookup(chunk_id).map(|m| Envelope {
-                    chunk_id: *chunk_id,
-                    ciphertext: Vec::new(),
-                    auth_tag: m.auth_tag(),
-                    nonce: m.nonce(),
-                    system_epoch: m.system_epoch(),
-                    tenant_epoch: m.tenant_epoch(),
-                    tenant_wrapped_material: m.tenant_wrapped_material(),
-                })
-            })
-        });
-        let Some(crypto) = crypto else {
-            tracing::warn!(
-                ?chunk_id,
-                "read_chunk_ec: no peer or local registry has envelope metadata — \
-                 chunk likely written by a different leader generation \
-                 (registry is in-memory and not persisted across restart)",
-            );
-            return Err(ChunkError::NotFound(*chunk_id));
-        };
+        }
         Ok(Envelope {
-            chunk_id: *chunk_id,
             ciphertext: bytes,
-            auth_tag: crypto.auth_tag,
-            nonce: crypto.nonce,
-            system_epoch: crypto.system_epoch,
-            tenant_epoch: crypto.tenant_epoch,
-            tenant_wrapped_material: crypto.tenant_wrapped_material,
+            ..sealed
         })
+    }
+
+    /// The fragments of the most complete set, whatever its key. Nodes say what
+    /// they have a record of. If too much of a set cannot be read, the next one
+    /// is taken.
+    async fn fetch_older(
+        &self,
+        chunk_id: &ChunkId,
+        slots: &[(u32, u64)],
+        need: usize,
+    ) -> Vec<(u32, Envelope)> {
+        let ask = slots.iter().map(|&(index, node)| async move {
+            match self.holder(node) {
+                Holder::Unknown => Vec::new(),
+                Holder::Here => self.local.fragment_sets(chunk_id, index).await,
+                Holder::Peer(peer) => {
+                    let sets = peer.fragment_sets(*chunk_id, index);
+                    let sets = tokio::time::timeout(self.cfg.get_timeout, sets).await;
+                    sets.ok().and_then(Result::ok).unwrap_or_default()
+                }
+            }
+        });
+        let mut held = futures::future::join_all(ask).await;
+        while let Some((set, has)) = sets::most_complete(&held) {
+            let slots = slots.iter().zip(has).filter(|(_, has)| *has);
+            let slots: Vec<_> = slots.map(|(slot, _)| *slot).collect();
+            if slots.len() < need {
+                break;
+            }
+            let fragments = self.fetch(chunk_id, &slots, Some(set)).await;
+            if fragments.len() >= need {
+                return fragments;
+            }
+            for sets in &mut held {
+                sets.retain(|s| *s != set);
+            }
+        }
+        Vec::new()
+    }
+
+    /// The fragments that these nodes have, of `set` or with the newest key.
+    /// All are fetched at the same time: one after the other would be the
+    /// bottleneck of a bulk read.
+    async fn fetch(
+        &self,
+        chunk_id: &ChunkId,
+        slots: &[(u32, u64)],
+        set: Option<FragmentSet>,
+    ) -> Vec<(u32, Envelope)> {
+        let (id, timeout) = (*chunk_id, self.cfg.get_timeout);
+        let mut futs: FuturesUnordered<tokio::task::JoinHandle<_>> = FuturesUnordered::new();
+        for &(index, node) in slots {
+            match self.holder(node) {
+                Holder::Unknown => {}
+                Holder::Here => {
+                    let local = Arc::clone(&self.local);
+                    futs.push(tokio::spawn(async move {
+                        let read = local.read_fragment(&id, index, set).await;
+                        read.ok().map(|f| (index, f))
+                    }));
+                }
+                Holder::Peer(peer) => {
+                    let peer = Arc::clone(peer);
+                    futs.push(tokio::spawn(async move {
+                        let read = peer.get_fragment(id, index, set);
+                        let read = tokio::time::timeout(timeout, read).await;
+                        read.ok().and_then(Result::ok).map(|f| (index, f))
+                    }));
+                }
+            }
+        }
+        let mut fragments = Vec::with_capacity(slots.len());
+        while let Some(read) = futs.next().await {
+            fragments.extend(read.ok().flatten());
+        }
+        fragments
     }
 
     /// Phase 16c step 1: fan `DeleteFragment` out to every configured
@@ -958,6 +901,19 @@ impl ClusteredChunkStore {
             }
         }
         Ok(report)
+    }
+}
+
+/// What a chunk was sealed with, without its ciphertext.
+fn without_bytes(envelope: &Envelope) -> Envelope {
+    Envelope {
+        ciphertext: Vec::new(),
+        auth_tag: envelope.auth_tag,
+        nonce: envelope.nonce,
+        system_epoch: envelope.system_epoch,
+        tenant_epoch: envelope.tenant_epoch,
+        tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
+        chunk_id: envelope.chunk_id,
     }
 }
 
@@ -1026,19 +982,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
             // fields a future replication-mode `read_chunk` from the
             // same local chunks map would carry, plus the pre-EC
             // ciphertext length for any trim-on-decode that uses it.
-            let dedup_envelope_metadata = Envelope {
-                chunk_id: envelope.chunk_id,
-                // ciphertext used solely as the source of `data_bytes`
-                // in `register_ec_chunk`'s record; we keep it sized
-                // to the real value via the length below — see the
-                // small `Vec` reserve + `set_len`-free init pattern.
-                ciphertext: Vec::new(),
-                auth_tag: envelope.auth_tag,
-                nonce: envelope.nonce,
-                system_epoch: envelope.system_epoch,
-                tenant_epoch: envelope.tenant_epoch,
-                tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
-            };
+            let sealed = without_bytes(&envelope);
             let ciphertext_len = envelope.ciphertext.len();
             self.write_chunk_ec(envelope, &placement, strategy, pool)
                 .await?;
@@ -1053,27 +997,14 @@ impl AsyncChunkOps for ClusteredChunkStore {
             // fabric bandwidth proportional to the workload's
             // duplication rate. Replication mode never had this gap
             // because `write_chunk` inserts into `chunks` directly.
-            //
-            // We reuse the existing `register_ec_chunk` shape and
-            // grow `ciphertext` to the original length (without
-            // touching the bytes) so the inner registration records
-            // `data_bytes` correctly without a 64 KiB+ clone.
-            let mut dedup_envelope = dedup_envelope_metadata;
-            dedup_envelope.ciphertext.resize(ciphertext_len, 0);
-            if let Err(e) = self.local.register_ec_chunk(&dedup_envelope, pool).await {
-                // Don't fail the write on a dedup-registration error
-                // — the fragments are durably placed and the
-                // composition's chunk reference is correct. The
-                // dedup-pre-flight will simply miss on future PUTs
-                // and we'll re-fan, which is the pre-fix behavior.
-                tracing::warn!(
-                    chunk_id = ?dedup_envelope.chunk_id,
-                    error = %e,
-                    "EC chunk dedup registration failed (write succeeded, dedup will miss)",
-                );
-            }
+            self.register_for_dedup(sealed, ciphertext_len, pool).await;
             return Ok(stored);
         }
+
+        // The nodes of the row get the copies, and only they count: whoever
+        // repairs, drains or frees the chunk goes by the row.
+        let holders = self.whole_copy_holders(&placement);
+        let here = holders.iter().any(|h| matches!(h, Holder::Here));
 
         // 1. Local write — counts as one ack.
         // ADR-047 hot-path timer (chunk.save_meta) — local
@@ -1082,10 +1013,12 @@ impl AsyncChunkOps for ClusteredChunkStore {
         // `chunk_persistent_write_phase_duration` histogram inside
         // PersistentChunkStore breaks the inner phases out further;
         // this timer pins the call boundary at the cluster wrapper.
-        let stored = kiseki_tracing::hot_span!("chunk.save_meta", {
-            self.local.write_chunk(envelope.clone(), pool).await
-        })?;
-        let mut acks: usize = 1;
+        let stored = !here
+            || kiseki_tracing::hot_span!("chunk.save_meta", {
+                self.local.write_chunk(envelope.clone(), pool).await
+            })?;
+        let mut acks = usize::from(here);
+        let elsewhere = (!here).then(|| (without_bytes(&envelope), envelope.ciphertext.len()));
 
         // The brief's `chunk.derive_or_dedup` and `chunk.encrypt`
         // labels live UPSTREAM of this function — the gateway runs
@@ -1093,22 +1026,25 @@ impl AsyncChunkOps for ClusteredChunkStore {
         // are timed at the gateway call sites (`gw.derive_chunk_id`,
         // `gw.encode_payload`); no chunk-cluster site exists today.
 
-        // 2. Fan out to peers in parallel. Replication-N: each peer
-        //    holds the whole envelope.
+        // 2. Fan out to the other holders in parallel, each gets the whole
+        //    envelope.
         // ADR-047 hot-path timer (chunk.fan_put_fragment) — covers
         // construction + the parallel-fan await loop. Stops on
         // first-min-acks-met early exit (the drop(futs)+return path
         // below), so the histogram measures the actual await-to-
         // quorum cost rather than the worst-case total fan time.
         kiseki_tracing::hot_timer_guard!(_ht_fan = "chunk.fan_put_fragment");
-        if !self.peers.is_empty() {
+        {
             let chunk_id = envelope.chunk_id;
             let tenant_id = self.cfg.tenant_id;
             let put_timeout = self.cfg.put_timeout;
             let pool_id = pool.to_owned();
 
             let mut futs: FuturesUnordered<tokio::task::JoinHandle<_>> = FuturesUnordered::new();
-            for peer in &self.peers {
+            for holder in &holders {
+                let Holder::Peer(peer) = holder else {
+                    continue;
+                };
                 let peer = Arc::clone(peer);
                 let env = envelope.clone();
                 let pool_id = pool_id.clone();
@@ -1145,8 +1081,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
                 if matches!(joined, Ok(Ok(Ok(_)))) {
                     acks += 1;
                     if write_durable(acks, min_acks, 0) {
-                        drop(futs);
-                        return Ok(stored);
+                        break;
                     }
                 }
             }
@@ -1154,6 +1089,9 @@ impl AsyncChunkOps for ClusteredChunkStore {
 
         // 3. Quorum gate.
         if write_durable(acks, min_acks, 0) {
+            if let Some((sealed, len)) = elsewhere {
+                self.register_for_dedup(sealed, len, pool).await;
+            }
             Ok(stored)
         } else {
             if let Some(m) = self.metrics.as_ref() {
@@ -1322,8 +1260,7 @@ mod tests {
         /// `store` instead.
         // Stores the FULL per-fragment envelope (shard bytes +
         // chunk-level crypto) so `get_fragment` returns the same
-        // auth_tag/nonce the real `ClusterChunkServer` does via its
-        // `chunk_envelope_meta` registry. Storing only `Vec<u8>` (the
+        // auth_tag/nonce the real `ClusterChunkServer` does. Storing only `Vec<u8>` (the
         // pre-#102 shape) returned zeroed crypto and masked the
         // cross-node read decrypt path entirely.
         fragments: StdMutex<std::collections::HashMap<(ChunkId, u32), Envelope>>,
@@ -1408,6 +1345,7 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
+            _set: Option<FragmentSet>,
         ) -> Result<Envelope, FabricPeerError> {
             let delay = *self.get_delay.lock().unwrap();
             if !delay.is_zero() {
@@ -1426,8 +1364,7 @@ mod tests {
             } else {
                 // Return the stored per-fragment envelope verbatim —
                 // including the chunk-level auth_tag/nonce the writer
-                // supplied — mirroring the real server's
-                // `envelope_from_bytes` registry lookup.
+                // supplied — as the real server does.
                 self.fragments
                     .lock()
                     .unwrap()
@@ -1445,19 +1382,19 @@ mod tests {
             self.delete_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.store.lock().unwrap().remove(&chunk_id).is_some())
         }
-        async fn has_fragment(
+        async fn fragment_sets(
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
-        ) -> Result<bool, FabricPeerError> {
-            let whole = self.store.lock().unwrap().contains_key(&chunk_id);
+        ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+            let store = self.store.lock().unwrap();
             let fragments = self.fragments.lock().unwrap();
-            let fragment = fragments.contains_key(&(chunk_id, fragment_index));
-            Ok(if fragment_index == WHOLE_COPY {
-                whole
+            let there = if fragment_index == WHOLE_COPY {
+                store.get(&chunk_id)
             } else {
-                fragment
-            })
+                fragments.get(&(chunk_id, fragment_index))
+            };
+            Ok(there.map(|f| f.auth_tag).into_iter().collect())
         }
     }
 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1199,7 +1199,7 @@
+                 .lock()
+                 .lock_or_die("persistent_store.fragments");
+             let sets = fragments.entry((chunk_id, index)).or_default();
+-            let old = sets.iter().position(|f| f.auth_tag == set);
++            let old = (!sets.is_empty()).then_some(0);
+             let old = old.map(|at| sets.swap_remove(at));
+             sets.push(record);
+             old

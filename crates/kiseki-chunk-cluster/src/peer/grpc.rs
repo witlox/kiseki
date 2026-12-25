@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use kiseki_chunk::FragmentSet;
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 use kiseki_proto::v1 as pb;
@@ -286,6 +287,7 @@ impl FabricPeer for GrpcFabricPeer {
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
+        set: Option<FragmentSet>,
     ) -> Result<Envelope, FabricPeerError> {
         let started = Instant::now();
         let result = with_retry(|| {
@@ -295,6 +297,7 @@ impl FabricPeer for GrpcFabricPeer {
                     value: chunk_id.0.to_vec(),
                 }),
                 fragment_index,
+                auth_tag: set.map_or_else(Vec::new, Vec::from),
             };
             async move { client.get_fragment(req).await }
         })
@@ -366,11 +369,11 @@ impl FabricPeer for GrpcFabricPeer {
         }
     }
 
-    async fn has_fragment(
+    async fn fragment_sets(
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
-    ) -> Result<bool, FabricPeerError> {
+    ) -> Result<Vec<FragmentSet>, FabricPeerError> {
         let started = Instant::now();
         let result = with_retry(|| {
             let mut client = self.client.clone();
@@ -383,12 +386,18 @@ impl FabricPeer for GrpcFabricPeer {
             async move { client.has_fragment(req).await }
         })
         .await
-        .map_err(|s| status_to_fabric_err(&s));
+        .map_err(|s| status_to_fabric_err(&s))
+        .and_then(|resp| {
+            let tags = resp.into_inner().auth_tags.into_iter();
+            tags.map(FragmentSet::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| FabricPeerError::Transport("auth_tag is not 16 bytes".into()))
+        });
 
         match result {
-            Ok(resp) => {
+            Ok(sets) => {
                 self.record(op_label::HAS, started, outcome::OK);
-                Ok(resp.into_inner().present)
+                Ok(sets)
             }
             Err(e) => {
                 self.record(op_label::HAS, started, Self::outcome_for(&e));

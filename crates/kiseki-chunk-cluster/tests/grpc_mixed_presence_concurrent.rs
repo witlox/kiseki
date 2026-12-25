@@ -180,7 +180,7 @@ async fn mixed_presence_concurrent_does_not_false_not_found() {
     for idx in 0..PRESENT_CHUNKS {
         let idx_u8 = u8::try_from(idx).expect("idx");
         let env = peer
-            .get_fragment(make_chunk_id(b'P', idx_u8), 0)
+            .get_fragment(make_chunk_id(b'P', idx_u8), 0, None)
             .await
             .expect("sanity");
         assert_eq!(env.ciphertext.first().copied(), Some(idx_u8));
@@ -200,7 +200,7 @@ async fn mixed_presence_concurrent_does_not_false_not_found() {
             make_chunk_id(b'A', idx)
         };
         handles.push(tokio::spawn(async move {
-            let res = peer.get_fragment(chunk_id, 0).await;
+            let res = peer.get_fragment(chunk_id, 0, None).await;
             (slot, is_present, idx, res)
         }));
     }

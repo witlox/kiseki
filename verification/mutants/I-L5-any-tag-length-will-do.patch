@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/server.rs
++++ b/crates/kiseki-chunk-cluster/src/server.rs
+@@ -356,7 +356,7 @@
+         let req = request.into_inner();
+         let chunk_id = proto_chunk_id_to_rust(req.chunk_id.as_ref())?;
+         let set = match req.auth_tag {
+-            none if none.is_empty() => None,
++            none if none.len() < 16 => None,
+             tag => Some(
+                 FragmentSet::try_from(tag)
+                     .map_err(|_| Status::invalid_argument("auth_tag must be 16 bytes"))?,

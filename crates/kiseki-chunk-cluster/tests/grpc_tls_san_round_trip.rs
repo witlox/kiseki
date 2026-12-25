@@ -231,7 +231,7 @@ async fn fabric_san_client_round_trips_through_mtls() {
     assert!(stored, "fragment newly stored over mTLS");
 
     let got = peer
-        .get_fragment(chunk_id, 0)
+        .get_fragment(chunk_id, 0, None)
         .await
         .expect("get through mTLS");
     assert_eq!(got.ciphertext, env.ciphertext);

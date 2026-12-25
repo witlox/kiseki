@@ -48,4 +48,4 @@ pub use persistent_store::{ChunkFlusher, PersistentChunkStore};
 pub use pool::{select_pool_for_write, AffinityPool, DeviceClass, DurabilityStrategy};
 pub use reclaim_fence::ReclaimFence;
 pub use small_object_store::{SmallObjectFlusher, SmallObjectStore};
-pub use store::{ChunkOps, ChunkStore, StorageStats, WHOLE_COPY};
+pub use store::{ChunkOps, ChunkStore, FragmentSet, StorageStats, WHOLE_COPY};

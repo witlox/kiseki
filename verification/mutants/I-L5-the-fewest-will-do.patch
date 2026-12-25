@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/sets.rs
++++ b/crates/kiseki-chunk-cluster/src/sets.rs
+@@ -14,7 +14,7 @@
+ pub(crate) fn most_complete(held: &[Vec<FragmentSet>]) -> Option<(FragmentSet, Vec<bool>)> {
+     let has = |set| held.iter().map(move |sets| sets.contains(set));
+     let best = held.iter().flatten();
+-    let best = best.max_by_key(|set| (has(set).filter(|has| *has).count(), **set))?;
++    let best = best.min_by_key(|set| (has(set).filter(|has| *has).count(), **set))?;
+     Some((*best, has(best).collect()))
+ }
+ 

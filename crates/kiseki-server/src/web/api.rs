@@ -824,8 +824,8 @@ async fn admin_test_chunk(
             let frags = store.list_fragments(&chunk_id).await;
             // Fragment 0, or else the whole copy. `has_chunk_local` alone is
             // also true for the EC writer's dataless dedup record (D28k).
-            let f0 = match store.read_fragment(&chunk_id, 0).await {
-                Ok(b) => Some(b.len()),
+            let f0 = match store.read_fragment(&chunk_id, 0, None).await {
+                Ok(f) => Some(f.ciphertext.len()),
                 Err(_) => store
                     .read_chunk(&chunk_id, None)
                     .await

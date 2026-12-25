@@ -50,6 +50,7 @@ use super::encoding::{
     fragment_key, ChunkRecord, FragmentRecord,
 };
 use crate::error::ChunkError;
+use crate::store::FragmentSet;
 
 const KS_CHUNKS: &str = "chunks";
 const KS_FRAGMENTS: &str = "fragments";
@@ -269,39 +270,39 @@ impl FjallMetaStore {
     /// [`ChunkError::Io`] (via [`encode_fragment`]) on encoder fault.
     pub fn put_fragment(&self, record: &FragmentRecord) -> Result<(), ChunkError> {
         let bytes = encode_fragment(record)?;
-        let key = fragment_key(&ChunkId(record.chunk_id), record.fragment_index);
+        let id = ChunkId(record.chunk_id);
+        let key = fragment_key(&id, record.fragment_index, record.auth_tag);
         let mut batch = self.batch_for_write();
         batch.insert(&self.fragments_ks, key.to_vec(), bytes);
         self.commit(batch)
     }
 
-    /// Remove a single `(chunk_id, fragment_index)` row. Used by the
-    /// scrub when an orphan fragment is reaped.
+    /// Remove these fragments of a chunk, all or none.
     ///
     /// # Errors
     /// [`ChunkError::Fjall`] if the batch commit fails.
-    pub fn remove_fragment(&self, id: &ChunkId, fragment_index: u32) -> Result<(), ChunkError> {
-        let key = fragment_key(id, fragment_index);
+    pub fn remove_fragments(
+        &self,
+        id: &ChunkId,
+        fragments: &[(u32, FragmentSet)],
+    ) -> Result<(), ChunkError> {
         let mut batch = self.batch_for_write();
-        batch.remove(&self.fragments_ks, key.to_vec());
+        for &(index, set) in fragments {
+            batch.remove(&self.fragments_ks, fragment_key(id, index, set).to_vec());
+        }
         self.commit(batch)
     }
 
-    /// Atomically remove the chunk record AND every fragment under
-    /// the same `chunk_id`. Used by `delete_chunk_force` so the
-    /// (chunk, fragment) pair stays consistent across crash even if
-    /// the test-only forced-delete is interrupted between two
-    /// keyspaces. Caller passes the list of fragment indices it
-    /// already enumerated from the in-memory cache.
+    /// Remove the chunk record and these fragments of the chunk, all or none.
     pub fn remove_chunk_and_fragments(
         &self,
         id: &ChunkId,
-        fragment_indices: &[u32],
+        fragments: &[(u32, FragmentSet)],
     ) -> Result<(), ChunkError> {
         let mut batch = self.batch_for_write();
         batch.remove(&self.chunks_ks, chunk_key(id).to_vec());
-        for &idx in fragment_indices {
-            batch.remove(&self.fragments_ks, fragment_key(id, idx).to_vec());
+        for &(index, set) in fragments {
+            batch.remove(&self.fragments_ks, fragment_key(id, index, set).to_vec());
         }
         self.commit(batch)
     }
@@ -410,12 +411,17 @@ mod tests {
             extent_offset: 0,
             extent_length: 4096,
             data_bytes: 4000,
+            nonce: [1; 12],
+            auth_tag: [2; 16],
+            system_epoch: 1,
+            tenant_epoch: None,
+            tenant_wrapped_material: None,
         };
         let changes: [&dyn Fn() -> Result<(), ChunkError>; 5] = [
             &|| store.put_chunk(&sample(7)),
             &|| store.put_fragment(&fragment),
-            &|| store.remove_fragment(&id, 0),
-            &|| store.remove_chunk_and_fragments(&id, &[0]),
+            &|| store.remove_fragments(&id, &[(0, [2; 16])]),
+            &|| store.remove_chunk_and_fragments(&id, &[(0, [2; 16])]),
             &|| store.remove_chunk(&id),
         ];
         for (i, change) in changes.iter().enumerate() {
@@ -489,6 +495,11 @@ mod tests {
             extent_offset: 1024,
             extent_length: 256,
             data_bytes: 200,
+            nonce: [1; 12],
+            auth_tag: [2; 16],
+            system_epoch: 7,
+            tenant_epoch: Some(3),
+            tenant_wrapped_material: Some(vec![4; 8]),
         };
         store.put_fragment(&f).unwrap();
         let back = store.iter_fragments().unwrap();
@@ -512,11 +523,16 @@ mod tests {
                     extent_offset: u64::from(idx) * 1024,
                     extent_length: 1024,
                     data_bytes: 1000,
+                    nonce: [0; 12],
+                    auth_tag: [0; 16],
+                    system_epoch: 1,
+                    tenant_epoch: None,
+                    tenant_wrapped_material: None,
                 })
                 .unwrap();
         }
         store
-            .remove_chunk_and_fragments(&id, &[0, 1, 2, 3])
+            .remove_chunk_and_fragments(&id, &[0, 1, 2, 3].map(|i| (i, [0; 16])))
             .unwrap();
         assert_eq!(
             store.iter_chunks().unwrap(),

@@ -14,6 +14,7 @@ use kiseki_common::ids::ChunkId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ChunkError;
+use crate::store::FragmentSet;
 
 /// Current on-disk schema version for both record shapes. Bumped on
 /// any incompatible change. Records carrying `version > supported`
@@ -117,9 +118,9 @@ pub fn decode_chunk(bytes: &[u8]) -> Result<ChunkRecord, ChunkError> {
     postcard::from_bytes(payload).map_err(|e| ChunkError::Io(format!("decode chunk record: {e}")))
 }
 
-// -- Fragment meta record (one per (`chunk_id`, `fragment_index`)) ----
+// -- Fragment meta record (one per chunk, index and `FragmentSet`) ----
 
-/// Serialisable form of `FragmentEntry::meta + extent`.
+/// Where a fragment is, and what the whole chunk was sealed with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FragmentRecord {
     /// Parent chunk's content-addressed identifier.
@@ -135,6 +136,16 @@ pub struct FragmentRecord {
     /// Actual ciphertext length carried inside the extent
     /// (extent length is allocator-aligned).
     pub data_bytes: u64,
+    /// AEAD nonce of the whole chunk.
+    pub nonce: [u8; 12],
+    /// AEAD authentication tag of the whole chunk: its `FragmentSet`.
+    pub auth_tag: [u8; 16],
+    /// As in [`ChunkRecord`].
+    pub system_epoch: u64,
+    /// As in [`ChunkRecord`].
+    pub tenant_epoch: Option<u64>,
+    /// As in [`ChunkRecord`].
+    pub tenant_wrapped_material: Option<Vec<u8>>,
 }
 
 /// `[1 byte: version][postcard payload]` — same layout as
@@ -181,31 +192,25 @@ pub fn chunk_key(id: &ChunkId) -> [u8; 32] {
     id.0
 }
 
-/// Fragment key = `[chunk_id (32 B)] || [fragment_index (4 B big-endian)]`
-/// = 36 bytes. Big-endian on the index so a per-chunk prefix scan
-/// yields fragments in `fragment_index` order, matching what
-/// `list_fragments` expects.
+/// Fragment key = `[chunk_id (32 B)] || [fragment_index (4 B big-endian)] ||
+/// [set (16 B)]` = 52 bytes. Big-endian on the index so a per-chunk prefix
+/// scan yields fragments in `fragment_index` order.
 #[must_use]
-pub fn fragment_key(id: &ChunkId, fragment_index: u32) -> [u8; 36] {
-    let mut out = [0u8; 36];
+pub fn fragment_key(id: &ChunkId, fragment_index: u32, set: FragmentSet) -> [u8; 52] {
+    let mut out = [0u8; 52];
     out[..32].copy_from_slice(&id.0);
-    out[32..].copy_from_slice(&fragment_index.to_be_bytes());
+    out[32..36].copy_from_slice(&fragment_index.to_be_bytes());
+    out[36..].copy_from_slice(&set);
     out
 }
 
-/// Reverse of [`fragment_key`]. Returns `(chunk_id, fragment_index)`.
-pub fn decode_fragment_key(bytes: &[u8]) -> Result<(ChunkId, u32), ChunkError> {
-    if bytes.len() != 36 {
-        return Err(ChunkError::Io(format!(
-            "fragment key wrong length: {}",
-            bytes.len()
-        )));
-    }
-    let mut id_buf = [0u8; 32];
-    id_buf.copy_from_slice(&bytes[..32]);
-    let mut fragment_index_bytes = [0u8; 4];
-    fragment_index_bytes.copy_from_slice(&bytes[32..]);
-    Ok((ChunkId(id_buf), u32::from_be_bytes(fragment_index_bytes)))
+/// Reverse of [`fragment_key`].
+pub fn decode_fragment_key(bytes: &[u8]) -> Result<(ChunkId, u32, FragmentSet), ChunkError> {
+    let wrong = || ChunkError::Io(format!("fragment key wrong length: {}", bytes.len()));
+    let (id, rest) = bytes.split_first_chunk::<32>().ok_or_else(wrong)?;
+    let (index, set) = rest.split_first_chunk::<4>().ok_or_else(wrong)?;
+    let set = set.try_into().map_err(|_| wrong())?;
+    Ok((ChunkId(*id), u32::from_be_bytes(*index), set))
 }
 
 #[cfg(test)]
@@ -249,6 +254,11 @@ mod tests {
             extent_offset: 65_536,
             extent_length: 16_384,
             data_bytes: 16_384,
+            nonce: [1; 12],
+            auth_tag: [2; 16],
+            system_epoch: 7,
+            tenant_epoch: Some(3),
+            tenant_wrapped_material: Some(vec![4; 8]),
         };
         let bytes = encode_fragment(&r).unwrap();
         assert_eq!(bytes[0], CHUNK_RECORD_SCHEMA_VERSION);
@@ -273,9 +283,9 @@ mod tests {
     #[test]
     fn fragment_key_orders_by_index() {
         let id = ChunkId([0; 32]);
-        let k0 = fragment_key(&id, 0);
-        let k1 = fragment_key(&id, 1);
-        let k_max = fragment_key(&id, u32::MAX);
+        let k0 = fragment_key(&id, 0, [9; 16]);
+        let k1 = fragment_key(&id, 1, [1; 16]);
+        let k_max = fragment_key(&id, u32::MAX, [0; 16]);
         // Big-endian guarantees lex order matches numeric order.
         assert!(k0 < k1);
         assert!(k1 < k_max);
@@ -284,9 +294,8 @@ mod tests {
     #[test]
     fn fragment_key_decode_roundtrip() {
         let id = ChunkId([0xAA; 32]);
-        let k = fragment_key(&id, 17);
-        let (id2, idx) = decode_fragment_key(&k).unwrap();
-        assert_eq!(id2, id);
-        assert_eq!(idx, 17);
+        let k = fragment_key(&id, 17, [3; 16]);
+        assert_eq!(decode_fragment_key(&k).unwrap(), (id, 17, [3; 16]));
+        assert!(decode_fragment_key(&k[..36]).is_err());
     }
 }

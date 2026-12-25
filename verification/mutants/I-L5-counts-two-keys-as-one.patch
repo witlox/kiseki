@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -358,7 +358,7 @@
+         let mut sets: std::collections::HashMap<Option<FragmentSet>, usize> = [(None, 0)].into();
+         let mut answered = |has: Vec<FragmentSet>| {
+             for set in has {
+-                let set = (min_fragments > 0).then_some(set);
++                let set = (min_fragments > 0 && set.is_empty()).then_some(set);
+                 *sets.entry(set).or_default() += 1;
+             }
+             sets.values().copied().max().unwrap_or(0)

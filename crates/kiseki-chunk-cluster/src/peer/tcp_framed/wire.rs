@@ -29,6 +29,7 @@
 //! perf trick the gateway path already uses so we don't postcard-
 //! encode/decode 64 KiB on every fragment.
 
+use kiseki_chunk::FragmentSet;
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_common::tenancy::KeyEpoch;
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,8 @@ pub struct GetFragmentMeta {
     pub chunk_id: ChunkId,
     /// EC fragment index.
     pub fragment_index: u32,
+    /// Of which set. `None`: the one with the newest key.
+    pub set: Option<FragmentSet>,
 }
 
 /// `fb.get_fragment` response meta. Bulk = envelope ciphertext.
@@ -188,8 +191,8 @@ pub struct HasFragmentMeta {
 /// `fb.has_fragment` response meta.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HasFragmentResponse {
-    /// `true` iff the peer holds this `(chunk_id, fragment_index)`.
-    pub present: bool,
+    /// The sets of which the peer has this `(chunk_id, fragment_index)`.
+    pub sets: Vec<FragmentSet>,
 }
 
 #[cfg(test)]

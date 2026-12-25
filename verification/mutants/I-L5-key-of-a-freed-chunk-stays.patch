@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1280,7 +1280,7 @@
+         // Looked up one by one: a walk over all fragments of the node
+         // would hold the lock too long for each chunk freed.
+         let here: Vec<FragmentRecord> = (0..=MAX_FRAGMENT_INDEX)
+-            .flat_map(|i| self.fragments_of(chunk_id, i))
++            .filter_map(|i| self.fragments_of(chunk_id, i).pop())
+             .collect();
+         let set = |f: &FragmentRecord| (f.fragment_index, f.auth_tag);
+         let mut records: Vec<(u32, FragmentSet)> = here.iter().map(set).collect();

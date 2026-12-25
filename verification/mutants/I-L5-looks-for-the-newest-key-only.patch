@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -731,7 +731,7 @@
+             // wrote is broken (I-L5). A node that has a broken fragment, or
+             // that did not answer in time, can still give an older one.
+             got = fragments.len();
+-            fragments = self.fetch_older(chunk_id, &slots, need).await;
++            fragments.clear();
+         }
+         if fragments.len() < need {
+             tracing::warn!(
