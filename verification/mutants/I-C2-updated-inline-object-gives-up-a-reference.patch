@@ -1,0 +1,12 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1871,8 +1871,7 @@
+     comp.chunks = chunks;
+     comp.size = size;
+     comp.version += 1;
+-    comp.has_inline_data = delta.header.has_inline_data
+-        || (comp.chunks.is_empty() && comp.size > 0 && comp.size <= INLINE_DATA_THRESHOLD);
++    comp.has_inline_data = (comp.chunks.is_empty() && comp.size > 0 && comp.size <= INLINE_DATA_THRESHOLD);
+     staging.put(comp);
+     DeltaOutcome::Applied
+ }

@@ -249,6 +249,18 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When the other object is deleted through node-2
     Then within 30 seconds no node holds its chunk
 
+  # GH #263. The bytes of the small object are with its log entry, and no
+  # reference is counted for it. Its delete lowered the row all the same.
+  @integration @multi-node @cross-node @lemma:I-C2
+  Scenario: Deleting a small object leaves the chunk with the same content (I-C2)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client writes the same 100 bytes to the default bucket and as an upload to a new bucket
+    And the object in the default bucket is deleted through node-1
+    Then after 8 seconds every node still holds the other object's chunk
+    And the other object is read back from every node
+    When the other object is deleted through node-2
+    Then within 30 seconds no node holds its chunk
+
   # I-C2b, ADR-051 rev 2 Alternative C (D28e): while any retention hold
   # is in force no node reclaims chunk data, on any path. The hold is
   # placed through ControlService on a follower, which forwards it to the

@@ -43,16 +43,15 @@
   and is recorded in the obligation row. Replace the kernel predicate by
   `True` and the induction fails.
 
-  **`I-C2` (Phase 25), `bridge_I_C2_kernel`.** A chunk is reclaimed only
-  after its cluster row is tombstoned or absent: the gateway deletes on the
-  decrement's tombstone signal, the orphan scrub only rows that are absent
-  or tombstoned and older than its TTL. Tombstoning is
-  `chunk_tombstones(refcount)` at both state-machine sites (decrement and
-  birth with parked decrements). `DropByTombstone` states the caller: every
-  drop follows a kernel tombstone over a refcount that is positive while a
-  current state or pending intent references the chunk. Its refcount half
-  is #343's fix plus, for the scrub's absent-row case, the TTL covering
-  the intent window (timing, recorded in the row, not a kernel fact).
+  **`I-C2` (Phase 25, restated 2026-12-25), `bridge_I_C2_kernel`.** Every
+  node frees its own copy of a chunk, after a look at the rows of all
+  shards: each of them is absent or tombstoned, and a row is tombstoned only
+  by `chunk_tombstones(refcount)` in the state machine. Two hypotheses say
+  what the code does for it: `RowsCount` (the log counts what a shard's state
+  names) and `SweepAsksEveryShard`. The first statement of this bridge spoke
+  of one row, and a chunk with an object in another shard was lost under it
+  (2026-12-23). The third hypothesis, for a write that is not in the log yet,
+  is half of the lemma itself: that half rests on code and tests.
 
   **`I-V2` (2026-12-24), `bridge_I_V2`.** The hydrator applies an entry only
   if `hydrator_admits(applied, seq)`: the one that follows what its store
@@ -433,21 +432,42 @@ theorem bridge_I_V1_members (E : Exec) (members : Nat → ShardId → List Nat)
 
 /-! ## `I-C2`: a referenced chunk is never released -/
 
-/-- How production drops a chunk: only after the kernel tombstoned its row,
-    over a refcount that is positive while the chunk is referenced. -/
-def DropByTombstone (E : Exec) : Prop :=
-  ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
-    ∃ rc, SatisfiesIC2Tombstone rc true ∧
-      (((E.sys t).refsCurrent c ∨ (E.sys t).refsIntent c) → 0 < rc)
+/-- The reference counts of the shards: `rows t s c` is what the row for `c`
+    in shard `s` says at step `t`, 0 if there is none. -/
+abbrev Rows := Nat → ShardId → ChunkId → Nat
 
-/-- **`I-C2`** from the tombstone kernel. -/
-theorem bridge_I_C2_kernel (E : Exec) (h : DropByTombstone E) : I_C2 E := by
+/-- The count is not below what the shard's state names. The log's part
+    (`apply_chunk_refs` counts a Create, `released_with` is what its removal
+    gives up, once). -/
+def RowsCount (E : Exec) (rows : Rows) : Prop :=
+  ∀ t s c, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
+    refsOf ((E.sys t).shards s).visible c → 0 < rows t s c
+
+/-- A chunk goes only if the kernel's rule holds for its count in every shard
+    in use. The sweep's part (`ReclaimSweep::run_once`): it asks all shards
+    that the control plane's log has, after it has caught up with that log and
+    with the leader of each. A chunk's id is the same in all of them. -/
+def SweepAsksEveryShard (E : Exec) (rows : Rows) : Prop :=
+  ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
+    ∀ s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
+      SatisfiesIC2Tombstone (rows t s c) true
+
+/-- **`I-C2`** from the tombstone kernel, asked of every shard's row.
+    `hintent` is not the kernel's, and it is half of the lemma: no row counts a
+    write that is not in the log yet. The grace period carries it. What a write
+    asked for within it is not freed, and a write that took longer asks again
+    before it is acknowledged. -/
+theorem bridge_I_C2_kernel (E : Exec) (rows : Rows) (hcount : RowsCount E rows)
+    (hsweep : SweepAsksEveryShard E rows)
+    (hintent : ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
+      ¬ (E.sys t).refsIntent c) : I_C2 E := by
   intro t c hd hd'
-  obtain ⟨rc, hk, hrc⟩ := h t c hd hd'
-  have h0 : rc = 0 := hk.mp rfl
-  refine ⟨fun hr => ?_, fun hi => ?_⟩
-  · have := hrc (Or.inl hr); rw [h0] at this; exact Nat.lt_irrefl 0 this
-  · have := hrc (Or.inr hi); rw [h0] at this; exact Nat.lt_irrefl 0 this
+  refine ⟨fun hr => ?_, hintent t c hd hd'⟩
+  obtain ⟨s, hu, hn, hv⟩ := hr
+  have h0 : rows t s c = 0 := (hsweep t c hd hd' s hu hn).mp rfl
+  have hp := hcount t s c hu hn hv
+  rw [h0] at hp
+  exact Nat.lt_irrefl 0 hp
 
 /-! ## `I-L3`: a committed delta is never changed, through a sequence-keyed log
 

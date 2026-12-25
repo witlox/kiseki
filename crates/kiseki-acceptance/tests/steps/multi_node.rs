@@ -1042,6 +1042,48 @@ async fn when_same_body_two_buckets(w: &mut KisekiWorld) {
     w.cluster.expected_body = Some(body);
 }
 
+/// The part of an upload goes to the chunk store, however small it is.
+#[when("a client writes the same 100 bytes to the default bucket and as an upload to a new bucket")]
+async fn when_same_small_body_inline_and_uploaded(w: &mut KisekiWorld) {
+    let body = body_of_its_own(100);
+    when_create_fresh_bucket_on_node1(w).await;
+    let new = w.cluster.bucket.clone().expect("just created");
+    let key = unique_key();
+    let etags = {
+        let guard = cluster(w);
+        let n1 = guard.node(1);
+        let url = |bucket: &str| format!("{}/{bucket}/{key}", n1.s3_base);
+        let answer = |resp: reqwest::Result<reqwest::Response>| {
+            let resp = resp.expect("node-1 answers");
+            resp.error_for_status().expect("accepted")
+        };
+        let put = n1.http.put(url("default")).body(body.clone()).send().await;
+        let inline = answer(put).headers()["etag"].to_str().unwrap().to_owned();
+        let up = url(&new);
+        let created = answer(n1.http.post(format!("{up}?uploads")).send().await);
+        let json: serde_json::Value = created.json().await.expect("JSON");
+        let id = json["uploadId"].as_str().expect("uploadId").to_owned();
+        let part = n1.http.put(format!("{up}?partNumber=1&uploadId={id}"));
+        answer(part.body(body.clone()).send().await);
+        let done = n1.http.post(format!("{up}?uploadId={id}")).send().await;
+        let json: serde_json::Value = answer(done).json().await.expect("JSON");
+        let uploaded = json["etag"].as_str().expect("etag").to_owned();
+        [inline, uploaded].map(|etag| etag.replace('"', ""))
+    };
+    let (inline, chunk) = (chunks_of(w, &etags[0]).await, chunks_of(w, &etags[1]).await);
+    assert_eq!(inline, chunk, "one content, or the scenario shows nothing");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while holders(w, &chunk[0]).await.len() < 3 {
+        assert!(std::time::Instant::now() < deadline, "not on every node");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("two_buckets_default".to_owned(), format!("default/{key}"));
+    s.insert("two_buckets_new".to_owned(), format!("{new}/{key}"));
+    s.insert("two_buckets_chunk".to_owned(), chunk[0].clone());
+    w.cluster.expected_body = Some(body);
+}
+
 #[when(regex = r"^the object in the (new|default) bucket is deleted through node-1$")]
 async fn when_one_buckets_object_deleted(w: &mut KisekiWorld, which: String) {
     let other = if which == "new" { "default" } else { "new" };

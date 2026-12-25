@@ -503,6 +503,39 @@ async fn an_entry_says_which_references_went() {
     }
 }
 
+/// I-C2 (GH #263): the log counted no reference for an inline object, so its
+/// delete gives none up: another object can have a chunk with that content. An
+/// update of it changes nothing of that.
+#[tokio::test]
+async fn an_inline_object_gives_up_no_reference() {
+    let inline = |mut delta: Delta| {
+        delta.header.chunk_refs = vec![ChunkRef::without_secret(ChunkId([1; 32]))];
+        delta.header.has_inline_data = true;
+        delta
+    };
+    let of_s = vec![
+        inline(create(1, 1, HIGH)),
+        delta(2, OperationType::Delete, HIGH, delete_of(1)),
+        inline(create(3, 2, HIGH)),
+        inline(delta(4, OperationType::Update, HIGH, update_of(2))),
+        delta(5, OperationType::Delete, HIGH, delete_of(2)),
+    ];
+    let log = node(vec![log_of(S, &[], of_s)]);
+    let (_dir, stores) = stores();
+    for store in stores {
+        let mut s = hydrator(&store, S);
+        while s.last_applied().0 < 5 {
+            s.poll(&log).await;
+        }
+        assert_eq!(rows(&store, S), Vec::<u128>::new());
+        for delete in [2, 5] {
+            let by = Judged::Entry(S, SequenceNumber(delete));
+            let removed = store.hydration().take_removed(by);
+            assert_eq!(removed.expect("it was there").chunks, [], "{delete}");
+        }
+    }
+}
+
 /// That the row was elsewhere never hides what the right shard said.
 #[test]
 fn elsewhere_replaces_no_other_outcome() {

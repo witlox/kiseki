@@ -17,6 +17,10 @@ it sent, and a completion or an abort settles that first. Items 3, 6 and 9 are o
 **2026-12-25:** item 3 is closed by ADR-047 R3-11: the intent goes out once the chunks have their quorum. Shown on
 three servers: with the old order another node answered 200 for a PUT that had been refused. Items 6 and 9 are open.
 
+**2026-12-25, later:** item 9 is closed, and was before anybody looked: since deletes are judged by their own log entry
+(the D2 step of 2026-12-24), the hydrator says what that entry removed (`Removed`, `an_entry_says_which_references_went`),
+and a second delete removes nothing. Item 6 is open.
+
 ## 1. A delete can be undone by an earlier write that lands after it
 
 - A `Delete` delta is written synchronously and carries no perspective seq.
