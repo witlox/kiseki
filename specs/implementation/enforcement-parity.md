@@ -18473,3 +18473,10 @@ in backpressure mode. Also: the audit log of the theorem is the group's log *and
 **Slices.** S1: G48, I-NG7's text ("existing events", "auto-fires"), ADR-009 amendment. S2: segment, buffer, writer, reserved tenant and its refusals. S3: cursor, gap, close. S4: emission, one protocol
 after the other. S5: query and export. S6: `@lemma:I-NG7` on three servers: every protocol; a node killed; a partition with the data's majority on the other side; SIGTERM; an eviction; a full pool; a
 crash between segment and command. For each answered operation a record or a gap.
+
+### The scenario of the node that is gone (#540) could prove nothing (2026-12-25)
+
+The slow run of `main` at `c47576ab` (51744597993) had 439 of 440 scenarios pass. The one that failed was "Pruning stops waiting for a node that is gone": the node came back, answered with the new content only, and had installed no shard base.
+
+- **Not a fault of the server.** `AdvanceWatermark` is an entry of the Raft log. A node that replays that log slowly can take up every row before it comes to the prune. It then misses nothing and needs no base.
+- **Fixed in the scenario:** if no base was installed, the node stops again, the objects get another new content, and so on, at most four rounds. Each round also checks that nothing old is answered. One forced repetition was run on real servers: it passes.
