@@ -754,17 +754,23 @@ theorem entered_nodup : ∀ (batch log : List Delta), (log.map Delta.idem).Nodup
       batch is in order by the kernel. That a write in the log is below the
       floor or in the set is part of this premise: it is how `settled.rs`
       keeps its two fields, and no kernel says it.
-    - `hretired`: a retired shard has no intents. **Not the kernel's**, and
-      not enforced by a check: no shard is retired today, because a merge is
-      refused and a split keeps its parent (#338, `I-L17`).
+    - `hretired`: a retired shard has no intents. **Not the kernel's.** What
+      stands for it: a merge cuts the lower shard only once its voters
+      acknowledge nothing more for the range and the log has what they held
+      (`Cutting::due`, `verification/mutants/I-L14-*`).
 
-    `hstep` reads `idem` as what `in_log` looks at, the perspective sequence.
-    A write that the server itself sends again under a new sequence, after it
-    lost the answer, is two writes here (ADR-047, "Not covered"). And a
-    synchronous append (`AppendDelta`, `ChunkAndDelta`) has no sequence, so
-    for it `hstep` is a premise about its sender. Two senders are known to
-    break it: an NFS flush whose answer was lost, and a split that is tried
-    again after it had copied a part (`redistribute_upper_half`). -/
+    `hstep` reads `idem` as what `in_log` looks at, the perspective sequence:
+    one per request (G49). The kernel decides for an intent and for an append
+    that the server may send again (`Once`: an NFS flush, rename, removal).
+    Any other synchronous append (`AppendDelta`, `ChunkAndDelta`) has no
+    sequence, so for it `hstep` is a premise about its sender. Forwarding
+    does not send again what was proposed (`propose_as_leader`,
+    `verification/mutants/I-C2-proposed-and-then-forwarded.patch`). A failed
+    namespace creation, a delete by id that a shard could not judge, and a
+    move by the slab compactor can be sent again: one more entry, which gives
+    up nothing a second time. An entry that a shard could not judge, because
+    the key had gone to another one, is in its log too. The change goes on
+    under another sequence, so here it is another write. -/
 theorem bridge_I_L16 (E : Exec) (seq : Delta → Seq)
     (hflat : ∀ a b : Delta, (seq a).before (seq b) → a.persp ≤ b.persp)
     (h0 : ∀ s, (((E.sys 0).shards s).log.map Delta.idem).Nodup)
