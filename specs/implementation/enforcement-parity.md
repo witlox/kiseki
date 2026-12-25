@@ -18542,7 +18542,7 @@ One object answered 500 on the node that had been killed. It breaks `I-C8`, and 
 - **Architect default:** a node does not start if one of its raw devices does not open. Before, it started and damaged its data.
 - **What was wrong in the documents:** `I-C8` was marked ENFORCED on 2026-12-13, because the store syncs with each write by default. The server switches that off. It is PARTIAL now. Corrected in
   `invariants.md`, the map and ADR-029. `docs/operations/durability.md` said that a killed process loses nothing. For the chunk store that is true since this change.
-- **Tests:** sixteen new ones. **Mutants:** 21, all killed: `I-C2-two-changes-at-once` and twenty `I-L5-*`.
+- **Tests:** eighteen new ones. **Mutants:** 25, all killed: `I-C2-two-changes-at-once` and 24 `I-L5-*`.
 - **Review (adversary):** the first version had only the first fix and half of the fifth. The review found the second, which undid it, that its test closed the store instead of killing it, and the rest except the race's leftover. A second review of the rework found no
   fault in its locks, its order or what it frees. A third one looked at the shared sync: a sync that fails now fails for all who waited. Taken from the second: a full device flushes and tries again, a fragment's length is checked too, a flush that fails has a test, and texts.
 - **Not shown by a test:** that the records are synced before their space is free. The test makes the device's sync fail, not theirs.
@@ -18550,6 +18550,14 @@ One object answered 500 on the node that had been killed. It breaks `I-C8`, and 
   4,906 names, against 12,040 and 12,874 in the runs between them without the fix. So callers at the same time share one sync (`shared_flush.rs`): who comes while one runs waits for the next. With eight writers of 4 KiB (two runs of 4 s each), who
   each ask for it, there are about 330 writes/s, where there were 59 and 161 before the fix. Without asking, they are 11 and 21 % slower. In the scenario: 7,913, 8,619 and 8,541 names with the fix, 3,673 and 10,476
   without. That varies too much to show a difference.
+- **An idle node does not sync its records** (added 2026-12-25). The periodic task asks ten times a second, and a sync of an unchanged file still makes the disk empty its cache.
+  A change is counted once it is written, and a sync runs only if one was counted since the last that worked. The first after a start always runs, for what a killed server left in the page cache.
+- **Full scenarios on GitHub:** run 51780591347 failed twice on the second commit. The first attempt took 14.7 min for the tests and failed in two scenarios that run in the test's own process and depend on the
+  runner's speed (`workflow-advisory.feature:42` allows 100 ms by the clock; `operational.feature:109` got `raft unavailable`). The second failed in the merge scenario (`GetShard` said NotFound), then hung in the
+  second write step of GH #255 until the job's limit. The same commit and `main`, started together afterwards, took 4.8 and 4.9 min, 435 of 435 each (runs 51791517250, 51791519928); nine earlier runs without the change took 3.4 to 9.9.
+  The hanging scenario writes no chunk record (seen in the record store's journal), so no write in it waits for the new sync. Three runs of it on four cores here, with this change and slice E of `I-L16`, passed in about 100 s
+  each. **The hang is not explained.** It is noted in `specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md` (#548).
+  Owed (low): measure `workflow-advisory.feature:42` against the same round trip without the outage; say in `operational.feature:109`'s error which wait ran out.
 - **Owed:**
   - *Before `I-C8` can be ENFORCED:* nothing notices if `KISEKI_RAW_DEVICES` is given in another order, or shorter (**to be done right after slice E of `I-L16`**: an operator with a dead disk is led
     to it, and the start error can only warn). *Default for the build (architect):* the store writes down which devices it has, by the id in the superblock, their size and their order. At the start each device takes

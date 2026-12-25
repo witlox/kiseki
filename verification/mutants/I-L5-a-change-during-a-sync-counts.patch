@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent/fjall_meta.rs
++++ b/crates/kiseki-chunk/src/persistent/fjall_meta.rs
+@@ -102,7 +102,7 @@
+         let changes = self.changes.load(Ordering::Acquire);
+         if *synced != changes {
+             sync()?;
+-            *synced = changes;
++            *synced = self.changes.load(Ordering::Acquire);
+         }
+         Ok(())
+     }

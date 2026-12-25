@@ -121,8 +121,18 @@ changed, and the clusters recovered. So openraft does drop heartbeats in practic
 which is what the second fix is about. The shard that stays stuck was not seen
 again, so its cause is not shown, and the fixes rest on their two unit tests.
 
+## Seen again, maybe (2026-12-25)
+
+Run 51780591347, second attempt (PR #594): GH #255's second write step hung for 16 minutes, until the job's limit, after one of the six nodes was
+killed. The five others went on logging, mostly failed heartbeats to the dead one. No request's answer is known, as the step reports only at its
+end, and no stacks were taken. The merge scenario before it had failed too, with `GetShard` answering NotFound. Not repeated: the same commit
+passed on GitHub afterwards, and three runs on four cores passed here. The step can also be this slow without a stuck shard, if every
+write runs into its 60 s limit; the two cannot be told apart from the logs.
+
+The step now ends at the first write that failed for good and names the node that was asked, so a repeat fails with a message instead of the job's limit.
+
 ## Next step
 
 None is planned. If it shows again: keep the cluster, and read its thread stacks
 before stopping it. Close this after the fix has been in the full scenario runs for
-a month without a repeat (2027-01-23).
+a month without a repeat (2027-01-25, counted from the sighting above).
