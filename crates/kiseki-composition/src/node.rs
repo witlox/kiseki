@@ -33,7 +33,14 @@ pub enum NameCondition {
     /// its first object. It gets the name the file has, whatever the Create
     /// calls it, and takes over what its predecessor's Create said. A file
     /// without a name has ended.
-    Continues(CompositionId),
+    Continues {
+        /// The file.
+        file: CompositionId,
+        /// The version that the new one was made from. If the file is another
+        /// one by now, the Create does nothing: it would take back what its
+        /// maker did not know of.
+        from: CompositionId,
+    },
 }
 
 /// POSIX attributes. Nothing sets them yet (ADR-013); the format has them so

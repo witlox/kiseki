@@ -1,14 +1,14 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4802,10 +4802,7 @@
+@@ -4763,10 +4763,7 @@
                  .await?
              {
                  Became::Judged(Verdict::Made) => return Ok(()),
--                Became::Judged(Verdict::Refused) => {
+-                Became::Judged(Verdict::Refused | Verdict::Outdated) => {
 -                    let refused = self.change_refused(tenant_id, &change, key.as_ref());
 -                    return Err(refused.await?);
 -                }
-+                Became::Judged(Verdict::Refused) => return Ok(()), // MUTANT
++                Became::Judged(Verdict::Refused | Verdict::Outdated) => return Ok(()),
                  // The log has it, and it did nothing there.
                  Became::Judged(Verdict::Elsewhere) => {
                      unsure = false;

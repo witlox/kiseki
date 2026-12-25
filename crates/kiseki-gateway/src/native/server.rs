@@ -731,6 +731,7 @@ fn map_gateway_error(e: GatewayError) -> Status {
         GatewayError::AlreadyExists(m) => Status::already_exists(m),
         GatewayError::CrossShardRename => Status::failed_precondition("EXDEV"),
         GatewayError::FileTooLarge => Status::out_of_range("EFBIG"),
+        e @ GatewayError::FileChanged => Status::aborted(e.to_string()),
         // Of the NFS server's own names.
         e @ (GatewayError::NotADirectory
         | GatewayError::DirectoryNotEmpty

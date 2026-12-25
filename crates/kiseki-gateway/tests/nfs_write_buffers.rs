@@ -20,7 +20,7 @@ use kiseki_common::ids::{ChunkId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::node::NamedChange;
-use kiseki_composition::HydratorRegistry;
+use kiseki_composition::{CompositionHydrator, HydratorRegistry};
 use kiseki_crypto::envelope::Envelope;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
@@ -1409,6 +1409,92 @@ mod directories {
         }
     }
 
+    /// @lemma I-V2, I-V3. Each node starts from the same file and changes
+    /// another part of it. Both changes are acknowledged, so both are there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_nodes_change_parts_of_one_file() {
+        let [here, there] = two_servers().map(|gw| node(&gw));
+        let content = async |ctx: &Ctx, fh: &Fh| {
+            ctx.posix_read_floor().await.unwrap();
+            ctx.read(fh, 0, 99).await.unwrap().data
+        };
+        for (i, (mine, theirs)) in Client::both(&here)
+            .iter()
+            .zip(&Client::both(&there))
+            .enumerate()
+        {
+            let fh = mine.open(&format!("f{i}")).await;
+            mine.store(&fh, 0, b"0123456789").await;
+            assert_eq!(content(&there, &fh).await, b"0123456789");
+            // Unstable, so each server has the file as it was.
+            assert_eq!(mine.write(&fh, 0, b"A").await.0, OK);
+            assert_eq!(theirs.write(&fh, 9, b"B+").await.0, OK);
+            assert_eq!(theirs.commit(&fh).await.0, OK);
+            assert_eq!(mine.commit(&fh).await.0, OK);
+            assert_eq!(content(&here, &fh).await, b"A12345678B+");
+            assert_eq!(content(&there, &fh).await, b"A12345678B+");
+            // A size is a change too, and what was written before it goes.
+            assert_eq!(mine.write(&fh, 6, b"gone").await.0, OK);
+            assert_eq!(mine.write(&fh, 1, b"C").await.0, OK);
+            theirs.store(&fh, 2, b"D").await;
+            assert_eq!(mine.set_size(&fh, 5).await, OK);
+            assert_eq!(content(&there, &fh).await, b"ACD34");
+        }
+    }
+
+    /// @lemma I-V2, I-V3. A client goes on writing while the server makes the
+    /// changes again in what another node stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_while_the_changes_are_made_again_is_kept() {
+        let log = Arc::new(MemShardStore::new());
+        log.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default());
+        let inner: Arc<dyn AsyncChunkOps> = kiseki_chunk::arc_async(ChunkStore::new());
+        let slow = Arc::new(Chunks {
+            inner: Arc::clone(&inner),
+            slow: true,
+            full: Arc::default(),
+        });
+        let here = Arc::new(node(&gateway_on(&log, slow)));
+        let there = node(&gateway_on(&log, inner));
+        let fh = Client::V3(&here).open("f").await;
+        Client::V3(&here).store(&fh, 0, b"0123456789").await;
+        assert_eq!(Client::V3(&here).write(&fh, 0, b"A").await.0, OK);
+        there.posix_read_floor().await.unwrap();
+        Client::V3(&there).store(&fh, 9, b"B").await;
+        let commit = {
+            let here = Arc::clone(&here);
+            tokio::spawn(async move { Client::V3(&here).commit(&fh).await.0 })
+        };
+        // The file is being read again, which takes 100 ms.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(Client::V3(&here).write(&fh, 5, b"C").await.0, OK);
+        assert_eq!(commit.await.unwrap(), OK);
+        assert_eq!(Client::V3(&here).commit(&fh).await.0, OK);
+        there.posix_read_floor().await.unwrap();
+        assert_eq!(there.read(&fh, 0, 99).await.unwrap().data, b"A1234C678B");
+    }
+
+    /// The same with many at once: nobody's acknowledged byte is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_nodes_append_to_one_file_side_by_side() {
+        let [here, there] = two_servers().map(|gw| Arc::new(node(&gw)));
+        let fh = Client::V3(&here).open("f").await;
+        let put = |ctx: &Arc<Ctx>, first: u64| {
+            let ctx = Arc::clone(ctx);
+            tokio::spawn(async move {
+                for at in (first..40).step_by(2) {
+                    let (status, _) = Client::V3(&ctx).write_as(&fh, at, b"x", 2).await;
+                    assert_eq!(status, OK, "{at}");
+                }
+            })
+        };
+        let (a, b) = tokio::join!(put(&here, 0), put(&there, 1));
+        a.unwrap();
+        b.unwrap();
+        here.posix_read_floor().await.unwrap();
+        assert_eq!(here.read(&fh, 0, 99).await.unwrap().data, [b'x'; 40]);
+    }
+
     /// Of all who make one name at the same moment one succeeds, whatever node
     /// they ask: the order of the log decides.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1766,4 +1852,229 @@ async fn a_server_that_is_behind_catches_up_before_it_writes() {
         assert!(matches!(refused, Err(GatewayError::NotFound(_))));
         assert_eq!(c.elsewhere(&there, &name).await, None);
     }
+}
+
+/// Chunks whose reads another server's writes get in between, or which cannot
+/// be read, and whose writes stop at a gate.
+struct Contested {
+    inner: Arc<dyn AsyncChunkOps>,
+    /// Who writes a byte at 9 during each read, and how long that takes.
+    meanwhile: std::sync::Mutex<Option<(Arc<Ctx>, Fh, Duration)>>,
+    broken: AtomicBool,
+    reads: AtomicU32,
+    shut: AtomicBool,
+    arrived: tokio::sync::Semaphore,
+    open: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl AsyncChunkOps for Contested {
+    async fn read_chunk(&self, id: &ChunkId, len: Option<u64>) -> Result<Envelope, ChunkError> {
+        if self.broken.load(SeqCst) {
+            return Err(ChunkError::Io("broken".into()));
+        }
+        let chunk = self.inner.read_chunk(id, len).await;
+        let meanwhile = self.meanwhile.lock().unwrap().clone();
+        if let Some((there, fh, time)) = meanwhile {
+            let n = self.reads.fetch_add(1, SeqCst);
+            let byte = [b'a' + u8::try_from(n % 26).unwrap()];
+            let wrote = Client::V3(&there).write_as(&fh, 9, &byte, 2).await;
+            assert_eq!(wrote.0, OK);
+            tokio::time::sleep(time).await;
+        }
+        chunk
+    }
+    async fn write_chunk(&self, envelope: Envelope, pool: &str) -> Result<bool, ChunkError> {
+        if self.shut.load(SeqCst) {
+            self.arrived.add_permits(1);
+            self.open.acquire().await.unwrap().forget();
+        }
+        self.inner.write_chunk(envelope, pool).await
+    }
+    async fn increment_refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+        self.inner.increment_refcount(id).await
+    }
+    async fn try_increment_if_exists(&self, id: &ChunkId) -> Result<Option<u64>, ChunkError> {
+        self.inner.try_increment_if_exists(id).await
+    }
+    async fn decrement_refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+        self.inner.decrement_refcount(id).await
+    }
+    async fn set_retention_hold(&self, id: &ChunkId, name: &str) -> Result<(), ChunkError> {
+        self.inner.set_retention_hold(id, name).await
+    }
+    async fn release_retention_hold(&self, id: &ChunkId, name: &str) -> Result<(), ChunkError> {
+        self.inner.release_retention_hold(id, name).await
+    }
+    async fn gc(&self) -> u64 {
+        self.inner.gc().await
+    }
+    async fn refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+        self.inner.refcount(id).await
+    }
+}
+
+/// Two servers with a file of ten bytes that both have. The hydrator of the
+/// first one can be halted, and its chunks are [`Contested`].
+struct TwoServers {
+    here: Arc<Ctx>,
+    there: Arc<Ctx>,
+    stores: [Arc<InMemoryGateway>; 2],
+    chunks: Arc<Contested>,
+    halted: Arc<AtomicBool>,
+    fh: Fh,
+}
+
+impl TwoServers {
+    async fn new() -> Self {
+        let log = Arc::new(MemShardStore::new());
+        log.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default());
+        let inner: Arc<dyn AsyncChunkOps> = kiseki_chunk::arc_async(ChunkStore::new());
+        let chunks = Arc::new(Contested {
+            inner: Arc::clone(&inner),
+            meanwhile: std::sync::Mutex::default(),
+            broken: AtomicBool::default(),
+            reads: AtomicU32::default(),
+            shut: AtomicBool::default(),
+            arrived: tokio::sync::Semaphore::new(0),
+            open: tokio::sync::Semaphore::new(0),
+        });
+        let first = gateway_behind(&log, Arc::clone(&chunks) as _);
+        let halted = Arc::new(AtomicBool::new(false));
+        tokio::spawn(follow_until(
+            Arc::clone(&first),
+            Arc::clone(&log),
+            Arc::clone(&halted),
+        ));
+        let second = gateway_on(&log, inner);
+        let (here, there) = (Arc::new(node(&first)), Arc::new(node(&second)));
+        let fh = Client::V3(&here).open("f").await;
+        Client::V3(&here).store(&fh, 0, b"0123456789").await;
+        there.posix_read_floor().await.unwrap();
+        Self {
+            here,
+            there,
+            stores: [first, second],
+            chunks,
+            halted,
+            fh,
+        }
+    }
+
+    /// The first server gets all of its store from the second one, and never
+    /// judges the entries that this leads past.
+    fn install_base(&self) {
+        let [to, from] = self.stores.each_ref().map(|s| s.compositions_handle());
+        let base = from.with_storage_locked(|s| s.export_shard_base(SHARD));
+        let base = base.unwrap();
+        let at = base.last_applied;
+        to.with_storage_locked(|s| s.install_shard_base(base, &[]))
+            .unwrap();
+        to.base_installed();
+        to.set_applied(SHARD, at);
+        to.hydration().notify_applied();
+    }
+
+    async fn content(&self) -> Vec<u8> {
+        self.there.posix_read_floor().await.unwrap();
+        self.there.read(&self.fh, 0, 99).await.unwrap().data
+    }
+}
+
+/// [`follow`], but not while `halted`.
+async fn follow_until(gw: Arc<InMemoryGateway>, log: Arc<MemShardStore>, halted: Arc<AtomicBool>) {
+    let store = gw.compositions_handle();
+    let follower = || {
+        let follower = CompositionHydrator::new(Arc::clone(&store), SHARD);
+        follower.with_name_keys(hydrate::tenant_keys())
+    };
+    let mut now = follower();
+    loop {
+        if halted.load(SeqCst) {
+            now = follower();
+        } else if now.poll(log.as_ref()).await > 0 {
+            store.hydration().notify_applied();
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// @lemma I-V2. A node that passed a refused flush with a base, and so did not
+/// judge it, makes the change again. The file is not gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_write_that_a_base_led_past_is_made_again() {
+    for stable in [true, false] {
+        let two = TwoServers::new().await;
+        two.chunks.shut.store(true, SeqCst);
+        let (here, fh) = (Arc::clone(&two.here), two.fh);
+        let write = tokio::spawn(async move {
+            let c = Client::V3(&here);
+            if stable {
+                return c.write_as(&fh, 0, b"A", 2).await.0;
+            }
+            assert_eq!(c.write(&fh, 0, b"A").await.0, OK);
+            c.commit(&fh).await.0
+        });
+        two.chunks.arrived.acquire().await.unwrap().forget();
+        // It is made from the file as it was, and is not in the log yet.
+        two.halted.store(true, SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Client::V3(&two.there).store(&fh, 9, b"B").await;
+        two.chunks.shut.store(false, SeqCst);
+        two.chunks.open.add_permits(1);
+        // Now it gets there, and only the other server judges it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!write.is_finished());
+        assert_eq!(two.content().await, b"012345678B");
+        two.install_base();
+        two.halted.store(false, SeqCst);
+        assert_eq!(write.await.unwrap(), OK, "stable: {stable}");
+        assert_eq!(two.content().await, b"A12345678B");
+    }
+}
+
+/// A file that changes each time a flush has read it: the client is told to
+/// ask again after a while, and its data is still there.
+async fn a_contested_flush(each: Duration, within: Duration) {
+    let two = TwoServers::new().await;
+    let c = Client::V3(&two.here);
+    assert_eq!(c.write(&two.fh, 0, b"A").await.0, OK);
+    Client::V3(&two.there).store(&two.fh, 9, b"B").await;
+    let there = (Arc::clone(&two.there), two.fh, each);
+    *two.chunks.meanwhile.lock().unwrap() = Some(there);
+    let began = std::time::Instant::now();
+    assert_eq!(c.commit(&two.fh).await.0, DELAY);
+    assert!(began.elapsed() < within, "{:?}", began.elapsed());
+
+    *two.chunks.meanwhile.lock().unwrap() = None;
+    let theirs = two.content().await[9];
+    assert_eq!(c.commit(&two.fh).await.0, OK);
+    let both = [b"A12345678".as_slice(), &[theirs]].concat();
+    assert_eq!(two.content().await, both);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_that_is_refused_all_the_time_keeps_its_data() {
+    a_contested_flush(Duration::ZERO, Duration::from_secs(60)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "slow: waits until a flush gives up, 5 s"]
+async fn a_flush_does_not_hold_a_file_for_long() {
+    a_contested_flush(Duration::from_secs(1), Duration::from_secs(9)).await;
+}
+
+/// The changes are to be made again and the file cannot be read right now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_fails_while_changes_are_made_again_drops_nothing() {
+    let two = TwoServers::new().await;
+    let c = Client::V3(&two.here);
+    assert_eq!(c.write(&two.fh, 0, b"A").await.0, OK);
+    Client::V3(&two.there).store(&two.fh, 9, b"B").await;
+    two.chunks.broken.store(true, SeqCst);
+    assert_eq!(c.commit(&two.fh).await.0, DELAY);
+    two.chunks.broken.store(false, SeqCst);
+    assert_eq!(c.commit(&two.fh).await.0, OK);
+    assert_eq!(two.content().await, b"A12345678B");
 }

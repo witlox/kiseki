@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5767,7 +5767,7 @@
+                         // with a base, and that has no row of it. A file that is
+                         // still there has gone on from another version.
+                         let judged_here = self.was_judged(comp_id, *file)?;
+-                        if outcome == Some(Verdict::Outdated) || !judged_here {
++                        if outcome == Some(Verdict::Outdated) || (!judged_here && false) {
+                             return Err(GatewayError::FileChanged);
+                         }
+                         if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {

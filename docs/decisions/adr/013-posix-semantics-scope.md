@@ -23,7 +23,7 @@ POSIX support via FUSE with explicit compatibility matrix.
 | fsync, fdatasync | Flush to durable (delta committed) |
 | extended attributes (xattr) | getxattr, setxattr, listxattr, removexattr |
 | POSIX file locks (fcntl) | Per-gateway lock state |
-| O_APPEND | Atomic append via delta |
+| O_APPEND | Atomic append via delta. Ist: not atomic between two clients, see "Two clients write to one file" |
 | O_CREAT, O_EXCL | Atomic create-if-not-exists |
 
 ### Supported (limited semantics)
@@ -52,6 +52,16 @@ refused with 409; a key `a/x` from S3 is not reachable over NFS until the direct
 that takes the name the file has by then. The log says which file each object is a version of, so a handle
 leads to its file on every node, after a restart, and whatever name the file has by now; it is `STALE` once the file is removed or replaced.
 mtime and ctime are when the file was last stored. S3 and the native API see an empty file as an empty object.
+
+#### Two clients write to one file (ist, 2026-12-25)
+
+A server stores a file as a whole, and a client writes a part of it. So a new version says in the
+log which object it was made from, and does nothing if the file is another one by then. The server
+then reads the file again, changes the same parts of it and stores that. Bytes that one client wrote
+stay unless another one writes the same bytes, whichever servers the two use. The same holds against an S3 PUT to the
+file's name. After 16 refusals in a row the client is told to ask again. `O_APPEND` from two
+clients at once is **not** atomic, whatever the table above says: each client says where its bytes
+go, as in NFS.
 
 #### Hard links are not built (ist, 2026-12-23)
 

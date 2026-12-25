@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1473,7 +1473,7 @@
+     /// Make them in `file`. `changed` is a file that has them.
+     fn make_in(&self, mut file: Vec<u8>, changed: &[u8]) -> Vec<u8> {
+         if let Some(size) = self.cut {
+-            file.truncate(size);
++            let _ = size;
+             file.resize(changed.len(), 0);
+         }
+         for (&start, &end) in &self.written {

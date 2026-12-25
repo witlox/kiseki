@@ -226,6 +226,9 @@ pub struct WriteRequest {
 pub struct NextVersion {
     /// The file.
     pub file: CompositionId,
+    /// The object that the file was when the new version was made from it. If
+    /// it is another one by now, the write is refused with `FileChanged`.
+    pub from: CompositionId,
     /// For a write that can be sent again.
     pub sends: Sends,
 }

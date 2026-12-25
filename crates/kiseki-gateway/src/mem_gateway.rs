@@ -296,6 +296,7 @@ fn name_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
         | kiseki_composition::error::CompositionError::NameTaken => {
             GatewayError::AlreadyExists(e.to_string())
         }
+        kiseki_composition::error::CompositionError::FileChanged => GatewayError::FileChanged,
         _ => GatewayError::Upstream(e.to_string()),
     }
 }
@@ -3476,7 +3477,9 @@ impl InMemoryGateway {
             };
             match self.log_change(&log, delete, "delete", deadline).await? {
                 // By this delete or by another one.
-                Became::Judged(Verdict::Made | Verdict::Refused) => return Ok(()),
+                Became::Judged(Verdict::Made | Verdict::Refused | Verdict::Outdated) => {
+                    return Ok(());
+                }
                 Became::Judged(Verdict::Elsewhere) | Became::Moved => {
                     self.pause_before_again(deadline).await?;
                 }
@@ -4760,7 +4763,7 @@ impl GatewayOps for InMemoryGateway {
                 .await?
             {
                 Became::Judged(Verdict::Made) => return Ok(()),
-                Became::Judged(Verdict::Refused) => {
+                Became::Judged(Verdict::Refused | Verdict::Outdated) => {
                     let refused = self.change_refused(tenant_id, &change, key.as_ref());
                     return Err(refused.await?);
                 }
@@ -4794,7 +4797,7 @@ impl GatewayOps for InMemoryGateway {
             .outcome(Judged::Change(change))?
         {
             Verdict::Made => Some(true),
-            Verdict::Refused => Some(false),
+            Verdict::Refused | Verdict::Outdated => Some(false),
             // It says nothing about the file.
             Verdict::Elsewhere => None,
         }
@@ -5371,7 +5374,7 @@ impl InMemoryGateway {
                             kiseki_common::ids::CompositionId(uuid::Uuid::new_v4())
                         });
                         let (ns, chunks) = (req.namespace_id, chunk_ids.clone());
-                        match req.continues.as_ref().map(|next| next.file) {
+                        match req.continues.as_ref().map(|next| (next.file, next.from)) {
                             Some(file) if !held => {
                                 comps.continue_file(id, ns, file, chunks, bytes_written)
                             }
@@ -5551,9 +5554,9 @@ impl InMemoryGateway {
             // asynchronous decoupled-ack producer re-encodes with
             // `Some(seq)` inside its branch so the hydrator-side
             // LWW guard engages on followers.
-            let comp_payload = if let Some(NextVersion { file, .. }) = req.continues {
+            let comp_payload = if let Some(NextVersion { file, from, .. }) = req.continues {
                 let node = NodeCreate {
-                    condition: NameCondition::Continues(file),
+                    condition: NameCondition::Continues { file, from },
                     ..NodeCreate::default()
                 };
                 let name = req.name.as_deref().unwrap_or_default();
@@ -5747,7 +5750,7 @@ impl InMemoryGateway {
                         "gateway write: emit_chunk_and_delta committed",
                     );
                     keep_whole().await?;
-                    if let Some((NextVersion { file, sends }, sent_as)) = sent_as {
+                    if let Some((NextVersion { file, sends, .. }, sent_as)) = sent_as {
                         // Whether the file still had a name is judged by the log.
                         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
                         self.await_applied(shard_id, deadline, "I-V2: flush", || async { Ok(seq) })
@@ -5759,6 +5762,13 @@ impl InMemoryGateway {
                             // log has this one, and it did nothing.
                             self.send_anew(sends, sent_as, comp_id.0);
                             return Err(outcome_unknown());
+                        }
+                        // Not judged here, though this store is past it: it came
+                        // with a base, and that has no row of it. A file that is
+                        // still there has gone on from another version.
+                        let judged_here = self.was_judged(comp_id, *file)?;
+                        if outcome == Some(Verdict::Outdated) || !judged_here {
+                            return Err(GatewayError::FileChanged);
                         }
                         if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
                             return Err(composition_missing(*file));

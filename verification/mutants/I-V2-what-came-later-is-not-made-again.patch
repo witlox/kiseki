@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -750,7 +750,7 @@
+             let later = std::mem::take(&mut buffer.changes);
+             let sent = buffer.sent.take();
+             buffer.changes = sent.map(|s| s.changes).unwrap_or_default();
+-            buffer.changes.append(later);
++            drop(later);
+             buffer.data = Arc::new(buffer.changes.make_in(data, &buffer.data));
+             buffer.from = from;
+         }

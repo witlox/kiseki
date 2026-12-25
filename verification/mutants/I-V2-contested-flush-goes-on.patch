@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -716,7 +716,7 @@
+             match self.send(file, &sent, again).await {
+                 Ok(stored) => last = Some(stored),
+                 Err(GatewayError::FileChanged)
+-                    if refused < MAX_REFUSED && began.elapsed() < MAX_CONTESTED =>
++                    if refused < MAX_REFUSED || began.elapsed() < MAX_CONTESTED =>
+                 {
+                     refused += 1;
+                     self.change_again(file).await?;

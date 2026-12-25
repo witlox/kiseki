@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -751,7 +751,6 @@
+         let now = self.contents(file, true).await;
+         let (from, data) = now.map_err(|e| match e {
+             // The clients' data waits here for a read that succeeds.
+-            GatewayError::Upstream(why) => GatewayError::ServiceUnavailable(why),
+             e => e,
+         })?;
+         if let Some(buffer) = self.buffers().get_mut(&file) {

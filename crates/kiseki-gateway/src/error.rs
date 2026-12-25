@@ -87,6 +87,11 @@ pub enum GatewayError {
     #[error("already exists: {0}")]
     AlreadyExists(String),
 
+    /// The new version of a file was made from one that is not the last any
+    /// more. Nothing was stored: make it again from the file as it is.
+    #[error("the file was changed meanwhile")]
+    FileChanged,
+
     /// The file would be larger than this server takes (POSIX `EFBIG`).
     #[error("file too large")]
     FileTooLarge,
