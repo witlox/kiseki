@@ -346,8 +346,9 @@ lease verbs):
 - Native object PUT — small payload (unary)
 - Streaming 16 MiB PUT — commit-on-close
 - Stream-interrupted before CommitStream
-- Native POSIX rename within / across shards (return
-  Unimplemented today; assertion structurally satisfied)
+- Native POSIX write, rename within a shard and across shards, and another
+  tenant's requests (since 2026-12-25 on real servers; before, the verbs
+  answered Unimplemented and the steps asserted nothing)
 - Native POSIX lease — exclusive write (acquire / held / release)
 
 What's deferred (the remaining 23 scenarios, broken down):
@@ -363,7 +364,6 @@ What's deferred (the remaining 23 scenarios, broken down):
 | @perf @smoke | 2 | Phase 8 measurement (gates the ADR `Accepted` flip) |
 | @resource-limits | 1 | Per-tenant stream cap bookkeeping at the server (the unit-level RAII guard is in the client) |
 | @auth (cert revocation) | 1 | CRL re-validation task + mid-stream tear-down |
-| @posix Fsync visibility | 1 | POSIX inode bridging at the GatewayOps layer |
 | @posix multipart-via-cap | 1 | Stream-cap → multipart auto-promotion |
 | @clock | 2 | Clock-skew metric wiring + alarm path |
 | @objects idempotency dedup | 1 | Idempotency-key dedup window at the native gateway |

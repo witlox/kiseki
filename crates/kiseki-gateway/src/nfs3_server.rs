@@ -161,6 +161,10 @@ fn path_failure(e: &crate::error::GatewayError) -> u32 {
 fn rename_failure(e: &crate::error::GatewayError) -> u32 {
     match e {
         crate::error::GatewayError::InvalidArgument(_) => status::NFS3ERR_INVAL,
+        // RFC 1813 §3.3.14, of a file and a directory.
+        crate::error::GatewayError::IsADirectory | crate::error::GatewayError::NotADirectory => {
+            status::NFS3ERR_EXIST
+        }
         e => absent_or_retry(e),
     }
 }

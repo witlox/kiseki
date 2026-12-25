@@ -3360,10 +3360,10 @@ mod nfs_names {
         let a = node(&gw);
         a.write_named("f", vec![1; 64]).await.unwrap();
         a.mkdir("d").await.unwrap();
-        for (from, to) in [("f", "d"), ("d", "f")] {
-            let refused = a.rename_file(from, to).await;
-            assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
-        }
+        let refused = a.rename_file("f", "d").await;
+        assert!(matches!(refused, Err(GatewayError::IsADirectory)));
+        let refused = a.rename_file("d", "f").await;
+        assert!(matches!(refused, Err(GatewayError::NotADirectory)));
         assert_eq!(size(&a, "f").await, Some(64));
     }
 

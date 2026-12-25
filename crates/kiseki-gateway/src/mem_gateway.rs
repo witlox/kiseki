@@ -3161,6 +3161,14 @@ impl InMemoryGateway {
         )
     }
 
+    /// Whether the namespace takes changes.
+    fn writable(&self, ns: kiseki_common::ids::NamespaceId) -> Result<(), GatewayError> {
+        match self.namespace_meta.read().get(&ns) {
+            Some(meta) if meta.read_only => Err(GatewayError::ReadOnlyNamespace),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether an object's name can be a directory's.
     fn may_have_directories(
         &self,
@@ -3315,14 +3323,25 @@ impl InMemoryGateway {
         key: &dyn NameKey,
     ) -> Result<Vec<(ListedFile, kiseki_composition::Composition)>, GatewayError> {
         let comps = self.compositions.as_ref();
-        let mut out = Vec::with_capacity(names.len());
+        let mut out: Vec<(ListedFile, _)> = Vec::with_capacity(names.len());
+        // Files that took a listed name since.
+        let mut moved = std::collections::HashMap::new();
         for (name, object, file) in names {
             // Pull the composition for size + tenant filter.
             let found = match comps.get(object) {
                 Ok(object) => Some(FoundFile { file, name, object }),
-                // Replaced since the names were listed, or removed.
+                // Replaced since the names were listed, or removed. It may have
+                // been renamed as well, and had this name then.
                 Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
-                    self.find_file(namespace_id, FileRef::Name(&name), key)?
+                    if let Some(now) = self.find_file(namespace_id, FileRef::Id(file), key)? {
+                        Some(FoundFile { name, ..now })
+                    } else {
+                        let now = self.find_file(namespace_id, FileRef::Name(&name), key)?;
+                        if let Some(now) = &now {
+                            moved.insert(now.file, now.name.clone());
+                        }
+                        now
+                    }
                 }
                 Err(e) => return Err(composition_error(&e)),
             };
@@ -3334,10 +3353,17 @@ impl InMemoryGateway {
                     name,
                     file,
                     object: object.id,
+                    kind: match object.node.kind {
+                        NodeKind::File => NodeKind::File,
+                        NodeKind::Directory => NodeKind::Directory,
+                        NodeKind::Symlink(_) => NodeKind::Symlink(()),
+                    },
                 };
                 out.push((listed, object));
             }
         }
+        // One that had another listed name is not there twice.
+        out.retain(|(f, _)| moved.get(&f.file).is_none_or(|name| *name == f.name));
         Ok(out)
     }
 
@@ -3715,6 +3741,28 @@ impl GatewayOps for InMemoryGateway {
             return Err(unconfirmed_namespace(namespace_id));
         }
         self.names_readable(namespace_id).await
+    }
+
+    async fn posix_namespace(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        let absent = || GatewayError::NamespaceNotFound("no such namespace".into());
+        // I-T1: another tenant's is looked for as one that is nowhere, so the
+        // answer, and how long it takes, are the same.
+        let foreign = self.is_foreign(tenant_id, namespace_id);
+        let nowhere = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v4());
+        let asked = if foreign { nowhere } else { namespace_id };
+        self.await_object_read_floor(asked).await?;
+        if !self.await_posix_read_floor(asked).await? || foreign {
+            return Err(absent());
+        }
+        self.names_readable(namespace_id).await?;
+        // The floor may have brought the namespace.
+        let known = self.compositions.namespace(namespace_id);
+        let ours = known.is_some_and(|ns| same_tenant(ns.tenant_id, tenant_id));
+        ours.then_some(()).ok_or_else(absent)
     }
 
     async fn presented_read_floor(
@@ -4358,11 +4406,7 @@ impl GatewayOps for InMemoryGateway {
         name: &str,
         node: NodeCreate,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
-        if let Some(meta) = self.namespace_meta.read().get(&namespace_id) {
-            if meta.read_only {
-                return Err(GatewayError::ReadOnlyNamespace);
-            }
-        }
+        self.writable(namespace_id)?;
         // As a rename: a write acknowledged before this must be in the log
         // before it, or that write takes the name from it.
         self.await_delete_floor(namespace_id).await?;
@@ -4496,6 +4540,7 @@ impl GatewayOps for InMemoryGateway {
         requested_ns: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
+        self.writable(requested_ns)?;
         let ReadFloor { confirmed, until } = self.await_delete_floor(requested_ns).await?;
         self.await_incorporated(&[composition_id], until).await?;
         let row = self.compositions.get(composition_id);
@@ -4689,6 +4734,7 @@ impl GatewayOps for InMemoryGateway {
         sends: &Sends,
     ) -> Result<(), GatewayError> {
         let ns = change.namespace_id;
+        self.writable(ns)?;
         // As a delete: a write acknowledged before this must be in the log
         // before it, or that write takes the new name back.
         let confirmed = self.await_delete_floor(ns).await?.confirmed;
@@ -6304,6 +6350,50 @@ mod chunking_tests {
         let rows = rows.unwrap();
         let there: Vec<_> = rows.iter().map(|(f, _)| (&*f.name, f.object)).collect();
         assert_eq!(there, [("f", now)]);
+
+        // Renamed to "f", too: it had the name when the names were listed.
+        let listed = vec![("before".to_owned(), gone, now)];
+        let rows = gw.rows_of(tenant, namespace, listed, key.as_ref());
+        let rows = rows.unwrap();
+        let there: Vec<_> = rows.iter().map(|(f, _)| (&*f.name, f.object)).collect();
+        assert_eq!(there, [("before", now)]);
+    }
+
+    /// The same when "y" is renamed over "x" between the two steps: the file is
+    /// listed once, by the name it has.
+    #[tokio::test]
+    async fn a_file_renamed_over_another_is_listed_once() {
+        use crate::ops::GatewayOps as _;
+        let (gw, tenant, namespace) = build_gateway().await;
+        let put = |name: &str| crate::ops::WriteRequest {
+            tenant_id: tenant,
+            namespace_id: namespace,
+            data: name.as_bytes().to_vec(),
+            name: Some(name.into()),
+            conditional: None,
+            workflow_ref: None,
+            idempotency_key: None,
+            forwarded_from_node: None,
+            comp_id_override: None,
+            tier: None,
+            surface: crate::ops::WriteSurface::S3,
+            continues: None,
+            content_type: None,
+        };
+        let x = gw.write(put("x")).await.unwrap().composition_id;
+        let y = gw.write(put("y")).await.unwrap().composition_id;
+        let key = gw.name_key(tenant, namespace).await.unwrap().unwrap();
+        // As the snapshot had them.
+        let names = gw.compositions.list_names(namespace, None, key.as_ref());
+        let names = names.unwrap();
+        assert_eq!(names.len(), 2);
+        gw.compositions
+            .bind_name(namespace, "x", y, key.as_ref())
+            .unwrap();
+        gw.compositions.delete(x).ok();
+        let rows = gw.rows_of(tenant, namespace, names, key.as_ref()).unwrap();
+        let there: Vec<_> = rows.iter().map(|(f, _)| (&*f.name, f.file)).collect();
+        assert_eq!(there, [("x", y)]);
     }
 
     /// Another tenant's namespace is not one's own to have created.

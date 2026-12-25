@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index d145cdee..0e08e071 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2929,7 +2929,7 @@
-                 Ok(object) => Some(FoundFile { file, name, object }),
-                 // Replaced since the names were listed, or removed.
-                 Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
--                    self.find_file(namespace_id, FileRef::Name(&name), key)?
-+                    None // MUTANT
-                 }
-                 Err(e) => return Err(composition_error(&e)),
-             };
+@@ -3336,7 +3336,7 @@ impl InMemoryGateway {
+                     if let Some(now) = self.find_file(namespace_id, FileRef::Id(file), key)? {
+                         Some(FoundFile { name, ..now })
+                     } else {
+-                        let now = self.find_file(namespace_id, FileRef::Name(&name), key)?;
++                        let now = None::<FoundFile>;
+                         if let Some(now) = &now {
+                             moved.insert(now.file, now.name.clone());
+                         }

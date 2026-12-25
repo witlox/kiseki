@@ -109,7 +109,7 @@ const NAME_KEY_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// I-L7: every request checks the tenant's key before it uses the names and
 /// the data that this server holds in memory. With no requests, this check removes them
-/// after a crypto-shred.
+/// after a crypto-shred. It also stores what was written long ago.
 async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsContext<G>>) {
     loop {
         tokio::time::sleep(NAME_KEY_CHECK).await;
@@ -117,8 +117,14 @@ async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsContex
         if ctx.holds_clear_text() {
             // A missing key is not a shred: what is held stays.
             let _ = ctx.names_readable().await;
+            ctx.store_old(NAME_KEY_CHECK).await;
         }
     }
+}
+
+/// Run that for `ctx` for as long as it is there.
+pub(crate) fn watch_keys<G: GatewayOps + Send + Sync + 'static>(ctx: &Arc<NfsContext<G>>) {
+    tokio::spawn(end_names_with_their_keys(Arc::downgrade(ctx)));
 }
 
 /// Phase 15c.4 — same as `serve_nfs_listener` plus an optional
@@ -143,10 +149,20 @@ pub async fn serve_nfs_listener_with_mgr<G: GatewayOps + Send + Sync + 'static>(
         storage_nodes,
         mds_layout_manager,
     ));
+    serve_files(listener, ctx, shutdown, tls).await;
+}
+
+/// The same for a file layer that others on this node use too.
+pub async fn serve_files<G: GatewayOps + Send + Sync + 'static>(
+    listener: TcpListener,
+    ctx: Arc<NfsContext<G>>,
+    shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
+    tls: Option<Arc<ServerConfig>>,
+) {
     if let Ok(addr) = listener.local_addr() {
         tracing::info!(addr = %addr, "NFS server listening (NFSv3 + NFSv4.2)");
     }
-    tokio::spawn(end_names_with_their_keys(Arc::downgrade(&ctx)));
+    watch_keys(&ctx);
     // Convert to tokio listener for async accept. The std listener
     // was set_nonblocking(true) + busy-looped before; tokio's
     // listener gives us proper readiness notification + cooperative

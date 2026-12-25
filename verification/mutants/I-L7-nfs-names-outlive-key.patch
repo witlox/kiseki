@@ -1,7 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 82cf0cb9..abd7e968 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2716,7 +2716,8 @@
+@@ -3741,7 +3741,8 @@ impl GatewayOps for InMemoryGateway {
          if !self.await_posix_read_floor(namespace_id).await? {
              return Err(unconfirmed_namespace(namespace_id));
          }
@@ -10,4 +11,4 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 +        Ok(())
      }
  
-     async fn presented_read_floor(
+     async fn posix_namespace(

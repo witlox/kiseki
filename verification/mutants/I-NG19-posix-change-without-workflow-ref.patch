@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -205,7 +205,7 @@
+         self.enforce_tenant(principal, &tenant).await?;
+         let ns = ns_from_proto(namespace)?;
+         let mut unattributed = false;
+-        if change {
++        if change && false {
+             let present = workflow_ref_bytes(&control.workflow_ref)?.is_some();
+             unattributed = self
+                 .apply_workflow_ref_policy(principal, tenant, present)

@@ -70,21 +70,21 @@ trait NativeGatewayService {
         -> Result<CompleteMultipartResponse, NativeError>;
     async fn abort_multipart(&self, req: AbortMultipartRequest) -> Result<AbortMultipartResponse, NativeError>;
 
-    // ---- POSIX verbs (handle-token-based, partial-visible-on-fsync, I-NG3) ----
+    // ---- POSIX verbs (amended 2026-12-25, see below; I-NG3) ----
     async fn path_lookup(&self, req: PathLookupRequest) -> Result<PathLookupResponse, NativeError>;
-    async fn open(&self, req: OpenRequest) -> Result<OpenResponse, NativeError>;
-    async fn read(&self, req: ReadRequest) -> Result<ReadResponse, NativeError>;
-    async fn read_stream(&self, req: ReadRequest) -> Result<BoxStream<ReadChunk>, NativeError>;
-    async fn write(&self, req: WriteRequest) -> Result<WriteResponse, NativeError>;
-    async fn write_stream(&self, stream: BoxStream<WriteChunk>) -> Result<WriteResponse, NativeError>;
-    async fn fsync(&self, req: FsyncRequest) -> Result<FsyncResponse, NativeError>;
-    async fn close(&self, req: CloseRequest) -> Result<CloseResponse, NativeError>;
-    async fn setattr(&self, req: SetattrRequest) -> Result<SetattrResponse, NativeError>;
     async fn getattr(&self, req: GetattrRequest) -> Result<GetattrResponse, NativeError>;
-    async fn read_dir(&self, req: ReadDirRequest) -> Result<BoxStream<ReadDirEntry>, NativeError>;
+    async fn setattr(&self, req: SetattrRequest) -> Result<SetattrResponse, NativeError>;
+    async fn read_dir(&self, req: ReadDirRequest) -> Result<ReadDirResponse, NativeError>;
+    async fn create(&self, req: CreateRequest) -> Result<CreateResponse, NativeError>;
     async fn mkdir(&self, req: MkdirRequest) -> Result<MkdirResponse, NativeError>;
+    async fn symlink(&self, req: SymlinkRequest) -> Result<SymlinkResponse, NativeError>;
+    async fn readlink(&self, req: ReadlinkRequest) -> Result<ReadlinkResponse, NativeError>;
     async fn unlink(&self, req: UnlinkRequest) -> Result<UnlinkResponse, NativeError>;
+    async fn rmdir(&self, req: RmdirRequest) -> Result<RmdirResponse, NativeError>;
     async fn rename_within_shard(&self, req: RenameRequest) -> Result<RenameResponse, NativeError>;
+    async fn read(&self, req: ReadRequest) -> Result<ReadResponse, NativeError>;
+    async fn write(&self, req: WriteRequest) -> Result<WriteResponse, NativeError>;
+    async fn fsync(&self, req: FsyncRequest) -> Result<FsyncResponse, NativeError>;
 
     // ---- Lease-based RMW (I-NG10, I-NG12, I-NG14) ----
     async fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<AcquireLeaseResponse, NativeError>;
@@ -102,6 +102,19 @@ trait NativeGatewayService {
 ```
 
 The Rust types are the source of truth. `kiseki-proto` keeps a `.proto` file that mirrors them for the gRPC binding — derived from the Rust types, not the other way around. Postcard-shaped bindings serialize the same Rust types directly.
+
+**POSIX verbs, amendment of 2026-12-25 (architect default; the owner may reverse).** The first version of these verbs named a file by a 64-bit inode, and had the client `open` it for a signed handle token. Neither was built. Since then a file has an identity of its own that a rename keeps (ADR-040 rev 9), and the NFS server has a file layer that knows about names, unsent writes and repeated requests. So:
+
+- **A node is its kind and its 16-byte id.** The root has no id. The id is what the store gives the file, and it is never used again.
+- **There is no `open`, no `close` and no handle token.** The server keeps nothing for a client that has a file open. Who may do what is decided for each request, from the certificate and the namespace.
+- **Each verb is one operation of the NFS server's file layer** (`nfs_ops.rs::NfsContext`), and both use the same instance for a namespace. Two of them would each hold unsent writes to one file.
+- **`write` takes a byte range**, `stable` or not, and answers with the server's write verifier, as NFSv3 does. `fsync` answers with it too. If the two differ, the client writes again.
+- **Unsynced data is not kept against newer data.** If the file was stored through another server since, the server puts unsynced writes into the newer file only for a client that asks for them, by `fsync` (or COMMIT, in NFS). For anybody else it drops them and has another verifier, so a mount that is gone overwrites nothing, and one that is there writes again. After one to two minutes the server stores by itself what nobody synced, by the same rule.
+- **"Ask again" (`EAGAIN`) means that nothing was cut off.** Once a file has its new size, the answer is that size, even if this server cannot confirm the rest of the attributes. A repeated `mkdir` or `symlink` is known by its idempotency key.
+- **`create` opens, truncates or makes exclusively.** An exclusive one carries 8 bytes by which a repeated request is known.
+- **`read_dir` answers in parts**, resumed after the last name. An object that has no name is not listed.
+- **Every request meets the POSIX read floor first** (I-V3), after the tenant's ownership of the namespace was checked (I-T1). Another tenant's namespace is answered as one that does not exist, after the same waiting.
+- **Streams are not built.** One `read` returns at most 64 MiB.
 
 ### §1.2 Control envelope (every mutating call)
 
@@ -149,6 +162,8 @@ Every response carries `topology_version: u64` so clients detect stale topology 
 | `Unavailable { reason }` | node draining, leader unknown | gRPC `unavailable`, status byte 0x19 |
 | `NotLeader { leader_node_id }` | redirect | gRPC `failed_precondition` w/ metadata; status byte 0x1A w/ payload |
 | `Internal { reason }` | unhandled bug | gRPC `internal`, status byte 0x1F |
+
+**Reasons of the POSIX verbs (2026-12-25).** The reason is the name of an errno and nothing else (`kiseki_proto::native_contract::posix_errno`): for example `ENOENT` for a name that leads to nothing, `ESTALE` for a node that is gone, `EXDEV` for a rename across shards. `EKEYREVOKED` says that the tenant's key is destroyed. No name and no path of a tenant is in it. What is refused before the verb runs, such as a certificate or a missing `workflow_ref`, has its own reason.
 
 The variant + reason string is the canonical signal; bindings preserve both. The mapping table above is `error-taxonomy.md` material.
 
@@ -682,6 +697,8 @@ x.509 certs may carry multiple SAN URI extensions. The canonicalization helper s
 
 ### §5.4 Inode allocation discipline (resolves F-M3)
 
+**Not built; replaced on 2026-12-25 for the POSIX verbs** by the 16-byte file id of §1.1, which is random and never used again. A node that is gone answers `ESTALE`. The text below is history, except that leases still name a 64-bit inode.
+
 Inodes are allocated by the composition store via a per-namespace monotonic 64-bit counter (`next_inode_per_namespace`), persisted in the fjall meta keyspace alongside `last_applied_seq`. Inodes are **never reused**, even after unlink + GC. At 4 billion inode allocations / sec for ~146 years before u64 wraps. Stale handle tokens whose `inode` no longer exists in the namespace return `Unauthenticated{inode_orphaned}` on next op + emit `kiseki_native_handle_orphaned_inode_total{tenant}`.
 
 ### §5.5 Cert revocation mid-session (A-NG17 / F-NG8)
@@ -804,6 +821,8 @@ Per I-NG6a/b/c + A-NG7 (resolves F-C1, F-H5):
 ---
 
 ## §11 POSIX handle tokens
+
+**Not built (2026-12-25).** No verb issues or takes a handle token, see §1.1. I-NG6b, which needs one, is not built either, and nor is a namespace whose encryption boundary can change under an open file. Of §9, a lease is not yet tied to a node of the POSIX verbs.
 
 POSIX inode handles (`open` → `handle_token`) are opaque, server-signed tokens that encode at-open-time state. Token contents:
 

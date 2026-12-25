@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index c1c7b3e1..3c7614b1 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -593,7 +593,7 @@
-         let sent = self.buffers().get(&file).and_then(|b| b.sent.clone());
-         let again = sent
-             .as_ref()
--            .is_some_and(|s| s.edit.as_ref() == Some(&edit));
-+            .is_some_and(|s| s.edit.as_ref() == Some(&edit) && false); // MUTANT
+@@ -596,7 +596,7 @@ impl<G: GatewayOps> NfsContext<G> {
+     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+         let again = self.buffers().get(&file).is_some_and(|b| {
+             let sent = b.sent.as_ref();
+-            sent.is_some_and(|s| s.edit.as_ref() == Some(&edit))
++            sent.is_some_and(|s| s.edit.as_ref() == Some(&edit) && false) // MUTANT
+         });
          if !again {
-             if sent.is_some() {
-                 // If the log has it already, others may have stored the file
+             self.edit_locked(file, &edit).await?;

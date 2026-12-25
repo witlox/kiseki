@@ -1,0 +1,24 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 82cf0cb9..7d87e64b 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3752,7 +3752,7 @@ impl GatewayOps for InMemoryGateway {
+         let absent = || GatewayError::NamespaceNotFound("no such namespace".into());
+         // I-T1: another tenant's is looked for as one that is nowhere, so the
+         // answer, and how long it takes, are the same.
+-        let foreign = self.is_foreign(tenant_id, namespace_id);
++        let foreign = false;
+         let nowhere = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v4());
+         let asked = if foreign { nowhere } else { namespace_id };
+         self.await_object_read_floor(asked).await?;
+@@ -3762,8 +3762,8 @@ impl GatewayOps for InMemoryGateway {
+         self.names_readable(namespace_id).await?;
+         // The floor may have brought the namespace.
+         let known = self.compositions.namespace(namespace_id);
+-        let ours = known.is_some_and(|ns| same_tenant(ns.tenant_id, tenant_id));
+-        ours.then_some(()).ok_or_else(absent)
++        let _ = tenant_id;
++        known.map(|_| ()).ok_or_else(absent)
+     }
+ 
+     async fn presented_read_floor(

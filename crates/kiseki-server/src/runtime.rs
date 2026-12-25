@@ -3522,7 +3522,9 @@ pub async fn run_main(
         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,
     };
 
-    let nfs_gw = kiseki_gateway::nfs::NfsGateway::new(Arc::clone(&gw));
+    let nfs_gw = kiseki_gateway::nfs::NfsGateway::new(
+        Arc::clone(&gw) as Arc<dyn kiseki_gateway::ops::GatewayOps>
+    );
     let nfs_addr = cfg.nfs_addr;
 
     // Phase 15c.4 — construct the shared MdsLayoutManager BEFORE
@@ -3655,19 +3657,24 @@ pub async fn run_main(
     // post-async-native conversion the listener uses tokio::net and
     // each connection becomes a tokio task. No more std::thread::spawn,
     // no more block_on into a dedicated NFS runtime.
-    tokio::spawn(async move {
-        kiseki_gateway::nfs_server::serve_nfs_listener_with_mgr(
-            nfs_listener,
+    //
+    // The native POSIX verbs work on the same file layer: two of them would
+    // each hold unsent writes to one file.
+    let bootstrap_files = Arc::new(
+        kiseki_gateway::nfs_ops::NfsContext::with_storage_nodes_and_mgr(
             nfs_gw,
             bootstrap_tenant,
             bootstrap_ns,
             nfs_storage_nodes,
             pnfs_layout_mgr_for_nfs,
-            None,
-            nfs_tls_for_thread,
-        )
-        .await;
-    });
+        ),
+    );
+    tokio::spawn(kiseki_gateway::nfs_server::serve_files(
+        nfs_listener,
+        Arc::clone(&bootstrap_files),
+        None,
+        nfs_tls_for_thread,
+    ));
 
     // Bug 10 fix: minimal portmapper / RPCBIND listener (RFC 1057).
     // Without this, unmodified Linux `mount -t nfs -o vers=3` clients
@@ -4466,6 +4473,7 @@ pub async fn run_main(
         // requires workflow_ref until the tenant store carries the flag (D34a).
         .with_unattributed_writes_counter(native_writes_unattributed),
     );
+    native_server.files().insert(bootstrap_files);
     native_server.set_proxy_fallback_enabled(proxy_fallback_enabled);
     // ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
     // its native lease store into drain mode (and a cancel takes it out).
@@ -4566,8 +4574,8 @@ pub async fn run_main(
                 // PutObjectChunk payload doesn't get OutOfRange'd at
                 // the codec boundary. Encoding cap covers GET
                 // responses with similarly large payloads.
-                .max_decoding_message_size(64 * 1024 * 1024)
-                .max_encoding_message_size(64 * 1024 * 1024);
+                .max_decoding_message_size(kiseki_proto::native_contract::GRPC_MAX_MESSAGE)
+                .max_encoding_message_size(kiseki_proto::native_contract::GRPC_MAX_MESSAGE);
                 let native_svc = tonic::service::interceptor::InterceptedService::new(
                     native_inner,
                     move |req: tonic::Request<()>| native_intercept_for_tonic.intercept(req),

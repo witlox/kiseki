@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3364,7 +3364,7 @@
+             }
+         }
+         // One that had another listed name is not there twice.
+-        out.retain(|(f, _)| moved.get(&f.file).is_none_or(|name| *name == f.name));
++        out.retain(|(f, _)| moved.get(&f.file).is_none_or(|name| *name == f.name || !name.is_empty()));
+         Ok(out)
+     }
+ 

@@ -1,9 +1,10 @@
 diff --git a/crates/kiseki-gateway/src/ops.rs b/crates/kiseki-gateway/src/ops.rs
+index 1374ce79..cefe78fa 100644
 --- a/crates/kiseki-gateway/src/ops.rs
 +++ b/crates/kiseki-gateway/src/ops.rs
-@@ -553,7 +553,7 @@
+@@ -794,7 +794,7 @@ pub trait GatewayOps: Send + Sync {
  #[async_trait::async_trait]
- impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
+ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
      async fn fsync_pending(&self) -> Result<(), GatewayError> {
 -        (**self).fsync_pending().await
 +        Ok(())

@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 6dedc6df..baeda64f 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1230,7 +1230,7 @@
+@@ -1422,7 +1422,7 @@ impl<G: GatewayOps> NfsContext<G> {
          }
          let node = NodeCreate {
              kind,
 -            condition: NameCondition::Absent,
 +            condition: NameCondition::Any, // MUTANT
+             verifier: by,
              ..NodeCreate::default()
          };
-         let id = self

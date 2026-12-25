@@ -16,11 +16,7 @@
 //! `grpc` and `tcp_framed` adapters live in sibling modules and own
 //! the wire decode.
 //!
-//! POSIX verbs (`open`, `read`, `write`, ...) are not bridged here.
-//! The grpc adapter returns `Status::unimplemented` for them;
-//! TCP-framed dispatch surfaces them as `UnknownVerb`. Bridging to a
-//! real inode store is a Phase 2/4 follow-up in
-//! `specs/implementation/adr-042-native-gateway.md`.
+//! The POSIX verbs are in the module [`super::posix`].
 
 #![allow(clippy::too_many_lines)]
 // Native data-service handlers share the binding-agnostic `async fn`
@@ -93,6 +89,8 @@ pub struct ServerImpl {
     /// I-NG23: lease grants and releases are recorded here. `None` in
     /// tests that do not care; the runtime always wires the cluster log.
     audit: Option<Arc<dyn kiseki_audit::AuditOps + Send + Sync>>,
+    /// What the POSIX verbs work on, shared with the NFS server.
+    files: Arc<super::posix::FilesOf>,
 }
 
 /// Topology snapshot (server side). The data-path runtime updates this
@@ -154,6 +152,7 @@ impl ServerImpl {
             proxy_fallback_enabled: AtomicBool::new(true),
             proxy_client: None,
             audit: None,
+            files: Arc::default(),
         }
     }
 
@@ -197,7 +196,7 @@ impl ServerImpl {
     /// record is system-scoped: the probed tenant's own trail is owed
     /// (D31b). A refusal has no effect to withhold, so a failed append is
     /// logged and the request is refused either way.
-    async fn enforce_tenant(
+    pub(super) async fn enforce_tenant(
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         payload_tenant: &OrgId,
@@ -393,7 +392,7 @@ impl ServerImpl {
     /// write: the caller counts it with [`Self::count_unattributed`] once
     /// the write has succeeded (adversary F2: counting before the write
     /// counted failed attempts).
-    async fn apply_workflow_ref_policy(
+    pub(super) async fn apply_workflow_ref_policy(
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         tenant: OrgId,
@@ -436,7 +435,12 @@ impl ServerImpl {
     /// (`kiseki_native_writes_unattributed_total{tenant}`). A request a
     /// peer proxied here (`forwarded_from_node` set) was counted at its
     /// origin, so it is not counted again (adversary F3).
-    fn count_unattributed(&self, unattributed: bool, cf: &np::ControlFields, tenant: OrgId) {
+    pub(super) fn count_unattributed(
+        &self,
+        unattributed: bool,
+        cf: &np::ControlFields,
+        tenant: OrgId,
+    ) {
         if !unattributed || cf.forwarded_from_node.is_some() {
             return;
         }
@@ -560,6 +564,12 @@ impl ServerImpl {
         &self.ops
     }
 
+    /// The file layers that the POSIX verbs work on.
+    #[must_use]
+    pub fn files(&self) -> &Arc<super::posix::FilesOf> {
+        &self.files
+    }
+
     /// Borrow the signing-key store. Used by tests.
     #[must_use]
     pub fn signing_keys(&self) -> &Arc<SigningKeys> {
@@ -590,7 +600,7 @@ fn require_control(c: &Option<np::ControlFields>) -> Result<&np::ControlFields, 
 }
 
 #[allow(clippy::result_large_err)]
-fn validate_idempotency_key(key: &[u8]) -> Result<(), Status> {
+pub(super) fn validate_idempotency_key(key: &[u8]) -> Result<(), Status> {
     if !kiseki_common::spiffe_san_kernel::idempotency_key_len_valid(key.len() as u64) {
         return Err(Status::invalid_argument(
             "idempotency_key must be 1..=64 bytes",
@@ -600,7 +610,7 @@ fn validate_idempotency_key(key: &[u8]) -> Result<(), Status> {
 }
 
 #[allow(clippy::result_large_err)]
-fn org_from_proto(o: Option<&kiseki_proto::v1::OrgId>) -> Result<OrgId, Status> {
+pub(super) fn org_from_proto(o: Option<&kiseki_proto::v1::OrgId>) -> Result<OrgId, Status> {
     let s = o.ok_or_else(|| Status::invalid_argument("tenant_id required"))?;
     let uuid = uuid::Uuid::parse_str(&s.value)
         .map_err(|e| Status::invalid_argument(format!("tenant_id: {e}")))?;
@@ -675,7 +685,9 @@ fn enforce_san_payload_tenant_match(
 }
 
 #[allow(clippy::result_large_err)]
-fn ns_from_proto(o: Option<&kiseki_proto::v1::NamespaceId>) -> Result<NamespaceId, Status> {
+pub(super) fn ns_from_proto(
+    o: Option<&kiseki_proto::v1::NamespaceId>,
+) -> Result<NamespaceId, Status> {
     let s = o.ok_or_else(|| Status::invalid_argument("namespace_id required"))?;
     let uuid = uuid::Uuid::parse_str(&s.value)
         .map_err(|e| Status::invalid_argument(format!("namespace_id: {e}")))?;
@@ -734,6 +746,7 @@ fn map_gateway_error(e: GatewayError) -> Status {
         e @ GatewayError::FileChanged => Status::aborted(e.to_string()),
         // Of the NFS server's own names.
         e @ (GatewayError::NotADirectory
+        | GatewayError::IsADirectory
         | GatewayError::DirectoryNotEmpty
         | GatewayError::NameTooLong) => Status::failed_precondition(e.to_string()),
         GatewayError::InsufficientStorage(m) => Status::resource_exhausted(m),
@@ -773,7 +786,7 @@ fn map_gateway_error(e: GatewayError) -> Status {
 }
 
 #[allow(clippy::result_large_err)]
-fn workflow_ref_bytes(s: &str) -> Result<Option<[u8; 16]>, Status> {
+pub(super) fn workflow_ref_bytes(s: &str) -> Result<Option<[u8; 16]>, Status> {
     if s.is_empty() {
         return Ok(None);
     }
@@ -1411,19 +1424,6 @@ impl ServerImpl {
             .await
             .map_err(map_gateway_error)?;
         Ok(np::AbortMultipartResponse {})
-    }
-
-    /// POSIX `Fsync` — drives the gateway's `fsync_pending` hook
-    /// chain even without a bridged inode model. No principal needed
-    /// (it's an unauthenticated cluster-wide flush trigger today;
-    /// authenticated/per-handle Fsync lands with the POSIX bridging
-    /// follow-up).
-    pub async fn fsync(&self) -> Result<np::FsyncResponse, Status> {
-        self.ops.fsync_pending().await.map_err(map_gateway_error)?;
-        Ok(np::FsyncResponse {
-            fsynced_lsn: 0,
-            shard_id: None,
-        })
     }
 
     // ----- Lease verbs -----

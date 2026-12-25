@@ -554,3 +554,51 @@ async fn a_native_read_by_name_follows_a_replacement() {
         assert_eq!(server().head_object(&who, head).await.is_ok(), there);
     }
 }
+
+/// I-NG4 (I-L8): the native verb says so with its reason, and a name in the
+/// same shard is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_native_rename_says_exdev() {
+    use kiseki_gateway::native::tcp_framed::TcpFramedPrincipal;
+    use kiseki_gateway::native::{ServerImpl, SigningKeys};
+    use kiseki_proto::v1::native as np;
+
+    let cluster = Cluster::new();
+    let gw = Arc::new(cluster.live());
+    let [from, near, far] = cluster.three_names(&gw).await;
+    let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
+    let keys = Arc::new(SigningKeys::new(&key, 60_000));
+    let server = ServerImpl::new(Arc::clone(&gw) as _, keys);
+    let san = format!("spiffe://kiseki/tenant/{}", TENANT.0);
+    let by = TcpFramedPrincipal::new(san.as_str(), kiseki_proto::native_contract::ConnectionId(1));
+    let root = np::Node {
+        kind: np::NodeKind::Root.into(),
+        id: vec![],
+    };
+    let rename = |to: &str| np::RenameRequest {
+        control: Some(np::ControlFields {
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: TENANT.0.to_string(),
+            }),
+            idempotency_key: vec![1; 8],
+            ..Default::default()
+        }),
+        namespace_id: Some(kiseki_proto::v1::NamespaceId {
+            value: NS.0.to_string(),
+        }),
+        src_parent: Some(root.clone()),
+        src_name: from.clone(),
+        dst_parent: Some(root.clone()),
+        dst_name: to.into(),
+    };
+    let refused = server.rename_within_shard(&by, rename(&far)).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refused.message(), "EXDEV");
+    let there = names(&gw).await;
+    assert!(there.iter().any(|n| n.0 == from));
+    let done = server.rename_within_shard(&by, rename(&near)).await;
+    done.unwrap();
+    let there = names(&gw).await;
+    assert!(there.iter().all(|n| n.0 != from));
+}

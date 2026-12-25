@@ -87,6 +87,10 @@ pub enum GatewayError {
     #[error("already exists: {0}")]
     AlreadyExists(String),
 
+    /// It is a directory, and the request is for something else.
+    #[error("a directory has this name")]
+    IsADirectory,
+
     /// The new version of a file was made from one that is not the last any
     /// more. Nothing was stored: make it again from the file as it is.
     #[error("the file was changed meanwhile")]

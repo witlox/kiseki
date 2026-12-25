@@ -1,0 +1,13 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -855,9 +855,8 @@
+         use fjall::Readable as _;
+         // `Keyspace::prefix` reads what is there when it gets to it, so a file
+         // renamed meanwhile would be missing, or there twice.
+-        let snap = self.db.snapshot();
+         let mut out = Vec::new();
+-        for entry in snap.prefix(&self.names, ns.0.as_bytes()) {
++        for entry in self.names.prefix(ns.0.as_bytes()) {
+             let (k, v) = entry.into_inner()?;
+             let (_, token) = decode_name_key(&k)?;
+             let NameRow { id, file, sealed } = decode_name_row(&v)?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -43,7 +43,7 @@
+     /// Use `files` for its namespace. The NFS server brings its own.
+     pub fn insert(&self, files: Arc<Files>) {
+         let of = (files.tenant_id, files.namespace_id);
+-        self.known.lock().insert(of, files);
++        let _ = (of, files);
+     }
+ 
+     /// The one of a namespace that the tenant owns, which the caller has

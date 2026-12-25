@@ -236,7 +236,7 @@ impl<G: GatewayOps> NfsContext<G> {
         !self.unanswered().is_empty() || !self.buffers().is_empty()
     }
 
-    fn forget_shredded(&self, verdict: &Result<(), GatewayError>) {
+    pub(crate) fn forget_shredded(&self, verdict: &Result<(), GatewayError>) {
         if !matches!(verdict, Err(GatewayError::TenantShredded(_))) {
             return;
         }
@@ -339,7 +339,7 @@ impl<G: GatewayOps> NfsContext<G> {
     /// I-V2: a read is answered from the store. What was written to this file is
     /// stored first. Whether there was anything.
     async fn store_written(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
-        match self.flush_writes(fh).await {
+        match self.flush_for(fh, &For::Others).await {
             Ok(stored) => Ok(stored.is_some()),
             Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::NotFound(_))) => Err(e),
             Err(e) => {
@@ -567,6 +567,7 @@ impl<G: GatewayOps> NfsContext<G> {
             changes: Changes::default(),
             writes: 0,
             sent: None,
+            since: Instant::now(),
         };
         buffer.apply(edit);
         self.buffers().insert(file, buffer);
@@ -593,19 +594,14 @@ impl<G: GatewayOps> NfsContext<G> {
         file: CompositionId,
         edit: Edit<'_>,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
-        let sent = self.buffers().get(&file).and_then(|b| b.sent.clone());
-        let again = sent
-            .as_ref()
-            .is_some_and(|s| s.edit.as_ref() == Some(&edit));
+        let again = self.buffers().get(&file).is_some_and(|b| {
+            let sent = b.sent.as_ref();
+            sent.is_some_and(|s| s.edit.as_ref() == Some(&edit))
+        });
         if !again {
-            if sent.is_some() {
-                // If the log has it already, others may have stored the file
-                // since: this change is one of what is there now.
-                self.flush_locked(file, None).await?;
-            }
             self.edit_locked(file, &edit).await?;
         }
-        self.flush_locked(file, Some(edit.into_owned())).await
+        self.flush_locked(file, &For::Edit(edit.into_owned())).await
     }
 
     /// The object that the file is now and what it holds; nothing unless
@@ -674,6 +670,14 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         fh: &FileHandle,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        self.flush_for(fh, &For::Writer).await
+    }
+
+    async fn flush_for(
+        &self,
+        fh: &FileHandle,
+        who: &For,
+    ) -> Result<Option<NfsWriteResponse>, GatewayError> {
         let Ok(file) = self.file_of(fh) else {
             return Ok(None);
         };
@@ -681,7 +685,7 @@ impl<G: GatewayOps> NfsContext<G> {
             return Ok(None);
         }
         let _file = self.lock_file(file).await;
-        let stored = self.flush_locked(file, None).await;
+        let stored = self.flush_locked(file, who).await;
         self.keep_or_drop(file, &stored);
         stored
     }
@@ -701,13 +705,28 @@ impl<G: GatewayOps> NfsContext<G> {
         }
     }
 
-    /// [`Self::flush_writes`] for a caller that has locked the file. `edit` is
-    /// the change that it was made for.
+    /// Store what clients wrote longer ago than `age` and did not commit, so
+    /// that it is not held for ever when they are gone.
+    pub(crate) async fn store_old(&self, age: Duration) {
+        let old =
+            |(file, b): (&CompositionId, &WriteBuffer)| (b.since.elapsed() >= age).then_some(*file);
+        let old: Vec<_> = self.buffers().iter().filter_map(old).collect();
+        for file in old {
+            // Whatever comes of it, the next request says so.
+            let _ = self.store_written(&file_handle(file)).await;
+        }
+    }
+
+    /// [`Self::flush_writes`] for a caller that has locked the file.
     async fn flush_locked(
         &self,
         file: CompositionId,
-        mut edit: Option<Edit<'static>>,
+        who: &For,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        let mut edit = match who {
+            For::Edit(edit) => Some(edit.clone()),
+            For::Writer | For::Others => None,
+        };
         let wanted = self.buffers().get(&file).map_or(0, |b| b.writes);
         let mut last = None;
         let mut refused = 0;
@@ -719,7 +738,17 @@ impl<G: GatewayOps> NfsContext<G> {
                     if refused < MAX_REFUSED && began.elapsed() < MAX_CONTESTED =>
                 {
                     refused += 1;
-                    self.change_again(file).await?;
+                    match who {
+                        // Its writer may be gone, and has written before the
+                        // other one stored the file. One that is not gone
+                        // sends it again.
+                        For::Others => return Err(GatewayError::FileChanged),
+                        For::Edit(edit) => {
+                            self.only(file, edit).await?;
+                            continue;
+                        }
+                        For::Writer => self.change_again(file).await?,
+                    }
                     edit = edit.or(sent.edit);
                     continue;
                 }
@@ -742,6 +771,22 @@ impl<G: GatewayOps> NfsContext<G> {
             }
         }
         Ok(last)
+    }
+
+    /// As [`Self::change_again`] for one change. What else is in the buffer is
+    /// dropped, as in a flush that no writer asked for.
+    async fn only(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), GatewayError> {
+        {
+            let mut buffers = self.buffers();
+            if buffers.get(&file).is_some_and(|b| b.writes > 1) {
+                self.renew_verifier();
+            }
+            buffers.remove(&file);
+        }
+        self.edit_locked(file, edit).await.map_err(|e| match e {
+            GatewayError::Upstream(why) => GatewayError::ServiceUnavailable(why),
+            e => e,
+        })
     }
 
     /// Another node, or another surface, stored the file since this buffer was
@@ -1019,6 +1064,42 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(entries)
     }
 
+    /// What is in a directory under its own name, in the order of the names.
+    #[cfg(feature = "native")]
+    pub(crate) async fn entries(
+        &self,
+        dir: &FileHandle,
+    ) -> Result<Vec<(String, FileHandle)>, GatewayError> {
+        let dir = self.directory(dir).await?;
+        let mut entries = Vec::new();
+        for entry in self.list_files().await? {
+            if let Some(name) = name_in(&dir, &entry.name) {
+                entries.push((name.to_owned(), handle_of(&entry.kind, entry.file)));
+            }
+        }
+        entries.sort_unstable();
+        Ok(entries)
+    }
+
+    /// What has the name `at`, if anything does.
+    #[cfg(feature = "native")]
+    pub(crate) async fn at(
+        &self,
+        at: &Place,
+    ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
+        Ok(self.named(at).await?.as_ref().map(seen))
+    }
+
+    /// [`Self::getattr`] with what clients of this server wrote to the file,
+    /// which is stored for that.
+    #[cfg(feature = "native")]
+    pub(crate) async fn getattr_written(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
+        if self.store_written(fh).await? {
+            self.posix_read_floor().await?;
+        }
+        self.getattr(fh).await
+    }
+
     async fn list_files(&self) -> Result<Vec<crate::ops::ListedFile>, GatewayError> {
         let files = self.gateway.list_files(self.tenant_id, self.namespace_id);
         Ok(answered(files.await)?.unwrap_or_default())
@@ -1027,10 +1108,20 @@ impl<G: GatewayOps> NfsContext<G> {
     /// Remove a file by name, through the log: every node removes it, and the
     /// references of its chunks are given up (GH #36).
     pub async fn remove_file(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
-        self.remove(name.into(), false).await
+        self.remove(name.into(), None).await
     }
 
-    async fn remove(&self, at: Place, directory: bool) -> Result<(), GatewayError> {
+    /// The same, but not for a directory.
+    ///
+    /// # Errors
+    /// [`GatewayError::IsADirectory`] if it is one.
+    #[cfg(feature = "native")]
+    pub(crate) async fn unlink(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
+        self.remove(name.into(), Some(false)).await
+    }
+
+    /// `directory`: whether it has to be one, or has to be something else.
+    async fn remove(&self, at: Place, directory: Option<bool>) -> Result<(), GatewayError> {
         let name = &*at;
         let _name = self.names.lock(name).await;
         let names = (name.to_owned(), None);
@@ -1044,8 +1135,11 @@ impl<G: GatewayOps> NfsContext<G> {
             return self.gone(&names, again.is_some()).await;
         };
         if is_directory(&there) {
+            if directory == Some(false) {
+                return Err(GatewayError::IsADirectory);
+            }
             self.check_empty(name).await?;
-        } else if directory {
+        } else if directory == Some(true) {
             return Err(GatewayError::NotADirectory);
         }
         self.change_name(names, there, again).await
@@ -1177,9 +1271,11 @@ impl<G: GatewayOps> NfsContext<G> {
         let from_dir = is_directory(&source);
         let target = self.named(new_name).await?;
         if target.as_ref().is_some_and(|t| is_directory(t) != from_dir) {
-            return Err(GatewayError::AlreadyExists(
-                "a directory and a file cannot replace each other".into(),
-            ));
+            return Err(if from_dir {
+                GatewayError::NotADirectory
+            } else {
+                GatewayError::IsADirectory
+            });
         }
         if from_dir {
             if is_below(old_name, new_name) {
@@ -1292,37 +1388,58 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: impl Into<Place> + Send,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
-        self.make(name.into(), NodeKind::Directory).await
+        self.make(name.into(), NodeKind::Directory, None).await
     }
 
-    /// Put a directory or a symlink on a name that nothing has.
-    async fn make(
+    /// Put a directory or a symlink on a name that nothing has. `by` says which
+    /// request it is: one that had no answer finds what it made.
+    pub(crate) async fn make(
         &self,
         at: Place,
         kind: NodeKind<String>,
+        by: Option<[u8; 8]>,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
+        if let NodeKind::Symlink(target) = &kind {
+            if target.len() > MAX_SYMLINK_BYTES {
+                return Err(GatewayError::NameTooLong);
+            }
+            if target.is_empty() || target.contains('\0') {
+                return Err(GatewayError::InvalidArgument("no symlink target".into()));
+            }
+        }
         let name = &*at;
         let _name = self.names.lock(name).await;
         self.check_parent(&at).await?;
-        if self.lookup_by_name(name).await?.is_some() {
+        if let Some(now) = self.named(name).await? {
+            if by.is_some() && now.verifier == by {
+                return Ok(seen(&now));
+            }
             return Err(GatewayError::AlreadyExists(name.to_owned()));
         }
         let node = NodeCreate {
             kind,
             condition: NameCondition::Absent,
+            verifier: by,
             ..NodeCreate::default()
         };
-        let id = self
-            .gateway
-            .create_node(self.tenant_id, self.namespace_id, name, node)
-            .await?;
+        let (tenant, ns) = (self.tenant_id, self.namespace_id);
+        let made = self.gateway.create_node(tenant, ns, name, node).await;
+        let now = match made {
+            Err(e @ GatewayError::AlreadyExists(_)) => {
+                let now = self.named(name).await?;
+                // The send before this one got there first.
+                let ours = now.filter(|now| by.is_some() && now.verifier == by);
+                return ours.map(|now| seen(&now)).ok_or(e);
+            }
+            made => self.node(made?).await?,
+        };
         // Another node may have removed it by now.
-        Ok(seen(&self.node(id).await?.ok_or_else(gone)?))
+        Ok(seen(&now.ok_or_else(gone)?))
     }
 
     /// Remove a directory by name.
     pub async fn rmdir(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
-        self.remove(name.into(), true).await
+        self.remove(name.into(), Some(true)).await
     }
 
     /// The access bits a client has: all of them, but an object is not
@@ -1343,11 +1460,8 @@ impl<G: GatewayOps> NfsContext<G> {
         name: impl Into<Place> + Send,
         target: &str,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
-        if target.len() > MAX_SYMLINK_BYTES {
-            return Err(GatewayError::NameTooLong);
-        }
         let kind = NodeKind::Symlink(target.to_owned());
-        self.make(name.into(), kind).await
+        self.make(name.into(), kind, None).await
     }
 
     /// Read a symbolic link target.
@@ -1510,6 +1624,20 @@ struct WriteBuffer {
     writes: u64,
     /// The flush that is under way, or that had no answer.
     sent: Option<Sent>,
+    /// When it was made.
+    since: Instant,
+}
+
+/// Whom a buffer is stored for. It matters when the log refuses it, because the
+/// file was stored elsewhere since the buffer was loaded.
+enum For {
+    /// A client that wrote some of it, and asks for that: all of it goes into
+    /// the file as it is now.
+    Writer,
+    /// A client that waits for this change: that one goes into the file.
+    Edit(Edit<'static>),
+    /// Anybody else: nothing does.
+    Others,
 }
 
 /// A version of a file that a flush sends to the log.
@@ -1672,12 +1800,18 @@ type ObjectOf = (NamespaceId, OrgId, CompositionId);
 
 /// The handle and the attributes of what a name leads to.
 fn seen(now: &FileNow) -> (FileHandle, NfsAttrs) {
-    let fh = match now.kind {
-        NodeKind::File => file_handle(now.file),
-        NodeKind::Directory => marked_handle(now.file.0, DIRECTORY_MARK),
-        NodeKind::Symlink(_) => marked_handle(now.file.0, SYMLINK_MARK),
-    };
+    let fh = handle_of(&now.kind, now.file);
     (fh, attrs_of(&fh, now))
+}
+
+/// The handle of a file, a directory or a symlink.
+pub(crate) fn handle_of<T>(kind: &NodeKind<T>, file: CompositionId) -> FileHandle {
+    let mark = match kind {
+        NodeKind::File => FILE_MARK,
+        NodeKind::Directory => DIRECTORY_MARK,
+        NodeKind::Symlink(_) => SYMLINK_MARK,
+    };
+    marked_handle(file.0, mark)
 }
 
 fn attrs_of(fh: &FileHandle, now: &FileNow) -> NfsAttrs {
@@ -1791,6 +1925,22 @@ mod tests {
             kiseki_chunk::arc_async(ChunkStore::new()),
             master_key,
         )
+    }
+
+    /// What a client wrote and never committed is stored once it is old.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_written_long_ago_is_stored() {
+        let gw = std::sync::Arc::new(gateway());
+        let writer = context_over(std::sync::Arc::clone(&gw));
+        let fh = writer.open_or_create("f", CreateHow::Guarded);
+        let fh = fh.await.unwrap();
+        writer.buffer_write(&fh, 0, b"data").await.unwrap();
+        writer.store_old(Duration::from_secs(60)).await;
+        assert!(writer.holds_clear_text());
+        writer.store_old(Duration::ZERO).await;
+        assert!(!writer.holds_clear_text());
+        let other = context_over(gw);
+        assert_eq!(other.getattr(&fh).await.unwrap().size, 4);
     }
 
     /// A client that keeps a file open sends COMMIT more than once. Readers by
@@ -2109,6 +2259,7 @@ mod tests {
                     changes: Changes::default(),
                     writes: 0,
                     sent: None,
+                    since: Instant::now(),
                 };
                 for edit in edits {
                     buffer.apply(edit);

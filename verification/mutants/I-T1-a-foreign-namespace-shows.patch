@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3757,7 +3757,7 @@
+         let asked = if foreign { nowhere } else { namespace_id };
+         self.await_object_read_floor(asked).await?;
+         if !self.await_posix_read_floor(asked).await? || foreign {
+-            return Err(absent());
++            return Err(if foreign { absent() } else { unconfirmed_namespace(asked) });
+         }
+         self.names_readable(namespace_id).await?;
+         // The floor may have brought the namespace.

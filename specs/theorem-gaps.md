@@ -386,3 +386,9 @@ say are recorded here; the build items it found are in
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G49 | (O), `I-L16`, `Delta.idem`, `bridge_I_L16` | "Each acknowledged write appears in `L_s` at most once" did not say when two entries are the same write. The text of (T) named the client's idempotency key for a client's retry. No log checks that key: ADR-042 §8 looks it up before the request gets a sequence, for 5 minutes, on the native surface only (`I-NG5`, Proposed, not built). S3 and NFS have no such key. So the clause promised something that no lemma states and that most surfaces cannot give | **Resolved 2026-12-25 (analyst default; the owner may reverse).** One request is one write, and its identity is its perspective sequence. The log takes a sequence once, for good, whoever sends it again: a new leader, a node that lost an answer, a shard that was split or merged. A request that a client repeats is another write, unless `I-NG5` answers it first. No formula changed: `idem` was abstract, and only its reading is fixed |
+
+### G50 — when an unsynced write may be seen (2026-12-25)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G50 | `I-NG3`, ADR-013, `unfsynced_write_not_visible` | "Visible to readers only after `Fsync` returns `Ok`" forbids what POSIX asks for: a program that writes and then reads the same file has to find its bytes, synced or not. The NFS server, which has the same file layer, stores a file's unsynced writes before it answers a read, a size or an attribute that they change (`I-V2`: no read is answered from what is not in the log) | **Resolved 2026-12-25 (analyst default; the owner may reverse).** A write is visible once it is synced, whoever caused that: the client's `Fsync`, or the server before it answers a request that would show the write. The model does not change: visibility still follows a sync |

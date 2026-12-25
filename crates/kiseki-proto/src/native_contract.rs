@@ -20,7 +20,12 @@ use kiseki_common::ids::NodeId;
 use serde::{Deserialize, Serialize};
 
 /// TCP-framed-postcard wire format for the native binding (ADR-042 §2.2).
+pub mod posix_errno;
 pub mod wire_tcp_framed;
+
+/// The largest gRPC message of the native service: 64 MiB of content (ADR-042
+/// §1.5) and what is around it.
+pub const GRPC_MAX_MESSAGE: usize = 64 * 1024 * 1024 + 64 * 1024;
 
 /// Per-node connection-establishment latency tier. ADR-042 §1.7.
 ///

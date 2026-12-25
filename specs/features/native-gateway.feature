@@ -98,29 +98,34 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- POSIX-flavored writes (I-NG3) ---
 
+  # A read on the same server finds what is not synced yet: the server syncs it
+  # before it answers. Another protocol reads what is stored.
   @native @posix
-  Scenario: Native POSIX write — partial-visible-on-fsync
-    When client-a opens inode for "trials/run.log" in Write mode
-    And writes 4 KiB at offset 0
-    And writes 4 KiB at offset 4096
-    Then a concurrent reader opening the same inode does NOT yet see the 8 KiB
-    When client-a calls Fsync on the inode
-    Then the concurrent reader's next Read sees the 8 KiB (matches POSIX fsync(2) semantics)
+  Scenario: Native POSIX write — visible to all once it is synced
+    When client-a creates the file "run.log" in "trials"
+    And client-a writes 4 KiB at offset 0 of "run.log"
+    And client-a writes 4 KiB at offset 4096 of "run.log"
+    Then an S3 client reads 0 bytes of "run.log"
+    When client-a syncs "run.log"
+    Then an S3 client reads 8192 bytes of "run.log"
+    And client-a reads the 8 KiB back
+
+  @native @posix @auth @lemma:I-T1
+  Scenario: Native POSIX verbs — another tenant finds nothing
+    Given client-a has a file "src/file" and a directory "dst" in "trials"
+    And tenant "org-rival" has native client "client-b" with its own tenant cert
+    Then client-b finds, reads, changes and removes nothing in "trials"
+    And client-a still has the file "src/file"
 
   @native @posix
   Scenario: Native POSIX rename within shard — atomic
-    Given namespace "trials" maps to shard S1 covering both "src/" and "dst/" directories
-    When client-a calls RenameWithinShard from "src/file" to "dst/file"
-    Then the rename commits as a single delta on shard S1
-    And no reader observes a state where neither name exists
-    And no reader observes a state where both names exist
+    Given client-a has a file "src/file" and a directory "dst" in "trials"
+    When client-a renames "src/file" to "dst/file" and back 10 times while an S3 client lists "trials"
+    Then each listing has exactly one of the two names
+    And the file is the same node under either name
 
-  @native @posix
-  Scenario: Native POSIX rename across shards — EXDEV
-    Given "src/" maps to shard S1 and "dst/" maps to shard S2
-    When client-a calls RenameWithinShard from "src/file" to "dst/file"
-    Then the server returns EXDEV (I-NG4 honors I-L8)
-    And no atomic cross-shard rename is attempted
+  # Across shards (EXDEV, I-NG4 honors I-L8) is a crate test: this cluster has
+  # one node and one shard, `several_shards.rs::the_native_rename_says_exdev`.
 
   @native @posix
   Scenario: Native POSIX lease-based RMW — exclusive write

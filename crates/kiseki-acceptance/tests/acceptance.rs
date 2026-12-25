@@ -809,6 +809,16 @@ fn main() {
         .retries(2)
         .retry_after(std::time::Duration::from_secs(1))
         .retry_filter(flaky_filter)
+        // The world of a failed scenario lives until the scenarios before it
+        // are printed, and those may wait for the cluster that it has locked:
+        // without this, one failure stops the whole run.
+        .after(|_, _, _, _, world| {
+            if let Some(world) = world {
+                world.cluster.cluster_guard = None;
+                world.native.cluster_guard = None;
+            }
+            Box::pin(async {})
+        })
         .filter_run_and_exit("features/", move |feat, _, sc| {
             if skip_slow && sc.tags.iter().any(|t| t == "slow") {
                 return false;
