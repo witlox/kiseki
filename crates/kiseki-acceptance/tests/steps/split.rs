@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! `I-L17`: a shard is split while clients of every node write, replace and
-//! delete (ADR-033 §3a).
+//! `I-L17`, `I-L14`: shards are split and merged while clients of every node
+//! write, replace and delete (ADR-033 §3a, ADR-034 §2a).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8,8 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cucumber::{then, when};
+use reqwest::header::HeaderValue;
 use reqwest::StatusCode;
 
+use super::multi_node_admin;
 use crate::KisekiWorld;
 
 /// What an S3 client does with a 503, and for how long at most.
@@ -49,17 +51,24 @@ struct Client {
 }
 
 impl Client {
-    async fn put(&self, key: &str, body: &str) {
+    /// Returns the token of the write.
+    async fn put(&self, key: &str, body: &str) -> HeaderValue {
         let put = self.http.put(format!("{}/{key}", self.here));
         let done = answered(&put.body(body.to_owned()), &self.refused).await;
         assert!(done.status().is_success(), "PUT {key}: {}", done.status());
         // I-V5: with the token of this write no node misses it.
         let token = done.headers()["x-kiseki-perspective"].clone();
+        self.is_there(key, body, &token).await;
+        self.written.fetch_add(1, Ordering::Relaxed);
+        token
+    }
+
+    /// The other node has the object, as this client last wrote it.
+    async fn is_there(&self, key: &str, body: &str, token: &HeaderValue) {
         let get = self.http.get(format!("{}/{key}", self.there));
         let read = answered(&get.header("x-kiseki-perspective", token), &self.refused).await;
         assert_eq!(read.status(), StatusCode::OK, "GET {key} after its PUT");
         assert_eq!(read.text().await.unwrap(), body, "GET {key} after its PUT");
-        self.written.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Write new objects, and replace and delete some, until told to stop.
@@ -71,7 +80,7 @@ impl Client {
                 break;
             }
             let key = format!("w{}-{n}", self.name);
-            self.put(&key, &format!("{key}, first")).await;
+            let token = self.put(&key, &format!("{key}, first")).await;
             made.insert(key, format!("w{}-{n}, first", self.name));
             let Some(earlier) = u64::checked_sub(n, 5) else {
                 continue;
@@ -81,6 +90,7 @@ impl Client {
                 self.put(&key, &format!("{key}, second")).await;
                 made.insert(key.clone(), format!("{key}, second"));
             } else if earlier % 3 == 1 {
+                self.is_there(&key, &made[&key], &token).await;
                 let delete = self.http.delete(format!("{}/{key}", self.here));
                 let done = answered(&delete, &self.refused).await.status();
                 assert!(done.is_success(), "DELETE {key}: {done}");
@@ -91,63 +101,130 @@ impl Client {
     }
 }
 
-#[when("clients write, replace and delete objects on every node while the admin splits each of the namespace's shards, and a new one")]
-async fn when_split_under_load(w: &mut KisekiWorld) {
-    let state = &w.cluster.name_index_state;
-    let (bucket, shards) = (state["fwd_bucket"].clone(), state["fwd_shard_ids"].clone());
-    let nodes: Vec<_> = {
+/// Clients of every node at work, while the admin changes the shards.
+struct Load {
+    stop: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
+    written: Arc<AtomicUsize>,
+    clients: Vec<tokio::task::JoinHandle<BTreeMap<String, String>>>,
+}
+
+impl Load {
+    async fn start(w: &KisekiWorld) -> Self {
+        let bucket = &w.cluster.name_index_state["fwd_bucket"];
         let guard = w.cluster.cluster_guard.as_ref().expect("a cluster");
-        let nodes = guard.nodes();
-        nodes.map(|n| (n.s3_base.clone(), n.http.clone())).collect()
-    };
-    let (stop, refused) = (Arc::default(), Arc::default());
-    let written = Arc::new(AtomicUsize::new(0));
-    let clients = nodes.iter().enumerate().map(|(i, (base, http))| {
-        let there = &nodes[(i + 1) % nodes.len()].0;
-        let client = Client {
-            http: http.clone(),
-            here: format!("{base}/{bucket}"),
-            there: format!("{there}/{bucket}"),
-            name: i as u64,
-            stop: Arc::clone(&stop),
-            refused: Arc::clone(&refused),
-            written: Arc::clone(&written),
+        let nodes: Vec<_> = guard
+            .nodes()
+            .map(|n| (n.s3_base.clone(), n.http.clone()))
+            .collect();
+        let (stop, refused): (Arc<AtomicBool>, Arc<_>) = Default::default();
+        let written = Arc::new(AtomicUsize::new(0));
+        let clients = nodes.iter().enumerate().map(|(i, (base, http))| {
+            let there = &nodes[(i + 1) % nodes.len()].0;
+            let client = Client {
+                http: http.clone(),
+                here: format!("{base}/{bucket}"),
+                there: format!("{there}/{bucket}"),
+                name: i as u64,
+                stop: Arc::clone(&stop),
+                refused: Arc::clone(&refused),
+                written: Arc::clone(&written),
+            };
+            tokio::spawn(client.run())
+        });
+        let clients = clients.collect();
+        let mut load = Self {
+            stop,
+            refused,
+            written,
+            clients,
         };
-        tokio::spawn(client.run())
-    });
-    let clients: Vec<_> = clients.collect();
-    // Not by the clock: how much a slow disk lets through differs.
-    let more = async |n: usize| {
-        let enough = written.load(Ordering::Relaxed) + n;
+        load.more().await;
+        load
+    }
+
+    /// Let 20 writes happen. Not by the clock: how much a slow disk lets
+    /// through differs.
+    async fn more(&mut self) {
+        let enough = self.written.load(Ordering::Relaxed) + 20;
         let deadline = Instant::now() + RETRY_FOR;
-        while written.load(Ordering::Relaxed) < enough {
+        while self.written.load(Ordering::Relaxed) < enough {
+            // They go on until they are told to stop.
+            let mut clients = self.clients.iter();
+            if let Some(i) = clients.position(tokio::task::JoinHandle::is_finished) {
+                let failed = self.clients.remove(i).await;
+                panic!("a client failed: {}", failed.unwrap_err());
+            }
             assert!(Instant::now() < deadline, "too few writes");
             tokio::time::sleep(RETRY).await;
         }
-    };
-    more(20).await;
-    // Last, a shard that a split made: the range in its log is not the map's.
-    let mut shards: Vec<_> = shards.split(',').map(str::to_owned).collect();
+    }
+
+    /// Stop the clients, and note what there has to be.
+    async fn end(self, w: &mut KisekiWorld) {
+        self.stop.store(true, Ordering::Release);
+        let mut made = BTreeMap::new();
+        for client in self.clients {
+            let done = client.await;
+            made.extend(done.unwrap_or_else(|e| panic!("a client failed: {e}")));
+        }
+        let refused = self.refused.load(Ordering::Relaxed);
+        eprintln!(
+            "under load: {} objects, {refused} answers of 503",
+            made.len()
+        );
+        let made = serde_json::to_string(&made).unwrap();
+        let state = &mut w.cluster.name_index_state;
+        state.insert("split_objects".into(), made);
+    }
+}
+
+fn shards_of(w: &KisekiWorld) -> Vec<String> {
+    let shards = w.cluster.name_index_state["fwd_shard_ids"].split(',');
+    shards.map(str::to_owned).collect()
+}
+
+#[when("clients write, replace and delete objects on every node while the admin splits each of the namespace's shards, and a new one")]
+async fn when_split_under_load(w: &mut KisekiWorld) {
+    let mut shards = shards_of(w);
+    let mut load = Load::start(w).await;
+    // Last, a shard that a split made: its log began with half a range.
     for i in 0..=shards.len() {
-        super::multi_node_admin::split_shard(w, shards[i].clone()).await;
+        multi_node_admin::split_shard(w, shards[i].clone()).await;
         if i == 0 {
             shards.push(w.cluster.name_index_state["split_right_shard_id"].clone());
         }
-        more(20).await;
+        load.more().await;
     }
-    stop.store(true, Ordering::Release);
-    let mut made = BTreeMap::new();
-    for client in clients {
-        made.extend(client.await.expect("a client failed"));
+    load.end(w).await;
+}
+
+/// The first shard goes into the second and that into the third, which is
+/// split, and its lower half goes into the upper one.
+#[when("clients write, replace and delete objects on every node while the admin merges three shards into one, splits it, and merges it back")]
+async fn when_merged_under_load(w: &mut KisekiWorld) {
+    let mut shards = shards_of(w);
+    shards.truncate(3);
+    let start = multi_node_admin::range_of(w, &shards[0]).await.0;
+    let end = multi_node_admin::range_of(w, &shards[2]).await.1;
+    let mut load = Load::start(w).await;
+    multi_node_admin::merge_shards(w, &shards[0], &shards[1]).await;
+    load.more().await;
+    // The order that the admin names them in says nothing.
+    multi_node_admin::merge_shards(w, &shards[2], &shards[1]).await;
+    load.more().await;
+    multi_node_admin::split_shard(w, shards[2].clone()).await;
+    let last = w.cluster.name_index_state["split_right_shard_id"].clone();
+    load.more().await;
+    multi_node_admin::merge_shards(w, &shards[2], &last).await;
+    load.more().await;
+    load.end(w).await;
+
+    assert_eq!(multi_node_admin::range_of(w, &last).await, (start, end));
+    for shard in &shards {
+        let (start, end) = multi_node_admin::range_of(w, shard).await;
+        assert_eq!(start, end, "{shard} was merged and has keys");
     }
-    let refused = refused.load(Ordering::Relaxed);
-    eprintln!(
-        "split under load: {} objects, {refused} answers of 503",
-        made.len()
-    );
-    let made = serde_json::to_string(&made).unwrap();
-    let state = &mut w.cluster.name_index_state;
-    state.insert("split_objects".into(), made);
 }
 
 /// What the node lists, or why it does not.
@@ -167,7 +244,8 @@ async fn listed(http: &reqwest::Client, bucket: &str) -> Result<Vec<String>, Str
     Ok(keys)
 }
 
-/// No object is lost, none is there that was deleted, and none twice.
+/// No object is lost, none is there that was deleted, and no name is listed
+/// twice. That no write is in two logs is what `split_keeps_the_state.rs` checks.
 #[then("every node has exactly the objects that the clients were told of")]
 async fn then_exactly_the_objects(w: &mut KisekiWorld) {
     let state = &w.cluster.name_index_state;

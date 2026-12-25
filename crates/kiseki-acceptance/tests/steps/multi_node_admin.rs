@@ -7,7 +7,7 @@
 //! These scenarios exercise:
 //!   * `StorageAdminService.SplitShard` / `MergeShards` over the
 //!     plaintext data port (no mTLS in the standard 3-node singleton)
-//!   * `RaftShardStore::split_shard` / `merge_shards` against the
+//!   * splits and merges against the
 //!     multiplexed Raft transport (ADR-041) — the source shard's
 //!     state mutations replicate via consensus to all 3 nodes
 //!   * Multi-node consistency: `GetShard` for the bootstrap shard
@@ -465,58 +465,22 @@ async fn then_lifecycle_queryable_on_every_node(w: &mut KisekiWorld) {
     }
 }
 
-#[when("the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC")]
-async fn when_admin_merge_back(w: &mut KisekiWorld) {
-    let left = w
-        .cluster
-        .name_index_state
-        .get("split_left_shard_id")
-        .cloned()
-        .expect("SplitShard step must run before MergeShards");
-    let right = w
-        .cluster
-        .name_index_state
-        .get("split_right_shard_id")
-        .cloned()
-        .expect("SplitShard step must run before MergeShards");
-    let port = node1_admin_port(w);
-    let mut client = admin_client_for_port(port).await;
-    let resp = client
-        .merge_shards(pb::MergeShardsRequest {
-            left_shard_id: left.clone(),
-            right_shard_id: right.clone(),
-        })
-        .await;
-    // Record the outcome either way; the Then step judges it.
-    w.last_error = match resp {
-        Ok(r) => {
-            w.cluster.name_index_state.insert(
-                "merged_shard_id".into(),
-                r.into_inner().merged_shard_id.clone(),
-            );
-            None
-        }
-        Err(s) => Some(format!("{:?}: {}", s.code(), s.message())),
+/// Merge two adjacent shards. `upper` has to have the keys of both then.
+pub async fn merge_shards(w: &mut KisekiWorld, one: &str, other: &str) {
+    let mut client = admin_client_for_port(node1_admin_port(w)).await;
+    let request = pb::MergeShardsRequest {
+        left_shard_id: one.to_owned(),
+        right_shard_id: other.to_owned(),
     };
+    if let Err(s) = client.merge_shards(request).await {
+        panic!("MergeShards {one} {other}: {:?}: {}", s.code(), s.message());
+    }
 }
 
-#[then("MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases")]
-async fn then_merge_refused(w: &mut KisekiWorld) {
-    let err = w.last_error.clone().unwrap_or_else(|| {
-        panic!(
-            "GH #338: MergeShards reported success (merged_shard_id {:?}) \
-             though its copy and retire phases are not wired",
-            w.cluster.name_index_state.get("merged_shard_id")
-        )
-    });
-    assert!(
-        err.starts_with("FailedPrecondition:"),
-        "MergeShards must refuse with FAILED_PRECONDITION, got {err}"
-    );
-    assert!(
-        err.contains("copy") && err.contains("retire"),
-        "the refusal must name the unbuilt copy and retire phases: {err}"
-    );
+/// The keys of a shard, as its log on node-1 has them.
+pub async fn range_of(w: &mut KisekiWorld, shard: &str) -> (Vec<u8>, Vec<u8>) {
+    let info = get_shard_info(w, shard).await;
+    (info.range_start, info.range_end)
 }
 
 #[when(regex = r"^the operator requests a drain of node-(\d+) via node-1's admin HTTP API$")]

@@ -32,6 +32,7 @@ use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::commands::{ControlCommand, NamespaceFidelity, ShardRecord};
+use super::merges::{MergedShard, PreparedMerge};
 use super::splits::PreparedSplit;
 use super::store::ApplyHook;
 use super::types::{ControlResponse, ControlTypeConfig};
@@ -53,9 +54,8 @@ pub struct NamespaceShardMapSnapshot {
     /// Useful for cache-invalidation: a routing-cache entry whose
     /// observed version is less than the state machine's is stale.
     pub version: u64,
-    /// One per shard. Sorted by `range_start`. May contain a
-    /// retired-but-not-yet-removed shard (post-merge) until the
-    /// follow-up `RetireShard` command lands.
+    /// One per shard. Sorted by `range_start`. A shard that was merged into
+    /// another one is not here but in `merged_shards`.
     pub shards: Vec<ShardSnapshot>,
     /// Full gateway-side namespace fidelity captured at creation
     /// (PR #232). Persisted in the state machine so snapshot install
@@ -65,9 +65,7 @@ pub struct NamespaceShardMapSnapshot {
     pub fidelity: NamespaceFidelity,
 }
 
-/// One shard's record. `is_retiring` marks the post-merge state
-/// where the shard's range has already been absorbed into the
-/// surviving shard but the shard hasn't been finalized for removal.
+/// One shard's record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ShardSnapshot {
     /// Stable shard id.
@@ -81,9 +79,6 @@ pub struct ShardSnapshot {
     /// The shard's Raft voters (D28g). Empty means every node.
     #[serde(default)]
     pub members: Vec<NodeId>,
-    /// Set on `RecordMerge` for the retired side. Cleared by
-    /// `RetireShard` (which removes the shard entirely).
-    pub is_retiring: bool,
     /// The shard whose split made this one (I-L17). A node opens such a shard
     /// as one that takes nothing before its birth.
     #[serde(default)]
@@ -99,10 +94,7 @@ impl ShardSnapshot {
 
 impl NamespaceShardMapSnapshot {
     /// Convert this snapshot to the production
-    /// `kiseki_control::NamespaceShardMap`. Caller-side use only —
-    /// the conversion is lossy on `is_retiring` (the production type
-    /// has no equivalent today; gateways treat retiring shards as
-    /// regular shards for routing during the drain window).
+    /// `kiseki_control::NamespaceShardMap`.
     #[must_use]
     pub fn to_topology(&self) -> NamespaceShardMap {
         NamespaceShardMap {
@@ -174,6 +166,12 @@ pub struct ControlSnapshot {
     /// again.
     #[serde(default)]
     pub given_up_shards: std::collections::BTreeSet<uuid::Uuid>,
+    /// I-L14: the merges in progress, by the lower shard.
+    #[serde(default)]
+    pub prepared_merges: std::collections::BTreeMap<uuid::Uuid, PreparedMerge>,
+    /// I-L14: the shards that were merged into another one.
+    #[serde(default)]
+    pub merged_shards: std::collections::BTreeMap<uuid::Uuid, MergedShard>,
 }
 
 /// What bounds the age of a read beside a namespace's own tags, which are in
@@ -218,6 +216,8 @@ pub fn namespace_uuid(named: &str) -> uuid::Uuid {
 pub enum ShardOwner {
     /// In exactly one namespace's map.
     Mapped(String),
+    /// In no map any more: it was merged into this shard.
+    Merged(ShardId),
     /// The bootstrap shard.
     Bootstrap,
     /// Nowhere.
@@ -257,6 +257,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) staleness: StalenessRules,
     pub(crate) prepared_splits: std::collections::BTreeMap<uuid::Uuid, PreparedSplit>,
     pub(crate) given_up_shards: std::collections::BTreeSet<uuid::Uuid>,
+    pub(crate) prepared_merges: std::collections::BTreeMap<uuid::Uuid, PreparedMerge>,
+    pub(crate) merged_shards: std::collections::BTreeMap<uuid::Uuid, MergedShard>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -274,6 +276,8 @@ impl StateMachineInner {
             staleness: StalenessRules::default(),
             prepared_splits: std::collections::BTreeMap::new(),
             given_up_shards: std::collections::BTreeSet::new(),
+            prepared_merges: std::collections::BTreeMap::new(),
+            merged_shards: std::collections::BTreeMap::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -292,6 +296,8 @@ impl StateMachineInner {
             staleness: self.staleness.clone(),
             prepared_splits: self.prepared_splits.clone(),
             given_up_shards: self.given_up_shards.clone(),
+            prepared_merges: self.prepared_merges.clone(),
+            merged_shards: self.merged_shards.clone(),
         }
     }
 
@@ -299,7 +305,7 @@ impl StateMachineInner {
     /// hydration) may fire. A rejected or duplicate command fires nothing
     /// (D41 architect verdict: the hook used to run for every command,
     /// whatever apply decided).
-    fn apply_outcome(&mut self, cmd: &ControlCommand) -> (ControlResponse, bool) {
+    pub(super) fn apply_outcome(&mut self, cmd: &ControlCommand) -> (ControlResponse, bool) {
         match cmd {
             ControlCommand::PrepareSplit { .. } => return self.prepare_split(cmd),
             ControlCommand::RecordSplit { .. } => return self.apply_split(cmd),
@@ -308,6 +314,23 @@ impl StateMachineInner {
                 new_shard_id,
             } => {
                 let ended = self.abandon_split(*source_shard_id, *new_shard_id);
+                return (ControlResponse::Applied, ended);
+            }
+            ControlCommand::PrepareMerge {
+                lower_shard_id,
+                upper_shard_id,
+            } => return self.prepare_merge(*lower_shard_id, *upper_shard_id),
+            ControlCommand::RecordMerge {
+                number,
+                lower_shard_id,
+                upper_shard_id,
+            } => return self.record_merge(*number, *lower_shard_id, *upper_shard_id),
+            ControlCommand::AbandonMerge {
+                number,
+                lower_shard_id,
+                ..
+            } => {
+                let ended = self.abandon_merge(*number, *lower_shard_id);
                 return (ControlResponse::Applied, ended);
             }
             _ => {}
@@ -328,6 +351,9 @@ impl StateMachineInner {
     pub(crate) fn owner_of(&self, shard: ShardId) -> ShardOwner {
         let maps = self.namespaces.iter();
         let mut mapped = maps.filter(|(_, m)| m.shards.iter().any(|s| s.shard_id == shard));
+        if let Some(merged) = self.merged_shards.get(&shard.0) {
+            return ShardOwner::Merged(merged.into);
+        }
         match (mapped.next(), mapped.next(), shard == BOOTSTRAP_SHARD) {
             (None, _, true) => ShardOwner::Bootstrap,
             (None, _, false) => ShardOwner::Unknown,
@@ -359,8 +385,9 @@ impl StateMachineInner {
                         namespace_id: namespace_id.clone(),
                     };
                 }
-                if let Some(s) = shards.iter().find(|s| self.is_of_a_split(s.shard_id)) {
-                    let reason = format!("shard {:?} belongs to a split", s.shard_id.0);
+                let taken = |s: ShardId| self.is_of_a_split(s) || self.is_merged(s);
+                if let Some(s) = shards.iter().find(|s| taken(s.shard_id)) {
+                    let reason = format!("shard {:?} belongs to a split or a merge", s.shard_id.0);
                     return ControlResponse::SplitRejected { reason };
                 }
                 let mut shards: Vec<ShardSnapshot> =
@@ -381,58 +408,10 @@ impl StateMachineInner {
             }
             ControlCommand::PrepareSplit { .. }
             | ControlCommand::RecordSplit { .. }
-            | ControlCommand::AbandonSplit { .. } => self.apply_outcome(cmd).0,
-            ControlCommand::RecordMerge {
-                namespace_id,
-                surviving_shard_id,
-                retired_shard_id,
-                new_range_start,
-                new_range_end,
-            } => {
-                if let Some(refused) = self.is_being_split(*surviving_shard_id) {
-                    return refused;
-                }
-                if let Some(refused) = self.is_being_split(*retired_shard_id) {
-                    return refused;
-                }
-                let Some(map) = self.namespaces.get_mut(namespace_id) else {
-                    return ControlResponse::Applied;
-                };
-                if let Some(s) = map
-                    .shards
-                    .iter_mut()
-                    .find(|s| s.shard_id == *surviving_shard_id)
-                {
-                    s.range_start = *new_range_start;
-                    s.range_end = *new_range_end;
-                }
-                if let Some(s) = map
-                    .shards
-                    .iter_mut()
-                    .find(|s| s.shard_id == *retired_shard_id)
-                {
-                    s.is_retiring = true;
-                }
-                map.shards.sort_by_key(|s| s.range_start);
-                map.version += 1;
-                ControlResponse::Applied
-            }
-            ControlCommand::RetireShard {
-                namespace_id,
-                shard_id,
-            } => {
-                if let Some(refused) = self.is_being_split(*shard_id) {
-                    return refused;
-                }
-                if let Some(map) = self.namespaces.get_mut(namespace_id) {
-                    let before = map.shards.len();
-                    map.shards.retain(|s| s.shard_id != *shard_id);
-                    if map.shards.len() != before {
-                        map.version += 1;
-                    }
-                }
-                ControlResponse::Applied
-            }
+            | ControlCommand::AbandonSplit { .. }
+            | ControlCommand::PrepareMerge { .. }
+            | ControlCommand::RecordMerge { .. }
+            | ControlCommand::AbandonMerge { .. } => self.apply_outcome(cmd).0,
             ControlCommand::UpsertNodeInventory { node_id, inventory } => {
                 // ADR-049 I-DI6: idempotent on identical inputs. Compare
                 // against current state; skip the mutation if unchanged
@@ -622,7 +601,6 @@ fn shard_record_to_snapshot(r: &ShardRecord) -> ShardSnapshot {
         range_end: r.range_end,
         leader_node: r.leader_node,
         members: r.members.clone(),
-        is_retiring: false,
         split_from: None,
     }
 }
@@ -844,8 +822,11 @@ impl ControlStateMachine {
                 let new = (*new_shard_id, *new_leader, new_members.clone());
                 shard_map.record_split(namespace_id, *source_shard_id, *midpoint, new);
             }
-            // Merge / Retire: nothing shipped proposes them (GH #338).
-            //
+            ControlCommand::RecordMerge {
+                lower_shard_id,
+                upper_shard_id,
+                ..
+            } => shard_map.record_merge(*lower_shard_id, *upper_shard_id),
             // ADR-049 catalog mutations (`UpsertNodeInventory` /
             // `SetPlacementPolicy` / `SetWorkloadParams`) also don't
             // touch the namespace shard map; they live in
@@ -853,8 +834,8 @@ impl ControlStateMachine {
             // resolver + admin RPC.
             ControlCommand::PrepareSplit { .. }
             | ControlCommand::AbandonSplit { .. }
-            | ControlCommand::RecordMerge { .. }
-            | ControlCommand::RetireShard { .. }
+            | ControlCommand::PrepareMerge { .. }
+            | ControlCommand::AbandonMerge { .. }
             | ControlCommand::UpsertNodeInventory { .. }
             | ControlCommand::SetPlacementPolicy { .. }
             | ControlCommand::SetWorkloadParams { .. }
@@ -1152,7 +1133,10 @@ impl RaftStateMachine<C> for ControlStateMachine {
         }
         // A shard that a split made is not created: it is split off again below.
         let creations = snap.namespaces.iter().map(|(ns_id, ns_snap)| {
-            let shards = ns_snap.shards.iter().filter(|s| s.split_from.is_none());
+            let merged = snap.merged_shards.values();
+            let merged = merged.filter(|m| m.namespace_id == *ns_id);
+            let shards = ns_snap.shards.iter().chain(merged.map(|m| &m.record));
+            let shards = shards.filter(|s| s.split_from.is_none());
             let shards = shards.map(|s| ShardRecord {
                 shard_id: s.shard_id,
                 range_start: s.range_start,
@@ -1192,6 +1176,8 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.access_requests = snap.access_requests;
             inner.staleness = snap.staleness;
             inner.prepared_splits = snap.prepared_splits;
+            inner.prepared_merges = snap.prepared_merges;
+            inner.merged_shards = snap.merged_shards;
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -1525,8 +1511,6 @@ pub(super) mod tests {
             fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
                 self.note(format!("draining {draining:?}"));
             }
-            fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
-            fn on_retire(&self, _: &str, _: ShardId) {}
         }
 
         let part = |id, members, split_from: Option<u128>| ShardSnapshot {
@@ -1535,7 +1519,6 @@ pub(super) mod tests {
             range_end: [0xFFu8; 32],
             leader_node: NodeId(1),
             members,
-            is_retiring: false,
             split_from: split_from.map(|p| ShardId(uuid::Uuid::from_u128(p))),
         };
         let map = NamespaceShardMapSnapshot {
@@ -1625,80 +1608,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn record_merge_marks_retired_and_extends_surviving_range() {
-        let mut sm = StateMachineInner::new();
-        let mut mid = [0u8; 32];
-        mid[0] = 0x80;
-        // Pre-split state: two shards covering [0x00…, 0xFF…)
-        let s1 = ShardRecord {
-            shard_id: shard(1),
-            range_start: [0u8; 32],
-            range_end: mid,
-            leader_node: NodeId(1),
-            members: vec![],
-        };
-        let s2 = ShardRecord {
-            shard_id: shard(2),
-            range_start: mid,
-            range_end: [0xFFu8; 32],
-            leader_node: NodeId(2),
-            members: vec![],
-        };
-        sm.apply_command(&ControlCommand::CreateNamespace {
-            namespace_id: ns(),
-            tenant_id: org(),
-            shards: vec![s1, s2],
-            fidelity: NamespaceFidelity::default(),
-        });
-        let resp = sm.apply_command(&ControlCommand::RecordMerge {
-            namespace_id: ns(),
-            surviving_shard_id: shard(1),
-            retired_shard_id: shard(2),
-            new_range_start: [0u8; 32],
-            new_range_end: [0xFFu8; 32],
-        });
-        assert_eq!(resp, ControlResponse::Applied);
-        let snap = &sm.namespaces[&ns()];
-        let surv = snap
-            .shards
-            .iter()
-            .find(|s| s.shard_id == shard(1))
-            .expect("surviving in map");
-        assert_eq!(surv.range_end, [0xFFu8; 32], "surviving range expanded");
-        let ret = snap
-            .shards
-            .iter()
-            .find(|s| s.shard_id == shard(2))
-            .expect("retired still in map until RetireShard");
-        assert!(ret.is_retiring, "retired shard flagged");
-    }
-
-    #[test]
-    fn retire_shard_finalizes_removal_after_merge() {
-        let mut sm = StateMachineInner::new();
-        sm.apply_command(&ControlCommand::CreateNamespace {
-            namespace_id: ns(),
-            tenant_id: org(),
-            shards: vec![full_range(shard(1)), full_range(shard(2))],
-            fidelity: NamespaceFidelity::default(),
-        });
-        let v_before = sm.namespaces[&ns()].version;
-        sm.apply_command(&ControlCommand::RetireShard {
-            namespace_id: ns(),
-            shard_id: shard(2),
-        });
-        assert_eq!(sm.namespaces[&ns()].shards.len(), 1);
-        assert!(sm.namespaces[&ns()].version > v_before);
-        // Replay must not bump version again.
-        let v_after_first = sm.namespaces[&ns()].version;
-        sm.apply_command(&ControlCommand::RetireShard {
-            namespace_id: ns(),
-            shard_id: shard(2),
-        });
-        assert_eq!(sm.namespaces[&ns()].version, v_after_first);
-    }
-
-    #[test]
     fn snapshot_round_trips_through_install_path() {
         let mut sm = StateMachineInner::new();
         sm.apply_command(&ControlCommand::CreateNamespace {
@@ -1718,6 +1627,8 @@ pub(super) mod tests {
             staleness: StalenessRules::default(),
             prepared_splits: std::collections::BTreeMap::new(),
             given_up_shards: std::collections::BTreeSet::new(),
+            prepared_merges: std::collections::BTreeMap::new(),
+            merged_shards: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1976,6 +1887,8 @@ pub(super) mod tests {
             staleness: StalenessRules::default(),
             prepared_splits: std::collections::BTreeMap::new(),
             given_up_shards: std::collections::BTreeSet::new(),
+            prepared_merges: std::collections::BTreeMap::new(),
+            merged_shards: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2184,34 +2097,6 @@ mod split_rule_tests {
         }
         rejected(&mut sm, &elsewhere);
         rejected(&mut sm, &split("", 1, 11, m)); // the id for another shard
-        for shard_id in [sid(10), sid(11)] {
-            let retire = ControlCommand::RetireShard {
-                namespace_id: "ns".into(),
-                shard_id,
-            };
-            let merge = ControlCommand::RecordMerge {
-                namespace_id: "ns".into(),
-                surviving_shard_id: sid(30),
-                retired_shard_id: shard_id,
-                new_range_start: [0u8; 32],
-                new_range_end: [0xFFu8; 32],
-            };
-            let absorb = ControlCommand::RecordMerge {
-                namespace_id: "ns".into(),
-                surviving_shard_id: shard_id,
-                retired_shard_id: sid(30),
-                new_range_start: [0u8; 32],
-                new_range_end: [0xFFu8; 32],
-            };
-            for cmd in [retire, merge, absorb] {
-                let before = state(&sm);
-                let (r, dispatch) = sm.apply_outcome(&cmd);
-                assert!(matches!(r, ControlResponse::SplitRejected { .. }), "{cmd}");
-                assert!(!dispatch, "{cmd}");
-                assert_eq!(state(&sm), before, "{cmd}");
-            }
-        }
-
         assert!(sm.apply_outcome(&cmd).1);
         assert!(sm.prepared_splits.is_empty(), "recorded, so over");
         let new = &sm.namespaces["ns"].shards[1];
@@ -2327,8 +2212,6 @@ mod split_rule_tests {
                 let call = format!("close {:x}", new.0.as_u128());
                 self.0.lock().unwrap().push(call);
             }
-            fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
-            fn on_retire(&self, _: &str, _: ShardId) {}
         }
 
         let full = ([0u8; 32], [0xFFu8; 32]);
@@ -2489,13 +2372,6 @@ mod split_rule_tests {
         let m = mid([0u8; 32], [0xFFu8; 32]);
         rejected(&mut sm, &split("", 1, 20, m));
         rejected(&mut sm, &split("ns", 1, 20, m));
-    }
-
-    #[test]
-    fn a_retiring_source_is_not_split() {
-        let mut sm = mapped();
-        sm.namespaces.get_mut("ns").unwrap().shards[0].is_retiring = true;
-        rejected(&mut sm, &split("ns", 10, 11, mid([0u8; 32], [0xFFu8; 32])));
     }
 
     /// A shard in two maps is ambiguous, whatever the insertion order.

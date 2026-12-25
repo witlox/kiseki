@@ -52,8 +52,8 @@ use kiseki_log::splitting::Born;
 
 use super::error::PersistentStoreError;
 use super::storage::{
-    file_taken, lww_accepts_bind, own_file, CompositionStorage, FileNow, GivenPart, HydrationBatch,
-    NameOp, ShardBase,
+    file_taken, given_with, line_up_to, lww_accepts_bind, note_given, own_file, CompositionStorage,
+    FileNow, GivenPart, HydrationBatch, NameOp, ShardBase,
 };
 use crate::composition::Composition;
 use crate::namespace::Namespace;
@@ -1018,11 +1018,13 @@ impl CompositionStorage for FjallStorage {
     }
 
     fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {
-        if self.last_applied_seq(part.from)? >= part.cut {
+        let mut given = self.given(part.from)?;
+        if !note_given(&mut given, *part) {
             return self.hydration_sync.barrier(&self.db);
         }
         let mut wb = self.db.batch();
-        for entry in self.owner.prefix(part.from.0.as_bytes()) {
+        let rows = part.at.map(|_| self.owner.prefix(part.from.0.as_bytes()));
+        for entry in rows.into_iter().flatten() {
             let id = comp_from_bytes(&entry.key()?[16..])?;
             let Some(row) = self.get(id)? else {
                 continue;
@@ -1039,13 +1041,11 @@ impl CompositionStorage for FjallStorage {
                 }
             }
         }
-        let mut given = self.given(part.from)?;
-        given.push(*part);
         let key = meta_keys::given(part.from);
         wb.insert(&self.meta, key, postcard::to_stdvec(&given)?);
-        for shard in [part.from, part.to] {
-            let cut = part.cut.0.to_le_bytes().to_vec();
-            wb.insert(&self.meta, meta_keys::last_applied_seq(shard), cut);
+        for (shard, to) in part.moves(self.last_applied_seq(part.from)?) {
+            let to = to.0.to_le_bytes().to_vec();
+            wb.insert(&self.meta, meta_keys::last_applied_seq(shard), to);
             let stuck = encode_stuck_state(None);
             wb.insert(&self.meta, meta_keys::stuck_state(shard), stuck);
             wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
@@ -1126,12 +1126,32 @@ impl CompositionStorage for FjallStorage {
         Ok(SequenceNumber(from.map_err(bad)?))
     }
 
+    fn need_base(
+        &self,
+        shard_id: ShardId,
+        from: SequenceNumber,
+    ) -> Result<(), PersistentStoreError> {
+        let from = from.max(self.base_from(shard_id)?);
+        let mut wb = self.db.batch();
+        let key = meta_keys::base_from(shard_id);
+        wb.insert(&self.meta, key, from.0.to_le_bytes().to_vec());
+        wb.commit()?;
+        self.db.persist(PersistMode::SyncAll)?;
+        Ok(())
+    }
+
     fn install_shard_base(
         &self,
-        base: ShardBase,
+        mut base: ShardBase,
         born: &[Born],
     ) -> Result<(), PersistentStoreError> {
         let shard = base.shard_id;
+        if given_with(&self.given(shard)?, &mut base.given) {
+            base.compositions.clear();
+        }
+        let line = line_up_to(base.last_applied, born);
+        let merged = line.clone().filter(|b| b.whole);
+        let gone: Vec<ShardId> = merged.clone().map(|b| b.of).chain([shard]).collect();
         let mut wb = self.db.batch();
         for (ns, check) in &base.name_checks {
             if self.name_check(*ns)?.is_some_and(|c| c != *check) {
@@ -1141,7 +1161,7 @@ impl CompositionStorage for FjallStorage {
         }
         // Drop the shard's current rows and their name bindings.
         let mut names = self.staged_names();
-        for entry in self.owner.prefix(shard.0.as_bytes()) {
+        for entry in gone.iter().flat_map(|s| self.owner.prefix(s.0.as_bytes())) {
             let key = entry.key()?;
             let id = comp_from_bytes(&key[16..])?;
             wb.remove(&self.owner, key.to_vec());
@@ -1152,7 +1172,7 @@ impl CompositionStorage for FjallStorage {
         let mut installed = std::collections::HashSet::new();
         for comp in &base.compositions {
             if let Some(prev) = self.owner_rev.get(comp.id.0.as_bytes())? {
-                if shard_from_bytes(&prev)? != shard {
+                if !gone.contains(&shard_from_bytes(&prev)?) {
                     continue;
                 }
             }
@@ -1198,7 +1218,15 @@ impl CompositionStorage for FjallStorage {
         wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
         let given = postcard::to_stdvec(&base.given)?;
         wb.insert(&self.meta, meta_keys::given(shard), given);
-        for split in born {
+        for b in merged {
+            let mut given = self.given(b.of)?;
+            let part = GivenPart::whole(b.of, shard, b.cut, Some(b.at));
+            if note_given(&mut given, part) {
+                let given = postcard::to_stdvec(&given)?;
+                wb.insert(&self.meta, meta_keys::given(b.of), given);
+            }
+        }
+        for split in line {
             let from = split.cut.max(self.base_from(split.of)?);
             let key = meta_keys::base_from(split.of);
             wb.insert(&self.meta, key, from.0.to_le_bytes().to_vec());
@@ -2397,6 +2425,7 @@ mod tests {
             start: [0x80; 32],
             end: [0xff; 32],
             cut: SequenceNumber(5),
+            at: Some(SequenceNumber(5)),
         };
         let syncs = || {
             let syncs = &store.hydration_sync.syncs;

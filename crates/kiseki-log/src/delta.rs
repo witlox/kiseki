@@ -51,6 +51,12 @@ pub enum OperationType {
     ShardCut,
     /// The first entry of a shard that a split made (ADR-033 §3a).
     ShardBirth,
+    /// From here on the shard also has the range of the one below it
+    /// (ADR-034 §2a). The payload is a [`crate::splitting::JoinNote`].
+    ShardJoin,
+    /// All that the shard has is the one's above it from here on (ADR-034
+    /// §2a). The payload is a [`crate::splitting::CutNote`].
+    ShardLeave,
 }
 
 impl OperationType {
@@ -61,7 +67,11 @@ impl OperationType {
     pub const fn goes_by_key(self) -> bool {
         !matches!(
             self,
-            Self::NamespaceCreate | Self::ShardCut | Self::ShardBirth
+            Self::NamespaceCreate
+                | Self::ShardCut
+                | Self::ShardBirth
+                | Self::ShardJoin
+                | Self::ShardLeave
         )
     }
 
@@ -80,6 +90,8 @@ impl OperationType {
             Self::MigrateChunkLocations => 7,
             Self::ShardCut => 8,
             Self::ShardBirth => 9,
+            Self::ShardJoin => 10,
+            Self::ShardLeave => 11,
         }
     }
 
@@ -96,6 +108,8 @@ impl OperationType {
             6 => Self::NamespaceCreate,
             8 => Self::ShardCut,
             9 => Self::ShardBirth,
+            10 => Self::ShardJoin,
+            11 => Self::ShardLeave,
             _ => Self::MigrateChunkLocations,
         }
     }

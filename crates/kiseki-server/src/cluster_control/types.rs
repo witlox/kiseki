@@ -16,8 +16,8 @@ use super::commands::ControlCommand;
 /// caller without a follow-up read.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ControlResponse {
-    /// Command applied. Used by `RecordSplit` / `RecordMerge` /
-    /// `RetireShard` — they don't surface anything beyond success.
+    /// Command applied. Used by the commands that say nothing
+    /// beyond success.
     Applied,
     /// Namespace created with the given shard count. Returned by
     /// `CreateNamespace` so the admin RPC can echo "created N
@@ -73,6 +73,16 @@ pub enum ControlResponse {
         /// Its number: the control-plane log index of the command.
         number: u64,
     },
+    /// `PrepareMerge` reserved the merge.
+    MergePrepared {
+        /// Its number, as for a split.
+        number: u64,
+    },
+    /// `PrepareMerge` or `RecordMerge` changed nothing.
+    MergeRejected {
+        /// Why.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ControlResponse {
@@ -90,6 +100,8 @@ impl std::fmt::Display for ControlResponse {
                 write!(f, "SplitRecorded(new={:?})", new_shard_id.0)
             }
             Self::SplitPrepared { number } => write!(f, "SplitPrepared({number})"),
+            Self::MergePrepared { number } => write!(f, "MergePrepared({number})"),
+            Self::MergeRejected { reason } => write!(f, "MergeRejected({reason})"),
             Self::PolicyRejected { reason } => write!(f, "PolicyRejected({reason})"),
             Self::SplitRejected { reason } => write!(f, "SplitRejected({reason})"),
             Self::AccessRejected { reason } => {

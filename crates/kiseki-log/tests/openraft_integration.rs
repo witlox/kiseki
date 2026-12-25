@@ -161,8 +161,7 @@ async fn maintenance_through_raft() {
 /// Write admission follows the replicated lifecycle state through the
 /// proven `shard_code_accepts_writes` kernel, not only the maintenance flag.
 /// Before 2026-12-20 the production store checked `maintenance` alone, so a
-/// merge source moved to `Retiring` (`raft_shard_store::merge_shards`) went
-/// on accepting writes the kernel, the in-memory store and the legacy store
+/// shard moved to `Retiring` went on accepting writes the kernel, the in-memory store and the legacy store
 /// all refuse.
 #[tokio::test]
 async fn write_admission_follows_the_lifecycle_state() {

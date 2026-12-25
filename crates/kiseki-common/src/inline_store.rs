@@ -6,6 +6,7 @@
 //! payloads on apply. The canonical key derivation
 //! ([`derive_inline_key`]) lives here so both backends agree.
 
+use crate::ids::ShardId;
 use std::io;
 
 /// Trait for inline small-file content storage.
@@ -68,21 +69,19 @@ pub trait InlineStore: Send + Sync {
     }
 }
 
-/// Canonical inline-store key derivation (I-SF5).
+/// The key of the payload of one entry of a shard's log (I-SF5).
 ///
-/// Multiple deltas can share the same `hashed_key` (e.g. successive
-/// updates to the same path). To make per-delta inline payloads
-/// uniquely addressable, the last 8 bytes of the key are XOR'd with
-/// the sequence number's little-endian bytes. Both the Raft state
-/// machine and the in-memory `MemShardStore` MUST use this function
-/// — otherwise a payload written by one path will be invisible to
-/// the GC path of the other.
+/// Several entries can have the same `hashed_key`, so the entry's sequence is
+/// in it. So is the shard: once a shard has taken over the range of another
+/// one (ADR-034 §2a), its log can have the same key at the same sequence. All
+/// that write and delete payloads must ask here.
 #[must_use]
-pub fn derive_inline_key(hashed_key: &[u8; 32], sequence: u64) -> [u8; 32] {
+pub fn derive_inline_key(shard: ShardId, hashed_key: &[u8; 32], sequence: u64) -> [u8; 32] {
     let mut key = *hashed_key;
-    let seq_bytes = sequence.to_le_bytes();
-    for (i, &b) in seq_bytes.iter().enumerate() {
-        key[24 + i] ^= b;
+    let entry = shard.0.as_bytes().iter().copied();
+    let entry = entry.chain(sequence.to_le_bytes());
+    for (byte, mark) in key[8..].iter_mut().zip(entry) {
+        *byte ^= mark;
     }
     key
 }
@@ -92,22 +91,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derived_keys_differ_per_sequence() {
-        let h = [0xABu8; 32];
-        let k1 = derive_inline_key(&h, 1);
-        let k2 = derive_inline_key(&h, 2);
-        assert_ne!(k1, k2, "different sequences must produce different keys");
-        // First 24 bytes are still the original hashed_key prefix.
-        assert_eq!(&k1[..24], &h[..24]);
-        assert_eq!(&k2[..24], &h[..24]);
-    }
-
-    #[test]
-    fn key_is_self_inverse_under_xor() {
-        let h = [0x55u8; 32];
-        let k = derive_inline_key(&h, 0xDEAD_BEEF);
-        // XORing the same sequence again recovers the original hashed_key.
-        let recovered = derive_inline_key(&k, 0xDEAD_BEEF);
-        assert_eq!(recovered, h);
+    fn every_entry_of_every_shard_has_its_own_key() {
+        let key = |shard, sequence| {
+            let shard = ShardId(uuid::Uuid::from_u128(shard));
+            derive_inline_key(shard, &[0xAB; 32], sequence)
+        };
+        assert_eq!(key(1, 1), key(1, 1));
+        assert_ne!(key(1, 1), key(1, 2));
+        assert_ne!(key(1, 1), key(2, 1));
+        assert_ne!(key(1, 1 << 63), key(1 << 127, 1));
     }
 }

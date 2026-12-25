@@ -158,6 +158,9 @@ enum OperationType {
   // Refused as an append: only a shard's own log cuts or opens it (ADR-033 3a).
   OPERATION_TYPE_SHARD_CUT   = 9;
   OPERATION_TYPE_SHARD_BIRTH = 10;
+  // As those: a merge (ADR-034 2a).
+  OPERATION_TYPE_SHARD_JOIN  = 11;
+  OPERATION_TYPE_SHARD_LEAVE = 12;
 }
 
 // System-visible delta header. Cleartext or system-encrypted; compaction

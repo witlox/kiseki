@@ -161,10 +161,6 @@ kms.rs::then_vault_kek
 kms.rs::then_vault_key_deleted
 kms.rs::then_vault_rewrap
 log.rs::then_latency_bump
-log.rs::then_merged_shard_torn_down
-log.rs::then_merged_torn_down
-log.rs::then_shard_map_updated_merge
-log.rs::then_split_reevaluated
 native_gateway.rs::then_chunk_store_one_write
 native_gateway.rs::then_client_b_succeeds_after_release
 native_gateway.rs::then_client_cache_refreshed_topology_mismatch

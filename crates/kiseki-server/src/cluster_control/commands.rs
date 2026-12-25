@@ -69,33 +69,25 @@ pub enum ControlCommand {
         #[serde(default)]
         new_members: Vec<NodeId>,
     },
-    /// Record that two adjacent shards have been merged. Extends
-    /// `surviving_shard_id`'s range to the union of the two and
-    /// marks `retired_shard_id` for retirement (ADR-034). The
-    /// retired shard stays in the map until a follow-up
-    /// `RetireShard` command, so in-flight reads can drain.
+    /// I-L14: end a prepared merge. `lower`'s log has given its range away and
+    /// `upper`'s log has taken it, so `upper` has both ranges and `lower`
+    /// leaves the map (ADR-034 §2a).
     RecordMerge {
-        /// Namespace whose shard map is being mutated.
-        namespace_id: String,
-        /// Surviving shard — keeps its id, range expands to the
-        /// union of the two inputs.
-        surviving_shard_id: ShardId,
-        /// Shard being retired. Stays in the map (in `Retiring`
-        /// state) until `RetireShard` finalizes removal.
-        retired_shard_id: ShardId,
-        /// New `[range_start, range_end)` for the surviving shard.
-        new_range_start: [u8; 32],
-        /// Exclusive upper bound for the surviving shard.
-        new_range_end: [u8; 32],
+        /// The merge's number ([`Self::PrepareMerge`]).
+        number: u64,
+        /// The shard that gave all it had.
+        lower_shard_id: ShardId,
+        /// The shard that has it now.
+        upper_shard_id: ShardId,
     },
-    /// Permanently remove a retired shard from the namespace map.
-    /// Issued after the retired shard's deltas have been drained
-    /// to the survivor (ADR-034). Idempotent.
-    RetireShard {
-        /// Namespace whose shard map is being mutated.
-        namespace_id: String,
-        /// The shard to remove. No-op if not present.
-        shard_id: ShardId,
+    /// I-L14: reserve a merge of two shards, before the lower one's log
+    /// begins it. Every check that `RecordMerge` would fail on is made now.
+    /// The answer has the merge's number.
+    PrepareMerge {
+        /// The shard that gives all it has.
+        lower_shard_id: ShardId,
+        /// The one right above it.
+        upper_shard_id: ShardId,
     },
     /// ADR-049 — upsert this node's device inventory into the
     /// cluster catalog. Submitted at boot AND every
@@ -230,6 +222,16 @@ pub enum ControlCommand {
         /// The shard that is not made.
         new_shard_id: ShardId,
     },
+    /// I-L14: end the reservation of a merge that the lower shard's log has
+    /// ruled out.
+    AbandonMerge {
+        /// The merge's number.
+        number: u64,
+        /// The shard that keeps what it has.
+        lower_shard_id: ShardId,
+        /// The one above it.
+        upper_shard_id: ShardId,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -323,25 +325,17 @@ impl std::fmt::Display for ControlCommand {
                 shards.len()
             ),
             Self::RecordSplit {
-                namespace_id,
-                source_shard_id,
-                new_shard_id,
+                namespace_id: ns,
+                source_shard_id: src,
+                new_shard_id: new,
                 ..
-            } => write!(
-                f,
-                "RecordSplit(ns={namespace_id}, src={:?}, new={:?})",
-                source_shard_id.0, new_shard_id.0
-            ),
+            } => write!(f, "RecordSplit(ns={ns}, src={:?}, new={:?})", src.0, new.0),
             Self::PrepareSplit {
-                namespace_id,
-                source_shard_id,
-                new_shard_id,
+                namespace_id: ns,
+                source_shard_id: src,
+                new_shard_id: new,
                 ..
-            } => write!(
-                f,
-                "PrepareSplit(ns={namespace_id}, src={:?}, new={:?})",
-                source_shard_id.0, new_shard_id.0
-            ),
+            } => write!(f, "PrepareSplit(ns={ns}, src={:?}, new={:?})", src.0, new.0),
             Self::AbandonSplit {
                 source_shard_id,
                 new_shard_id,
@@ -351,19 +345,23 @@ impl std::fmt::Display for ControlCommand {
                 source_shard_id.0, new_shard_id.0
             ),
             Self::RecordMerge {
-                namespace_id,
-                surviving_shard_id,
-                retired_shard_id,
-                ..
+                number,
+                lower_shard_id: lower,
+                upper_shard_id: upper,
+            } => write!(f, "RecordMerge({number}, {:?} into {:?})", lower.0, upper.0),
+            Self::PrepareMerge {
+                lower_shard_id: lower,
+                upper_shard_id: upper,
+            } => write!(f, "PrepareMerge({:?} into {:?})", lower.0, upper.0),
+            Self::AbandonMerge {
+                number,
+                lower_shard_id: lower,
+                upper_shard_id: upper,
             } => write!(
                 f,
-                "RecordMerge(ns={namespace_id}, surv={:?}, ret={:?})",
-                surviving_shard_id.0, retired_shard_id.0
+                "AbandonMerge({number}, {:?} into {:?})",
+                lower.0, upper.0
             ),
-            Self::RetireShard {
-                namespace_id,
-                shard_id,
-            } => write!(f, "RetireShard(ns={namespace_id}, shard={:?})", shard_id.0),
             Self::UpsertNodeInventory { node_id, inventory } => write!(
                 f,
                 "UpsertNodeInventory(node={:?}, devices={})",

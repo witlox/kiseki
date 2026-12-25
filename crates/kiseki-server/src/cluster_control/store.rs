@@ -43,8 +43,6 @@ type C = ControlTypeConfig;
 ///   this node (`bootstrap = false` for non-leader nodes; the leader
 ///   also drives the source-side rebalancing through the source
 ///   shard's existing Raft group).
-/// * `on_retire` — locally drops the retired per-shard Raft group
-///   after its deltas have been drained.
 /// * `on_create_namespace` — locally creates each initial shard's
 ///   per-shard Raft group.
 ///
@@ -114,15 +112,6 @@ pub trait ApplyHook: Send + Sync + 'static {
     fn on_abandon_split(&self, new: ShardId) {
         let _ = new;
     }
-
-    /// Called on every node after `RecordMerge` commits. Hook for
-    /// quiescing the retired shard's Raft group — the actual
-    /// removal happens on `RetireShard` after deltas drain.
-    fn on_merge(&self, namespace_id: &str, surviving_shard_id: ShardId, retired_shard_id: ShardId);
-
-    /// Called on every node after `RetireShard` commits. The node
-    /// drops the per-shard Raft group locally.
-    fn on_retire(&self, namespace_id: &str, shard_id: ShardId);
 }
 
 /// GH #192: gateway-side namespace registration seam.
@@ -167,8 +156,6 @@ pub struct NoopApplyHook;
 
 impl ApplyHook for NoopApplyHook {
     fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {}
-    fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
-    fn on_retire(&self, _: &str, _: ShardId) {}
 }
 
 /// Apply hook that bridges control-plane mutations to the per-node
@@ -585,27 +572,6 @@ impl ApplyHook for ShardStoreApplyHook {
         // not wait for that. The id is never used again.
         let store = Arc::clone(&self.raft_store);
         std::thread::spawn(move || store.retire_shard(new));
-    }
-
-    fn on_merge(
-        &self,
-        _namespace_id: &str,
-        _surviving_shard_id: ShardId,
-        _retired_shard_id: ShardId,
-    ) {
-        // Merge keeps both shards alive locally until the matching
-        // RetireShard command lands. Quiescence (read-only,
-        // refuse new appends) lives in `LogOps::merge_shards`'s
-        // existing source-side flow.
-    }
-
-    fn on_retire(&self, _namespace_id: &str, _shard_id: ShardId) {
-        // Local removal of the per-shard Raft group is a follow-up
-        // — the openraft handle owns background tasks that need a
-        // graceful shutdown sequence. For now the retired shard
-        // stays resident on every node but is marked `Retiring` in
-        // the control-plane state machine, so routing skips it.
-        // Resource cleanup tracked in ADR-034.
     }
 }
 
@@ -1169,6 +1135,9 @@ impl OpenRaftControlStore {
                 register_shard(shard.shard_id);
             }
         }
+        for merged in snap.merged_shards.values() {
+            register_shard(merged.record.shard_id);
+        }
         self.state.for_each_prepared(&mut register_shard).await;
         snap.namespaces.len()
     }
@@ -1211,20 +1180,6 @@ impl OpenRaftControlStore {
             ControlCommand::AbandonSplit { new_shard_id, .. } => {
                 hook.on_abandon_split(*new_shard_id);
             }
-            ControlCommand::RecordMerge {
-                namespace_id,
-                surviving_shard_id,
-                retired_shard_id,
-                ..
-            } => {
-                hook.on_merge(namespace_id, *surviving_shard_id, *retired_shard_id);
-            }
-            ControlCommand::RetireShard {
-                namespace_id,
-                shard_id,
-            } => {
-                hook.on_retire(namespace_id, *shard_id);
-            }
             // ADR-049 catalog mutations don't drive per-node side
             // effects via the apply hook. The catalog read side
             // (`ControlStateMachine::catalog()`) is consumed
@@ -1244,6 +1199,10 @@ impl OpenRaftControlStore {
             | ControlCommand::SetClusterProfile { .. }
             // Every node opened the new shard when the split was prepared.
             | ControlCommand::RecordSplit { .. }
+            // Both shards stay open on every node.
+            | ControlCommand::PrepareMerge { .. }
+            | ControlCommand::RecordMerge { .. }
+            | ControlCommand::AbandonMerge { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1529,8 +1488,6 @@ mod tests {
                     .unwrap()
                     .push(format!("split {:?}", new.0));
             }
-            fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
-            fn on_retire(&self, _: &str, _: ShardId) {}
         }
         let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
         let registry = listener.registry();
@@ -1703,8 +1660,6 @@ mod tests {
                 .unwrap()
                 .push((ns.to_owned(), tenant_id, fidelity.clone()));
         }
-        fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
-        fn on_retire(&self, _: &str, _: ShardId) {}
     }
 
     fn two_shard_create(ns_id: &str, tenant: OrgId) -> ControlCommand {

@@ -61,7 +61,7 @@ impl LogOps for InstrumentedLogOps {
     // a level check before evaluating the `fields(...)` arguments,
     // so neither the span nor its UUID-format strings are
     // materialized on the data path. Rare lifecycle methods
-    // (`split_shard`, `merge_shards`) stay at the default INFO so
+    // (`split_shard`) stay at the default INFO so
     // they show up in the production trace stream.
     #[tracing::instrument(level = "debug", skip(self, req), fields(shard_id = %req.shard_id.0, op = ?req.operation))]
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
@@ -314,15 +314,6 @@ impl LogOps for InstrumentedLogOps {
         node_id: NodeId,
     ) -> Result<ShardId, LogError> {
         self.inner.split_shard(shard_id, new_shard_id, node_id)
-    }
-
-    #[tracing::instrument(skip(self), fields(target = %target_shard_id.0, source = %source_shard_id.0))]
-    fn merge_shards(
-        &self,
-        target_shard_id: ShardId,
-        source_shard_id: ShardId,
-    ) -> Result<(), LogError> {
-        self.inner.merge_shards(target_shard_id, source_shard_id)
     }
 
     async fn register_consumer(

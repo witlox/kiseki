@@ -28,6 +28,7 @@
 #[allow(missing_docs)] // internal Raft plumbing
 pub mod commands;
 pub mod hold_registry;
+pub mod merges;
 pub mod metrics;
 pub mod profile_watch;
 #[allow(missing_docs)]

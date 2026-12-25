@@ -437,7 +437,7 @@ impl LogOps for MemShardStore {
         // sequence atomic from a concurrent append's perspective.
         let in_memory_ciphertext = if req.has_inline_data {
             if let Some(inline) = self.inline_store.get() {
-                let key = derive_inline_key(&req.hashed_key, next_seq.0);
+                let key = derive_inline_key(req.shard_id, &req.hashed_key, next_seq.0);
                 inline.put(&key, &req.payload).map_err(LogError::Io)?;
                 // Mirror the Raft state machine: drop the in-memory
                 // ciphertext now that it lives durably in the inline store.
@@ -533,7 +533,11 @@ impl LogOps for MemShardStore {
         if let Some(inline) = self.inline_store.get() {
             for d in &shard.deltas {
                 if d.header.sequence < gc_boundary && d.header.has_inline_data {
-                    let key = derive_inline_key(&d.header.hashed_key, d.header.sequence.0);
+                    let key = derive_inline_key(
+                        d.header.shard_id,
+                        &d.header.hashed_key,
+                        d.header.sequence.0,
+                    );
                     let _ = inline.delete(&key);
                 }
             }
@@ -586,7 +590,11 @@ impl LogOps for MemShardStore {
                 surviving.iter().map(|d| d.header.sequence.0).collect();
             for d in &shard.deltas {
                 if d.header.has_inline_data && !surviving_seqs.contains(&d.header.sequence.0) {
-                    let key = derive_inline_key(&d.header.hashed_key, d.header.sequence.0);
+                    let key = derive_inline_key(
+                        d.header.shard_id,
+                        &d.header.hashed_key,
+                        d.header.sequence.0,
+                    );
                     let _ = inline.delete(&key);
                 }
             }
@@ -630,46 +638,6 @@ impl LogOps for MemShardStore {
         node_id: NodeId,
     ) -> Result<ShardId, LogError> {
         Self::split_shard(self, shard_id, new_shard_id, node_id)
-    }
-
-    fn merge_shards(
-        &self,
-        target_shard_id: ShardId,
-        source_shard_id: ShardId,
-    ) -> Result<(), LogError> {
-        // ADR-034 merge protocol building blocks. The merge "owner"
-        // is the target shard; we mark the source as
-        // `Decommissioning` and extend the target's range to
-        // cover the union. Real production merges drain the
-        // source's deltas first via compact + a watermark check —
-        // out of scope here, the mem store just performs the
-        // bookkeeping.
-        let mut shards = self.shards.lock().lock_or_die("store.shards");
-        let source = shards
-            .get(&source_shard_id)
-            .ok_or(LogError::ShardNotFound(source_shard_id))?
-            .info
-            .clone();
-        let target = shards
-            .get_mut(&target_shard_id)
-            .ok_or(LogError::ShardNotFound(target_shard_id))?;
-        // Take the union of the key ranges. Caller guarantees
-        // adjacency — the storage admin RPC validates this before
-        // calling.
-        if source.range_start < target.info.range_start {
-            target.info.range_start = source.range_start;
-        }
-        if source.range_end > target.info.range_end {
-            target.info.range_end = source.range_end;
-        }
-        // Mark the source as retiring (ADR-034 post-cutover state).
-        // The source's deltas remain visible until the grace
-        // period elapses; production gates teardown on a watermark
-        // check, the mem store leaves the entry in place.
-        if let Some(s) = shards.get_mut(&source_shard_id) {
-            s.info.state = ShardState::Retiring;
-        }
-        Ok(())
     }
 
     async fn register_consumer(
@@ -1282,10 +1250,8 @@ mod tests {
 
         let puts = inline.puts.lock().unwrap();
         assert_eq!(puts.len(), 1, "inline store must receive one put");
-        // Canonical inline-store key derivation (kiseki_common::inline_store)
-        // — last 8 bytes of hashed_key are XOR'd with the assigned sequence
-        // number's little-endian bytes. Sequence is 1 here (first append).
-        let expected_key = derive_inline_key(&[0x11u8; 32], 1);
+        // Sequence is 1 here (first append).
+        let expected_key = derive_inline_key(shard_id, &[0x11u8; 32], 1);
         assert_eq!(puts[0].0, expected_key, "key uses canonical derivation");
         assert_eq!(puts[0].1.len(), 1024, "payload offloaded verbatim");
     }

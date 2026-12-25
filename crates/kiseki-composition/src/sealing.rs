@@ -307,14 +307,6 @@ impl LogOps for SealedLog {
         self.inner.split_shard(shard_id, new_shard_id, node_id)
     }
 
-    fn merge_shards(
-        &self,
-        target_shard_id: ShardId,
-        source_shard_id: ShardId,
-    ) -> Result<(), LogError> {
-        self.inner.merge_shards(target_shard_id, source_shard_id)
-    }
-
     async fn register_consumer(
         &self,
         shard_id: ShardId,

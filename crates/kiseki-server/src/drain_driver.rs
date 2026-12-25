@@ -174,7 +174,13 @@ fn control_heir(
 }
 
 /// Run the driver on `store`'s runtime until the process exits.
-pub(crate) fn spawn(store: Arc<RaftShardStore>) {
+///
+/// The voters of a shard that is to take another one's keys stay until it has
+/// them (ADR-034 §2a): the merge began because they have what it needs.
+pub(crate) fn spawn(
+    store: Arc<RaftShardStore>,
+    control: Option<Arc<crate::cluster_control::OpenRaftControlStore>>,
+) {
     let handle = store.raft_runtime_handle();
     handle.spawn(async move {
         loop {
@@ -191,6 +197,11 @@ pub(crate) fn spawn(store: Arc<RaftShardStore>) {
                 let keep = voters_to_keep(min_acks.unwrap_or(0));
                 let mut step = hold_removal(plan(&view, &draining, keep), min_acks);
                 if matches!(step, DrainStep::Promote(_) | DrainStep::Remove(_)) {
+                    if let Some(control) = &control {
+                        if control.state().merge_into(shard).await.is_some() {
+                            continue;
+                        }
+                    }
                     let members: Vec<u64> = view.voters.union(&view.learners).copied().collect();
                     let Ok(holders) = store.base_holders(shard, &members).await else {
                         continue;

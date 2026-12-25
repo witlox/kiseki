@@ -1,4 +1,5 @@
-//! I-L17: carries a prepared split through (ADR-033 §3a).
+//! I-L17, I-L14: carries a prepared split or merge through (ADR-033 §3a,
+//! ADR-034 §2a).
 //!
 //! The control plane reserves a split, and the log of the shard that is split
 //! decides it. This runs on every node and acts for the shards that the
@@ -6,6 +7,10 @@
 //! the map. What is between the two, stopping the voters, the cut and the new
 //! shard's birth, is the log's own (`kiseki-log`). Everything here is read
 //! anew at each step, so whoever leads the shard next goes on from there.
+//!
+//! A merge is a split that gives everything to the shard above. That one is
+//! there already, so instead of a birth its leader joins the part to it, and
+//! what the map change moves is the shard that gave.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,9 +19,10 @@ use std::time::{Duration, Instant};
 use kiseki_audit::audit_text;
 use kiseki_common::ids::ShardId;
 use kiseki_log::splitting::Splits;
-use kiseki_log::RaftShardStore;
+use kiseki_log::{LogError, LogOps, RaftShardStore};
 
 use crate::cluster_control::hold_registry::ControlRaftRegistry;
+use crate::cluster_control::merges::PreparedMerge;
 use crate::cluster_control::splits::PreparedSplit;
 use crate::cluster_control::state_machine::ShardOwner;
 use crate::cluster_control::{ControlCommand, OpenRaftControlStore};
@@ -36,7 +42,7 @@ const BEGIN_WITHIN: Duration = Duration::from_secs(30);
 enum Step {
     /// Nothing: the log's own supervisor is at work, or there is no split.
     Wait,
-    /// Give the new shard its first members.
+    /// Give a new shard its first members.
     Open,
     /// Begin the split in the shard's log.
     Begin,
@@ -52,29 +58,73 @@ enum Step {
     Lost,
 }
 
-/// What is known of the new shard here.
+/// What is known here of the shard that takes the part.
 #[derive(Clone, Copy, Debug, Default)]
-struct NewShard {
-    led: bool,
-    born: bool,
+struct Taker {
+    /// The split or merge can begin.
+    ready: bool,
+    /// Its log has the part.
+    took: bool,
+    /// The map says so.
     in_map: bool,
 }
 
-/// The split to look at: its number and its new shard. One that the shard's
-/// log has not ended comes before the next one that is reserved.
-fn current(prepared: Option<&PreparedSplit>, log: &Splits) -> Option<(u64, ShardId)> {
-    let reserved = prepared.map(|p| (p.number, p.new));
-    log.begun().map(|b| (b.number, b.child)).or(reserved)
+/// What the control plane has reserved for a shard.
+#[derive(Clone, Debug)]
+enum Reserved {
+    Split(PreparedSplit),
+    Merge(PreparedMerge),
+}
+
+impl Reserved {
+    fn number(&self) -> u64 {
+        match self {
+            Self::Split(p) => p.number,
+            Self::Merge(p) => p.number,
+        }
+    }
+
+    /// The shard that takes the part.
+    fn taker(&self) -> ShardId {
+        match self {
+            Self::Split(p) => p.new,
+            Self::Merge(p) => p.upper,
+        }
+    }
+
+    /// The commands that end it: made, and given up.
+    fn ends(&self) -> [ControlCommand; 2] {
+        match self {
+            Self::Split(p) => {
+                let abandon = ControlCommand::AbandonSplit {
+                    source_shard_id: p.source,
+                    new_shard_id: p.new,
+                };
+                [p.record(), abandon]
+            }
+            Self::Merge(p) => [p.record(), p.abandon()],
+        }
+    }
+}
+
+/// The split or merge to look at: its number, the shard that takes the part,
+/// and whether that is all there is. One that the shard's log has not ended
+/// comes before the next one that is reserved.
+fn current(reserved: Option<&Reserved>, log: &Splits) -> Option<(u64, ShardId, bool)> {
+    let whole = |r: &Reserved| matches!(r, Reserved::Merge(_));
+    let reserved = reserved.map(|r| (r.number(), r.taker(), whole(r)));
+    let begun = log.begun().map(|b| (b.number, b.child, b.whole));
+    begun.or(reserved)
 }
 
 /// The next step of split `number` for a shard whose log says `log`. This
 /// leader knows of the split since `waited`.
-fn next(number: u64, reserved: bool, log: &Splits, new: NewShard, waited: Duration) -> Step {
+fn next(number: u64, reserved: bool, log: &Splits, taker: Taker, waited: Duration) -> Step {
     let late = waited > BEGIN_WITHIN;
     if log.child(number).is_some() {
-        return match (new.in_map, reserved) {
-            (true, _) if new.born => Step::End(number),
-            (false, true) if new.born => Step::Record,
+        return match (taker.in_map, reserved) {
+            (true, _) if taker.took => Step::End(number),
+            (false, true) if taker.took => Step::Record,
             (false, false) if late => Step::Lost,
             _ => Step::Wait,
         };
@@ -85,7 +135,7 @@ fn next(number: u64, reserved: bool, log: &Splits, new: NewShard, waited: Durati
         Step::Abandon
     } else if late {
         Step::GiveUp
-    } else if new.led {
+    } else if taker.ready {
         Step::Begin
     } else {
         Step::Open
@@ -125,65 +175,175 @@ impl SplitDriver {
     async fn drive(self: Arc<Self>, shard: ShardId) {
         // The split that this leader is at, and since when.
         let mut at = (0, Instant::now());
+        let mut told = false;
         while self.store.has_shard(shard) {
             tokio::time::sleep(TICK).await;
             if !self.store.is_shard_leader(shard) {
                 at = (0, Instant::now());
-            } else if let Err(e) = self.step(shard, &mut at).await {
+                told = false;
+                continue;
+            }
+            if !told {
+                told = self.tell_range(shard).await;
+            }
+            let joined = self.join(shard).await;
+            if let Err(e) = joined.and(self.step(shard, &mut at).await) {
                 tracing::warn!(shard_id = %shard.0, error = %e, "split: step failed; trying again");
                 tokio::time::sleep(RETRY).await;
             }
         }
     }
 
+    /// Take over the part of a shard that is merged into `upper`, once it is
+    /// cut. This node leads `upper`.
+    async fn join(&self, upper: ShardId) -> Result<(), String> {
+        let Some(merge) = self.control.state().merge_into(upper).await else {
+            return Ok(());
+        };
+        let log = self.store.splits(merge.lower).await;
+        let log = log.map_err(|e| e.to_string())?;
+        if log.child(merge.number).is_none() || self.store.has_joined(upper, merge.lower).await {
+            return Ok(());
+        }
+        let joined = self.store.join(upper, merge.lower).await;
+        if let Err(e) = joined {
+            // It asked for the round that raises the floor, or lost the lead.
+            tracing::debug!(shard_id = %upper.0, from = %merge.lower.0, error = %e, "merge: not joined yet");
+        }
+        Ok(())
+    }
+
+    /// The range of `shard` in this node's replica of its log.
+    async fn range(&self, shard: ShardId) -> Option<([u8; 32], [u8; 32])> {
+        let info = LogOps::shard_health(&*self.store, shard).await.ok()?;
+        Some((info.range_start, info.range_end))
+    }
+
+    /// Give the log of `shard`, which this node leads, the range that the map
+    /// has for it: a namespace is made with several shards, and each log
+    /// believes at first that it has every key. Whether that is over.
+    async fn tell_range(&self, shard: ShardId) -> bool {
+        let mapped = self.control.state().mapped_range(shard).await;
+        let Some((start, end)) = mapped else {
+            // The bootstrap shard, or the map is not here yet.
+            return false;
+        };
+        if self.range(shard).await == mapped {
+            return true;
+        }
+        match self.store.tell_range(shard, start, end).await {
+            // A split or a merge has made its range.
+            Ok(()) | Err(LogError::ShardBusy { .. }) => true,
+            Err(e) => {
+                tracing::debug!(shard_id = %shard.0, error = %e, "range not told yet");
+                false
+            }
+        }
+    }
+
+    /// Whether this node's replicas know of nothing that `shard` has begun,
+    /// and of nothing that was merged into it and is not ended, and its log
+    /// and the map give it the same range. A part that is cut by another range
+    /// would fit nowhere.
+    async fn is_settled(&self, shard: ShardId) -> bool {
+        let mapped = self.control.state().mapped_range(shard).await;
+        if mapped.is_none() || self.range(shard).await != mapped {
+            return false;
+        }
+        let mut shards = self.control.state().merged_into(shard).await;
+        shards.push(shard);
+        for shard in shards {
+            let log = self.store.splits(shard).await;
+            if !log.is_ok_and(|log| log.begun().is_none()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `upper` can take what `lower` has: it is led, by voters that
+    /// all have a replica of `lower`, and that are enough for its
+    /// acknowledgements.
+    async fn can_take(&self, lower: ShardId, upper: ShardId) -> bool {
+        let view = |shard| self.store.membership_view(shard);
+        let (Some(below), Some(above)) = (view(lower), view(upper)) else {
+            return false;
+        };
+        let has = |n: &u64| below.voters.contains(n) || below.learners.contains(n);
+        let min_acks = self.store.shard_min_acks(lower);
+        above.leader.is_some()
+            && above.voters.iter().all(has)
+            && min_acks.is_some_and(|acks| above.voters.len() >= acks)
+            && self.is_settled(upper).await
+    }
+
+    /// What is known here of the taker of a part of `shard`.
+    async fn taker(&self, shard: ShardId, taker: ShardId, whole: bool) -> Taker {
+        let state = self.control.state();
+        if whole {
+            return Taker {
+                ready: self.is_settled(shard).await && self.can_take(shard, taker).await,
+                took: self.store.has_joined(taker, shard).await,
+                in_map: state.split_owner(shard).await == ShardOwner::Merged(taker),
+            };
+        }
+        let owner = state.split_owner(taker).await;
+        Taker {
+            ready: self.is_settled(shard).await && self.store.shard_leader(taker).is_some(),
+            took: self.store.is_born(taker).await,
+            in_map: matches!(owner, ShardOwner::Mapped(_) | ShardOwner::Merged(_)),
+        }
+    }
+
     /// Take the next step for `shard`, which this node leads.
     async fn step(&self, shard: ShardId, at: &mut (u64, Instant)) -> Result<(), String> {
         let state = self.control.state();
-        let prepared = state.prepared_split(shard).await;
+        let split = state.prepared_split(shard).await.map(Reserved::Split);
+        let merge = state.prepared_merge(shard).await.map(Reserved::Merge);
+        let reserved = split.or(merge);
         let log = self.store.splits(shard).await.map_err(|e| e.to_string())?;
-        let Some((number, new)) = current(prepared.as_ref(), &log) else {
+        let Some((number, taker, whole)) = current(reserved.as_ref(), &log) else {
             return Ok(());
         };
         if at.0 != number {
             *at = (number, Instant::now());
         }
-        let split = prepared.filter(|p| p.number == number);
-        let here = NewShard {
-            led: self.store.shard_leader(new).is_some(),
-            born: self.store.is_born(new).await,
-            in_map: matches!(state.split_owner(new).await, ShardOwner::Mapped(_)),
-        };
-        let step = next(number, split.is_some(), &log, here, at.1.elapsed());
-        let done = match (step, split) {
+        let reserved = reserved.filter(|r| r.number() == number);
+        let here = self.taker(shard, taker, whole).await;
+        let step = next(number, reserved.is_some(), &log, here, at.1.elapsed());
+        let done = match (step, reserved) {
             (Step::End(number), _) => self.store.end_split(shard, number).await,
             (Step::Lost, _) => {
                 return Err(format!(
                     "split {number} is cut, and the control plane does not know it: nothing takes \
-                     the keys of shard {} any more",
-                    new.0
+                     the keys that go to shard {} any more",
+                    taker.0
                 ))
             }
-            (Step::Wait, _) | (_, None) => return Ok(()),
-            (Step::Open, Some(_)) => {
+            (Step::Wait, _) | (_, None) | (Step::Open, Some(Reserved::Merge(_))) => return Ok(()),
+            (Step::Open, Some(Reserved::Split(_))) => {
                 // Until every member has opened it, it finds no majority.
-                if let Err(e) = self.store.initialize_shard_async(new).await {
-                    tracing::debug!(shard_id = %new.0, error = %e, "split: the new shard is not open yet");
+                if let Err(e) = self.store.initialize_shard_async(taker).await {
+                    tracing::debug!(shard_id = %taker.0, error = %e, "split: the new shard is not open yet");
                 }
                 return Ok(());
             }
-            (Step::Begin, Some(p)) => {
-                let begun = self.store.begin_split(shard, number, new, p.midpoint);
+            (Step::Begin, Some(Reserved::Split(p))) => {
+                let begun = self.store.begin_split(shard, number, taker, p.midpoint);
                 begun.await
             }
-            (Step::GiveUp, Some(_)) => self.store.abort_split(shard, number).await,
-            (Step::Abandon, Some(p)) => {
-                let cmd = ControlCommand::AbandonSplit {
-                    source_shard_id: shard,
-                    new_shard_id: new,
-                };
-                return self.carry_out(&p, cmd, "given up").await;
+            (Step::Begin, Some(Reserved::Merge(_))) => {
+                self.store.begin_merge(shard, number, taker).await
             }
-            (Step::Record, Some(p)) => return self.carry_out(&p, p.record(), "made").await,
+            (Step::GiveUp, Some(_)) => self.store.abort_split(shard, number).await,
+            (Step::Abandon, Some(r)) => {
+                let [_, abandon] = r.ends();
+                return self.carry_out(shard, &r, abandon, "given up").await;
+            }
+            (Step::Record, Some(r)) => {
+                let [record, _] = r.ends();
+                return self.carry_out(shard, &r, record, "made").await;
+            }
         };
         done.map_err(|e| format!("{step:?}: {e}"))
     }
@@ -192,21 +352,20 @@ impl SplitDriver {
     /// was recorded before the split was prepared (I-A7).
     async fn carry_out(
         &self,
-        split: &PreparedSplit,
+        shard: ShardId,
+        reserved: &Reserved,
         cmd: ControlCommand,
         outcome: &'static str,
     ) -> Result<(), String> {
         let done = self.registry.split(cmd).await;
         done.map_err(|e| e.message().to_owned())?;
-        tracing::info!(shard_id = %split.source.0, new = %split.new.0, number = split.number, "split {outcome}");
-        let what = audit_text![
-            "split of shard ",
-            split.source,
-            " into ",
-            split.new,
-            ": ",
-            outcome
-        ];
+        let (taker, number) = (reserved.taker(), reserved.number());
+        let kind = match reserved {
+            Reserved::Split(_) => "split of shard ",
+            Reserved::Merge(_) => "merge of shard ",
+        };
+        tracing::info!(shard_id = %shard.0, taker = %taker.0, number, "{kind}{outcome}");
+        let what = audit_text![kind, shard, " into ", taker, ": ", outcome];
         let event = crate::drain_driver::node_lifecycle_event(self.node_id, "control-plane", what);
         // Writes wait for what comes next, and need not for this.
         let audit = Arc::clone(&self.audit);
@@ -230,9 +389,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::future::Future;
 
-    const LED: NewShard = NewShard {
-        led: true,
-        born: false,
+    const LED: Taker = Taker {
+        ready: true,
+        took: false,
         in_map: false,
     };
 
@@ -257,10 +416,10 @@ mod tests {
         let step = |log: &Splits, new, waited| next(5, true, log, new, waited);
         let none = Splits::default();
         let now = Duration::ZERO;
-        assert_eq!(step(&none, NewShard::default(), now), Step::Open);
+        assert_eq!(step(&none, Taker::default(), now), Step::Open);
         assert_eq!(step(&none, LED, now), Step::Begin);
         assert_eq!(step(&none, LED, LATE), Step::GiveUp);
-        assert_eq!(step(&none, NewShard::default(), LATE), Step::GiveUp);
+        assert_eq!(step(&none, Taker::default(), LATE), Step::GiveUp);
         let begun = Splits::for_tests(5, true, false);
         assert_eq!(step(&begun, LED, LATE), Step::Wait, "the log decides");
         let aborted = Splits::for_tests(5, false, false);
@@ -273,8 +432,8 @@ mod tests {
     #[test]
     fn a_cut_split_is_recorded_after_the_birth_and_ended_after_the_map() {
         let cut = Splits::for_tests(5, true, true);
-        let born = NewShard { born: true, ..LED };
-        let in_map = NewShard {
+        let born = Taker { took: true, ..LED };
+        let in_map = Taker {
             in_map: true,
             ..born
         };
@@ -283,8 +442,8 @@ mod tests {
         // The reservation is over with the map change.
         assert_eq!(next(5, false, &cut, in_map, LATE), Step::End(5));
         assert_eq!(next(5, true, &cut, in_map, LATE), Step::End(5), "not twice");
-        let unborn = NewShard {
-            born: false,
+        let unborn = Taker {
+            took: false,
             ..in_map
         };
         assert_eq!(next(5, false, &cut, unborn, LATE), Step::Wait);
@@ -299,13 +458,37 @@ mod tests {
     /// can be reserved before the log has ended the one before.
     #[test]
     fn a_split_that_is_not_ended_comes_before_the_next() {
-        let split = prepared(9);
+        let split = Reserved::Split(prepared(9));
         let cut = Splits::for_tests(5, true, true);
         let child = cut.begun().unwrap().child;
-        assert_eq!(current(Some(&split), &cut), Some((5, child)));
+        assert_eq!(current(Some(&split), &cut), Some((5, child, false)));
         let ended = Splits::for_tests(5, false, true);
-        assert_eq!(current(Some(&split), &ended), Some((9, split.new)));
+        assert_eq!(
+            current(Some(&split), &ended),
+            Some((9, split.taker(), false))
+        );
         assert_eq!(current(None, &ended), None);
+    }
+
+    /// A merge is reserved like a split, and its log says which of the two it
+    /// is when the reservation is over.
+    #[test]
+    fn a_merge_is_known_by_its_log() {
+        let merge = Reserved::Merge(PreparedMerge {
+            number: 9,
+            namespace_id: "ns".into(),
+            lower: ShardId(uuid::Uuid::from_u128(10)),
+            upper: ShardId(uuid::Uuid::from_u128(12)),
+        });
+        let here = (9, merge.taker(), true);
+        assert_eq!(current(Some(&merge), &Splits::default()), Some(here));
+        let cut = Splits::for_tests(5, true, true);
+        let child = cut.begun().unwrap().child;
+        assert_eq!(current(Some(&merge), &cut), Some((5, child, false)));
+        assert_eq!(
+            current(None, &cut.whole_for_tests()),
+            Some((5, child, true))
+        );
     }
 
     struct Node {
@@ -378,12 +561,9 @@ mod tests {
         }
     }
 
-    /// Two splits right after each other are made on every node, and one is
-    /// given up on every node.
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "slow: 3-node Raft for the control plane and the shards"]
-    #[allow(clippy::too_many_lines)] // one cluster, to start it once
-    async fn a_prepared_split_is_carried_through_or_given_up_everywhere() {
+    /// Three nodes and the namespace "ns", with a shard for each id: the range
+    /// is divided at 0x10, 0x20 and so on.
+    async fn cluster(shards: &[ShardId]) -> (Vec<Node>, [tempfile::TempDir; 3]) {
         let ports = [(); 3].map(|()| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let addrs = ports.map(|l| l.local_addr().unwrap().to_string());
         let peers: BTreeMap<u64, String> = (1..).zip(addrs).collect();
@@ -392,7 +572,6 @@ mod tests {
         for (id, dir) in (1..).zip(&dirs) {
             nodes.push(node(id, &peers, dir.path()).await);
         }
-        let nodes = &nodes;
         eventually("a control plane", || async {
             nodes[0].control.raft().current_leader().await.is_some()
         })
@@ -400,26 +579,47 @@ mod tests {
         let leader = nodes[0].control.raft().current_leader().await.unwrap();
         let first = &nodes[usize::try_from(leader).unwrap() - 1];
 
-        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
-        let (source, new, next, other) = (prepared(0).source, shard(11), shard(12), shard(13));
-        let everyone: Vec<NodeId> = peers.keys().map(|id| NodeId(*id)).collect();
+        let edge = |at: usize| match u8::try_from(at * 0x10).unwrap() {
+            _ if at == shards.len() => [0xff; 32],
+            first => std::array::from_fn(|i| if i == 0 { first } else { 0 }),
+        };
+        let records = shards.iter().enumerate().map(|(at, shard)| {
+            crate::cluster_control::commands::ShardRecord {
+                shard_id: *shard,
+                range_start: edge(at),
+                range_end: edge(at + 1),
+                leader_node: NodeId(leader),
+                members: peers.keys().map(|id| NodeId(*id)).collect(),
+            }
+        });
         let create = ControlCommand::CreateNamespace {
             namespace_id: "ns".into(),
             tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7)),
-            shards: vec![crate::cluster_control::commands::ShardRecord {
-                shard_id: source,
-                range_start: [0; 32],
-                range_end: [0xff; 32],
-                leader_node: NodeId(leader),
-                members: everyone.clone(),
-            }],
+            shards: records.collect(),
             fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
         };
         first.control.submit(create).await.unwrap();
-        let everywhere = |shard| nodes.iter().all(|n| n.store.has_shard(shard));
-        eventually("the shard on every node", || async { everywhere(source) }).await;
-        first.store.initialize_shard_async(source).await.unwrap();
+        for shard in shards {
+            let everywhere = || async { nodes.iter().all(|n| n.store.has_shard(*shard)) };
+            eventually("the shard on every node", everywhere).await;
+            first.store.initialize_shard_async(*shard).await.unwrap();
+        }
+        (nodes, dirs)
+    }
+
+    /// Two splits right after each other are made on every node, and one is
+    /// given up on every node.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "slow: 3-node Raft for the control plane and the shards"]
+    #[allow(clippy::too_many_lines)] // one cluster, to start it once
+    async fn a_prepared_split_is_carried_through_or_given_up_everywhere() {
+        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+        let (source, new, next, other) = (prepared(0).source, shard(11), shard(12), shard(13));
+        let (nodes, _dirs) = cluster(&[source]).await;
+        let nodes = &nodes;
         let first = together(nodes, source).await;
+        let leader = first.control.raft().metrics().borrow_watched().id;
+        let everyone: Vec<NodeId> = (1..=3).map(NodeId).collect();
 
         let prepare = |new, end: [u8; 32]| PreparedSplit {
             new,
@@ -492,6 +692,85 @@ mod tests {
         .await;
         // A process that ends stops its shards; their runtimes must not end in
         // async code.
+        for n in nodes {
+            std::mem::forget(Arc::clone(&n.store));
+        }
+    }
+
+    /// The parts of a namespace are merged, one into the other and that into
+    /// the next, on every node; and one merge is given up on every node.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "slow: 3-node Raft for the control plane and the shards"]
+    async fn a_prepared_merge_is_carried_through_or_given_up_everywhere() {
+        let shard = |n| ShardId(uuid::Uuid::from_u128(n));
+        let ids: Vec<ShardId> = (10..17).map(shard).collect();
+        let (nodes, _dirs) = cluster(&ids).await;
+        let nodes = &nodes;
+        let merge = |lower, upper| ControlCommand::PrepareMerge {
+            lower_shard_id: shard(lower),
+            upper_shard_id: shard(upper),
+        };
+        let is_over = async |lower: ShardId, map: u32, owner: ShardOwner| {
+            together(nodes, lower).await;
+            let mut over = true;
+            for n in nodes {
+                let state = n.control.state();
+                over &= state.prepared_merge(lower).await.is_none();
+                over &= state.split_owner(lower).await == owner;
+                over &= n.store.splits(lower).await.unwrap().begun().is_none();
+                over &= n.map.shard_count("ns") == Some(map);
+            }
+            over
+        };
+        let first = together(nodes, shard(10)).await;
+        let answer = first.control.submit(merge(10, 11)).await.unwrap();
+        assert!(matches!(answer, ControlResponse::MergePrepared { .. }));
+        eventually("the first merge on every node", || async {
+            together(nodes, shard(11)).await;
+            is_over(shard(10), 6, ShardOwner::Merged(shard(11))).await
+        })
+        .await;
+
+        // What has left the map takes no part, though it is still led.
+        let first = together(nodes, shard(11)).await;
+        let driver = SplitDriver {
+            store: Arc::clone(&first.store),
+            control: Arc::clone(&first.control),
+            registry: Arc::new(ControlRaftRegistry::new(Arc::clone(&first.control), 1)),
+            audit: Arc::new(kiseki_audit::store::AuditLog::new()),
+            node_id: 1,
+        };
+        assert!(driver.can_take(shard(12), shard(11)).await);
+        assert!(!driver.can_take(shard(12), shard(10)).await);
+
+        // One that the shard's log has ruled out before it begins.
+        let first = together(nodes, shard(12)).await;
+        first.store.abort_split(shard(12), 1 << 40).await.unwrap();
+        let answer = first.control.submit(merge(12, 13)).await.unwrap();
+        assert!(matches!(answer, ControlResponse::MergePrepared { .. }));
+        eventually("the second merge given up on every node", || async {
+            is_over(shard(12), 6, ShardOwner::Mapped("ns".into())).await
+        })
+        .await;
+
+        // What has taken a shard gives all of it to the next.
+        let first = together(nodes, shard(11)).await;
+        let answer = first.control.submit(merge(11, 12)).await.unwrap();
+        assert!(matches!(answer, ControlResponse::MergePrepared { .. }));
+        eventually("the third merge on every node", || async {
+            together(nodes, shard(12)).await;
+            is_over(shard(11), 5, ShardOwner::Merged(shard(12))).await
+        })
+        .await;
+        for n in nodes {
+            let info = LogOps::shard_health(&*n.store, shard(12)).await.unwrap();
+            assert_eq!(info.range_start, [0; 32]);
+            assert!(n.store.has_shard(shard(10)) && n.store.has_shard(shard(11)));
+        }
+        // I-L11: five shards are the fewest for three nodes.
+        let first = together(nodes, shard(12)).await;
+        let answer = first.control.submit(merge(12, 13)).await.unwrap();
+        assert!(matches!(answer, ControlResponse::MergeRejected { .. }));
         for n in nodes {
             std::mem::forget(Arc::clone(&n.store));
         }

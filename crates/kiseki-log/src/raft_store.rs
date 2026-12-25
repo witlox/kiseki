@@ -272,6 +272,20 @@ pub enum LogCommand {
         /// The part it takes over, as the shard that was split recorded it.
         part: Child,
     },
+    /// ADR-034 §2a: split `number` begins, which gives the whole range to the
+    /// shard above. It goes on as any other.
+    BeginMerge {
+        /// Its number.
+        number: u64,
+        /// The shard above.
+        into: ShardId,
+    },
+    /// ADR-034 §2a: the shard takes over all that the one below it had. A
+    /// second one changes nothing.
+    Join {
+        /// The part, as the shard below recorded it.
+        part: Child,
+    },
 }
 
 /// One element of a batched [`LogCommand::IncorporateIntents`] (PART 8 §U).
@@ -404,6 +418,8 @@ impl std::fmt::Display for LogCommand {
             Self::CutSplit { number, .. } => write!(f, "CutSplit({number})"),
             Self::EndSplit { number } => write!(f, "EndSplit({number})"),
             Self::Birth { part } => write!(f, "Birth(split={}, cut={})", part.number, part.cut.0),
+            Self::BeginMerge { number, into } => write!(f, "BeginMerge({number}, into={})", into.0),
+            Self::Join { part } => write!(f, "Join(merge={}, cut={})", part.number, part.cut.0),
         }
     }
 }

@@ -150,56 +150,13 @@ Feature: Log — Delta ordering, replication, and shard lifecycle
     Then the delta is accepted and committed
     And the split operation continues in the background
 
-  # --- Shard merge (I-L13, I-L14 — ADR-034, spec-only) ---
-
-  @library
-  Scenario: Adjacent shards merge when sustained underutilization is observed
-    Given namespace "ns-c" has shards "shard-c1" (range [0x0000, 0x4000)) and "shard-c2" (range [0x4000, 0x8000))
-    And both shards have been below 25% of every split-ceiling dimension for the past 24 hours
-    And merging them would not violate the ratio floor (I-L11)
-    Then a MergeShard operation is triggered automatically
-    And a new shard "shard-c12" with range [0x0000, 0x8000) is created
-    And total order is preserved across the merged range (I-L14)
-    And "shard-c1" and "shard-c2" are retired after the merge HLC timestamp
-    And a ShardMerged event is emitted recording the input IDs, output ID, range, and merge HLC
-    And the namespace shard map is updated atomically (I-L15)
-
-  @library
-  Scenario: Merge does not block writes (consistent with A-O1, I-O1)
-    Given a MergeShard operation is in progress for "shard-c1" and "shard-c2"
-    When the Composition context appends a delta whose hashed_key falls in either input range
-    Then the delta is accepted and committed
-    And the merge operation continues in the background
-    And after merge completes, the delta is readable from the merged shard "shard-c12"
-
-  @library
-  Scenario: Concurrent merge and split on the same range is rejected
-    Given a MergeShard for "shard-c1" + "shard-c2" has started but not completed
-    When a SplitShard is triggered for "shard-c1"
-    Then the split is rejected with "shard busy: merge in progress"
-    And the merge proceeds to completion
-    And the split may be re-evaluated against "shard-c12" after merge completes
-
-  @library
-  Scenario: Merge aborted when tail-chase does not converge (ADV-034-2)
-    Given a MergeShard is in progress for "shard-e1" and "shard-e2"
-    And both input shards are receiving sustained high write traffic
-    When the tail-chase exceeds the convergence timeout (60 seconds)
-    Then the merge is aborted
-    And the in-progress merged shard is torn down
-    And input shards "shard-e1" and "shard-e2" return to state Healthy
-    And a MergeAborted event is emitted with reason "convergence_timeout"
-    And no writes were lost
-
-  @library
-  Scenario: Merge cutover aborted when tail exceeds budget (ADV-034-2)
-    Given a MergeShard has entered cutover (input shards set to read-only)
-    And the remaining tail has more than 200 deltas
-    When the cutover budget (50ms) would be exceeded
-    Then the cutover is aborted
-    And input shards are restored to read-write
-    And the merged shard is torn down
-    And a MergeAborted event is emitted with reason "cutover_budget_exceeded"
+  # --- Shard merge (I-L13, I-L14 — ADR-034 §2a) ---
+  #
+  # On three servers: `multi-node-raft.feature`, "Shards are merged while
+  # clients write, replace and delete". The scenarios that stood here
+  # described the copy-then-cutover merge of ADR-034 §2, which §2a replaced,
+  # and drove a copy of it that no server ran. The trigger of I-L13 is not
+  # built.
 
   # --- Edge cases ---
 

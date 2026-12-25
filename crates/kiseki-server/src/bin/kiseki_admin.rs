@@ -665,8 +665,8 @@ enum Command {
         pivot_key: String,
     },
     /// `shard merge <left> <right>` — merge two adjacent shards via
-    /// `StorageAdminService.MergeShards`. The `left` shard's range
-    /// expands to cover `right`'s; `right` is retired (ADR-033 §4).
+    /// `StorageAdminService.MergeShards`. The upper one takes the keys
+    /// of both and stays, whichever is named first (ADR-034 §2a).
     ShardMerge {
         left_shard_id: String,
         right_shard_id: String,

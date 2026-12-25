@@ -2479,14 +2479,30 @@ const OUTCOME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Default)]
 struct ShardReadConfirm {
     confirmed_at_ms: std::sync::atomic::AtomicU64,
-    /// The shards it had given keys to by then (ADR-033 §3a).
-    children: std::sync::Mutex<Vec<kiseki_common::ids::ShardId>>,
+    /// Written after `confirmed_at_ms`, and read before it.
+    seen: std::sync::Mutex<ShardSeen>,
     refresh: tokio::sync::Mutex<()>,
     /// Requests for a refresh that begins after them, and how many of them a
     /// finished refresh has served.
     asked: std::sync::atomic::AtomicU64,
     served: std::sync::atomic::AtomicU64,
 }
+
+/// What a confirmation found of a shard.
+#[derive(Default)]
+struct ShardSeen {
+    /// The shards it had given keys to by then (ADR-033 §3a).
+    children: Vec<kiseki_common::ids::ShardId>,
+    /// The first key it had in the map when it was asked. It gets others by a
+    /// merge (ADR-034 §2a), and the confirmation is not about those.
+    from: Option<[u8; 32]>,
+}
+
+/// A shard that a read has to ask, and its first key in this node's map.
+type ReadShard = (kiseki_common::ids::ShardId, [u8; 32]);
+
+/// For a shard that is not in the map: the keys it had at any time.
+const NOT_MAPPED: [u8; 32] = [0xff; 32];
 
 /// I-CS2: a confirmed read of the control plane, which owns the namespace
 /// registry and shard map an object read consults. Implemented by the
@@ -2576,16 +2592,16 @@ impl InMemoryGateway {
     fn namespace_read_shards(
         &self,
         ns: &kiseki_composition::namespace::Namespace,
-    ) -> Vec<kiseki_common::ids::ShardId> {
-        let mut shards = vec![ns.shard_id];
+    ) -> Vec<ReadShard> {
+        let mut shards = vec![(ns.shard_id, NOT_MAPPED)];
         if let Some((ref shard_map, _)) =
             *self.shard_map.read().lock_or_die("mem_gateway.shard_map")
         {
             if let Ok(map) = shard_map.get(&ns.id.0.to_string(), ns.tenant_id) {
-                for r in &map.shards {
-                    if !shards.contains(&r.shard_id) {
-                        shards.push(r.shard_id);
-                    }
+                let others = map.shards.iter().filter(|r| r.shard_id != ns.shard_id);
+                shards.extend(others.map(|r| (r.shard_id, r.range_start)));
+                if let Some(own) = map.shards.iter().find(|r| r.shard_id == ns.shard_id) {
+                    shards[0].1 = own.range_start;
                 }
             }
         }
@@ -2721,7 +2737,7 @@ impl InMemoryGateway {
             let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
             self.confirm_shard(
                 log.as_ref(),
-                bootstrap,
+                (bootstrap, NOT_MAPPED),
                 read_bound_ms(Self::staleness_terms(control.as_ref(), None).await),
                 answer_by,
                 deadline,
@@ -2742,11 +2758,11 @@ impl InMemoryGateway {
         }
         let mut shards = self.namespace_read_shards(&ns);
         let mut next = 0;
-        while let Some(shard_id) = shards.get(next).copied() {
+        while let Some(shard) = shards.get(next).copied() {
             next += 1;
-            self.confirm_shard(log.as_ref(), shard_id, bound, answer_by, deadline)
+            self.confirm_shard(log.as_ref(), shard, bound, answer_by, deadline)
                 .await?;
-            self.with_children(shard_id, &mut shards);
+            self.with_children(shard.0, &mut shards);
         }
         Ok(met(true))
     }
@@ -2785,17 +2801,22 @@ impl InMemoryGateway {
     async fn confirm_shard(
         &self,
         log: &(dyn kiseki_log::traits::LogOps + Send + Sync),
-        shard_id: kiseki_common::ids::ShardId,
+        (shard_id, start): ReadShard,
         bound_ms: u64,
         answer_by_ms: u64,
         deadline: std::time::Instant,
     ) -> Result<(), GatewayError> {
         let confirm = self.read_confirm_of(shard_id);
-        if Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms) {
+        let fresh = || {
+            let seen = confirm.seen.lock().lock_or_die("read_confirm.seen").from;
+            seen.is_some_and(|from| from <= start)
+                && Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms)
+        };
+        if fresh() {
             return Ok(());
         }
         let _one_refresh = refresh_turn(&confirm, deadline).await?;
-        if Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms) {
+        if fresh() {
             return Ok(());
         }
         let asked_at = confirm_clock_ms();
@@ -2803,45 +2824,41 @@ impl InMemoryGateway {
             log.read_index(shard_id)
         })
         .await?;
-        self.shard_confirmed(shard_id, asked_at)
+        self.shard_confirmed((shard_id, start), asked_at)
     }
 
-    /// This node's store has what the shard's leader had at `asked_at`.
+    /// This node's store has what the shard's leader had at `asked_at`, when
+    /// the map said that the shard begins at `start`.
     fn shard_confirmed(
         &self,
-        shard_id: kiseki_common::ids::ShardId,
+        (shard_id, start): ReadShard,
         asked_at: u64,
     ) -> Result<(), GatewayError> {
         let confirm = self.read_confirm_of(shard_id);
-        {
-            // Read under the lock: two reads can confirm at once, and the one
-            // that looked first must not take a new shard off the list again.
-            let mut children = confirm.children.lock().lock_or_die("read_confirm.children");
-            let given = self.compositions.with_storage_locked(|s| s.given(shard_id));
-            let given = given.map_err(|e| {
-                let text = format!("the splits of a shard are unreadable: {e}");
-                GatewayError::ServiceUnavailable(text)
-            })?;
-            *children = given.into_iter().map(|part| part.to).collect();
-        }
+        // Read under the lock: two reads can confirm at once, and the one
+        // that looked first must not take a new shard off the list again.
+        let mut seen = confirm.seen.lock().lock_or_die("read_confirm.seen");
+        let given = self.compositions.with_storage_locked(|s| s.given(shard_id));
+        let given = given.map_err(|e| {
+            let text = format!("the splits of a shard are unreadable: {e}");
+            GatewayError::ServiceUnavailable(text)
+        })?;
+        seen.children = given.into_iter().map(|part| part.to).collect();
         confirm
             .confirmed_at_ms
             .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
+        seen.from = Some(seen.from.map_or(start, |from| from.min(start)));
         Ok(())
     }
 
     /// Add the shards that a confirmed one was split into. This node's map may
     /// not have them yet, and a write in one of them can be acknowledged.
-    fn with_children(
-        &self,
-        shard_id: kiseki_common::ids::ShardId,
-        shards: &mut Vec<kiseki_common::ids::ShardId>,
-    ) {
+    fn with_children(&self, shard_id: kiseki_common::ids::ShardId, shards: &mut Vec<ReadShard>) {
         let confirm = self.read_confirm_of(shard_id);
-        let children = confirm.children.lock().lock_or_die("read_confirm.children");
-        for child in children.iter() {
-            if !shards.contains(child) {
-                shards.push(*child);
+        let seen = confirm.seen.lock().lock_or_die("read_confirm.seen");
+        for child in &seen.children {
+            if !shards.iter().any(|(shard, _)| shard == child) {
+                shards.push((*child, NOT_MAPPED));
             }
         }
     }
@@ -2972,15 +2989,16 @@ impl InMemoryGateway {
         };
         let mut shards = self.namespace_read_shards(&ns);
         let mut next = 0;
-        while let Some(shard_id) = shards.get(next).copied() {
+        while let Some(shard) = shards.get(next).copied() {
             next += 1;
+            let shard_id = shard.0;
             let asked_at = confirm_clock_ms();
             self.await_applied(shard_id, deadline, "I-V3: read barrier", || {
                 log.read_barrier(shard_id)
             })
             .await?;
             // A completed barrier is also a leader-confirmed tip (I-CS2).
-            self.shard_confirmed(shard_id, asked_at)?;
+            self.shard_confirmed(shard, asked_at)?;
             self.with_children(shard_id, &mut shards);
         }
         Ok(true)

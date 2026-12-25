@@ -493,6 +493,21 @@ impl NamespaceShardMapStore {
         map.version += 1;
     }
 
+    /// The control plane recorded a merge (I-L14): `upper` has the keys of
+    /// `lower` too, which leaves the map. Nothing changes if it has left.
+    pub fn record_merge(&self, lower: ShardId, upper: ShardId) {
+        let mut maps = self.maps.write().lock_or_die("shard_topology.unknown");
+        for map in maps.values_mut() {
+            let at = |id| map.shards.iter().position(|s| s.shard_id == id);
+            let (Some(below), Some(above)) = (at(lower), at(upper)) else {
+                continue;
+            };
+            map.shards[above].range_start = map.shards[below].range_start;
+            map.shards.remove(below);
+            map.version += 1;
+        }
+    }
+
     /// Take `map` from a snapshot of the control plane, unless this node has a
     /// newer one.
     pub fn install(&self, map: NamespaceShardMap) {

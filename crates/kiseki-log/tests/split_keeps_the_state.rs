@@ -264,7 +264,8 @@ fn a_split_under_load_loses_and_doubles_no_acknowledged_write() {
     });
     let mut copy = upper.last().unwrap().clone();
     copy.append.delta.shard_id = N;
-    let _ = cluster.write(N, copy.clone());
+    let answer = cluster.write(N, copy.clone());
+    assert!(answer.is_ok(), "{answer:?}");
     assert!(cluster.write(N, intent(N, 8, false)).is_err());
     eventually("the new shard's log", || cluster.log(2, N).len() >= 2);
     std::thread::sleep(Duration::from_secs(1));
@@ -381,4 +382,178 @@ fn a_leader_that_cannot_note_the_split_does_not_stop_the_shard() {
     eventually("it in the log", || {
         cluster.log(leader, S).iter().any(|(_, _, k)| *k == key)
     });
+}
+
+/// I-L14: the new shard takes the old one back while both take writes. Every
+/// acknowledged write is in one log, once, and the upper shard never stops.
+#[test]
+#[ignore = "slow: 3-node Raft with writes and a restart"]
+fn a_merge_under_load_loses_and_doubles_no_acknowledged_write() {
+    let mut cluster = Cluster::new();
+    eventually("a first write", || {
+        cluster.write(S, intent(S, 0, false)).is_ok()
+    });
+    cluster.open_child();
+    let n_leader = cluster.leader(N);
+    // I-V3: nothing is acknowledged in a shard without a birth, so a read of
+    // the whole namespace does not wait for it.
+    let asked = Instant::now();
+    let barrier = cluster.up[&n_leader].read_barrier(N);
+    assert_eq!(cluster.rt.block_on(barrier).unwrap(), SequenceNumber(0));
+    assert!(asked.elapsed() < Duration::from_secs(1));
+
+    cluster.begin(5).unwrap();
+    eventually("a write to the new shard", || {
+        cluster.write(N, intent(N, 1, true)).is_ok()
+    });
+    let end = |number| {
+        let leader = &cluster.up[&cluster.leader(S)];
+        cluster.rt.block_on(leader.end_split(S, number))
+    };
+    eventually("the end of the split", || end(5).is_ok());
+
+    let stop = AtomicBool::new(false);
+    let acknowledged = std::thread::scope(|scope| {
+        let (cluster, stop) = (&cluster, &stop);
+        let writers = [false, true].map(|upper| {
+            scope.spawn(move || {
+                let mut shard = if upper { N } else { S };
+                let (mut acknowledged, mut failed) = (Vec::new(), 0);
+                for n in 1.. {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let write = intent(shard, n * 2 + u32::from(upper), upper);
+                    match cluster.write(shard, write.clone()) {
+                        Ok(()) => acknowledged.push((shard, write)),
+                        Err(LogError::KeyOutOfRange(_)) => {
+                            assert!(!upper, "the upper shard keeps its range");
+                            shard = N;
+                        }
+                        Err(_) => failed += 1,
+                    }
+                }
+                assert!(!upper || failed == 0, "{failed} writes to the upper shard");
+                acknowledged
+            })
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        let leader = &cluster.up[&cluster.leader(S)];
+        cluster.rt.block_on(leader.begin_merge(S, 8, N)).unwrap();
+        eventually("the join", || {
+            let leader = &cluster.up[&cluster.leader(N)];
+            cluster.rt.block_on(leader.join(N, S)).is_ok()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        stop.store(true, Ordering::Release);
+        writers.map(|w| w.join().unwrap())
+    });
+    let [lower, upper] = &acknowledged;
+    let after = lower.iter().filter(|(shard, _)| *shard == N).count();
+    assert!(upper.len() > 10 && after > 5 && lower.len() > after + 5);
+
+    let part = cluster.splits(1).child(8).unwrap().clone();
+    eventually("all acknowledged writes in a log, once", || {
+        let logs = [cluster.log(1, S), cluster.log(1, N)];
+        let times = |k| logs.iter().flatten().filter(|e| e.2 == k).count();
+        let key = |w: &WriteIntent| w.append.delta.hashed_key;
+        lower.iter().chain(upper).all(|(_, w)| times(key(w)) == 1)
+    });
+    assert!(cluster.log(1, S).iter().all(|e| e.0 <= part.cut.0));
+    // An intent that the lower shard's log has does not enter the other one.
+    let (_, mut copy) = lower.iter().rfind(|(of, _)| *of == S).unwrap().clone();
+    copy.append.delta.shard_id = N;
+    let answer = cluster.write(N, copy.clone());
+    assert!(answer.is_ok(), "{answer:?}");
+    std::thread::sleep(Duration::from_secs(1));
+    let key = copy.append.delta.hashed_key;
+    assert!(cluster.log(1, N).iter().all(|e| e.2 != key));
+
+    // A node that restarts knows both.
+    drop(cluster.up.remove(&3));
+    cluster.start(3);
+    cluster.up[&3].create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]));
+    eventually("the restarted node", || {
+        cluster.splits(3).child(8) == Some(&part) && cluster.log(3, N) == cluster.log(1, N)
+    });
+}
+
+/// I-L14, I-L16: the node that leads both shards stops once the merge has
+/// begun, or once it is cut. The others bring it to its end, and every
+/// acknowledged write is in one log.
+#[test]
+#[ignore = "slow: 3-node Raft with elections"]
+fn a_merge_goes_on_under_new_leaders() {
+    for wait_for_the_cut in [false, true] {
+        let mut cluster = Cluster::new();
+        eventually("a first write", || {
+            cluster.write(S, intent(S, 0, false)).is_ok()
+        });
+        cluster.open_child();
+        cluster.leader(N);
+        cluster.begin(5).unwrap();
+        eventually("a write to the new shard", || {
+            cluster.write(N, intent(N, 1, true)).is_ok()
+        });
+        eventually("the end of the split", || {
+            let leader = &cluster.up[&cluster.leader(S)];
+            cluster.rt.block_on(leader.end_split(S, 5)).is_ok()
+        });
+        for shard in [S, N] {
+            eventually("node 3 leads", || {
+                let leader = cluster.leader(shard);
+                if leader != 3 {
+                    let give = cluster.up[&leader].transfer_leader(shard, 3);
+                    let _ = cluster.rt.block_on(give);
+                }
+                leader == 3
+            });
+        }
+        let writes: Vec<_> = (2..20).map(|n| intent(S, n, false)).collect();
+        for write in &writes {
+            cluster.write(S, write.clone()).unwrap();
+        }
+        let begin = cluster.up[&3].begin_merge(S, 8, N);
+        cluster.rt.block_on(begin).unwrap();
+        if wait_for_the_cut {
+            eventually("the cut on every node", || {
+                NODES.iter().all(|n| cluster.splits(*n).child(8).is_some())
+            });
+        }
+        drop(cluster.up.remove(&3));
+
+        // The new leader may have ruled out what was not cut in time.
+        let mut number = 8;
+        eventually("the join", || {
+            for node in [1, 2] {
+                let log = cluster.splits(node);
+                if log.ruled_out(number) && log.begun().is_none() {
+                    let again = cluster.up[&node].begin_merge(S, number + 1, N);
+                    number += u64::from(cluster.rt.block_on(again).is_ok());
+                }
+                if cluster.rt.block_on(cluster.up[&node].join(N, S)).is_ok() {
+                    return true;
+                }
+            }
+            false
+        });
+        assert!(number == 8 || !wait_for_the_cut);
+        eventually("a write to the range that came", || {
+            cluster.write(N, intent(N, 50, false)).is_ok()
+        });
+        cluster.start(3);
+        cluster.up[&3].create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]));
+        eventually("the same logs on every node", || {
+            [S, N].iter().all(|shard| {
+                let logs = NODES.map(|n| cluster.log(n, *shard));
+                logs[0] == logs[1] && logs[1] == logs[2]
+            })
+        });
+        let logs = [cluster.log(1, S), cluster.log(1, N)];
+        for write in &writes {
+            let key = write.append.delta.hashed_key;
+            let times = logs.iter().flatten().filter(|e| e.2 == key).count();
+            assert_eq!(times, 1, "{key:?}");
+        }
+    }
 }

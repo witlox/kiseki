@@ -43,7 +43,7 @@ use kiseki_common::ids::{CompositionId, SequenceNumber, ShardId};
 use kiseki_common::shard_range::key_in_shard_range_bytes32;
 use kiseki_log::delta::{Delta, OperationType};
 use kiseki_log::shard_kernel::hydrator_admits;
-use kiseki_log::splitting::{Born, CutNote};
+use kiseki_log::splitting::{Born, CutNote, JoinNote};
 use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
 use crate::composition::{
@@ -1165,10 +1165,26 @@ impl CompositionHydrator {
                         }
                         // Alone, after all that comes before it.
                         OperationType::ShardCut
+                        | OperationType::ShardLeave
+                        | OperationType::ShardJoin
                             if last_applied_in_batch != self.last_applied_cache =>
                         {
                             break;
                         }
+                        OperationType::ShardLeave => match CutNote::of(delta) {
+                            Some(note) => return self.leave(note.child, delta.header.sequence),
+                            None => DeltaOutcome::TransientSkip {
+                                reason: skip_reason::CUT_UNREADABLE,
+                            },
+                        },
+                        OperationType::ShardJoin => match JoinNote::of(delta) {
+                            Some(note) => {
+                                return self.take_rows(log, &note, delta.header.sequence).await
+                            }
+                            None => DeltaOutcome::TransientSkip {
+                                reason: skip_reason::CUT_UNREADABLE,
+                            },
+                        },
                         OperationType::ShardCut => match CutNote::of(delta) {
                             Some(note) => return self.give_rows(log, &note, delta.header.sequence),
                             None => DeltaOutcome::TransientSkip {
@@ -1409,6 +1425,7 @@ impl CompositionHydrator {
             start: note.start,
             end: note.end,
             cut,
+            at: Some(cut),
         };
         // I-SF5: if bytes of small objects are missing here, some may be those of
         // the rows that go. From now on the new shard's members are asked.
@@ -1442,6 +1459,106 @@ impl CompositionHydrator {
         1
     }
 
+    /// The log gave all of this shard to `into` (ADR-034 §2a). The rows stay
+    /// here until that one's hydrator takes them. A reader has to learn at once
+    /// that it must ask there too.
+    fn leave(&mut self, into: ShardId, cut: SequenceNumber) -> u64 {
+        let part = GivenPart::whole(self.shard_id, into, cut, None);
+        let store: &CompositionStore = self.compositions.as_ref();
+        store.applying(self.shard_id, self.last_applied_cache);
+        if let Err(e) = store.with_storage_locked(|s| s.give_rows(&part)) {
+            tracing::warn!(shard = %self.shard_id.0, into = %into.0, error = %e, "composition hydrator: merge not noted; will retry");
+            return 0;
+        }
+        store.set_applied(self.shard_id, cut);
+        self.last_applied_cache = cut;
+        1
+    }
+
+    /// The log joined another shard to this one: take its rows, once this node
+    /// has all of them (ADR-034 §2a).
+    async fn take_rows(
+        &mut self,
+        log: &(impl LogOps + ?Sized),
+        note: &JoinNote,
+        at: SequenceNumber,
+    ) -> u64 {
+        let store = Arc::clone(&self.compositions);
+        let (from, to) = (note.from, self.shard_id);
+        let seen = store.with_storage_locked(|s| {
+            let given = s.given(from)?;
+            let given = given.iter().find(|part| part.cut == note.cut);
+            Ok::<_, PersistentStoreError>((given.map(|part| part.at), s.last_applied_seq(to)?))
+        });
+        let given = match seen {
+            // Taken, but it may not be durable yet.
+            Ok((_, here)) if here >= at => Some(None),
+            Ok((given, _)) => given,
+            Err(e) => {
+                tracing::warn!(shard = %to.0, error = %e, "composition hydrator: cannot read the store; will retry");
+                return 0;
+            }
+        };
+        let late = self
+            .waits_since
+            .is_some_and(|t| t.elapsed() >= ROWS_WAIT_ALARM);
+        match given {
+            Some(None) => {}
+            None if !late || log.shard_health(from).await.is_ok() => {
+                let (from, cut) = (from.0, note.cut.0);
+                self.waits(&format!(
+                    "for shard {from} to be at {cut}, to take its rows"
+                ));
+                return 0;
+            }
+            // They went where the base of that shard came from, or that shard
+            // is not here.
+            Some(Some(_)) | None => {
+                if let Err(e) = store.with_storage_locked(|s| s.need_base(to, at)) {
+                    tracing::warn!(shard = %to.0, error = %e, "composition hydrator: cannot note that a base is needed; will retry");
+                }
+                return 0;
+            }
+        }
+        // I-SF5: as in [`Self::give_rows`].
+        if log.payloads_owed(from).is_some() {
+            if let Err(e) = log.owe_payloads(to, at) {
+                self.waits(&format!(
+                    "to note that small objects' bytes are missing: {e}"
+                ));
+                return 0;
+            }
+        }
+        let part = GivenPart::whole(from, to, note.cut, Some(at));
+        store.applying(to, self.last_applied_cache);
+        // A base can have come to the other shard since `given` was read. If it
+        // is from behind the join, its rows are not here.
+        let took = store.with_storage_locked(|s| {
+            let gone = |g: &GivenPart| g.cut == part.cut && g.at.is_some();
+            if s.last_applied_seq(to)? < at && s.given(from)?.iter().any(gone) {
+                return Ok(false);
+            }
+            s.give_rows(&part).map(|()| true)
+        });
+        match took {
+            Ok(true) => {}
+            Ok(false) => return 0,
+            Err(e) => {
+                tracing::warn!(shard = %to.0, from = %from.0, error = %e, "composition hydrator: rows not taken over; will retry");
+                return 0;
+            }
+        }
+        store.clear_cache();
+        store.set_applied(to, at);
+        self.last_applied_cache = at;
+        if let Some(m) = &self.metrics {
+            m.set_shard_stalled(to, false);
+        }
+        self.waits_since = None;
+        tracing::info!(shard = %to.0, from = %from.0, at = at.0, "composition hydrator: took over the rows of a merged shard");
+        1
+    }
+
     /// The cut of a shard that this one comes from brought it further, a halt
     /// for want of a base included.
     fn was_given_rows(&mut self) -> bool {
@@ -1465,7 +1582,11 @@ impl CompositionHydrator {
     /// behind the cut, only a base brings them.
     async fn awaits_its_rows(&mut self, log: &(impl LogOps + ?Sized), born: &[Born]) -> bool {
         let here = self.last_applied_cache;
-        for split in born.iter().filter(|b| here < b.cut) {
+        // Also the cut of a shard that a merged one came from: until this node
+        // is past it, that shard has rows here which the merge brought along.
+        // The rows of a merged shard itself go with the base.
+        let cuts = born.iter().filter(|b| !b.whole);
+        for split in cuts.filter(|b| here < b.at) {
             let Ok(there) = self.compositions.applied(split.of) else {
                 return true;
             };
@@ -3240,6 +3361,13 @@ mod tests {
         ) -> Result<Option<ShardId>, crate::persistent::PersistentStoreError> {
             self.may_read()?;
             self.inner.owner_of(id)
+        }
+        fn need_base(
+            &self,
+            shard_id: ShardId,
+            from: SequenceNumber,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.need_base(shard_id, from)
         }
         fn give_rows(
             &self,

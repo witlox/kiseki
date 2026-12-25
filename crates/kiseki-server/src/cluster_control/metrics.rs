@@ -35,8 +35,10 @@ pub mod op {
     pub const RECORD_SPLIT: &str = "record_split";
     /// `ControlCommand::RecordMerge`.
     pub const RECORD_MERGE: &str = "record_merge";
-    /// `ControlCommand::RetireShard`.
-    pub const RETIRE_SHARD: &str = "retire_shard";
+    /// `ControlCommand::PrepareMerge`.
+    pub const PREPARE_MERGE: &str = "prepare_merge";
+    /// `ControlCommand::AbandonMerge`.
+    pub const ABANDON_MERGE: &str = "abandon_merge";
     /// ADR-049 `ControlCommand::UpsertNodeInventory`.
     pub const UPSERT_NODE_INVENTORY: &str = "upsert_node_inventory";
     /// ADR-049 `ControlCommand::SetPlacementPolicy`.
@@ -211,7 +213,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::CreateNamespace { .. } => op::CREATE_NAMESPACE,
             super::ControlCommand::RecordSplit { .. } => op::RECORD_SPLIT,
             super::ControlCommand::RecordMerge { .. } => op::RECORD_MERGE,
-            super::ControlCommand::RetireShard { .. } => op::RETIRE_SHARD,
+            super::ControlCommand::PrepareMerge { .. } => op::PREPARE_MERGE,
+            super::ControlCommand::AbandonMerge { .. } => op::ABANDON_MERGE,
             super::ControlCommand::UpsertNodeInventory { .. } => op::UPSERT_NODE_INVENTORY,
             super::ControlCommand::SetPlacementPolicy { .. } => op::SET_PLACEMENT_POLICY,
             super::ControlCommand::SetWorkloadParams { .. } => op::SET_WORKLOAD_PARAMS,
