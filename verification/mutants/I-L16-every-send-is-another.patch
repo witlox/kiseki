@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -258,7 +258,7 @@
+     ) -> PerspectiveSeq {
+         let mut sent = self.sent();
+         sent.outcome.get_or_insert_with(keep);
+-        *sent.seq.get_or_insert_with(mint)
++        *sent.seq.insert(mint())
+     }
+ 
+     /// Whether it may have been sent.

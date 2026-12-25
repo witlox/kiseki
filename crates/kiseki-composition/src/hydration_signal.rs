@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kiseki_common::ids::{ChunkId, SequenceNumber, ShardId};
@@ -102,7 +103,23 @@ pub struct HydrationSignal {
     wanted: Notify,
     applied: Notify,
     outcomes: parking_lot::Mutex<VecDeque<(Judged, Outcome)>>,
+    kept: Kept,
     removed: parking_lot::Mutex<RemovedLately>,
+}
+
+type Kept = Arc<parking_lot::Mutex<HashMap<uuid::Uuid, Option<Outcome>>>>;
+
+/// While somebody has this, the outcome of the change is not forgotten.
+#[derive(Debug)]
+pub struct KeptOutcome {
+    change: uuid::Uuid,
+    kept: Kept,
+}
+
+impl Drop for KeptOutcome {
+    fn drop(&mut self) {
+        self.kept.lock().remove(&self.change);
+    }
 }
 
 /// Counts one waiting read, also when its future is dropped.
@@ -166,7 +183,13 @@ impl HydrationSignal {
     /// that finds it.
     pub(crate) fn note_outcomes(&self, judged: impl IntoIterator<Item = (Judged, Outcome)>) {
         let mut outcomes = self.outcomes.lock();
+        let mut kept = self.kept.lock();
         for judged in judged {
+            if let (Judged::Change(id), outcome) = judged {
+                if let Some(of) = kept.get_mut(&id) {
+                    *of = (*of).max(Some(outcome));
+                }
+            }
             if outcomes.len() == OUTCOMES {
                 outcomes.pop_front();
             }
@@ -199,7 +222,33 @@ impl HydrationSignal {
         match of {
             // A place in the log is judged one way.
             Judged::Entry(..) => found.next(),
-            Judged::Change(_) => found.max(),
+            Judged::Change(id) => {
+                let kept = self.kept.lock().get(&id).copied().flatten();
+                found.max().max(kept)
+            }
+        }
+    }
+
+    /// Remember what becomes of `change`, however many others are judged, for
+    /// as long as its sender may send it again.
+    #[must_use]
+    pub fn keep(&self, change: uuid::Uuid) -> KeptOutcome {
+        let known = self.outcome(Judged::Change(change));
+        self.kept.lock().insert(change, known);
+        KeptOutcome {
+            change,
+            kept: Arc::clone(&self.kept),
+        }
+    }
+
+    /// `change` goes to another shard as another send. That the first shard could
+    /// not judge it says nothing of that one, of which this node may never
+    /// hear: its base can come from another node.
+    pub fn forget_elsewhere(&self, change: uuid::Uuid) {
+        let of = (Judged::Change(change), Outcome::Elsewhere);
+        self.outcomes.lock().retain(|known| *known != of);
+        if let Some(kept) = self.kept.lock().get_mut(&change) {
+            kept.take_if(|kept| *kept == Outcome::Elsewhere);
         }
     }
 

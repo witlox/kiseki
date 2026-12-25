@@ -24,8 +24,10 @@ use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::tenancy::DedupPolicy;
 use kiseki_composition::composition::{CompositionOps, CompositionStore, ConditionalCheck};
 use kiseki_composition::hydration_signal::{Judged, Outcome as Verdict};
+use kiseki_composition::log_bridge;
 use kiseki_composition::naming::{NameKey, NameKeySource as _};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
+use kiseki_log::traits::Placed;
 
 /// Pre-resolved children of the put-phase `HistogramVec` — one
 /// `prometheus::Histogram` per fixed write-path phase label, so the
@@ -244,8 +246,8 @@ use kiseki_view::view::{ViewOps, ViewStore};
 
 use crate::error::GatewayError;
 use crate::ops::{
-    FileNow, FileRef, GatewayOps, ListedFile, ReadRequest, ReadResponse, ReadSurface, WriteRequest,
-    WriteResponse,
+    FileNow, FileRef, GatewayOps, ListedFile, NextVersion, ReadRequest, ReadResponse, ReadSurface,
+    Sends, WriteRequest, WriteResponse,
 };
 use kiseki_common::locks::LockOrDie;
 
@@ -3457,7 +3459,7 @@ impl InMemoryGateway {
         change: LoggedChange,
         what: &str,
         deadline: std::time::Instant,
-    ) -> Result<Option<Verdict>, GatewayError> {
+    ) -> Result<Became, GatewayError> {
         let sender = ChangeSender {
             log: Arc::clone(log),
             forwarder: self.forwarder.clone(),
@@ -3467,11 +3469,7 @@ impl InMemoryGateway {
         let (tell, mut told) = tokio::sync::oneshot::channel();
         let sent = tokio::spawn(sender.send(change, deadline, tell));
         match tokio::time::timeout_at(deadline.into(), sent).await {
-            Ok(Ok(Ok(outcome))) => Ok(outcome),
-            // The object is in another shard by now, and nothing was logged.
-            Ok(Ok(Err(kiseki_log::error::LogError::KeyOutOfRange(_)))) => {
-                Ok(Some(Verdict::Elsewhere))
-            }
+            Ok(Ok(Ok(became))) => Ok(became),
             Ok(Ok(Err(e))) => {
                 tracing::warn!(error = %e, "gateway: {what} is not logged");
                 Err(append_error(what, &e))
@@ -3515,14 +3513,17 @@ impl InMemoryGateway {
                 hashed_key: comp.hashed_key,
                 payload: kiseki_composition::encode_composition_delete_payload(composition_id),
                 named: None,
+                once: None,
                 deletes: Some(composition_id),
             };
             match self.log_change(&log, delete, "delete", deadline).await? {
                 // By this delete or by another one.
-                Some(Verdict::Made | Verdict::Refused) => return Ok(()),
-                Some(Verdict::Elsewhere) => self.pause_before_again(deadline).await?,
-                None if !self.has_row(composition_id)? => return Ok(()),
-                None => return Err(outcome_unknown()),
+                Became::Judged(Verdict::Made | Verdict::Refused) => return Ok(()),
+                Became::Judged(Verdict::Elsewhere) | Became::Moved => {
+                    self.pause_before_again(deadline).await?;
+                }
+                _ if !self.has_row(composition_id)? => return Ok(()),
+                Became::Unknown | Became::RuledOut => return Err(outcome_unknown()),
             }
             comp = match find() {
                 Err(GatewayError::NotFound(_)) => return Ok(()),
@@ -3559,6 +3560,93 @@ impl InMemoryGateway {
                 None => return (append.delta.shard_id, logged),
             }
         }
+    }
+
+    /// The sequence that all sends of the change `id` are sent as.
+    fn seq_of(&self, sends: &Sends, id: uuid::Uuid) -> kiseki_log::intent::PerspectiveSeq {
+        let keep = || self.compositions.hydration().keep(id);
+        sends.seq(|| self.next_perspective_seq(), keep)
+    }
+
+    /// `seq` did nothing, and never will: the next send of `id` is as another.
+    fn send_anew(&self, sends: &Sends, seq: kiseki_log::intent::PerspectiveSeq, id: uuid::Uuid) {
+        self.compositions.hydration().forget_elsewhere(id);
+        sends.renew(seq);
+    }
+
+    /// Whether the file is as `change` leaves it, for one that was sent before
+    /// and that this node did not judge.
+    fn looks_made(
+        &self,
+        change: &NamedChange,
+        key: &dyn kiseki_composition::naming::NameKey,
+    ) -> Result<bool, GatewayError> {
+        let now = self.find_file(change.namespace_id, FileRef::Id(change.file), key)?;
+        Ok(now.map(|now| now.name) == change.to)
+    }
+
+    /// [`Self::append_by_key`] for the next version of a file, which can be
+    /// sent again: the log has it once (`I-L16`). Returns what it was sent as,
+    /// too. When this returns a position up to which this node has applied it,
+    /// the outcome or the rows say what became of it.
+    async fn append_version(
+        &self,
+        log: &SharedLog,
+        mut append: kiseki_log::traits::AppendChunkAndDeltaRequest,
+        route: &Route,
+        id: kiseki_common::ids::CompositionId,
+        next: &NextVersion,
+    ) -> (
+        kiseki_common::ids::ShardId,
+        kiseki_log::intent::PerspectiveSeq,
+        Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError>,
+    ) {
+        use kiseki_log::error::LogError;
+        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+        loop {
+            let shard = append.delta.shard_id;
+            let seq = self.seq_of(&next.sends, id.0);
+            let fwd = self.forwarder.as_deref();
+            let placed =
+                log_bridge::append_once_forwarding_to(log.as_ref(), fwd, &append, seq).await;
+            match placed {
+                Ok(Placed::In(at)) => return (shard, seq, Ok(at)),
+                Ok(Placed::RuledOut(at)) => {
+                    let what = "I-L16: flush";
+                    let applied = self.await_applied(shard, deadline, what, || async { Ok(at) });
+                    if applied.await.is_err() {
+                        return (shard, seq, Err(LogError::Unavailable));
+                    }
+                    match self.was_judged(id, next.file) {
+                        Ok(true) => return (shard, seq, Ok(at)),
+                        Ok(false) => self.send_anew(&next.sends, seq, id.0),
+                        Err(_) => return (shard, seq, Err(LogError::Unavailable)),
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return (shard, seq, Err(LogError::Unavailable));
+                    }
+                }
+                Err(refused) => match self.moved_to(&refused, route, deadline).await {
+                    Some(to) => append.delta.shard_id = to,
+                    None => return (shard, seq, Err(refused)),
+                },
+            }
+        }
+    }
+
+    /// Whether the log has judged `id` as the next version of `file`, or it
+    /// does not matter, because the file has ended.
+    fn was_judged(
+        &self,
+        id: kiseki_common::ids::CompositionId,
+        file: kiseki_common::ids::CompositionId,
+    ) -> Result<bool, GatewayError> {
+        if self.outcome(id.0).is_some() || self.has_row(id)? {
+            return Ok(true);
+        }
+        let there = (self.compositions).with_storage_locked(|s| s.file_lookup(file));
+        let there = there.map_err(|e| GatewayError::Upstream(format!("composition store: {e}")))?;
+        Ok(there.is_none())
     }
 
     /// Where to send a write that a shard `refused`, because a split gave its
@@ -3620,7 +3708,7 @@ struct FoundFile {
     object: kiseki_composition::Composition,
 }
 
-use crate::logged_change::{ChangeSender, LoggedChange, SharedLog};
+use crate::logged_change::{Became, ChangeSender, LoggedChange, SharedLog};
 
 /// I-V1 (D5): the refusal for something found under a namespace no read
 /// floor could confirm, because this node does not know the namespace.
@@ -4637,24 +4725,35 @@ impl GatewayOps for InMemoryGateway {
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         change: NamedChange,
+        sends: &Sends,
     ) -> Result<(), GatewayError> {
         let ns = change.namespace_id;
         // As a delete: a write acknowledged before this must be in the log
         // before it, or that write takes the new name back.
         let confirmed = self.await_delete_floor(ns).await?.confirmed;
-        if self.outcome(change.id) == Some(true) {
-            return Ok(());
-        }
         let Some(key) = self.name_key(tenant_id, ns).await? else {
             return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
         };
-        let find = || {
+        // What became of a send that a request before this one had no answer to.
+        let mut unsure = sends.begun();
+        // `None`: an earlier send was made.
+        let find = |unsure: bool| {
+            if self.outcome(change.id) == Some(true) {
+                return Ok(None);
+            }
             let found = self.find_file(ns, FileRef::Id(change.file), key.as_ref())?;
             let found = found.filter(|f| f.name == change.name);
-            let found = found.ok_or_else(|| composition_missing(change.file))?;
-            self.owned_object(tenant_id, ns, found.object.id, confirmed)
+            match found {
+                Some(found) => {
+                    (self.owned_object(tenant_id, ns, found.object.id, confirmed)).map(Some)
+                }
+                None if unsure && self.looks_made(&change, key.as_ref())? => Ok(None),
+                None => Err(composition_missing(change.file)),
+            }
         };
-        let mut object = find()?;
+        let Some(mut object) = find(unsure)? else {
+            return Ok(());
+        };
         let Some(log) = self.compositions.log() else {
             let comps = self.compositions.as_ref();
             if let Some(to) = &change.to {
@@ -4685,6 +4784,7 @@ impl GatewayOps for InMemoryGateway {
                 None => kiseki_log::delta::OperationType::Delete,
             };
             let payload = kiseki_composition::encode_named_change(&change);
+            let seq = self.seq_of(sends, change.id);
             let logged = LoggedChange {
                 shard,
                 tenant_id,
@@ -4692,6 +4792,7 @@ impl GatewayOps for InMemoryGateway {
                 hashed_key,
                 payload: payload.map_err(|e| name_error(&e))?,
                 named: Some(change.id),
+                once: Some(seq),
                 deletes: change.to.is_none().then_some(object.id),
             };
             // The log judges it: by then the file may have another name, or
@@ -4700,17 +4801,31 @@ impl GatewayOps for InMemoryGateway {
                 .log_change(&log, logged, "named change", deadline)
                 .await?
             {
-                Some(Verdict::Made) => return Ok(()),
-                Some(Verdict::Refused) => {
+                Became::Judged(Verdict::Made) => return Ok(()),
+                Became::Judged(Verdict::Refused) => {
                     let refused = self.change_refused(tenant_id, &change, key.as_ref());
                     return Err(refused.await?);
                 }
-                Some(Verdict::Elsewhere) => {
-                    self.pause_before_again(deadline).await?;
-                    object = find()?;
+                // The log has it, and it did nothing there.
+                Became::Judged(Verdict::Elsewhere) => {
+                    unsure = false;
+                    self.send_anew(sends, seq, change.id);
                 }
-                None => return Err(outcome_unknown()),
+                Became::Moved => {}
+                Became::RuledOut => {
+                    if self.looks_made(&change, key.as_ref())? {
+                        return Ok(());
+                    }
+                    unsure = true;
+                    self.send_anew(sends, seq, change.id);
+                }
+                Became::Unknown => return Err(outcome_unknown()),
             }
+            self.pause_before_again(deadline).await?;
+            object = match find(unsure)? {
+                Some(object) => object,
+                None => return Ok(()),
+            };
         }
     }
 
@@ -5024,7 +5139,7 @@ impl InMemoryGateway {
         };
         // Which shard judges it (I-V2): the one of its name, or of the file
         // that it goes on with. Without either the object's id decides.
-        let object_key = match (&req.name, req.continues) {
+        let object_key = match (&req.name, req.continues.as_ref().map(|next| next.file)) {
             _ if self.compositions.log().is_none() => None,
             (_, Some(file)) => {
                 let now = self
@@ -5316,7 +5431,7 @@ impl InMemoryGateway {
                             kiseki_common::ids::CompositionId(uuid::Uuid::new_v4())
                         });
                         let (ns, chunks) = (req.namespace_id, chunk_ids.clone());
-                        match req.continues {
+                        match req.continues.as_ref().map(|next| next.file) {
                             Some(file) if !held => {
                                 comps.continue_file(id, ns, file, chunks, bytes_written)
                             }
@@ -5510,7 +5625,7 @@ impl InMemoryGateway {
             // asynchronous decoupled-ack producer re-encodes with
             // `Some(seq)` inside its branch so the hydrator-side
             // LWW guard engages on followers.
-            let comp_payload = if let Some(file) = req.continues {
+            let comp_payload = if let Some(NextVersion { file, .. }) = req.continues {
                 let node = NodeCreate {
                     condition: NameCondition::Continues(file),
                     ..NodeCreate::default()
@@ -5811,7 +5926,14 @@ impl InMemoryGateway {
             );
             append.delta.has_inline_data = !inline_payloads_for_delta.is_empty();
             append.inline_payloads = std::mem::take(&mut inline_payloads_for_delta);
-            let (shard_id, emit_result) = self.append_by_key(log, append, &route).await;
+            let (shard_id, sent_as, emit_result) = if let Some(next) = &req.continues {
+                let sent = self.append_version(log, append, &route, comp_id, next);
+                let (shard, seq, result) = sent.await;
+                (shard, Some((next, seq)), result)
+            } else {
+                let (shard, result) = self.append_by_key(log, append, &route).await;
+                (shard, None, result)
+            };
             self.observe_put_phase("raft_commit", raft_commit_started.elapsed());
             match emit_result {
                 Ok(seq) => {
@@ -5830,7 +5952,7 @@ impl InMemoryGateway {
                         &pool,
                     )
                     .await?;
-                    if let Some(file) = req.continues {
+                    if let Some((NextVersion { file, sends }, sent_as)) = sent_as {
                         // Whether the file still had a name is judged by the log.
                         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
                         self.await_applied(shard_id, deadline, "I-V2: flush", || async { Ok(seq) })
@@ -5838,11 +5960,13 @@ impl InMemoryGateway {
                         let judged = Judged::Change(comp_id.0);
                         let outcome = self.compositions.hydration().outcome(judged);
                         if outcome == Some(Verdict::Elsewhere) {
-                            // The client sends it again, and then it goes there.
+                            // The client sends it again, and then it goes there. The
+                            // log has this one, and it did nothing.
+                            self.send_anew(sends, sent_as, comp_id.0);
                             return Err(outcome_unknown());
                         }
                         if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
-                            return Err(composition_missing(file));
+                            return Err(composition_missing(*file));
                         }
                     } else {
                         held_row.accept();

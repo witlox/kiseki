@@ -27,16 +27,17 @@ use kiseki_gateway::master_keys::MasterKeyRing;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::mem_gateway::StalenessTerms;
 use kiseki_gateway::ops::{
-    GatewayOps, ReadRequest, ReadSurface, WriteConditional, WriteRequest, WriteSurface,
+    GatewayOps, ReadRequest, ReadSurface, Sends, WriteConditional, WriteRequest, WriteSurface,
 };
 use kiseki_gateway::tenant_key_cache::{
     InProcessTenantKeys, TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial,
 };
 use kiseki_log::error::LogError;
-use kiseki_log::intent::WriteIntent;
+use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
+use kiseki_log::settled::Settled;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
 use kiseki_log::traits::{
-    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest,
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, Placed, ReadDeltasRequest,
 };
 
 fn test_tenant() -> OrgId {
@@ -89,6 +90,19 @@ struct DecoupledSpyLog {
     on_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The next append gets into the log and its answer is lost.
     lost: AtomicBool,
+    /// What of the appends that enter once is in the log.
+    settled: Mutex<Settled>,
+    /// The next append that enters once has no answer. It gets to the log right
+    /// before the one after it, unless that is `dropped`.
+    delay: AtomicBool,
+    delayed: Mutex<Option<(AppendChunkAndDeltaRequest, PerspectiveSeq)>>,
+    dropped: AtomicBool,
+    /// Where each append that enters once was sent, and as what.
+    sent_as: Mutex<Vec<(ShardId, PerspectiveSeq)>>,
+    /// The floor passes the next one before the log judges it.
+    overtaken: AtomicBool,
+    /// Run once, right before the log judges the next one.
+    on_judging: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The intent quorum never answers.
     hung: AtomicBool,
     /// The shard does not take the next intent's key.
@@ -134,6 +148,34 @@ impl DecoupledSpyLog {
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    /// As the state machine of a shard judges it.
+    async fn enter_once(
+        &self,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        let tip = match self.behind.get() {
+            Some(log) => log.read_index(req.delta.shard_id).await?,
+            None => SequenceNumber(seq_of(self.appended.lock().unwrap().len())),
+        };
+        let before = {
+            let mut settled = self.settled.lock().unwrap();
+            let before = settled.clone();
+            if before.is_below(seq) {
+                return Ok(Placed::RuledOut(tip));
+            }
+            if !settled.enter(seq) {
+                return Ok(Placed::In(tip));
+            }
+            before
+        };
+        let answer = self.sync_append(req).await;
+        if !matches!(answer, Ok(_) | Err(LogError::Unavailable)) {
+            *self.settled.lock().unwrap() = before;
+        }
+        answer.map(Placed::In)
     }
 
     async fn sync_append(
@@ -309,6 +351,31 @@ impl LogOps for DecoupledSpyLog {
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
         self.sync_append(req).await
+    }
+
+    async fn append_once(
+        &self,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        let sent = (req.delta.shard_id, seq);
+        self.sent_as.lock().unwrap().push(sent);
+        let before = self.delayed.lock().unwrap().take();
+        if let Some((req, seq)) = before.filter(|_| !self.dropped.load(Ordering::SeqCst)) {
+            self.enter_once(req, seq).await?;
+        }
+        if self.overtaken.swap(false, Ordering::SeqCst) {
+            self.settled.lock().unwrap().settle(seq);
+        }
+        let hook = self.on_judging.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if self.delay.swap(false, Ordering::SeqCst) {
+            *self.delayed.lock().unwrap() = Some((req, seq));
+            return Err(LogError::Unavailable);
+        }
+        self.enter_once(req, seq).await
     }
 
     async fn read_deltas(
@@ -2825,11 +2892,13 @@ mod nfs_names {
             name: name.into(),
             to: to.map(str::to_owned),
         };
-        gw.change_name(tenant, change("d", Some("e")))
+        gw.change_name(tenant, change("d", Some("e")), &Sends::default())
             .await
             .unwrap();
         falls_behind();
-        gw.change_name(tenant, change("e", None)).await.unwrap();
+        gw.change_name(tenant, change("e", None), &Sends::default())
+            .await
+            .unwrap();
         assert!(!stored(&gw, id));
     }
 
@@ -3470,6 +3539,188 @@ mod nfs_names {
         }
     }
 
+    /// `I-L16`: the server asks for the retry (`NFS4ERR_DELAY`) while the first
+    /// send is on its way to the log, or after that was lost. The floor may have
+    /// passed it by then. The log has the change once, and it is made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_is_sent_again_is_in_the_log_once() {
+        let (log, gw) = live();
+        let a = node(&gw);
+        for (dropped, overtaken) in [(false, false), (false, true), (true, false), (true, true)] {
+            for kind in ["flush", "rename", "remove"] {
+                let case = format!("{kind} dropped={dropped} overtaken={overtaken}");
+                let fh = open(&a, "f", b"old").await;
+                a.buffer_write(&fh, 0, b"new").await.unwrap();
+                if kind != "flush" {
+                    a.flush_writes(&fh).await.unwrap();
+                }
+                let ask = async || match kind {
+                    "flush" => a.flush_writes(&fh).await.map(|_| ()),
+                    "rename" => a.rename_file("f", "g").await,
+                    _ => a.remove_file("f").await,
+                };
+                let logged = operations(&log).len();
+                log.dropped.store(dropped, Ordering::SeqCst);
+                log.delay.store(true, Ordering::SeqCst);
+                let first = ask().await;
+                assert!(
+                    matches!(first, Err(GatewayError::ServiceUnavailable(_))),
+                    "{case}"
+                );
+                assert_eq!(operations(&log).len(), logged, "{case}");
+                log.overtaken.store(overtaken, Ordering::SeqCst);
+                ask().await.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(operations(&log).len(), logged + 1, "{case}");
+                let (kept, gone) = match kind {
+                    "flush" => (Some("f"), None),
+                    "rename" => (Some("g"), Some("f")),
+                    _ => (None, Some("f")),
+                };
+                if let Some(name) = kept {
+                    assert_eq!(data(&a, name).await, b"new", "{case}");
+                    a.remove_file(name).await.unwrap();
+                }
+                if let Some(name) = gone {
+                    assert_eq!(size(&a, name).await, None, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The first send got into the log late, and then somebody gave the file its
+    /// old name back. The log can no longer tell that it has the change. This
+    /// node can: it judged it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_that_was_undone_since_is_not_made_again() {
+        let (log, gw) = live();
+        let (a, b) = (node(&gw), node(&gw));
+        open(&a, "f", b"data").await;
+        log.delay.store(true, Ordering::SeqCst);
+        a.rename_file("f", "g").await.unwrap_err();
+        log.overtaken.store(true, Ordering::SeqCst);
+        let logged = operations(&log).len();
+        let back = beside(
+            &log.on_judging,
+            async move { b.rename_file("g", "f").await },
+        );
+        a.rename_file("f", "g").await.unwrap();
+        back.await.unwrap().unwrap();
+        assert_eq!(operations(&log).len(), logged + 2, "there and back");
+        assert_eq!(data(&a, "f").await, b"data");
+    }
+
+    /// The first send came to the log when the file had another name, and was
+    /// refused. That is its answer, also when the log can no longer tell.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_was_refused_is_not_sent_as_another() {
+        use kiseki_composition::node::NamedChange;
+        let (log, gw) = live();
+        let (a, b) = (node(&gw), node(&gw));
+        let change = NamedChange {
+            id: uuid::Uuid::new_v4(),
+            namespace_id: a.namespace_id,
+            file: id_of(&open(&a, "f", b"data").await),
+            name: "f".into(),
+            to: Some("g".into()),
+        };
+        let sends = Sends::default();
+        log.delay.store(true, Ordering::SeqCst);
+        let sent = gw.change_name(a.tenant_id, change.clone(), &sends).await;
+        sent.unwrap_err();
+        let (late, seq) = log.delayed.lock().unwrap().take().unwrap();
+        b.rename_file("f", "h").await.unwrap();
+        log.enter_once(late, seq).await.unwrap();
+        b.rename_file("h", "f").await.unwrap();
+        log.overtaken.store(true, Ordering::SeqCst);
+        let logged = operations(&log).len();
+        let again = gw.change_name(a.tenant_id, change, &sends).await;
+        assert_eq!(operations(&log).len(), logged, "{again:?}");
+        again.unwrap_err();
+        assert_eq!(data(&a, "f").await, b"data");
+    }
+
+    /// Bring the first send to the log at the `nth` time from now that its
+    /// leader is asked for something.
+    fn deliver_at(log: &Arc<DecoupledSpyLog>, nth: usize) {
+        for hook in [&log.on_barrier, &log.on_index] {
+            let here = Arc::clone(log);
+            *hook.lock().unwrap() = Some(Box::new(move || deliver_now_or_at(&here, nth)));
+        }
+    }
+
+    fn deliver_now_or_at(here: &Arc<DecoupledSpyLog>, nth: usize) {
+        if nth > 0 {
+            return deliver_at(here, nth - 1);
+        }
+        let late = here.delayed.lock().unwrap().take();
+        if let Some((req, seq)) = late {
+            tokio::task::block_in_place(|| {
+                let sent = here.enter_once(req, seq);
+                tokio::runtime::Handle::current().block_on(sent).unwrap();
+            });
+        }
+    }
+
+    /// The first send gets into the log while the client's second request looks
+    /// for the file. That is not "no such file": the change was made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_that_is_made_while_it_is_asked_again_is_done() {
+        for to in [Some("g"), None] {
+            for nth in 0..12 {
+                let (log, gw) = live();
+                let a = node(&gw);
+                open(&a, "f", b"data").await;
+                let ask = async || match to {
+                    Some(to) => a.rename_file("f", to).await,
+                    None => a.remove_file("f").await,
+                };
+                let logged = operations(&log).len();
+                log.delay.store(true, Ordering::SeqCst);
+                ask().await.unwrap_err();
+                deliver_at(&log, nth);
+                let again = ask().await;
+                assert!(again.is_ok(), "{to:?}, question {nth}: {again:?}");
+                assert_eq!(operations(&log).len(), logged + 1, "{to:?} {nth}");
+            }
+        }
+    }
+
+    /// A node that takes its base from another one never hears what became of a
+    /// change. The file tells: here somebody else made the same change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_only_the_file_tells_of_is_done() {
+        use kiseki_composition::node::NamedChange;
+        for to in [Some("g"), None] {
+            let (log, gw) = live();
+            let a = node(&gw);
+            let change = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                namespace_id: a.namespace_id,
+                file: id_of(&open(&a, "f", b"data").await),
+                name: "f".into(),
+                to: to.map(Into::into),
+            };
+            let sends = Sends::default();
+            log.delay.store(true, Ordering::SeqCst);
+            let sent = gw.change_name(a.tenant_id, change.clone(), &sends).await;
+            sent.unwrap_err();
+            log.dropped.store(true, Ordering::SeqCst);
+            let same = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                ..change.clone()
+            };
+            let made = gw.change_name(a.tenant_id, same, &Sends::default()).await;
+            made.unwrap();
+            let logged = operations(&log).len();
+            let new = Sends::default();
+            let first = gw.change_name(a.tenant_id, change.clone(), &new).await;
+            assert!(matches!(first, Err(GatewayError::NotFound(_))), "{first:?}");
+            let again = gw.change_name(a.tenant_id, change, &sends).await;
+            assert!(again.is_ok(), "{to:?}: {again:?}");
+            assert_eq!(operations(&log).len(), logged, "{to:?}");
+        }
+    }
+
     /// The same change is sent twice, before the first is known to be made.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_that_is_sent_twice_is_made_once() {
@@ -3484,11 +3735,20 @@ mod nfs_names {
             name: "f".into(),
             to: Some("g".into()),
         };
-        gw.change_name(a.tenant_id, change.clone()).await.unwrap();
+        let sends = Sends::default();
+        gw.change_name(a.tenant_id, change.clone(), &sends)
+            .await
+            .unwrap();
         let logged = operations(&log).len();
-        gw.change_name(a.tenant_id, change).await.unwrap();
+        gw.change_name(a.tenant_id, change.clone(), &sends)
+            .await
+            .unwrap();
         assert_eq!(operations(&log).len(), logged);
         assert_eq!(size(&a, "g").await, Some(4));
+        // Also when the file has gone on to another name.
+        a.rename_file("g", "h").await.unwrap();
+        gw.change_name(a.tenant_id, change, &sends).await.unwrap();
+        assert_eq!(size(&a, "h").await, Some(4));
     }
 }
 
@@ -3498,6 +3758,7 @@ mod across_a_cut {
     use kiseki_common::ids::CompositionId;
     use kiseki_common::shard_range::key_in_shard_range_bytes32;
     use kiseki_composition::composition::CompositionOps as _;
+    use kiseki_composition::hydration_signal::Judged;
     use kiseki_composition::naming::NameKeySource as _;
     use kiseki_composition::node::NamedChange;
     use kiseki_composition::persistent::GivenPart;
@@ -3624,7 +3885,9 @@ mod across_a_cut {
                 name: name.into(),
                 to: to.map(str::to_owned),
             };
-            self.gw.change_name(test_tenant(), change).await
+            self.gw
+                .change_name(test_tenant(), change, &Sends::default())
+                .await
         }
 
         /// Cut the shard, and tell this node's map of it if `mapped`.
@@ -3713,6 +3976,125 @@ mod across_a_cut {
             let released = env.log.released.lock().unwrap().clone();
             assert_eq!(released, [(test_shard(), env.chunk)], "by id: {by_id}");
         }
+    }
+
+    /// `I-L16`: a change that a shard refused goes to the next one as it is: a
+    /// send before this one may be in the log that both know. What the first
+    /// shard took, and could not judge, goes there as another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_keeps_its_sequence_unless_a_log_has_it() {
+        for (refuses, same) in [(true, true), (false, false)] {
+            // The key of the object's Create decides which shard takes it.
+            let env = env_with(refuses, true).await;
+            if refuses {
+                env.cut_and_refuse(true);
+            } else {
+                env.cut_before_the_next_entry();
+            }
+            let before = env.log.sent_as.lock().unwrap().len();
+            env.change(&env.upper[0], Some(&env.upper[1]))
+                .await
+                .unwrap();
+            let sent = env.log.sent_as.lock().unwrap().split_off(before);
+            let (first, last) = (sent[0], sent[sent.len() - 1]);
+            assert_eq!((first.0, last.0), (test_shard(), N), "{refuses} {sent:?}");
+            assert_eq!(first.1 == last.1, same, "{refuses}");
+        }
+    }
+
+    /// No log took the first send, and before the second one somebody else made
+    /// the same change. It is theirs: two clients cannot both claim a file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_that_no_log_took_is_not_done_by_another() {
+        for to in [None, Some(1)] {
+            let env = env_with(true, true).await;
+            let refuse = env.cut(true);
+            let (gw, shards) = (Arc::clone(&env.gw), Arc::clone(&env.shards));
+            let change = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                namespace_id: test_namespace(),
+                file: env.file,
+                name: env.upper[0].clone(),
+                to: to.map(|n: usize| env.upper[n].clone()),
+            };
+            *env.log.on_commit.lock().unwrap() = Some(Box::new(move || {
+                refuse();
+                shards.update_shard_range(test_shard(), [0; 32], MID);
+                shards.update_shard_range(N, MID, END);
+                tokio::task::block_in_place(|| {
+                    let sends = Sends::default();
+                    let other = gw.change_name(test_tenant(), change, &sends);
+                    tokio::runtime::Handle::current().block_on(other).unwrap();
+                });
+            }));
+            let to = to.map(|n| env.upper[n].as_str());
+            let mine = env.change(&env.upper[0], to).await;
+            let missing = matches!(mine, Err(GatewayError::NotFound(_)));
+            assert!(missing, "{to:?}: {mine:?}");
+        }
+    }
+
+    /// I-C2: the append of a removal had no answer, and the log has it. Its
+    /// references go, once, whether the client asks again or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_without_an_answer_gives_up_its_references() {
+        for asks_again in [false, true] {
+            let env = env().await;
+            let change = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                namespace_id: test_namespace(),
+                file: env.file,
+                name: env.upper[0].clone(),
+                to: None,
+            };
+            let sends = Sends::default();
+            env.log.delay.store(true, Ordering::SeqCst);
+            let sent = env.gw.change_name(test_tenant(), change.clone(), &sends);
+            sent.await.unwrap_err();
+            let (late, seq) = env.log.delayed.lock().unwrap().take().unwrap();
+            env.log.enter_once(late, seq).await.unwrap();
+            if asks_again {
+                let again = env.gw.change_name(test_tenant(), change, &sends);
+                again.await.unwrap();
+            }
+            let released = || env.log.released.lock().unwrap().clone();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while released().is_empty() && std::time::Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(released(), [(test_shard(), env.chunk)], "{asks_again}");
+        }
+    }
+
+    /// `I-L16`: what the first shard said of a change is not said of the send
+    /// that goes to the next one. If this node never judges that (its base came
+    /// from another node), it must ask the rows, and not send it once more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_shard_could_not_judge_says_nothing_of_the_next_send() {
+        let env = env_with(false, true).await;
+        env.cut_before_the_next_entry();
+        let change = NamedChange {
+            id: uuid::Uuid::new_v4(),
+            namespace_id: test_namespace(),
+            file: env.file,
+            name: env.upper[0].clone(),
+            to: Some(env.upper[1].clone()),
+        };
+        let known = Arc::new(Mutex::new(None));
+        let (log, gw) = (Arc::clone(&env.log), Arc::clone(&env.gw));
+        let (of, tell) = (Judged::Change(change.id), Arc::clone(&known));
+        *env.log.on_judging.lock().unwrap() = Some(Box::new(move || {
+            let second = move || {
+                let outcome = gw.compositions_handle().hydration().outcome(of);
+                *tell.lock().unwrap() = Some(outcome);
+            };
+            *log.on_judging.lock().unwrap() = Some(Box::new(second));
+        }));
+        let sends = Sends::default();
+        let made = env.gw.change_name(test_tenant(), change, &sends);
+        made.await.unwrap();
+        assert_eq!(*known.lock().unwrap(), Some(None));
     }
 
     /// I-C2. An object can have more references than can be given up while the

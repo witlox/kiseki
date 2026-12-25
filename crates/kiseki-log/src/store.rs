@@ -360,6 +360,15 @@ impl Default for MemShardStore {
 
 #[async_trait::async_trait]
 impl LogOps for MemShardStore {
+    async fn append_once(
+        &self,
+        req: crate::traits::AppendChunkAndDeltaRequest,
+        _seq: crate::intent::PerspectiveSeq,
+    ) -> Result<crate::traits::Placed, crate::error::LogError> {
+        let at = self.append_chunk_and_delta_with_forwarding(req).await?;
+        Ok(crate::traits::Placed::In(at))
+    }
+
     /// ADR-047: single-node `MemShardStore` has no peers and no per-shard
     /// `IntentStore` — `min_acks = 1` is satisfied by appending the
     /// intent's delta locally. Single-node decoupled-ack collapses to a

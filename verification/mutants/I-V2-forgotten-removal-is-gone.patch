@@ -1,9 +1,8 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1021,7 +1021,7 @@
-             None => match (self.node(change.file).await?, &change.to) {
-                 (Some(now), _) if now.name == change.name => return Ok(Asked::Again(change)),
+@@ -1032,7 +1032,7 @@
+                     return Ok(Asked::Again(change, sends))
+                 }
                  (Some(now), Some(to)) if now.name == *to => true,
 -                (None, None) => true,
 +                (None, None) => false, // MUTANT

@@ -21,7 +21,8 @@ use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::ops::{
-    GatewayOps as _, ReadRequest, ReadResponse, WriteRequest, WriteResponse, WriteSurface,
+    GatewayOps as _, NextVersion, ReadRequest, ReadResponse, Sends, WriteRequest, WriteResponse,
+    WriteSurface,
 };
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
@@ -272,25 +273,36 @@ async fn a_rename_is_refused_only_across_shards() {
     let file_of = |names: &Names, name: &str| names.iter().find(|n| n.0 == name).map(|n| n.2);
     let moved = file_of(&there, &from).unwrap();
     let refused = gw
-        .change_name(TENANT, change(1, moved, &from, Some(&far)))
+        .change_name(
+            TENANT,
+            change(1, moved, &from, Some(&far)),
+            &Sends::default(),
+        )
         .await;
     assert!(matches!(refused, Err(GatewayError::CrossShardRename)));
-    gw.change_name(TENANT, change(2, moved, &from, Some(&near)))
-        .await
-        .unwrap();
+    gw.change_name(
+        TENANT,
+        change(2, moved, &from, Some(&near)),
+        &Sends::default(),
+    )
+    .await
+    .unwrap();
 
     // The next version of a file is in the file's shard, whatever its id says.
     let mut flushed = moved;
     for n in 0..8 {
         let mut flush = write(None, WriteSurface::Nfs);
-        flush.continues = Some(moved);
+        flush.continues = Some(NextVersion {
+            file: moved,
+            sends: Sends::default(),
+        });
         flush.data = vec![n; 4];
         let before = shard_of(&gw, flushed);
         flushed = gw.write(flush).await.unwrap().composition_id;
         names(&gw).await;
         assert_eq!(shard_of(&gw, flushed), before);
     }
-    gw.change_name(TENANT, change(3, file, "f", None))
+    gw.change_name(TENANT, change(3, file, "f", None), &Sends::default())
         .await
         .unwrap();
 
@@ -326,7 +338,10 @@ async fn a_node_without_the_map_takes_no_write() {
     let nameless = gw.write(write(None, WriteSurface::Nfs)).await;
     refused(nameless.map(|_| ()));
     refused(gw.delete(TENANT, NS, file).await);
-    refused(gw.change_name(TENANT, change(1, file, "f", None)).await);
+    refused(
+        gw.change_name(TENANT, change(1, file, "f", None), &Sends::default())
+            .await,
+    );
     let made = gw.create_node(TENANT, NS, "d", NodeCreate::default()).await;
     refused(made.map(|_| ()));
     assert!(gw

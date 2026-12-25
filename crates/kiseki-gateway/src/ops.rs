@@ -1,6 +1,11 @@
 //! Gateway operations trait — protocol-agnostic read/write surface.
 
+use std::sync::Arc;
+
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::locks::LockOrDie;
+use kiseki_composition::hydration_signal::KeptOutcome;
+use kiseki_log::intent::PerspectiveSeq;
 
 use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
 
@@ -210,10 +215,64 @@ pub struct WriteRequest {
     /// the file has when the log reaches the write, which is answered once this
     /// node has applied it. With `comp_id_override` it can be sent again if it
     /// had no answer. `NotFound`: the file has ended, and nothing is stored.
-    pub continues: Option<CompositionId>,
+    pub continues: Option<NextVersion>,
     /// The Content-Type of an S3 object (RFC 6838). It goes into the log with
     /// the object, so every node answers with it.
     pub content_type: Option<String>,
+}
+
+/// See [`WriteRequest::continues`].
+#[derive(Clone, Debug)]
+pub struct NextVersion {
+    /// The file.
+    pub file: CompositionId,
+    /// For a write that can be sent again.
+    pub sends: Sends,
+}
+
+/// What all sends of one change have in common. Whoever may send a change again
+/// keeps this with it, and drops it when it no longer will.
+///
+/// The log takes only one send of a sequence (`I-L16`), so they all have the
+/// same. They get another one only when the first can no longer enter the log.
+#[derive(Clone, Debug, Default)]
+pub struct Sends(Arc<std::sync::Mutex<Sent>>);
+
+#[derive(Debug, Default)]
+struct Sent {
+    seq: Option<PerspectiveSeq>,
+    outcome: Option<KeptOutcome>,
+}
+
+impl Sends {
+    fn sent(&self) -> std::sync::MutexGuard<'_, Sent> {
+        self.0.lock().lock_or_die("ops.sends")
+    }
+
+    /// The sequence to send as. The first send takes it from `mint`, right
+    /// before it goes: the floor would pass one that is older.
+    pub(crate) fn seq(
+        &self,
+        mint: impl FnOnce() -> PerspectiveSeq,
+        keep: impl FnOnce() -> KeptOutcome,
+    ) -> PerspectiveSeq {
+        let mut sent = self.sent();
+        sent.outcome.get_or_insert_with(keep);
+        *sent.seq.get_or_insert_with(mint)
+    }
+
+    /// Whether it may have been sent.
+    pub(crate) fn begun(&self) -> bool {
+        self.sent().outcome.is_some()
+    }
+
+    /// `seq` did nothing, and never will: the next send is as another.
+    pub(crate) fn renew(&self, seq: PerspectiveSeq) {
+        let mut sent = self.sent();
+        if sent.seq == Some(seq) {
+            sent.seq = None;
+        }
+    }
 }
 
 /// HTTP-derived conditional check applied to a `WriteRequest` against
@@ -471,7 +530,8 @@ pub trait GatewayOps: Send + Sync {
 
     /// Rename a file, directory or symlink, or remove it, while it has the name
     /// that the change says. Returns once this node has applied that (I-V2). A
-    /// change that had no answer can be sent again under its id.
+    /// change that had no answer can be sent again under its id, with the same
+    /// `sends`.
     ///
     /// # Errors
     /// `NotFound`: it has another name or none. `AlreadyExists`: a directory
@@ -479,8 +539,13 @@ pub trait GatewayOps: Send + Sync {
     /// was made is not known.
     ///
     /// Default: refused, as nothing would move the name.
-    async fn change_name(&self, tenant_id: OrgId, change: NamedChange) -> Result<(), GatewayError> {
-        let _ = (tenant_id, change);
+    async fn change_name(
+        &self,
+        tenant_id: OrgId,
+        change: NamedChange,
+        sends: &Sends,
+    ) -> Result<(), GatewayError> {
+        let _ = (tenant_id, change, sends);
         Err(GatewayError::OperationNotSupported(
             "this gateway cannot change a name".into(),
         ))
@@ -833,8 +898,13 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     ) -> Result<bool, GatewayError> {
         (**self).delete_by_name(tenant_id, namespace_id, name).await
     }
-    async fn change_name(&self, tenant_id: OrgId, change: NamedChange) -> Result<(), GatewayError> {
-        (**self).change_name(tenant_id, change).await
+    async fn change_name(
+        &self,
+        tenant_id: OrgId,
+        change: NamedChange,
+        sends: &Sends,
+    ) -> Result<(), GatewayError> {
+        (**self).change_name(tenant_id, change, sends).await
     }
     fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
         (**self).outcome(change)

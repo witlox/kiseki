@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4735,7 +4735,7 @@
+             return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+         };
+         // What became of a send that a request before this one had no answer to.
+-        let mut unsure = sends.begun();
++        let mut unsure = true;
+         // `None`: an earlier send was made.
+         let find = |unsure: bool| {
+             if self.outcome(change.id) == Some(true) {

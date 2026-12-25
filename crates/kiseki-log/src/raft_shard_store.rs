@@ -38,7 +38,8 @@ use crate::shard::{ShardConfig, ShardInfo, ShardState};
 use crate::shard_committer::{PeerIntentGatherer, ShardCommitter};
 use crate::splitting::Splits;
 use crate::traits::{
-    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest, HYDRATOR_CONSUMER,
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, Placed, ReadDeltasRequest,
+    HYDRATOR_CONSUMER,
 };
 use crate::voter::Bar;
 use kiseki_common::locks::LockOrDie;
@@ -255,9 +256,6 @@ fn shard_min_acks(configured: usize, voters: usize) -> usize {
 /// Sequences above the floor at which the leader alarms: the floor does not
 /// move, because too few voters that lost nothing answer.
 const ABOVE_ALARM: usize = 500_000;
-
-/// Sequences above the floor at which no intent is taken any more.
-const ABOVE_MAX: u64 = 2_000_000;
 
 /// How long an intent waits for a new shard to have its `min_acks`.
 const MIN_ACKS_WAIT: Duration = Duration::from_secs(5);
@@ -832,7 +830,7 @@ impl RaftShardStore {
         // W12: the per-shard coalescer owns the local `put_batch` and the
         // fan, both shared by the PUTs of one batch.
         let ack_path = self.ack_path(shard_id)?;
-        if ack_path.floor.above.load(Ordering::Acquire) >= ABOVE_MAX {
+        if ack_path.floor.above.load(Ordering::Acquire) >= crate::settled::ABOVE_MAX as u64 {
             tracing::error!(shard_id = %shard_id.0, "intent refused: the settled floor does not move");
             return Err(LogError::Unavailable);
         }
@@ -2152,7 +2150,7 @@ impl RaftShardStore {
     }
 
     /// Look up a shard's Raft store.
-    fn get_shard(&self, shard_id: ShardId) -> Result<Arc<OpenRaftLogStore>, LogError> {
+    pub(crate) fn get_shard(&self, shard_id: ShardId) -> Result<Arc<OpenRaftLogStore>, LogError> {
         let shards = self.shards.lock().lock_or_die("raft_shard_store.shards");
         shards
             .get(&shard_id)
@@ -3771,6 +3769,17 @@ impl LogOps for RaftShardStore {
             .inspect_err(|e| {
                 log_append_err(e, "log append_chunk_and_delta_with_forwarding");
             })
+    }
+
+    #[tracing::instrument(skip(self, req, seq), fields(shard_id = %req.delta.shard_id.0, op = ?req.delta.operation))]
+    async fn append_once(
+        &self,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        let store = self.get_shard(req.delta.shard_id)?;
+        let done = store.append_once(req, seq).await;
+        done.inspect_err(|e| log_append_err(e, "log append_once"))
     }
 
     async fn increment_chunk_refcount(

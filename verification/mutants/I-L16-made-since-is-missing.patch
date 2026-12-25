@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4747,7 +4747,7 @@
+                 Some(found) => {
+                     (self.owned_object(tenant_id, ns, found.object.id, confirmed)).map(Some)
+                 }
+-                None if unsure && self.looks_made(&change, key.as_ref())? => Ok(None),
++                None if false && self.looks_made(&change, key.as_ref())? => Ok(None),
+                 None => Err(composition_missing(change.file)),
+             }
+         };

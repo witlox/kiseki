@@ -41,6 +41,8 @@ pub struct ClusterState {
     /// pNFS LAYOUTGET scenario stashing the new composition's UUID
     /// and the parsed netaddr list).
     pub name_index_state: std::collections::HashMap<String, String>,
+    /// What the clients of the leader-kill scenario were told (`I-L16`).
+    pub once_told: std::collections::BTreeMap<String, crate::steps::once::Known>,
     /// Owned lock on the cluster, held for the lifetime of the
     /// scenario. cucumber-rs runs scenarios concurrently by default
     /// and our destructive ops (`kill_node`) would interleave

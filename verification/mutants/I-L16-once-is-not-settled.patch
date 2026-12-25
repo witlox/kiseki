@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -717,7 +717,7 @@
+         inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
+     ) -> u64 {
+         let seq = PerspectiveSeq(item.perspective_seq);
+-        let new = kiseki_tracing::hot_span!("sm.settled_enter", { self.settled.enter(seq) });
++        let new = kiseki_tracing::hot_span!("sm.settled_enter", { self.settled.enter(seq) }) || self.settled.len_above() > 0;
+         if !new {
+             if self.settled.is_below(seq) {
+                 below_floor_counter()

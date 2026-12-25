@@ -16,7 +16,7 @@ use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, N
 use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
-use crate::ops::{FileNow, FileRef, GatewayOps, ReadSurface};
+use crate::ops::{FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends};
 use kiseki_common::locks::LockOrDie;
 
 /// NFS file handle — 32-byte opaque identifier.
@@ -732,6 +732,7 @@ impl<G: GatewayOps> NfsContext<G> {
             data: Arc::clone(&buffer.data),
             writes: buffer.writes,
             edit: edit.cloned(),
+            sends: Sends::default(),
         };
         buffer.sent = Some(sent.clone());
         Some((sent, false))
@@ -764,7 +765,10 @@ impl<G: GatewayOps> NfsContext<G> {
                 // into the log, the second does nothing.
                 comp_id_override: Some(sent.id),
                 name: None,
-                continues: Some(file),
+                continues: Some(NextVersion {
+                    file,
+                    sends: sent.sends.clone(),
+                }),
             })
             .await
     }
@@ -982,11 +986,13 @@ impl<G: GatewayOps> NfsContext<G> {
         let names = (name.to_owned(), None);
         let again = match self.asked_before(&names).await? {
             Asked::Done => return Ok(()),
-            Asked::Again(change) => Some(change),
+            Asked::Again(change, sends) => Some((change, sends)),
             Asked::New => None,
         };
         self.check_parent(&at).await?;
-        let there = self.named(name).await?.ok_or_else(missing)?;
+        let Some(there) = self.named(name).await? else {
+            return self.gone(&names, again.is_some()).await;
+        };
         if is_directory(&there) {
             self.check_empty(name).await?;
         } else if directory {
@@ -1005,13 +1011,16 @@ impl<G: GatewayOps> NfsContext<G> {
     /// A change that was made is not made again, whatever has the old name by
     /// now: it would remove, or move, what somebody else stored under it. The
     /// answer is "done" once, for two clients that claim a file by renaming it
-    /// cannot both have it.
+    /// cannot both have it. That holds on one server. If this one never heard
+    /// what became of the first send, and the file is as the client wants it,
+    /// the answer is "done" too, although another server may have made it so: to
+    /// say "no such file" would be wrong more often.
     ///
     /// # Errors
     /// `ServiceUnavailable`: it is not known, so "gone" could be wrong.
     async fn asked_before(&self, names: &ChangedName) -> Result<Asked, GatewayError> {
         let before = self.unanswered().get(names).cloned();
-        let Some(Unanswered { change, .. }) = before.filter(Unanswered::is_recent) else {
+        let Some(Unanswered { change, sends, .. }) = before.filter(Unanswered::is_recent) else {
             self.unanswered().remove(names);
             return Ok(Asked::New);
         };
@@ -1019,7 +1028,9 @@ impl<G: GatewayOps> NfsContext<G> {
             Some(made) => made,
             // This node did not judge it, or forgot. The file tells.
             None => match (self.node(change.file).await?, &change.to) {
-                (Some(now), _) if now.name == change.name => return Ok(Asked::Again(change)),
+                (Some(now), _) if now.name == change.name => {
+                    return Ok(Asked::Again(change, sends))
+                }
                 (Some(now), Some(to)) if now.name == *to => true,
                 (None, None) => true,
                 _ => {
@@ -1033,20 +1044,32 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(if made { Asked::Done } else { Asked::New })
     }
 
+    /// Nothing has the old name. If the change was sent before, that can be
+    /// because it was made since it was looked for.
+    async fn gone(&self, names: &ChangedName, sent: bool) -> Result<(), GatewayError> {
+        if sent && matches!(self.asked_before(names).await?, Asked::Done) {
+            return Ok(());
+        }
+        Err(missing())
+    }
+
     /// Rename or remove what has the old name, which is `there`, for a caller
     /// that has locked the names. `again` was sent before.
     async fn change_name(
         &self,
         names: ChangedName,
         there: FileNow,
-        again: Option<NamedChange>,
+        again: Option<(NamedChange, Sends)>,
     ) -> Result<(), GatewayError> {
-        let change = again.unwrap_or_else(|| NamedChange {
-            id: uuid::Uuid::new_v4(),
-            namespace_id: self.namespace_id,
-            file: there.file,
-            name: names.0.clone(),
-            to: names.1.clone(),
+        let (change, sends) = again.unwrap_or_else(|| {
+            let change = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                namespace_id: self.namespace_id,
+                file: there.file,
+                name: names.0.clone(),
+                to: names.1.clone(),
+            };
+            (change, Sends::default())
         });
         {
             // Before it is sent: the request may be dropped while it waits.
@@ -1060,11 +1083,15 @@ impl<G: GatewayOps> NfsContext<G> {
             }
             let sent = Unanswered {
                 change: change.clone(),
+                sends: sends.clone(),
                 since: Instant::now(),
             };
             unanswered.insert(names.clone(), sent);
         }
-        let answer = self.gateway.change_name(self.tenant_id, change).await;
+        let answer = self
+            .gateway
+            .change_name(self.tenant_id, change, &sends)
+            .await;
         if !matches!(answer, Err(GatewayError::ServiceUnavailable(_))) {
             self.unanswered().remove(&names);
         }
@@ -1085,12 +1112,14 @@ impl<G: GatewayOps> NfsContext<G> {
         let names = (old_name.to_owned(), Some(new_name.to_owned()));
         let again = match self.asked_before(&names).await? {
             Asked::Done => return Ok(()),
-            Asked::Again(change) => Some(change),
+            Asked::Again(change, sends) => Some((change, sends)),
             Asked::New => None,
         };
         self.check_parent(&from).await?;
         self.check_parent(&to).await?;
-        let source = self.named(old_name).await?.ok_or_else(missing)?;
+        let Some(source) = self.named(old_name).await? else {
+            return self.gone(&names, again.is_some()).await;
+        };
         if old_name == new_name {
             return Ok(());
         }
@@ -1311,6 +1340,7 @@ const REPEATED_WITHIN: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 struct Unanswered {
     change: NamedChange,
+    sends: Sends,
     since: Instant,
 }
 
@@ -1324,7 +1354,7 @@ impl Unanswered {
 enum Asked {
     New,
     /// It was sent before, and is not made as far as this node knows.
-    Again(NamedChange),
+    Again(NamedChange, Sends),
     /// It was made before.
     Done,
 }
@@ -1368,6 +1398,7 @@ struct Sent {
     /// The change that its client waits for, if it is one of those that are
     /// answered once they are stored.
     edit: Option<Edit<'static>>,
+    sends: Sends,
 }
 
 impl WriteBuffer {
@@ -1769,7 +1800,12 @@ mod tests {
                 to: None,
             };
             let since = Instant::now().checked_sub(age).unwrap();
-            let sent = Unanswered { change, since };
+            let sends = Sends::default();
+            let sent = Unanswered {
+                change,
+                sends,
+                since,
+            };
             ctx.unanswered().insert(names.clone(), sent);
             assert_eq!(ctx.remove_file("f").await.is_ok(), done);
             assert!(ctx.unanswered().is_empty());

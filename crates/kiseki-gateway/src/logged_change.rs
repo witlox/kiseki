@@ -12,16 +12,38 @@ use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{ChunkId, CompositionId, OrgId, SequenceNumber, ShardId};
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::hydration_signal::{Judged, Outcome, Removed};
-use kiseki_composition::CompositionError;
+use kiseki_composition::{log_bridge, CompositionError};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
-use kiseki_log::traits::{AppendForwarder, LogOps};
+use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::traits::{AppendForwarder, LogOps, Placed};
 
 pub(crate) type SharedLog = Arc<dyn LogOps + Send + Sync>;
 
 /// How long the sender waits for this node to apply a change, beyond the
 /// request's own time.
 const APPLIED_LATE: Duration = Duration::from_secs(600);
+
+/// What became of a change that was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Became {
+    /// This node has applied it.
+    Judged(Outcome),
+    /// It may be in the log.
+    Unknown,
+    /// No log has it: the key is another shard's.
+    Moved,
+    /// No log has it, and none ever will under the sequence that it had. After
+    /// this node's store came from another one, a log can have had it; then
+    /// the rows tell.
+    RuledOut,
+}
+
+impl From<Option<Outcome>> for Became {
+    fn from(outcome: Option<Outcome>) -> Self {
+        outcome.map_or(Self::Unknown, Self::Judged)
+    }
+}
 
 pub(crate) struct LoggedChange {
     pub shard: ShardId,
@@ -32,6 +54,8 @@ pub(crate) struct LoggedChange {
     /// The id of a named change. Else its place in the log is what it is
     /// judged by.
     pub named: Option<uuid::Uuid>,
+    /// For a change that can be sent again: what all its sends are sent as.
+    pub once: Option<PerspectiveSeq>,
     /// The object that reads wait for, because it is about to go.
     pub deletes: Option<CompositionId>,
 }
@@ -52,13 +76,11 @@ impl ChangeSender {
         self,
         change: LoggedChange,
         deadline: Instant,
-        tell: tokio::sync::oneshot::Sender<Option<Outcome>>,
-    ) -> Result<Option<Outcome>, LogError> {
+        tell: tokio::sync::oneshot::Sender<Became>,
+    ) -> Result<Became, LogError> {
         let (shard, tenant_id) = (change.shard, change.tenant_id);
         // #111: forward-aware, so that the leader commits it wherever it is.
-        let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
-            self.log.as_ref(),
-            self.forwarder.as_deref(),
+        let append = log_bridge::build_chunk_and_delta_request(
             shard,
             tenant_id,
             change.operation,
@@ -66,9 +88,25 @@ impl ChangeSender {
             Vec::new(),
             change.payload,
             Vec::new(),
-            Vec::new(),
-        )
-        .await?;
+        );
+        let (log, forwarder) = (self.log.as_ref(), self.forwarder.as_deref());
+        let placed = match change.once {
+            Some(seq) => log_bridge::append_once_forwarding_to(log, forwarder, &append, seq).await,
+            None => {
+                (log_bridge::append_forwarding_to(log, forwarder, &append).await).map(Placed::In)
+            }
+        };
+        let (seq, ruled_out) = match placed {
+            Ok(Placed::In(seq)) => (seq, false),
+            Ok(Placed::RuledOut(seq)) => (seq, true),
+            Err(LogError::KeyOutOfRange(_)) => return Ok(Became::Moved),
+            Err(e) => {
+                if let Some(id) = change.named {
+                    tokio::spawn(self.release_late(shard, tenant_id, Judged::Change(id)));
+                }
+                return Err(e);
+            }
+        };
         if let Some(id) = change.deletes {
             match self.compositions.mark_deleted(id, shard, seq) {
                 Ok(()) | Err(CompositionError::CompositionNotFound(_)) => {}
@@ -79,15 +117,18 @@ impl ChangeSender {
             if change.deletes.is_some() {
                 tracing::error!(shard = %shard.0, seq = seq.0, "gateway delete: never applied here — I-C2 refcount leak, if it removed something");
             }
-            return Ok(None);
+            return Ok(Became::Unknown);
         }
         let judged = change
             .named
             .map_or(Judged::Entry(shard, seq), Judged::Change);
         let hydration = self.compositions.hydration();
         let (outcome, removed) = (hydration.outcome(judged), hydration.take_removed(judged));
+        if ruled_out && outcome.is_none() {
+            return Ok(Became::RuledOut);
+        }
         // Nobody may be waiting any more.
-        let _ = tell.send(outcome);
+        let _ = tell.send(outcome.into());
         // What this entry removed, and not what the request saw: something else
         // may have the name by then, or another delete was first.
         // Two sends of one named change share its id: then one of them finds it.
@@ -101,7 +142,31 @@ impl ChangeSender {
             }
             None => {}
         }
-        Ok(outcome)
+        Ok(outcome.into())
+    }
+
+    /// The log can have a change although its append failed. If this node
+    /// applies it, give up the references of what it removed.
+    async fn release_late(self, shard: ShardId, tenant_id: OrgId, by: Judged) {
+        let until = Instant::now() + APPLIED_LATE;
+        let hydration = self.compositions.hydration();
+        let judged = || hydration.outcome(by).is_some();
+        if !hydration.wait_quietly(until, judged).await {
+            return;
+        }
+        // It is said before the batch is stored, and again if that fails.
+        while Instant::now() < until {
+            if let Ok(tip) = self.log.read_barrier(shard).await {
+                if self.applied(shard, tip, until).await {
+                    if let Some(removed) = hydration.take_removed(by) {
+                        self.release(tenant_id, &removed).await;
+                    }
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tracing::error!(shard = %shard.0, "gateway: a change without an answer is not applied here — I-C2 refcount leak, if it removed something");
     }
 
     async fn applied(&self, shard: ShardId, seq: SequenceNumber, deadline: Instant) -> bool {

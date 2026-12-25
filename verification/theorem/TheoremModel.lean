@@ -32,8 +32,10 @@ abbrev ShardId := TenantId × Nat
 abbrev ChunkId := Nat
 abbrev ClientId := Nat
 
-/-- D1. A delta. `idem` is the client idempotency key — the write's identity
-    across retries (ADR-047 §4). `persp` is the perspective sequence, an HLC
+/-- D1. A delta. `idem` is the write's identity: two entries with the same one
+    are the same write. In the code it is the perspective sequence, one per
+    request, which every further send of that request has (ADR-047 Rev-3,
+    G49). `persp` is the perspective sequence, an HLC
     triple flattened to a total order (ADR-047 §1). `epoch` is the system key
     epoch sealing the payload. -/
 structure Delta where

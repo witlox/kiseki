@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2809,7 +2809,7 @@
+@@ -2811,7 +2811,7 @@
          let confirm = self.read_confirm_of(shard_id);
          let fresh = || {
              let seen = confirm.seen.lock().lock_or_die("read_confirm.seen").from;

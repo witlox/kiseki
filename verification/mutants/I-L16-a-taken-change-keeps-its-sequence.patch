@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4808,8 +4808,7 @@
+                 }
+                 // The log has it, and it did nothing there.
+                 Became::Judged(Verdict::Elsewhere) => {
+-                    unsure = false;
+-                    self.send_anew(sends, seq, change.id);
++                    unsure = false; // MUTANT
+                 }
+                 Became::Moved => {}
+                 Became::RuledOut => {

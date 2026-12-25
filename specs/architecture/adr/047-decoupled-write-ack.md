@@ -114,7 +114,8 @@ beyond that. The guess can drop an acknowledged write, apply one twice, and bloc
 **What this section settles, and what it does not.** `theorem.md` D2b names two ways in which incorporation is
 idempotent: a sequence that the log already holds is dropped, and a client's retry is recognised by its key. This
 section settles the first. The second is ADR-042 §8 and `I-NG5`: not changed here, and not built. Until it is, a retry
-is a write of its own, stores ignore the client's key, and `I-L16` cannot be more than WIRED.
+is a write of its own, and stores ignore the client's key. *Amended 2026-12-25 (`theorem.md` §7 G49):* `theorem.md` names
+one identity only, the sequence. What a client's key adds is `I-NG5`'s, not `I-L16`'s.
 
 ### R3-0. A sequence is used once
 The sequence is what a write is recognised by, so a node must never mint one twice. Its clock is in memory only and
@@ -288,7 +289,8 @@ nothing until that is repaired. A wrong order would be there for good.
 Merge is refused today. **Split is not:** it moves the upper half of a shard that holds only namespace creations, and
 an intent acknowledged just before it can be incorporated on the wrong side. ADR-033 §3a says how a split will stop
 the voters first, for the half that moves. That is not built (#338, `I-L17`), and until it is,
-`I-L16` stays WIRED. `SplitShard` is not refused in the meantime, as an earlier version of this section had it:
+`I-L16` stayed WIRED. (*Since 2026-12-25 it is built:* ADR-033 §3a for the split, ADR-034 §2a for the merge. The cut waits
+until the voters acknowledge nothing more for the range that goes and the log has what they held, `Cutting::due`.) `SplitShard` was not refused in the meantime, as an earlier version of this section had it:
 it would take away what `I-L15` is tested with, for a gap that is there today, that only a shard without data has, and
 that no installation can meet.
 
@@ -360,15 +362,34 @@ others, and `(a − 1) + T > N − 1`, so it finds `s`, also if `D` stored it la
   own, and can answer with content that a newer write replaced.
 
 ### Not covered
-- **The server's own second send of a synchronous append** (an NFS flush whose first answer was lost). Both can enter
-  the log under one composition id. Readers see one, but its chunk references are counted twice and never freed. It
-  needs an identity that the state machine checks.
 - **A refused PUT whose intent survives** can still enter the log after a later acknowledged DELETE. The floor shortens
   the time in which it can.
 
+### R3-10. A synchronous append that the server sends again (2026-12-25)
+A flush, a rename and a removal over NFS are appended without an intent. If the answer is lost, the client asks again and
+the server sends again. Both could enter the log. So such a change has a sequence too:
+- It is minted directly before the change is first proposed, and kept with it. **Every** further send has the same one,
+  also to another shard: a split's child and a merge's upper shard know the sequences of the log they come from.
+- The leader proposes it as `Once`. `apply` refuses it by range and state, as any append, and then asks the settled set
+  as for an intent (`Settled::enter`). It costs one commit, as before.
+- The leader refuses a sequence that is more than 20 s ahead of its clock, and a new one while the settled set is full.
+  One that the log knows already is answered.
+- The answer is a position. The node waits until it has applied the log up to there, and takes the outcome that its
+  hydrator has noted under the change's id. Outcomes of changes that nobody has an answer to are kept.
+- If the floor has passed the sequence, the log cannot tell whether it has it, and says so. The outcome tells, or else
+  the rows. If neither knows the change, it is not in the log, and it is sent under a new sequence.
+- What a shard could not judge, because the key went to another one before it, is sent there under a new sequence. What the
+  first shard said of it is forgotten then: it says nothing of the second send.
+
+*Limits.* What a client sends as a new request is a new write: a CREATE, a MKDIR, a PUT, a delete by id. A single node
+without Raft appends it plainly. That a rename or removal repeats one without an answer is known on the server that sent
+it, in memory, for 60 s. After that it is a new request, and a rename is made twice if the file has its old name back. If
+the server never heard what became of the first send and the file is as the client wants it, the answer is "done", although
+another server can have made it so.
+
 ### Slices
 0: a sequence is used once. A: `F`, `S`, promise, round, prune, ingress rules. B: multipart
-completion and abort. C: order check, kernel, Lean unit, bridge. D (with `I-L17`): split.
+completion and abort. C: order check, kernel, Lean unit, bridge. D (with `I-L17`): split. E: R3-10.
 
 **Reviews:** gate 1 twice (2026-12-24). The first broke the draft in five ways, among them an identity derived from the
 client's key and an acknowledgement counted from a voter after a power loss. The second found the overlap argument

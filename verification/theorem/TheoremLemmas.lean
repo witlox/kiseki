@@ -98,7 +98,7 @@ def I_L15 (E : Exec) : Prop :=
   (∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     retire.length = 1 ∨ fresh.length = 1)
 
-/-- **I-L16**: Each acknowledged write enters its shard's log at most once. A write whose identity is already in the shard's truth is acknowledged again without being appended again. Incorporation appends a shard's pending intents in perspective-sequence order (ADR-047 §1) and removes them from the intent set (`theorem.md` D2b), and a shard is retired by a split or merge only once its intent set is empty. Added 2026-12-15 (`theorem.md` §7 G34): (O)'s idempotence and order lines and (T)'s retirement line had no lemma; I-NG5 deduplicates native writes only, and only within a 5-minute window. Enforcement UNVERIFIED. -/
+/-- **I-L16**: Each acknowledged write enters its shard's log at most once. A write is one request, and its identity is its perspective sequence (`theorem.md` §7 G49). What comes again with a sequence that is already in the shard's truth is acknowledged again without being appended again. Incorporation appends a shard's pending intents in perspective-sequence order (ADR-047 §1) and removes them from the intent set (`theorem.md` D2b), and a shard is retired by a split or merge only once its intent set is empty. Added 2026-12-15 (`theorem.md` §7 G34): (O)'s idempotence and order lines and (T)'s retirement line had no lemma; I-NG5 deduplicates native writes only, and only within a 5-minute window. It is what makes a request that a client repeats the same write; without it that is another one. Enforcement: `enforcement-map.md`. -/
 def I_L16 (E : Exec) : Prop :=
   (∀ t s, (((E.sys t).shards s).log.map Delta.idem).Nodup) ∧
   (∀ t s, E.label t = .incorporate s →

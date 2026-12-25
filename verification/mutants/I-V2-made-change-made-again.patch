@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1016,7 +1016,7 @@
+@@ -1025,7 +1025,7 @@
              return Ok(Asked::New);
          };
          let made = match self.gateway.outcome(change.id) {
@@ -9,4 +8,4 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 +            Some(made) => made && false, // MUTANT
              // This node did not judge it, or forgot. The file tells.
              None => match (self.node(change.file).await?, &change.to) {
-                 (Some(now), _) if now.name == change.name => return Ok(Asked::Again(change)),
+                 (Some(now), _) if now.name == change.name => {

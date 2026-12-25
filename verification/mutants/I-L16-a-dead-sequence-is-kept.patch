@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -269,7 +269,7 @@
+     /// `seq` did nothing, and never will: the next send is as another.
+     pub(crate) fn renew(&self, seq: PerspectiveSeq) {
+         let mut sent = self.sent();
+-        if sent.seq == Some(seq) {
++        if false && sent.seq == Some(seq) {
+             sent.seq = None;
+         }
+     }

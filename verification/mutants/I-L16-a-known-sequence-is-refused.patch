@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -1024,7 +1024,7 @@
+         // clocks. What the log knows already costs nothing more.
+         let ahead = crate::voter::wall_ms().saturating_add(crate::voter::MAX_AHEAD_MS);
+         let (known, above) = (self.with_settled(|s| (s.covers(seq), s.len_above()))).await;
+-        if !known && (seq.0.physical_ms > ahead || above >= crate::settled::ABOVE_MAX) {
++        if (known || !known) && (seq.0.physical_ms > ahead || above >= crate::settled::ABOVE_MAX) {
+             tracing::error!(shard = %self.shard_id.0, above, "append refused: its clock is ahead, or the settled floor does not move");
+             return Err(LogError::Unavailable);
+         }

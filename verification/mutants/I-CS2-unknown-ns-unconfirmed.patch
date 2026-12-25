@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2735,14 +2735,7 @@
+@@ -2737,14 +2737,7 @@
              ns
          } else {
              let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));

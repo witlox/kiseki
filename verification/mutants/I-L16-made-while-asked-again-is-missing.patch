@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1047,7 +1047,7 @@
+     /// Nothing has the old name. If the change was sent before, that can be
+     /// because it was made since it was looked for.
+     async fn gone(&self, names: &ChangedName, sent: bool) -> Result<(), GatewayError> {
+-        if sent && matches!(self.asked_before(names).await?, Asked::Done) {
++        if false && matches!(self.asked_before(names).await?, Asked::Done) {
+             return Ok(());
+         }
+         Err(missing())

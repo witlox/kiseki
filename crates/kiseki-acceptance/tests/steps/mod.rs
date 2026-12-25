@@ -35,6 +35,7 @@ pub mod multi_node_admin;
 pub mod native_gateway;
 pub mod nfs_integration;
 pub mod nfs_multi_node;
+pub mod once;
 pub mod operational;
 pub mod pnfs;
 pub mod ports;

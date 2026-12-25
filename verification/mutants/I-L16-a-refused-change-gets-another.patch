@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4811,7 +4811,7 @@
+                     unsure = false;
+                     self.send_anew(sends, seq, change.id);
+                 }
+-                Became::Moved => {}
++                Became::Moved => sends.renew(seq),
+                 Became::RuledOut => {
+                     if self.looks_made(&change, key.as_ref())? {
+                         return Ok(());

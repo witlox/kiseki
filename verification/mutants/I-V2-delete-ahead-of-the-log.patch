@@ -1,10 +1,8 @@
-diff --git a/crates/kiseki-gateway/src/logged_change.rs b/crates/kiseki-gateway/src/logged_change.rs
-index 6439707e..ac3ec32e 100644
 --- a/crates/kiseki-gateway/src/logged_change.rs
 +++ b/crates/kiseki-gateway/src/logged_change.rs
-@@ -70,7 +70,7 @@ impl ChangeSender {
-         )
-         .await?;
+@@ -108,7 +108,7 @@
+             }
+         };
          if let Some(id) = change.deletes {
 -            match self.compositions.mark_deleted(id, shard, seq) {
 +            match kiseki_composition::CompositionOps::delete(self.compositions.as_ref(), id).map(|_| ()) { // MUTANT

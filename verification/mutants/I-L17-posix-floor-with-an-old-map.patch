@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2999,7 +2999,7 @@
+@@ -3001,7 +3001,7 @@
              .await?;
              // A completed barrier is also a leader-confirmed tip (I-CS2).
              self.shard_confirmed(shard, asked_at)?;

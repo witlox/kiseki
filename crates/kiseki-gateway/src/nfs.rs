@@ -53,7 +53,7 @@ pub struct NfsWriteRequest {
     /// via the hydrator — exactly how S3 PUT binds a key.
     pub name: Option<String>,
     /// See [`WriteRequest::continues`].
-    pub continues: Option<CompositionId>,
+    pub continues: Option<crate::ops::NextVersion>,
 }
 
 /// NFS WRITE response.
@@ -215,8 +215,9 @@ impl<G: GatewayOps> NfsGateway<G> {
         &self,
         tenant_id: OrgId,
         change: kiseki_composition::node::NamedChange,
+        sends: &crate::ops::Sends,
     ) -> Result<(), GatewayError> {
-        self.inner.change_name(tenant_id, change).await
+        self.inner.change_name(tenant_id, change, sends).await
     }
 
     /// See [`GatewayOps::outcome`].

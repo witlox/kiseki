@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2760,8 +2760,7 @@
+@@ -2762,8 +2762,7 @@
          let mut next = 0;
          while let Some(shard) = shards.get(next).copied() {
              next += 1;

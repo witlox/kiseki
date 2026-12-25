@@ -1315,6 +1315,18 @@ impl ShardSmInner {
                 self.flush_inline_batch(&inline_batch);
                 LogResponse::Appended(last_tip)
             }
+            LogCommand::Once { item } => {
+                if let Some(refused) = self.append_refusal(item.operation, &item.hashed_key) {
+                    return refused;
+                }
+                if self.settled.is_below(PerspectiveSeq(item.perspective_seq)) {
+                    return LogResponse::RuledOut(self.tip);
+                }
+                let mut inline_batch = Vec::new();
+                let tip = self.apply_one_incorporate(item, log_index, &mut inline_batch);
+                self.flush_inline_batch(&inline_batch);
+                LogResponse::Appended(tip)
+            }
             LogCommand::IncrementChunkRefcount {
                 tenant_id_bytes,
                 chunk_id,

@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..e390947f 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5721,7 +5721,7 @@ impl InMemoryGateway {
-                             // The client sends it again, and then it goes there.
+@@ -5965,7 +5965,7 @@
+                             self.send_anew(sends, sent_as, comp_id.0);
                              return Err(outcome_unknown());
                          }
 -                        if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
 +                        if false { // MUTANT
-                             return Err(composition_missing(file));
+                             return Err(composition_missing(*file));
                          }
                      } else {

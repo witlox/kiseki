@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -2068,7 +2068,7 @@
+         let was = std::mem::replace(&mut comp.chunk_locations[idx], cold);
+         // I-C2: one that was cold already gave up its hot copy. The compactor
+         // logs a move again if it had no answer, and moves it to other slabs.
+-        if matches!(was, kiseki_common::ChunkRefLocation::Hot { .. }) {
++        if matches!(was, _) {
+             if let Some(chunk_id) = comp.chunks.get(idx).map(|r| r.chunk_id) {
+                 staging.migrated_chunk_evictions.push(chunk_id);
+             }

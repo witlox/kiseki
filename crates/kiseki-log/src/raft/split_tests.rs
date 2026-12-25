@@ -65,6 +65,15 @@ fn incorporate(key: u8, ms: u64) -> LogCommand {
     }
 }
 
+fn once(key: u8, ms: u64) -> LogCommand {
+    let LogCommand::IncorporateIntents { mut items } = incorporate(key, ms) else {
+        unreachable!()
+    };
+    LogCommand::Once {
+        item: items.remove(0),
+    }
+}
+
 fn settle(ms: u64) -> LogCommand {
     LogCommand::SettleFloor {
         floor: test_intent(ms).perspective_seq.0,
@@ -490,4 +499,71 @@ fn a_split_is_merged_back() {
     assert_eq!(apply(&mut n, &begin), LogResponse::Ok);
     assert_eq!(apply(&mut n, &cut(9)), LogResponse::Appended(7));
     assert_eq!((n.range_start, n.range_end), ([0; 32], M));
+}
+
+/// `I-L16`: whoever got no answer sends the same again.
+#[test]
+fn an_append_that_is_sent_twice_is_in_the_log_once() {
+    let mut s = begun();
+    let chunks = |s: &ShardSmInner| format!("{:?}", s.cluster_chunk_state);
+    assert_eq!(apply(&mut s, &once(0x10, 40)), LogResponse::Appended(3));
+    let after = (seen(&s), chunks(&s), s.settled.clone());
+    // The writes that came in between do not matter.
+    assert_eq!(apply(&mut s, &once(0x10, 40)), LogResponse::Appended(3));
+    assert_eq!((seen(&s), chunks(&s), s.settled.clone()), after);
+    // The floor passes it. Then nobody can tell, and it is not taken.
+    assert_eq!(apply(&mut s, &settle(40)), LogResponse::Ok);
+    for ms in [35, 40] {
+        assert_eq!(apply(&mut s, &once(0x10, ms)), LogResponse::RuledOut(3));
+    }
+    assert_eq!((seen(&s), chunks(&s)), (after.0, after.1));
+    assert_eq!(apply(&mut s, &once(0x10, 41)), LogResponse::Appended(4));
+}
+
+/// `I-L16`: the shard that takes another one's range knows what that one took.
+#[test]
+fn an_append_that_is_sent_across_a_merge_is_in_one_log_once() {
+    let mut s = shard(S);
+    s.range_end = M;
+    apply(&mut s, &LogCommand::SetMinAcks { min_acks: 2 });
+    apply(&mut s, &incorporate(0x11, 20));
+    assert_eq!(apply(&mut s, &once(0x10, 40)), LogResponse::Appended(2));
+    apply(&mut s, &settle(20));
+    apply(&mut s, &begin_merge(5));
+    assert_eq!(apply(&mut s, &cut(5)), LogResponse::Appended(3));
+    assert_eq!(apply(&mut s, &once(0x10, 40)), LogResponse::OutOfRange);
+    let mut n = above(25);
+    assert_eq!(apply(&mut n, &join(&s)), LogResponse::Appended(2));
+    assert_eq!(apply(&mut n, &once(0x10, 40)), LogResponse::Appended(2));
+    assert_eq!(apply(&mut n, &once(0x10, 50)), LogResponse::Appended(3));
+}
+
+/// `I-L16`: the shard that has the key after a split knows what the one before
+/// it took.
+#[test]
+fn an_append_that_is_sent_across_a_split_is_in_one_log_once() {
+    let mut s = begun();
+    assert_eq!(apply(&mut s, &once(0x90, 40)), LogResponse::Appended(3));
+    assert_eq!(apply(&mut s, &cut(5)), LogResponse::Appended(4));
+    // Refused, and so not settled: it goes to the other shard as it is.
+    let before = (seen(&s), s.settled.clone());
+    for ms in [40, 50] {
+        assert_eq!(apply(&mut s, &once(0x90, ms)), LogResponse::OutOfRange);
+    }
+    assert_eq!((seen(&s), s.settled.clone()), before);
+    let part = s.splits.child(5).expect("cut").clone();
+    let mut child = shard(part.shard.0.as_u128());
+    assert!(matches!(
+        apply(&mut child, &LogCommand::Birth { part }),
+        LogResponse::Appended(_)
+    ));
+    let at = child.tip;
+    assert_eq!(
+        apply(&mut child, &once(0x90, 40)),
+        LogResponse::Appended(at)
+    );
+    assert_eq!(
+        apply(&mut child, &once(0x90, 50)),
+        LogResponse::Appended(at + 1)
+    );
 }

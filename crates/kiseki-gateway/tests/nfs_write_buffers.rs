@@ -30,7 +30,7 @@ use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
 use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
 use kiseki_gateway::nfs_ops::{CreateHow, FileType, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
-use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadRequest, ReadSurface};
+use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadRequest, ReadSurface, Sends};
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::MemShardStore;
@@ -1459,7 +1459,8 @@ mod directories {
                 name: name.into(),
                 to: to.map(str::to_owned),
             };
-            here.change_name(TENANT, change)
+            let here = &here;
+            async move { here.change_name(TENANT, change, &Sends::default()).await }
         };
         for (what, from, to) in [(f, "f", "d"), (id(&d), "d", "f")] {
             let refused = change(what, from, Some(to)).await;

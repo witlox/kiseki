@@ -1,0 +1,13 @@
+--- a/crates/kiseki-log/src/instrumented.rs
++++ b/crates/kiseki-log/src/instrumented.rs
+@@ -144,7 +144,9 @@
+     ) -> Result<Placed, LogError> {
+         let shard = req.delta.shard_id.0.to_string();
+         let started = Instant::now();
+-        let result = self.inner.append_once(req, seq).await;
++        let _ = seq;
++        let at = self.inner.append_chunk_and_delta_with_forwarding(req).await;
++        let result = at.map(Placed::In);
+         let label = result.as_ref().map_or_else(outcome_for, |_| outcome::OK);
+         self.metrics.record_append(&shard, label, started.elapsed());
+         result

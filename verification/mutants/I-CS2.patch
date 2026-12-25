@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2812,7 +2812,7 @@
+@@ -2814,7 +2814,7 @@
              seen.is_some_and(|from| from <= start)
                  && Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms)
          };

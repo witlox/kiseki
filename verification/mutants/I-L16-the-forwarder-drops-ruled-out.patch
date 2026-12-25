@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/append_forwarder.rs
++++ b/crates/kiseki-gateway/src/native/append_forwarder.rs
+@@ -64,7 +64,7 @@
+ 
+ fn placed(answer: &kiseki_proto::v1::AppendDeltaResponse) -> Placed {
+     let at = SequenceNumber(answer.sequence);
+-    if answer.ruled_out {
++    if false && answer.ruled_out {
+         Placed::RuledOut(at)
+     } else {
+         Placed::In(at)

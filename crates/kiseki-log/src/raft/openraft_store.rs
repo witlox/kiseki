@@ -25,13 +25,13 @@ use super::state_machine::{ShardSmInner, ShardStateMachine};
 use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::Delta;
 use crate::error::LogError;
-use crate::intent::PerspectiveSeq;
+use crate::intent::{PerspectiveSeq, WriteIntent};
 use crate::raft_store::LogCommand;
 use crate::round::Voters;
 use crate::settled::Settled;
 use crate::shard::{ShardInfo, ShardState};
 use crate::splitting::{Child, Splits};
-use crate::traits::{AppendDeltaRequest, ReadDeltasRequest};
+use crate::traits::{AppendDeltaRequest, Placed, ReadDeltasRequest};
 use kiseki_common::locks::LockOrDie;
 
 type C = LogTypeConfig;
@@ -1008,6 +1008,40 @@ impl OpenRaftLogStore {
         resp.appended(self.shard_id).map(SequenceNumber)
     }
 
+    /// See [`crate::traits::LogOps::append_once`].
+    ///
+    /// # Errors
+    /// As [`Self::append_chunk_and_delta_with_forwarding`].
+    pub async fn append_once(
+        &self,
+        req: crate::traits::AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        let (operation, hashed_key) = (req.delta.operation, req.delta.hashed_key);
+        self.precheck_append(operation, &hashed_key).await?;
+        // The floor waits for the time that a sequence names, and forgets none
+        // before. Judged here and not when it is applied: nodes have their own
+        // clocks. What the log knows already costs nothing more.
+        let ahead = crate::voter::wall_ms().saturating_add(crate::voter::MAX_AHEAD_MS);
+        let (known, above) = (self.with_settled(|s| (s.covers(seq), s.len_above()))).await;
+        if !known && (seq.0.physical_ms > ahead || above >= crate::settled::ABOVE_MAX) {
+            tracing::error!(shard = %self.shard_id.0, above, "append refused: its clock is ahead, or the settled floor does not move");
+            return Err(LogError::Unavailable);
+        }
+        let append = WriteIntent {
+            perspective_seq: seq,
+            append: req,
+            idempotency_key: None,
+        };
+        let item = crate::committer_pipeline::intent_to_item(&append);
+        match self.propose_as_leader(LogCommand::Once { item }).await? {
+            LogResponse::RuledOut(tip) => Ok(Placed::RuledOut(SequenceNumber(tip))),
+            other => other
+                .appended(self.shard_id)
+                .map(|at| Placed::In(SequenceNumber(at))),
+        }
+    }
+
     /// D28k (`I-N5`): propose moving `slot` of a chunk's placement from
     /// `from` to `to`. Returns whether the compare-and-set applied.
     ///
@@ -1251,6 +1285,12 @@ impl OpenRaftLogStore {
     /// Look at what the state machine has settled (ADR-047 R3-1).
     pub(crate) async fn with_settled<T>(&self, look: impl FnOnce(&Settled) -> T) -> T {
         look(&self.state.lock().await.settled)
+    }
+
+    /// As if the log had raised its floor to `floor`.
+    #[cfg(test)]
+    pub(crate) async fn settle_for_test(&self, floor: PerspectiveSeq) {
+        self.state.lock().await.settled.settle(floor);
     }
 
     /// The position by which this replica's log has decided on `seq`.
@@ -1805,12 +1845,7 @@ mod adr044_tests {
     /// The only node that is up of a shard, which it leads. The other voter
     /// never answers, so nothing is committed any more.
     async fn alone(tenant: OrgId) -> Arc<OpenRaftLogStore> {
-        let peers = BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
-        let store = OpenRaftLogStore::new(1, dummy_shard(), tenant, &peers, None, None);
-        let store = Arc::new(store.await.unwrap());
-        store.initialize_membership(&peers).await.unwrap();
-        let elected = store.raft.wait(SOON);
-        elected.current_leader(1, "elected").await.unwrap();
+        let store = single(tenant).await;
         let silent = KisekiNode::new("127.0.0.1:2");
         store.raft.add_learner(2, silent, false).await.unwrap();
         let raft = store.raft.clone();
@@ -1819,6 +1854,61 @@ mod adr044_tests {
         let two = two.metrics(|m| m.membership_config.voter_ids().count() == 2, "two");
         two.await.unwrap();
         store
+    }
+
+    async fn single(tenant: OrgId) -> Arc<OpenRaftLogStore> {
+        let peers = BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let store = OpenRaftLogStore::new(1, dummy_shard(), tenant, &peers, None, None);
+        let store = Arc::new(store.await.unwrap());
+        store.initialize_membership(&peers).await.unwrap();
+        let elected = store.raft.wait(SOON);
+        elected.current_leader(1, "elected").await.unwrap();
+        store
+    }
+
+    fn once(tenant: OrgId) -> crate::traits::AppendChunkAndDeltaRequest {
+        crate::traits::AppendChunkAndDeltaRequest {
+            delta: request(tenant),
+            new_chunks: Vec::new(),
+            inline_payloads: Vec::new(),
+        }
+    }
+
+    /// `I-L16`: the leader takes no sequence that the floor would not reach for
+    /// a long time, and says when the floor has passed one.
+    #[tokio::test]
+    async fn the_leader_judges_the_sequence_of_an_append_that_enters_once() {
+        let tenant = OrgId(uuid::Uuid::from_u128(1));
+        let store = single(tenant).await;
+        let at = |physical_ms| {
+            PerspectiveSeq(HybridLogicalClock {
+                physical_ms,
+                logical: 0,
+                node_id: NodeId(1),
+            })
+        };
+        let now = crate::voter::wall_ms();
+        let far = at(now + 60_000 + crate::voter::MAX_AHEAD_MS);
+        let answer = store.append_once(once(tenant), far).await;
+        assert!(matches!(answer, Err(LogError::Unavailable)), "{answer:?}");
+        assert_eq!(store.with_settled(Settled::len_above).await, 0);
+
+        let first = store.append_once(once(tenant), at(now)).await.unwrap();
+        store.append_delta(request(tenant)).await.unwrap();
+        let again = store.append_once(once(tenant), at(now)).await.unwrap();
+        assert_eq!(first, Placed::In(SequenceNumber(1)));
+        assert_eq!(again, Placed::In(SequenceNumber(2)));
+        assert_eq!(store.current_tip().await, SequenceNumber(2));
+
+        store.settle_for_test(at(now)).await;
+        let late = store.append_once(once(tenant), at(now)).await.unwrap();
+        assert_eq!(late, Placed::RuledOut(SequenceNumber(2)));
+        assert_eq!(store.current_tip().await, SequenceNumber(2));
+
+        // What is settled is no news: it is answered whatever the clocks say.
+        store.settle_for_test(far).await;
+        let known = store.append_once(once(tenant), far).await.unwrap();
+        assert_eq!(known, Placed::RuledOut(SequenceNumber(2)));
     }
 
     /// A leader that hands over takes no write, and has lost none.
