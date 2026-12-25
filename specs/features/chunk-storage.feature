@@ -354,16 +354,17 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
   # Promotion of the @library "Write requires 2-of-3 quorum (D-5)"
   # scenario, reframed for EC 4+2. Killing 3 of 6 nodes cannot isolate
   # the chunk quorum: 3 of 6 is not a voter majority, so the intent
-  # quorum (I-CS1) refuses the write too, and whichever fan fails first
-  # decides the error. Denying the chunk fabric on three non-leaders
+  # quorum (I-CS1) could not be reached either, and the scenario would not
+  # show which of the two refused. Denying the chunk fabric on three non-leaders
   # instead leaves the writer 1 local + 2 remote fragment acks, short of
   # the 4 EC 4+2 needs, while all six voters still ack the intent.
-  @integration @multi-node @ec
+  @integration @multi-node @ec @lemma:I-L5
   Scenario: 6-node EC write fails when 3 of 5 followers cannot ack fragments (D-5)
     Given a 6-node kiseki cluster
     And three non-leader nodes have their incoming fabric denied
     Then a 1MB S3 PUT to the leader fails with quorum lost
     And the leader's fabric_quorum_lost_total ticked at least 1
+    And the refused object appears on no node within 5 seconds
     And all nodes' incoming fabric is allowed
 
   # Promotion of the @library "Chunk unrecoverable - insufficient EC

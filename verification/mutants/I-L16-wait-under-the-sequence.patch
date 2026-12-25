@@ -1,21 +1,19 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 7d4899f3..ba263451 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5548,6 +5548,7 @@ impl InMemoryGateway {
+@@ -5690,6 +5690,7 @@
                  // concurrent writes of one name can bind above in the other
                  // order than their sequences. The log's order decides; until
                  // then a read may wait for the wrong one.
 +                let seq = self.next_perspective_seq();
                  log.await_intent_room(shard_id).await;
+                 keep_whole().await?;
                  // ADR-047 MF-1: encode the seq INTO the Create payload
-                 // so the hydrator's LWW guard sees it.
-@@ -5596,7 +5597,7 @@ impl InMemoryGateway {
+@@ -5739,7 +5740,7 @@
                          append,
                      })
                  };
 -                let mut intent = intent_for(shard_id, self.next_perspective_seq())?;
 +                let mut intent = intent_for(shard_id, seq)?;
-                 // ADR-047 §"Problem" / §11 — EC/Raft parallelization.
-                 // Run the chunk-write fan and the intent fan
-                 // concurrently. Both reach `min_acks`-durable
+                 kiseki_tracing::hot_timer_guard!(_ht_pif = "gw.put_intent_and_fan_call");
+                 let intent_fan_started = std::time::Instant::now();
+                 let deadline = intent_fan_started + OUTCOME_WAIT;

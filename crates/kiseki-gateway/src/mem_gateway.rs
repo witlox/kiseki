@@ -40,9 +40,6 @@ struct PutPhaseChildren {
     composition_record: prometheus::Histogram,
     inline_cache_insert: prometheus::Histogram,
     inline_store_put: prometheus::Histogram,
-    chunk_fan_inner: prometheus::Histogram,
-    intent_fan_inner: prometheus::Histogram,
-    parallel_fan_wall: prometheus::Histogram,
 }
 
 impl PutPhaseChildren {
@@ -54,9 +51,6 @@ impl PutPhaseChildren {
             composition_record: vec.with_label_values(&["composition_record"]),
             inline_cache_insert: vec.with_label_values(&["inline_cache_insert"]),
             inline_store_put: vec.with_label_values(&["inline_store_put"]),
-            chunk_fan_inner: vec.with_label_values(&["chunk_fan_inner"]),
-            intent_fan_inner: vec.with_label_values(&["intent_fan_inner"]),
-            parallel_fan_wall: vec.with_label_values(&["parallel_fan_wall"]),
         }
     }
 }
@@ -1173,9 +1167,6 @@ impl InMemoryGateway {
                 "composition_record" => c.composition_record.observe(secs),
                 "inline_cache_insert" => c.inline_cache_insert.observe(secs),
                 "inline_store_put" => c.inline_store_put.observe(secs),
-                "chunk_fan_inner" => c.chunk_fan_inner.observe(secs),
-                "intent_fan_inner" => c.intent_fan_inner.observe(secs),
-                "parallel_fan_wall" => c.parallel_fan_wall.observe(secs),
                 // Unknown label (future phase added without a child):
                 // fall through to the generic vec so data is never
                 // dropped silently.
@@ -1699,8 +1690,11 @@ impl InMemoryGateway {
             let route_key = route.key;
             let new_intent = |shard_id| {
                 let (log, emit_params, new_chunks) = (&log, &emit_params, &new_chunks);
+                let part_chunks = &part_chunks;
                 async move {
                     log.await_intent_room(shard_id).await;
+                    // I-L5: the log hears only of parts that are held.
+                    self.parts_kept(relied_since, part_chunks).await?;
                     let seq = self.next_perspective_seq();
                     let async_comp_payload = kiseki_composition::encode_composition_create_payload(
                         comp_id,
@@ -1778,12 +1772,7 @@ impl InMemoryGateway {
                 comp_id = %comp_id.0,
                 "complete_multipart: decoupled fast-ack (intent durable)",
             );
-            // The parts' bytes are with the client.
-            if self.may_be_gone(relied_since, &part_chunks).await {
-                return Err(GatewayError::ServiceUnavailable(
-                    "the completion took too long and a part may be gone".into(),
-                ));
-            }
+            self.parts_kept(relied_since, &part_chunks).await?;
         }
         held_row.accept();
         // #374 item 1: the upload id is retired once the completion has
@@ -3100,9 +3089,13 @@ impl InMemoryGateway {
         since.elapsed() > self.ask_again_after && self.all_held(chunks).await != Held::Yes
     }
 
-    /// Before a write is acknowledged: if its chunks may be gone, send them
-    /// again. Its row is in the log, so readers can find the object already,
-    /// and nothing frees what is stored from here on.
+    /// If the chunks of a write may be gone, send them again. Before the log
+    /// hears of them (I-L5), and once more before the write is acknowledged:
+    /// its row is in the log then, and nothing frees what is stored from there
+    /// on.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` if too few nodes hold them.
     async fn keep_whole(
         &self,
         since: Stopwatch,
@@ -3133,6 +3126,12 @@ impl InMemoryGateway {
             let sent = self.chunks.write_chunk(sealed, pool).await;
             sent.map_err(|e| GatewayError::ServiceUnavailable(e.to_string()))?;
         }
+        // Sending many can take as long again. Who says it has one keeps it.
+        if self.all_held(&named).await != Held::Yes {
+            return Err(GatewayError::ServiceUnavailable(
+                "too few nodes keep the data of this write".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -3152,6 +3151,21 @@ impl InMemoryGateway {
                 "too few nodes answer for the parts of this upload".into(),
             )),
         }
+    }
+
+    /// As [`Self::keep_whole`] for a completion that relies on its parts
+    /// `since`. Their bytes are with the client.
+    async fn parts_kept(
+        &self,
+        since: Stopwatch,
+        parts: &[kiseki_common::ids::ChunkId],
+    ) -> Result<(), GatewayError> {
+        if self.may_be_gone(since, parts).await {
+            return Err(GatewayError::ServiceUnavailable(
+                "the completion took too long and a part may be gone".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The shard that what is said under `hashed_key` goes to (ADR-033 §6).
@@ -5074,10 +5088,10 @@ impl InMemoryGateway {
         //
         // The conditional check is now folded into the create
         // critical section below. Cost: a write whose conditional
-        // FAILS pays the encrypt + write_chunk before the failure
-        // surfaces, and nothing collects those chunks: no row names
-        // them. Conditional failures are the minority path,
-        // so this is a fair trade for atomicity + one fewer lock.)
+        // FAILS pays the encryption before the failure surfaces; its
+        // chunks are sent after the check. Conditional failures are the
+        // minority path, so this is a fair trade for atomicity + one
+        // fewer lock.)
         let bytes_written = req.data.len() as u64;
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.bytes_written
@@ -5101,17 +5115,8 @@ impl InMemoryGateway {
 
         let mut landed: Vec<ChunkLanded> = Vec::with_capacity(pieces_len);
         let relied_since = Stopwatch::start();
-        // ADR-047 §"Problem" / §11: EC fan and Raft intent fan are
-        // *orthogonal* — data durability vs metadata ordering — and
-        // should run in parallel on the ack path. The previous
-        // implementation awaited `chunks.write_chunk` per piece
-        // INSIDE the loop, then sequentially fired the intent fan
-        // after, costing chunk_RTT + intent_RTT per write. We now
-        // STAGE envelopes here (no I/O) and fire both fans in
-        // parallel below via `tokio::try_join!` in the async-ack
-        // branch. The wait collapses to max(chunk_RTT, intent_RTT)
-        // — local n=6: chunk_write 1,622 µs vs raft_commit 1,036 µs
-        // sequential = 2,808 µs, parallel = 1,622 µs (~1.7× lift).
+        // Envelopes are staged here and sent once the write is known to go
+        // ahead, before anything in the log refers to them (I-L5).
         //
         // Staged envelopes alongside `landed`, indexed by piece. For
         // dedup-hit chunks the slot is `None` (no write to issue).
@@ -5253,9 +5258,6 @@ impl InMemoryGateway {
             // inline-bound pieces skip the global-mutex probe that
             // can only miss for them).
             let mut in_chunk_store = false;
-            // (`chunk_write_started` removed — `chunk_write` phase is
-            // now timed at the parallel-fan call site below for
-            // async-ack, and at the sync-fan call site for POSIX.)
             // Try the inline (small-tier) path for single small pieces.
             // ADR-030 spillover: if the small tier can't take it (system
             // disk over budget / small/objects full), fall through to the
@@ -5347,20 +5349,11 @@ impl InMemoryGateway {
                 tracing::debug!(
                     ?chunk_id,
                     ciphertext_len,
-                    "gateway write: chunk path → staging for parallel fan",
+                    "gateway write: chunk path → staged",
                 );
-                // ADR-047 EC/Raft parallelization: stage the env
-                // here instead of awaiting `write_chunk` inline.
-                // The actual fan happens below in `tokio::try_join!`
-                // alongside the intent fan (async-ack branch) or
-                // before the sync emit (POSIX branch).
-                //
                 in_chunk_store = true;
                 staged_envelopes.push(Some(env));
             }
-            // observe_put_phase("chunk_write") moved out of the loop
-            // — it now covers the parallel fan time below.
-
             landed.push(ChunkLanded {
                 id: chunk_id,
                 ciphertext_len,
@@ -5660,6 +5653,22 @@ impl InMemoryGateway {
                 "gateway write: emit_chunk_and_delta start",
             );
 
+            // I-L5: the chunks first, and nothing goes to the log before they
+            // have their quorum. A shard's leader puts every intent it finds
+            // in the log, also that of a write that was refused.
+            let chunk_write_started = std::time::Instant::now();
+            for env in staged_envelopes.drain(..).flatten() {
+                self.chunks.write_chunk(env, &pool).await.map_err(|e| {
+                    tracing::warn!(error = %e, "gateway write: chunk quorum failed");
+                    map_chunk_write_error(&e)
+                })?;
+            }
+            self.observe_put_phase("chunk_write", chunk_write_started.elapsed());
+            let keep_whole = || {
+                let (data, keys) = (&req.data, &chunk_keys);
+                self.keep_whole(relied_since, &landed, data, keys, &master_key, &pool)
+            };
+
             // ADR-047 decoupled-ack: for async-ack-eligible surfaces
             // (S3, Native) this is THE write path — no capability gate.
             // Mint a perspective-seq, record the intent on a quorum, and
@@ -5682,6 +5691,7 @@ impl InMemoryGateway {
                 // order than their sequences. The log's order decides; until
                 // then a read may wait for the wrong one.
                 log.await_intent_room(shard_id).await;
+                keep_whole().await?;
                 // ADR-047 MF-1: encode the seq INTO the Create payload
                 // so the hydrator's LWW guard sees it.
                 // ADR-047 hot-path timer (gw.encode_payload) — covers
@@ -5730,177 +5740,35 @@ impl InMemoryGateway {
                     })
                 };
                 let mut intent = intent_for(shard_id, self.next_perspective_seq())?;
-                // ADR-047 §"Problem" / §11 — EC/Raft parallelization.
-                // Run the chunk-write fan and the intent fan
-                // concurrently. Both reach `min_acks`-durable
-                // independently; the ack waits on both (I-L5 / I-CS1
-                // preserved). The previous serial layout cost
-                // chunk_RTT + intent_RTT per write; this collapses
-                // to max(chunk_RTT, intent_RTT).
                 kiseki_tracing::hot_timer_guard!(_ht_pif = "gw.put_intent_and_fan_call");
-
-                let chunk_fan_started = std::time::Instant::now();
-                // Take ownership of the staged envelopes for the
-                // chunk-fan future. Once moved here, the variable is
-                // gone — which is fine because this branch
-                // unconditionally `return`s on both Ok and Err.
-                let envelopes_for_fan: Vec<envelope::Envelope> =
-                    std::mem::take(&mut staged_envelopes)
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                let pool_for_fan = pool.clone();
-                let chunks_for_fan = std::sync::Arc::clone(&self.chunks);
-                // 2026-06-02 — fix put_phase aliasing.
-                //
-                // PRE-FIX: this branch captured `chunk_fan_started`,
-                // `intent_started`, and `composition_record_started`
-                // as separate `Instant`s, then observed all three
-                // histograms after `try_join!` returned — meaning
-                // every histogram measured from its respective
-                // `Instant` to the SAME (post-join) point. The labels
-                // looked like a per-phase decomposition but the
-                // numbers were the same wall time three different
-                // ways (Pass 4 confirmed: chunk_write=12 168 µs,
-                // raft_commit=12 169 µs, composition_record=12 406 µs
-                // — within microseconds of each other, all governed
-                // by the join wall-time, not the per-fan latency).
-                //
-                // POST-FIX: each fan future captures and returns its
-                // own internal duration via the `Ok` tuple. We
-                // observe `chunk_fan_inner` and `intent_fan_inner`
-                // (the real per-fan latencies) and
-                // `parallel_fan_wall` (the join wall — `max(inner)`
-                // plus a small scheduling tax). The legacy
-                // `chunk_write` / `raft_commit` /
-                // `composition_record` labels are preserved for
-                // dashboard back-compat but now point at the same
-                // value as `parallel_fan_wall` so existing alerts
-                // don't break — and the new `*_inner` labels are the
-                // ones to trust for decomposition.
-                let chunk_fan_fut = async move {
-                    // Sequential `await` over staged envelopes. The
-                    // common case is a single 64 KiB chunk per PUT
-                    // (small-object IOPS workload), so the absence
-                    // of within-fan concurrency costs nothing here.
-                    // Multi-chunk PUTs (>1 MiB payloads) pay a
-                    // serial chunk-write cost inside this fan, but
-                    // the *cross-fan* parallelism with intent fan
-                    // is the win we're after, and that holds for
-                    // every shape. (Within-fan concurrency via
-                    // FuturesUnordered is a follow-up if multi-MB
-                    // PUTs become hot — needs the `futures` dep
-                    // wired into kiseki-gateway first.)
-                    let inner_started = std::time::Instant::now();
-                    for env in envelopes_for_fan {
-                        let chunks = std::sync::Arc::clone(&chunks_for_fan);
-                        chunks.write_chunk(env, &pool_for_fan).await.map_err(|e| {
-                            tracing::warn!(
-                                error = %e,
-                                "gateway write: chunks.write_chunk failed in parallel fan",
-                            );
-                            map_chunk_write_error(&e)
-                        })?;
-                    }
-                    Ok::<std::time::Duration, GatewayError>(inner_started.elapsed())
-                };
-
-                let intent_fan_fut = async {
-                    let inner_started = std::time::Instant::now();
-                    let deadline = inner_started + OUTCOME_WAIT;
-                    while let Err(e) = log.put_intent_and_fan(shard_id, intent).await {
-                        let moved = self.moved_to(&e, &route, deadline).await;
-                        shard_id = moved.ok_or_else(|| append_error("intent quorum", &e))?;
-                        // The other shard may have settled the old sequence.
-                        log.await_intent_room(shard_id).await;
-                        intent = intent_for(shard_id, self.next_perspective_seq())?;
-                    }
-                    Ok::<std::time::Duration, GatewayError>(inner_started.elapsed())
-                };
-
-                match tokio::try_join!(chunk_fan_fut, intent_fan_fut) {
-                    Ok((chunk_fan_inner, intent_fan_inner)) => {
-                        // Both quorums reached. Ack.
-                        let parallel_fan_wall = chunk_fan_started.elapsed();
-                        // Truthful per-fan decomposition. These are
-                        // the histograms to use when asking "which
-                        // fan paces a write."
-                        self.observe_put_phase("chunk_fan_inner", chunk_fan_inner);
-                        self.observe_put_phase("intent_fan_inner", intent_fan_inner);
-                        // Wall-time of the join — this is the number
-                        // the caller observes for "how long did the
-                        // parallel section take." Equals
-                        // ≈ max(chunk_fan_inner, intent_fan_inner) +
-                        // a small scheduling tax.
-                        self.observe_put_phase("parallel_fan_wall", parallel_fan_wall);
-                        // Back-compat labels — keep firing so any
-                        // existing dashboard / alert reading
-                        // `chunk_write` / `raft_commit` still works.
-                        // ALL THREE now report the same wall-time
-                        // (which is what they really measured
-                        // before, just under misleading names).
-                        // Treat as soft-deprecated; prefer the
-                        // `_inner` / `parallel_fan_wall` variants
-                        // above.
-                        self.observe_put_phase("chunk_write", parallel_fan_wall);
-                        self.observe_put_phase("raft_commit", parallel_fan_wall);
-                        self.observe_put_phase(
-                            "composition_record",
-                            composition_record_started.elapsed(),
-                        );
-                        tracing::debug!(
-                            comp_id = %comp_id.0,
-                            shard_id = %shard_id.0,
-                            "gateway write: decoupled fast-ack (parallel fans complete)",
-                        );
-                        self.keep_whole(
-                            relied_since,
-                            &landed,
-                            &req.data,
-                            &chunk_keys,
-                            &master_key,
-                            &pool,
-                        )
-                        .await?;
-                        held_row.accept();
-                        return Ok(WriteResponse {
-                            composition_id: comp_id,
-                            bytes_written,
-                        });
-                    }
-                    Err(e) => {
-                        // Either fan failed; the rollback path is the
-                        // same: drop the provisional composition and
-                        // surface the typed error (already mapped to
-                        // GatewayError inside the fan futures).
+                let intent_fan_started = std::time::Instant::now();
+                let deadline = intent_fan_started + OUTCOME_WAIT;
+                while let Err(e) = log.put_intent_and_fan(shard_id, intent).await {
+                    let moved = self.moved_to(&e, &route, deadline).await;
+                    shard_id = moved.ok_or_else(|| {
                         tracing::warn!(
                             comp_id = %comp_id.0,
                             shard_id = %shard_id.0,
                             error = %e,
-                            "gateway write: parallel fan failed — write rejected",
+                            "gateway write: intent quorum failed — write rejected",
                         );
-                        return Err(e);
-                    }
+                        append_error("intent quorum", &e)
+                    })?;
+                    // The other shard may have settled the old sequence.
+                    log.await_intent_room(shard_id).await;
+                    intent = intent_for(shard_id, self.next_perspective_seq())?;
                 }
+                self.observe_put_phase("raft_commit", intent_fan_started.elapsed());
+                self.observe_put_phase("composition_record", composition_record_started.elapsed());
+                keep_whole().await?;
+                held_row.accept();
+                return Ok(WriteResponse {
+                    composition_id: comp_id,
+                    bytes_written,
+                });
             }
 
-            // POSIX surface (NFS/FUSE) fallthrough — synchronous
-            // emit + ack at CLOSE / CommitStream. Per I-L5, chunks
-            // must be durable BEFORE the metadata becomes visible to
-            // the reader. Drain the staged envelopes here (kept
-            // sequential for the sync surface: parallel fan +
-            // sync-emit would still chain Raft after, so the win is
-            // smaller and the rollback semantics on partial-chunk +
-            // committed-Raft are more delicate to get right; left as
-            // a follow-up if the sync-path tail matters).
-            let chunk_write_started_sync = std::time::Instant::now();
-            for env in staged_envelopes.drain(..).flatten() {
-                self.chunks.write_chunk(env, &pool).await.map_err(|e| {
-                    tracing::warn!(error = %e, "gateway write: sync chunk_write failed");
-                    map_chunk_write_error(&e)
-                })?;
-            }
-            self.observe_put_phase("chunk_write", chunk_write_started_sync.elapsed());
+            keep_whole().await?;
 
             // #111: forward-aware emit — commits locally, or re-issues
             // the built append to the shard leader (for EVERY ingress —
@@ -5943,15 +5811,7 @@ impl InMemoryGateway {
                         seq = ?seq,
                         "gateway write: emit_chunk_and_delta committed",
                     );
-                    self.keep_whole(
-                        relied_since,
-                        &landed,
-                        &req.data,
-                        &chunk_keys,
-                        &master_key,
-                        &pool,
-                    )
-                    .await?;
+                    keep_whole().await?;
                     if let Some((NextVersion { file, sends }, sent_as)) = sent_as {
                         // Whether the file still had a name is judged by the log.
                         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
@@ -6027,9 +5887,8 @@ impl InMemoryGateway {
         }
 
         // Single-node / no-log path: when `log` is `None` (tests,
-        // single-node MemGateway without Raft), the parallel-fan
-        // try_join in the log-Some block above never ran. Chunks
-        // are still staged in `staged_envelopes`; drain them here
+        // single-node MemGateway without Raft), the log-Some block
+        // above never ran. Chunks are still staged in `staged_envelopes`; drain them here
         // before acking so the gateway's read path can find them.
         let single_node_chunk_started = std::time::Instant::now();
         let mut single_node_had_writes = false;

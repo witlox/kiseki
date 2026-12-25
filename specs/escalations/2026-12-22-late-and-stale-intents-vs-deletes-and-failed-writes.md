@@ -14,6 +14,9 @@ added. Items 2 to 6 are open and not built. The second review of #535 added item
 nothing is dropped for its age, and no old intent blocks a barrier. Items 7 and 8 are closed by R3-6: the upload keeps what
 it sent, and a completion or an abort settles that first. Items 3, 6 and 9 are open.
 
+**2026-12-25:** item 3 is closed by ADR-047 R3-11: the intent goes out once the chunks have their quorum. Shown on
+three servers: with the old order another node answered 200 for a PUT that had been refused. Items 6 and 9 are open.
+
 ## 1. A delete can be undone by an earlier write that lands after it
 
 - A `Delete` delta is written synchronously and carries no perspective seq.

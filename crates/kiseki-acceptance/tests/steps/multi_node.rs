@@ -2210,6 +2210,42 @@ async fn then_put_to_leader_fails_quorum_lost(w: &mut KisekiWorld, mb: usize) {
     );
 }
 
+/// A shard's leader takes up an intent within a tick, or at its next pull. The
+/// name is asked for, not the content: its chunk may be readable nowhere.
+#[then(regex = r"^the refused object appears on no node within (\d+) seconds$")]
+async fn then_refused_object_is_nowhere(w: &mut KisekiWorld, secs: u64) {
+    let key = w.cluster.key.clone().expect("a PUT before this");
+    let bucket = w.cluster.bucket.clone();
+    let bucket = bucket.unwrap_or_else(|| "default".to_owned());
+    let guard = cluster(w);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut answered = std::collections::HashSet::new();
+    while std::time::Instant::now() < until {
+        for n in guard.nodes() {
+            let url = format!("{}/{bucket}/{key}", n.s3_base);
+            let Ok(resp) = n.http.head(&url).send().await else {
+                continue;
+            };
+            let status = resp.status();
+            assert!(
+                status.as_u16() == 404 || status.is_server_error(),
+                "node-{} answers {status} for a PUT that lost its chunk quorum",
+                n.node_id,
+            );
+            if status.as_u16() == 404 {
+                answered.insert(n.node_id);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let nodes = guard.nodes().count();
+    assert_eq!(
+        answered.len(),
+        nodes,
+        "only {answered:?} said there is none"
+    );
+}
+
 /// The nodes that hold data of a chunk, not only a record of it.
 async fn holders(w: &KisekiWorld, chunk: &str) -> Vec<u64> {
     let guard = cluster(w);

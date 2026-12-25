@@ -119,7 +119,8 @@ I-K10).
 > written the build chunked at a fixed 64 MiB size; content-defined
 > (Rabin) chunking is specified but was not built.
 
-> **It is not therefore the dominant cost.** F2 sits in a
+> **It is not therefore the dominant cost.** *(As measured in 2026-06. Since
+> 2026-12-25 the chunks go first and the intent after them, ADR-047 R3-11.)* F2 sat in a
 > `tokio::try_join!` fan *parallel* to `chunks.write_chunk` and the
 > AppendEntries RTT, so shortening it does nothing while the other
 > branches are the same length. Measured on GCP 2026-06-01: enabling

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5768,8 +5768,6 @@ impl InMemoryGateway {
+                 });
+             }
+ 
+-            keep_whole().await?;
+-
+             // #111: forward-aware emit — commits locally, or re-issues
+             // the built append to the shard leader (for EVERY ingress —
+             // S3/NFS/FUSE/native) when this node is a follower. The
