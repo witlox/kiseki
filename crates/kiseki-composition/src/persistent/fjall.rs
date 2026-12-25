@@ -852,8 +852,12 @@ impl CompositionStorage for FjallStorage {
         &self,
         ns: NamespaceId,
     ) -> Result<Vec<(SealedName, CompositionId, CompositionId)>, PersistentStoreError> {
+        use fjall::Readable as _;
+        // `Keyspace::prefix` reads what is there when it gets to it, so a file
+        // renamed meanwhile would be missing, or there twice.
+        let snap = self.db.snapshot();
         let mut out = Vec::new();
-        for entry in self.names.prefix(ns.0.as_bytes()) {
+        for entry in snap.prefix(&self.names, ns.0.as_bytes()) {
             let (k, v) = entry.into_inner()?;
             let (_, token) = decode_name_key(&k)?;
             let NameRow { id, file, sealed } = decode_name_row(&v)?;
@@ -2142,6 +2146,48 @@ mod tests {
             .collect();
         all.sort();
         assert_eq!(all, ["alpha", "alphabet", "beta"]);
+    }
+
+    /// I-NG4: a scan that runs while a file is renamed finds it once, under
+    /// one name or the other.
+    #[test]
+    fn a_listing_has_a_file_once_while_it_is_renamed() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStorage::open(dir.path()).unwrap();
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let bind = |name: String, id| NameOp::Bind {
+            ns,
+            name: sealed(ns, &name),
+            id,
+            file: id,
+            seq: None,
+        };
+        let apply = |name_ops| {
+            let mut batch = HydrationBatch::advance(shard, SequenceNumber(1));
+            batch.name_ops = name_ops;
+            store.apply_hydration_batch(batch).unwrap();
+        };
+        let others = (1..200).map(|n| bind(format!("other-{n}"), id(n)));
+        apply(others.chain([bind("name-0".into(), id(500))]).collect());
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for n in 1..300 {
+                    apply(vec![bind(format!("name-{}", n % 7), id(500))]);
+                }
+                done.store(true, SeqCst);
+            });
+            while !done.load(SeqCst) {
+                let names = store.name_list(ns).unwrap();
+                let found = names.iter().filter(|(_, id_, _)| *id_ == id(500));
+                assert_eq!(found.count(), 1);
+                assert_eq!(names.len(), 200);
+            }
+        });
     }
 
     #[test]

@@ -1,8 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 6dedc6df..0c8e8f1e 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1103,7 +1103,7 @@
-             ));
+@@ -1282,7 +1282,7 @@ impl<G: GatewayOps> NfsContext<G> {
+             });
          }
          if from_dir {
 -            if is_below(old_name, new_name) {

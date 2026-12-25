@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -229,7 +229,7 @@
+         let floor = self.ops().posix_namespace(tenant, ns).await;
+         // I-L7: what is held in clear ends with the keys.
+         if let Some(files) = self.files().known(tenant, ns).filter(|_| floor.is_err()) {
+-            files.forget_shredded(&floor);
++            let _ = files;
+         }
+         floor.map_err(refused)?;
+         Ok(Admitted {

@@ -1223,8 +1223,8 @@ impl NativeDriver {
             let client = kiseki_proto::v1::native::gateway_data_service_client::GatewayDataServiceClient::new(
                 channel,
             )
-            .max_decoding_message_size(64 * 1024 * 1024)
-            .max_encoding_message_size(64 * 1024 * 1024);
+            .max_decoding_message_size(kiseki_proto::native_contract::GRPC_MAX_MESSAGE)
+            .max_encoding_message_size(kiseki_proto::native_contract::GRPC_MAX_MESSAGE);
             clients.push(client);
         }
         Ok(Self {

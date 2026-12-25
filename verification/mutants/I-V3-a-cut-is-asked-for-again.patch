@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -510,7 +510,7 @@
+ /// that off.
+ async fn attr_resized(files: &Files, fh: &FileHandle, size: u64) -> Result<np::Attr, Status> {
+     let refused = match attr_after(files, fh).await {
+-        Err(e) if e.code() == tonic::Code::Unavailable => e,
++        Err(e) if e.code() == tonic::Code::DataLoss => e,
+         now => return now,
+     };
+     tracing::info!(why = %refused.message(), "native: a file was resized; its attributes are not confirmed");

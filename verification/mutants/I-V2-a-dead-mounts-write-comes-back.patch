@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -750,7 +750,7 @@
+                         // Its writer may be gone, and has written before the
+                         // other one stored the file. One that is not gone
+                         // sends it again.
+-                        For::Others => return Err(GatewayError::FileChanged),
++                        For::Others => self.change_again(file).await?,
+                         For::Edit(edit) => {
+                             self.only(file, edit).await?;
+                             continue;

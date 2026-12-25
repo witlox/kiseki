@@ -1,6 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 6dedc6df..cd3bc34f 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -716,7 +716,7 @@
+@@ -743,7 +743,7 @@ impl<G: GatewayOps> NfsContext<G> {
              match self.send(file, &sent, again).await {
                  Ok(stored) => last = Some(stored),
                  Err(GatewayError::FileChanged)
@@ -8,4 +10,4 @@
 +                    if refused < MAX_REFUSED || began.elapsed() < MAX_CONTESTED =>
                  {
                      refused += 1;
-                     self.change_again(file).await?;
+                     match who {

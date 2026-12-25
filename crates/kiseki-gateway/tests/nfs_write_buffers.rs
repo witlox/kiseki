@@ -1437,6 +1437,9 @@ mod directories {
             assert_eq!(mine.write(&fh, 6, b"gone").await.0, OK);
             assert_eq!(mine.write(&fh, 1, b"C").await.0, OK);
             theirs.store(&fh, 2, b"D").await;
+            // Without this, the server drops it: its client may be gone.
+            assert_eq!(mine.commit(&fh).await.0, OK);
+            theirs.store(&fh, 7, b"E").await;
             assert_eq!(mine.set_size(&fh, 5).await, OK);
             assert_eq!(content(&there, &fh).await, b"ACD34");
         }

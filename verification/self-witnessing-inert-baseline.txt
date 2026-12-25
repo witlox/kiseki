@@ -166,17 +166,11 @@ native_gateway.rs::then_client_b_succeeds_after_release
 native_gateway.rs::then_client_cache_refreshed_topology_mismatch
 native_gateway.rs::then_clients_reestablish_tcp_framed
 native_gateway.rs::then_commits_one_hop
-native_gateway.rs::then_concurrent_reader_no_see
 native_gateway.rs::then_each_entry_carries_fields
 native_gateway.rs::then_every_node_carries_shards
-native_gateway.rs::then_exdev
 native_gateway.rs::then_local_writes_no_coord
-native_gateway.rs::then_no_atomic_cross_shard
-native_gateway.rs::then_no_reader_observes_both
-native_gateway.rs::then_no_reader_observes_neither
 native_gateway.rs::then_probe_duration_recorded
 native_gateway.rs::then_ranges_cover_full_space
-native_gateway.rs::then_rename_single_delta
 native_gateway.rs::then_request_id_carries_across_bindings
 native_gateway.rs::then_server_fresh_write
 native_gateway.rs::then_server_reclaims_partial

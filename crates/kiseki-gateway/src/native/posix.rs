@@ -1,0 +1,528 @@
+//! The POSIX verbs of the native service (ADR-042 §1.1, amended 2026-12-25).
+//!
+//! Each is one operation of the file layer that the NFS server has,
+//! [`NfsContext`]: names, directories, what was written and is not stored yet,
+//! and sending again are the same code for both. A request first shows that its
+//! tenant owns the namespace (I-T1) and meets the POSIX read floor (I-V3).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_composition::node::NodeKind;
+use kiseki_proto::native_contract::posix_errno::PosixErrno;
+use kiseki_proto::native_contract::RequestPrincipal;
+use kiseki_proto::v1::native as np;
+use tonic::Status;
+
+use super::server::{
+    ns_from_proto, org_from_proto, validate_idempotency_key, workflow_ref_bytes, ServerImpl,
+};
+use crate::error::GatewayError;
+use crate::nfs::NfsGateway;
+use crate::nfs_ops::{handle_of, CreateHow, FileHandle, HandleKind, NfsAttrs, NfsContext, Place};
+use crate::ops::GatewayOps;
+
+/// The file layer of one namespace.
+pub type Files = NfsContext<Arc<dyn GatewayOps>>;
+
+/// How many names one answer to `ReadDir` has.
+const NAMES_AT_ONCE: usize = 8192;
+
+/// The most that one `Read` returns (ADR-042 §1.5).
+const MAX_READ: u64 = 64 * 1024 * 1024;
+
+/// One file layer per namespace, for all who use it on this node: two of them
+/// would each hold unsent writes to the same file.
+#[derive(Default)]
+pub struct FilesOf {
+    known: parking_lot::Mutex<HashMap<(OrgId, NamespaceId), Arc<Files>>>,
+}
+
+impl FilesOf {
+    /// Use `files` for its namespace. The NFS server brings its own.
+    pub fn insert(&self, files: Arc<Files>) {
+        let of = (files.tenant_id, files.namespace_id);
+        self.known.lock().insert(of, files);
+    }
+
+    /// The one of a namespace that the tenant owns, which the caller has
+    /// checked: what is here stays.
+    fn of(&self, ops: &Arc<dyn GatewayOps>, tenant: OrgId, ns: NamespaceId) -> Arc<Files> {
+        let mut known = self.known.lock();
+        let files = known.entry((tenant, ns)).or_insert_with(|| {
+            let files = NfsContext::new(NfsGateway::new(Arc::clone(ops)), tenant, ns);
+            let files = Arc::new(files);
+            crate::nfs_server::watch_keys(&files);
+            files
+        });
+        Arc::clone(files)
+    }
+
+    fn known(&self, tenant: OrgId, ns: NamespaceId) -> Option<Arc<Files>> {
+        self.known.lock().get(&(tenant, ns)).cloned()
+    }
+}
+
+/// A request that was let in.
+struct Admitted<'a> {
+    files: Arc<Files>,
+    control: &'a np::ControlFields,
+    tenant: OrgId,
+    /// A write without `workflow_ref`, to be counted when it is done.
+    unattributed: bool,
+}
+
+impl Admitted<'_> {
+    /// The same for a request that is sent again.
+    #[allow(clippy::unnecessary_wraps)] // As it is used.
+    fn request(&self) -> Option<[u8; 8]> {
+        let key = uuid::Uuid::new_v5(&self.tenant.0, &self.control.idempotency_key);
+        let mut by = [0; 8];
+        by.copy_from_slice(&key.as_bytes()[..8]);
+        Some(by)
+    }
+}
+
+type Refused = (tonic::Code, PosixErrno);
+
+fn status((code, errno): Refused) -> Status {
+    Status::new(code, errno.as_str())
+}
+
+fn invalid() -> Status {
+    status((tonic::Code::InvalidArgument, PosixErrno::Invalid))
+}
+
+/// The answer to an operation on something that has a handle.
+#[allow(clippy::needless_pass_by_value)] // For `map_err`.
+fn refused(e: GatewayError) -> Status {
+    use tonic::Code;
+    use GatewayError as E;
+    use PosixErrno as P;
+    let refused = match &e {
+        // `NfsContext` says so of a handle that leads to nothing.
+        E::NotFound(_) | E::ProtocolError(_) => (Code::NotFound, P::Stale),
+        E::NamespaceNotFound(_) => (Code::NotFound, P::NoEntry),
+        E::AlreadyExists(_) => (Code::AlreadyExists, P::Exists),
+        E::NotADirectory => (Code::FailedPrecondition, P::NotDirectory),
+        E::IsADirectory => (Code::FailedPrecondition, P::IsDirectory),
+        E::DirectoryNotEmpty => (Code::FailedPrecondition, P::NotEmpty),
+        E::CrossShardRename => (Code::FailedPrecondition, P::CrossDevice),
+        E::NameTooLong => (Code::InvalidArgument, P::NameTooLong),
+        E::FileTooLarge => (Code::OutOfRange, P::FileTooLarge),
+        E::InsufficientStorage(_) => (Code::ResourceExhausted, P::NoSpace),
+        E::ReadOnlyNamespace => (Code::FailedPrecondition, P::ReadOnly),
+        E::InvalidArgument(_) => (Code::InvalidArgument, P::Invalid),
+        E::OperationNotSupported(_) => (Code::Unimplemented, P::NotSupported),
+        E::TenantShredded(_) => (Code::FailedPrecondition, P::KeyDestroyed),
+        E::ServiceUnavailable(_) | E::FileChanged | E::StaleView { .. } => {
+            (Code::Unavailable, P::Again)
+        }
+        E::LeaderUnavailable { .. } | E::ForwardToLeader { .. } => (Code::Unavailable, P::Again),
+        E::AuthenticationFailed(_) => (Code::Unauthenticated, P::Io),
+        E::PreconditionFailed(_) | E::Upstream(_) => (Code::Internal, P::Io),
+    };
+    if refused.1 == P::Io {
+        tracing::warn!(error = %e, "native: a POSIX verb failed");
+    }
+    status(refused)
+}
+
+fn no_entry() -> Status {
+    status((tonic::Code::NotFound, PosixErrno::NoEntry))
+}
+
+/// The same for an operation on a name: "nothing" is said of the name.
+fn refused_name(e: GatewayError) -> Status {
+    match e {
+        GatewayError::NotFound(_) => no_entry(),
+        e => refused(e),
+    }
+}
+
+/// The handle of a node. Its tenant and namespace are the request's.
+#[allow(clippy::result_large_err)]
+fn handle(files: &Files, node: Option<&np::Node>) -> Result<FileHandle, Status> {
+    let node = node.ok_or_else(invalid)?;
+    if node.kind() == np::NodeKind::Root {
+        return Ok(files.handles.root_handle());
+    }
+    let id = uuid::Uuid::from_slice(&node.id).map_err(|_| invalid())?;
+    let id = CompositionId(id);
+    let fh = match node.kind() {
+        np::NodeKind::File => handle_of(&NodeKind::<()>::File, id),
+        np::NodeKind::Directory => handle_of(&NodeKind::<()>::Directory, id),
+        np::NodeKind::Symlink => handle_of(&NodeKind::Symlink(()), id),
+        np::NodeKind::Root | np::NodeKind::Unspecified => return Err(invalid()),
+    };
+    files.handles.kind(&fh).map(|_| fh).ok_or_else(invalid)
+}
+
+/// The handle of a node that has content.
+#[allow(clippy::result_large_err)]
+fn file(files: &Files, node: Option<&np::Node>) -> Result<FileHandle, Status> {
+    let fh = handle(files, node)?;
+    if files.handles.is_directory(&fh) {
+        return Err(refused(GatewayError::IsADirectory));
+    }
+    if files.handles.is_symlink(&fh) {
+        return Err(invalid());
+    }
+    Ok(fh)
+}
+
+fn node(files: &Files, fh: &FileHandle) -> Option<np::Node> {
+    let (kind, id) = match files.handles.kind(fh)? {
+        HandleKind::Root | HandleKind::PseudoRoot => (np::NodeKind::Root, None),
+        HandleKind::File(id) => (np::NodeKind::File, Some(id)),
+        HandleKind::Directory(id) => (np::NodeKind::Directory, Some(id)),
+        HandleKind::Symlink(id) => (np::NodeKind::Symlink, Some(id)),
+        HandleKind::Object(_) => return None,
+    };
+    Some(np::Node {
+        kind: kind.into(),
+        id: id.map_or_else(Vec::new, |id| id.0.as_bytes().to_vec()),
+    })
+}
+
+fn attr(files: &Files, fh: &FileHandle, attrs: &NfsAttrs) -> np::Attr {
+    np::Attr {
+        node: node(files, fh),
+        size: attrs.size,
+        mode: attrs.mode,
+        uid: attrs.uid,
+        gid: attrs.gid,
+        mtime_nanos_since_epoch: u64::try_from(attrs.modified.as_nanos()).unwrap_or(u64::MAX),
+        version: attrs.change,
+    }
+}
+
+/// A name in the directory `parent`. If that is gone, it is the client's own
+/// node that is stale.
+async fn place(files: &Files, parent: Option<&np::Node>, name: &str) -> Result<Place, Status> {
+    let dir = handle(files, parent)?;
+    files.path_in(&dir, name).await.map_err(refused)
+}
+
+impl ServerImpl {
+    /// Let a request in: its certificate, its tenant's namespace, the floor.
+    async fn admit<'a>(
+        &self,
+        principal: &dyn RequestPrincipal,
+        control: Option<&'a np::ControlFields>,
+        namespace: Option<&kiseki_proto::v1::NamespaceId>,
+        change: bool,
+    ) -> Result<Admitted<'a>, Status> {
+        let control = control.ok_or_else(invalid)?;
+        validate_idempotency_key(&control.idempotency_key)?;
+        let tenant = org_from_proto(control.tenant_id.as_ref())?;
+        self.enforce_tenant(principal, &tenant).await?;
+        let ns = ns_from_proto(namespace)?;
+        let mut unattributed = false;
+        if change {
+            let present = workflow_ref_bytes(&control.workflow_ref)?.is_some();
+            unattributed = self
+                .apply_workflow_ref_policy(principal, tenant, present)
+                .await?;
+        }
+        let floor = self.ops().posix_namespace(tenant, ns).await;
+        // I-L7: what is held in clear ends with the keys.
+        if let Some(files) = self.files().known(tenant, ns).filter(|_| floor.is_err()) {
+            files.forget_shredded(&floor);
+        }
+        floor.map_err(refused)?;
+        Ok(Admitted {
+            files: self.files().of(self.ops(), tenant, ns),
+            control,
+            tenant,
+            unattributed,
+        })
+    }
+
+    /// A change was made.
+    fn done(&self, by: &Admitted<'_>) {
+        self.count_unattributed(by.unattributed, by.control, by.tenant);
+    }
+
+    /// What a name in a directory leads to.
+    pub async fn path_lookup(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::PathLookupRequest,
+    ) -> Result<np::PathLookupResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+        let found = by.files.at(&at).await.map_err(refused_name)?;
+        let (fh, _) = found.ok_or_else(no_entry)?;
+        let now = by.files.getattr_written(&fh).await;
+        let now = now.map_err(refused_name)?;
+        let attr = Some(attr(&by.files, &fh, &now));
+        Ok(np::PathLookupResponse { attr })
+    }
+
+    /// The attributes of a node, with all that was written to it here.
+    pub async fn getattr(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::GetattrRequest,
+    ) -> Result<np::GetattrResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let fh = handle(&by.files, req.node.as_ref())?;
+        let attr = Some(attr_now(&by.files, &fh).await?);
+        Ok(np::GetattrResponse { attr })
+    }
+
+    /// Set the size of a file, stored before the answer.
+    pub async fn setattr(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::SetattrRequest,
+    ) -> Result<np::SetattrResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let attr = if let Some(size) = req.update.and_then(|u| u.size) {
+            let fh = file(&by.files, req.node.as_ref())?;
+            by.files.set_size(&fh, size).await.map_err(refused)?;
+            self.done(&by);
+            attr_resized(&by.files, &fh, size).await?
+        } else {
+            let fh = handle(&by.files, req.node.as_ref())?;
+            attr_now(&by.files, &fh).await?
+        };
+        Ok(np::SetattrResponse { attr: Some(attr) })
+    }
+
+    /// The names in a directory after `after`, as many as fit.
+    pub async fn read_dir(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::ReadDirRequest,
+    ) -> Result<np::ReadDirResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let dir = handle(&by.files, req.node.as_ref())?;
+        let names = by.files.entries(&dir).await.map_err(refused)?;
+        let from = names.partition_point(|(name, _)| *name <= req.after);
+        // An empty `after` is before every name: none is empty.
+        let rest = names.len() - from;
+        let entries = names.into_iter().skip(from).take(NAMES_AT_ONCE);
+        let entries = entries.map(|(name, fh)| np::ReadDirEntry {
+            name,
+            node: node(&by.files, &fh),
+        });
+        Ok(np::ReadDirResponse {
+            entries: entries.collect(),
+            more: rest > NAMES_AT_ONCE,
+        })
+    }
+
+    /// Open a file by its name, or make it.
+    pub async fn create(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::CreateRequest,
+    ) -> Result<np::CreateResponse, Status> {
+        let how = match req.mode() {
+            np::CreateMode::Open => CreateHow::Unchecked { size: None },
+            np::CreateMode::Truncate => CreateHow::Unchecked { size: Some(0) },
+            np::CreateMode::Exclusive => {
+                let verifier = <[u8; 8]>::try_from(req.verifier.as_slice());
+                CreateHow::Exclusive(verifier.map_err(|_| invalid())?)
+            }
+            np::CreateMode::Unspecified => return Err(invalid()),
+        };
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+        let made = by.files.open_or_create(at, how).await;
+        let fh = made.map_err(refused_name)?;
+        self.done(&by);
+        let attr = if let CreateHow::Unchecked { size: Some(size) } = how {
+            attr_resized(&by.files, &fh, size).await?
+        } else {
+            attr_after(&by.files, &fh).await?
+        };
+        Ok(np::CreateResponse { attr: Some(attr) })
+    }
+
+    /// Make a directory.
+    pub async fn mkdir(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::MkdirRequest,
+    ) -> Result<np::MkdirResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+        let made = by.files.make(at, NodeKind::Directory, by.request());
+        let (fh, attrs) = made.await.map_err(refused_name)?;
+        self.done(&by);
+        let attr = Some(attr(&by.files, &fh, &attrs));
+        Ok(np::MkdirResponse { attr })
+    }
+
+    /// Make a symlink.
+    pub async fn symlink(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::SymlinkRequest,
+    ) -> Result<np::SymlinkResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+        if req.target.is_empty() {
+            return Err(no_entry());
+        }
+        let made = by
+            .files
+            .make(at, NodeKind::Symlink(req.target), by.request());
+        let (fh, attrs) = made.await.map_err(refused_name)?;
+        self.done(&by);
+        let attr = Some(attr(&by.files, &fh, &attrs));
+        Ok(np::SymlinkResponse { attr })
+    }
+
+    /// Where a symlink leads.
+    pub async fn readlink(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::ReadlinkRequest,
+    ) -> Result<np::ReadlinkResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let fh = handle(&by.files, req.node.as_ref())?;
+        let target = by.files.readlink(&fh).await.map_err(refused)?;
+        Ok(np::ReadlinkResponse { target })
+    }
+
+    /// Remove the name of a file or a symlink.
+    pub async fn unlink(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::UnlinkRequest,
+    ) -> Result<np::UnlinkResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+        by.files.unlink(at).await.map_err(refused_name)?;
+        self.done(&by);
+        Ok(np::UnlinkResponse {})
+    }
+
+    /// Remove a directory with nothing in it.
+    pub async fn rmdir(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::RmdirRequest,
+    ) -> Result<np::RmdirResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
+        by.files.rmdir(at).await.map_err(refused_name)?;
+        self.done(&by);
+        Ok(np::RmdirResponse {})
+    }
+
+    /// Give a file, a symlink or an empty directory another name.
+    pub async fn rename_within_shard(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::RenameRequest,
+    ) -> Result<np::RenameResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let from = place(&by.files, req.src_parent.as_ref(), &req.src_name).await?;
+        let to = place(&by.files, req.dst_parent.as_ref(), &req.dst_name).await?;
+        let renamed = by.files.rename_file(from, to).await;
+        renamed.map_err(refused_name)?;
+        self.done(&by);
+        Ok(np::RenameResponse {})
+    }
+
+    /// Read from a file. What was written to it here is stored first (I-V2).
+    pub async fn read(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::ReadRequest,
+    ) -> Result<np::ReadResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let fh = file(&by.files, req.node.as_ref())?;
+        let count = u32::try_from(req.length.min(MAX_READ)).unwrap_or(u32::MAX);
+        let read = by.files.read_floor_met(&fh, req.offset, count).await;
+        let read = read.map_err(refused)?;
+        Ok(np::ReadResponse {
+            data: read.data,
+            eof: read.eof,
+        })
+    }
+
+    /// Write bytes into a file.
+    pub async fn write(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::WriteRequest,
+    ) -> Result<np::WriteResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, true).await?;
+        let fh = file(&by.files, req.node.as_ref())?;
+        // Before the write: if it is lost after this, the client sees another.
+        let verifier = by.files.write_verifier().to_vec();
+        let stable = if req.stable { 2 } else { 0 };
+        let written = by.files.write_at(&fh, req.offset, &req.data, stable).await;
+        written.map_err(refused)?;
+        self.done(&by);
+        Ok(np::WriteResponse { verifier })
+    }
+
+    /// Store what was written to a file, on disk.
+    pub async fn fsync(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::FsyncRequest,
+    ) -> Result<np::FsyncResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let fh = file(&by.files, req.node.as_ref())?;
+        by.files.commit_writes(&fh).await.map_err(refused)?;
+        let verifier = by.files.write_verifier().to_vec();
+        Ok(np::FsyncResponse { verifier })
+    }
+}
+
+/// The attributes of `fh` for a request that has met the floor.
+async fn attr_now(files: &Files, fh: &FileHandle) -> Result<np::Attr, Status> {
+    let attrs = files.getattr_written(fh).await.map_err(refused)?;
+    Ok(attr(files, fh, &attrs))
+}
+
+/// The same after a change.
+async fn attr_after(files: &Files, fh: &FileHandle) -> Result<np::Attr, Status> {
+    files.posix_read_floor().await.map_err(refused)?;
+    attr_now(files, fh).await
+}
+
+/// The same after the size was set. "Ask again" is no answer to that: another
+/// client may have written to the file by then, and the repetition would cut
+/// that off.
+async fn attr_resized(files: &Files, fh: &FileHandle, size: u64) -> Result<np::Attr, Status> {
+    let refused = match attr_after(files, fh).await {
+        Err(e) if e.code() == tonic::Code::Unavailable => e,
+        now => return now,
+    };
+    tracing::info!(why = %refused.message(), "native: a file was resized; its attributes are not confirmed");
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    Ok(np::Attr {
+        node: node(files, fh),
+        size,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        mtime_nanos_since_epoch: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
+        // Of no version: the next answer has another one.
+        version: uuid::Uuid::new_v4().as_u64_pair().0,
+    })
+}

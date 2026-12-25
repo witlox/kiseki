@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index 6dedc6df..bbfe290a 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1761,7 +1761,7 @@
-         name: impl Into<Place> + Send,
-         target: &str,
+@@ -1404,7 +1404,7 @@ impl<G: GatewayOps> NfsContext<G> {
+         by: Option<[u8; 8]>,
      ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
--        if target.len() > MAX_SYMLINK_BYTES {
-+        if target.len() > usize::MAX - 1 { // MUTANT
-             return Err(GatewayError::NameTooLong);
-         }
-         let kind = NodeKind::Symlink(target.to_owned());
+         if let NodeKind::Symlink(target) = &kind {
+-            if target.len() > MAX_SYMLINK_BYTES {
++            if target.len() > MAX_SYMLINK_BYTES * 1000 {
+                 return Err(GatewayError::NameTooLong);
+             }
+             if target.is_empty() || target.contains('\0') {

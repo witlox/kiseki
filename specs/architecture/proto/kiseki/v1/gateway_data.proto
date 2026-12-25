@@ -39,21 +39,21 @@ service GatewayDataService {
   rpc CompleteMultipart(CompleteMultipartRequest) returns (CompleteMultipartResponse);
   rpc AbortMultipart(AbortMultipartRequest) returns (AbortMultipartResponse);
 
-  // ===== POSIX verbs (handle-token-based, partial-visible-on-fsync) =====
+  // ===== POSIX verbs (partial-visible-on-fsync) =====
   rpc PathLookup(PathLookupRequest) returns (PathLookupResponse);
-  rpc Open(OpenRequest) returns (OpenResponse);
-  rpc Read(ReadRequest) returns (ReadResponse);
-  rpc ReadStream(ReadRequest) returns (stream ReadChunk);
-  rpc Write(WriteRequest) returns (WriteResponse);
-  rpc WriteStream(stream WriteChunk) returns (WriteResponse);
-  rpc Fsync(FsyncRequest) returns (FsyncResponse);
-  rpc Close(CloseRequest) returns (CloseResponse);
-  rpc Setattr(SetattrRequest) returns (SetattrResponse);
   rpc Getattr(GetattrRequest) returns (GetattrResponse);
-  rpc ReadDir(ReadDirRequest) returns (stream ReadDirEntry);
+  rpc Setattr(SetattrRequest) returns (SetattrResponse);
+  rpc ReadDir(ReadDirRequest) returns (ReadDirResponse);
+  rpc Create(CreateRequest) returns (CreateResponse);
   rpc Mkdir(MkdirRequest) returns (MkdirResponse);
+  rpc Symlink(SymlinkRequest) returns (SymlinkResponse);
+  rpc Readlink(ReadlinkRequest) returns (ReadlinkResponse);
   rpc Unlink(UnlinkRequest) returns (UnlinkResponse);
+  rpc Rmdir(RmdirRequest) returns (RmdirResponse);
   rpc RenameWithinShard(RenameRequest) returns (RenameResponse);
+  rpc Read(ReadRequest) returns (ReadResponse);
+  rpc Write(WriteRequest) returns (WriteResponse);
+  rpc Fsync(FsyncRequest) returns (FsyncResponse);
 
   // ===== Lease-based RMW (I-NG10, I-NG12, I-NG14) =====
   rpc AcquireLease(AcquireLeaseRequest) returns (AcquireLeaseResponse);
@@ -570,214 +570,222 @@ message AbortMultipartRequest {
 message AbortMultipartResponse {}
 
 // =====================================================================
-// POSIX verbs (skeleton — handle-token-based, §9)
+// POSIX verbs (ADR-042 §1.1 as amended 2026-12-25)
+//
+// Each is one operation of the server's file layer, which NFS uses too.
+// An error's reason starts with the name of an errno (§1.4).
 // =====================================================================
+
+// What a name leads to. It stays the same when the file is written to or
+// renamed, and it means the same on every node.
+message Node {
+  NodeKind kind = 1;
+  // 16 bytes; empty for the root of the namespace.
+  bytes id = 2;
+}
+
+enum NodeKind {
+  NODE_KIND_UNSPECIFIED = 0;
+  NODE_KIND_ROOT = 1;
+  NODE_KIND_FILE = 2;
+  NODE_KIND_DIRECTORY = 3;
+  NODE_KIND_SYMLINK = 4;
+}
+
+message Attr {
+  Node node = 1;
+  uint64 size = 2;
+  uint32 mode = 3;
+  uint32 uid = 4;
+  uint32 gid = 5;
+  uint64 mtime_nanos_since_epoch = 6;
+  // Another number for each version of a file's content. What a client has
+  // cached of a file is good while this is the same.
+  uint64 version = 7;
+}
 
 message PathLookupRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 parent_inode = 3;
+  Node parent = 3;
   string name = 4;
 }
 
 message PathLookupResponse {
-  uint64 inode = 1;
-  Attr attr = 2;
-}
-
-enum OpenMode {
-  OPEN_MODE_UNSPECIFIED = 0;
-  READ = 1;
-  WRITE = 2;
-  READ_WRITE = 3;
-}
-
-message OpenRequest {
-  ControlFields control = 1;
-  kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 inode = 3;
-  OpenMode mode = 4;
-}
-
-message OpenResponse {
-  // Opaque, server-signed token encoding (schema_version, namespace_id,
-  // inode, open_mode, crypto_boundary_at_open, cert_san_canonical,
-  // master_key_epoch, issued_at, issuance_nonce). HMAC-SHA256 under
-  // the gateway's `handle_token_signing_key`, derived once at startup
-  // from the system master key (§9.1 of ADR-042).
-  //
-  // The token is BOUND to the cert SAN that minted it (F-H1 fix):
-  // a token presented over a connection with a different SAN is
-  // rejected even if the new SAN is from a valid cert.
-  bytes handle_token = 1;
-}
-
-message ReadRequest {
-  ControlFields control = 1;
-  bytes handle_token = 2;
-  uint64 offset = 3;
-  uint64 length = 4;
-}
-
-message ReadResponse {
-  bytes data = 1;
-  bool eof = 2;
-  // For TrustedCompute: sealed chunks instead of plaintext.
-  repeated SealedChunk sealed_chunks = 3;
-}
-
-message ReadChunk {
-  oneof kind {
-    ReadHeader header = 1;
-    bytes data = 2;
-    SealedChunk sealed = 3;
-    ReadEof eof = 4;
-  }
-}
-
-message ReadHeader {
-  uint64 size = 1;
-  bool client_decrypt = 2;
-}
-
-message ReadEof {}
-
-message WriteRequest {
-  ControlFields control = 1;
-  bytes handle_token = 2;
-  uint64 offset = 3;
-  bytes data = 4;
-  // Required when handle was obtained under a lease (I-NG12).
-  uint64 fencing_token = 5;
-}
-
-message WriteResponse {
-  uint64 bytes_written = 1;
-}
-
-message WriteChunk {
-  oneof kind {
-    WriteHeader header = 1;
-    bytes data = 2;
-    WriteCommit commit = 3;
-  }
-}
-
-message WriteHeader {
-  ControlFields control = 1;
-  bytes handle_token = 2;
-  uint64 offset = 3;
-  uint64 fencing_token = 4;
-}
-
-message WriteCommit {}
-
-message FsyncRequest {
-  ControlFields control = 1;
-  bytes handle_token = 2;
-}
-
-message FsyncResponse {
-  // The lsn at which all preceding writes are durable. Clients
-  // tracking last-fsync per shard for read-your-writes (A-NG16)
-  // record this and route reads on that shard to the leader until
-  // a follower-served response confirms apply at >= this lsn.
-  uint64 fsynced_lsn = 1;
-  kiseki.v1.ShardId shard_id = 2;
-}
-
-message CloseRequest {
-  ControlFields control = 1;
-  bytes handle_token = 2;
-}
-
-message CloseResponse {}
-
-message SetattrRequest {
-  ControlFields control = 1;
-  kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 inode = 3;
-  AttrUpdate update = 4;
-}
-
-message SetattrResponse {
   Attr attr = 1;
-}
-
-message AttrUpdate {
-  // sparse field set; only present fields are mutated
-  optional uint64 size = 1;
-  optional uint32 mode = 2;
-  optional uint32 uid = 3;
-  optional uint32 gid = 4;
-  optional uint64 mtime_millis_since_epoch = 5;
 }
 
 message GetattrRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 inode = 3;
+  Node node = 3;
 }
 
 message GetattrResponse {
   Attr attr = 1;
 }
 
-message Attr {
-  uint64 inode = 1;
-  uint64 size = 2;
-  uint32 mode = 3;
-  uint32 uid = 4;
-  uint32 gid = 5;
-  uint64 mtime_millis_since_epoch = 6;
-  uint64 ctime_millis_since_epoch = 7;
-  uint64 atime_millis_since_epoch = 8;
+message SetattrRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+  AttrUpdate update = 4;
+}
+
+message AttrUpdate {
+  // Sparse. Only a size is stored; mode, owner and times are not.
+  optional uint64 size = 1;
+}
+
+message SetattrResponse {
+  Attr attr = 1;
 }
 
 message ReadDirRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 inode = 3;
+  Node node = 3;
+  // The last name of the part before; empty for the first part.
+  string after = 4;
+}
+
+message ReadDirResponse {
+  // By name, in the order of their bytes.
+  repeated ReadDirEntry entries = 1;
+  bool more = 2;
 }
 
 message ReadDirEntry {
   string name = 1;
-  uint64 inode = 2;
-  Attr attr = 3;
+  Node node = 2;
+}
+
+message CreateRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node parent = 3;
+  string name = 4;
+  CreateMode mode = 5;
+  // 8 bytes, for CREATE_MODE_EXCLUSIVE: the same create sent again finds
+  // the file that it made.
+  bytes verifier = 6;
+}
+
+enum CreateMode {
+  CREATE_MODE_UNSPECIFIED = 0;
+  // Open the file if there is one.
+  CREATE_MODE_OPEN = 1;
+  // The same, and cut it to nothing.
+  CREATE_MODE_TRUNCATE = 2;
+  // Refuse if there is one.
+  CREATE_MODE_EXCLUSIVE = 3;
+}
+
+message CreateResponse {
+  Attr attr = 1;
 }
 
 message MkdirRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 parent_inode = 3;
+  Node parent = 3;
   string name = 4;
-  uint32 mode = 5;
 }
 
 message MkdirResponse {
-  uint64 inode = 1;
-  Attr attr = 2;
+  Attr attr = 1;
 }
 
+message SymlinkRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node parent = 3;
+  string name = 4;
+  string target = 5;
+}
+
+message SymlinkResponse {
+  Attr attr = 1;
+}
+
+message ReadlinkRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+}
+
+message ReadlinkResponse {
+  string target = 1;
+}
+
+// Unlink takes a file or a symlink, Rmdir a directory with nothing in it.
 message UnlinkRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 parent_inode = 3;
+  Node parent = 3;
   string name = 4;
 }
 
 message UnlinkResponse {}
 
+message RmdirRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node parent = 3;
+  string name = 4;
+}
+
+message RmdirResponse {}
+
 message RenameRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 src_parent_inode = 3;
+  Node src_parent = 3;
   string src_name = 4;
-  uint64 dst_parent_inode = 5;
+  Node dst_parent = 5;
   string dst_name = 6;
 }
 
-message RenameResponse {
-  // Empty on success; cross-shard returns EXDEV via tonic::Status
-  // (FailedPrecondition with reason "EXDEV") — see I-NG4.
+// Across shards the answer is EXDEV (I-NG4, I-L8).
+message RenameResponse {}
+
+message ReadRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+  uint64 offset = 4;
+  uint64 length = 5;
+}
+
+message ReadResponse {
+  bytes data = 1;
+  bool eof = 2;
+}
+
+message WriteRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+  uint64 offset = 4;
+  bytes data = 5;
+  // Stored before the answer. Otherwise the server holds it in memory until
+  // a Fsync, and may lose it.
+  bool stable = 6;
+}
+
+message WriteResponse {
+  // 8 bytes. If a later Fsync answers with others, the server has lost what
+  // was written before it, and the client writes it again.
+  bytes verifier = 1;
+}
+
+// All that was written to the file is on disk.
+message FsyncRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+}
+
+message FsyncResponse {
+  bytes verifier = 1;
 }

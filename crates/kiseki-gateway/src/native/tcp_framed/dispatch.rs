@@ -236,14 +236,69 @@ pub async fn dispatch_verb(
         "get_topology" => unary_verb!("get_topology", req_meta, |req: np::GetTopologyRequest| {
             server.get_topology(principal, req)
         }),
-        // No-principal cluster-wide flush.
-        "fsync" => match server.fsync().await {
-            Ok(resp) => match postcard::to_allocvec(&resp) {
-                Ok(meta) => (WireStatus::Ok, meta, Vec::new()),
-                Err(e) => internal_encode_error("fsync", e),
-            },
-            Err(status) => err_outcome("fsync", &status),
-        },
+        // ---------------- POSIX verbs ----------------
+        "path_lookup" => unary_verb!("path_lookup", req_meta, |req: np::PathLookupRequest| {
+            server.path_lookup(principal, req)
+        }),
+        "getattr" => unary_verb!("getattr", req_meta, |req: np::GetattrRequest| {
+            server.getattr(principal, req)
+        }),
+        "setattr" => unary_verb!("setattr", req_meta, |req: np::SetattrRequest| {
+            server.setattr(principal, req)
+        }),
+        "read_dir" => unary_verb!("read_dir", req_meta, |req: np::ReadDirRequest| {
+            server.read_dir(principal, req)
+        }),
+        "create" => unary_verb!("create", req_meta, |req: np::CreateRequest| {
+            server.create(principal, req)
+        }),
+        "mkdir" => unary_verb!("mkdir", req_meta, |req: np::MkdirRequest| {
+            server.mkdir(principal, req)
+        }),
+        "symlink" => unary_verb!("symlink", req_meta, |req: np::SymlinkRequest| {
+            server.symlink(principal, req)
+        }),
+        "readlink" => unary_verb!("readlink", req_meta, |req: np::ReadlinkRequest| {
+            server.readlink(principal, req)
+        }),
+        "unlink" => unary_verb!("unlink", req_meta, |req: np::UnlinkRequest| {
+            server.unlink(principal, req)
+        }),
+        "rmdir" => unary_verb!("rmdir", req_meta, |req: np::RmdirRequest| {
+            server.rmdir(principal, req)
+        }),
+        "rename_within_shard" => {
+            unary_verb!("rename_within_shard", req_meta, |req: np::RenameRequest| {
+                server.rename_within_shard(principal, req)
+            })
+        }
+        "fsync" => unary_verb!("fsync", req_meta, |req: np::FsyncRequest| {
+            server.fsync(principal, req)
+        }),
+        // Response-bulk verb: ReadResponse.data → bulk.
+        "read" => {
+            let req: np::ReadRequest = match postcard::from_bytes(req_meta) {
+                Ok(r) => r,
+                Err(e) => return protocol_error("read", e),
+            };
+            match server.read(principal, req).await {
+                Ok(mut resp) => {
+                    let bulk = std::mem::take(&mut resp.data);
+                    match postcard::to_allocvec(&resp) {
+                        Ok(meta) => (WireStatus::Ok, meta, bulk),
+                        Err(e) => internal_encode_error("read", e),
+                    }
+                }
+                Err(status) => err_outcome("read", &status),
+            }
+        }
+        // Request-bulk verb: WriteRequest.data ← req_bulk.
+        "write" => unary_verb!("write", req_meta, |mut req: np::WriteRequest| {
+            if !req_bulk.is_empty() {
+                req.data = req_bulk.to_vec();
+            }
+            server.write(principal, req)
+        }),
         _ => (
             WireStatus::UnknownVerb,
             verb_tag.as_bytes().to_vec(),
@@ -408,16 +463,6 @@ mod tests {
             dispatch_verb(&server, &principal, "lookup_by_name", &[0xFF; 4], &[]).await;
         assert_eq!(status, WireStatus::ProtocolError);
         assert_eq!(bulk, [] as [u8; 0]);
-    }
-
-    #[tokio::test]
-    async fn fsync_dispatches_without_principal_or_body() {
-        let server = make_server().await;
-        let principal = anon_principal();
-        let (status, meta, bulk) = dispatch_verb(&server, &principal, "fsync", &[], &[]).await;
-        assert_eq!(status, WireStatus::Ok);
-        assert_eq!(bulk, [] as [u8; 0]);
-        let _resp: np::FsyncResponse = postcard::from_bytes(&meta).expect("decode");
     }
 
     #[tokio::test]

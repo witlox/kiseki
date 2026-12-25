@@ -2542,6 +2542,9 @@ async fn op_rename<G: GatewayOps>(
         Err(e) => {
             let status = match e {
                 crate::error::GatewayError::InvalidArgument(_) => nfs4_status::NFS4ERR_INVAL,
+                // RFC 8881 §18.26.3, of a file and a directory.
+                crate::error::GatewayError::IsADirectory
+                | crate::error::GatewayError::NotADirectory => nfs4_status::NFS4ERR_EXIST,
                 e => absent_or_retry(&e),
             };
             w.write_u32(status);

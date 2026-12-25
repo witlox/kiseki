@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 82cf0cb9..69f33747 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3756,7 +3756,7 @@ impl GatewayOps for InMemoryGateway {
+         let nowhere = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v4());
+         let asked = if foreign { nowhere } else { namespace_id };
+         self.await_object_read_floor(asked).await?;
+-        if !self.await_posix_read_floor(asked).await? || foreign {
++        if foreign {
+             return Err(absent());
+         }
+         self.names_readable(namespace_id).await?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -442,7 +442,7 @@
+         let fh = file(&by.files, req.node.as_ref())?;
+         // Before the write: if it is lost after this, the client sees another.
+         let verifier = by.files.write_verifier().to_vec();
+-        let stable = if req.stable { 2 } else { 0 };
++        let stable = 0;
+         let written = by.files.write_at(&fh, req.offset, &req.data, stable).await;
+         written.map_err(refused)?;
+         self.done(&by);

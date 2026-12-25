@@ -49,6 +49,8 @@ pub struct ListedFile {
     pub file: CompositionId,
     /// See [`FileNow::object`].
     pub object: CompositionId,
+    /// What it is. A symlink comes without its target.
+    pub kind: NodeKind<()>,
 }
 
 /// A read request from a protocol client.
@@ -688,6 +690,21 @@ pub trait GatewayOps: Send + Sync {
         Ok(())
     }
 
+    /// [`Self::posix_read_floor`] for a request that names its tenant and its
+    /// namespace (I-T1): another tenant's namespace is answered as one that
+    /// does not exist, before anything is waited for or remembered.
+    ///
+    /// # Errors
+    /// [`GatewayError::NamespaceNotFound`], and as the floor.
+    async fn posix_namespace(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        let _ = tenant_id;
+        self.posix_read_floor(namespace_id).await
+    }
+
     /// I-V5: wait until this node's store covers every write acknowledged
     /// before now in `namespace_id`, on any node. A read that presents a
     /// perspective sequence meets this first; whatever the sequence is, the
@@ -775,7 +792,7 @@ pub trait GatewayOps: Send + Sync {
 
 /// Blanket impl: `Arc<G>` delegates to `G` via deref.
 #[async_trait::async_trait]
-impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
+impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     async fn fsync_pending(&self) -> Result<(), GatewayError> {
         (**self).fsync_pending().await
     }
@@ -784,6 +801,12 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     }
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
         (**self).write(req).await
+    }
+    async fn write_with_forwarding(
+        &self,
+        req: WriteRequest,
+    ) -> Result<WriteResponse, GatewayError> {
+        (**self).write_with_forwarding(req).await
     }
     async fn list(
         &self,
@@ -845,6 +868,13 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     }
     async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).posix_read_floor(namespace_id).await
+    }
+    async fn posix_namespace(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        (**self).posix_namespace(tenant_id, namespace_id).await
     }
     async fn presented_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).presented_read_floor(namespace_id).await

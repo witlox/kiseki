@@ -315,127 +315,144 @@ impl GatewayDataService for GrpcAdapter {
             .map(Response::new)
     }
 
-    // ----- POSIX verbs (stubs returning Status::unimplemented; bridging
-    // to a real inode store is a follow-up — see ADR-042 §9 + the
-    // implementation plan's open items.) -----
+    // ----- POSIX verbs -----
 
     async fn path_lookup(
         &self,
-        _request: Request<np::PathLookupRequest>,
+        request: Request<np::PathLookupRequest>,
     ) -> Result<Response<np::PathLookupResponse>, Status> {
-        Err(Status::unimplemented(
-            "POSIX path_lookup not bridged in Phase 2",
-        ))
-    }
-
-    async fn open(
-        &self,
-        _request: Request<np::OpenRequest>,
-    ) -> Result<Response<np::OpenResponse>, Status> {
-        Err(Status::unimplemented("POSIX open not bridged in Phase 2"))
-    }
-
-    async fn read(
-        &self,
-        _request: Request<np::ReadRequest>,
-    ) -> Result<Response<np::ReadResponse>, Status> {
-        Err(Status::unimplemented("POSIX read not bridged in Phase 2"))
-    }
-
-    type ReadStreamStream =
-        Pin<Box<dyn tokio_stream::Stream<Item = Result<np::ReadChunk, Status>> + Send + 'static>>;
-
-    async fn read_stream(
-        &self,
-        _request: Request<np::ReadRequest>,
-    ) -> Result<Response<Self::ReadStreamStream>, Status> {
-        Err(Status::unimplemented(
-            "POSIX read_stream not bridged in Phase 2",
-        ))
-    }
-
-    async fn write(
-        &self,
-        _request: Request<np::WriteRequest>,
-    ) -> Result<Response<np::WriteResponse>, Status> {
-        Err(Status::unimplemented("POSIX write not bridged in Phase 2"))
-    }
-
-    async fn write_stream(
-        &self,
-        _request: Request<Streaming<np::WriteChunk>>,
-    ) -> Result<Response<np::WriteResponse>, Status> {
-        Err(Status::unimplemented(
-            "POSIX write_stream not bridged in Phase 2",
-        ))
-    }
-
-    async fn fsync(
-        &self,
-        _request: Request<np::FsyncRequest>,
-    ) -> Result<Response<np::FsyncResponse>, Status> {
-        // Cluster-wide flush — no principal needed today; per-handle
-        // Fsync lands with POSIX bridging.
-        self.inner.fsync().await.map(Response::new)
-    }
-
-    async fn close(
-        &self,
-        _request: Request<np::CloseRequest>,
-    ) -> Result<Response<np::CloseResponse>, Status> {
-        Err(Status::unimplemented("POSIX close not bridged in Phase 2"))
-    }
-
-    async fn setattr(
-        &self,
-        _request: Request<np::SetattrRequest>,
-    ) -> Result<Response<np::SetattrResponse>, Status> {
-        Err(Status::unimplemented(
-            "POSIX setattr not bridged in Phase 2",
-        ))
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .path_lookup(&principal, req)
+            .await
+            .map(Response::new)
     }
 
     async fn getattr(
         &self,
-        _request: Request<np::GetattrRequest>,
+        request: Request<np::GetattrRequest>,
     ) -> Result<Response<np::GetattrResponse>, Status> {
-        Err(Status::unimplemented(
-            "POSIX getattr not bridged in Phase 2",
-        ))
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.getattr(&principal, req).await.map(Response::new)
     }
 
-    type ReadDirStream = Pin<
-        Box<dyn tokio_stream::Stream<Item = Result<np::ReadDirEntry, Status>> + Send + 'static>,
-    >;
+    async fn setattr(
+        &self,
+        request: Request<np::SetattrRequest>,
+    ) -> Result<Response<np::SetattrResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.setattr(&principal, req).await.map(Response::new)
+    }
 
     async fn read_dir(
         &self,
-        _request: Request<np::ReadDirRequest>,
-    ) -> Result<Response<Self::ReadDirStream>, Status> {
-        Err(Status::unimplemented(
-            "POSIX read_dir not bridged in Phase 2",
-        ))
+        request: Request<np::ReadDirRequest>,
+    ) -> Result<Response<np::ReadDirResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .read_dir(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
+    async fn create(
+        &self,
+        request: Request<np::CreateRequest>,
+    ) -> Result<Response<np::CreateResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.create(&principal, req).await.map(Response::new)
     }
 
     async fn mkdir(
         &self,
-        _request: Request<np::MkdirRequest>,
+        request: Request<np::MkdirRequest>,
     ) -> Result<Response<np::MkdirResponse>, Status> {
-        Err(Status::unimplemented("POSIX mkdir not bridged in Phase 2"))
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.mkdir(&principal, req).await.map(Response::new)
+    }
+
+    async fn symlink(
+        &self,
+        request: Request<np::SymlinkRequest>,
+    ) -> Result<Response<np::SymlinkResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.symlink(&principal, req).await.map(Response::new)
+    }
+
+    async fn readlink(
+        &self,
+        request: Request<np::ReadlinkRequest>,
+    ) -> Result<Response<np::ReadlinkResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .readlink(&principal, req)
+            .await
+            .map(Response::new)
     }
 
     async fn unlink(
         &self,
-        _request: Request<np::UnlinkRequest>,
+        request: Request<np::UnlinkRequest>,
     ) -> Result<Response<np::UnlinkResponse>, Status> {
-        Err(Status::unimplemented("POSIX unlink not bridged in Phase 2"))
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.unlink(&principal, req).await.map(Response::new)
+    }
+
+    async fn rmdir(
+        &self,
+        request: Request<np::RmdirRequest>,
+    ) -> Result<Response<np::RmdirResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.rmdir(&principal, req).await.map(Response::new)
     }
 
     async fn rename_within_shard(
         &self,
-        _request: Request<np::RenameRequest>,
+        request: Request<np::RenameRequest>,
     ) -> Result<Response<np::RenameResponse>, Status> {
-        Err(Status::unimplemented("POSIX rename not bridged in Phase 2"))
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner
+            .rename_within_shard(&principal, req)
+            .await
+            .map(Response::new)
+    }
+
+    async fn read(
+        &self,
+        request: Request<np::ReadRequest>,
+    ) -> Result<Response<np::ReadResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.read(&principal, req).await.map(Response::new)
+    }
+
+    async fn write(
+        &self,
+        request: Request<np::WriteRequest>,
+    ) -> Result<Response<np::WriteResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.write(&principal, req).await.map(Response::new)
+    }
+
+    async fn fsync(
+        &self,
+        request: Request<np::FsyncRequest>,
+    ) -> Result<Response<np::FsyncResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.fsync(&principal, req).await.map(Response::new)
     }
 
     // ----- Lease verbs -----
@@ -558,33 +575,14 @@ mod tests {
         GrpcAdapter::new(inner)
     }
 
-    /// POSIX verbs are not bridged in this phase — the adapter must
-    /// surface `Unimplemented` directly without ever crossing into
-    /// `ServerImpl`. Exercise one representative verb (`open`) to pin
-    /// the contract.
+    /// A POSIX verb reaches the handler, which asks who it is for.
     #[tokio::test]
-    async fn posix_open_returns_unimplemented() {
+    async fn posix_verbs_reach_the_handler() {
         let adapter = make_adapter();
         let err = adapter
-            .open(Request::new(np::OpenRequest::default()))
-            .await
-            .expect_err("POSIX open is not bridged in this phase");
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
-    }
-
-    /// `Fsync` is the one POSIX verb the adapter does dispatch into
-    /// the handler (cluster-wide flush trigger). Confirm it reaches
-    /// `ServerImpl::fsync` and returns Ok with the placeholder
-    /// response shape.
-    #[tokio::test]
-    async fn fsync_dispatches_to_handler() {
-        let adapter = make_adapter();
-        let resp = adapter
             .fsync(Request::new(np::FsyncRequest::default()))
             .await
-            .expect("fsync_pending stub returns Ok")
-            .into_inner();
-        assert_eq!(resp.fsynced_lsn, 0);
-        assert!(resp.shard_id.is_none());
+            .expect_err("no control fields");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 }

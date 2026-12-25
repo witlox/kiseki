@@ -17,8 +17,10 @@ nfs = []
 s3 = []
 # Native gRPC GatewayDataService (ADR-042). Optional so embedded
 # gateway-only consumers (FUSE shim, NFS-only deployments) don't pay
-# the tonic / kiseki-proto compile cost.
+# the tonic / kiseki-proto compile cost. Its POSIX verbs are the NFS
+# server's file layer (ADR-042 §1.1).
 native = [
+    "nfs",
     "dep:kiseki-proto",
     "dep:tonic",
     "dep:prost",

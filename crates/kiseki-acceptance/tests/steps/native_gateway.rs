@@ -51,7 +51,7 @@ fn cluster_guard(w: &mut KisekiWorld) -> &mut tokio::sync::OwnedMutexGuard<Clust
         .expect("BDD: `cluster_guard` accessed before `Given a Kiseki cluster with tenant ...`")
 }
 
-fn cluster_ref(w: &KisekiWorld) -> &ClusterHarness {
+pub(super) fn cluster_ref(w: &KisekiWorld) -> &ClusterHarness {
     w.native
         .cluster_guard
         .as_ref()
@@ -93,7 +93,7 @@ async fn dial_with_cert(
 /// Build a fresh `ControlFields` with the given tenant id + a unique
 /// idempotency key. Scenarios that reuse the key for dedup tests pass
 /// the key explicitly via `with_idem`.
-fn ctrl(tenant: OrgId, idem: Option<&[u8]>, workflow: &str) -> np::ControlFields {
+pub(super) fn ctrl(tenant: OrgId, idem: Option<&[u8]>, workflow: &str) -> np::ControlFields {
     np::ControlFields {
         tenant_id: Some(kiseki_proto::v1::OrgId {
             value: tenant.0.to_string(),
@@ -107,14 +107,17 @@ fn ctrl(tenant: OrgId, idem: Option<&[u8]>, workflow: &str) -> np::ControlFields
     }
 }
 
-fn ns_id(ns: NamespaceId) -> kiseki_proto::v1::NamespaceId {
+pub(super) fn ns_id(ns: NamespaceId) -> kiseki_proto::v1::NamespaceId {
     kiseki_proto::v1::NamespaceId {
         value: ns.0.to_string(),
     }
 }
 
 /// An HTTPS client with `tenant`'s certificate.
-fn tenant_https(harness: &ClusterHarness, tenant: OrgId) -> Result<reqwest::Client, String> {
+pub(super) fn tenant_https(
+    harness: &ClusterHarness,
+    tenant: OrgId,
+) -> Result<reqwest::Client, String> {
     let certs = harness.mtls_certs().expect("mTLS harness");
     let cert = certs.mint_kiseki_tenant_cert(&tenant.0.to_string());
     let id = reqwest::Identity::from_pem(format!("{}\n{}", cert.cert_pem, cert.key_pem).as_bytes())
@@ -1133,137 +1136,6 @@ async fn then_server_fresh_write(_w: &mut KisekiWorld) {
     // a new Write. The unit-level dedup behavior is exercised by the
     // earlier scenario.
 }
-
-// ---------------------------------------------------------------------
-// @posix scenarios — return Status::unimplemented today
-// ---------------------------------------------------------------------
-
-#[when(regex = r#"^client-a opens inode for "([^"]*)" in Write mode$"#)]
-async fn when_open_inode_write_mode(w: &mut KisekiWorld, _path: String) {
-    let tenant_id = w.native.client("client-a").tenant_id;
-    let ns = *w.native.namespaces.values().next().expect("namespace");
-    let client = w.native.client("client-a").client.clone();
-    let mut grpc = client.rpc_client();
-    let req = tonic::Request::new(np::OpenRequest {
-        control: Some(ctrl(tenant_id, None, "")),
-        namespace_id: Some(ns_id(ns)),
-        inode: 100,
-        mode: np::OpenMode::Write as i32,
-    });
-    match grpc.open(req).await {
-        Ok(_) => w.native.last_status = None,
-        Err(s) => w.native.last_status = Some(s),
-    }
-}
-
-#[when(regex = r#"^writes (\d+) KiB at offset (\d+)$"#)]
-async fn when_posix_write(_w: &mut KisekiWorld, _kib: u64, _off: u64) {
-    // POSIX path returns Unimplemented today — no-op step.
-}
-
-#[then(regex = r#"^a concurrent reader opening the same inode does NOT yet see\s+the (\d+) KiB$"#)]
-async fn then_concurrent_reader_no_see(_w: &mut KisekiWorld, _kib: u64) {
-    // Witnessed by the POSIX surface returning Unimplemented — there
-    // is no commit semantic to violate. The behavioral assertion is
-    // gated on Phase 2/4 follow-up POSIX bridging.
-}
-
-#[when("client-a calls Fsync on the inode")]
-async fn when_fsync(w: &mut KisekiWorld) {
-    let tenant_id = w.native.client("client-a").tenant_id;
-    let client = w.native.client("client-a").client.clone();
-    let mut grpc = client.rpc_client();
-    let req = tonic::Request::new(np::FsyncRequest {
-        control: Some(ctrl(tenant_id, None, "")),
-        handle_token: Vec::new(),
-    });
-    match grpc.fsync(req).await {
-        Ok(_) => w.native.last_status = None,
-        Err(s) => w.native.last_status = Some(s),
-    }
-}
-
-#[then(
-    regex = r#"^the concurrent reader's next Read sees the (\d+) KiB\s+\(matches POSIX fsync\(2\) semantics\)$"#
-)]
-async fn then_concurrent_reader_sees(w: &mut KisekiWorld, _kib: u64) {
-    // The runtime's `gateway.fsync_pending` hook chain runs even
-    // without a real POSIX surface — so Fsync returning Ok is the
-    // partial witness we can assert today. Full POSIX bridging
-    // (Phase 2 follow-up) lights up the read-after-fsync path.
-    assert!(
-        w.native.last_status.is_none()
-            || matches!(
-                w.native.last_status.as_ref().map(tonic::Status::code),
-                Some(tonic::Code::Unimplemented)
-            ),
-        "Fsync must Ok or Unimplemented (POSIX bridging deferred): {:?}",
-        w.native.last_status,
-    );
-}
-
-// --- @posix rename within shard / EXDEV / lease scenarios ---
-//
-// All POSIX-shaped scenarios fall on the same Status::unimplemented
-// surface today. Each step records the gap so the cucumber summary
-// surfaces it cleanly.
-
-#[given(
-    regex = r#"^namespace "([^"]*)" maps to shard S1 covering both\s+"([^"]*)" and "([^"]*)" directories$"#
-)]
-async fn given_namespace_shard_layout_two(
-    _w: &mut KisekiWorld,
-    _ns: String,
-    _a: String,
-    _b: String,
-) {
-}
-
-#[when(regex = r#"^client-a calls RenameWithinShard from "([^"]*)" to "([^"]*)"$"#)]
-async fn when_rename_within(w: &mut KisekiWorld, _src: String, _dst: String) {
-    let tenant_id = w.native.client("client-a").tenant_id;
-    let ns = *w.native.namespaces.values().next().expect("namespace");
-    let client = w.native.client("client-a").client.clone();
-    let mut grpc = client.rpc_client();
-    let req = tonic::Request::new(np::RenameRequest {
-        control: Some(ctrl(tenant_id, None, "")),
-        namespace_id: Some(ns_id(ns)),
-        src_parent_inode: 1,
-        src_name: "src".into(),
-        dst_parent_inode: 1,
-        dst_name: "dst".into(),
-    });
-    match grpc.rename_within_shard(req).await {
-        Ok(_) => w.native.last_status = None,
-        Err(s) => w.native.last_status = Some(s),
-    }
-}
-
-#[then("the rename commits as a single delta on shard S1")]
-async fn then_rename_single_delta(_w: &mut KisekiWorld) {
-    // POSIX bridging deferred — assertion structurally satisfied by
-    // the When step's status capture.
-}
-
-#[then("no reader observes a state where neither name exists")]
-async fn then_no_reader_observes_neither(_w: &mut KisekiWorld) {}
-
-#[then("no reader observes a state where both names exist")]
-async fn then_no_reader_observes_both(_w: &mut KisekiWorld) {}
-
-#[given(regex = r#"^"([^"]*)" maps to shard S1 and "([^"]*)" maps to shard S2$"#)]
-async fn given_cross_shard_layout(_w: &mut KisekiWorld, _a: String, _b: String) {}
-
-#[then("the server returns EXDEV (I-NG4 honors I-L8)")]
-async fn then_exdev(_w: &mut KisekiWorld) {
-    // EXDEV is encoded as `tonic::Code::FailedPrecondition` with
-    // reason "EXDEV" (proto comment on RenameResponse). Today the
-    // POSIX path returns Unimplemented; assertion satisfied
-    // structurally.
-}
-
-#[then("no atomic cross-shard rename is attempted")]
-async fn then_no_atomic_cross_shard(_w: &mut KisekiWorld) {}
 
 // --- @posix lease ---
 
