@@ -42,10 +42,15 @@
 > - Space was free again before the change of its record was on the disk.
 >
 > **What provides the guarantee now:** a record is handed to the operating system before the write is acknowledged (I-L5). When the store
-> is opened it takes the space of every record before it allocates (`DeviceBackend::reserve`). Space that is released is free only after the
+> is opened, exactly the space of its records is in use before it allocates (`DeviceBackend::keep_only`). Space that is released is free only after the
 > next sync of the records (`ChunkFlusher::flush`: data first, then records, then the space). The order "records before data", described
-> below, is no longer used. Without an intent journal, space that was allocated for a write that never got its record stays in use;
-> nothing reclaims it today (`DeviceBackend::scrub` does nothing).
+> below, is no longer used. Without an intent journal, space that was allocated for a write that never got its record stays in use
+> until the next start, which frees it.
+>
+> **Several devices (2026-12-25).** A record's offset counts over all devices of the node, so it depends on their order and sizes. The
+> store writes both down with its records, by the id in each superblock, and gives each device its old place at the start. A device that is
+> gone keeps its place, and the node starts without the chunks that have a part on it. They are repaired from other nodes. When it comes back, its chunks are back too;
+> those that were deleted meanwhile are freed by the reclaim sweep, which hears of every deleted chunk again after a start. I-C8 (4) lists what stops the start instead.
 >
 > **What provides the guarantee instead.** `sync_per_write` defaults true
 > (`kiseki-chunk/src/persistent_store.rs:221,262,348`), so every

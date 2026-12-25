@@ -84,8 +84,12 @@ KISEKI_DATA_DIR/
   chunks/meta/              Chunk + fragment extent index (scales with file count)
   chunks/data.dev           File-backed chunk device — only when
                             KISEKI_RAW_DEVICES is unset (a file, not a directory).
-                            Never reorder or shorten KISEKI_RAW_DEVICES: nothing
-                            notices, and the data on the devices is overwritten
+                            The order of KISEKI_RAW_DEVICES does not matter. A dead
+                            device may be left out, and a new one added: the node
+                            starts, and chunks on the dead one are repaired from
+                            other nodes. Do not leave out the last one: without
+                            KISEKI_RAW_DEVICES the chunks go into this file. Put a
+                            new, empty device in its place
   small/objects/            Small-file encrypted content (capacity-managed).
                             Relocated to <resolved SmallObject mount>/kiseki/small-object/
                             when an ADR-049 tier-pointer file resolves that tier.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub.rs
+@@ -456,7 +456,7 @@ impl UnderReplicationScrub {
+                     };
+                     // One that is down must not keep the others from a copy.
+                     let mut stored = Vec::with_capacity(missing_peers.len());
+-                    for dst in missing_peers {
++                    for dst in missing_peers.into_iter().take(1) {
+                         stored.push(repairer.repair(cp.chunk_id, src, dst).await);
+                     }
+                     report.count(self.policy.evaluate(&presence), &stored);

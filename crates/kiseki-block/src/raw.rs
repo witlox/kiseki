@@ -24,7 +24,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::allocator::BitmapAllocator;
+use crate::allocator::{BitmapAllocator, Corrected};
 use crate::backend::{crc32c, DeviceBackend};
 use crate::error::{AllocError, BlockError};
 use crate::extent::Extent;
@@ -337,9 +337,9 @@ impl DeviceBackend for RawBlockDevice {
         alloc.free(extent)
     }
 
-    fn reserve(&self, extents: &[Extent]) -> u64 {
+    fn keep_only(&self, extents: &[Extent]) -> Corrected {
         let mut alloc = self.allocator.lock().lock_or_die("raw.allocator");
-        alloc.reserve(extents)
+        alloc.keep_only(extents)
     }
 
     fn sync(&self) -> Result<(), BlockError> {

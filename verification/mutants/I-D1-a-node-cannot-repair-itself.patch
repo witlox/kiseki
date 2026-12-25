@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -2585,7 +2585,7 @@
+             );
+             let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
+                 Arc::new(kiseki_chunk_cluster::FabricRepairer::new(
+-                    &peers_and_self,
++                    &fabric_peers_for_scrub,
+                     bootstrap_tenant_for_cluster,
+                     "default".into(),
+                 ));

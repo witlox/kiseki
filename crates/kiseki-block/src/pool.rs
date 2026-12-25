@@ -4,86 +4,179 @@
 //!
 //! A single global address space lets the pool present as one
 //! `DeviceBackend` to [`PersistentChunkStore`] without changing the
-//! [`Extent`] type or the persisted chunk-meta format. Each member owns
-//! a contiguous slice of the global offset space: member `i` occupies
-//! `[bases[i], bases[i] + member_total[i])`. `alloc` picks a member and
-//! offsets its local extent into that slice; `read`/`write`/`free`
-//! route a global offset back to the owning member. An extent never
-//! spans a member boundary (alloc always lands inside one member), so
+//! [`Extent`] type or the persisted chunk-meta format. Each device has a
+//! [`Place`]: a contiguous slice of the global offset space, after the slices
+//! of the places before it. `alloc` picks a device and offsets its local
+//! extent into that slice; `read`/`write`/`free` route a global offset back to
+//! its device. An extent never spans two (alloc always lands inside one), so
 //! routing is a single range lookup.
+//!
+//! A device keeps its place, whatever order the devices are found in, and its
+//! place stays when it is gone: every extent offset that was ever stored
+//! depends on it. The store writes the places down and gives them back at the
+//! next start.
 //!
 //! [`PersistentChunkStore`]: ../../kiseki_chunk/persistent_store/struct.PersistentChunkStore.html
 //! [`Extent`]: crate::extent::Extent
 
 use std::sync::Arc;
 
+use crate::allocator::Corrected;
 use crate::backend::{DeviceBackend, DeviceUsage};
 use crate::error::{AllocError, BlockError};
 use crate::extent::Extent;
 use crate::probe::{DeviceCharacteristics, StorageTier};
 
+/// What the store writes down of a device. Its position in the list of them
+/// says where its slice begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// [`DeviceBackend::device_id`].
+    pub device_id: [u8; 16],
+    /// The size of the slice: the device's capacity.
+    pub bytes: u64,
+}
+
+struct Member {
+    place: Place,
+    base: u64,
+    /// `None`: the device is not there.
+    device: Option<Arc<dyn DeviceBackend>>,
+    /// Cost/performance tier, cached at construction so `alloc` doesn't
+    /// re-probe.
+    tier: StorageTier,
+}
+
 /// Aggregates several [`DeviceBackend`] members behind one backend.
 pub struct DevicePool {
-    members: Vec<Arc<dyn DeviceBackend>>,
-    /// `bases[i]` = global offset of member `i`'s slice (cumulative sum
-    /// of preceding members' total capacities). Length == members.
-    bases: Vec<u64>,
-    /// Cost/performance tier of each member (parallel to `members`),
-    /// cached at construction so `alloc` doesn't re-probe.
-    tiers: Vec<StorageTier>,
-    total_bytes: u64,
+    members: Vec<Member>,
     device_id: [u8; 16],
     characteristics: DeviceCharacteristics,
 }
 
 impl DevicePool {
-    /// Build a pool over `members` (must be non-empty). Member order is
-    /// the caller's `KISEKI_RAW_DEVICES` order and must be stable across
-    /// restarts — the global address space (hence every persisted
-    /// extent offset) depends on it.
+    /// A pool of devices that no store has written down, in this order.
     ///
     /// # Errors
-    /// Returns [`BlockError::NotInitialized`] if `members` is empty.
-    pub fn new(members: Vec<Arc<dyn DeviceBackend>>) -> Result<Self, BlockError> {
-        if members.is_empty() {
-            return Err(BlockError::NotInitialized);
+    /// As for [`placed`](Self::placed).
+    pub fn new(devices: Vec<Arc<dyn DeviceBackend>>) -> Result<Self, BlockError> {
+        Self::placed(&[], devices)
+    }
+
+    /// A pool in which each device of `known` has the place it had, and the
+    /// others come after them.
+    ///
+    /// # Errors
+    /// [`BlockError::NotInitialized`] if there is no device at all, and
+    /// [`BlockError::WrongDevices`] if two have the same id, or if one has
+    /// another size than when it was written down.
+    pub fn placed(
+        known: &[Place],
+        mut devices: Vec<Arc<dyn DeviceBackend>>,
+    ) -> Result<Self, BlockError> {
+        let first = devices.first().ok_or(BlockError::NotInitialized)?;
+        let (device_id, characteristics) = (first.device_id(), first.characteristics().clone());
+        let mut members: Vec<Member> = Vec::with_capacity(known.len().max(devices.len()));
+        let mut end = 0u64;
+        let mut add = |place: Place, device: Option<Arc<dyn DeviceBackend>>| {
+            let medium = device.as_ref().map(|d| d.characteristics().medium);
+            members.push(Member {
+                place,
+                base: end,
+                tier: medium.map_or(StorageTier::Cold, StorageTier::of),
+                device,
+            });
+            end = end.saturating_add(place.bytes);
+        };
+        for place in known {
+            let here = devices
+                .iter()
+                .position(|d| place.device_id == d.device_id());
+            let device = here.map(|i| devices.remove(i));
+            if let Some(bytes) = device.as_ref().map(|d| d.capacity().1) {
+                if bytes != place.bytes {
+                    return Err(BlockError::WrongDevices(format!(
+                        "device {} has {bytes} bytes for chunks, and had {}",
+                        uuid::Uuid::from_bytes(place.device_id),
+                        place.bytes,
+                    )));
+                }
+            }
+            add(*place, device);
         }
-        let mut bases = Vec::with_capacity(members.len());
-        let mut tiers = Vec::with_capacity(members.len());
-        let mut acc = 0u64;
-        for m in &members {
-            bases.push(acc);
-            tiers.push(StorageTier::of(m.characteristics().medium));
-            acc = acc.saturating_add(m.capacity().1);
+        for device in devices {
+            let place = Place {
+                device_id: device.device_id(),
+                bytes: device.capacity().1,
+            };
+            add(place, Some(device));
         }
-        let device_id = members[0].device_id();
-        let characteristics = members[0].characteristics().clone();
+        let mut ids: Vec<_> = members.iter().map(|m| m.place.device_id).collect();
+        ids.sort_unstable();
+        if let Some(twice) = ids.windows(2).find(|two| two[0] == two[1]) {
+            return Err(BlockError::WrongDevices(format!(
+                "two devices have the id {}: one is a copy of the other, or is given twice",
+                uuid::Uuid::from_bytes(twice[0]),
+            )));
+        }
         Ok(Self {
             members,
-            bases,
-            tiers,
-            total_bytes: acc,
             device_id,
             characteristics,
         })
     }
 
-    /// Number of pool members.
+    /// The pool, or its device if that is all there is.
+    #[must_use]
+    pub fn into_backend(self) -> Arc<dyn DeviceBackend> {
+        match self.members.as_slice() {
+            [Member {
+                device: Some(only), ..
+            }] => Arc::clone(only),
+            _ => Arc::new(self),
+        }
+    }
+
+    /// For the store to write down, before it allocates anything.
+    #[must_use]
+    pub fn places(&self) -> Vec<Place> {
+        self.members.iter().map(|m| m.place).collect()
+    }
+
+    /// The places whose device is not there.
+    #[must_use]
+    pub fn away(&self) -> Vec<Place> {
+        let away = self.members.iter().filter(|m| m.device.is_none());
+        away.map(|m| m.place).collect()
+    }
+
+    /// Whether the device of this extent is there.
+    #[must_use]
+    pub fn has(&self, extent: &Extent) -> bool {
+        self.members[self.route(extent.offset).0].device.is_some()
+    }
+
+    /// The devices that are there.
+    fn here(&self) -> impl Iterator<Item = &Arc<dyn DeviceBackend>> {
+        self.members.iter().filter_map(|m| m.device.as_ref())
+    }
+
+    /// Number of places, also of those whose device is not there.
     #[must_use]
     pub fn len(&self) -> usize {
         self.members.len()
     }
 
-    /// Always false — [`new`](Self::new) rejects an empty member list.
+    /// Always false — [`placed`](Self::placed) wants a device.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.members.is_empty()
     }
 
-    /// Free bytes on member `i`.
+    /// Free bytes on the device at place `i`, none if it is not there.
     fn member_free(&self, i: usize) -> u64 {
-        let (used, total) = self.members[i].capacity();
-        total.saturating_sub(used)
+        let capacity = self.members[i].device.as_ref().map(|d| d.capacity());
+        capacity.map_or(0, |(used, total)| total.saturating_sub(used))
     }
 
     /// Try members in `order` until one satisfies the request; translate
@@ -95,27 +188,33 @@ impl DevicePool {
             available: 0,
         };
         for &i in order {
-            match self.members[i].alloc(size) {
-                Ok(local) => return Ok(Extent::new(self.bases[i] + local.offset, local.length)),
+            let Some(device) = &self.members[i].device else {
+                continue;
+            };
+            match device.alloc(size) {
+                Ok(local) => {
+                    let offset = self.members[i].base + local.offset;
+                    return Ok(Extent::new(offset, local.length));
+                }
                 Err(e) => last_err = e,
             }
         }
         Err(last_err)
     }
 
-    /// Map a global offset to `(member_index, local_offset)`.
+    /// Map a global offset to `(place, local_offset)`.
     fn route(&self, global_offset: u64) -> (usize, u64) {
-        // Largest i with bases[i] <= global_offset. N is small (≤ 16);
-        // a linear scan from the top is simplest and branch-friendly.
-        let mut idx = 0usize;
-        for (i, &base) in self.bases.iter().enumerate() {
-            if base <= global_offset {
-                idx = i;
-            } else {
-                break;
-            }
-        }
-        (idx, global_offset - self.bases[idx])
+        // The last one that begins at or before the offset. N is small (≤ 16).
+        let begins = |m: &Member| m.base <= global_offset;
+        let i = self.members.iter().rposition(begins).unwrap_or(0);
+        (i, global_offset - self.members[i].base)
+    }
+
+    /// The extent's device, and where it is there.
+    fn local(&self, extent: &Extent) -> Result<(&Arc<dyn DeviceBackend>, Extent), BlockError> {
+        let (i, offset) = self.route(extent.offset);
+        let device = self.members[i].device.as_ref().ok_or(BlockError::Away(i))?;
+        Ok((device, Extent::new(offset, extent.length)))
     }
 }
 
@@ -128,7 +227,7 @@ impl DeviceBackend for DevicePool {
         // heterogeneous fleet, and the cluster degrades to bulk/cold
         // instead of returning ENOSPC while slower capacity remains.
         let mut order: Vec<usize> = (0..self.members.len()).collect();
-        order.sort_by_key(|&i| (self.tiers[i], std::cmp::Reverse(self.member_free(i))));
+        order.sort_by_key(|&i| (self.members[i].tier, std::cmp::Reverse(self.member_free(i))));
         self.try_alloc_ordered(size, &order)
     }
 
@@ -143,8 +242,8 @@ impl DeviceBackend for DevicePool {
         let mut order: Vec<usize> = (0..self.members.len()).collect();
         order.sort_by_key(|&i| {
             (
-                self.tiers[i] != want, // requested tier sorts first
-                self.tiers[i],         // then cost order among the rest
+                self.members[i].tier != want, // requested tier sorts first
+                self.members[i].tier,         // then cost order among the rest
                 std::cmp::Reverse(self.member_free(i)),
             )
         });
@@ -152,36 +251,45 @@ impl DeviceBackend for DevicePool {
     }
 
     fn write(&self, extent: &Extent, data: &[u8]) -> Result<(), BlockError> {
-        let (i, local) = self.route(extent.offset);
-        self.members[i].write(&Extent::new(local, extent.length), data)
+        let (device, local) = self.local(extent)?;
+        device.write(&local, data)
     }
 
     fn read(&self, extent: &Extent) -> Result<Vec<u8>, BlockError> {
-        let (i, local) = self.route(extent.offset);
-        self.members[i].read(&Extent::new(local, extent.length))
+        let (device, local) = self.local(extent)?;
+        device.read(&local)
     }
 
     fn free(&self, extent: &Extent) -> Result<(), AllocError> {
-        let (i, local) = self.route(extent.offset);
-        self.members[i].free(&Extent::new(local, extent.length))
+        let (device, local) = self
+            .local(extent)
+            .map_err(|e| AllocError::Inconsistency(e.to_string()))?;
+        device.free(&local)
     }
 
-    fn reserve(&self, extents: &[Extent]) -> u64 {
+    fn keep_only(&self, extents: &[Extent]) -> Corrected {
         let mut of_member = vec![Vec::new(); self.members.len()];
         for extent in extents {
             let (i, local) = self.route(extent.offset);
             of_member[i].push(Extent::new(local, extent.length));
         }
-        let members = self.members.iter().zip(&of_member);
-        members.map(|(m, extents)| m.reserve(extents)).sum()
+        let mut corrected = Corrected::default();
+        for (member, extents) in self.members.iter().zip(&of_member) {
+            if let Some(device) = &member.device {
+                let of_device = device.keep_only(extents);
+                corrected.taken += of_device.taken;
+                corrected.freed += of_device.freed;
+            }
+        }
+        corrected
     }
 
     fn sync(&self) -> Result<(), BlockError> {
         // Sync every member; surface the first error after attempting
         // all so a single bad device can't leave others unflushed.
         let mut first_err = None;
-        for m in &self.members {
-            if let Err(e) = m.sync() {
+        for device in self.here() {
+            if let Err(e) = device.sync() {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -191,8 +299,8 @@ impl DeviceBackend for DevicePool {
     }
 
     fn capacity(&self) -> (u64, u64) {
-        let used = self.members.iter().map(|m| m.capacity().0).sum();
-        (used, self.total_bytes)
+        let of_devices = self.here().map(|d| d.capacity());
+        of_devices.fold((0, 0), |(used, total), of| (used + of.0, total + of.1))
     }
 
     fn characteristics(&self) -> &DeviceCharacteristics {
@@ -207,8 +315,8 @@ impl DeviceBackend for DevicePool {
         // Concatenate member bitmaps — used by scrub/debug, not on the
         // hot path.
         let mut out = Vec::new();
-        for m in &self.members {
-            out.extend_from_slice(&m.bitmap_bytes());
+        for device in self.here() {
+            out.extend_from_slice(&device.bitmap_bytes());
         }
         out
     }
@@ -216,10 +324,7 @@ impl DeviceBackend for DevicePool {
     fn device_breakdown(&self) -> Vec<DeviceUsage> {
         // One entry per member (heterogeneous JBOD). flat_map so a
         // nested pool still flattens to one entry per physical device.
-        self.members
-            .iter()
-            .flat_map(|m| m.device_breakdown())
-            .collect()
+        self.here().flat_map(|d| d.device_breakdown()).collect()
     }
 }
 
@@ -236,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn each_member_reserves_its_own_extents() {
+    fn each_device_keeps_its_own_extents() {
         let dir = tempdir().unwrap();
         let members = || {
             let names = ["a.dev", "b.dev"];
@@ -251,7 +356,7 @@ mod tests {
         };
         let pool = DevicePool::new(members().into()).unwrap();
         assert_eq!(pool.capacity().0, 0, "the map was not synced");
-        pool.reserve(&there);
+        pool.keep_only(&there);
         let bytes: u64 = there.iter().map(|e| e.length).sum();
         assert_eq!(pool.capacity().0, bytes);
         assert!(pool.alloc(8 * MB).is_err());
@@ -313,7 +418,7 @@ mod tests {
         .unwrap();
         // An offset in member-0's slice routes to 0; an offset past
         // member-0's total routes to 1.
-        let m0_total = pool.members[0].capacity().1;
+        let m0_total = pool.places()[0].bytes;
         assert_eq!(pool.route(0), (0, 0));
         assert_eq!(pool.route(4096), (0, 4096));
         assert_eq!(pool.route(m0_total), (1, 0));
@@ -337,6 +442,25 @@ mod tests {
             pool.free(e).unwrap();
         }
         assert_eq!(pool.capacity().0, 0);
+    }
+
+    /// I-C8. Another size would move every place after it.
+    #[test]
+    fn a_device_that_is_not_the_one_written_down_is_refused() {
+        let dir = tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|n| member(dir.path(), n, 8 * MB));
+        let known = DevicePool::new(vec![a.clone(), b.clone()])
+            .unwrap()
+            .places();
+        for bytes in [known[0].bytes - 4096, known[0].bytes + 4096] {
+            let other = [Place { bytes, ..known[0] }, known[1]];
+            let refused = DevicePool::placed(&other, vec![a.clone(), b.clone()]);
+            assert!(matches!(refused.err(), Some(BlockError::WrongDevices(_))));
+        }
+        for known in [&[][..], &known] {
+            let refused = DevicePool::placed(known, vec![a.clone(), b.clone(), a.clone()]);
+            assert!(matches!(refused.err(), Some(BlockError::WrongDevices(_))));
+        }
     }
 
     #[test]
@@ -374,8 +498,8 @@ mod tests {
         fn free(&self, e: &Extent) -> Result<(), AllocError> {
             self.inner.free(e)
         }
-        fn reserve(&self, e: &[Extent]) -> u64 {
-            self.inner.reserve(e)
+        fn keep_only(&self, e: &[Extent]) -> Corrected {
+            self.inner.keep_only(e)
         }
         fn sync(&self) -> Result<(), BlockError> {
             self.inner.sync()
@@ -410,7 +534,7 @@ mod tests {
             DetectedMedium::Hdd,
         ));
         let pool = DevicePool::new(vec![fast, cold]).unwrap();
-        let fast_total = pool.members[0].capacity().1; // member-0 slice = [0, fast_total)
+        let fast_total = pool.places()[0].bytes; // member-0 slice = [0, fast_total)
 
         // Cold hint → lands on the cold member (global offset past member-0).
         let c = pool.alloc_in_tier(4096, Some(StorageTier::Cold)).unwrap();

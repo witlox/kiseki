@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -280,9 +280,6 @@
+     }
+     let closed = closed.join("; ");
+     // As long as nothing is written down, nobody knows which places there are.
+-    if !closed.is_empty() && known.is_empty() {
+-        return Err(wrong(closed));
+-    }
+     if found.is_empty() {
+         let n = known.len();
+         return Err(wrong(format!(

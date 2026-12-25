@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/pool.rs
++++ b/crates/kiseki-block/src/pool.rs
+@@ -94,7 +94,7 @@
+                 .position(|d| place.device_id == d.device_id());
+             let device = here.map(|i| devices.remove(i));
+             if let Some(bytes) = device.as_ref().map(|d| d.capacity().1) {
+-                if bytes != place.bytes {
++                if bytes < place.bytes {
+                     return Err(BlockError::WrongDevices(format!(
+                         "device {} has {bytes} bytes for chunks, and had {}",
+                         uuid::Uuid::from_bytes(place.device_id),

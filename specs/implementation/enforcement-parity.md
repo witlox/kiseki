@@ -18561,16 +18561,12 @@ One object answered 500 on the node that had been killed. It breaks `I-C8`, and 
   each. **The hang is not explained.** It is noted in `specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md` (#548).
   Owed (low): measure `workflow-advisory.feature:42` against the same round trip without the outage; say in `operational.feature:109`'s error which wait ran out.
 - **Owed:**
-  - *Before `I-C8` can be ENFORCED:* nothing notices if `KISEKI_RAW_DEVICES` is given in another order, or shorter (**to be done right after slice E of `I-L16`**: an operator with a dead disk is led
-    to it, and the start error can only warn). *Default for the build (architect):* the store writes down which devices it has, by the id in the superblock, their size and their order. At the start each device takes
-    the place it had, whatever the order of the list, and a new one comes last. A device that is not there keeps its place and takes no data, and records that point to it are not loaded (and a chunk that was deleted meanwhile must not come back with the device), so that
-    the repair stores those chunks again (`I-D1`, F-I4). The node starts.
+  - *Before `I-C8` can be ENFORCED:* the order and the length of `KISEKI_RAW_DEVICES`. **Done:** see the next section.
   - A broken copy still counts as a copy: for `min_acks` when a chunk is written again, and for the repair. It is not replaced, and the node asks the others at every read (default: a read that finds it writes the good copy over it).
   - A chunk's bytes on the device have a checksum, but its record does not say which. Another write's bytes of the same length pass, and only decryption refuses them (default: the checksum in the record). It needs a power
     loss now, or damage from before this change.
   - After a device's sync has failed, the next one can succeed although data was lost (the system reports it once). A later `fsync` is then told that all is well (default: the device counts as failed until the node starts again, as the record store does).
-  - Space without a record is never reclaimed; the scrub only logs that it ran (default: free it when the store is opened, where all records are known). What was released in
-    the last two intervals before a stop is lost that way, also with a clean stop.
+  - Space without a record is never reclaimed. **Done:** it is free after the next start.
   - With erasure coding, the nonce, tag and epochs of another node's fragment (`envelope_meta`) are in a store that nothing syncs. After a power loss a node can answer with zeros for them, and the
     read takes them from whoever answers first (default: sync that store with the others, and pass over an answer without them).
 
@@ -18664,3 +18660,33 @@ Adds to the default recorded with PR #594 (a node writes down which devices it h
 - To check while building: a chunk that was deleted while the device was away comes back with its record. It must be found by the reclaim sweep, which looks at all shards.
 - A store that has no list yet writes one from the devices that it finds. That start is trusted to have the right order, as today.
 - A device with the wrong id in a known place, or one that is known but smaller than written, stops the start.
+
+### A node starts without a dead device, and repairs what was on it (2026-12-25)
+
+`I-C8` (4) and `I-D1`, right after the fix above, which only stopped the start. No verdict of a lemma moves.
+
+- **Before:** a chunk's place counts over all raw devices of the node. Given in another order, or without the dead one, every record after that point led into another device, and new
+  chunks were written over old ones. Nothing noticed. A node with a dead device did not start, and the way out that suggested itself, a shorter list, destroyed the rest.
+- **Built:** the store writes down its devices with its records: id, size and place (`FjallMetaStore::put_devices`, synced before a new device is used). At the start each has its old place, and a new one comes last (`DevicePool::placed`).
+  A device that is gone keeps its place. Chunks and fragments with a part on it are not served, their records are kept, and their space on the other devices is not given out. When the device comes back, so do they.
+- **Architect defaults:**
+  - The start is refused where records and devices cannot belong together: a device holds data and this store never had it, a device has another size or is there twice, no device is there at all, or one does not open and nothing is
+    written down yet.
+  - The file `chunks/data.dev` is a device like the others. If it is lost, a new one is made and the old one counts as gone. Before, the records then led into the empty file.
+  - A store from before the list takes the devices in the order in which they are given, as until now.
+  - At the start exactly the space that records name is in use. That frees what a write without a record left behind.
+- **Found on the way:** a node could not repair a copy of its own. The scrub's repairer knew only the other nodes, so it counted an error, and the copy came back with the scrub of another node, up to 10 minutes later. `I-D1` says
+  that repair starts at once. **Fixed:** the repairer knows this node too, and a node that started without a device looks at the chunks that have a copy here after 10 s, and again every 10 s until two passes in a row see as many chunks and the second finds every copy, for at most 30 passes (`ScrubScheduler::repair_soon`).
+- **Review (adversary):** nothing that a record names can be freed. It found the opposite, shown by running it, and both are fixed: the space on the living devices of a chunk that was
+  stored again was free at the next start only, so with seven chunks of 64 MiB on four devices four repairs failed with "device full"; and a chunk that was deleted while its device was gone kept its record and its space for good. A
+  held chunk (`retention_holds`) keeps its holds when it is stored again. It also found messages that would have led an operator to wipe the wrong disk, and that the orphan scrub frees nothing
+  (it measures a chunk's age from the start of its own pass; the reclaim sweep does the work). Not changed: a node with one or two members has nobody to repair from, and starts without the data where it used to refuse.
+- **Second review (adversary, of those fixes):** no way to free space twice or too early, also with two writers of a chunk and `sync_per_write` on and off. It found two faults in the repair, shown by running it; both are fixed, with tests that were red:
+  - A pass tried only the *first* missing copy of a chunk. While the node of that copy was down, no other node got its own back, in the periodic scrub neither (older than this change). A pass tries all of them now, whole copies and fragments.
+  - The early repair took "nobody answers" for "nothing to repair" and stopped after one pass, for example when the whole cluster starts at once.
+- **Owed from it (low):** a pass reads a whole chunk before it finds that the node to store it on is down; the row of a chunk is not read again right before its copy is stored, so a chunk that is deleted during a pass of more than 300 s can be stored once more, and leaks.
+- **Tests:** eight new ones and a scenario on three servers ("A node that lost its chunk device starts, and stores its chunks again"). **Mutants:** `I-C8*` (12), `I-D1*` (9) and `I-C2-*come*-back` (3).
+- **Owed (low):** leaving out the *only* raw device selects the file `data.dev`, as it always did, and chunks then go there (the documentation says so now). A fragment that comes back after the master key was rotated and the chunk
+  was written again could be an old one that counts as good (suspected, not shown).
+- **Out of scope, owed:** a device that dies while the server runs: its reads fail and the other nodes answer, but nothing repairs until the next start (default: count it as gone after a failed sync or
+  several failed reads, and start `repair_soon`). A device that is gone for good keeps its place in the list, and its records stay (default: an operator's command that forgets it).

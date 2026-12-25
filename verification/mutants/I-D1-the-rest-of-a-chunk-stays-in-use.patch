@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -922,7 +922,6 @@
+         } else {
+             record.retention_holds = self.holds_of_away(&chunk_id);
+             self.meta.put_chunk(&record)?;
+-            self.replaced_away_chunk(&chunk_id);
+             // DashMap shard lock — a writer for pool A doesn't
+             // contend with a writer for pool B.
+             if let Some(mut p) = self.pools.get_mut(pool) {

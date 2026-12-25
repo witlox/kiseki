@@ -1,11 +1,10 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -377,7 +377,7 @@
-         let in_use: Vec<Extent> = of_chunks
-             .chain(frag_map.values().map(|f| f.extent))
-             .collect();
--        let were_free = device.reserve(&in_use);
-+        let were_free = device.reserve(&in_use[..0]);
-         if were_free > 0 {
-             tracing::warn!(
-                 blocks = were_free,
+@@ -441,7 +441,6 @@
+             // Also what is left of a chunk stays in use: it is whole again
+             // when the device is back.
+             extents.retain(|e| pool.has(e));
+-            in_use.extend_from_slice(&extents);
+             let whole = extents.len() == parts;
+             let entry = ChunkEntry { record, extents };
+             if whole {

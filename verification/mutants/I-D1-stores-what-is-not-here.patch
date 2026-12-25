@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -175,7 +175,7 @@ impl ScrubScheduler {
+                         continue;
+                     }
+                 };
+-                rows.retain(|(_, _, row)| row.placement.contains(&me));
++                let _ = me;
+                 let pass = self.repair_pass(rows).await;
+                 tracing::info!(
+                     chunks = pass.scanned,

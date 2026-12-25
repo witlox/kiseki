@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/pool.rs
++++ b/crates/kiseki-block/src/pool.rs
+@@ -113,7 +113,7 @@
+         }
+         let mut ids: Vec<_> = members.iter().map(|m| m.place.device_id).collect();
+         ids.sort_unstable();
+-        if let Some(twice) = ids.windows(2).find(|two| two[0] == two[1]) {
++        if let Some(twice) = ids.windows(2).find(|two| two[0] == two[1] && known.is_empty()) {
+             return Err(BlockError::WrongDevices(format!(
+                 "two devices have the id {}: one is a copy of the other, or is given twice",
+                 uuid::Uuid::from_bytes(twice[0]),

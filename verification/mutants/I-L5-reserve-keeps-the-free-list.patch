@@ -1,11 +1,12 @@
 --- a/crates/kiseki-block/src/allocator.rs
 +++ b/crates/kiseki-block/src/allocator.rs
-@@ -243,7 +243,7 @@
-                 }
-             }
+@@ -255,9 +255,6 @@
+             corrected.taken += u64::from((is & !was).count_ones());
+             corrected.freed += u64::from((was & !is).count_ones());
          }
--        if were_free > 0 {
-+        if were_free > u64::MAX - 1 {
-             self.rebuild_free_list();
-         }
-         were_free
+-        if corrected != Corrected::default() {
+-            self.rebuild_free_list();
+-        }
+         corrected
+     }
+ 

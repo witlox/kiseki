@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode};
+use kiseki_block::Place;
 use kiseki_common::ids::ChunkId;
 use kiseki_common::locks::LockOrDie;
 
@@ -52,6 +53,7 @@ use crate::error::ChunkError;
 
 const KS_CHUNKS: &str = "chunks";
 const KS_FRAGMENTS: &str = "fragments";
+const KS_DEVICES: &str = "devices";
 
 /// Fjall-backed meta store.
 ///
@@ -63,6 +65,7 @@ pub struct FjallMetaStore {
     db: Database,
     chunks_ks: Keyspace,
     fragments_ks: Keyspace,
+    devices_ks: Keyspace,
     /// Mirrors `PersistentChunkStore::sync_per_write`. Reads
     /// per-write on the commit path, set via
     /// `PersistentChunkStore::set_sync_per_write`.
@@ -123,10 +126,12 @@ impl FjallMetaStore {
         let db = Database::builder(path).open()?;
         let chunks_ks = db.keyspace(KS_CHUNKS, KeyspaceCreateOptions::default)?;
         let fragments_ks = db.keyspace(KS_FRAGMENTS, KeyspaceCreateOptions::default)?;
+        let devices_ks = db.keyspace(KS_DEVICES, KeyspaceCreateOptions::default)?;
         Ok(Self {
             db,
             chunks_ks,
             fragments_ks,
+            devices_ks,
             sync_per_write: AtomicBool::new(true),
             unsynced: Arc::default(),
         })
@@ -179,6 +184,38 @@ impl FjallMetaStore {
         batch.commit()?;
         self.unsynced.changed();
         Ok(())
+    }
+
+    // -- The devices that the records point into ---------------------
+
+    /// The list is only ever added to, so that no record's place moves. It is
+    /// on the disk when this returns.
+    pub fn put_devices(&self, places: &[Place]) -> Result<(), ChunkError> {
+        let mut batch = self.batch_for_write();
+        for (n, place) in (0u32..).zip(places) {
+            let mut value = place.device_id.to_vec();
+            value.extend(place.bytes.to_be_bytes());
+            batch.insert(&self.devices_ks, n.to_be_bytes(), value);
+        }
+        self.commit(batch)?;
+        self.flush()
+    }
+
+    /// In the order of their places. Empty if the store has not written any.
+    pub fn devices(&self) -> Result<Vec<Place>, ChunkError> {
+        let mut places = Vec::new();
+        for entry in self.devices_ks.iter() {
+            let (_, value) = entry.into_inner()?;
+            let split = value.split_first_chunk::<16>();
+            let place = split.and_then(|(id, bytes)| {
+                Some(Place {
+                    device_id: *id,
+                    bytes: u64::from_be_bytes(bytes.try_into().ok()?),
+                })
+            });
+            places.push(place.ok_or_else(|| ChunkError::Io("device list: unreadable".into()))?);
+        }
+        Ok(places)
     }
 
     // -- Chunk-record operations -------------------------------------

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1266,7 +1266,6 @@
+         if indices.is_empty() && away.is_none() && self.refcount(chunk_id).is_err() {
+             return Ok(false);
+         }
+-        indices.extend(away.into_iter().flatten());
+         // The records first, all in one batch: as long as one is there, nobody
+         // else may write where it points.
+         self.meta.remove_chunk_and_fragments(chunk_id, &indices)?;

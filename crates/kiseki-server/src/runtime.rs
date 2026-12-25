@@ -528,21 +528,16 @@ fn nfs_security_gate(
     )
 }
 
-/// All of them, or the server does not start. Where a chunk is, is counted
-/// over all devices in their order. With one left out, every record after it
-/// points into another device, and its space is then freed or written over
-/// there.
-fn open_raw_devices(paths: &[String]) -> Result<Vec<Arc<dyn kiseki_block::DeviceBackend>>, String> {
+/// Each open, or why it is not. What that means the chunk store knows.
+fn open_raw_devices(paths: &[String]) -> Vec<Result<Arc<dyn kiseki_block::DeviceBackend>, String>> {
     let open = |path: &String| {
         let device = kiseki_block::RawBlockDevice::open_or_init(std::path::Path::new(path));
-        match device {
-            Ok(device) => Ok(Arc::new(device) as _),
-            Err(e) => Err(format!(
-                "raw device {path} cannot be opened: {e}. Do not take it out \
-                 of KISEKI_RAW_DEVICES, and do not change the order: the data \
-                 on the other devices would be overwritten"
-            )),
+        let device = device.map(|d| Arc::new(d) as Arc<dyn kiseki_block::DeviceBackend>);
+        if let Ok(ref device) = device {
+            let id = uuid::Uuid::from_bytes(device.device_id());
+            tracing::info!(%path, device = %id, "chunk store: raw device open");
         }
+        device.map_err(|e| format!("{path} of KISEKI_RAW_DEVICES cannot be opened: {e}"))
     };
     paths.iter().map(open).collect()
 }
@@ -1777,6 +1772,7 @@ pub async fn run_main(
     // section further down can write into the same scope.
     let mut comp_flusher_for_fsync: Option<kiseki_composition::persistent::FjallFlusher> = None;
     let mut chunk_device: Option<std::sync::Arc<dyn kiseki_block::DeviceBackend>> = None;
+    let mut lacks_a_device = false;
     let mut chunk_flusher_for_fsync: Option<kiseki_chunk::ChunkFlusher> = None;
 
     // GH #39 wiring: the `io_uring` Cargo feature on `kiseki-block`
@@ -1831,8 +1827,7 @@ pub async fn run_main(
         // `KISEKI_CHUNK_DEVICE_BYTES` (default 4 GiB). The hard-coded
         // 4 GiB file was GH #115 — it capped every node at 4 GiB and
         // silently ignored the provisioned NVMe.
-        let device: std::sync::Arc<dyn kiseki_block::DeviceBackend> = if cfg.raw_devices.is_empty()
-        {
+        let devices = if cfg.raw_devices.is_empty() {
             let dev_path = dir.join("chunks").join("data.dev");
             let size = std::env::var("KISEKI_CHUNK_DEVICE_BYTES")
                 .ok()
@@ -1843,23 +1838,19 @@ pub async fn run_main(
                 size_gb = size / (1024 * 1024 * 1024),
                 "chunk store: file-backed device (no KISEKI_RAW_DEVICES configured)",
             );
-            kiseki_block::open_or_init_device(&dev_path, size)
-                .map_err(|e| format!("chunk device backend init: {e}"))?
+            let device = kiseki_block::open_or_init_device(&dev_path, size)
+                .map_err(|e| format!("chunk device backend init: {e}"))?;
+            vec![Ok(device)]
         } else {
-            let members = open_raw_devices(&cfg.raw_devices)?;
-            let n_members = members.len();
-            let pool = kiseki_block::DevicePool::new(members)
-                .map_err(|e| format!("device pool init: {e}"))?;
-            let total = kiseki_block::DeviceBackend::capacity(&pool).1;
-            tracing::info!(
-                devices = n_members,
-                total_gb = total / (1024 * 1024 * 1024),
-                "chunk store: raw block-device pool (KISEKI_RAW_DEVICES)",
-            );
-            std::sync::Arc::new(pool)
+            open_raw_devices(&cfg.raw_devices)
         };
-        let store = kiseki_chunk::PersistentChunkStore::from_device(device, &meta_path)
-            .map_err(|e| format!("persistent chunk store from_device: {e}"))?;
+        let store = kiseki_chunk::PersistentChunkStore::from_devices(devices, &meta_path)
+            .map_err(|e| format!("persistent chunk store: {e}"))?;
+        tracing::info!(
+            devices = store.device_handle().device_breakdown().len(),
+            total_gb = store.device_handle().capacity().1 / (1024 * 1024 * 1024),
+            "chunk store: open",
+        );
         // Receiver-side write_chunk phase histogram so /metrics shows
         // dedup_check / extent_io / save_meta / device_sync per write.
         store.set_write_phase_metric(Arc::new(
@@ -1879,6 +1870,7 @@ pub async fn run_main(
         // data and records rather than waiting for the periodic task.
         chunk_flusher_for_fsync = Some(flusher.clone());
         chunk_device = Some(store.device_handle());
+        lacks_a_device = store.lacks_a_device();
         let flush_interval_ms = std::env::var("KISEKI_CHUNK_FLUSH_INTERVAL_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -2470,6 +2462,7 @@ pub async fn run_main(
     // a parallel by-id index for HasFragment + repair calls.
     let fabric_peers_for_scrub: Vec<Arc<dyn kiseki_chunk_cluster::FabricPeer>> =
         fabric_peers.iter().map(Arc::clone).collect();
+    let mut peers_and_self = fabric_peers_for_scrub.clone();
     // D28k (`I-N5`): the chunk evacuator copies slots to and from any
     // node, this one included, so it also gets a loopback peer to the
     // local fabric listener: the same handler every remote copy reaches.
@@ -2498,8 +2491,7 @@ pub async fn run_main(
                             as Arc<dyn kiseki_chunk_cluster::FabricPeer>
                     })
             };
-            let mut all = fabric_peers_for_scrub.clone();
-            all.extend(own);
+            peers_and_self.extend(own);
             crate::drain_driver::ChunkEvacuation {
                 nodes: cfg.raft_peers.iter().map(|(n, _)| *n).collect(),
                 strategy: durability.strategy,
@@ -2508,7 +2500,7 @@ pub async fn run_main(
                         .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
                 ),
                 repairer: Arc::new(kiseki_chunk_cluster::FabricRepairer::new(
-                    &all,
+                    &peers_and_self,
                     bootstrap_tenant_for_cluster,
                     "default".into(),
                 )),
@@ -2593,7 +2585,7 @@ pub async fn run_main(
             );
             let scrub_repairer: Arc<dyn kiseki_chunk_cluster::Repairer> =
                 Arc::new(kiseki_chunk_cluster::FabricRepairer::new(
-                    &fabric_peers_for_scrub,
+                    &peers_and_self,
                     bootstrap_tenant_for_cluster,
                     "default".into(),
                 ));
@@ -2635,6 +2627,10 @@ pub async fn run_main(
             // is a runtime-wide concern tracked in
             // `specs/escalations/`.
             std::mem::drop((scrub_shutdown_tx, scrub_handle));
+            if lacks_a_device {
+                let pause = std::time::Duration::from_secs(10);
+                drop(Arc::clone(&scheduler).repair_soon(cfg.node_id, pause, 30));
+            }
             tracing::info!(
                 "scrub scheduler: spawned (orphan + under-replication, 10-min cadence, drain-on-shutdown)",
             );
@@ -5086,26 +5082,7 @@ mod startup_peer_verdict_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{nfs_security_gate, open_raw_devices};
-
-    /// I-C8. A pool without one of its devices counts every place after it
-    /// from another start.
-    #[test]
-    fn a_node_does_not_start_without_one_of_its_devices() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = ["a", "gone", "b"].map(|name| {
-            let path = dir.path().join(name);
-            if name != "gone" {
-                let file = std::fs::File::create(&path).unwrap();
-                file.set_len(32 << 20).unwrap();
-            }
-            path.to_str().unwrap().to_owned()
-        });
-        let refused = open_raw_devices(&paths).err().expect("it starts");
-        assert!(refused.contains("gone"), "{refused}");
-        let there = [paths[0].clone(), paths[2].clone()];
-        assert_eq!(open_raw_devices(&there).unwrap().len(), 2);
-    }
+    use super::nfs_security_gate;
 
     /// ADR-038 §D4.2.4 and I-T1: a TLS cluster refuses the plaintext NFS
     /// fallback, since another tenant could reach the bootstrap tenant's

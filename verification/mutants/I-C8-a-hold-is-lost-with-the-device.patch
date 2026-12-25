@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -920,7 +920,6 @@
+             // No record ever named what we wrote.
+             free_all(&*self.device, &extents);
+         } else {
+-            record.retention_holds = self.holds_of_away(&chunk_id);
+             self.meta.put_chunk(&record)?;
+             self.replaced_away_chunk(&chunk_id);
+             // DashMap shard lock — a writer for pool A doesn't

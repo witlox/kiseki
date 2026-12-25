@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub.rs
+@@ -523,7 +523,7 @@ impl UnderReplicationScrub {
+                     }
+                     let slots = (0..).zip(cp.placement.iter().zip(&presence));
+                     let mut stored = Vec::new();
+-                    for (index, (&peer, _)) in slots.filter(|(_, (_, there))| !**there) {
++                    for (index, (&peer, _)) in slots.filter(|(_, (_, there))| !**there).take(1) {
+                         let repair = repairer.repair_ec(
+                             cp.chunk_id,
+                             &healthy_peers,

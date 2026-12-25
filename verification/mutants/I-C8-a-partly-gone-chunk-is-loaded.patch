@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -442,7 +442,7 @@
+             // when the device is back.
+             extents.retain(|e| pool.has(e));
+             in_use.extend_from_slice(&extents);
+-            let whole = extents.len() == parts;
++            let whole = !extents.is_empty() && parts > 0;
+             let entry = ChunkEntry { record, extents };
+             if whole {
+                 chunk_map.insert(id, entry);

@@ -141,15 +141,70 @@ impl ScrubScheduler {
         // so chunks recorded in any other shard were never repaired, and
         // the orphan scrub judged them unreferenced.
         let shards = (self.shards)();
-        let mut rows: ChunkRows = Vec::new();
-        for shard in &shards {
+        let rows = self.rows(&shards).await?;
+        let orphan = self.orphan_pass(&shards, &rows).await;
+        Ok(ScrubReport {
+            orphan,
+            under_replication: self.repair_pass(rows).await,
+        })
+    }
+
+    /// Stores the copies again that node `me` has lost, soon after a start
+    /// without one of its devices (I-D1). The other nodes find them too, but
+    /// at their next periodic pass.
+    ///
+    /// At first neither all rows nor all nodes may be there, and a node that
+    /// does not answer looks like one without copies. So it goes on until two
+    /// passes in a row see the same number of chunks and the second finds all
+    /// copies, or `passes` are over. The periodic pass finds what is left.
+    #[must_use]
+    pub fn repair_soon(
+        self: Arc<Self>,
+        me: u64,
+        pause: Duration,
+        passes: u32,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut seen = 0;
+            for _ in 0..passes {
+                tokio::time::sleep(pause).await;
+                let mut rows = match self.rows(&(self.shards)()).await {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "repair after a lost device: tried again");
+                        continue;
+                    }
+                };
+                rows.retain(|(_, _, row)| row.placement.contains(&me));
+                let pass = self.repair_pass(rows).await;
+                tracing::info!(
+                    chunks = pass.scanned,
+                    repaired = pass.repaired,
+                    errors = pass.repair_errors,
+                    lost = pass.lost,
+                    "repair after a lost device",
+                );
+                if pass.scanned > 0 && pass.healthy == pass.scanned && pass.scanned == seen {
+                    return;
+                }
+                seen = pass.scanned;
+            }
+        })
+    }
+
+    async fn rows(&self, shards: &[ShardId]) -> Result<ChunkRows, kiseki_log::error::LogError> {
+        let mut rows = ChunkRows::new();
+        for shard in shards {
             rows.extend(self.log.cluster_chunk_state_iter(*shard).await?);
         }
+        Ok(rows)
+    }
 
+    async fn orphan_pass(&self, shards: &[ShardId], rows: &ChunkRows) -> OrphanScrubReport {
         // Orphan scrub: walk the local store against the live rows of
         // every shard. With no shard to read, every chunk would look
         // unreferenced, so the pass deletes nothing (fail closed).
-        let orphan = if shards.is_empty() {
+        if shards.is_empty() {
             tracing::warn!("scrub: no shard to read; orphan scrub skipped");
             crate::scrub::OrphanScrubReport::default()
         } else {
@@ -165,13 +220,15 @@ impl ScrubScheduler {
             OrphanScrub::new(self.orphan_policy)
                 .run(&local_ids, &oracle, self.deleter.as_ref())
                 .await
-        };
+        }
+    }
 
+    async fn repair_pass(&self, rows: ChunkRows) -> UnderReplicationReport {
         // Under-replication scrub: ask the peer oracle about each row's
         // placement. Phase 16e step 3: dispatch on configured strategy —
         // EC mode uses run_ec with original_len from each row,
         // Replication-N uses run.
-        let under_replication = if let Some(strategy) = self.strategy {
+        if let Some(strategy) = self.strategy {
             let candidates: Vec<ChunkPlacementWithLen> = rows
                 .into_iter()
                 .filter(|(_, _, e)| !e.tombstoned && !e.placement.is_empty())
@@ -205,12 +262,7 @@ impl ScrubScheduler {
                     self.repairer.as_ref(),
                 )
                 .await
-        };
-
-        Ok(ScrubReport {
-            orphan,
-            under_replication,
-        })
+        }
     }
 
     /// Trigger a scrub pass *now* without disrupting the periodic
@@ -616,6 +668,98 @@ mod tests {
             *self.repairs.lock().unwrap() += 1;
             Ok(())
         }
+    }
+
+    /// Copies of one chunk on nodes 1 to 3. No node answers the first look, and
+    /// the first repair fails.
+    #[derive(Default)]
+    struct Copies {
+        there: Mutex<Vec<bool>>,
+        looks: Mutex<u32>,
+        repairs: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl FragmentAvailabilityOracle for Copies {
+        async fn check(&self, _chunk_id: ChunkId, _peer_ids: &[u64]) -> Vec<bool> {
+            let mut looks = self.looks.lock().unwrap();
+            *looks += 1;
+            if *looks == 1 {
+                return vec![false; 3];
+            }
+            self.there.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Repairer for Copies {
+        async fn repair(&self, _chunk_id: ChunkId, _from: u64, to: u64) -> Result<(), String> {
+            let mut repairs = self.repairs.lock().unwrap();
+            *repairs += 1;
+            if *repairs == 1 {
+                return Err("not up yet".into());
+            }
+            self.there.lock().unwrap()[usize::try_from(to).unwrap() - 1] = true;
+            Ok(())
+        }
+    }
+
+    /// I-D1. After a start without a device the lost copies are stored again
+    /// at once, all of them, also if a first try comes too early.
+    #[tokio::test(start_paused = true)]
+    async fn lost_copies_are_stored_again_soon_after_the_start() {
+        let entry = ClusterChunkStateEntry {
+            refcount: 1,
+            placement: vec![1, 2, 3],
+            tombstoned: false,
+            created_ms: 0,
+            original_len: 0,
+            relocated: false,
+        };
+        let copies = |there: [bool; 3]| {
+            Arc::new(Copies {
+                there: Mutex::new(there.to_vec()),
+                ..Default::default()
+            })
+        };
+        let scheduler = |copies: &Arc<Copies>| {
+            Arc::new(ScrubScheduler::new(
+                Arc::new(FakeLog {
+                    single: HashMap::new(),
+                    iter: vec![(OrgId(uuid::Uuid::from_u128(1)), cid(0xE1), entry.clone())],
+                    by_shard: HashMap::new(),
+                }),
+                Arc::new(FakeLocalChunks {
+                    chunk_ids: Vec::new(),
+                }),
+                Arc::clone(copies) as Arc<dyn FragmentAvailabilityOracle>,
+                Arc::new(FakeDeleter::default()),
+                Arc::clone(copies) as Arc<dyn Repairer>,
+                one_shard(),
+                OrphanScrubPolicy::default(),
+                UnderReplicationPolicy {
+                    target_copies: 3,
+                    min_acks: 2,
+                },
+            ))
+        };
+        let pause = Duration::from_secs(10);
+        let lost = copies([true, false, false]);
+        let started = tokio::time::Instant::now();
+        scheduler(&lost).repair_soon(3, pause, 30).await.unwrap();
+        assert_eq!(*lost.there.lock().unwrap(), [true; 3]);
+        // Nobody there, one of two stored, the other, all there.
+        assert_eq!(started.elapsed(), pause * 4);
+
+        // It ends where a repair never works.
+        let hopeless = copies([false; 3]);
+        scheduler(&hopeless).repair_soon(3, pause, 7).await.unwrap();
+        assert_eq!(*hopeless.looks.lock().unwrap(), 7);
+
+        // It leaves alone what is not on this node.
+        let others = copies([true, false, false]);
+        scheduler(&others).repair_soon(4, pause, 7).await.unwrap();
+        assert_eq!(*others.looks.lock().unwrap(), 0);
     }
 
     struct DeadPeerOracle;

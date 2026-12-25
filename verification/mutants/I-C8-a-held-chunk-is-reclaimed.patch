@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1303,7 +1303,7 @@
+             let entry = chunks.get(chunk_id);
+             entry.is_some_and(|e| !e.record.retention_holds.is_empty())
+         };
+-        if held || !self.holds_of_away(chunk_id).is_empty() {
++        if held {
+             return Err(ChunkError::RetentionHoldActive(*chunk_id));
+         }
+         self.delete_chunk_force(chunk_id)
