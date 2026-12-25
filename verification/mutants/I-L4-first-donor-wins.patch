@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-composition/src/base_transfer.rs b/crates/kiseki-composition/src/base_transfer.rs
-index bede8bdc..2023061d 100644
+index 16985289..90b4f186 100644
 --- a/crates/kiseki-composition/src/base_transfer.rs
 +++ b/crates/kiseki-composition/src/base_transfer.rs
-@@ -337,7 +337,7 @@ async fn pull_from(
-                 namespaces,
+@@ -349,7 +349,7 @@ async fn pull_from(
              } => {
                  if page == 0 {
+                     base.given = given;
 -                    if last_applied < at_least.0 {
 +                    if last_applied < at_least.0.min(1) {
                          return Err(format!(

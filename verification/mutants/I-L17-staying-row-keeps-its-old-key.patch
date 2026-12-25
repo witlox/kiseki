@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/storage.rs b/crates/kiseki-composition/src/persistent/storage.rs
+index 58271bcb..045a87b8 100644
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -490,7 +490,7 @@ impl GivenPart {
+         } else {
+             row.refs_in
+         };
+-        (goes || key != row.hashed_key).then(|| {
++        goes.then(|| {
+             let row = Composition {
+                 hashed_key: key,
+                 refs_in,

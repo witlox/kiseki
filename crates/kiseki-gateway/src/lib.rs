@@ -22,6 +22,7 @@
 
 pub mod delta_codec;
 pub mod error;
+mod logged_change;
 pub mod master_keys;
 pub mod mem_gateway;
 pub mod metrics;

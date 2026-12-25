@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..61df82b2 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1165,7 +1165,7 @@ impl CompositionHydrator {
+                         }
+                         // Alone, after all that comes before it.
+                         OperationType::ShardCut
+-                            if last_applied_in_batch != self.last_applied_cache =>
++                            if last_applied_in_batch.0 == u64::MAX =>
+                         {
+                             break;
+                         }

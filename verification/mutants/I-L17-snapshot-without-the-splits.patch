@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index 4fc0dd30..438e344c 100644
+index 5df57fc2..d033992b 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1500,7 +1500,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
+@@ -1512,7 +1512,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
              inner.newly_tombstoned = dead.collect();
          }
          if let Some(s) = splits {
 -            inner.splits = s.splits;
 +            drop(s.splits);
              inner.unborn = s.unborn;
+             inner.born = s.born;
          }
-         if let Some(t) = topology {

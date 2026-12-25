@@ -151,6 +151,8 @@ impl MemShardStore {
             config,
             range_start: [0u8; 32],
             range_end: [0xff; 32],
+            born: Vec::new(),
+            children: Vec::new(),
         };
         let mut shards = self.shards.lock().lock_or_die("store.shards");
         // Idempotent: don't overwrite if the shard already exists
@@ -331,6 +333,8 @@ impl MemShardStore {
             config,
             range_start: midpoint,
             range_end: old_end,
+            born: Vec::new(),
+            children: Vec::new(),
         };
 
         shards.insert(

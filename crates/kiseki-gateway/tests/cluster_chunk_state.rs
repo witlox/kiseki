@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex};
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::{AsyncChunkOps, ChunkError};
 use kiseki_chunk_cluster::ec::EcStrategy;
-use kiseki_common::ids::{ChunkId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::ids::{
+    ChunkId, CompositionId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId,
+};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
@@ -29,6 +31,7 @@ use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::ops::{GatewayOps, WriteRequest};
+use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
 use kiseki_log::traits::{
@@ -114,8 +117,14 @@ impl LogOps for RecordingLog {
     }
 
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
+        // A delete follows the write of its object.
+        let seq = if req.operation == OperationType::Delete {
+            2
+        } else {
+            1
+        };
         self.plain_calls.lock().unwrap().push(req);
-        Ok(SequenceNumber(1))
+        Ok(SequenceNumber(seq))
     }
 
     async fn append_chunk_and_delta(
@@ -135,8 +144,14 @@ impl LogOps for RecordingLog {
         &self,
         req: AppendDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
+        // A delete follows the write of its object.
+        let seq = if req.operation == OperationType::Delete {
+            2
+        } else {
+            1
+        };
         self.plain_calls.lock().unwrap().push(req);
-        Ok(SequenceNumber(1))
+        Ok(SequenceNumber(seq))
     }
 
     async fn append_chunk_and_delta_with_forwarding(
@@ -564,6 +579,27 @@ async fn single_node_gateway_emits_empty_placement() {
     );
 }
 
+/// Delete the object, beside a hydrator that applies the Delete.
+async fn delete(log: &RecordingLog, gw: &InMemoryGateway, id: CompositionId) {
+    let hydrator = async {
+        let delete = loop {
+            let last = log.plain_calls.lock().unwrap().last().cloned();
+            match last.filter(|d| d.operation == OperationType::Delete) {
+                Some(delete) => break delete,
+                None => tokio::time::sleep(std::time::Duration::from_millis(2)).await,
+            }
+        };
+        let delete = AppendChunkAndDeltaRequest {
+            delta: delete,
+            new_chunks: Vec::new(),
+            inline_payloads: Vec::new(),
+        };
+        hydrate::apply_at(gw, delete, 2).await;
+    };
+    let (deleted, ()) = tokio::join!(gw.delete(test_tenant(), test_namespace(), id), hydrator);
+    deleted.expect("delete");
+}
+
 /// RED: composition delete must emit `decrement_chunk_refcount` for
 /// every chunk the composition referenced. This is the cluster-wide
 /// counterpart to the local refcount drop the gateway already does;
@@ -602,9 +638,7 @@ async fn composition_delete_emits_decrement_for_each_chunk() {
 
     let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
     hydrate::apply(&gw, write).await;
-    gw.delete(test_tenant(), test_namespace(), resp.composition_id)
-        .await
-        .expect("delete");
+    delete(&log, &gw, resp.composition_id).await;
 
     let dec_calls = log.decrement_calls.lock().unwrap();
     assert_eq!(
@@ -744,9 +778,7 @@ async fn a_delete_leaves_the_bytes_to_each_node() {
 
     let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
     hydrate::apply(&gw, write).await;
-    gw.delete(test_tenant(), test_namespace(), resp.composition_id)
-        .await
-        .expect("delete");
+    delete(&log, &gw, resp.composition_id).await;
 
     let released = log.decrement_calls.lock().unwrap().clone();
     let expected = (test_shard(), test_tenant(), ChunkId(chunk_id));
@@ -805,9 +837,7 @@ async fn delete_on_follower_forwards_refcount_decrement_to_leader() {
 
     let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
     hydrate::apply(&gw, write).await;
-    gw.delete(test_tenant(), test_namespace(), resp.composition_id)
-        .await
-        .expect("delete");
+    delete(&log, &gw, resp.composition_id).await;
 
     // The local attempt was made (and refused with the forward hint)...
     assert_eq!(
@@ -868,9 +898,7 @@ async fn non_tombstone_decrement_does_not_fan_out() {
 
     let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
     hydrate::apply(&gw, write).await;
-    gw.delete(test_tenant(), test_namespace(), resp.composition_id)
-        .await
-        .expect("delete");
+    delete(&log, &gw, resp.composition_id).await;
 
     assert!(
         chunks.fanout_calls.lock().unwrap().is_empty(),

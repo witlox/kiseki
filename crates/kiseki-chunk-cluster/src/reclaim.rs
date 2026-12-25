@@ -62,7 +62,7 @@ impl ReclaimSweep {
     /// A shard could not be read, or not be caught up with: nothing more is
     /// freed in this pass, and the chunks stay dying.
     pub async fn run_once(&self) -> Result<u64, LogError> {
-        let shards = (self.shards)();
+        let mut shards = (self.shards)();
         let mut tenants = self.tenants.lock().await;
         for shard in &shards {
             for (tenant, chunk_id) in self.log.take_tombstoned_chunks(*shard).await? {
@@ -88,8 +88,16 @@ impl ReclaimSweep {
         if due.is_empty() || !self.local.may_reclaim().await {
             return Ok(0);
         }
-        for shard in &shards {
-            self.catch_up(*shard).await?;
+        // A shard that was split has its later rows in another one. If that is
+        // not here, it cannot be caught up with, and nothing is freed.
+        let mut next = 0;
+        while let Some(shard) = shards.get(next).copied() {
+            next += 1;
+            for child in self.catch_up(shard).await? {
+                if !shards.contains(&child) {
+                    shards.push(child);
+                }
+            }
         }
         let mut freed = 0;
         for chunk_id in due {
@@ -136,14 +144,18 @@ impl ReclaimSweep {
     }
 
     /// Until this node's replica has every write acknowledged before now: one
-    /// that lags may not have the row that keeps a chunk.
-    async fn catch_up(&self, shard: ShardId) -> Result<(), LogError> {
+    /// that lags may not have the row that keeps a chunk. Returns the shards
+    /// that this one was split into.
+    async fn catch_up(&self, shard: ShardId) -> Result<Vec<ShardId>, LogError> {
         let caught_up = async {
             let tip = self.log.read_barrier(shard).await?;
-            while self.log.shard_health(shard).await?.tip < tip {
+            loop {
+                let here = self.log.shard_health(shard).await?;
+                if here.tip >= tip {
+                    return Ok(here.children);
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Ok(())
         };
         let waited = tokio::time::timeout(CATCH_UP_LIMIT, caught_up).await;
         waited.unwrap_or(Err(LogError::LeaderUnavailable(shard)))
@@ -172,12 +184,25 @@ mod tests {
     struct LaggingReplica {
         here: AtomicU64,
         leader: bool,
+        child: Child,
     }
+
+    /// The shard this one gave a part of its keys to.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Child {
+        None,
+        /// It is here and has the chunk's live row.
+        Here,
+        NotHere,
+    }
+
+    const SPLIT_OFF: ShardId = ShardId(uuid::Uuid::from_u128(2));
 
     #[async_trait::async_trait]
     impl LogOps for LaggingReplica {
         async fn read_barrier(&self, shard: ShardId) -> Result<SequenceNumber, LogError> {
-            let tip = self.leader.then_some(SequenceNumber(TIP));
+            let led = self.leader && (shard != SPLIT_OFF || self.child == Child::Here);
+            let tip = led.then_some(SequenceNumber(TIP));
             tip.ok_or(LogError::LeaderUnavailable(shard))
         }
         async fn shard_health(&self, shard_id: ShardId) -> Result<ShardInfo, LogError> {
@@ -194,6 +219,11 @@ mod tests {
                 config: ShardConfig::default(),
                 range_start: [0; 32],
                 range_end: [0xff; 32],
+                born: Vec::new(),
+                children: match self.child {
+                    Child::None => Vec::new(),
+                    Child::Here | Child::NotHere => vec![SPLIT_OFF],
+                },
             })
         }
         async fn take_tombstoned_chunks(
@@ -204,11 +234,14 @@ mod tests {
         }
         async fn cluster_chunk_state_get(
             &self,
-            _: ShardId,
+            shard: ShardId,
             _: OrgId,
             _: ChunkId,
         ) -> Result<Option<ClusterChunkStateEntry>, LogError> {
-            let live = self.here.load(SeqCst) > TIP;
+            let live = match self.child {
+                Child::None => self.here.load(SeqCst) > TIP,
+                Child::Here | Child::NotHere => shard == SPLIT_OFF,
+            };
             Ok(Some(ClusterChunkStateEntry {
                 refcount: u64::from(live),
                 placement: vec![1],
@@ -269,6 +302,14 @@ mod tests {
     /// One pass over a replica that lags. Its result, and whether the bytes
     /// are still there.
     async fn sweep_once(leader: bool, holds: usize) -> (Result<u64, LogError>, bool) {
+        sweep_split(leader, holds, Child::None).await
+    }
+
+    async fn sweep_split(
+        leader: bool,
+        holds: usize,
+        child: Child,
+    ) -> (Result<u64, LogError>, bool) {
         let fence = Arc::new(ReclaimFence::open_without_holds());
         fence.set_held(holds);
         let dying = Arc::new(DyingChunks::new(Duration::ZERO));
@@ -290,6 +331,7 @@ mod tests {
         let log = Arc::new(LaggingReplica {
             here: AtomicU64::new(0),
             leader,
+            child,
         });
         let shard = ShardId(uuid::Uuid::from_u128(1));
         let shards: ShardSource = Arc::new(move || vec![shard]);
@@ -303,6 +345,17 @@ mod tests {
         let (pass, there) = sweep_once(true, 0).await;
         assert_eq!(pass.unwrap(), 0);
         assert!(there, "a write this node had not seen references the chunk");
+    }
+
+    /// @lemma I-L17, I-C2. The list of shards was made before the split.
+    #[tokio::test]
+    async fn a_shard_that_was_split_off_keeps_its_chunks() {
+        let (pass, there) = sweep_split(true, 0, Child::Here).await;
+        assert_eq!(pass.unwrap(), 0);
+        assert!(there, "the new shard's row references the chunk");
+        let (pass, there) = sweep_split(true, 0, Child::NotHere).await;
+        assert!(pass.is_err());
+        assert!(there);
     }
 
     #[tokio::test]

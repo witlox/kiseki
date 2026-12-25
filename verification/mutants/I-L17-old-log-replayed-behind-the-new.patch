@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..87310b8b 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1029,7 +1029,7 @@ impl CompositionHydrator {
+             .compositions
+             .with_storage_locked(|s| s.base_from(shard_id));
+         match base_from {
+-            Ok(cut) if cut > self.last_applied_cache => {
++            Ok(cut) if cut.0 == u64::MAX => {
+                 return self.enter_halt_mode(shard_id, from.0, cut.0 + 1);
+             }
+             Ok(_) => {}

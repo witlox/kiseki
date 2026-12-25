@@ -204,6 +204,8 @@ mod tests {
             },
             range_start: [0u8; 32],
             range_end: [0xFFu8; 32],
+            born: Vec::new(),
+            children: Vec::new(),
         }
     }
 

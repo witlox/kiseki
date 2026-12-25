@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..d4321ab3 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1831,7 +1831,7 @@ fn try_change(
+         // A flush may have been first in the log: then this removes what that
+         // stored, and not the object that the sender saw.
+         if let Some(row) = staging.view(store, object)? {
+-            staging.remove_by(store, Judged::Change(id), &row);
++            staging.remove(row.id); // MUTANT
+         }
+         return Ok(Outcome::Made);
+     };

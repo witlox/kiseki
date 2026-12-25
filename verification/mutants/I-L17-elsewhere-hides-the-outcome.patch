@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydration_signal.rs b/crates/kiseki-composition/src/hydration_signal.rs
+index 6ae5ffac..e41302ed 100644
+--- a/crates/kiseki-composition/src/hydration_signal.rs
++++ b/crates/kiseki-composition/src/hydration_signal.rs
+@@ -199,7 +199,7 @@ impl HydrationSignal {
+         match of {
+             // A place in the log is judged one way.
+             Judged::Entry(..) => found.next(),
+-            Judged::Change(_) => found.max(),
++            Judged::Change(_) => found.min(),
+         }
+     }
+ 

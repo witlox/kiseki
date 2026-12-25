@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..e020c45f 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1473,7 +1473,7 @@ impl CompositionHydrator {
+             if self.was_given_rows() {
+                 return true;
+             }
+-            if there < split.cut && (there.0 > 0 || log.shard_health(split.of).await.is_ok()) {
++            if there.0 == u64::MAX && log.shard_health(split.of).await.is_ok() {
+                 self.waits(&format!(
+                     "for the rows from shard {}, which is at {} and gives them at {}",
+                     split.of.0, there.0, split.cut.0

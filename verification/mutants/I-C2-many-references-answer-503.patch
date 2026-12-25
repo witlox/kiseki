@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..9d1681bd 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3437,7 +3437,7 @@ impl InMemoryGateway {
+             }
+             Ok(Err(e)) => Err(GatewayError::Upstream(format!("{what}: {e}"))),
+             // It may be applied, with many references still to give up.
+-            Err(_) => told.try_recv().map_err(|_| {
++            Err(_) => told.try_recv().ok().filter(|_| false).ok_or(()).map_err(|()| { // MUTANT
+                 let text = format!("I-V2: {what}: not applied here in time");
+                 GatewayError::ServiceUnavailable(text)
+             }),

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..d3ac0572 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1465,7 +1465,7 @@ impl CompositionHydrator {
+     /// behind the cut, only a base brings them.
+     async fn awaits_its_rows(&mut self, log: &(impl LogOps + ?Sized), born: &[Born]) -> bool {
+         let here = self.last_applied_cache;
+-        for split in born.iter().filter(|b| here < b.cut) {
++        for split in born.iter().rev().take(1).filter(|b| here < b.cut) {
+             let Ok(there) = self.compositions.applied(split.of) else {
+                 return true;
+             };

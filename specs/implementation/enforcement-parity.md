@@ -18201,3 +18201,47 @@ more than 200 ms, that one is left out each time, and the split is given up. Not
 - a shard in maintenance refuses the birth: decide what a split does then;
 - `compact_shard` keeps the newest entry of each key, and a cut has the midpoint as its key. Nothing shipped calls it. Whoever wires it
   has to leave the entries out that do not go by a key.
+
+**D2, the rows, built (2026-12-25)** (`kiseki-composition`, `kiseki-gateway`, `kiseki-chunk-cluster`):
+- a cut is one batch (`give_rows`): the rows of the part, both positions, and the record of the part. The new shard's hydrator waits for every
+  shard in its line of descent, leaves the durable halt when its rows come, and takes a base only if this node has none of them;
+- an entry changes only rows of its own shard (`Staging::is_elsewhere`). Its third outcome, `Outcome::Elsewhere`, sends a delete or a
+  rename to the shard that has the row now;
+- a row says where its references are counted (`refs_in`; row schema 5, base transfer 5);
+- both read floors, and reclaim, go on to the shards that a shard was split into.
+
+**Architect defaults with it** (the owner may reverse any; the reasons are in ADR-033 §3a):
+- *a delete answers when this node has applied it,* within 10 s, and else 503. Before, it answered once the Delete was in the log. An
+  S3 `DELETE` thus takes as long as the hydrator needs, as a rename always did. It is the price for knowing what became of it.
+  When too many deletes wait, only the reads' wait is lost now; before, the references leaked;
+- a flush whose file has moved answers 503;
+- rows of a shard that the node no longer hosts hold the new shard up for ever, with an alarm after 30 s and no loss;
+- a shard must not be retired while a row names it in `refs_in` (#338);
+- references are released by a task that outlives the request (10 minutes at most). A node that stops in between leaks them.
+
+**Adversary review of it: "change first", eight findings, all real, seven fixed in full and one with a limit left.**
+- D2-1 (high): a file renamed from an upper to a lower name before the cut stayed in the old shard under the upper key. Every later delete
+  or rename went to the new shard and got 503 for ever. At the cut every named row now gets its name's key.
+- D2-2, D2-4: the gateway released what it had read before, so twice or on the wrong shard. The hydrator now says what an entry removed
+  (`hydration_signal::Removed`), and that is released once. Both faults were possible without a split.
+- D2-3: a delete whose client left, or whose wait ran out, never released. A task does it now (`kiseki-gateway::logged_change`). Limit: a node that
+  stops in between. That needs a record in the log or a sweep over the counts; owed, low.
+- D2-5: the bytes of small objects were not repaired for rows that changed shards. The note of missing bytes goes on to the new shard.
+- D2-6: two confirmations at once could take a new shard off the reads' list. The list is read and stored under one lock. No test: the
+  window is a few instructions wide.
+- D2-7: a shard that waited for its rows said nothing. It does after 30 s.
+- D2-8: 8192 outcomes were fewer than one batch can have (20,000). Now 32,768.
+- Not tested: that the repair of a new shard looks at the old shard's chunk records. Without it only an error message is wrong.
+
+**Second look: "change first" for one, five findings, all fixed.**
+- E1 (medium, without a split too, brought by the fix of D2-3): the deadline covered the release, one Raft entry for each chunk. A delete of an
+  object with thousands of chunks would have answered 503 after it had succeeded. The outcome now counts from when it is known.
+- E2 (medium once splits run): a member whose rows of the new shard had not come yet passed as one that has every byte and every row, for the
+  repair and for the drain. It does not until its hydrator is at the last cut in the line.
+- E3 (low): a node that lacks bytes and does not host the new shard stops at the cut. It says so now; ADR-033 §3a has the limit.
+- E4 (low): after a long stall a removal could be forgotten before the task looked, without a word. The task is woken by the batch, and logs it.
+- E5 (low): the list of removals was scanned under one lock for every batch. It is a map now.
+
+*For D3 from it:* a flush that is refused by range must become "ask again" and not an I/O error (`keep_or_drop` in `nfs_ops.rs` drops the client's
+data today); what a node does that will never host the new shard.
+

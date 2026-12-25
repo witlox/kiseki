@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..cdd6feaa 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1535,7 +1535,7 @@
+@@ -1858,7 +1858,7 @@ fn try_change(
          }
      }
      // The store drops the name the object had, and its file goes along.
 -    staging.bind_name(ns, to, object, object, None);
 +    let _ = (ns, to); // MUTANT
-     Ok(true)
+     Ok(Outcome::Made)
  }
  

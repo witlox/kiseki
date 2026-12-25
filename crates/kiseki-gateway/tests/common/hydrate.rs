@@ -4,13 +4,14 @@
 
 use std::sync::{Arc, OnceLock};
 
-use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_common::ids::NodeId;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::CompositionHydrator;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::master_keys::MasterKeyRing;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::tenant_key_cache::{InProcessTenantKeys, TenantKeyCache, MAX_TTL};
+use kiseki_log::delta::OperationType;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, LogOps as _};
 use kiseki_log::MemShardStore;
@@ -31,21 +32,30 @@ pub fn tenant_keys() -> Arc<TenantKeyCache> {
     }))
 }
 
-/// Put `req` in a log of its own and apply it to `gw`'s store.
-pub async fn apply(gw: &InMemoryGateway, mut req: AppendChunkAndDeltaRequest) {
-    let shard = ShardId(uuid::Uuid::new_v4());
+/// Apply `req` to `gw`'s store as the next entry of its shard's log.
+pub async fn apply(gw: &InMemoryGateway, req: AppendChunkAndDeltaRequest) {
+    apply_at(gw, req, 0).await;
+}
+
+/// Apply `req` as entry `seq` of its shard's log. What comes between the
+/// store's position and that says nothing. A store that is past it takes the
+/// entry as the next one.
+pub async fn apply_at(gw: &InMemoryGateway, req: AppendChunkAndDeltaRequest, seq: u64) {
+    let (shard, tenant) = (req.delta.shard_id, req.delta.tenant_id);
+    let store = gw.compositions_handle();
+    let at = store.applied(shard).unwrap().0;
+    let seq = seq.max(at + 1);
     let log = MemShardStore::new();
-    log.create_shard(
-        shard,
-        req.delta.tenant_id,
-        NodeId(1),
-        ShardConfig::default(),
-    );
-    req.delta.shard_id = shard;
+    log.create_shard(shard, tenant, NodeId(1), ShardConfig::default());
+    for _ in 1..seq {
+        let mut nothing = req.delta.clone();
+        nothing.operation = OperationType::Finalize;
+        nothing.chunk_refs.clear();
+        nothing.payload.clear();
+        log.append_delta(nothing).await.unwrap();
+    }
     log.append_chunk_and_delta(req).await.unwrap();
-    let applied = CompositionHydrator::new(gw.compositions_handle(), shard)
-        .with_name_keys(tenant_keys())
-        .poll(&log)
-        .await;
-    assert_eq!(applied, 1, "the delta is applied");
+    let mut hydrator = CompositionHydrator::new(store, shard).with_name_keys(tenant_keys());
+    while hydrator.poll(&log).await > 0 {}
+    assert_eq!(hydrator.last_applied().0, seq, "the delta is applied");
 }

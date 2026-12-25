@@ -1,12 +1,13 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2795,7 +2795,7 @@
-         }
- 
-         let marked = match logged {
--            Some((_, shard, seq)) => self.compositions.mark_deleted(composition_id, shard, seq),
-+            Some(_) => self.compositions.delete(composition_id),
-             None => self.compositions.delete(composition_id),
-         };
-         let delete_result = match marked {
+diff --git a/crates/kiseki-gateway/src/logged_change.rs b/crates/kiseki-gateway/src/logged_change.rs
+index 6439707e..ac3ec32e 100644
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -70,7 +70,7 @@ impl ChangeSender {
+         )
+         .await?;
+         if let Some(id) = change.deletes {
+-            match self.compositions.mark_deleted(id, shard, seq) {
++            match kiseki_composition::CompositionOps::delete(self.compositions.as_ref(), id).map(|_| ()) { // MUTANT
+                 Ok(()) | Err(CompositionError::CompositionNotFound(_)) => {}
+                 Err(e) => tracing::warn!(error = %e, "gateway delete: reads do not wait for it"),
+             }

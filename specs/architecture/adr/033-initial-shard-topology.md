@@ -138,7 +138,7 @@ history, and history gives names away again: an object that was overwritten or d
 came back if what replaced it was in the lower half. `SplitShard` refuses until step 3
 moves the current rows instead (§3a); owed with #223.
 
-#### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; the log's part built 2026-12-25)
+#### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; the log's part and the rows built 2026-12-25)
 
 This replaces step 3 above, and answers D28f (ordering and rollback). D28f's note preferred the copy-then-cutover of ADR-034.
 A cut is used instead because the new shard starts on the nodes of the old one: each of them has the state already, so
@@ -147,7 +147,8 @@ there is no copy that has to catch up.
 **Words.** `S` is the shard that is split, `N` the new one, `m` the midpoint. Keys `>= m` are the upper half.
 
 **Built (2026-12-25):** steps 2 to 5 and 7 in the shard's log, `kiseki-log`: the entries, the voters' note, the leader that cuts or
-gives up, and the birth. **Not built:** steps 1 and 6, the rows at `P`, the read barriers and the gateway's wait. So nothing outside
+gives up, and the birth. Also the rows at `P` (`kiseki-composition`), the deletes and renames that follow a row, the read
+barriers, and the reclaim sweep. **Not built:** steps 1 and 6 and the gateway's wait. So nothing outside
 tests begins such a split, and `SplitShard` still works the old way, for shards without data.
 
 **The one deciding log is S's.** Begin, abort and cut are entries there, and the first of abort and cut wins. The control
@@ -202,21 +203,42 @@ counts the copies, in the same applied state from which it takes the voters and 
 **What each node does at `P`.** Its hydrator gives the rows of the upper half to N, in the batch that sets S's position to `P`,
 and sets N's to `P`. While a node hosts S or has rows of S, its hydrator of N does nothing before that of S has passed `P`. Any
 other node starts from N's base. A node that has not the rows (it installed a base of S from beyond `P`) sees that N's log
-begins behind a gap, and pulls N's base (ADR-040 §D6.2). A hydrator that does not know how to do this stops at the cut and
-does not pass it.
+begins behind a gap, and pulls N's base (ADR-040 §D6.2). A hydrator that cannot read the cut stops there and does not pass it.
+- *The cut is applied alone,* as one batch with the rows, both positions, and a record of what was given to whom. A base has that
+  record too.
+- *A shard can come from a line of splits.* N's birth names all of them, each with its cut. N's hydrator waits for every
+  one that this node hosts or has a position in, not only for its parent: the parent may be missing here and an older one still hold the rows.
+- *Where N came first* by a base, its rows are newer than S's log up to `P`. In the batch of that base the node notes for
+  every shard in the line that only a base may bring it to its cut. S's hydrator then pulls a base, and does not replay the log.
+- *Limit:* a node that has rows of S and does not host it any more waits for ever. It loses nothing: it refuses reads, and after 30 s of
+  waiting it says so in its log and in the stalled-shard gauge.
+  Today every node hosts every shard. Whoever changes that has to remove the rows with the replica.
 - *A row goes with its name:* by the token of its name if it has one, else by its `hashed_key`. The key of a renamed row becomes the
-  token of its name, so that what is said about it later goes to the same shard (§6).
+  token of its name, so that what is said about it later goes to the same shard (§6). That holds for a row that stays, too: it may
+  have been made under a name of the upper half, and N knows nothing of it.
+- *Small objects' bytes* (I-SF5): N's log does not have those of the rows that it was given. A node that may lack some for S notes
+  the same for N before it applies the cut, and a node that installs a base of N notes it always. N's members are then asked for them.
+  Until a member has N's rows it does not count as one that has everything, whatever its log of N says. *Limit:* a node that lacks bytes
+  for S and does not host N stops S at the cut, and says so after 30 s. The preparation (step 1) opens N everywhere first.
 - *An entry changes only rows of its own shard.* It has one of three outcomes: done, not done, or the row is another shard's. The
   third is no answer about the object, and it never replaces another outcome. The gateway then reads the row again and
   sends the change to its shard, within the same deadline. After that it answers 503, and the client may repeat. A
-  delete waits for its outcome as a rename does. Only the delete whose own entry removed the row releases its references. If another
-  entry removed it first, the client hears success and nothing is released.
+  delete waits for its outcome as a rename does. A delete by id is known by its place in the log, because two of them can be about
+  one object.
+- *References are released for what an entry removed,* and not for what its sender saw before: by then another delete can have been
+  first, a flush can have replaced the object, or the cut can have moved the row. The hydrator says which chunks went with the row
+  and which shard counts them, once. The node that sent the entry releases them in a task of its own. That goes on when the
+  client leaves or the 10 s are over, and gives up after 10 minutes with an error in the log. The client waits for the release
+  only within its 10 s: an object can have thousands of references, and it is gone before the first of them goes. *Limit:* if that node stops between the
+  entry and the release, or takes a base from beyond the entry, the references stay counted and the chunks are never freed. Nothing is lost.
+- *A flush* whose file went to another shard answers 503 (NFS: ask again), and the client's repetition goes to the right one.
 - *Reference counts stay in S,* because S's log does not know which row holds which reference. A row says where its
   references are counted (`refs_in`); it says so in a base too, and through a later split. S must not be retired while a row
   names it.
 
 **Reads.** A barrier that has waited for S asks its own store whether S has children, and waits for them too, until there is no
-new one. A node with an old map thus cannot miss what was written in N. The reclaim sweep takes the list of shards again
+new one. A node with an old map thus cannot miss what was written in N. A confirmation that is still fresh carries the children as of
+then. The reclaim sweep takes the list of shards again
 after it has caught up, and frees nothing while a child is not hosted.
 
 **If it stops halfway.** Before the cut: abort. After it: only forward, by whoever leads S, from the child record.

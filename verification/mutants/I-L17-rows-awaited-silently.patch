@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..5288575a 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1489,7 +1489,7 @@ impl CompositionHydrator {
+     fn waits(&mut self, what: &str) {
+         let now = std::time::Instant::now();
+         let since = *self.waits_since.get_or_insert(now);
+-        if now.duration_since(since) < ROWS_WAIT_ALARM {
++        if now.duration_since(since) < ROWS_WAIT_ALARM * 1000 {
+             return;
+         }
+         self.waits_since = Some(now);

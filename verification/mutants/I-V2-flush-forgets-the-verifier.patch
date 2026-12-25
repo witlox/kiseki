@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..c4b97487 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -352,7 +352,7 @@
+@@ -410,7 +410,7 @@ impl Staging {
              self.owned.remove(&object);
              self.removes.insert(object);
          }
--        Ok(Some((Some(name), row.node)))
-+        Ok(Some((Some(name), Node::default()))) // MUTANT
+-        Ok(Ok((Some(name), row.node)))
++        Ok(Ok((Some(name), Node::default()))) // MUTANT
      }
  
      /// Stage a name bind for the hydration batch.

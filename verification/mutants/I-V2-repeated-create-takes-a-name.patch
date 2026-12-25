@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..f444a587 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1330,7 +1330,7 @@
-         Err(e) => return lookup_failed(&e),
-     };
-     let at = delta.header.sequence;
+@@ -1612,7 +1612,7 @@ fn stage_create(
+         }
+         return DeltaOutcome::Applied;
+     }
 -    if there && condition != NameCondition::Any {
 +    if false && there { // MUTANT
          // Applied before. The file may have a later version or another name by

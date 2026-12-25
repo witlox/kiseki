@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index c0e2a88a..47e8caca 100644
+index 392e1286..e9a3a31d 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1180,7 +1180,7 @@ impl CompositionHydrator {
-         // doesn't release chunks that are still hot-tier-only.
+@@ -1325,7 +1325,7 @@ impl CompositionHydrator {
          let migrated_for_eviction = batch.migrated_chunk_evictions.clone();
          store.hydration().note_outcomes(staging.outcomes);
+         store.hydration().note_removed(staging.removed);
 -        store.applying(shard_id, self.last_applied_cache);
 +        store.set_applied(shard_id, last_applied_in_batch);
          let apply_result = store.with_storage_locked(|s| {

@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..c18e8e17 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -338,7 +338,7 @@
+@@ -393,7 +393,7 @@ impl Staging {
          ns: NamespaceId,
          file: CompositionId,
-     ) -> Result<Option<(Option<SealedName>, Node)>, PersistentStoreError> {
+     ) -> Result<Result<(Option<SealedName>, Node), Outcome>, PersistentStoreError> {
 -        self.names.catch_up(store, &self.name_ops)?;
 +        // MUTANT
          let Some((in_ns, name, object)) = self.names.file(store, file)? else {
-             return Ok(None);
+             return Ok(Err(Outcome::Refused));
          };

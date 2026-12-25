@@ -282,7 +282,7 @@ impl HydratorRegistry {
             halted: Vec::new(),
             elapsed: std::time::Duration::ZERO,
         };
-        for &shard_id in shards {
+        let hydrator_of = |shard_id| {
             let mut hydrator = CompositionHydrator::new(Arc::clone(&self.compositions), shard_id);
             if let Some(m) = self.metrics.clone() {
                 hydrator = hydrator.with_metrics(m);
@@ -296,13 +296,26 @@ impl HydratorRegistry {
             if let Some(n) = self.names.clone() {
                 hydrator = hydrator.with_name_keys(n);
             }
-            loop {
-                let applied = hydrator.poll(self.log.as_ref()).await;
-                if applied == 0 {
-                    break;
+            hydrator
+        };
+        let mut hydrators: Vec<_> = shards.iter().map(|&s| (s, hydrator_of(s))).collect();
+        // One may wait for the rows that another one gives it (ADR-033 §3a).
+        loop {
+            let before = report.deltas_applied;
+            for (_, hydrator) in &mut hydrators {
+                loop {
+                    let applied = hydrator.poll(self.log.as_ref()).await;
+                    if applied == 0 {
+                        break;
+                    }
+                    report.deltas_applied += applied;
                 }
-                report.deltas_applied += applied;
             }
+            if report.deltas_applied == before {
+                break;
+            }
+        }
+        for (shard_id, hydrator) in hydrators {
             // Same I-L4 report the background loop makes, so the
             // leader's watermark gather sees this node's rebuilt
             // position immediately rather than one poll interval late.

@@ -48,11 +48,12 @@ use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, SequenceNumber, ShardId};
 use kiseki_common::time::HybridLogicalClock;
 use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::splitting::Born;
 
 use super::error::PersistentStoreError;
 use super::storage::{
-    file_taken, lww_accepts_bind, own_file, CompositionStorage, FileNow, HydrationBatch, NameOp,
-    ShardBase,
+    file_taken, lww_accepts_bind, own_file, CompositionStorage, FileNow, GivenPart, HydrationBatch,
+    NameOp, ShardBase,
 };
 use crate::composition::Composition;
 use crate::namespace::Namespace;
@@ -87,7 +88,7 @@ const KS_OWNER_REV: &str = "owner_rev";
 /// 5 = a name row says which file has the name (I-V2); 6 = a row keeps the
 /// `hashed_key` of its Create (I-V2).
 /// A store without the stamp is layout 1.
-pub const STORE_LAYOUT: u8 = 6;
+pub const STORE_LAYOUT: u8 = 7;
 
 fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
     let mut k = Vec::with_capacity(32);
@@ -145,6 +146,16 @@ mod meta_keys {
         out.extend_from_slice(prefix);
         out.extend_from_slice(shard_id.0.as_bytes());
         out
+    }
+
+    /// `b"given:" || shard_uuid_bytes`.
+    pub fn given(shard_id: ShardId) -> Vec<u8> {
+        [b"given:".as_slice(), shard_id.0.as_bytes()].concat()
+    }
+
+    /// `b"base_from:" || shard_uuid_bytes`.
+    pub fn base_from(shard_id: ShardId) -> Vec<u8> {
+        [b"base_from:".as_slice(), shard_id.0.as_bytes()].concat()
     }
 
     /// Prefix of the namespace records (ADR-040 §D11).
@@ -524,12 +535,14 @@ impl FjallStorage {
             // a shard base exported from them would be silently
             // incomplete; before 3, names lie in clear (I-L7); before 4,
             // the rows have record version 2, which this binary cannot read;
-            // before 5, a name row has no file.
+            // before 5, a name row has no file. A store whose rows this binary
+            // cannot decode is refused whatever its layout: else every read
+            // would fail one by one.
             let layout = meta
                 .get(meta_keys::LAYOUT)?
                 .and_then(|l| l.first().copied())
                 .unwrap_or(1);
-            if layout < STORE_LAYOUT {
+            if layout < STORE_LAYOUT || v < COMPOSITION_RECORD_SCHEMA_VERSION {
                 return Err(PersistentStoreError::LayoutTooOld {
                     found: layout,
                     required: STORE_LAYOUT,
@@ -993,6 +1006,55 @@ impl CompositionStorage for FjallStorage {
         Ok(out)
     }
 
+    fn given(&self, shard_id: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError> {
+        let given = self.meta.get(meta_keys::given(shard_id))?;
+        let given = given.map(|bytes| postcard::from_bytes(&bytes));
+        Ok(given.transpose()?.unwrap_or_default())
+    }
+
+    fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError> {
+        let owner = self.owner_rev.get(id.0.as_bytes())?;
+        owner.map(|shard| shard_from_bytes(&shard)).transpose()
+    }
+
+    fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {
+        if self.last_applied_seq(part.from)? >= part.cut {
+            return self.hydration_sync.barrier(&self.db);
+        }
+        let mut wb = self.db.batch();
+        for entry in self.owner.prefix(part.from.0.as_bytes()) {
+            let id = comp_from_bytes(&entry.key()?[16..])?;
+            let Some(row) = self.get(id)? else {
+                continue;
+            };
+            let name = match self.names_rev.get(id.0.as_bytes())? {
+                Some(key) => Some(decode_name_key(&key)?.1),
+                None => None,
+            };
+            if let Some((after, goes)) = part.after(&row, name) {
+                let bytes = encode_composition(&after)?;
+                wb.insert(&self.comps, id.0.as_bytes().to_vec(), bytes);
+                if goes {
+                    self.attribute(&mut wb, id, Some(part.to))?;
+                }
+            }
+        }
+        let mut given = self.given(part.from)?;
+        given.push(*part);
+        let key = meta_keys::given(part.from);
+        wb.insert(&self.meta, key, postcard::to_stdvec(&given)?);
+        for shard in [part.from, part.to] {
+            let cut = part.cut.0.to_le_bytes().to_vec();
+            wb.insert(&self.meta, meta_keys::last_applied_seq(shard), cut);
+            let stuck = encode_stuck_state(None);
+            wb.insert(&self.meta, meta_keys::stuck_state(shard), stuck);
+            wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
+        }
+        wb.commit()?;
+        self.hydration_sync.barrier(&self.db)?;
+        Ok(())
+    }
+
     fn export_shard_base(&self, shard_id: ShardId) -> Result<ShardBase, PersistentStoreError> {
         use fjall::Readable as _;
         // One snapshot for every read: the rows and `p` are one instant.
@@ -1048,10 +1110,27 @@ impl CompositionStorage for FjallStorage {
             names,
             name_checks,
             namespaces,
+            given: match snap.get(&self.meta, meta_keys::given(shard_id))? {
+                Some(given) => postcard::from_bytes(&given)?,
+                None => Vec::new(),
+            },
         })
     }
 
-    fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError> {
+    fn base_from(&self, shard_id: ShardId) -> Result<SequenceNumber, PersistentStoreError> {
+        let Some(from) = self.meta.get(meta_keys::base_from(shard_id))? else {
+            return Ok(SequenceNumber(0));
+        };
+        let from = from.as_ref().try_into().map(u64::from_le_bytes);
+        let bad = |_| PersistentStoreError::Decode("base_from is not 8 bytes".to_owned());
+        Ok(SequenceNumber(from.map_err(bad)?))
+    }
+
+    fn install_shard_base(
+        &self,
+        base: ShardBase,
+        born: &[Born],
+    ) -> Result<(), PersistentStoreError> {
         let shard = base.shard_id;
         let mut wb = self.db.batch();
         for (ns, check) in &base.name_checks {
@@ -1117,6 +1196,13 @@ impl CompositionStorage for FjallStorage {
             encode_stuck_state(None),
         );
         wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
+        let given = postcard::to_stdvec(&base.given)?;
+        wb.insert(&self.meta, meta_keys::given(shard), given);
+        for split in born {
+            let from = split.cut.max(self.base_from(split.of)?);
+            let key = meta_keys::base_from(split.of);
+            wb.insert(&self.meta, key, from.0.to_le_bytes().to_vec());
+        }
         wb.commit()?;
         self.db.persist(PersistMode::SyncAll)?;
         Ok(())
@@ -1437,6 +1523,7 @@ mod tests {
             chunk_locations: Vec::new(),
             node: crate::node::Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
 
         println!();
@@ -1974,6 +2061,7 @@ mod tests {
             chunk_locations: Vec::new(),
             node: crate::node::Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         }
     }
 
@@ -2219,7 +2307,7 @@ mod tests {
         assert!(has(&hydrated));
         let received = open(1);
         received
-            .install_shard_base(hydrated.export_shard_base(shard).unwrap())
+            .install_shard_base(hydrated.export_shard_base(shard).unwrap(), &[])
             .unwrap();
         assert!(has(&received));
         let direct = open(2);
@@ -2269,7 +2357,7 @@ mod tests {
         halt.halted = Some(true);
         store.apply_hydration_batch(halt).unwrap();
 
-        store.install_shard_base(base).unwrap();
+        store.install_shard_base(base, &[]).unwrap();
         assert_eq!(store.last_applied_seq(a).unwrap(), SequenceNumber(40));
         assert!(!store.halted(a).unwrap());
         assert_eq!(store.get(c1.id).unwrap(), Some(c1.clone()));
@@ -2295,6 +2383,46 @@ mod tests {
         let store = FjallStorage::open(dir.path()).unwrap();
         assert_eq!(store.last_applied_seq(a).unwrap(), SequenceNumber(40));
         assert_eq!(store.export_shard_base(a).unwrap().compositions.len(), 2);
+    }
+
+    /// A failed sync leaves the cut applied in memory. The next try finds the
+    /// position there, and must not take that for durable.
+    #[test]
+    fn a_cut_that_was_given_already_is_synced_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStorage::open(dir.path()).unwrap();
+        let part = GivenPart {
+            from: ShardId(uuid::Uuid::from_u128(1)),
+            to: ShardId(uuid::Uuid::from_u128(2)),
+            start: [0x80; 32],
+            end: [0xff; 32],
+            cut: SequenceNumber(5),
+        };
+        let syncs = || {
+            let syncs = &store.hydration_sync.syncs;
+            syncs.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        store.give_rows(&part).unwrap();
+        let first = syncs();
+        store.give_rows(&part).unwrap();
+        assert_eq!(syncs(), first + 1);
+        assert_eq!(store.given(part.from).unwrap(), [part]);
+    }
+
+    #[test]
+    fn a_store_with_rows_of_an_older_version_is_refused_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = FjallStorage::open(dir.path()).unwrap();
+            let older = [COMPOSITION_RECORD_SCHEMA_VERSION - 1];
+            store.meta.insert(meta_keys::SCHEMA_VERSION, older).unwrap();
+            store.db.persist(PersistMode::SyncAll).unwrap();
+        }
+        let opened = FjallStorage::open(dir.path());
+        assert!(matches!(
+            opened,
+            Err(PersistentStoreError::LayoutTooOld { .. })
+        ));
     }
 
     #[test]

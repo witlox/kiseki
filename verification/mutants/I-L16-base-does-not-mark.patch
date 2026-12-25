@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
-index 59078ad0..5aaa53c4 100644
+index 4317cd8e..bdd5695b 100644
 --- a/crates/kiseki-composition/src/composition.rs
 +++ b/crates/kiseki-composition/src/composition.rs
-@@ -2215,7 +2215,7 @@ impl CompositionStore {
+@@ -2235,7 +2235,7 @@ impl CompositionStore {
      pub fn base_installed(&self) {
-         self.read_cache.lock().clear();
+         self.clear_cache();
          let mut held: Vec<CompositionId> = self.pending.read().keys().copied().collect();
 -        held.extend(self.sent_completions.lock().keys());
 +        held.dedup();

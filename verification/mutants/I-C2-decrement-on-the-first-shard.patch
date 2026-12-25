@@ -1,16 +1,13 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2791,7 +2791,11 @@
-                 append_error("delete delta emit", &e)
-             })?;
-             tracing::debug!("gateway delete: delete delta committed");
--            logged = Some((Arc::clone(log), routed_shard, seq));
-+            logged = Some((
-+                Arc::clone(log),
-+                kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
-+                seq,
-+            ));
-         }
- 
-         let marked = match logged {
+diff --git a/crates/kiseki-gateway/src/logged_change.rs b/crates/kiseki-gateway/src/logged_change.rs
+index 6439707e..00f1de24 100644
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -124,7 +124,7 @@ impl ChangeSender {
+     async fn release(&self, tenant_id: OrgId, removed: &Removed) {
+         for chunk_id in &removed.chunks {
+             if self.log.counts_chunk_references() {
+-                let shard = removed.counted_in;
++                let shard = ShardId(uuid::Uuid::from_u128(1)); // MUTANT
+                 self.decrement_cluster_refcount(self.log.as_ref(), shard, tenant_id, *chunk_id)
+                     .await;
+             } else {

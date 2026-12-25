@@ -730,7 +730,12 @@ pub struct Composition {
     /// The `hashed_key` of its Create (I-V2). All that the log says about it
     /// later has the same, so it is in the same shard, after the Create, also
     /// when the object has lost its name. Zero without a log.
+    ///
+    /// A row that a split gives to another shard gets the key it moved by.
     pub hashed_key: [u8; 32],
+    /// The shard that counts the references to its chunks, if that is no
+    /// longer the one whose log its entries are in (ADR-033 §3a).
+    pub refs_in: Option<ShardId>,
 }
 
 impl Composition {
@@ -1263,6 +1268,10 @@ impl CompositionStore {
     /// composition ids the hydrator just rewrote. Hot path on
     /// followers; no-op when the cache is empty.
     pub fn clear_cache(&self) {
+        // A read may have a row in hand as it was, under the lock of its id.
+        for ids in &self.id_locks {
+            drop(ids.lock());
+        }
         self.read_cache.lock().clear();
     }
 
@@ -1271,6 +1280,8 @@ impl CompositionStore {
     /// batch (cheaper than `clear_cache` when the hot working set is
     /// large but the batch is small).
     pub fn invalidate_cache(&self, id: CompositionId) {
+        // A read that has the row as it was has put it into the cache by now.
+        let _g = self.id_locks[id_shard(id)].lock();
         self.read_cache.lock().pop(&id);
     }
 
@@ -1481,6 +1492,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node: Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
         if held {
             self.hold(comp)?;
@@ -1539,6 +1551,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node: Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
         self.storage.put(comp)?;
         Ok(())
@@ -1710,6 +1723,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node: Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
 
         // Per-name shard lock holds across the lookup + (optional)
@@ -1800,6 +1814,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node,
             hashed_key: [0; 32],
+            refs_in: None,
         };
         Ok(self.storage.put_with_name(comp, namespace_id, name)?)
     }
@@ -1940,6 +1955,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node: Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
         self.hold(comp)?;
         Ok(id)
@@ -2025,6 +2041,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node: Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         })
     }
 
@@ -2106,20 +2123,18 @@ impl CompositionStore {
     }
 
     /// The Delete of `id` is entry `seq` of the shard's log: reads wait until
-    /// the hydrator has applied it. Says which chunks lose a reference, once
-    /// per object: a second delete finds the mark. At the overlay's cap there
-    /// is no mark, so no read waits, and nothing is released: a second delete
-    /// would release it again.
+    /// the hydrator has applied it. There is no mark if it is applied, or an
+    /// earlier Delete is marked, or at the overlay's cap: then no read waits.
     ///
     /// # Errors
-    /// `CompositionNotFound` if the Delete is applied, or one is marked
-    /// already; `Storage` on backend failure.
+    /// `CompositionNotFound` if there is no such object; `Storage` on backend
+    /// failure.
     pub fn mark_deleted(
         &self,
         id: CompositionId,
         shard_id: ShardId,
         seq: SequenceNumber,
-    ) -> Result<DeleteResult, CompositionError> {
+    ) -> Result<(), CompositionError> {
         let _g = self.id_locks[id_shard(id)].lock();
         let held = self.pending.read().get(&id).map(|h| h.row.clone());
         let row = match held {
@@ -2136,24 +2151,27 @@ impl CompositionStore {
         // Applied, and the row is one that was created after it: a retried
         // completion has the id of the first try.
         if self.is_applied(&mark) || self.awaits_delete(id) {
-            return Err(CompositionError::CompositionNotFound(id));
+            return Ok(());
         }
         let mut deleted = self.deleted.write();
         if deleted.len() >= self.pending_max && self.may_evict() {
             deleted.retain(|_, d| d.since.elapsed() < HELD_WAIT_MAX);
         }
         if deleted.len() >= self.pending_max {
-            tracing::warn!(
-                "too many deletes are not applied yet: chunk references are not given up"
-            );
-            return Ok(DeleteResult::DeleteMarker);
+            tracing::warn!("too many deletes are not applied yet: reads do not wait for this one");
+            return Ok(());
         }
         deleted.insert(id, mark);
-        drop(deleted);
+        Ok(())
+    }
+
+    /// The chunks that lose a reference when `row` is removed.
+    #[must_use]
+    pub fn released_with(&self, row: &Composition) -> Vec<ChunkId> {
         if self.is_versioned(row.namespace_id) {
-            return Ok(DeleteResult::DeleteMarker);
+            return Vec::new();
         }
-        Ok(DeleteResult::Removed(chunk_ids(&row.chunks)))
+        chunk_ids(&row.chunks)
     }
 
     /// Whether a read of `id` waits for its Delete.
@@ -2215,7 +2233,7 @@ impl CompositionStore {
     /// A shard base was installed: it may hold rows that are held here and
     /// cached here, and their deltas will not come.
     pub fn base_installed(&self) {
-        self.read_cache.lock().clear();
+        self.clear_cache();
         let mut held: Vec<CompositionId> = self.pending.read().keys().copied().collect();
         held.extend(self.sent_completions.lock().keys());
         for id in held {
@@ -2297,6 +2315,7 @@ impl CompositionStore {
             chunk_locations: Vec::new(),
             node: Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
 
         // SAME per-name shard critical section as `create_with_name`:
@@ -2695,6 +2714,7 @@ impl CompositionOps for CompositionStore {
             chunk_locations: Vec::new(),
             node: Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
         self.storage.put(comp)?;
         Ok(id)
@@ -4788,14 +4808,13 @@ mod tests {
                 store.with_storage_locked(|s| s.apply_hydration_batch(batch).unwrap());
             };
             let id = store.create(test_ns(), refs.clone(), 1).unwrap();
-            let released = store.mark_deleted(id, shard, SequenceNumber(5)).unwrap();
-            assert!(matches!(released, DeleteResult::Removed(c) if c == [chunk]));
+            store.mark_deleted(id, shard, SequenceNumber(5)).unwrap();
+            assert_eq!(store.released_with(&store.get(id).unwrap()), [chunk]);
             assert!(store.get(id).is_ok(), "the row is the hydrator's");
             assert!(store.awaits_delete(id) && store.any_awaited(&[id]));
             assert_eq!(store.pending_in(test_ns()), vec![id]);
-            // Its chunks are released once.
-            let gone = |r| matches!(r, Err(CompositionError::CompositionNotFound(_)));
-            assert!(gone(store.mark_deleted(id, shard, SequenceNumber(6))));
+            // The first Delete is the one that removes it.
+            store.mark_deleted(id, shard, SequenceNumber(8)).unwrap();
             // An older entry about the object is applied first.
             applied(4);
             store.drain_pending(id);
@@ -4808,7 +4827,7 @@ mod tests {
             store.drain_pending(id);
             assert!(store.deleted.read().is_empty());
             // Or the hydrator was there before the delete came to its mark.
-            assert!(gone(store.mark_deleted(id, shard, SequenceNumber(6))));
+            store.mark_deleted(id, shard, SequenceNumber(6)).unwrap();
             assert!(!store.awaits_delete(id));
 
             // A shard base brings the state after the Delete, not the Delete.
@@ -4818,8 +4837,7 @@ mod tests {
             assert!(!store.awaits_delete(id));
         }
 
-        /// Without a mark a second delete cannot be told from the first, so at
-        /// the cap nothing is released and no read waits.
+        /// At the cap no read waits.
         #[test]
         fn a_full_overlay_marks_no_delete() {
             let store = CompositionStore::new().with_pending_max(1);
@@ -4827,8 +4845,7 @@ mod tests {
             let [first, second] = [0; 2].map(|_| store.create(test_ns(), vec![], 0).unwrap());
             let at = (test_shard(), SequenceNumber(1));
             store.mark_deleted(first, at.0, at.1).unwrap();
-            let released = store.mark_deleted(second, at.0, at.1).unwrap();
-            assert!(matches!(released, DeleteResult::DeleteMarker));
+            store.mark_deleted(second, at.0, at.1).unwrap();
             assert!(!store.awaits_delete(second));
         }
 

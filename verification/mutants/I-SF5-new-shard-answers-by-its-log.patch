@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index da579fe1..65828158 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -637,7 +637,7 @@ impl RaftShardStore {
+                     // it is missing here is noted when the rows come.
+                     let from_a_split = shard.newest_birth().await;
+                     let at = local_position(&positions, shard.shard_id(), HYDRATOR_CONSUMER);
+-                    if from_a_split.is_some_and(|cut| at < Some(cut)) {
++                    if from_a_split.is_some_and(|cut| at < Some(cut)) && false { // MUTANT
+                         return None;
+                     }
+                     let owed = shard.payload_mark.as_ref().and_then(|m| m.owed());

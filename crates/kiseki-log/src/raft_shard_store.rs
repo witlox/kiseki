@@ -624,13 +624,22 @@ impl RaftShardStore {
     /// I-SF5: what this node answers from when another member lacks payloads.
     fn payload_source(&self, shard: &Arc<OpenRaftLogStore>) -> Option<crate::payloads::Source> {
         let shard = Arc::clone(shard);
+        let positions = Arc::clone(&self.consumer_positions);
         Some(crate::payloads::Source {
             store: self.inline_store.clone()?,
             holds_upto: Arc::new(move || {
                 let shard = Arc::clone(&shard);
+                let positions = Arc::clone(&positions);
                 Box::pin(async move {
                     // The tip first: a snapshot is noted before it moves it.
                     let tip = shard.current_tip().await.0;
+                    // What is from before the split is not in this log. Whether
+                    // it is missing here is noted when the rows come.
+                    let from_a_split = shard.newest_birth().await;
+                    let at = local_position(&positions, shard.shard_id(), HYDRATOR_CONSUMER);
+                    if from_a_split.is_some_and(|cut| at < Some(cut)) {
+                        return None;
+                    }
                     let owed = shard.payload_mark.as_ref().and_then(|m| m.owed());
                     owed.is_none().then_some(tip)
                 })
@@ -1710,7 +1719,10 @@ impl RaftShardStore {
         // Read after the answers: a position never goes back, the boundary
         // moves on.
         let kept_from = store.consumer_watermark(HYDRATOR_CONSUMER).await;
-        let kept_from = kept_from.map_or(0, |s| s.0);
+        // Nor does the log of a shard that comes from a split have what was
+        // before that.
+        let born = store.newest_birth().await.map_or(0, |cut| cut.0 + 1);
+        let kept_from = kept_from.map_or(0, |s| s.0).max(born);
         Ok(gathered
             .into_iter()
             .filter(|(_, a)| matches!(a, Answer::At(p) if p.saturating_add(1) >= kept_from))
@@ -2307,6 +2319,18 @@ fn record_local_position(
     if position > *entry {
         *entry = position;
     }
+}
+
+/// Where `consumer` of the shard is on this node, as it last said.
+fn local_position(
+    map: &SharedConsumerPositions,
+    shard_id: ShardId,
+    consumer: &str,
+) -> Option<SequenceNumber> {
+    let map = map
+        .lock()
+        .lock_or_die("raft_shard_store.consumer_positions");
+    map.get(&(shard_id, consumer.to_owned())).copied()
 }
 
 /// Snapshot one shard's node-local reported positions as
@@ -3700,6 +3724,17 @@ impl LogOps for RaftShardStore {
     fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
         let store = self.get_shard(shard_id).ok()?;
         store.payload_mark.as_ref()?.owed()
+    }
+
+    fn owe_payloads(&self, shard_id: ShardId, upto: SequenceNumber) -> Result<(), LogError> {
+        let store = self.get_shard(shard_id)?;
+        let Some(mark) = &store.payload_mark else {
+            return Ok(());
+        };
+        mark.owe(upto.0).map_err(|e| {
+            tracing::warn!(shard_id = %shard_id.0, error = %e, "payload mark not stored");
+            LogError::Unavailable
+        })
     }
 
     fn payloads_fetched(&self, shard_id: ShardId) -> u64 {

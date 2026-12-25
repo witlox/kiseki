@@ -57,6 +57,7 @@ fn row(id: CompositionId) -> Composition {
         chunk_locations: Vec::new(),
         node: kiseki_composition::node::Node::default(),
         hashed_key: [0; 32],
+        refs_in: None,
     }
 }
 
@@ -213,10 +214,10 @@ fn run(changes: &[Change], fresh: impl Fn() -> Box<dyn CompositionStorage>) {
             Change::Move => {
                 let base = store.export_shard_base(SHARD).unwrap();
                 // Over the rows it came from, and into a store without any.
-                store.install_shard_base(base.clone()).unwrap();
+                store.install_shard_base(base.clone(), &[]).unwrap();
                 table.assert_is(&*store, made);
                 store = fresh();
-                store.install_shard_base(base).unwrap();
+                store.install_shard_base(base, &[]).unwrap();
             }
             _ => {}
         }

@@ -1,14 +1,15 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..f2e94faa 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2198,9 +2198,7 @@
-             log.read_index(shard_id)
-         })
-         .await?;
+@@ -2805,9 +2805,7 @@ impl InMemoryGateway {
+             })?;
+             *children = given.into_iter().map(|part| part.to).collect();
+         }
 -        confirm
 -            .confirmed_at_ms
 -            .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
-+        let _ = (&confirm, asked_at); // MUTANT: shard confirmation never stamped
++        let _ = asked_at; // MUTANT: shard confirmation never stamped
          Ok(())
      }
  

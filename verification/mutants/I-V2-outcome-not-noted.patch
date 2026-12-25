@@ -1,12 +1,15 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..67e44b9c 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1449,7 +1449,7 @@
+@@ -1801,7 +1801,9 @@ fn stage_change(
      let id = change.id;
      match try_change(store, staging, change) {
-         Ok(made) => {
--            staging.outcomes.push((id, made));
-+            staging.outcomes.push((id, made && false)); // MUTANT
+         Ok(outcome) => {
+-            staging.outcomes.push((Judged::Change(id), outcome));
++            staging
++                .outcomes
++                .push((Judged::Change(id), outcome.min(Outcome::Refused))); // MUTANT
              DeltaOutcome::Applied
          }
          Err(e) => lookup_failed(&e),

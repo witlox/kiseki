@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..a776f624 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1412,7 +1412,7 @@ impl CompositionHydrator {
+         };
+         // I-SF5: if bytes of small objects are missing here, some may be those of
+         // the rows that go. From now on the new shard's members are asked.
+-        if log.payloads_owed(part.from).is_some() {
++        if log.payloads_owed(part.from).is_some() && false { // MUTANT
+             if let Err(e) = log.owe_payloads(part.to, cut) {
+                 self.waits(&format!(
+                     "for shard {}, to note there that small objects' bytes are missing: {e}",

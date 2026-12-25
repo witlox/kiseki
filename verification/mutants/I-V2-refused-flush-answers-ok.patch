@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..e390947f 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5399,7 +5399,7 @@
-                         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
-                         self.await_applied(shard_id, deadline, "I-V2: flush", || async { Ok(seq) })
-                             .await?;
--                        if !(self.outcome(comp_id.0) == Some(true) || self.has_row(comp_id)?) {
+@@ -5721,7 +5721,7 @@ impl InMemoryGateway {
+                             // The client sends it again, and then it goes there.
+                             return Err(outcome_unknown());
+                         }
+-                        if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
 +                        if false { // MUTANT
                              return Err(composition_missing(file));
                          }

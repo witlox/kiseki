@@ -1,15 +1,15 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 405de932..40584f93 100644
+index 392e1286..378da8b2 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1038,9 +1038,7 @@ impl CompositionHydrator {
-                             DeltaOutcome::Applied
+@@ -1171,9 +1171,7 @@ impl CompositionHydrator {
                          }
-                         OperationType::ShardCut | OperationType::ShardBirth => {
--                            DeltaOutcome::TransientSkip {
--                                reason: skip_reason::SPLIT_NOT_SUPPORTED,
--                            }
-+                            DeltaOutcome::Applied
-                         }
-                     }
-                 }
+                         OperationType::ShardCut => match CutNote::of(delta) {
+                             Some(note) => return self.give_rows(log, &note, delta.header.sequence),
+-                            None => DeltaOutcome::TransientSkip {
+-                                reason: skip_reason::CUT_UNREADABLE,
+-                            },
++                            None => DeltaOutcome::Applied,
+                         },
+                         // Its rows came with the cut.
+                         OperationType::ShardBirth => DeltaOutcome::Applied,

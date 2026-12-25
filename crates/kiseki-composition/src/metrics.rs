@@ -48,9 +48,11 @@ pub mod skip_reason {
     /// The payload did not authenticate under this node's keys (transient:
     /// another node may read it).
     pub const UNDECRYPTABLE: &str = "undecryptable";
-    /// The shard was cut here (ADR-033 §3a), and this node cannot move the
-    /// rows of the other part yet.
-    pub const SPLIT_NOT_SUPPORTED: &str = "split_not_supported";
+    /// The row is in another shard since a split (ADR-033 §3a).
+    pub const ROW_ELSEWHERE: &str = "row_elsewhere";
+    /// The log cut the shard here (ADR-033 §3a), and what it says of the cut
+    /// cannot be read.
+    pub const CUT_UNREADABLE: &str = "cut_unreadable";
 }
 
 /// Decode-error kinds for `kiseki_composition_decode_errors_total`.

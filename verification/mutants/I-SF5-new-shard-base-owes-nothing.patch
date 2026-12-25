@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..a85f72db 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -709,7 +709,7 @@ impl CompositionHydrator {
+         }
+         // I-SF5: the log of a shard that comes from a split does not have the
+         // bytes of the small objects from before that.
+-        if !born.is_empty() {
++        if born.len() > 99 {
+             if let Err(e) = log.owe_payloads(shard_id, p) {
+                 tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: cannot note that bytes are missing; base not installed");
+                 return 0;

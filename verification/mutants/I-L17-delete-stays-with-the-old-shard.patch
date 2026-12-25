@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..d62c1cdb 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3479,7 +3479,7 @@ impl InMemoryGateway {
+             match self.log_change(&log, delete, "delete", deadline).await? {
+                 // By this delete or by another one.
+                 Some(Verdict::Made | Verdict::Refused) => return Ok(()),
+-                Some(Verdict::Elsewhere) => self.pause_before_again(deadline).await?,
++                Some(Verdict::Elsewhere) => return Ok(()),
+                 None if !self.has_row(composition_id)? => return Ok(()),
+                 None => return Err(outcome_unknown()),
+             }

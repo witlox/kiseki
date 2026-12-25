@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index da579fe1..e50b4e45 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1722,7 +1722,7 @@ impl RaftShardStore {
+         // Nor does the log of a shard that comes from a split have what was
+         // before that.
+         let born = store.newest_birth().await.map_or(0, |cut| cut.0 + 1);
+-        let kept_from = kept_from.map_or(0, |s| s.0).max(born);
++        let kept_from = kept_from.map_or(0, |s| s.0).max(born.min(0));
+         Ok(gathered
+             .into_iter()
+             .filter(|(_, a)| matches!(a, Answer::At(p) if p.saturating_add(1) >= kept_from))
