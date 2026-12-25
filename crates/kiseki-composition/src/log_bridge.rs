@@ -18,8 +18,11 @@ use kiseki_common::ids::{ChunkId, ChunkRef, NodeId, OrgId, SequenceNumber, Shard
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
+use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::raft_store::NewChunkMeta;
-use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps};
+use kiseki_log::traits::{
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, Placed,
+};
 
 /// Emit a delta to the log for a composition mutation.
 ///
@@ -315,6 +318,25 @@ pub async fn append_forwarding_to<L: LogOps + ?Sized>(
     }
 }
 
+/// [`append_forwarding_to`] for an append that enters the log once
+/// ([`LogOps::append_once`]).
+///
+/// # Errors
+/// Those of the local append, or of the leader it was forwarded to.
+pub async fn append_once_forwarding_to<L: LogOps + ?Sized>(
+    log: &L,
+    forwarder: Option<&dyn AppendForwarder>,
+    append: &AppendChunkAndDeltaRequest,
+    seq: PerspectiveSeq,
+) -> Result<Placed, LogError> {
+    match (log.append_once(append.clone(), seq).await, forwarder) {
+        (Err(LogError::ForwardToLeader { leader_node_id, .. }), Some(fwd)) => {
+            fwd.forward_once(leader_node_id, append.clone(), seq).await
+        }
+        (here, _) => here,
+    }
+}
+
 /// Monotonic logical counter for HLC tie-breaking (PIPE-ADV-2).
 static HLC_LOGICAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -384,6 +406,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LogOps for RecordingLog {
+        async fn append_once(
+            &self,
+            req: kiseki_log::traits::AppendChunkAndDeltaRequest,
+            _seq: kiseki_log::intent::PerspectiveSeq,
+        ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
+            let at = self.append_chunk_and_delta_with_forwarding(req).await?;
+            Ok(kiseki_log::traits::Placed::In(at))
+        }
+
         async fn put_intent_and_fan(
             &self,
             _shard_id: ShardId,

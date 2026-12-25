@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..28e8cccb 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4600,7 +4600,7 @@ impl GatewayOps for InMemoryGateway {
-                     self.pause_before_again(deadline).await?;
-                     object = find()?;
+@@ -4819,7 +4819,7 @@
+                     unsure = true;
+                     self.send_anew(sends, seq, change.id);
                  }
--                None => return Err(outcome_unknown()),
-+                None => return Ok(()), // MUTANT
+-                Became::Unknown => return Err(outcome_unknown()),
++                Became::Unknown => return Ok(()), // MUTANT
              }
-         }
-     }
+             self.pause_before_again(deadline).await?;
+             object = match find(unsure)? {

@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 7d4899f3..ccf6d6d2 100644
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3451,7 +3451,7 @@ impl InMemoryGateway {
-         match tokio::time::timeout_at(deadline.into(), sent).await {
-             Ok(Ok(Ok(outcome))) => Ok(outcome),
-             // The object is in another shard by now, and nothing was logged.
--            Ok(Ok(Err(kiseki_log::error::LogError::KeyOutOfRange(_)))) => {
-+            Ok(Ok(Err(kiseki_log::error::LogError::KeyOutOfRange(_)))) if false => {
-                 Ok(Some(Verdict::Elsewhere))
-             }
-             Ok(Ok(Err(e))) => {
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -99,7 +99,7 @@
+         let (seq, ruled_out) = match placed {
+             Ok(Placed::In(seq)) => (seq, false),
+             Ok(Placed::RuledOut(seq)) => (seq, true),
+-            Err(LogError::KeyOutOfRange(_)) => return Ok(Became::Moved),
++            Err(LogError::KeyOutOfRange(_)) if false => return Ok(Became::Moved),
+             Err(e) => {
+                 if let Some(id) = change.named {
+                     tokio::spawn(self.release_late(shard, tenant_id, Judged::Change(id)));

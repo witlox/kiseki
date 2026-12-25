@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -124,7 +124,7 @@
+             .map_or(Judged::Entry(shard, seq), Judged::Change);
+         let hydration = self.compositions.hydration();
+         let (outcome, removed) = (hydration.outcome(judged), hydration.take_removed(judged));
+-        if ruled_out && outcome.is_none() {
++        if ruled_out {
+             return Ok(Became::RuledOut);
+         }
+         // Nobody may be waiting any more.

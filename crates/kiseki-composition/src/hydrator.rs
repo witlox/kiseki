@@ -2059,14 +2059,19 @@ fn stage_migrate_chunk_locations(
             );
             continue;
         }
-        comp.chunk_locations[idx] = kiseki_common::ChunkRefLocation::Cold {
+        let cold = kiseki_common::ChunkRefLocation::Cold {
             pool_name: decoded.pool_name.clone(),
             slab_id: decoded.slab_id,
             offset_in_slab: *offset_in_slab,
             length: *length,
         };
-        if let Some(chunk_id) = comp.chunks.get(idx).map(|r| r.chunk_id) {
-            staging.migrated_chunk_evictions.push(chunk_id);
+        let was = std::mem::replace(&mut comp.chunk_locations[idx], cold);
+        // I-C2: one that was cold already gave up its hot copy. The compactor
+        // logs a move again if it had no answer, and moves it to other slabs.
+        if matches!(was, kiseki_common::ChunkRefLocation::Hot { .. }) {
+            if let Some(chunk_id) = comp.chunks.get(idx).map(|r| r.chunk_id) {
+                staging.migrated_chunk_evictions.push(chunk_id);
+            }
         }
     }
     staging.puts.insert(comp.id, comp);
@@ -2965,6 +2970,15 @@ mod tests {
     #[allow(clippy::unimplemented)]
     #[async_trait::async_trait]
     impl LogOps for GapInjectingLog {
+        async fn append_once(
+            &self,
+            req: kiseki_log::traits::AppendChunkAndDeltaRequest,
+            _seq: kiseki_log::intent::PerspectiveSeq,
+        ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
+            let at = self.append_chunk_and_delta_with_forwarding(req).await?;
+            Ok(kiseki_log::traits::Placed::In(at))
+        }
+
         async fn put_intent_and_fan(
             &self,
             _shard_id: ShardId,
@@ -3660,6 +3674,51 @@ mod tests {
         fail(false);
         assert_eq!(restarted.poll(&log).await, 1);
         assert_eq!(restarted.last_applied().0, 2);
+    }
+
+    #[derive(Default)]
+    struct Released(std::sync::Mutex<Vec<ChunkId>>);
+
+    impl crate::composition::ChunkEvictionSink for Released {
+        fn release_migrated_chunks(&self, chunk_ids: &[ChunkId]) {
+            self.0.lock().unwrap().extend(chunk_ids);
+        }
+    }
+
+    /// I-C2: the compactor logs a move again if it had no answer. The object has
+    /// one reference to its hot copy, and gives it up once.
+    #[tokio::test]
+    async fn a_move_that_is_logged_twice_gives_up_one_reference() {
+        let store = fresh_store_with_default_ns();
+        let released = Arc::new(Released::default());
+        store.set_eviction_sink(Arc::clone(&released) as _);
+        let id = CompositionId(uuid::Uuid::from_u128(7));
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let chunk = ChunkId([5; 32]);
+        let mut create = build_delta_at_seq(1, enc_create(id, ns, 4));
+        create.header.chunk_refs = vec![ChunkRef::new(chunk, Vec::new())];
+        let moved = |seq, slab| {
+            let slab = kiseki_common::SlabId(uuid::Uuid::from_u128(slab));
+            let entries = [(0, 0, 4)];
+            let payload = crate::composition::encode_migrate_chunk_locations_payload(
+                id, "cold", slab, &entries,
+            );
+            let mut moved = build_delta_at_seq(seq, payload);
+            moved.header.operation = OperationType::MigrateChunkLocations;
+            moved
+        };
+        let log = shard_log(vec![create, moved(2, 9), moved(3, 9), moved(4, 10)], 1, 4);
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        assert_eq!(hydrator.poll(&log).await, 4);
+        assert_eq!(*released.0.lock().unwrap(), [chunk]);
+        let location = &store.get(id).unwrap().chunk_locations[0];
+        let slab = kiseki_common::SlabId(uuid::Uuid::from_u128(10));
+        assert!(
+            matches!(location, kiseki_common::ChunkRefLocation::Cold { slab_id, .. } if *slab_id == slab),
+            "{location:?}"
+        );
     }
 
     /// ADR-033 §3a, I-L17: behind a cut the rows of the upper half have to be

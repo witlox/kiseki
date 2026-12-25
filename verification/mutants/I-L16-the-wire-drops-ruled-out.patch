@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/grpc.rs
++++ b/crates/kiseki-log/src/grpc.rs
+@@ -519,7 +519,7 @@
+             let placed = self.ops.append_once(domain_req, seq).await;
+             let (at, ruled_out) = match placed.map_err(|e| to_status(&e))? {
+                 Placed::In(at) => (at, false),
+-                Placed::RuledOut(at) => (at, true),
++                Placed::RuledOut(at) => (at, false),
+             };
+             return Ok(Response::new(AppendDeltaResponse {
+                 sequence: at.0,

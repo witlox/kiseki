@@ -16,10 +16,13 @@ use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 
 use crate::delta::Delta;
 use crate::error::LogError;
+use crate::intent::PerspectiveSeq;
 use crate::metrics::{outcome, LogMetrics};
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
-use crate::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest};
+use crate::traits::{
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, Placed, ReadDeltasRequest,
+};
 
 /// Maps a `LogError` variant to its metric `outcome` label.
 fn outcome_for(err: &LogError) -> &'static str {
@@ -130,6 +133,19 @@ impl LogOps for InstrumentedLogOps {
             Ok(_) => outcome::OK,
             Err(e) => outcome_for(e),
         };
+        self.metrics.record_append(&shard, label, started.elapsed());
+        result
+    }
+
+    async fn append_once(
+        &self,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        let shard = req.delta.shard_id.0.to_string();
+        let started = Instant::now();
+        let result = self.inner.append_once(req, seq).await;
+        let label = result.as_ref().map_or_else(outcome_for, |_| outcome::OK);
         self.metrics.record_append(&shard, label, started.elapsed());
         result
     }
@@ -436,6 +452,15 @@ mod tests {
 
     #[async_trait]
     impl LogOps for GcingLog {
+        async fn append_once(
+            &self,
+            req: crate::traits::AppendChunkAndDeltaRequest,
+            _seq: crate::intent::PerspectiveSeq,
+        ) -> Result<crate::traits::Placed, crate::error::LogError> {
+            let at = self.append_chunk_and_delta_with_forwarding(req).await?;
+            Ok(crate::traits::Placed::In(at))
+        }
+
         async fn earliest_visible_seq(
             &self,
             _shard_id: ShardId,

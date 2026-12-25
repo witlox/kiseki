@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_log::error::LogError;
-use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendForwarder};
+use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendForwarder, Placed};
 use kiseki_proto::v1::log_service_client::LogServiceClient;
 
 use super::proxy_client::ProxyClient;
@@ -31,6 +32,42 @@ impl ProxyAppendForwarder {
     #[must_use]
     pub fn new(proxy: Arc<ProxyClient>) -> Self {
         Self { proxy }
+    }
+
+    async fn append(
+        &self,
+        leader_node: NodeId,
+        shard: ShardId,
+        request: kiseki_proto::v1::AppendChunkAndDeltaRequest,
+    ) -> Result<kiseki_proto::v1::AppendDeltaResponse, LogError> {
+        let channel = self.proxy.acquire_channel(leader_node).await.map_err(|e| {
+            tracing::warn!(
+                error = %e,
+                leader = leader_node.0,
+                "append-forward (#111): could not reach shard leader",
+            );
+            LogError::Unavailable
+        })?;
+        let answer = LogServiceClient::new(channel)
+            .append_chunk_and_delta(request)
+            .await;
+        answer.map(tonic::Response::into_inner).map_err(|e| {
+            tracing::warn!(
+                error = %e,
+                leader = leader_node.0,
+                "append-forward (#111): leader LogService.AppendChunkAndDelta failed",
+            );
+            refusal(&e, shard)
+        })
+    }
+}
+
+fn placed(answer: &kiseki_proto::v1::AppendDeltaResponse) -> Placed {
+    let at = SequenceNumber(answer.sequence);
+    if answer.ruled_out {
+        Placed::RuledOut(at)
+    } else {
+        Placed::In(at)
     }
 }
 
@@ -52,27 +89,20 @@ impl AppendForwarder for ProxyAppendForwarder {
         leader_node: NodeId,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        let channel = self.proxy.acquire_channel(leader_node).await.map_err(|e| {
-            tracing::warn!(
-                error = %e,
-                leader = leader_node.0,
-                "append-forward (#111): could not reach shard leader",
-            );
-            LogError::Unavailable
-        })?;
         let proto = kiseki_log::grpc::append_chunk_and_delta_request_to_proto(&req);
-        let resp = LogServiceClient::new(channel)
-            .append_chunk_and_delta(proto)
-            .await
-            .map_err(|e| {
-                tracing::warn!(
-                    error = %e,
-                    leader = leader_node.0,
-                    "append-forward (#111): leader LogService.AppendChunkAndDelta failed",
-                );
-                refusal(&e, req.delta.shard_id)
-            })?;
-        Ok(SequenceNumber(resp.into_inner().sequence))
+        let answer = self.append(leader_node, req.delta.shard_id, proto).await?;
+        Ok(SequenceNumber(answer.sequence))
+    }
+
+    async fn forward_once(
+        &self,
+        leader_node: NodeId,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        let proto = kiseki_log::grpc::append_once_to_proto(&req, seq);
+        let answer = self.append(leader_node, req.delta.shard_id, proto).await?;
+        Ok(placed(&answer))
     }
 
     // Phase 16c / I-C2 (#111, delete half): re-issue the cluster
@@ -124,6 +154,21 @@ impl AppendForwarder for ProxyAppendForwarder {
 mod tests {
     use super::*;
     use kiseki_log::grpc::to_status;
+
+    #[test]
+    fn the_leader_says_if_it_cannot_tell() {
+        for (ruled_out, expected) in [
+            (false, Placed::In(SequenceNumber(7))),
+            (true, Placed::RuledOut(SequenceNumber(7))),
+        ] {
+            let sequence = 7;
+            let answer = kiseki_proto::v1::AppendDeltaResponse {
+                sequence,
+                ruled_out,
+            };
+            assert_eq!(placed(&answer), expected);
+        }
+    }
 
     #[test]
     fn a_forwarded_append_keeps_the_refusal_by_range() {

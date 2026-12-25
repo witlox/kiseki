@@ -154,10 +154,14 @@ acknowledged writes in no log.
 Intents are truth that is not yet state. Incorporation is the only
 transition from `I_s` to `L_s`. It is deterministic — every intent is
 appended in perspective order; last-writer-wins on a name is how
-`apply` resolves them, not a reason to drop one — and idempotent in two
-ways: an intent whose sequence the log already holds is a re-gather and
-is dropped (ADR-047 Rev-2 F-2), and a client retry, which arrives with a
-new sequence, is recognised by its client idempotency key (ADR-047 §4).
+`apply` resolves them, not a reason to drop one — and idempotent: a
+write's identity is its perspective sequence, and what comes with a
+sequence that the log already holds is dropped (ADR-047 Rev-3). That goes
+for a re-gathered intent and for a write that the server itself sends
+again. One request is one write. A client that repeats a request makes
+another one, unless its idempotency key leads the server to the first
+before the repetition gets a sequence; that is `I-NG5`, not this clause
+(§7 G49).
 
 ### (O) Order — one log per shard
 

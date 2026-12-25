@@ -286,6 +286,13 @@ pub enum LogCommand {
         /// The part, as the shard below recorded it.
         part: Child,
     },
+    /// `I-L16`: an append whose sender waits for it, and sends it again if it
+    /// hears nothing. It enters the log once. Unlike an intent it was not
+    /// acknowledged before, so it can be refused.
+    Once {
+        /// The append, and the sequence that all its sends have.
+        item: IncorporateItem,
+    },
 }
 
 /// One element of a batched [`LogCommand::IncorporateIntents`] (PART 8 §U).
@@ -419,6 +426,7 @@ impl std::fmt::Display for LogCommand {
             Self::EndSplit { number } => write!(f, "EndSplit({number})"),
             Self::Birth { part } => write!(f, "Birth(split={}, cut={})", part.number, part.cut.0),
             Self::BeginMerge { number, into } => write!(f, "BeginMerge({number}, into={})", into.0),
+            Self::Once { item } => write!(f, "Once(op={})", item.operation),
             Self::Join { part } => write!(f, "Join(merge={}, cut={})", part.number, part.cut.0),
         }
     }

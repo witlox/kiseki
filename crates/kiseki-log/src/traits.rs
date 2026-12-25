@@ -7,6 +7,7 @@ use kiseki_common::time::DeltaTimestamp;
 
 use crate::delta::{Delta, OperationType};
 use crate::error::LogError;
+use crate::intent::PerspectiveSeq;
 use crate::raft::state_machine::ClusterChunkStateEntry;
 use crate::raft_store::NewChunkMeta;
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
@@ -61,6 +62,16 @@ pub struct AppendChunkAndDeltaRequest {
     pub inline_payloads: Vec<(ChunkId, Vec<u8>)>,
 }
 
+/// Where an append is that enters the log once ([`LogOps::append_once`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Placed {
+    /// In the log, at or before this position.
+    In(SequenceNumber),
+    /// Too old to tell: in the log, at or before this position, or in no log,
+    /// and then it never will be.
+    RuledOut(SequenceNumber),
+}
+
 /// Forwards an already-built `ChunkAndDelta` append to the shard's
 /// Raft **leader** on another node (#111).
 ///
@@ -89,6 +100,15 @@ pub trait AppendForwarder: Send + Sync {
         leader_node: NodeId,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError>;
+
+    /// [`LogOps::append_once`] at `leader_node`. As loop-safe as
+    /// [`Self::forward_append`].
+    async fn forward_once(
+        &self,
+        leader_node: NodeId,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError>;
 
     /// Phase 16c / I-C2 (#111, delete half): re-issue a
     /// `cluster_chunk_state` refcount decrement against `leader_node`.
@@ -198,6 +218,23 @@ pub trait LogOps: Send + Sync {
     ) -> Result<SequenceNumber, LogError> {
         self.append_delta_with_forwarding(req.delta).await
     }
+
+    /// `I-L16`: append `req` once, however often it is sent as `seq`. Whoever
+    /// sends it again because it heard nothing sends it with the same `seq`,
+    /// to another shard too, if that has the key by now.
+    ///
+    /// There is no default: a wrapper that forgot this would lose `seq`. A log in
+    /// this process can drop it: its append has an answer, or nobody is left who
+    /// could send it again.
+    ///
+    /// # Errors
+    /// As [`Self::append_chunk_and_delta_with_forwarding`]. Only
+    /// [`LogError::Unavailable`] can mean that it is in the log.
+    async fn append_once(
+        &self,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError>;
 
     /// Bump a chunk's `cluster_chunk_state` refcount on an existing
     /// entry — Phase 16b. No-op default (in-memory store does not

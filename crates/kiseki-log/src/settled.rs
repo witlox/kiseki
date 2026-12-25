@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::intent::PerspectiveSeq;
 
+/// Sequences above the floor at which nothing new is taken any more: the floor
+/// does not move, and every node holds them in memory.
+pub(crate) const ABOVE_MAX: usize = 2_000_000;
+
 /// The replicated answer to "is this intent in the log already?".
 ///
 /// At or below the floor every sequence is in the log, or was never

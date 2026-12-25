@@ -1,10 +1,9 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1020,7 +1020,7 @@
-             // This node did not judge it, or forgot. The file tells.
-             None => match (self.node(change.file).await?, &change.to) {
-                 (Some(now), _) if now.name == change.name => return Ok(Asked::Again(change)),
+@@ -1031,7 +1031,7 @@
+                 (Some(now), _) if now.name == change.name => {
+                     return Ok(Asked::Again(change, sends))
+                 }
 -                (Some(now), Some(to)) if now.name == *to => true,
 +                (Some(now), Some(to)) if now.name == *to => false, // MUTANT
                  (None, None) => true,

@@ -1071,6 +1071,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then the killed node is restarted and rejoins the cluster
     And every node has exactly the objects that the clients were told of
 
+  # Files are stored by appends that the server itself sends again when no
+  # answer came; objects by intents, which a new leader puts in the log from
+  # what the voters hold. Every write has a content of its own, so the log
+  # shows whether it is there twice.
+  @integration @multi-node @cross-node @lemma:I-L16
+  Scenario: The leader stops while clients write (I-L16)
+    Given a 3-node kiseki cluster of its own for split routing
+    When clients write files and objects on every node while the leader is killed and restarted 3 times
+    Then no write is in a node's log twice
+    And every node has what the clients were told of
+
   # GH #99: `topology namespace-create` fans out the per-shard Raft
   # groups via the control-plane apply hook, but pre-fix NO node called
   # `initialize_membership` for them — every shard sat at

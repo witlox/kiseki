@@ -1,0 +1,13 @@
+--- a/crates/kiseki-composition/src/sealing.rs
++++ b/crates/kiseki-composition/src/sealing.rs
+@@ -187,7 +187,9 @@
+         seq: PerspectiveSeq,
+     ) -> Result<Placed, LogError> {
+         let req = self.seal_chunk_and_delta(req).await?;
+-        self.inner.append_once(req, seq).await
++        let _ = seq;
++        let at = self.inner.append_chunk_and_delta_with_forwarding(req).await;
++        at.map(Placed::In)
+     }
+ 
+     async fn put_intent_and_fan(

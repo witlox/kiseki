@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 7d4899f3..af2526b8 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3447,7 +3447,7 @@ impl InMemoryGateway {
+@@ -3467,7 +3467,7 @@
              chunks: Arc::clone(&self.chunks),
          };
          let (tell, mut told) = tokio::sync::oneshot::channel();
 -        let sent = tokio::spawn(sender.send(change, deadline, tell));
 +        let sent = async { Ok::<_, tokio::task::JoinError>(sender.send(change, deadline, tell).await) };
          match tokio::time::timeout_at(deadline.into(), sent).await {
-             Ok(Ok(Ok(outcome))) => Ok(outcome),
-             // The object is in another shard by now, and nothing was logged.
+             Ok(Ok(Ok(became))) => Ok(became),
+             Ok(Ok(Err(e))) => {

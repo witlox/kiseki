@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2762,7 +2762,7 @@
+@@ -2764,7 +2764,7 @@
              next += 1;
              self.confirm_shard(log.as_ref(), shard, bound, answer_by, deadline)
                  .await?;

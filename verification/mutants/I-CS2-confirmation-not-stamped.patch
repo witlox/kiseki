@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2844,9 +2844,7 @@
+@@ -2846,9 +2846,7 @@
              GatewayError::ServiceUnavailable(text)
          })?;
          seen.children = given.into_iter().map(|part| part.to).collect();

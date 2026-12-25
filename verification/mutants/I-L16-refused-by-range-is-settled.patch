@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1317,6 +1317,7 @@
+             }
+             LogCommand::Once { item } => {
+                 if let Some(refused) = self.append_refusal(item.operation, &item.hashed_key) {
++                    let _ = self.settled.enter(PerspectiveSeq(item.perspective_seq));
+                     return refused;
+                 }
+                 if self.settled.is_below(PerspectiveSeq(item.perspective_seq)) {

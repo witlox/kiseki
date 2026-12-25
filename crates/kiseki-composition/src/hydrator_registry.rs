@@ -474,6 +474,15 @@ mod tests {
     #[allow(clippy::unimplemented)]
     #[async_trait::async_trait]
     impl LogOps for RecordingLog {
+        async fn append_once(
+            &self,
+            req: kiseki_log::traits::AppendChunkAndDeltaRequest,
+            _seq: kiseki_log::intent::PerspectiveSeq,
+        ) -> Result<kiseki_log::traits::Placed, kiseki_log::error::LogError> {
+            let at = self.append_chunk_and_delta_with_forwarding(req).await?;
+            Ok(kiseki_log::traits::Placed::In(at))
+        }
+
         async fn put_intent_and_fan(
             &self,
             _shard_id: ShardId,

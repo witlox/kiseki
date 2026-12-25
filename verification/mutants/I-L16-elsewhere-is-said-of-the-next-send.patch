@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3570,7 +3570,7 @@
+ 
+     /// `seq` did nothing, and never will: the next send of `id` is as another.
+     fn send_anew(&self, sends: &Sends, seq: kiseki_log::intent::PerspectiveSeq, id: uuid::Uuid) {
+-        self.compositions.hydration().forget_elsewhere(id);
++        let _ = id;
+         sends.renew(seq);
+     }
+ 

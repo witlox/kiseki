@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -101,7 +101,7 @@
+             Ok(Placed::RuledOut(seq)) => (seq, true),
+             Err(LogError::KeyOutOfRange(_)) => return Ok(Became::Moved),
+             Err(e) => {
+-                if let Some(id) = change.named {
++                if let Some(id) = change.named.filter(|_| false) {
+                     tokio::spawn(self.release_late(shard, tenant_id, Judged::Change(id)));
+                 }
+                 return Err(e);

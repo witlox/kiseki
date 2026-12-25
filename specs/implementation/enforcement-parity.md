@@ -18573,3 +18573,94 @@ One object answered 500 on the node that had been killed. It breaks `I-C8`, and 
     the last two intervals before a stop is lost that way, also with a clean stop.
   - With erasure coding, the nonce, tag and epochs of another node's fragment (`envelope_meta`) are in a store that nothing syncs. After a power loss a node can answer with zeros for them, and the
     read takes them from whoever answers first (default: sync that store with the others, and pass over an answer without them).
+
+### `I-L16`, slice E: a change that the server sends again (design rev 2, 2026-12-25)
+
+*Lemma:* I-L16 (WIRED). *Unit and bridge:* `inplace_log_shard_kernel` (`intent_enters`), `bridge_I_L16`. *Aim:* ENFORCED.
+
+**The gap.** A flush, a rename or a removal over NFS that had no answer is sent again under the id it had (`Sent::id`,
+`NamedChange::id`). It goes as a synchronous append, which has no sequence. The log takes both. The hydrators judge the
+second as done, but the write is twice in the log, and the chunk references of a flush are counted twice and never freed.
+The other way to send twice, by forwarding what had been proposed, is closed ("A write that had been proposed was sent a second time").
+A delete by id, a CREATE, a MKDIR and a PUT that a client repeats are requests of their own.
+
+**Design (architect defaults).**
+- *E1:* such a change gets a perspective sequence **directly before it is first proposed**, after its chunks are stored and the floor for
+  reads was met. The sequence is kept with the change before it is proposed, and every further send has it, also in another shard. A split's child and the
+  upper shard of a merge know the sequences of the log they come from (`birth`, `join`), so nobody has to ask the first shard.
+- *E2:* a new last variant `LogCommand::Once { item }`, proposed by the leader at once: a flush still costs one commit. `apply` refuses it as it refuses
+  `ChunkAndDelta`, and then `Settled::enter` decides in the same hold of the lock. The payload's own `perspective_seq` stays `None`: with it, the
+  hydrator's guard per name could drop the name of a flush that was judged "made".
+- *E3:* the leader refuses a sequence that is more than 20 s ahead of its clock, and a new one while the settled set is full, as the voters and the ingress do for
+  intents. In `propose`, not in `apply`.
+- *E4: the answer* is `Appended(position)`, at or after the entry, or a new last variant `RuledOut(position)`: at or below the floor, so in the log
+  and forgotten, or never there. The gateway waits until this node has applied that position, and asks for the outcome under the change's id.
+- *E5: ruled out and no outcome.* A flush: its row is there, so it was made; the file is gone, `STALE`; else it is not in the log, and gets a new
+  sequence in the same request. A rename or removal: the state of the file decides, as `asked_before` does. The ids of unanswered changes are kept
+  beside the last 32,768 outcomes, so that a change cannot be forgotten while somebody can ask. A base install forgets; the rows then decide.
+- *E6:* a further send of a flush stores its chunks again, as today: they may have been freed after 300 s. Only id, data and sequence are kept, no sealed bytes.
+- *E7:* "elsewhere" from the hydrator (the entry is in this log and could not be judged here) and "out of range" (it is not) are told apart. After the
+  first the change may be made anew, for the log did take it, and it did nothing. After the second it keeps its sequence.
+- *E8:* stores without Raft (one node) apply `Once` as a plain append: their append has an answer or the process is gone. To check for the persistent store.
+
+**Analyst part (N8).** ADR-042 §8 and I-NG5 say that a repeated native request with the same key is recognised for 5 minutes. That is not
+built, and D2b's sentence about it stays. What D2b lacks: the identity that the log checks is the perspective sequence, one per request; a client's key maps a
+repeated request to the first one *before* it gets a sequence. Until I-NG5 is built every request is a write of its own. Texts to follow: D2b, the I-L16
+row, `Delta.idem` in `TheoremModel.lean`, `bridge_I_L16`.
+
+**The bridge's third premise** stays a premise; its text is out of date. It names what stands for it: the cut of a merge
+waits until the bar at the start of the range is settled (`Cutting::due`).
+
+**Tests:** a flush, a rename and a removal whose first answer is lost: one entry in the log, references counted once; the same with the floor above the
+sequence, after a leader change, after a split and after a merge; a flush whose chunks take longer than the floor's lag; a node whose clock is ahead.
+`@lemma:I-L16` on three servers: the leader is stopped under NFS and S3 writers; afterwards no write is twice in the log and no acknowledged one is missing.
+
+**Review of the first draft (adversary, gate 1): change first.** It held up the core and broke five details, all taken in above: a change went to
+the child of a split under a new sequence although the child knew the old one; a slow flush could have been ruled out by the floor again and again; a
+node with a fast clock could have filled the settled set; sealed bytes were kept for nothing; "elsewhere" has two meanings. It also found the double
+send by forwarding, and that ADR-042 §8 was misread.
+
+**Built** (ADR-047 R3-10, G49). Verdict: **WIRED → ENFORCED.** As designed, and:
+- `append_once` has no default in the trait. A wrapper that forgot it would have lost the sequence without a word.
+- The leader answers a sequence that it knows, whatever the clocks say and however full the set is.
+- `Sends` belongs to whoever may send again. While somebody has it, the outcome of the change is not forgotten.
+
+**Review of the result (adversary): change first.** It found no way for one sequence to be in one log twice, and none for an acknowledged
+write to be missing. All of these came from what is around the log, and are fixed, each with a test that was red:
+- "Elsewhere", said by the first shard, was still believed of the send that went to the next one. If this node got that shard's base from
+  another node, a flush was sent a third time (`forget_elsewhere`).
+- A rename or removal that got into the log while the client's second request looked for the file was answered "no such file" (older than this).
+- **`I-C2`:** the slab compactor logs a move again if it had no answer, and moves chunks from slab to slab. Each such entry gave up a reference of
+  the hot copy, although an object has one. In the test one object gave up three (older than this; only pools that migrate).
+- The scenario could pass although requests had failed, and did not look at removals. Any answer but "done" and "later" fails it now. It
+  knows of each file which names lead to it and which do not, counts the entries by kind, and bounds what it lost sight of.
+- The row in the enforcement map said that nothing else is ever sent twice. It names the three senders that do so now, and the one case in
+  which a rename can be made twice.
+
+**Second review (adversary, of the fixes).** Again no way for a sequence to be in one log twice, and no acknowledged write lost. Fixed, each with a test that was red:
+- *New with the fixes:* a removal or rename that no log had taken was answered "done" if somebody else made the same change before it was sent again. It is "no such file" now. The files are asked only if it is not known
+  what became of an earlier send.
+- *Older, `I-C2`:* a removal whose append had no answer never gave its references up, although the log had it: the task that does so ended with the error. It now waits for the outcome, up to 10 minutes, also if the client does not come back.
+- The row said more than is so: a change that a shard could not judge stays in that log and goes on under a new sequence, and a repetition is recognised for 60 s on one server only.
+
+*Default (architect):* if a server never heard what became of the first send, and the file is as the client wants it, it answers "done", although another server can have made it so. "No such file" would be wrong more often, and
+"ask again" would have no end.
+
+**Owed** (defaults): a delete by **id** whose append had no answer still leaks its references (its place in the log is not known; default: give it an id, as a named change has). A node that
+got a chunk's move with another node's base keeps its hot copy until the object goes (space only; default: compare the locations when a base is taken). `append_delta` and the other calls that go straight to `client_write` answer `LeaderUnavailable` also when the entry may be in the log;
+nobody tries again on that today (default: say `Unavailable`). A model of the floor and the set in Lean. A leader whose clock is
+more than 20 s slow refuses all flushes, renames and removals of its shard (default: stays, and the log says so).
+
+### Next: a raw device that is gone, or that has another place in the list (`I-C8`, `I-D1`; design, 2026-12-25)
+
+Adds to the default recorded with PR #594 (a node writes down which devices it has). From reading the code, before building:
+- The superblock has an id for each device (`Superblock::device_id`), and `DevicePool` is the only place that turns a place in the store into a device
+  (`bases`, `route`). So the list belongs there: a member has its written size and base, whether it is there or not. The records do not change.
+- **The records of a device that is away are kept, and not loaded.** Deleting them would be simpler, but if one mistake (cabling, names) hides the same device on all
+  nodes at once, every copy of its chunks would be forgotten. Kept, all come back with the device.
+- While it is away the node says that it does not hold those chunks, so the scrub stores them again from the others (`I-D1`). The new record replaces the old one, since
+  the key is the chunk's id. When the device returns, the old space has no record. The store therefore frees, at the start, what no record names; today it only
+  takes what a record names, and such space is lost for good (owed since #594).
+- To check while building: a chunk that was deleted while the device was away comes back with its record. It must be found by the reclaim sweep, which looks at all shards.
+- A store that has no list yet writes one from the devices that it finds. That start is trusted to have the right order, as today.
+- A device with the wrong id in a known place, or one that is known but smaller than written, stops the start.

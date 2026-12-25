@@ -14,11 +14,12 @@ use std::sync::Arc;
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_log::delta::Delta;
 use kiseki_log::error::LogError;
-use kiseki_log::intent::WriteIntent;
+use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
 use kiseki_log::raft::state_machine::ClusterChunkStateEntry;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
 use kiseki_log::traits::{
-    AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, ReadDeltasRequest,
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, Placed,
+    ReadDeltasRequest,
 };
 
 /// Why a payload could not be sealed or opened.
@@ -126,6 +127,16 @@ impl AppendForwarder for SealedForwarder {
         self.inner.forward_append(leader_node, req).await
     }
 
+    async fn forward_once(
+        &self,
+        leader_node: NodeId,
+        mut req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        req.delta = seal_request(self.codec.as_ref(), req.delta).await?;
+        self.inner.forward_once(leader_node, req, seq).await
+    }
+
     async fn forward_decrement_chunk_refcount(
         &self,
         leader_node: NodeId,
@@ -168,6 +179,15 @@ impl LogOps for SealedLog {
     ) -> Result<SequenceNumber, LogError> {
         let req = self.seal_chunk_and_delta(req).await?;
         self.inner.append_chunk_and_delta_with_forwarding(req).await
+    }
+
+    async fn append_once(
+        &self,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        let req = self.seal_chunk_and_delta(req).await?;
+        self.inner.append_once(req, seq).await
     }
 
     async fn put_intent_and_fan(

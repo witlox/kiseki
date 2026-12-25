@@ -455,6 +455,7 @@ fn log_service_append_delta_request_round_trip() {
 fn log_service_append_delta_response_round_trip() {
     let resp = AppendDeltaResponse {
         sequence: 0xCAFE_BABE_DEAD_BEEF,
+        ruled_out: true,
     };
     let bytes = resp.encode_to_vec();
     let decoded = AppendDeltaResponse::decode(&*bytes).expect("decode");
@@ -568,7 +569,10 @@ fn control_service_create_organization_round_trip() {
 #[test]
 fn rfc_seed_protobuf_wire_format_append_delta_response_sequence_1() {
     let expected: &[u8] = &[0x08, 0x01];
-    let resp = AppendDeltaResponse { sequence: 1 };
+    let resp = AppendDeltaResponse {
+        sequence: 1,
+        ruled_out: false,
+    };
     let bytes = resp.encode_to_vec();
     assert_eq!(
         bytes, expected,

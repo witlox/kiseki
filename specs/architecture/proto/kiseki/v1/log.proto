@@ -67,6 +67,9 @@ message AppendDeltaRequest {
 
 message AppendDeltaResponse {
   uint64 sequence = 1; // assigned sequence number
+  // I-L16: the append has a perspective_seq that the log's settled floor has
+  // passed. It is in the log up to `sequence`, or in none.
+  bool   ruled_out = 2;
 }
 
 // A new cluster_chunk_state row, carried alongside the delta in the
@@ -98,6 +101,8 @@ message AppendChunkAndDeltaRequest {
   // SmallObjectStore at SM apply time so a multi-node GET can fetch the
   // bytes locally instead of round-tripping through the chunk tier.
   repeated InlinePayload inline_payloads = 10;
+  // I-L16: the append enters the log once, however often it is sent with this.
+  HybridLogicalClock perspective_seq = 11;
 }
 
 message ReadDeltasRequest {

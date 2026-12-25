@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
@@ -26,10 +26,14 @@ use kiseki_crypto::delta_payload::{open_delta_payload, parse_sealed_delta, seal_
 use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
-use kiseki_log::intent::WriteIntent;
+use kiseki_log::instrumented::InstrumentedLogOps;
+use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
+use kiseki_log::metrics::LogMetrics;
+use kiseki_log::raft_shard_store::RaftShardStore;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{
-    AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, ReadDeltasRequest,
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, Placed,
+    ReadDeltasRequest,
 };
 use kiseki_log::MemShardStore;
 
@@ -302,6 +306,7 @@ async fn a_shredded_tenants_deltas_are_skipped() {
 #[derive(Default)]
 struct RecordingForwarder {
     forwarded: Mutex<Vec<AppendChunkAndDeltaRequest>>,
+    once: Mutex<Vec<PerspectiveSeq>>,
 }
 
 #[async_trait::async_trait]
@@ -313,6 +318,17 @@ impl AppendForwarder for RecordingForwarder {
     ) -> Result<SequenceNumber, LogError> {
         self.forwarded.lock().unwrap().push(req);
         Ok(SequenceNumber(1))
+    }
+
+    async fn forward_once(
+        &self,
+        leader_node: NodeId,
+        req: AppendChunkAndDeltaRequest,
+        seq: PerspectiveSeq,
+    ) -> Result<Placed, LogError> {
+        self.once.lock().unwrap().push(seq);
+        let at = self.forward_append(leader_node, req).await?;
+        Ok(Placed::In(at))
     }
 
     async fn forward_decrement_chunk_refcount(
@@ -373,4 +389,46 @@ async fn a_forwarded_append_reaches_the_leader_sealed() {
         recorder.forwarded.lock().unwrap().is_empty(),
         "nothing forwarded unsealed"
     );
+}
+
+/// `I-L16`: an append that enters once does so through everything that is
+/// before the log on a node. A layer that lost its sequence would let the
+/// second send in.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_that_enters_once_keeps_its_sequence_on_its_way() {
+    let raft = Arc::new(RaftShardStore::new(1, BTreeMap::new(), None));
+    raft.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default(), None);
+    raft.initialize_shard_async(SHARD).await.unwrap();
+    while raft.shard_leader(SHARD).is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let codec = Arc::new(TestCodec::default());
+    let metrics = LogMetrics::register(&prometheus::Registry::new()).unwrap();
+    let metered = InstrumentedLogOps::new(Arc::clone(&raft) as _, Arc::new(metrics));
+    let sealed = SealedLog::new(Arc::new(metered), Arc::clone(&codec) as _);
+    let append = || AppendChunkAndDeltaRequest {
+        delta: create_req(CompositionId(uuid::Uuid::from_u128(7))),
+        new_chunks: vec![],
+        inline_payloads: vec![],
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let seq = PerspectiveSeq(HybridLogicalClock {
+        physical_ms: u64::try_from(now.unwrap().as_millis()).unwrap(),
+        logical: 0,
+        node_id: NodeId(1),
+    });
+    let first = sealed.append_once(append(), seq).await.unwrap();
+    let again = sealed.append_once(append(), seq).await.unwrap();
+    assert_eq!([first, again], [Placed::In(SequenceNumber(1)); 2]);
+    let info = raft.shard_health(SHARD).await.unwrap();
+    assert_eq!(info.delta_count, 1);
+
+    let recorder = Arc::new(RecordingForwarder::default());
+    let fwd = SealedForwarder::new(Arc::clone(&recorder) as _, codec);
+    fwd.forward_once(NodeId(2), append(), seq).await.unwrap();
+    let sent = recorder.forwarded.lock().unwrap().remove(0).delta.payload;
+    assert!(parse_sealed_delta(&sent).is_ok());
+    assert_eq!(*recorder.once.lock().unwrap(), [seq]);
+    // Its runtimes must not end in async code.
+    std::mem::forget(raft);
 }

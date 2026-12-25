@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1320,7 +1320,7 @@
+                     return refused;
+                 }
+                 if self.settled.is_below(PerspectiveSeq(item.perspective_seq)) {
+-                    return LogResponse::RuledOut(self.tip);
++                    return LogResponse::Appended(self.tip);
+                 }
+                 let mut inline_batch = Vec::new();
+                 let tip = self.apply_one_incorporate(item, log_index, &mut inline_batch);

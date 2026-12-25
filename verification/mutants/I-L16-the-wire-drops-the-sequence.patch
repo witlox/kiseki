@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/grpc.rs
++++ b/crates/kiseki-log/src/grpc.rs
+@@ -506,7 +506,7 @@
+     ) -> Result<Response<AppendDeltaResponse>, Status> {
+         let _s = kiseki_tracing::span("LogService.AppendChunkAndDelta");
+         let req = request.into_inner();
+-        let once = req.perspective_seq.map(|seq| {
++        let once = req.perspective_seq.filter(|_| false).map(|seq| {
+             crate::intent::PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                 physical_ms: seq.physical_ms,
+                 logical: seq.logical,

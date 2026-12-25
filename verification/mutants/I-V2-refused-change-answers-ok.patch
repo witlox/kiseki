@@ -1,16 +1,14 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..b2b10c96 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4592,10 +4592,7 @@ impl GatewayOps for InMemoryGateway {
+@@ -4802,10 +4802,7 @@
                  .await?
              {
-                 Some(Verdict::Made) => return Ok(()),
--                Some(Verdict::Refused) => {
+                 Became::Judged(Verdict::Made) => return Ok(()),
+-                Became::Judged(Verdict::Refused) => {
 -                    let refused = self.change_refused(tenant_id, &change, key.as_ref());
 -                    return Err(refused.await?);
 -                }
-+                Some(Verdict::Refused) => return Ok(()), // MUTANT
-                 Some(Verdict::Elsewhere) => {
-                     self.pause_before_again(deadline).await?;
-                     object = find()?;
++                Became::Judged(Verdict::Refused) => return Ok(()), // MUTANT
+                 // The log has it, and it did nothing there.
+                 Became::Judged(Verdict::Elsewhere) => {
+                     unsure = false;

@@ -394,20 +394,24 @@ impl RaftTestCluster {
     /// wait into a `LogError::Unavailable`, which is exactly what the
     /// scenario asserts.
     pub async fn write_delta(&self, key_byte: u8) -> Result<SequenceNumber, LogError> {
-        let leader_id = self
-            .wait_for_leader(Duration::from_secs(5))
-            .await
-            .ok_or(LogError::Unavailable)?;
-        let leader = &self.nodes[&leader_id];
-
-        let cmd = LogCommand::AppendDelta {
+        self.write(LogCommand::AppendDelta {
             tenant_id_bytes: *self.tenant_id.0.as_bytes(),
             operation: 0, // Create
             hashed_key: [key_byte; 32],
             payload: vec![0xab; 64],
             chunk_refs: vec![],
             has_inline_data: false,
-        };
+        })
+        .await
+    }
+
+    async fn write(&self, cmd: LogCommand) -> Result<SequenceNumber, LogError> {
+        let leader_id = self
+            .wait_for_leader(Duration::from_secs(5))
+            .await
+            .ok_or(LogError::Unavailable)?;
+        // Others can still name one that has stopped.
+        let leader = self.nodes.get(&leader_id).ok_or(LogError::Unavailable)?;
 
         let resp = tokio::time::timeout(Duration::from_secs(5), leader.raft.client_write(cmd))
             .await
@@ -422,7 +426,9 @@ impl RaftTestCluster {
                 .admit_write(self.shard_id)
                 .err()
                 .unwrap_or(LogError::MaintenanceMode(self.shard_id))),
-            LogResponse::Disordered | LogResponse::SplitForbids => Err(LogError::Unavailable),
+            LogResponse::Disordered | LogResponse::SplitForbids | LogResponse::RuledOut(_) => {
+                Err(LogError::Unavailable)
+            }
             LogResponse::OutOfRange => Err(LogError::KeyOutOfRange(self.shard_id)),
         }
     }
@@ -773,6 +779,34 @@ mod tests {
         };
         cluster.ask_leader("test", call).await.unwrap();
         assert_eq!(calls.into_inner(), 3);
+        cluster.shutdown().await;
+    }
+
+    /// `I-L16`: the leader that took an append stops, and the sender asks the
+    /// next one. The log has it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_leader_knows_what_the_last_one_took() {
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let tenant = OrgId(uuid::Uuid::from_u128(100));
+        let mut cluster = RaftTestCluster::new(3, shard, tenant).await;
+        let intent = crate::intent::test_intent(40);
+        let item = crate::committer_pipeline::intent_to_item(&intent);
+        let once = LogCommand::Once { item };
+        let first = cluster.write(once.clone()).await.unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(5)).await;
+        cluster.crash_node(leader.unwrap()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let again = loop {
+            match cluster.write(once.clone()).await {
+                Ok(at) => break at,
+                Err(e) => assert!(tokio::time::Instant::now() < deadline, "{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(again, first);
+        for node in cluster.nodes.keys() {
+            assert!(cluster.read_from(*node).await.len() <= 1, "node {node}");
+        }
         cluster.shutdown().await;
     }
 

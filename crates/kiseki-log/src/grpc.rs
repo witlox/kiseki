@@ -15,6 +15,7 @@ use tonic::{Request, Response, Status};
 
 use crate::error::LogError;
 use crate::traits::LogOps;
+use crate::traits::Placed;
 
 /// gRPC handler wrapping a `LogOps` implementation.
 pub struct LogGrpc {
@@ -143,6 +144,24 @@ pub fn append_chunk_and_delta_request_to_proto(
                 bytes: bytes.clone(),
             })
             .collect(),
+        perspective_seq: None,
+    }
+}
+
+/// [`append_chunk_and_delta_request_to_proto`] of an append that enters the log
+/// once ([`crate::traits::LogOps::append_once`]).
+#[must_use]
+pub fn append_once_to_proto(
+    req: &crate::traits::AppendChunkAndDeltaRequest,
+    seq: crate::intent::PerspectiveSeq,
+) -> ProtoChunkAppendReq {
+    ProtoChunkAppendReq {
+        perspective_seq: Some(kiseki_proto::v1::HybridLogicalClock {
+            physical_ms: seq.0.physical_ms,
+            logical: seq.0.logical,
+            node_id: seq.0.node_id.0,
+        }),
+        ..append_chunk_and_delta_request_to_proto(req)
     }
 }
 
@@ -471,7 +490,10 @@ impl LogService for LogGrpc {
             .append_delta(domain_req)
             .await
             .map_err(|e| to_status(&e))?;
-        Ok(Response::new(AppendDeltaResponse { sequence: seq.0 }))
+        Ok(Response::new(AppendDeltaResponse {
+            sequence: seq.0,
+            ruled_out: false,
+        }))
     }
 
     // #111: leader-side commit of a forwarded `ChunkAndDelta`. The
@@ -484,14 +506,35 @@ impl LogService for LogGrpc {
     ) -> Result<Response<AppendDeltaResponse>, Status> {
         let _s = kiseki_tracing::span("LogService.AppendChunkAndDelta");
         let req = request.into_inner();
+        let once = req.perspective_seq.map(|seq| {
+            crate::intent::PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                physical_ms: seq.physical_ms,
+                logical: seq.logical,
+                node_id: kiseki_common::ids::NodeId(seq.node_id),
+            })
+        });
         let domain_req = proto_to_append_chunk_and_delta(req).map_err(Status::invalid_argument)?;
         require_sealed(&domain_req.delta.payload).map_err(Status::invalid_argument)?;
+        if let Some(seq) = once {
+            let placed = self.ops.append_once(domain_req, seq).await;
+            let (at, ruled_out) = match placed.map_err(|e| to_status(&e))? {
+                Placed::In(at) => (at, false),
+                Placed::RuledOut(at) => (at, true),
+            };
+            return Ok(Response::new(AppendDeltaResponse {
+                sequence: at.0,
+                ruled_out,
+            }));
+        }
         let seq = self
             .ops
             .append_chunk_and_delta(domain_req)
             .await
             .map_err(|e| to_status(&e))?;
-        Ok(Response::new(AppendDeltaResponse { sequence: seq.0 }))
+        Ok(Response::new(AppendDeltaResponse {
+            sequence: seq.0,
+            ruled_out: false,
+        }))
     }
 
     async fn read_deltas(
@@ -707,5 +750,53 @@ mod remote_operation_tests {
         ] {
             assert_eq!(proto_op_to_domain(domain_op_to_proto(op)).unwrap(), op);
         }
+    }
+}
+
+#[cfg(test)]
+mod once_tests {
+    use super::*;
+    use crate::intent::test_intent;
+    use kiseki_crypto::{aead::Aead, delta_payload::seal_delta_payload, keys};
+
+    /// `I-L16`: the leader takes a forwarded append once, by the sequence that
+    /// came with it, and says when it cannot tell any more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forwarded_append_enters_once() {
+        let (shard, tenant) = (ShardId(uuid::Uuid::from_u128(5)), OrgId(uuid::Uuid::nil()));
+        let peers = std::collections::BTreeMap::new();
+        let raft = std::sync::Arc::new(crate::RaftShardStore::new(1, peers, None));
+        let config = crate::shard::ShardConfig::default();
+        raft.create_shard(shard, tenant, kiseki_common::ids::NodeId(1), config, None);
+        raft.initialize_shard_async(shard).await.unwrap();
+        while raft.shard_leader(shard).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let epoch = kiseki_common::tenancy::KeyEpoch(1);
+        let master = keys::SystemMasterKey::new([9; 32], epoch);
+        let kek = keys::TenantKek::new([8; 32], epoch);
+        let mut append = test_intent(1).append;
+        (append.delta.shard_id, append.delta.tenant_id) = (shard, tenant);
+        append.delta.payload = seal_delta_payload(&Aead::new(), &master, &kek, b"x").unwrap();
+        let seq = test_intent(crate::voter::wall_ms()).perspective_seq;
+
+        let service = LogGrpc::new(std::sync::Arc::clone(&raft) as _);
+        let send = async || {
+            let request = Request::new(append_once_to_proto(&append, seq));
+            let answer = service.append_chunk_and_delta(request).await;
+            let answer = answer.unwrap().into_inner();
+            (answer.sequence, answer.ruled_out)
+        };
+        assert_eq!(send().await, (1, false));
+        assert_eq!(send().await, (1, false));
+        let store = raft.get_shard(shard).unwrap();
+        store.settle_for_test(seq).await;
+        assert_eq!(send().await, (1, true));
+        // Without a sequence it is an append like any other.
+        let plain = append_chunk_and_delta_request_to_proto(&append);
+        let plain = service.append_chunk_and_delta(Request::new(plain)).await;
+        assert_eq!(plain.unwrap().into_inner().sequence, 2);
+        // Its runtimes must not end in async code.
+        std::mem::forget(raft);
     }
 }
