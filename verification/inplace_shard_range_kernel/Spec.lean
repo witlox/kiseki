@@ -1,7 +1,7 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
   for `crates/kiseki-common/src/shard_range_kernel.rs` (2/2 bodies, `I-L17`,
-  ADR-033 §3a):
+  `I-L14`, ADR-033 §3a, ADR-034 §2a):
   1. `key_before(a0..a3, b0..b3)` (`I-L17`): the order of two 256-bit keys, given as four
      big-endian words, the first word that differs deciding.
   2. `key_in_range(before_start, before_end, to_the_end)` (`I-L17`): the range is

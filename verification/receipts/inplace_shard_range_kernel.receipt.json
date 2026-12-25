@@ -14,7 +14,7 @@
       "captureSha256": "1cd141e540d5005bca089e6d0f017ab68a7d4745edd3452135f9722ceb881842",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
       "requestSha256": "b9d0721481a6b2c87992cd6b3221c3fb8365092b6da6a418f994480f0420378f",
-      "specificationManifestSha256": "8e4e275b4c48a8f287bb4ec2e64c8329b69789bec4ffb2fb5f2933f4a7a0a8da"
+      "specificationManifestSha256": "ac77394de8acea87568815b8df08a9b45beeb80750eeed69604055a2d35adde6"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
@@ -12398,7 +12398,7 @@
             "sha256": "ad54f941bd87ea251b88a771af4431ff0dc894a3453ab164d304dc27328f476a"
           }
         ],
-        "sourceSha256": "3ce33df03b46d9f1d8863cfe9bff2432fa177fa5cd209d42db414b4f3c7f527f"
+        "sourceSha256": "57130e3c4e79615ac20c7e0dd84d05bbc5af9a9e6ca2fea1d580791ca37370be"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -13560,7 +13560,7 @@
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "3ce33df03b46d9f1d8863cfe9bff2432fa177fa5cd209d42db414b4f3c7f527f"
+        "sourceSha256": "57130e3c4e79615ac20c7e0dd84d05bbc5af9a9e6ca2fea1d580791ca37370be"
       },
       {
         "artifacts": [
@@ -23478,16 +23478,16 @@
     "sysrootPinsSha256": "8cb3ecf14e7f4845407e6994049a0cb24b6bbdca3cb49dd649a741ebad935d52",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 2675,
-      "exportExpected": 869,
-      "exportProof": 2126,
-      "initPrimitives": 304,
+      "conRon": 2580,
+      "exportExpected": 747,
+      "exportProof": 2064,
+      "initPrimitives": 0,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 565,
-      "sysrootPins": 956,
+      "rustCompare": 583,
+      "sysrootPins": 508,
       "targetConsts": 1,
-      "total": 6270
+      "total": 4838
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -23608,14 +23608,14 @@
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "8e4e275b4c48a8f287bb4ec2e64c8329b69789bec4ffb2fb5f2933f4a7a0a8da",
+  "specification_manifest_sha256": "ac77394de8acea87568815b8df08a9b45beeb80750eeed69604055a2d35adde6",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 317,
-    "proof_and_audit": 38448,
-    "total": 38808
+    "capture": 268,
+    "proof_and_audit": 39234,
+    "total": 39536
   },
   "toolchain_identity": {
     "sha256_locked": [
