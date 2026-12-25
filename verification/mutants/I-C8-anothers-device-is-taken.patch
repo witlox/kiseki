@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -294,7 +294,7 @@
+         tracing::error!(error = %closed, "chunk store: going on without a device");
+     }
+     // A store without a list is from before there was one, or new.
+-    if !(known.is_empty() && any_records) {
++    if known.is_empty() && !any_records {
+         let holds_data = |d: &&std::sync::Arc<dyn DeviceBackend>| {
+             d.capacity().0 > 0 && known.iter().all(|p| p.device_id != d.device_id())
+         };

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -777,7 +777,7 @@
+@@ -918,7 +918,7 @@
          let lost = self.change_record_held(&chunk_id, one_more)?.is_some();
          if lost {
              // No record ever named what we wrote.
 -            free_all(&*self.device, &extents);
 +            drop(extents);
          } else {
+             record.retention_holds = self.holds_of_away(&chunk_id);
              self.meta.put_chunk(&record)?;
-             // DashMap shard lock — a writer for pool A doesn't

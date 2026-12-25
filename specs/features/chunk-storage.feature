@@ -294,6 +294,19 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     Then S3 GET from any surviving node returns the same 1MB
     And the killed node is restarted and rejoins the cluster
 
+  # I-C8 (4), I-D1. The chunk records and the Raft state are on another disk
+  # than the chunks. The node knows which device it had, so it does not take the
+  # new, empty one for it: the chunks are missing, not broken, and it stores
+  # them again itself. The 10-minute scrub of the other nodes is too late here.
+  @integration @multi-node
+  Scenario: A node that lost its chunk device starts, and stores its chunks again
+    Given a 3-node kiseki cluster
+    When a client writes 1MB via S3 PUT to node-1
+    And every follower has received the fragment
+    And node-3 is restarted without its chunk device
+    Then S3 GET from node-3 returns the same 1MB
+    And node-3 has every chunk of the object again within 60 seconds
+
   # Regression witness for the GCP 2026-05-02 perf-cluster failure: a
   # 6-node cluster takes the EC 4+2 code path (defaults_for(>=6)),
   # which 3-node tests don't exercise. The GCP run surfaced ~83%

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -184,7 +184,7 @@ impl ScrubScheduler {
+                     lost = pass.lost,
+                     "repair after a lost device",
+                 );
+-                if pass.scanned > 0 && pass.healthy == pass.scanned && pass.scanned == seen {
++                if pass.scanned > 0 && pass.repaired == 0 {
+                     return;
+                 }
+                 seen = pass.scanned;

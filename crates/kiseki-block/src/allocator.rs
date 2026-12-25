@@ -12,6 +12,15 @@ use crate::block_alloc_kernel::{
 use crate::error::AllocError;
 use crate::extent::Extent;
 
+/// What [`BitmapAllocator::keep_only`] changed, in blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Corrected {
+    /// The map had them free, and something is there.
+    pub taken: u64,
+    /// The map had them in use, and nothing is there.
+    pub freed: u64,
+}
+
 /// Bitmap-based block allocator.
 ///
 /// Thread safety: callers must serialize access via Mutex per device
@@ -219,12 +228,13 @@ impl BitmapAllocator {
         Ok(())
     }
 
-    /// Take the blocks of `extents`, free or not. Returns how many were free:
-    /// the bitmap that was loaded is older than whatever names those. An extent
-    /// that is not on this device is skipped, and logged.
-    pub fn reserve(&mut self, extents: &[Extent]) -> u64 {
+    /// Exactly the blocks of `extents` are in use from now on. The bitmap that
+    /// was loaded is older than whatever names those. An extent that is not on
+    /// this device is skipped, and logged.
+    pub fn keep_only(&mut self, extents: &[Extent]) -> Corrected {
         let bs = u64::from(self.block_size);
-        let mut were_free = 0;
+        let empty = vec![0; self.bitmap.len()];
+        let before = std::mem::replace(&mut self.bitmap, empty);
         for extent in extents {
             let (first, count) = (extent.offset / bs, extent.length.div_ceil(bs));
             if !free_range_in_bounds(first, count, self.total_blocks) {
@@ -232,21 +242,23 @@ impl BitmapAllocator {
                     offset = extent.offset,
                     length = extent.length,
                     total_blocks = self.total_blocks,
-                    "block reserve: extent beyond device",
+                    "block map: extent beyond device",
                 );
                 continue;
             }
             for block in first..first + count {
-                if !self.get_bit(block) {
-                    self.set_bit(block, true);
-                    were_free += 1;
-                }
+                self.set_bit(block, true);
             }
         }
-        if were_free > 0 {
+        let mut corrected = Corrected::default();
+        for (was, is) in before.iter().zip(&self.bitmap) {
+            corrected.taken += u64::from((is & !was).count_ones());
+            corrected.freed += u64::from((was & !is).count_ones());
+        }
+        if corrected != Corrected::default() {
             self.rebuild_free_list();
         }
-        were_free
+        corrected
     }
 
     /// Get the raw bitmap bytes (for writing to device).
@@ -375,18 +387,20 @@ mod tests {
     }
 
     #[test]
-    fn reserved_blocks_are_not_given_out() {
+    fn only_what_is_named_is_in_use() {
         let mut alloc = BitmapAllocator::new(10, 4096);
-        let first = alloc.alloc(4096).unwrap();
+        let [first, unnamed] = [(); 2].map(|()| alloc.alloc(4096).unwrap());
         let taken = Extent::new(2 * 4096, 3 * 4096);
         let not_here = Extent::new(9 * 4096, 2 * 4096);
-        assert_eq!(alloc.reserve(&[first, taken, not_here]), 3);
-        assert_eq!(alloc.reserve(&[first, taken]), 0);
+        let corrected = alloc.keep_only(&[first, taken, not_here]);
+        assert_eq!((corrected.taken, corrected.freed), (3, 1));
+        assert_eq!(alloc.keep_only(&[first, taken]), Corrected::default());
         assert_eq!(alloc.used_bytes(), 4 * 4096);
         let rest: Vec<u64> = std::iter::from_fn(|| alloc.alloc(4096).ok())
             .map(|e| e.offset / 4096)
             .collect();
         assert_eq!(rest.len(), 6);
+        assert!(rest.contains(&(unnamed.offset / 4096)));
         assert!(rest.iter().all(|b| ![0, 2, 3, 4].contains(b)), "{rest:?}");
     }
 

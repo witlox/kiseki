@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -2627,7 +2627,7 @@ pub async fn run_main(
+             // is a runtime-wide concern tracked in
+             // `specs/escalations/`.
+             std::mem::drop((scrub_shutdown_tx, scrub_handle));
+-            if lacks_a_device {
++            if false && lacks_a_device {
+                 let pause = std::time::Duration::from_secs(10);
+                 drop(Arc::clone(&scheduler).repair_soon(cfg.node_id, pause, 30));
+             }

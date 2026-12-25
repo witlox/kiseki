@@ -1,12 +1,11 @@
 --- a/crates/kiseki-block/src/pool.rs
 +++ b/crates/kiseki-block/src/pool.rs
-@@ -170,7 +170,8 @@
+@@ -271,7 +271,7 @@
          let mut of_member = vec![Vec::new(); self.members.len()];
          for extent in extents {
              let (i, local) = self.route(extent.offset);
 -            of_member[i].push(Extent::new(local, extent.length));
-+            let _ = local;
-+            of_member[i].push(*extent);
++            of_member[0].push(Extent::new(local, extent.length));
          }
-         let members = self.members.iter().zip(&of_member);
-         members.map(|(m, extents)| m.reserve(extents)).sum()
+         let mut corrected = Corrected::default();
+         for (member, extents) in self.members.iter().zip(&of_member) {

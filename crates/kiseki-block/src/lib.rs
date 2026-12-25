@@ -43,13 +43,13 @@ pub mod uring_file;
 
 pub use metrics::BlockMetrics;
 
-pub use allocator::{BitmapAllocator, MAX_EXTENT_BYTES};
+pub use allocator::{BitmapAllocator, Corrected, MAX_EXTENT_BYTES};
 pub use backend::{DeviceBackend, DeviceUsage};
 pub use error::{AllocError, BlockError};
 pub use extent::Extent;
 pub use file::{FileBackedDevice, MAX_EXTENT_PAYLOAD_BYTES};
 pub use journal::Journal;
-pub use pool::DevicePool;
+pub use pool::{DevicePool, Place};
 pub use probe::{DetectedMedium, DeviceCharacteristics, IoStrategy, StorageTier};
 pub use raw::RawBlockDevice;
 pub use superblock::Superblock;

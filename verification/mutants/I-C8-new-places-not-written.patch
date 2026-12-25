@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -310,7 +310,7 @@
+     }
+     let pool = DevicePool::placed(&known, found).map_err(|e| wrong(e.to_string()))?;
+     let places = pool.places();
+-    if places != known {
++    if known.is_empty() {
+         meta.put_devices(&places)?;
+     }
+     for place in pool.away() {

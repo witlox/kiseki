@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/allocator.rs
++++ b/crates/kiseki-block/src/allocator.rs
+@@ -233,7 +233,7 @@
+     /// this device is skipped, and logged.
+     pub fn keep_only(&mut self, extents: &[Extent]) -> Corrected {
+         let bs = u64::from(self.block_size);
+-        let empty = vec![0; self.bitmap.len()];
++        let empty = self.bitmap.clone();
+         let before = std::mem::replace(&mut self.bitmap, empty);
+         for extent in extents {
+             let (first, count) = (extent.offset / bs, extent.length.div_ceil(bs));

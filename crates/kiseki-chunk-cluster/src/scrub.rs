@@ -348,8 +348,20 @@ pub struct UnderReplicationReport {
     pub critical: u64,
     /// Chunks with zero healthy copies — F-D5.
     pub lost: u64,
-    /// Repair-side errors (counted, not aborted).
+    /// Chunks of which a missing copy could not be stored.
     pub repair_errors: u64,
+}
+
+impl UnderReplicationReport {
+    /// What came of storing the missing copies of one chunk. If some were
+    /// stored and some not, it counts as repaired and as an error.
+    fn count(&mut self, before: ReplicationDecision, stored: &[Result<(), String>]) {
+        if stored.iter().any(Result::is_ok) {
+            self.repaired += 1;
+            self.critical += u64::from(matches!(before, ReplicationDecision::Critical));
+        }
+        self.repair_errors += u64::from(stored.iter().any(Result::is_err));
+    }
 }
 
 /// Per-chunk input to the scrub.
@@ -438,23 +450,16 @@ impl UnderReplicationScrub {
                         .filter(|(_, p)| !**p)
                         .map(|(id, _)| *id)
                         .collect();
-                    if let (Some(&src), Some(&dst)) = (healthy_peers.first(), missing_peers.first())
-                    {
-                        match repairer.repair(cp.chunk_id, src, dst).await {
-                            Ok(()) => {
-                                if matches!(
-                                    self.policy.evaluate(&presence),
-                                    ReplicationDecision::Critical
-                                ) {
-                                    report.critical += 1;
-                                }
-                                report.repaired += 1;
-                            }
-                            Err(_) => report.repair_errors += 1,
-                        }
-                    } else {
+                    let Some(&src) = healthy_peers.first() else {
                         report.lost += 1;
+                        continue;
+                    };
+                    // One that is down must not keep the others from a copy.
+                    let mut stored = Vec::with_capacity(missing_peers.len());
+                    for dst in missing_peers {
+                        stored.push(repairer.repair(cp.chunk_id, src, dst).await);
                     }
+                    report.count(self.policy.evaluate(&presence), &stored);
                 }
             }
         }
@@ -512,39 +517,23 @@ impl UnderReplicationScrub {
                         .filter(|(_, (_, p))| **p)
                         .map(|(i, (id, _))| (*id, u32::try_from(i).unwrap_or(u32::MAX)))
                         .collect();
-                    let missing: Option<(u64, u32)> = cp
-                        .placement
-                        .iter()
-                        .zip(&presence)
-                        .enumerate()
-                        .find(|(_, (_, p))| !**p)
-                        .map(|(i, (id, _))| (*id, u32::try_from(i).unwrap_or(u32::MAX)));
-                    if let (false, Some(missing)) = (healthy_peers.is_empty(), missing) {
-                        let was_critical = matches!(
-                            self.policy.evaluate(&presence),
-                            ReplicationDecision::Critical
-                        );
-                        match repairer
-                            .repair_ec(
-                                cp.chunk_id,
-                                &healthy_peers,
-                                missing,
-                                strategy,
-                                cp.original_len,
-                            )
-                            .await
-                        {
-                            Ok(()) => {
-                                if was_critical {
-                                    report.critical += 1;
-                                }
-                                report.repaired += 1;
-                            }
-                            Err(_) => report.repair_errors += 1,
-                        }
-                    } else {
+                    if healthy_peers.is_empty() {
                         report.lost += 1;
+                        continue;
                     }
+                    let slots = (0..).zip(cp.placement.iter().zip(&presence));
+                    let mut stored = Vec::new();
+                    for (index, (&peer, _)) in slots.filter(|(_, (_, there))| !**there) {
+                        let repair = repairer.repair_ec(
+                            cp.chunk_id,
+                            &healthy_peers,
+                            (peer, index),
+                            strategy,
+                            cp.original_len,
+                        );
+                        stored.push(repair.await);
+                    }
+                    report.count(self.policy.evaluate(&presence), &stored);
                 }
             }
         }
@@ -878,6 +867,7 @@ mod tests {
         repairs: Mutex<Vec<(ChunkId, u64, u64)>>,
         ec_repairs: Mutex<Vec<EcRepairCall>>,
         fail_on: Option<ChunkId>,
+        down: Option<u64>,
     }
 
     #[async_trait]
@@ -888,7 +878,7 @@ mod tests {
             from_peer: u64,
             to_peer: u64,
         ) -> Result<(), String> {
-            if Some(chunk_id) == self.fail_on {
+            if Some(chunk_id) == self.fail_on || Some(to_peer) == self.down {
                 return Err("simulated repair failure".into());
             }
             self.repairs
@@ -906,7 +896,7 @@ mod tests {
             strategy: crate::ec::EcStrategy,
             original_len: usize,
         ) -> Result<(), String> {
-            if Some(chunk_id) == self.fail_on {
+            if Some(chunk_id) == self.fail_on || Some(missing.0) == self.down {
                 return Err("simulated ec repair failure".into());
             }
             self.ec_repairs.lock().unwrap().push((
@@ -971,6 +961,42 @@ mod tests {
         assert_eq!(cid_, one_missing);
         assert_eq!(from, 1, "first healthy peer drives the repair");
         assert_eq!(to, 3, "first missing peer is the destination");
+    }
+
+    /// Node 1 is down, node 3 lost its device: node 3 gets its copy again, and
+    /// the pass says that a copy is still missing.
+    #[tokio::test]
+    async fn a_node_that_is_down_does_not_keep_another_from_its_copy() {
+        let ec = crate::ec::EcStrategy::Ec { data: 4, parity: 2 };
+        for (nodes, strategy) in [(3_u64, None), (6, Some(ec))] {
+            let mut scrub = UnderReplicationScrub::new(UnderReplicationPolicy {
+                target_copies: u8::try_from(nodes).unwrap(),
+                min_acks: 2,
+            });
+            if let Some(ec) = strategy {
+                scrub = scrub.with_strategy(ec);
+            }
+            let there = (1..=nodes).map(|n| n != 1 && n != 3).collect();
+            let oracle = FakeAvailability {
+                responses: [(cid(1), there)].into_iter().collect(),
+            };
+            let repairer = FakeRepairer {
+                down: Some(1),
+                ..Default::default()
+            };
+            let chunk = ChunkPlacementWithLen {
+                chunk_id: cid(1),
+                placement: (1..=nodes).collect(),
+                original_len: 512,
+            };
+            let report = scrub.run_ec(&[chunk], &oracle, &repairer).await;
+            let whole = repairer.repairs.lock().unwrap().clone();
+            let fragments = repairer.ec_repairs.lock().unwrap().clone();
+            let to = whole.iter().map(|r| r.2);
+            let to: Vec<u64> = to.chain(fragments.iter().map(|r| r.2 .0)).collect();
+            assert_eq!(to, [3], "{strategy:?}");
+            assert_eq!((report.repaired, report.repair_errors), (1, 1));
+        }
     }
 
     #[tokio::test]

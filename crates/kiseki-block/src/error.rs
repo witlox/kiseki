@@ -30,6 +30,14 @@ pub enum BlockError {
     #[error("device not initialized (no Kiseki superblock found)")]
     NotInitialized,
 
+    /// The devices are not the ones that the store wrote down.
+    #[error("{0}")]
+    WrongDevices(String),
+
+    /// The device had its place, and is not there.
+    #[error("the device at place {0} is not there")]
+    Away(usize),
+
     /// Device already initialized (use --force to reinitialize).
     #[error("device already initialized with Kiseki superblock")]
     AlreadyInitialized,

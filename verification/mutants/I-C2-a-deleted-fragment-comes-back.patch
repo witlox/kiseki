@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1231,7 +1231,7 @@
+     ) -> Result<bool, ChunkError> {
+         let key = (*chunk_id, fragment_index);
+         let away = self.has_away_fragment(chunk_id, fragment_index, false);
+-        if !away && !self.holds_fragment(chunk_id, fragment_index) {
++        if !self.holds_fragment(chunk_id, fragment_index) {
+             return Ok(false);
+         }
+         self.meta.remove_fragment(chunk_id, fragment_index)?;

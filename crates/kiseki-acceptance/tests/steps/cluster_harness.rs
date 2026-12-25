@@ -645,6 +645,20 @@ impl ClusterHarness {
         self.restart_node(id).await
     }
 
+    /// Kill node `id`, take its file-backed chunk device away and start it
+    /// again: a node with a dead disk, whose records are on another one.
+    pub async fn restart_without_chunk_device(&mut self, id: u64) -> Result<(), String> {
+        self.kill_node(id).await?;
+        let device = self
+            .node(id)
+            .data_dir
+            .path()
+            .join("chunks")
+            .join("data.dev");
+        std::fs::remove_file(&device).map_err(|e| format!("remove {}: {e}", device.display()))?;
+        self.restart_node(id).await
+    }
+
     /// Restart a batch of previously-killed nodes. Spawns each child
     /// sequentially, waits for admin readiness on each, then performs
     /// a single `wait_for_quorum`. Calling `restart_node` per id would

@@ -721,6 +721,36 @@ async fn then_every_chunk_has_fragment_on(w: &mut KisekiWorld, node_id: u64) {
     }
 }
 
+#[when(regex = r"^node-(\d+) is restarted without its chunk device$")]
+async fn when_restarted_without_chunk_device(w: &mut KisekiWorld, node_id: u64) {
+    let restarted = cluster_mut(w).restart_without_chunk_device(node_id).await;
+    restarted.expect("a node starts without a dead device");
+    // The device is a new, empty one, so nothing can be here before a repair.
+    // Whether the first repair pass has run already does not matter.
+}
+
+#[then(regex = r"^node-(\d+) has every chunk of the object again within (\d+) seconds$")]
+async fn then_chunks_are_back(w: &mut KisekiWorld, node_id: u64, seconds: u64) {
+    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let guard = cluster(w);
+    let chunks = composition_chunks_any_node(&guard, &etag).await;
+    assert!(!chunks.is_empty(), "no node knows the chunks of {etag}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    for chunk in &chunks {
+        loop {
+            let info = inspect_chunk(guard.node(node_id), chunk).await;
+            if info["has_chunk_local"].as_bool() == Some(true) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node-{node_id} does not have chunk {chunk} after {seconds}s: {info}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+}
+
 #[then("the cluster placement for every chunk lists all 3 nodes")]
 async fn then_cluster_placement_lists_all(w: &mut KisekiWorld) {
     let etag = w.cluster.last_etag.clone().expect("etag missing");

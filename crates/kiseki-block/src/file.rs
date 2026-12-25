@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::allocator::{BitmapAllocator, MAX_EXTENT_BYTES};
+use crate::allocator::{BitmapAllocator, Corrected, MAX_EXTENT_BYTES};
 use crate::backend::{crc32c, DeviceBackend};
 use crate::error::{AllocError, BlockError};
 use crate::extent::Extent;
@@ -309,9 +309,9 @@ impl DeviceBackend for FileBackedDevice {
         alloc.free(extent)
     }
 
-    fn reserve(&self, extents: &[Extent]) -> u64 {
+    fn keep_only(&self, extents: &[Extent]) -> Corrected {
         let mut alloc = self.allocator.lock().lock_or_die("file.allocator");
-        alloc.reserve(extents)
+        alloc.keep_only(extents)
     }
 
     fn sync(&self) -> Result<(), BlockError> {

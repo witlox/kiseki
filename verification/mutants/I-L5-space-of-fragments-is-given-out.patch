@@ -1,11 +1,10 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -375,7 +375,7 @@
-         // the records can be newer.
-         let of_chunks = chunk_map.values().flat_map(|c| c.extents.iter().copied());
-         let in_use: Vec<Extent> = of_chunks
--            .chain(frag_map.values().map(|f| f.extent))
-+            .chain(frag_map.values().take(0).map(|f| f.extent))
-             .collect();
-         let were_free = device.reserve(&in_use);
-         if were_free > 0 {
+@@ -456,7 +456,6 @@
+             let extent = Extent::new(record.extent_offset, record.extent_length);
+             let (index, data_bytes) = (record.fragment_index, record.data_bytes);
+             if pool.has(&extent) {
+-                in_use.push(extent);
+                 frag_map.insert((id, index), FragmentEntry { extent, data_bytes });
+             } else {
+                 away.entry(id).or_default().fragments.push(index);
