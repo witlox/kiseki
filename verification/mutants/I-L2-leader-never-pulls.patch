@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index a5386f68..d3608aa6 100644
+index a6abe24e..a8bc4dfe 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -3206,7 +3206,7 @@ async fn run_supervisor_loop<S, G, A>(
-                         }
-                     }
+@@ -3391,7 +3391,7 @@ async fn run_supervisor_loop<S, G, A>(
+                 if let Some(other) = pull.take_if(|_| for_split && !pull_for_split) {
+                     other.abort();
                  }
--                if pull.is_none() && last_pull.elapsed() >= pull_interval {
-+                if pull.is_none() && tick == 0 && last_pull.elapsed() >= pull_interval {
+-                if pull.is_none() && (for_split || last_pull.elapsed() >= pull_interval) {
++                if pull.is_none() && tick == 0 && (for_split || last_pull.elapsed() >= pull_interval) {
                      last_pull = std::time::Instant::now();
                      let idle = prune_store.pending_len().is_ok_and(|n| n == 0)
-                         && !read_recovery.wants_more_than(here.floor);
+                         && !read_recovery.wants_more_than(here.applied.floor);

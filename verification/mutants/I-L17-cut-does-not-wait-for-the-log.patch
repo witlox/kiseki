@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index 6020cd91..6fa15585 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -268,7 +268,7 @@ impl Cutting {
+     /// The split, and the membership it was counted with, once the log has all
+     /// of it.
+     pub(crate) fn due(&mut self, settled: &Settled) -> Option<(u64, u64)> {
+-        self.held.retain(|s| !settled.covers(*s));
++        self.held.retain(|s| !settled.covers(*s) && false);
+         self.held
+             .is_empty()
+             .then_some((self.number, self.membership))

@@ -274,6 +274,7 @@ struct WireView {
     sealed: bool,
     wall_ms: u64,
     fenced: Vec<u64>,
+    barred: Vec<u64>,
 }
 
 impl From<&VoterView> for WireView {
@@ -285,6 +286,7 @@ impl From<&VoterView> for WireView {
             sealed: view.sealed,
             wall_ms: view.wall_ms,
             fenced: view.fenced.clone(),
+            barred: view.barred.clone(),
         }
     }
 }
@@ -301,6 +303,7 @@ impl WireView {
             sealed: self.sealed,
             wall_ms: self.wall_ms,
             fenced: self.fenced,
+            barred: self.barred,
         })
     }
 }

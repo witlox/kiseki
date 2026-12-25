@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
-index f783033e..d95a01a0 100644
+index 806b9220..08047b53 100644
 --- a/crates/kiseki-log/src/voter.rs
 +++ b/crates/kiseki-log/src/voter.rs
-@@ -84,7 +84,7 @@ impl Voter {
+@@ -148,7 +148,7 @@ impl Voter {
          };
          let lost = match &old {
              Some(old) => !old.synced && old.boot != opening.boot,
 -            None => !opening.new_log,
 +            None => false,
          };
-         let mut record = old.unwrap_or_default();
-         record.boot = opening.boot;
+         let mut record = old.unwrap_or_else(|| {
+             let mut new = Record::default();

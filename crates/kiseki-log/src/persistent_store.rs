@@ -619,16 +619,7 @@ impl PersistentShardStore {
 
         let mut applied = 0usize;
         for (seq, delta) in deltas {
-            let operation = match delta.operation {
-                0 => crate::delta::OperationType::Create,
-                1 => crate::delta::OperationType::Update,
-                2 => crate::delta::OperationType::Delete,
-                3 => crate::delta::OperationType::Rename,
-                4 => crate::delta::OperationType::SetAttribute,
-                5 => crate::delta::OperationType::Finalize,
-                6 => crate::delta::OperationType::NamespaceCreate,
-                _ => crate::delta::OperationType::MigrateChunkLocations,
-            };
+            let operation = crate::delta::OperationType::from_code(delta.operation);
             let timestamp = DeltaTimestamp {
                 hlc: HybridLogicalClock {
                     physical_ms: delta.hlc_physical_ms,
@@ -808,16 +799,7 @@ impl LogOps for PersistentShardStore {
         let persisted = PersistedDelta {
             shard_id_bytes: *req.shard_id.0.as_bytes(),
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
-            operation: match req.operation {
-                crate::delta::OperationType::Create => 0,
-                crate::delta::OperationType::Update => 1,
-                crate::delta::OperationType::Delete => 2,
-                crate::delta::OperationType::Rename => 3,
-                crate::delta::OperationType::SetAttribute => 4,
-                crate::delta::OperationType::Finalize => 5,
-                crate::delta::OperationType::NamespaceCreate => 6,
-                crate::delta::OperationType::MigrateChunkLocations => 7,
-            },
+            operation: req.operation.code(),
             hashed_key: req.hashed_key,
             payload: req.payload,
             has_inline_data: req.has_inline_data,

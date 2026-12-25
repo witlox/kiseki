@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 4fc0dd30..59ae8c66 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -647,7 +647,7 @@ impl ShardSmInner {
+         // nobody was told that it is stored. It is settled all the same, or
+         // the floor would wait for it.
+         let by_key = OperationType::from_code(item.operation).goes_by_key();
+-        if by_key && self.splits.gave_away(&item.hashed_key) {
++        if false && by_key && self.splits.gave_away(&item.hashed_key) {
+             return self.tip;
+         }
+         // Chunk rows, the delta and `settled` change in one hold of the lock.

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/round.rs b/crates/kiseki-log/src/round.rs
+index 402c12c4..65a5ce2e 100644
+--- a/crates/kiseki-log/src/round.rs
++++ b/crates/kiseki-log/src/round.rs
+@@ -253,7 +253,7 @@ impl Cutting {
+         let voters = &gathered.voters;
+         let mut stopped = gathered.views.clone();
+         // Not a seal in place of the note: a drain that ends may lift a seal.
+-        stopped.retain(|_, v| v.barred.contains(&bar.number));
++        stopped.retain(|_, v| !v.barred.contains(&u64::MAX));
+         if voters.joint || require_overlap(&stopped, &voters.ids, min_acks).is_err() {
+             return None;
+         }

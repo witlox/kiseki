@@ -1,0 +1,314 @@
+//! The entries of a split in the shard's log (ADR-033 §3a, `I-L17`).
+
+use openraft::Membership;
+
+use super::*;
+use crate::intent::test_intent;
+use crate::shard::ShardState;
+
+const S: u128 = 0x51;
+const N: u128 = 0x52;
+const M: [u8; 32] = [0x80; 32];
+const END: [u8; 32] = [0xff; 32];
+/// Log index of the membership in these tests.
+const MEMBERS: u64 = 3;
+
+fn id(n: u128) -> ShardId {
+    ShardId(uuid::Uuid::from_u128(n))
+}
+
+fn shard(n: u128) -> ShardSmInner {
+    let mut inner = ShardSmInner::new(id(n), OrgId(uuid::Uuid::from_u128(7)));
+    inner.last_membership = StoredMembership::new(
+        Some(openraft::testing::log_id::<C>(1, 1, MEMBERS)),
+        Membership::new_with_defaults(vec![[1, 2, 3].into()], []),
+    );
+    inner
+}
+
+fn apply(inner: &mut ShardSmInner, cmd: &LogCommand) -> LogResponse {
+    inner.apply_command(cmd, 9)
+}
+
+fn begin(number: u64) -> LogCommand {
+    LogCommand::BeginSplit {
+        number,
+        child: id(N),
+        midpoint: M,
+    }
+}
+
+fn cut(number: u64) -> LogCommand {
+    LogCommand::CutSplit {
+        number,
+        membership_index: MEMBERS,
+    }
+}
+
+fn append(key: u8) -> LogCommand {
+    LogCommand::AppendDelta {
+        tenant_id_bytes: [7; 16],
+        operation: OperationType::Create.code(),
+        hashed_key: [key; 32],
+        chunk_refs: vec![],
+        payload: vec![1; 4],
+        has_inline_data: false,
+    }
+}
+
+fn incorporate(key: u8, ms: u64) -> LogCommand {
+    LogCommand::IncorporateIntents {
+        items: vec![IncorporateItem {
+            hashed_key: [key; 32],
+            ..crate::committer_pipeline::intent_to_item(&test_intent(ms))
+        }],
+    }
+}
+
+fn settle(ms: u64) -> LogCommand {
+    LogCommand::SettleFloor {
+        floor: test_intent(ms).perspective_seq.0,
+        membership_index: MEMBERS,
+    }
+}
+
+/// A shard with two entries, whose split 5 has begun.
+fn begun() -> ShardSmInner {
+    let mut s = shard(S);
+    apply(&mut s, &LogCommand::SetMinAcks { min_acks: 2 });
+    apply(&mut s, &incorporate(0x10, 20));
+    apply(&mut s, &incorporate(0x90, 30));
+    assert_eq!(apply(&mut s, &settle(20)), LogResponse::Ok);
+    assert_eq!(apply(&mut s, &begin(5)), LogResponse::Ok);
+    s
+}
+
+fn after_cut() -> ShardSmInner {
+    let mut s = begun();
+    assert_eq!(apply(&mut s, &cut(5)), LogResponse::Appended(3));
+    s
+}
+
+/// What a command must leave alone when it is refused.
+fn seen(s: &ShardSmInner) -> (u64, usize, ShardState, [u8; 32], Splits) {
+    (
+        s.tip,
+        s.deltas.len(),
+        s.state,
+        s.range_end,
+        s.splits.clone(),
+    )
+}
+
+#[track_caller]
+fn refused(s: &mut ShardSmInner, cmd: &LogCommand) {
+    let before = seen(s);
+    assert_eq!(apply(s, cmd), LogResponse::SplitForbids, "{cmd}");
+    assert_eq!(seen(s), before, "{cmd}");
+}
+
+#[test]
+fn a_cut_gives_the_upper_half_away_in_one_step() {
+    let mut s = begun();
+    assert_eq!(s.state, ShardState::Splitting);
+    // Until then the shard has its whole range.
+    assert_eq!(apply(&mut s, &append(0xa0)), LogResponse::Appended(3));
+    assert_eq!(apply(&mut s, &cut(5)), LogResponse::Appended(4));
+    assert_eq!((s.range_start, s.range_end), ([0; 32], M));
+    let child = s.splits.child(5).unwrap();
+    assert_eq!((child.start, child.end), (M, END));
+    assert_eq!((child.cut.0, child.shard), (4, id(N)));
+    assert_eq!(
+        (&child.settled, child.min_acks),
+        (&s.settled.clone(), Some(2))
+    );
+
+    let delta = s.deltas.last().unwrap();
+    assert_eq!(delta.header.operation, OperationType::ShardCut);
+    let note: CutNote = postcard::from_bytes(&delta.payload.ciphertext).unwrap();
+    assert_eq!((note.child, note.start, note.end), (id(N), M, END));
+
+    assert_eq!(apply(&mut s, &append(0xa0)), LogResponse::OutOfRange);
+    assert_eq!(apply(&mut s, &append(0x20)), LogResponse::Appended(5));
+    refused(&mut s, &cut(5));
+    assert_eq!(
+        apply(&mut s, &LogCommand::EndSplit { number: 5 }),
+        LogResponse::Ok
+    );
+    assert_eq!(s.state, ShardState::Healthy);
+    assert!(s.splits.gave_away(&[0xa0; 32]));
+}
+
+/// The leader counted the voters that stopped taking intents for the upper
+/// half. Under another membership another voter may have taken one.
+#[test]
+fn a_cut_under_another_membership_changes_nothing() {
+    let mut s = begun();
+    refused(
+        &mut s,
+        &LogCommand::CutSplit {
+            number: 5,
+            membership_index: MEMBERS - 1,
+        },
+    );
+    refused(&mut s, &cut(4));
+    refused(&mut shard(S), &cut(5));
+}
+
+#[test]
+fn a_split_begins_only_in_a_healthy_shard_and_with_a_new_number() {
+    refused(&mut begun(), &begin(6));
+    let mut s = shard(S);
+    for midpoint in [[0; 32], END] {
+        let cmd = LogCommand::BeginSplit {
+            number: 5,
+            child: id(N),
+            midpoint,
+        };
+        refused(&mut s, &cmd);
+    }
+    // What `split_shard` sets today, with no begin.
+    s.state = ShardState::Splitting;
+    refused(&mut s, &begin(5));
+
+    // An abort that comes before the begin rules it out too.
+    let mut s = shard(S);
+    let abort = LogCommand::AbortSplit { number: 5 };
+    assert_eq!(apply(&mut s, &abort), LogResponse::Ok);
+    refused(&mut s, &begin(5));
+    assert_eq!(apply(&mut s, &begin(6)), LogResponse::Ok);
+    // One that comes again does not take the next split back.
+    assert_eq!(apply(&mut s, &abort), LogResponse::Ok);
+    assert_eq!(s.state, ShardState::Splitting);
+    assert_eq!(s.splits.begun().unwrap().number, 6);
+}
+
+#[test]
+fn an_abort_takes_a_split_back_only_before_its_cut() {
+    let abort = LogCommand::AbortSplit { number: 5 };
+    let mut s = begun();
+    assert_eq!(apply(&mut s, &abort), LogResponse::Ok);
+    assert_eq!((s.state, s.splits.begun()), (ShardState::Healthy, None));
+    refused(&mut s, &cut(5));
+    refused(&mut after_cut(), &abort);
+}
+
+#[test]
+fn nothing_else_ends_a_split_or_moves_the_range() {
+    let state = |s: ShardState| LogCommand::SetShardState { state: s.as_u8() };
+    let range = |range_end| LogCommand::UpdateShardRange {
+        range_start: [0; 32],
+        range_end,
+    };
+    for mut s in [begun(), after_cut()] {
+        refused(&mut s, &state(ShardState::Healthy));
+        refused(&mut s, &range([0x40; 32]));
+    }
+    refused(&mut begun(), &LogCommand::EndSplit { number: 5 });
+    // The shard never has again what it gave away.
+    let mut s = after_cut();
+    apply(&mut s, &LogCommand::EndSplit { number: 5 });
+    refused(&mut s, &range(END));
+    assert_eq!(apply(&mut s, &range([0x40; 32])), LogResponse::Ok);
+}
+
+/// Nobody was told that such an intent is stored: the voters had stopped
+/// taking it before the cut. The floor must not wait for it either.
+#[test]
+fn an_intent_for_the_part_given_away_is_settled_and_not_stored() {
+    let mut s = after_cut();
+    let batch = LogCommand::IncorporateIntents {
+        items: [(0x11, 40), (0xa0, 41), (0x12, 42)]
+            .map(|(key, ms)| IncorporateItem {
+                hashed_key: [key; 32],
+                ..crate::committer_pipeline::intent_to_item(&test_intent(ms))
+            })
+            .to_vec(),
+    };
+    assert_eq!(apply(&mut s, &batch), LogResponse::Appended(5));
+    assert!(s.settled.covers(test_intent(41).perspective_seq));
+    let keys: Vec<u8> = s.deltas.iter().map(|d| d.header.hashed_key[0]).collect();
+    assert_eq!(keys, [0x10, 0x90, 0x80, 0x11, 0x12]);
+
+    // An entry about a namespace is not judged by its key.
+    let mut of_namespace = incorporate(0xa0, 43);
+    if let LogCommand::IncorporateIntents { items } = &mut of_namespace {
+        items[0].operation = OperationType::NamespaceCreate.code();
+    }
+    assert_eq!(apply(&mut s, &of_namespace), LogResponse::Appended(6));
+}
+
+#[test]
+fn the_new_shard_goes_on_where_the_other_was_cut() {
+    let s = after_cut();
+    let part = s.splits.child(5).unwrap().clone();
+    let birth = LogCommand::Birth { part };
+    let mut n = shard(N);
+    n.unborn = true;
+    // What came before the birth would be lost in it.
+    for early in [
+        LogCommand::SetMinAcks { min_acks: 1 },
+        settle(90),
+        append(0xa0),
+        incorporate(0xa0, 50),
+    ] {
+        refused(&mut n, &early);
+    }
+    assert_eq!(apply(&mut n, &birth), LogResponse::Appended(4));
+    assert_eq!((n.range_start, n.range_end), (M, END));
+    assert_eq!((&n.settled, n.min_acks), (&s.settled, Some(2)));
+    assert_eq!(n.deltas[0].header.operation, OperationType::ShardBirth);
+
+    // Copies of intents that the other shard took, below its floor and above.
+    for ms in [20, 30] {
+        assert_eq!(
+            apply(&mut n, &incorporate(0x90, ms)),
+            LogResponse::Appended(4)
+        );
+    }
+    assert_eq!(
+        apply(&mut n, &incorporate(0x90, 31)),
+        LogResponse::Appended(5)
+    );
+    // A second leader's birth.
+    assert_eq!(apply(&mut n, &birth), LogResponse::Ok);
+    assert_eq!((n.tip, n.deltas.len()), (5, 2));
+
+    // A node that joins later does not know that the shard was unborn.
+    let mut late = shard(N);
+    assert_eq!(apply(&mut late, &birth), LogResponse::Appended(4));
+    assert_eq!(late.range_start, M);
+}
+
+/// The end drops what a birth has to know, so none may come after it.
+#[test]
+fn a_shard_is_born_only_before_its_split_is_over() {
+    let mut s = after_cut();
+    assert_eq!(s.splits.to_be_born(id(N)), s.splits.child(5));
+    assert_eq!(s.splits.to_be_born(id(99)), None);
+    assert_eq!(
+        apply(&mut s, &LogCommand::EndSplit { number: 5 }),
+        LogResponse::Ok
+    );
+    assert!(s.splits.child(5).is_some());
+    assert_eq!(s.splits.to_be_born(id(N)), None);
+}
+
+#[tokio::test]
+async fn a_snapshot_has_the_splits() {
+    async fn through_a_snapshot(from: ShardSmInner) -> ShardSmInner {
+        let machine = |i| ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(i)));
+        let image = machine(from).build_snapshot().await.unwrap();
+        let mut to = machine(shard(S));
+        to.install_snapshot(&image.meta, image.snapshot)
+            .await
+            .unwrap();
+        Arc::into_inner(to.inner).unwrap().into_inner()
+    }
+    let s = through_a_snapshot(after_cut()).await;
+    assert_eq!(s.splits, after_cut().splits);
+    assert!(s.splits.gave_away(&[0xa0; 32]));
+    let mut n = shard(N);
+    n.unborn = true;
+    assert!(through_a_snapshot(n).await.unborn);
+}

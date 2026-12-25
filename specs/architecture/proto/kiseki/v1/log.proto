@@ -151,6 +151,13 @@ enum OperationType {
   OPERATION_TYPE_SET_ATTRIBUTE = 5;
   // Multipart finalize — composition becomes visible to readers (I-L5).
   OPERATION_TYPE_FINALIZE    = 6;
+  // Refused as an append: only the node that decides it sends it (I-A7).
+  OPERATION_TYPE_NAMESPACE_CREATE = 7;
+  // A chunk's place moved to the cold tier (ADR-048).
+  OPERATION_TYPE_MIGRATE_CHUNK_LOCATIONS = 8;
+  // Refused as an append: only a shard's own log cuts or opens it (ADR-033 3a).
+  OPERATION_TYPE_SHARD_CUT   = 9;
+  OPERATION_TYPE_SHARD_BIRTH = 10;
 }
 
 // System-visible delta header. Cleartext or system-encrypted; compaction

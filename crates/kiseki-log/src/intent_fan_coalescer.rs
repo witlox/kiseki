@@ -159,6 +159,21 @@ pub struct Quorum {
     pub min_acks: Option<usize>,
     /// Nothing at or below it is acknowledged.
     pub floor: Option<PerspectiveSeq>,
+    /// The shard's first key and the first one behind it (`None`: it has all).
+    /// Nothing outside is acknowledged: the shard may have been split since
+    /// the write was sent (ADR-033 §3a).
+    pub range: Option<([u8; 32], [u8; 32])>,
+}
+
+impl Quorum {
+    fn takes(&self, intent: &WriteIntent) -> bool {
+        let delta = &intent.append.delta;
+        let within = |(start, end)| {
+            let key = &delta.hashed_key;
+            kiseki_common::shard_range::key_in_shard_range_bytes32(key, &start, &end)
+        };
+        !delta.operation.goes_by_key() || self.range.is_none_or(within)
+    }
 }
 
 /// Asked on every flush, so that a change of membership or leader counts at
@@ -376,6 +391,8 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
         let settled = Some(req.intent.perspective_seq) <= quorum.floor;
         if settled || quorum.min_acks.is_none() {
             let _ = req.ack.send(Err(LogError::Unavailable));
+        } else if !quorum.takes(&req.intent) {
+            let _ = req.ack.send(Err(LogError::KeyOutOfRange(cfg.shard_id)));
         } else {
             intents.push(req.intent);
             acks.push(Some(req.ack));
@@ -693,6 +710,9 @@ mod tests {
             submit(Quorum { floor, ..alone() }).await,
             [false, false, true]
         );
+        // ADR-033 §3a: the shard was split after the write was sent to it.
+        let range = Some(([1; 32], [2; 32]));
+        assert_eq!(submit(Quorum { range, ..alone() }).await, [false; 3]);
         let unknown = Quorum {
             min_acks: None,
             ..alone()

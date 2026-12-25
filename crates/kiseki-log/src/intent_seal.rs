@@ -33,12 +33,17 @@ use std::time::{Duration, Instant};
 
 use crate::fence::{FenceOrder, Fences};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, PutOutcome, WriteIntent};
-use crate::voter::{wall_ms, Opening, Voter, VoterView};
+use crate::voter::{wall_ms, Applied, Opening, Voter, VoterView};
 use futures::future::BoxFuture;
+use kiseki_common::ids::ShardId;
 use kiseki_common::locks::LockOrDie;
 
 /// How long a clean stop waits for the acks being given.
 const STOP_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a voter waits for the acks that are being given before it notes a
+/// split. The shard's supervisor waits with it, and asks again.
+const NOTE_WAIT: Duration = Duration::from_millis(200);
 
 /// An [`IntentStore`] that can be sealed against new acks (see the module
 /// docs).
@@ -110,10 +115,13 @@ impl SealableIntentStore {
 
     /// This voter's view.
     fn answer(&self) -> Result<VoterView, IntentError> {
+        // Before the pending set: an ack that a note did not stop is in it.
+        let barred = self.voter().barred();
         let pending = self.inner.pending()?;
         let view = self.voter().view(pending, self.is_sealed());
         Ok(VoterView {
             fenced: self.fenced(),
+            barred,
             ..view
         })
     }
@@ -157,7 +165,7 @@ impl IntentStore for SealableIntentStore {
             let now = wall_ms().max(self.settled_ms.load(Ordering::Acquire));
             let accepted: Vec<bool> = {
                 let voter = self.voter();
-                let accepts = |i: &WriteIntent| voter.accepts(i.perspective_seq, now);
+                let accepts = |i: &WriteIntent| voter.accepts(i, now);
                 intents.iter().map(accepts).collect()
             };
             let mut keep = accepted.iter().copied();
@@ -205,8 +213,25 @@ impl IntentStore for SealableIntentStore {
         })
     }
 
-    fn settled(&self, floor: Option<PerspectiveSeq>) {
-        self.voter().settled(floor);
+    fn applied<'a>(&'a self, here: &'a Applied) -> BoxFuture<'a, Result<(), IntentError>> {
+        Box::pin(async move {
+            // An ack that is being given comes before the note, or is refused.
+            let has_to_bar = self.voter().has_to_bar(here);
+            let _acks = if has_to_bar {
+                let gate = tokio::time::timeout(NOTE_WAIT, self.gate.write()).await;
+                Some(gate.map_err(|_| {
+                    self.voter().reach(here.floor);
+                    std::io::Error::from(std::io::ErrorKind::TimedOut)
+                })?)
+            } else {
+                None
+            };
+            Ok(self.voter().applied(here)?)
+        })
+    }
+
+    fn awaits_birth(&self) -> Option<ShardId> {
+        self.voter().awaits_birth()
     }
 
     fn loss(&self) -> Option<u64> {
@@ -291,9 +316,39 @@ mod tests {
             boot: [1; 16],
             new_log: true,
             synced_puts: false,
+            child_of: None,
         };
         let path = dir.path().join("intents");
         SealableIntentStore::open(Arc::clone(inner), &path, opening, Arc::default()).unwrap()
+    }
+
+    /// I-L17: the shard's supervisor calls this. It must not hang with an ack
+    /// that hangs, and the note comes later than the floor then.
+    #[tokio::test]
+    async fn a_note_does_not_wait_for_ever_for_an_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let store = open(&dir, &inner);
+        let here = Applied {
+            floor: Some(intent(3).perspective_seq),
+            index: 7,
+            to_cut: Some(crate::voter::Bar {
+                number: 5,
+                from: [0; 32],
+                index: 7,
+            }),
+            ..Applied::default()
+        };
+        let ack = store.gate.read().await;
+        let noted = tokio::time::timeout(Duration::from_secs(5), store.applied(&here));
+        noted.await.expect("it hangs").unwrap_err();
+        assert_eq!(store.view(None).await.unwrap().barred, [0; 0]);
+        assert!(!store.voter().accepts(&intent(3), wall_ms()));
+        assert!(store.voter().accepts(&intent(4), wall_ms()));
+        drop(ack);
+        store.applied(&here).await.unwrap();
+        assert_eq!(store.view(None).await.unwrap().barred, [5]);
+        assert!(!store.voter().accepts(&intent(4), wall_ms()));
     }
 
     /// I-L16: once a voter has answered a round, it acknowledges nothing the
@@ -317,7 +372,11 @@ mod tests {
         assert_eq!(inner.pending_len().unwrap(), 4);
 
         // The floor that was applied here binds without a promise.
-        store.settled(Some(intent(7).perspective_seq));
+        let here = Applied {
+            floor: Some(intent(7).perspective_seq),
+            ..Applied::default()
+        };
+        store.applied(&here).await.unwrap();
         let kept = store.submit_batch([7, 8].map(intent).to_vec()).await;
         let kept: Vec<bool> = kept.unwrap().iter().map(|o| o.is_held()).collect();
         assert_eq!(kept, [false, true]);
@@ -375,6 +434,7 @@ mod tests {
                 boot: [2; 16],
                 new_log: false,
                 synced_puts: false,
+                child_of: None,
             };
             let path = dir.path().join("intents");
             let store = SealableIntentStore::open(inner, &path, opening, Arc::default());

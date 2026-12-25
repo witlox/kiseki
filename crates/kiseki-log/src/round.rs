@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use kiseki_common::ids::NodeId;
 use kiseki_common::time::HybridLogicalClock;
 
-use crate::intent::{IntentError, PerspectiveSeq};
+use crate::intent::{IntentError, PerspectiveSeq, WriteIntent};
 use crate::settled::Settled;
-use crate::voter::VoterView;
+use crate::voter::{Bar, VoterView};
 
 /// How far the floor stays behind the clocks. A put that takes longer is
 /// refused.
@@ -237,6 +237,50 @@ impl Settling {
     }
 }
 
+/// What the log still needs before a split can be cut (ADR-033 §3a).
+#[derive(Debug)]
+pub(crate) struct Cutting {
+    number: u64,
+    membership: u64,
+    held: BTreeSet<PerspectiveSeq>,
+}
+
+impl Cutting {
+    /// `Some` once so many voters have stopped acknowledging intents for the
+    /// upper half that the others are too few, and the leader knows what they
+    /// acknowledged before.
+    pub(crate) fn of(gathered: &Gathered, bar: &Bar, min_acks: usize) -> Option<Self> {
+        let voters = &gathered.voters;
+        let mut stopped = gathered.views.clone();
+        // Not a seal in place of the note: a drain that ends may lift a seal.
+        stopped.retain(|_, v| v.barred.contains(&bar.number));
+        if voters.joint || require_overlap(&stopped, &voters.ids, min_acks).is_err() {
+            return None;
+        }
+        let moves = |i: &&WriteIntent| i.append.delta.hashed_key >= bar.from;
+        let held = stopped.values().flat_map(|v| &v.pending).filter(moves);
+        Some(Self {
+            number: bar.number,
+            membership: voters.index,
+            held: held.map(|i| i.perspective_seq).collect(),
+        })
+    }
+
+    /// The split, and the membership it was counted with, once the log has all
+    /// of it.
+    pub(crate) fn due(&mut self, settled: &Settled) -> Option<(u64, u64)> {
+        self.held.retain(|s| !settled.covers(*s));
+        self.held
+            .is_empty()
+            .then_some((self.number, self.membership))
+    }
+
+    /// Whether it was counted for split `number` under this membership.
+    pub(crate) fn is_for(&self, number: u64, membership: u64) -> bool {
+        (self.number, self.membership) == (number, membership)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -267,6 +311,66 @@ mod tests {
 
     fn voters(n: u64) -> BTreeSet<u64> {
         (1..=n).collect()
+    }
+
+    /// I-L17: the split is cut only once so many voters have stopped that the
+    /// others cannot acknowledge a write to the upper half, and the log has
+    /// what those had acknowledged, also what only one of them holds.
+    #[test]
+    fn a_cut_waits_for_the_voters_and_for_the_log() {
+        let bar = Bar {
+            number: 5,
+            from: [0x80; 32],
+            index: 7,
+        };
+        let holding = |held: &[(u64, u8)], barred: &[u64]| {
+            let pending = held.iter().map(|(ms, key)| {
+                let mut intent = test_intent(*ms);
+                intent.append.delta.hashed_key = [*key; 32];
+                intent
+            });
+            VoterView {
+                pending: pending.collect(),
+                barred: barred.to_vec(),
+                ..VoterView::default()
+            }
+        };
+        let of = |views: Views| {
+            let voters = Voters {
+                ids: voters(3),
+                index: 9,
+                joint: false,
+            };
+            let gathered = Gathered {
+                voters,
+                views,
+                ..Gathered::default()
+            };
+            Cutting::of(&gathered, &bar, 2)
+        };
+        let noted = || holding(&[(1, 0x10), (2, 0x90)], &[5]);
+        assert!(of(views([(1, noted())])).is_none(), "too few");
+        let other = holding(&[(3, 0x90)], &[4]);
+        assert!(of(views([(1, noted()), (2, other)])).is_none(), "no note");
+        let sealed = VoterView {
+            sealed: true,
+            ..holding(&[], &[])
+        };
+        assert!(of(views([(1, noted()), (2, sealed)])).is_none(), "a seal");
+        let lost = VoterView {
+            loss: Some(1),
+            ..noted()
+        };
+        assert!(of(views([(1, noted()), (2, lost)])).is_none(), "a loss");
+
+        let only_here = holding(&[(3, 0x80)], &[5]);
+        let mut cutting = of(views([(1, noted()), (2, only_here)])).unwrap();
+        let mut log = Settled::default();
+        assert_eq!(cutting.due(&log), None);
+        assert!(log.enter(at(2)));
+        assert_eq!(cutting.due(&log), None);
+        assert!(log.enter(at(3)));
+        assert_eq!(cutting.due(&log), Some((5, 9)), "the lower half goes on");
     }
 
     #[test]

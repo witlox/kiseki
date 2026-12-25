@@ -1034,7 +1034,14 @@ impl CompositionHydrator {
                         // SetAttribute and Finalize aren't installed by
                         // the hydrator. Treat as Applied so the seq advances
                         // and we don't infinite-loop.
-                        _ => DeltaOutcome::Applied,
+                        OperationType::SetAttribute | OperationType::Finalize => {
+                            DeltaOutcome::Applied
+                        }
+                        OperationType::ShardCut | OperationType::ShardBirth => {
+                            DeltaOutcome::TransientSkip {
+                                reason: skip_reason::SPLIT_NOT_SUPPORTED,
+                            }
+                        }
                     }
                 }
             };
@@ -3159,6 +3166,30 @@ mod tests {
         fail(false);
         assert_eq!(restarted.poll(&log).await, 1);
         assert_eq!(restarted.last_applied().0, 2);
+    }
+
+    /// ADR-033 §3a, I-L17: behind a cut the rows of the upper half have to be
+    /// another shard's. A hydrator that passed it without moving them would
+    /// serve them from the wrong shard for good.
+    #[tokio::test]
+    async fn a_hydrator_does_not_pass_a_cut_or_a_birth_it_cannot_apply() {
+        for kind in [OperationType::ShardCut, OperationType::ShardBirth] {
+            let store = fresh_store_with_default_ns();
+            let shard = ShardId(uuid::Uuid::from_u128(1));
+            let ns = NamespaceId(uuid::Uuid::from_u128(2));
+            let create = |seq, id| {
+                let id = CompositionId(uuid::Uuid::from_u128(id));
+                build_delta_at_seq(seq, enc_create(id, ns, 1))
+            };
+            let mut own = build_delta_at_seq(2, vec![1; 80]);
+            own.header.operation = kind;
+            let log = shard_log(vec![create(1, 7), own, create(3, 8)], 1, 3);
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+            assert_eq!(hydrator.poll(&log).await, 1);
+            assert_eq!(hydrator.poll(&log).await, 0);
+            assert_eq!(hydrator.last_applied().0, 1, "{kind:?}");
+        }
     }
 
     /// #374 item 2: a halt that did not reach storage must not be taken

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 4fc0dd30..a1898dc4 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -593,7 +593,7 @@ impl ShardSmInner {
+         self.tip = part.cut.0;
+         self.range_start = part.start;
+         self.range_end = part.end;
+-        self.settled = part.settled.clone();
++        self.settled = Settled::default();
+         self.min_acks = part.min_acks;
+         let note = CutNote {
+             child: part.shard,

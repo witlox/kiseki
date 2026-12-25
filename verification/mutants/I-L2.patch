@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index eaef1b77..f11874b4 100644
+index a6abe24e..ab35aa86 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2479,6 +2479,12 @@ impl FloorRounds {
-             );
+@@ -2784,6 +2784,12 @@ impl FloorRounds {
+             // cannot be stored, it acknowledges nothing. The shard goes on.
+             tracing::warn!(shard_id = %shard_id.0, error = %e, "this voter has not noted the shard's state; trying again");
          }
-         intents.settled(here.floor);
 +        // MUTANT (I-L2): every local intent is pruned, incorporated or not.
 +        intents.prune(PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
 +            physical_ms: u64::MAX,

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/voter.rs b/crates/kiseki-log/src/voter.rs
+index 806b9220..c85579a1 100644
+--- a/crates/kiseki-log/src/voter.rs
++++ b/crates/kiseki-log/src/voter.rs
+@@ -74,7 +74,7 @@ impl Applied {
+     /// Whether `bar` still has a reason: this state asks for it, or is older
+     /// than the split's begin.
+     fn keeps(&self, bar: &Bar) -> bool {
+-        self.index < bar.index || self.bars().any(|b| b == bar)
++        self.bars().any(|b| b == bar)
+     }
+ }
+ 

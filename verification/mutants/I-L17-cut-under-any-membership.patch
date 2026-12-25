@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index 4fc0dd30..03a72e25 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -550,7 +550,7 @@ impl ShardSmInner {
+             return refused;
+         }
+         let begun = self.splits.to_cut(number).cloned();
+-        let Some(begun) = begun.filter(|_| self.membership_is(membership_index)) else {
++        let Some(begun) = begun.filter(|_| self.membership_is(membership_index) || true) else {
+             return LogResponse::SplitForbids;
+         };
+         let note = CutNote {

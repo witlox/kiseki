@@ -29,6 +29,9 @@ pub enum LogResponse {
     /// `I-L15` at apply time (ADR-033 §3a): the key of an append was no
     /// longer in the shard's range when its entry came. Nothing was changed.
     OutOfRange,
+    /// The state of the shard's splits does not allow the command (ADR-033
+    /// §3a). Nothing was changed.
+    SplitForbids,
 }
 
 impl LogResponse {
@@ -50,7 +53,7 @@ impl LogResponse {
                 .err()
                 .unwrap_or(crate::error::LogError::MaintenanceMode(shard_id))),
             Self::OutOfRange => Err(crate::error::LogError::KeyOutOfRange(shard_id)),
-            Self::Ok | Self::DecrementOutcome(_) | Self::Disordered => {
+            Self::Ok | Self::DecrementOutcome(_) | Self::Disordered | Self::SplitForbids => {
                 Err(crate::error::LogError::Unavailable)
             }
         }
@@ -66,6 +69,7 @@ impl std::fmt::Display for LogResponse {
             Self::Refused(code) => write!(f, "Refused({code})"),
             Self::Disordered => write!(f, "Disordered"),
             Self::OutOfRange => write!(f, "OutOfRange"),
+            Self::SplitForbids => write!(f, "SplitForbids"),
         }
     }
 }

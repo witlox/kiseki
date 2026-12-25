@@ -17611,7 +17611,7 @@ and has no production caller; `note_outcomes` runs before the commit.
   where it was; the slab is written for nothing.
 - **G, Low, older, owed.** An RMDIR can pass a create in the directory that is logged just after its check, and leaves a file without a directory. All nodes agree on it.
 - **H, found while fixing A.** A decoupled PUT was acknowledged without a look at the shard's key range, so a writer with a map from before a split got an entry into the
-  wrong shard. `put_intent_and_fan` checks the range now (mutant `I-V2-intent-outside-the-range`). **Owed, #338:** an intent that was acknowledged just before the
+  wrong shard. `put_intent_and_fan` checks the range now (mutant today: `I-L17-copies-counted-for-a-lost-range`; since D1 the check that decides is the one at the flush). **Owed, #338:** an intent that was acknowledged just before the
   range narrowed is still incorporated in the source; it belongs to I-L17's cut-over. `SplitShard` refuses a shard with entries until #223, so it takes a write
   that is in flight during the split of an empty shard.
 
@@ -18154,3 +18154,50 @@ The gateway is to wait and try again, so the forwarder has to pass the reason on
 *Two tests that failed without a defect in the code:* the halted read (100 ms allowed, 130 ms on a busy CI machine; now half of the
 budget that it must not wait for), and tests in `kiseki-log` that took each other's ports (now from a range the system does not
 choose from, `tests/common/ports.rs`; `kiseki-audit` still has the old way).
+
+**D1, the log's part, built (2026-12-25)** (`kiseki-log`; `kiseki-composition` only stops at a cut):
+- the entries `BeginSplit`, `AbortSplit`, `CutSplit`, `EndSplit`, `Birth`, and the two deltas `ShardCut` and `ShardBirth`
+  (`splitting.rs`, `raft/state_machine.rs`). A snapshot has them (`SnapshotSplits`);
+- the voter's note, durable in its record (`voter.rs::applied`, `accepts`), and the refusal of a voter whose shard is not born;
+- the leader counts the notes, waits until its log has what those voters hold of the upper half, and cuts, or gives the split up
+  after 2 s (`round.rs::Cutting`, `raft_shard_store.rs::cut_or_abort`). Whoever leads the new shard proposes its birth;
+- the node that takes a write compares its key with the applied range when it counts the copies (`intent_fan_coalescer.rs::takes`);
+- the leader refuses to change the shard's members between begin and cut. What makes a cut safe is not that but the membership index
+  in it;
+- a hydrator stops at a cut and does not pass it. That of the new shard finds a log that begins at `P + 1` and enters the durable
+  halt for a gap. D2 replaces both.
+
+Nothing outside tests begins such a split: rows, map and barriers are D2 and D3. `I-L17` stays UNBUILT until they are in.
+
+**Two corrections to the design while building** (both in ADR-033 §3a):
+- a voter does not refuse by range. It did in the first version, and a write to a shard whose range had just been widened found too few
+  copies (`put_intent_and_fan_refuses_what_the_shard_does_not_take`). The note does it, and a voter notes every cut that
+  it sees, not only the split in progress;
+- a sealed voter does not count as one that has noted the split: a seal can be lifted before the cut. The settled floor still
+  takes a seal for a promise (`round.rs::Settling::of`). That is sound today, because nothing lifts a seal. Whoever
+  builds that has to change it.
+
+Tests: `split_tests.rs` (9), five in `voter.rs`, `a_cut_waits_for_the_voters_and_for_the_log`, `a_note_does_not_wait_for_ever_for_an_ack`,
+and four on three real nodes (`tests/split_keeps_the_state.rs`, slow tier), the first of them
+`a_split_under_load_loses_and_doubles_no_acknowledged_write`. Mutants: 21 `I-L17-*`, all killed. Fifteen older ones renewed.
+
+**Review (adversary):** no order of events found in which an acknowledged intent is lost or is in both logs. Two in which the split or
+the shard got stuck, both fixed, each with a test on three nodes and a mutant:
+- a leader that could not store its note did nothing more: no cut, no abort, no drain, for the lower half either. Now its voter
+  acknowledges nothing and does not count, and the leader goes on. The wait for a note has a limit (200 ms);
+- one voter that hung ended every split, because the leader waited 10 s for it and gave up after 2 s. Now it waits only for as many as it needs.
+
+Three more, closed as well: a birth after the end of its split would have lacked the settled set; a count made under an older membership was
+kept and never made again; a drain sealed a voter whose removal was then refused.
+
+*Owed (low, second look):* a leader that has not taken its note counts itself among the answers it waits for. If another voter also needs
+more than 200 ms, that one is left out each time, and the split is given up. Nothing is lost.
+
+**Rules for D2 and D3 from it:**
+- every member opens the new shard as a child, from the first time (`create_child_shard`), also after a restart. One that opened it
+  as a plain shard would apply entries that the others refuse;
+- the end is proposed only after the birth has been seen;
+- the new shard's hydrator has to leave the durable halt; the gateway reads `halted_any` for all shards;
+- a shard in maintenance refuses the birth: decide what a split does then;
+- `compact_shard` keeps the newest entry of each key, and a cut has the midpoint as its key. Nothing shipped calls it. Whoever wires it
+  has to leave the entries out that do not go by a key.

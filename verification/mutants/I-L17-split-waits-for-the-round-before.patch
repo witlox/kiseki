@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index a6abe24e..988adea8 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3388,7 +3388,7 @@ async fn run_supervisor_loop<S, G, A>(
+                 // A split waits for no more answers than it needs, nor for a
+                 // round that does: a voter that hangs would end every split.
+                 let for_split = here.applied.to_cut.is_some() && rounds.cutting.is_none();
+-                if let Some(other) = pull.take_if(|_| for_split && !pull_for_split) {
++                if let Some(other) = pull.take_if(|_| false && for_split && !pull_for_split) {
+                     other.abort();
+                 }
+                 if pull.is_none() && (for_split || last_pull.elapsed() >= pull_interval) {
