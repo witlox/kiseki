@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -506,7 +506,8 @@
+@@ -518,7 +518,8 @@
              free_all(&*self.device, extents);
          } else {
              let mut released = self.released.lock().lock_or_die("chunk.released");

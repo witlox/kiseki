@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -564,7 +564,7 @@
+@@ -576,7 +576,7 @@
          }
          // An erasure-coded chunk has a record here and its data elsewhere.
          if !extents.is_empty() {

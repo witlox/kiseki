@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/shared_flush.rs
++++ b/crates/kiseki-chunk/src/shared_flush.rs
+@@ -30,7 +30,7 @@
+     /// Not to be called from within `flush`.
+     pub fn run(&self, flush: impl FnOnce() -> Result<(), ChunkError>) -> Result<(), ChunkError> {
+         let mut runs = self.runs.lock().lock_or_die("shared_flush");
+-        let enough = runs.begun + 1;
++        let enough = runs.begun;
+         while runs.running {
+             runs = self.ended.wait(runs).lock_or_die("shared_flush");
+             let ended = runs.begun - u64::from(runs.running);

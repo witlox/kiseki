@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -770,7 +770,7 @@
+@@ -777,7 +777,7 @@
          let lost = self.change_record_held(&chunk_id, one_more)?.is_some();
          if lost {
              // No record ever named what we wrote.

@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -367,7 +367,7 @@
+@@ -377,7 +377,7 @@
          let in_use: Vec<Extent> = of_chunks
              .chain(frag_map.values().map(|f| f.extent))
              .collect();

@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -365,7 +365,7 @@
+@@ -375,7 +375,7 @@
          // the records can be newer.
          let of_chunks = chunk_map.values().flat_map(|c| c.extents.iter().copied());
          let in_use: Vec<Extent> = of_chunks

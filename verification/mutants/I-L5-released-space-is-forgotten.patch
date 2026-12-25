@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -191,7 +191,8 @@
+@@ -200,7 +200,8 @@
              .map_err(|e| ChunkError::Io(e.to_string()));
          if let Err(e) = synced.and_then(|()| self.meta.flush()) {
              let mut released = self.released.lock().lock_or_die("chunk.released");

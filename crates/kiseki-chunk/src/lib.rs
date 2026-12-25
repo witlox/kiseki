@@ -33,6 +33,7 @@ pub mod rebalance;
 pub mod reclaim_fence;
 pub mod reclaim_fence_kernel;
 pub mod scrub_engine;
+mod shared_flush;
 pub mod slab;
 pub mod small_object_store;
 pub mod store;

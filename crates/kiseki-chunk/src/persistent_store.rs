@@ -159,6 +159,7 @@ pub struct PersistentChunkStore {
     changing: [Mutex<()>; CHANGING],
     /// Space whose record is gone, but maybe not from the disk yet.
     released: Released,
+    shared_flush: std::sync::Arc<crate::shared_flush::SharedFlush>,
 }
 
 /// More than the writers of one node, so that they seldom meet.
@@ -172,6 +173,7 @@ pub struct ChunkFlusher {
     device: std::sync::Arc<dyn DeviceBackend>,
     meta: crate::persistent::FjallMetaFlusher,
     released: Released,
+    shared: std::sync::Arc<crate::shared_flush::SharedFlush>,
 }
 
 impl ChunkFlusher {
@@ -181,9 +183,16 @@ impl ChunkFlusher {
     /// Then the space that was released is free: from here on no power loss
     /// brings back the record that names it (I-C8).
     ///
+    /// Callers at the same time share one: every client that asks for its data
+    /// to be durable comes here, and a sync takes milliseconds.
+    ///
     /// # Errors
     /// Returns `ChunkError` if the device or the record store cannot sync.
     pub fn flush(&self) -> Result<(), ChunkError> {
+        self.shared.run(|| self.flush_now())
+    }
+
+    fn flush_now(&self) -> Result<(), ChunkError> {
         let gone = std::mem::take(&mut *self.released.lock().lock_or_die("chunk.released"));
         let synced = self
             .device
@@ -276,6 +285,7 @@ impl PersistentChunkStore {
             sync_per_write: std::sync::atomic::AtomicBool::new(true),
             changing: [const { Mutex::new(()) }; CHANGING],
             released: Released::default(),
+            shared_flush: std::sync::Arc::default(),
         })
     }
 
@@ -388,6 +398,7 @@ impl PersistentChunkStore {
             sync_per_write: std::sync::atomic::AtomicBool::new(true),
             changing: [const { Mutex::new(()) }; CHANGING],
             released: Released::default(),
+            shared_flush: std::sync::Arc::default(),
         })
     }
 
@@ -448,6 +459,7 @@ impl PersistentChunkStore {
             device: self.device_handle(),
             meta: self.meta.flusher(),
             released: std::sync::Arc::clone(&self.released),
+            shared: std::sync::Arc::clone(&self.shared_flush),
         }
     }
 
@@ -578,24 +590,19 @@ impl PersistentChunkStore {
         })
     }
 
-    /// Space on the device. If there is none, what was released is free after a
+    /// Space on the device. If it is full, what was released is free after a
     /// flush, and that is not left to the next one.
     fn alloc(
         &self,
         size: u64,
         tier: Option<kiseki_block::StorageTier>,
     ) -> Result<Extent, ChunkError> {
-        let mut got = self.device.alloc_in_tier(size, tier);
-        if got.is_err()
-            && !self
-                .released
-                .lock()
-                .lock_or_die("chunk.released")
-                .is_empty()
-        {
-            self.flush()?;
-            got = self.device.alloc_in_tier(size, tier);
-        }
+        let got = match self.device.alloc_in_tier(size, tier) {
+            Err(kiseki_block::AllocError::DeviceFull { .. }) if self.flush().is_ok() => {
+                self.device.alloc_in_tier(size, tier)
+            }
+            got => got,
+        };
         got.map_err(|e| ChunkError::Io(e.to_string()))
     }
 

@@ -156,7 +156,8 @@ per-write fsync and ~10 000+ op/s with it windowed (May 2026 matrix).
 When `KISEKI_DATA_DIR` is set, the chunk store ALWAYS runs in group-
 commit mode: per-write fsync is skipped, and a periodic flush task
 syncs the device and then the chunk records every N ms. The env var only tunes N.
-The gateway's `fsync_pending` hook does the same, so FUSE / NFS callers using `fsync(2)` still get
+The gateway's `fsync_pending` hook does the same, and callers at the same
+time share one sync, so FUSE / NFS callers using `fsync(2)` still get
 POSIX-compliant durability.
 
 This was landed in `681de37` because per-write fsync was serializing

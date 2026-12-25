@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/shared_flush.rs
++++ b/crates/kiseki-chunk/src/shared_flush.rs
+@@ -56,7 +56,7 @@
+     fn drop(&mut self) {
+         let mut runs = self.0.runs.lock().lock_or_die("shared_flush");
+         runs.running = false;
+-        runs.error = self.1.take();
++        runs.error = self.1.take().filter(|_| false);
+         self.0.ended.notify_all();
+     }
+ }
