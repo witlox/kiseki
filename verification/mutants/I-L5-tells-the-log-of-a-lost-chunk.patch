@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5691,7 +5691,6 @@ impl InMemoryGateway {
+                 // order than their sequences. The log's order decides; until
+                 // then a read may wait for the wrong one.
+                 log.await_intent_room(shard_id).await;
+-                keep_whole().await?;
+                 // ADR-047 MF-1: encode the seq INTO the Create payload
+                 // so the hydrator's LWW guard sees it.
+                 // ADR-047 hot-path timer (gw.encode_payload) — covers

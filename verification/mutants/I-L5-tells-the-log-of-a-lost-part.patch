@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1694,7 +1694,7 @@ impl InMemoryGateway {
+                 async move {
+                     log.await_intent_room(shard_id).await;
+                     // I-L5: the log hears only of parts that are held.
+-                    self.parts_kept(relied_since, part_chunks).await?;
++                    let _ = part_chunks;
+                     let seq = self.next_perspective_seq();
+                     let async_comp_payload = kiseki_composition::encode_composition_create_payload(
+                         comp_id,

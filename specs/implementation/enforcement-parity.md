@@ -18690,3 +18690,35 @@ Adds to the default recorded with PR #594 (a node writes down which devices it h
   was written again could be an old one that counts as good (suspected, not shown).
 - **Out of scope, owed:** a device that dies while the server runs: its reads fail and the other nodes answer, but nothing repairs until the next start (default: count it as gone after a failed sync or
   several failed reads, and start `repair_soon`). A device that is gone for good keeps its place in the list, and its records stay (default: an operator's command that forgets it).
+
+### Chunks before the intent (`I-L5`, 2026-12-25)
+
+ADR-047 R3-11; item 3 of `specs/escalations/2026-12-22-late-and-stale-intents-vs-deletes-and-failed-writes.md`. `I-L5` stays WIRED, see the end.
+
+- **Before:** the gateway sent an object's chunks and its intent at the same time. If the chunks lost their quorum, the client was told so, but the intent was with the voters already, and a shard's leader puts every
+  intent it finds in the log. On three servers another node then answered 200 for the refused object.
+- **Built:** the chunks go first, for all surfaces, and the log hears nothing before they have their quorum. The sequence is taken after that, so slow chunks do not age it.
+- **A chunk can be gone again before the log hears of it** (found by the review; older, but wider with this change, because the pieces of a large object are now all sent first). A node keeps a chunk that no
+  row names for a grace period (`I-C2`). The write asked whether its chunks are still held only after its row was in the log. It asks before that too now, after it waited for room in the log; it sends them again if it must, asks
+  once more, and is refused with nothing in the log if that did not help. A multipart completion, which has no data to send again, is refused at once. Only a write that took longer than 60 s
+  (or half the grace period) asks.
+- **Tests:** `a_retry_gets_its_quorum` asserts that the log heard nothing of the refused tries; `a_slow_write_tells_the_log_only_of_chunks_that_are_held` (S3 and NFS) and `a_slow_completion_tells_the_log_only_of_parts_that_are_held`. All were red before. D-5
+  asks every node for the refused object, on three nodes and on six (EC 4+2). **Mutants:** `I-L5-refers-to-a-refused-chunk` (D-5 and the unit test), `I-L5-tells-the-log-of-a-lost-chunk`, `…-over-nfs`, `I-L5-tells-the-log-of-a-lost-part`,
+  `I-L5-believes-the-second-sending`: killed.
+- **Cost:** a write with chunks waits for the chunks and then for the intent, not for the longer of the two. A small object travels in the log entry and waits for one. Measured 2026-12-25 with optimised servers, three on one machine with
+  one disk, one client, one PUT after the other, 5 runs of each version in alternating order with a pause between them; median of the runs' medians:
+
+  | Object | Before | Now |
+  |---|---|---|
+  | 64 KiB | 3.2 ms | 4.5 ms |
+  | 1 MiB | 9.9 ms | 13.4 ms |
+  | 8 MiB | 42 to 272 ms | 46 to 255 ms |
+
+  At 8 MiB the disk decides: both versions take about 45 ms or about 260 ms. With an idle disk the phases of the new one are 33 ms for the chunks and 8 ms for the intent. Not measured: several clients, real networks.
+  *Architect default, the owner may reverse:* the simple order stays. The time could be won back by sending the intent at once and marking it as not to be used until the chunks have their quorum; that is a third state for an intent on every voter.
+- **Review (adversary):** the order is right, may be merged, does not carry ENFORCED. Its other findings:
+  - **High, older: a cluster that has grown does not find its chunks.** Shown in process: from 5 to 6 nodes 40 of 40 chunks cannot be read, from 6 to 7 nodes 14 of 40. A write of the same content after that can be acknowledged on
+    too few usable fragments, which breaks this lemma. `specs/escalations/2026-12-25-a-grown-cluster-does-not-find-its-chunks.md`. **The next item.**
+  - Medium, older: a migration into slabs lowers a node's own count and frees at zero, without the grace period (opt-in pools, `requires_migration`). Default: the same path as the reclaim sweep.
+  - Suspected, not run: the slab compactor packs envelopes as JSON and the gateway decodes postcard, so a read of a cold object falls back to the hot copy (same pools).
+  - Low, suspected: the intent of a write that was refused for its *intent* quorum can stay on one follower that is away, and be put in the log when that node returns, if the settled floor has not passed it. A chunk that was dying may be freed by then.

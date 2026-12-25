@@ -22,6 +22,8 @@ pub struct Nodes {
     pub min_acks: usize,
     /// Fragments that nodes were sent.
     pub puts: Arc<AtomicUsize>,
+    /// So many of the next whole copies sent to a peer are freed at once.
+    pub freed_soon: Arc<Mutex<usize>>,
     _dir: tempfile::TempDir,
 }
 
@@ -31,6 +33,7 @@ struct NodePeer {
     local: Arc<dyn AsyncChunkOps>,
     away: Arc<Mutex<HashSet<usize>>>,
     puts: Arc<AtomicUsize>,
+    freed_soon: Arc<Mutex<usize>>,
 }
 
 impl NodePeer {
@@ -60,6 +63,15 @@ impl FabricPeer for NodePeer {
         self.puts.fetch_add(1, SeqCst);
         if index == 0 {
             let put = self.local.write_chunk(envelope, &pool).await;
+            let left = {
+                let mut left = self.freed_soon.lock().unwrap();
+                let had = *left;
+                *left = had.saturating_sub(1);
+                had
+            };
+            if left > 0 {
+                self.local.delete_chunk_force(&id).await.unwrap();
+            }
             return put.map_err(|e| FabricPeerError::Unavailable(e.to_string()));
         }
         let bytes = envelope.ciphertext;
@@ -110,6 +122,7 @@ impl Nodes {
             ec,
             min_acks,
             puts: Arc::default(),
+            freed_soon: Arc::default(),
             _dir: dir,
         }
     }
@@ -121,6 +134,7 @@ impl Nodes {
             local: Arc::clone(&self.locals[index]),
             away: Arc::clone(&self.away),
             puts: Arc::clone(&self.puts),
+            freed_soon: Arc::clone(&self.freed_soon),
         }
     }
 

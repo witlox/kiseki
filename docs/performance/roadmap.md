@@ -169,6 +169,11 @@ proven by 13× throughput scaling conc-1→16 *without* W1 — so
 coalescing adds nothing against a 1 ms round. Reverted; ADR-046 kept
 as a rejected record.
 
+> ⚠️ **Since 2026-12-25 the chunks go first and the intent after them**
+> (`I-L5`, ADR-047 R3-11). What this file says about parallel branches,
+> `try_join!` and the `*_fan_*` labels is history: for an object with
+> chunks the two now add up, so shortening either helps.
+>
 > ⚠️ **SUPERSEDED by W6 (Pass 4, the same day) — read `### W6` below
 > before acting on the next THREE paragraphs** (the "actual
 > multi-protocol lever" claim, the "Expected lift" projection, and the

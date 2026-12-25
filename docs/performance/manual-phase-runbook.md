@@ -283,16 +283,15 @@ done
 
 Read in this order:
 
-- `kiseki_gateway_put_phase_duration_seconds{phase=chunk_fan_inner|intent_fan_inner|parallel_fan_wall}`
-  — the real per-branch latencies. **Do not rank branches with
-  `phase=chunk_write|raft_commit|composition_record`**: `chunk_write`
-  and `raft_commit` are observed with the `try_join!` wall value itself
-  (`crates/kiseki-gateway/src/mem_gateway.rs:3553-3554`), and
-  `composition_record` is the outer function-level span that *encloses*
-  the fan (started `:3129`, observed `:3748`), so it reads the fan plus
-  ~1.5 ms of composition work.
+- `kiseki_gateway_put_phase_duration_seconds{phase=chunk_write|raft_commit}`
+  — how long the chunks took to reach their quorum, and after that the
+  intent. Since 2026-12-25 one follows the other (ADR-047 R3-11), and each
+  label measures its own part. Before, both labels showed the wall time of
+  the two together, and `chunk_fan_inner`, `intent_fan_inner` and
+  `parallel_fan_wall`, which are gone, showed the parts.
+  `composition_record` encloses both.
 - `kiseki_hotpath_step_duration_seconds{step="pif.*"}` — splits
-  `intent_fan_inner` into `enqueue_wait` / `flush_total` /
+  `raft_commit` into `enqueue_wait` / `flush_total` /
   `local_put` / `leader_first_hop` / `topup` / `rescue_fan`. This is
   the measurement the 2026-08-27 escalation names as the next pass.
 

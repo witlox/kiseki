@@ -74,11 +74,12 @@ the two hashes.
 ### 1.2 PUT, async surface (S3 / native), multi-node
 
 ```
-T_put ≈ T_client(S) + S·(2/β + 1/γ) + t_comp + max(T_chunkfan, T_intentfan)
+T_put ≈ T_client(S) + S·(2/β + 1/γ) + t_comp + T_chunkfan + T_intentfan
 ```
 
-β, γ are single-core BLAKE3 and AES-GCM throughput. The two fans run
-together via `tokio::try_join!` (`mem_gateway.rs:3808`).
+β, γ are single-core BLAKE3 and AES-GCM throughput. The intent goes out
+once the chunks have their quorum (`I-L5`, ADR-047 R3-11). From 2026-06
+to 2026-12-25 the two ran together, and the term was their maximum.
 
 **Chunk fan.** Chunks of one object are written **one after another**:
 `for env in envelopes_for_fan { chunks.write_chunk(env, …).await? }`
@@ -163,7 +164,7 @@ was **not checked** here.
 
 | | async PUT, inline | async PUT, large | sync PUT | GET (R) | GET (EC) |
 |---|---|---|---|---|---|
-| fabric RTTs on ack path | 1 | 1 per chunk, sequential ∥ 1 intent | per chunk + forward + AE | 0 | max of 6, per chunk |
+| fabric RTTs on ack path | 1 | 1 per chunk, sequential, then 1 intent | per chunk + forward + AE | 0 | max of 6, per chunk |
 | ingress bytes sent before ack | batched intent | R: (N−1)·S; EC: ≈1.25·S at N=6 | same | 0 | — |
 | bytes stored cluster-wide | O(N·S): Raft log, small store and composition on every node | R: N·S; EC: 1.5·S | same | — | 1.5·S read |
 | fsync on ack path | 0 | 0 | ≥ 2 | 0 | 0 |

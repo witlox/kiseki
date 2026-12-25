@@ -70,6 +70,8 @@ struct RecordingLog {
     decrement_forward_to: Mutex<Option<u64>>,
     /// What becomes of the nodes once a chunk's row is appended.
     then: Mutex<Option<(Arc<Nodes>, Then)>>,
+    /// A chunk that two nodes free while a write waits for room in the log.
+    lost_in_the_queue: Mutex<Option<(Arc<Nodes>, ChunkId)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +114,13 @@ impl RecordingLog {
 
 #[async_trait::async_trait]
 impl LogOps for RecordingLog {
+    async fn await_intent_room(&self, _shard_id: ShardId) {
+        let lost = self.lost_in_the_queue.lock().unwrap().take();
+        if let Some((nodes, chunk)) = lost {
+            nodes.free(1, &chunk).await;
+            nodes.free(2, &chunk).await;
+        }
+    }
     async fn append_once(
         &self,
         req: kiseki_log::traits::AppendChunkAndDeltaRequest,
@@ -1238,6 +1247,9 @@ async fn a_retry_gets_its_quorum(nodes: &Nodes, reached: usize, retry_at: usize,
         let write = gateway_of(nodes, at, &log).write(put(data.clone())).await;
         let retry_later = matches!(write, Err(GatewayError::ServiceUnavailable(_)));
         assert!(retry_later, "too few nodes have it: {write:?}");
+        let sent = log.chunk_and_delta_calls.lock().unwrap().len();
+        let sent = sent + log.plain_calls.lock().unwrap().len();
+        assert_eq!(sent, 0, "the log refers to a chunk without a quorum");
     }
 
     nodes.all();
@@ -1426,6 +1438,36 @@ async fn a_slow_write_is_acknowledged_only_whole() {
     }
 }
 
+/// @lemma I-L5, I-C2. A chunk can be gone again before the write gets to the
+/// log. A slow write looks before it tells the log anything, and sends the
+/// chunk again. If that does not help either, the log hears nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_write_tells_the_log_only_of_chunks_that_are_held() {
+    use kiseki_gateway::WriteSurface;
+    for surface in [WriteSurface::S3, WriteSurface::Nfs] {
+        // The two peers' first copies, or all that they are sent.
+        for (freed, whole) in [(2, true), (100, false)] {
+            let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
+            let log = Arc::new(RecordingLog::default());
+            let gw =
+                gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::from_millis(1));
+            *nodes.freed_soon.lock().unwrap() = freed;
+            let mut w = put(vec![5; 64 * 1024]);
+            w.surface = surface;
+            let done = gw.write(w).await;
+            let logged = log.chunk_and_delta_calls.lock().unwrap().len();
+            if whole {
+                done.unwrap();
+                assert_eq!((logged, nodes.puts.load(SeqCst)), (1, 4), "{surface:?}");
+            } else {
+                let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
+                assert!(later, "{surface:?} {done:?}");
+                assert_eq!(logged, 0, "{surface:?}: the log names a chunk on one node");
+            }
+        }
+    }
+}
+
 /// A multipart upload's data is with the client, who has to ask again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_completion_asks_again_before_it_is_acknowledged() {
@@ -1441,4 +1483,26 @@ async fn a_slow_completion_asks_again_before_it_is_acknowledged() {
         let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
         assert!(later, "{then:?} {done:?}");
     }
+}
+
+/// @lemma I-L5, I-C2. As `a_slow_write_tells_the_log_only_of_chunks_that_are_held`
+/// for a completion, which has no data to send again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_completion_tells_the_log_only_of_parts_that_are_held() {
+    let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
+    let log = Arc::new(RecordingLog::default());
+    let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
+    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
+    let part = gw.compositions_handle().multipart_parts(&upload)[0].chunk_id;
+    *log.lost_in_the_queue.lock().unwrap() = Some((Arc::clone(&nodes), part));
+    let done = gw.complete_multipart(&upload, None).await;
+    let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(later, "{done:?}");
+    let logged = || log.chunk_and_delta_calls.lock().unwrap().len();
+    assert_eq!(logged(), 0, "the log names a part on one node");
+
+    gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
+    gw.complete_multipart(&upload, None).await.unwrap();
+    assert_eq!(logged(), 1);
 }

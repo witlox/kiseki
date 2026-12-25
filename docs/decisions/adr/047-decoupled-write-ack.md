@@ -387,6 +387,21 @@ it, in memory, for 60 s. After that it is a new request, and a rename is made tw
 the server never heard what became of the first send and the file is as the client wants it, the answer is "done", although
 another server can have made it so.
 
+### R3-11. The chunks before the intent (2026-12-25)
+`I-L5` lets nothing refer to a chunk that is not on `min_acks` nodes. Since `e1d9508` the gateway sent chunks and intent
+at the same time and waited for both. The acknowledgement was right, but a leader puts every intent it finds in the
+log, also that of a write that then lost its chunk quorum. The refused object appeared, and its content was on one node.
+- A write sends its intent only once every chunk has its quorum. The sequence is taken after that, so a slow chunk write
+  does not age it.
+- A node keeps a chunk that no row names for a grace period only (`I-C2`). A write that took longer than the time after which
+  it has to ask again asks before the log hears of it, and once more before the acknowledgement. If too few nodes keep a
+  chunk although it was sent again, the write is refused and the log has nothing of it.
+- **Cost:** the wait is the sum of both and no longer the longer of the two. Content that travels in the log entry has no
+  chunk, and pays nothing. Measurement: `enforcement-parity.md`, "Chunks before the intent".
+- *Rejected for now:* sending both at once and holding the intent back until the ingress confirms its chunks. It would give the
+  time back, but an intent whose confirmation is lost must then be judged by asking the nodes for the chunks, and until
+  they answer it stands in the way of every barrier of the shard. That is a design of its own.
+
 ### Slices
 0: a sequence is used once. A: `F`, `S`, promise, round, prune, ingress rules. B: multipart
 completion and abort. C: order check, kernel, Lean unit, bridge. D (with `I-L17`): split. E: R3-10.

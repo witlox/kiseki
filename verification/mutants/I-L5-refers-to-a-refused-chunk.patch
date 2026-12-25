@@ -1,0 +1,29 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5656,12 +5656,12 @@
+             // I-L5: the chunks first, and nothing goes to the log before they
+             // have their quorum. A shard's leader puts every intent it finds
+             // in the log, also that of a write that was refused.
++            let mut refused = None;
+             let chunk_write_started = std::time::Instant::now();
+             for env in staged_envelopes.drain(..).flatten() {
+-                self.chunks.write_chunk(env, &pool).await.map_err(|e| {
+-                    tracing::warn!(error = %e, "gateway write: chunk quorum failed");
+-                    map_chunk_write_error(&e)
+-                })?;
++                if let Err(e) = self.chunks.write_chunk(env, &pool).await {
++                    refused = Some(map_chunk_write_error(&e));
++                }
+             }
+             self.observe_put_phase("chunk_write", chunk_write_started.elapsed());
+             let keep_whole = || {
+@@ -5758,6 +5758,9 @@
+                     log.await_intent_room(shard_id).await;
+                     intent = intent_for(shard_id, self.next_perspective_seq())?;
+                 }
++                if let Some(e) = refused {
++                    return Err(e);
++                }
+                 self.observe_put_phase("raft_commit", intent_fan_started.elapsed());
+                 self.observe_put_phase("composition_record", composition_record_started.elapsed());
+                 keep_whole().await?;
