@@ -1,15 +1,12 @@
-diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index 1e40aaad..c82953cd 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -947,9 +947,7 @@ impl ShardSmInner {
+@@ -1203,9 +1203,6 @@
                  payload,
                  has_inline_data,
              } => {
 -                if let Some(refused) = self.append_refusal(*operation, hashed_key) {
 -                    return refused;
 -                }
-+                // MUTANT: no apply-time refusal.
                  // A dedup-hit write lands here (its chunk was not new on
                  // the gateway's node): its references still count (#343).
-                 self.apply_chunk_refs(tenant_id_bytes, *operation, chunk_refs, &[], log_index);
+                 self.apply_chunk_refs(

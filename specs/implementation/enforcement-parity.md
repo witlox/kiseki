@@ -18768,3 +18768,61 @@ ADR-005 "A chunk keeps its form and its place"; `specs/escalations/2026-12-25-a-
   In the first one, at 17:14:46, the time in which a server starts (from "Raft transport" to "S3 HTTP gateway listening" in the uploaded server logs) went from 0.1 s to 43 s within half a minute, also for new servers with empty directories, before anything had failed. In a green run it is 0.2 s, and up to 3 s at the end. So most likely the CI machine was slow. That is not proven: the run on `main`
   meant for comparison (51828910387) was cancelled by a merge. **Look at the start times first** when scenarios fail one after the other.
 - **Found on the way, owed (low):** while a node has not registered a namespace that the control plane has, a PUT to that bucket answers 404 there. It should be 503, which clients try again (default). On the slow machine this lasted for seconds.
+
+### An inline object's delete takes no other object's chunk; `I-C2` ENFORCED (2026-12-25)
+
+**Lemma gate: 23 ENFORCED, 19 WIRED, 3 UNBUILT** (I-C2 WIRED → ENFORCED).
+
+The list "What keeps I-C2 below ENFORCED" of 2026-12-23, item by item, read again in the code of today:
+
+- **Two nodes delete one object at once:** closed since the D2 step of 2026-12-24, and nobody had noticed. The delete's own log entry says what it removed, on every node in the same order; the second one removes nothing.
+- **The delete of an inline object lowers another object's chunk (GH #263):** was still so, and is fixed here. The bytes of an inline object are not a chunk, but its row names them by the chunk id of the content. The log counted that reference only if a row happened to
+  be there; the delete always gave it up. So: `PUT` 100 bytes, upload the same 100 bytes as a part (parts go to the chunk store), delete the first object, and the chunk of the second had no reference left. Now the delta's `has_inline_data` decides on both sides: `apply_chunk_refs` counts nothing, and `released_with` gives nothing up.
+- **After a split the row stays on the source shard:** closed by `refs_in` (ADR-033 §3a).
+- **Slab pools free by the node's own count:** closed by "What ships (2026-12-25)" in ADR-048; nothing is freed there.
+- **Cross-tenant dedup:** is off. The condition stays: before it is turned on, the sweep must look at every tenant's row.
+- **Leaks** are not losses, and stay owed.
+
+*Bridge:* two hypotheses in place of `DropByTombstone`, over the rows of all shards: `RowsCount` (the log counts what a shard's state names) and `SweepAsksEveryShard`. The first statement knew one row, which was the fault of 2026-12-23. The half of the lemma for a write that is not in the log yet
+is a hypothesis as it stands: it rests on the grace period, its tests and mutants, not on the kernel.
+
+*Adversary review:* one way to break the lemma, and it is fixed. The sweep made its list of shards before it asked whether this node has the whole control-plane log. A node that had been cut off, and heard of a new bucket while the pass ran, did not ask that bucket's shard and freed its copy of a chunk the
+bucket used. The list is now made after that question (`a_new_buckets_shard_is_asked_too`, mutant `I-C2-list-of-shards-is-old`). Also fixed: an `Update` of an inline object turned it into one whose delete gives a reference up (nothing sends an `Update` today). The first form of the new bridge was only the
+lemma in other words; it now speaks of a table of rows tied to each shard's state. Checked and found sound: every path that counts against every path that releases, splits and merges, a decrement sent twice, the grace period, the other deleters. Not checked: NFS flush, pNFS and native writes as sources
+of references, and the width of that window on a real cluster.
+
+*Tests:* `an_inline_create_counts_no_reference`, `an_inline_object_gives_up_no_reference` (both red first); scenario "Deleting a small object leaves the chunk with the same content (I-C2)". *Mutants:* `I-C2-inline-object-is-counted`, `I-C2-inline-object-gives-up-a-reference`, `I-C2-inline-is-forgotten`.
+
+**What the counter can still do (2026-12-25).** Of the 19 WIRED rows, D42 (2026-12-21) names twelve whose decision is openraft's, rustls's or aws-lc's, or is the act of recording: I-L1, I-L15, I-K21, I-K1, I-K2, I-K4, I-Auth1, I-A6, I-N6, I-T4c, I-D2, I-NG23. A unit and a
+bridge for them would assume what they prove. I-A7 and I-WA8 are of the same kind (recording), I-L2's kernel was withdrawn for that reason, and I-A3, I-L7 and I-T3 have no decision that a kernel could make. **I-CC12 is the only one left that can honestly move**, so the counter ends at 24 without the three UNBUILT rows. Next: I-CC12.
+
+### I-CC12, what is left: names in FUSE (design, 2026-12-25)
+
+**Lemma:** I-CC12 (clause (N)); unit `inplace_client_cache_kernel`, bridge `bridge_I_CC12`; both exist. What holds it back is that the mount keeps the only copy of its names, so it cannot drop them while it is cut off, and that the kernel's lookup cache keeps names too.
+
+*Found while reading, and worse than the lemma:* the inode table of `fuse_fs.rs` is all there is. After a remount every file that was written through FUSE is there as an object with a random name, and no directory, symlink or file name is left. No other mount, NFS client or S3 client can find it. The server has every verb that is needed (`GatewayOps::{file_now, list_files, create_node, change_name}`, `WriteRequest::continues`), because NFS uses them; the native protocol carries none of them.
+
+**Architect default (corrected the same day): one POSIX layer, on the server.** The first form of this design put `NfsContext` into the client, over the verbs of `GatewayOps`. That is wrong twice. One `mkdir` asks the gateway about five times, and each would be a round trip; a listing would fetch every name of the namespace. And ADR-042 §1.1 already has the POSIX verbs (`path_lookup`, `getattr`, `read_dir`, `mkdir`, `unlink`, `rename_within_shard`, `read`, `write`, `setattr`): they are in the
+proto file, and no server implements them. The earlier ADR wins, so they are what is built, each as one call of `NfsContext`, which has the rules for names, directories, renames, unsent writes and sending again, with their tests.
+
+**Revision 2, after an adversary review of the design (one critical finding, seven high).** The first text had a flush send the whole file. Two mounts that write different parts of one file would then overwrite each other's acknowledged bytes, and nobody would get an error. Today that cannot happen, because no mount sees another one's files.
+
+- **The mount sends what was written, not the file.** `write` carries byte ranges, and the server puts them into the file as it does for NFS (`NfsContext::{write_at, buffer_write, commit_writes}`): not stored yet, or stored before the answer; more than one frame's worth goes in parts, followed by a commit; a new write verifier says that the server lost its buffer and wants the parts again. The server makes the object ids. A client never names one: "already there" is judged by the id alone, so an id that a client chooses could be answered "stored" because of somebody else's object.
+- **The log judges the version.** A flush says which object it was made from, and the log refuses it if the file is another one by now. The server then loads the file again, applies the ranges again and sends that as a new write. This closes the same hole between two NFS servers, and a late flush of a mount that is gone. A repeated send of ranges is another write (G49), until I-NG5 is built. `O_APPEND` from two mounts at once is not atomic (ADR-013 says it is): not built, stated.
+- **Verbs:** `path_lookup`, `getattr`, `setattr` (size), `read_dir`, `create` (new: plain, exclusive with a verifier, or cut to 0), `mkdir`, `unlink`, `rmdir` (new), `rename_within_shard`, `symlink` and `readlink` (new), `read`, `write`, `fsync` (a commit). A file, directory or symlink is addressed by its kind and its 16-byte id in place of `inode: u64`, the root by neither. Objects without a name are left out of listings and lookups: they are replaced contents. `open`, `close` and handle tokens (§11) are not built, nor is I-NG6b. The amendment covers ADR-042 §1.1, §5.4, §9 and §11.
+- **Errors** carry a reason code, so that "no such file", "not empty" and "other shard" arrive as such. "Not yet" is tried again by the mount for a bounded time, as an NFS client does.
+- **One context per namespace and node**, shared with the NFS listener (names locks, unsent writes, changes without an answer). The tenant's ownership is checked before the read floor and before anything is kept. The timer that ends names with their keys runs over all of them.
+- **Close-to-open (I-V3, ADR-013):** `open` asks the server, and the kernel's pages stay only if the object is the one they came from. Entries and attributes are kept for 0 s, not 1 s: the 1 s was right while a mount had its files to itself. *Cost to measure:* a round trip for each part of a path. If it is too much, that is a question for the owner, not a quiet timeout.
+- **What the mount holds:** numbers, ids, unsent ranges, a snapshot of each open directory, and every name that the kernel asked for or was given, because `inval_entry` needs it. The set has a limit; at the limit the oldest name is dropped in the kernel first. All of it goes in the wipe and is overwritten, and so are the buffers in which content, names and targets arrive and leave.
+- `st_ino` is made from the file id, so it does not change; the kernel's node number is another one.
+
+| Slice | What | Proof that it works |
+|---|---|---|
+| 1 | The log judges the version of a flush; NFS uses it | two nodes write different ranges of one file, both are there |
+| 2 | Verbs, reason codes and shared contexts on the server | each verb over TCP; another tenant's namespace; a mutant for each check |
+| 3 | FUSE on the verbs; ADR-013's two-mount rules | file found after a remount, from another mount and over NFS; I-V3's row gets a two-mount scenario |
+| 4 | The wipe: names in kernel and client, buffers overwritten | the shred and cut-off scenarios look for names; then I-CC12 → ENFORCED |
+
+A name that the workload itself keeps in use (an open file, its working directory) stays visible to it: ADR-031 §7 and `theorem.md` §8 have to say so.
+
+*Found by the review, older than this design, owed:* `fsync(2)` on a FUSE mount never reaches the server (slice 3 fixes it; the data is in the log by then, but with group commit perhaps not on disk); the buffers of the native client are freed without being overwritten (slice 4); the shipped client connects in plaintext only, so it cannot mount from a TLS cluster (low priority until slice 3, then next).

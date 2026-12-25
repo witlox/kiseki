@@ -741,6 +741,7 @@ impl ShardSmInner {
                 &item.tenant_id_bytes,
                 item.operation,
                 &item.chunk_refs,
+                item.has_inline_data,
                 &item.new_chunks,
                 log_index,
             );
@@ -933,20 +934,23 @@ impl ShardSmInner {
     /// `new_chunks`) starts at its occurrence count; a row that already
     /// exists gains it. The gateway names every chunk of the object in
     /// `new_chunks`, those it already had included. Only `Create` counts: no other operation is
-    /// emitted with new references. A chunk with no row that this
-    /// delta does not seed (an inline payload) has nothing to count.
+    /// emitted with new references. An inline object counts none (GH #263):
+    /// its bytes are with the delta, and its delete gives none up
+    /// (`CompositionStore::released_with`).
     fn apply_chunk_refs(
         &mut self,
         tenant_id_bytes: &[u8; 16],
         operation: u8,
         chunk_refs: &[kiseki_common::ids::ChunkRef],
+        has_inline_data: bool,
         new_chunks: &[NewChunkMeta],
         log_index: u64,
     ) {
         let tenant = OrgId(uuid::Uuid::from_bytes(*tenant_id_bytes));
         let mut references: std::collections::BTreeMap<[u8; 32], u64> =
             std::collections::BTreeMap::new();
-        if OperationType::from_code(operation) == crate::delta::OperationType::Create {
+        let creates = OperationType::from_code(operation) == OperationType::Create;
+        if creates && !has_inline_data {
             for c in chunk_refs {
                 *references.entry(c.chunk_id.0).or_insert(0) += 1;
             }
@@ -1204,7 +1208,14 @@ impl ShardSmInner {
                 }
                 // A dedup-hit write lands here (its chunk was not new on
                 // the gateway's node): its references still count (#343).
-                self.apply_chunk_refs(tenant_id_bytes, *operation, chunk_refs, &[], log_index);
+                self.apply_chunk_refs(
+                    tenant_id_bytes,
+                    *operation,
+                    chunk_refs,
+                    *has_inline_data,
+                    &[],
+                    log_index,
+                );
                 let mut inline_batch = Vec::new();
                 let tip = self.append_delta_inner(
                     tenant_id_bytes,
@@ -1240,6 +1251,7 @@ impl ShardSmInner {
                     tenant_id_bytes,
                     *operation,
                     chunk_refs,
+                    *has_inline_data,
                     new_chunks,
                     log_index,
                 );
@@ -1834,6 +1846,66 @@ mod tests {
         assert_eq!(puts[0].1, vec![0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(puts[1].0, chunk_b);
         assert_eq!(puts[1].1, vec![0xCA, 0xFE]);
+    }
+
+    /// I-C2 (GH #263): the bytes of an inline object are not a chunk. It
+    /// counts no reference on any apply path, also if an object with the same
+    /// content has a row, and its delete gives none up.
+    #[test]
+    fn an_inline_create_counts_no_reference() {
+        let mut inner = fresh_inner();
+        let tenant = org(1);
+        let c = chunk(0xC3);
+        let key = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(c));
+        let create = |inline: bool| LogCommand::ChunkAndDelta {
+            tenant_id_bytes: tenant,
+            operation: 0,
+            hashed_key: [1; 32],
+            chunk_refs: vec![cref(c)],
+            payload: vec![],
+            has_inline_data: inline,
+            new_chunks: if inline {
+                vec![]
+            } else {
+                vec![NewChunkMeta {
+                    chunk_id: c,
+                    placement: vec![1, 2, 3],
+                    original_len: 1024,
+                }]
+            },
+            inline_payloads: vec![],
+        };
+        let _ = inner.apply_command(&create(true), 1);
+        assert!(!inner.cluster_chunk_state.contains_key(&key));
+        let _ = inner.apply_command(&create(false), 2);
+        let _ = inner.apply_command(&create(true), 3);
+        let _ = inner.apply_command(
+            &LogCommand::AppendDelta {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [2; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: true,
+            },
+            4,
+        );
+        let _ = inner.apply_command(
+            &LogCommand::IncorporateIntent {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [3; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: true,
+                new_chunks: vec![],
+                perspective_seq: hlc(10, 0, 1),
+                inline_payloads: vec![],
+            },
+            5,
+        );
+        assert_eq!(inner.deltas.len(), 5);
+        assert_eq!(inner.cluster_chunk_state[&key].refcount, 1);
     }
 
     /// Combined proposal: delta append + chunk meta create.

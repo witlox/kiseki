@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2171,7 +2171,7 @@
+     /// same content (GH #263).
+     #[must_use]
+     pub fn released_with(&self, row: &Composition) -> Vec<ChunkId> {
+-        if row.has_inline_data || self.is_versioned(row.namespace_id) {
++        if self.is_versioned(row.namespace_id) {
+             return Vec::new();
+         }
+         chunk_ids(&row.chunks)

@@ -694,7 +694,8 @@ pub struct Composition {
     pub version: u64,
     /// Total size in bytes.
     pub size: u64,
-    /// Whether the composition data is inline in the delta (no chunks).
+    /// Whether the data came with the delta. If `chunks` has an id then, it is
+    /// the key of the bytes in the small-object store, and not a chunk.
     pub has_inline_data: bool,
     /// Optional Content-Type carried through PUT → GET (RFC 6838).
     /// Stored on the composition so it survives across gateway
@@ -2165,10 +2166,12 @@ impl CompositionStore {
         Ok(())
     }
 
-    /// The chunks that lose a reference when `row` is removed.
+    /// The chunks that lose a reference when `row` is removed. The log counted
+    /// none for an inline object, and another object can have a chunk with the
+    /// same content (GH #263).
     #[must_use]
     pub fn released_with(&self, row: &Composition) -> Vec<ChunkId> {
-        if self.is_versioned(row.namespace_id) {
+        if row.has_inline_data || self.is_versioned(row.namespace_id) {
             return Vec::new();
         }
         chunk_ids(&row.chunks)

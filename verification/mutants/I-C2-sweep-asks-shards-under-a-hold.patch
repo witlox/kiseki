@@ -1,8 +1,6 @@
-diff --git a/crates/kiseki-chunk-cluster/src/reclaim.rs b/crates/kiseki-chunk-cluster/src/reclaim.rs
-index b66cbc3a..421b423a 100644
 --- a/crates/kiseki-chunk-cluster/src/reclaim.rs
 +++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
-@@ -85,7 +85,7 @@ impl ReclaimSweep {
+@@ -85,7 +85,7 @@
          // logs, as read below, do not show yet.
          let then = std::time::Instant::now();
          let due = self.dying.due(then);
@@ -10,4 +8,4 @@ index b66cbc3a..421b423a 100644
 +        if due.is_empty() {
              return Ok(0);
          }
-         // A shard that was split has its later rows in another one. If that is
+         // Only now does this node have what the control plane's log says: it

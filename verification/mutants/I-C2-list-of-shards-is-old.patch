@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -90,7 +90,7 @@
+         }
+         // Only now does this node have what the control plane's log says: it
+         // may have been cut off, and hear of a new bucket's shard since.
+-        let mut shards = (self.shards)();
++        let mut shards = shards;
+         // A shard that was split has its later rows in another one. If that is
+         // not here, it cannot be caught up with, and nothing is freed.
+         let mut next = 0;

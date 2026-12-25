@@ -62,7 +62,7 @@ impl ReclaimSweep {
     /// A shard could not be read, or not be caught up with: nothing more is
     /// freed in this pass, and the chunks stay dying.
     pub async fn run_once(&self) -> Result<u64, LogError> {
-        let mut shards = (self.shards)();
+        let shards = (self.shards)();
         let mut tenants = self.tenants.lock().await;
         for shard in &shards {
             for (tenant, chunk_id) in self.log.take_tombstoned_chunks(*shard).await? {
@@ -88,6 +88,9 @@ impl ReclaimSweep {
         if due.is_empty() || !self.local.may_reclaim().await {
             return Ok(0);
         }
+        // Only now does this node have what the control plane's log says: it
+        // may have been cut off, and hear of a new bucket's shard since.
+        let mut shards = (self.shards)();
         // A shard that was split has its later rows in another one. If that is
         // not here, it cannot be caught up with, and nothing is freed.
         let mut next = 0;
@@ -185,15 +188,19 @@ mod tests {
         here: AtomicU64,
         leader: bool,
         child: Child,
+        fence: Arc<ReclaimFence>,
     }
 
-    /// The shard this one gave a part of its keys to.
+    /// Another shard, with the chunk's live row.
     #[derive(Clone, Copy, PartialEq)]
     enum Child {
         None,
-        /// It is here and has the chunk's live row.
+        /// The first one was split into it.
         Here,
         NotHere,
+        /// A new bucket's. This node was cut off from the control plane, and
+        /// hears of it while the pass looks at the rows.
+        New,
     }
 
     const SPLIT_OFF: ShardId = ShardId(uuid::Uuid::from_u128(2));
@@ -210,7 +217,7 @@ mod tests {
         }
 
         async fn read_barrier(&self, shard: ShardId) -> Result<SequenceNumber, LogError> {
-            let led = self.leader && (shard != SPLIT_OFF || self.child == Child::Here);
+            let led = self.leader && (shard != SPLIT_OFF || self.child != Child::NotHere);
             let tip = led.then_some(SequenceNumber(TIP));
             tip.ok_or(LogError::LeaderUnavailable(shard))
         }
@@ -230,7 +237,7 @@ mod tests {
                 range_end: [0xff; 32],
                 born: Vec::new(),
                 children: match self.child {
-                    Child::None => Vec::new(),
+                    Child::None | Child::New => Vec::new(),
                     Child::Here | Child::NotHere => vec![SPLIT_OFF],
                 },
             })
@@ -247,9 +254,12 @@ mod tests {
             _: OrgId,
             _: ChunkId,
         ) -> Result<Option<ClusterChunkStateEntry>, LogError> {
+            if self.child == Child::New {
+                self.fence.set_caught_up(true);
+            }
             let live = match self.child {
                 Child::None => self.here.load(SeqCst) > TIP,
-                Child::Here | Child::NotHere => shard == SPLIT_OFF,
+                _ => shard == SPLIT_OFF,
             };
             Ok(Some(ClusterChunkStateEntry {
                 refcount: u64::from(live),
@@ -321,11 +331,12 @@ mod tests {
     ) -> (Result<u64, LogError>, bool) {
         let fence = Arc::new(ReclaimFence::open_without_holds());
         fence.set_held(holds);
+        fence.set_caught_up(child != Child::New);
         let dying = Arc::new(DyingChunks::new(Duration::ZERO));
         let local: Arc<dyn AsyncChunkOps> = Arc::new(
             SyncBridge::new(ChunkStore::new())
                 .with_dying(Arc::clone(&dying))
-                .with_reclaim_fence(fence),
+                .with_reclaim_fence(Arc::clone(&fence)),
         );
         let envelope = Envelope {
             chunk_id: CHUNK,
@@ -341,9 +352,14 @@ mod tests {
             here: AtomicU64::new(0),
             leader,
             child,
+            fence: Arc::clone(&fence),
         });
-        let shard = ShardId(uuid::Uuid::from_u128(1));
-        let shards: ShardSource = Arc::new(move || vec![shard]);
+        // The control plane's log opens a new shard before the fence.
+        let shards: ShardSource = Arc::new(move || {
+            let new = child == Child::New && fence.reclaim_allowed();
+            let old = ShardId(uuid::Uuid::from_u128(1));
+            [old].into_iter().chain(new.then_some(SPLIT_OFF)).collect()
+        });
         let sweep = ReclaimSweep::new(log, Arc::clone(&local), dying, shards);
         let pass = sweep.run_once().await;
         (pass, local.read_chunk(&CHUNK, None).await.is_ok())
@@ -365,6 +381,14 @@ mod tests {
         let (pass, there) = sweep_split(true, 0, Child::NotHere).await;
         assert!(pass.is_err());
         assert!(there);
+    }
+
+    /// @lemma I-C2. The node heard of the new bucket after the pass began.
+    #[tokio::test]
+    async fn a_new_buckets_shard_is_asked_too() {
+        let (pass, there) = sweep_split(true, 0, Child::New).await;
+        assert_eq!(pass.unwrap(), 0);
+        assert!(there, "the new bucket's object references the chunk");
     }
 
     #[tokio::test]

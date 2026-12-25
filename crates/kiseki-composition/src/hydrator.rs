@@ -1795,7 +1795,8 @@ fn stage_create(
             .push((Judged::Change(comp_id.0), Outcome::Made));
     }
     let chunks = delta.header.chunk_refs.clone();
-    let has_inline_data = chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD;
+    let has_inline_data = delta.header.has_inline_data
+        || (chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD);
     staging.put(Composition {
         id: comp_id,
         tenant_id: tenant_id_for_comp,
@@ -1870,8 +1871,8 @@ fn stage_update(
     comp.chunks = chunks;
     comp.size = size;
     comp.version += 1;
-    comp.has_inline_data =
-        comp.chunks.is_empty() && comp.size > 0 && comp.size <= INLINE_DATA_THRESHOLD;
+    comp.has_inline_data = delta.header.has_inline_data
+        || (comp.chunks.is_empty() && comp.size > 0 && comp.size <= INLINE_DATA_THRESHOLD);
     staging.put(comp);
     DeltaOutcome::Applied
 }

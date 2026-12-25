@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -950,7 +950,7 @@
+         let mut references: std::collections::BTreeMap<[u8; 32], u64> =
+             std::collections::BTreeMap::new();
+         let creates = OperationType::from_code(operation) == OperationType::Create;
+-        if creates && !has_inline_data {
++        if creates {
+             for c in chunk_refs {
+                 *references.entry(c.chunk_id.0).or_insert(0) += 1;
+             }
