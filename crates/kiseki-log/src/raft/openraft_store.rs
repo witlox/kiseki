@@ -180,32 +180,14 @@ impl InlineRateMeter {
     }
 }
 
-/// Map an openraft `client_write` error into either
-/// [`LogError::ForwardToLeader`] (with the leader node id surfaced),
-/// [`LogError::LeaderUnavailable`] (no known leader), or
-/// [`LogError::Unavailable`] (any other Raft-side failure).
-///
-/// Used by the `*_with_forwarding`-suffix methods on
-/// [`OpenRaftLogStore`] to preserve the openraft `ForwardToLeader`
-/// hint for ADR-042 §4 server-side proxy / ADR-008 rev 2 client-side
-/// hint paths. The legacy methods (`append_delta` and siblings)
-/// collapse `ForwardToLeader` onto `LeaderUnavailable` for
-/// backwards compatibility.
-fn map_raft_error_with_forwarding(
-    err: openraft::errors::RaftError<C, openraft::error::ClientWriteError<C>>,
-    shard_id: ShardId,
-) -> LogError {
-    use openraft::error::ClientWriteError;
-    use openraft::errors::RaftError;
-    match err {
-        RaftError::APIError(ClientWriteError::ForwardToLeader(hint)) => match hint.leader_id {
-            Some(leader_u64) => LogError::ForwardToLeader {
-                shard_id,
-                leader_node_id: kiseki_common::ids::NodeId(leader_u64),
-            },
-            None => LogError::LeaderUnavailable(shard_id),
+/// What a node that does not lead `shard_id` answers to a write: who does.
+fn led_by(leader: Option<u64>, shard_id: ShardId) -> LogError {
+    match leader {
+        Some(id) => LogError::ForwardToLeader {
+            shard_id,
+            leader_node_id: kiseki_common::ids::NodeId(id),
         },
-        _ => LogError::Unavailable,
+        None => LogError::LeaderUnavailable(shard_id),
     }
 }
 
@@ -644,6 +626,45 @@ impl OpenRaftLogStore {
         self.raft.metrics().borrow_watched().current_leader
     }
 
+    /// Propose `cmd`, if this node leads the shard. The caller sends a command
+    /// that was refused with [`LogError::ForwardToLeader`] to the leader, so
+    /// that must mean that it is in no log. Openraft says the same of an entry
+    /// that this node logged as leader and that a snapshot of the next leader
+    /// replaced, and that entry can be committed (I-L16, I-C2).
+    ///
+    /// # Errors
+    /// [`LogError::ForwardToLeader`] or [`LogError::LeaderUnavailable`]: not
+    /// proposed. [`LogError::Unavailable`]: it may be in the log or get there.
+    async fn propose_as_leader(&self, cmd: LogCommand) -> Result<LogResponse, LogError> {
+        let Some(term) = self.leading_term() else {
+            return Err(led_by(self.current_leader_id(), self.shard_id));
+        };
+        let refused = match self.raft.client_write(cmd).await {
+            Ok(done) => return Ok(done.data),
+            Err(refused) => refused,
+        };
+        if let Some(hint) = refused.forward_to_leader() {
+            // Who has led all the time has lost no entry. It takes none while
+            // it hands the lead over.
+            if self.still_leads(term).await {
+                return Err(led_by(hint.leader_id, self.shard_id));
+            }
+        }
+        tracing::warn!(shard = %self.shard_id.0, error = %refused, "a proposal has no outcome");
+        Err(LogError::Unavailable)
+    }
+
+    /// Whether this node leads the shard, and has since `term`. The metrics
+    /// can be behind.
+    async fn still_leads(&self, term: u64) -> bool {
+        let id = self.local_node_id;
+        let look = self.raft.with_raft_state(move |state| {
+            let vote = state.vote_ref();
+            vote.is_committed() && (vote.leader_id().term, vote.leader_id().node_id) == (term, id)
+        });
+        look.await.unwrap_or(false)
+    }
+
     /// Shard-local pre-flight every append shares: W4 maintenance mode and
     /// the shard's hashed-key range (`I-L15`).
     ///
@@ -776,13 +797,9 @@ impl OpenRaftLogStore {
             has_inline_data: req.has_inline_data,
         };
 
-        let resp = self
-            .raft
-            .client_write(cmd)
-            .await
-            .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
+        let resp = self.propose_as_leader(cmd).await?;
 
-        resp.response().appended(self.shard_id).map(SequenceNumber)
+        resp.appended(self.shard_id).map(SequenceNumber)
     }
 
     /// Append a delta through Raft consensus (raw parameters).
@@ -986,13 +1003,9 @@ impl OpenRaftLogStore {
             inline_payloads: inline_payloads.into_iter().map(Into::into).collect(),
         };
 
-        let resp = self
-            .raft
-            .client_write(cmd)
-            .await
-            .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
+        let resp = self.propose_as_leader(cmd).await?;
 
-        resp.response().appended(self.shard_id).map(SequenceNumber)
+        resp.appended(self.shard_id).map(SequenceNumber)
     }
 
     /// D28k (`I-N5`): propose moving `slot` of a chunk's placement from
@@ -1015,15 +1028,8 @@ impl OpenRaftLogStore {
             from,
             to,
         };
-        let resp = self
-            .raft
-            .client_write(cmd)
-            .await
-            .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
-        Ok(matches!(
-            resp.response(),
-            LogResponse::DecrementOutcome(true)
-        ))
+        let resp = self.propose_as_leader(cmd).await?;
+        Ok(matches!(resp, LogResponse::DecrementOutcome(true)))
     }
 
     /// D28k: attach the node's relocated-placement index to this shard's
@@ -1048,10 +1054,7 @@ impl OpenRaftLogStore {
             tenant_id_bytes: *tenant_id.0.as_bytes(),
             chunk_id: chunk_id.0,
         };
-        self.raft
-            .client_write(cmd)
-            .await
-            .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
+        self.propose_as_leader(cmd).await?;
         Ok(())
     }
 
@@ -1073,13 +1076,9 @@ impl OpenRaftLogStore {
         // decrement to the leader via `AppendForwarder` (#111, delete
         // half). Flattening it silently dropped the cluster-track
         // decrement whenever the DELETE landed on a non-leader node.
-        let resp = self
-            .raft
-            .client_write(cmd)
-            .await
-            .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
-        match resp.response() {
-            LogResponse::DecrementOutcome(tomb) => Ok(*tomb),
+        let resp = self.propose_as_leader(cmd).await?;
+        match resp {
+            LogResponse::DecrementOutcome(tomb) => Ok(tomb),
             // Older path / unrelated responses: treat as not-tombstoned;
             // the worst that can happen is a missed fan-out, which the
             // under-replication scrub eventually catches.
@@ -1754,18 +1753,13 @@ impl OpenRaftLogStore {
 
 #[cfg(test)]
 mod adr044_tests {
-    //! ADR-042 §4 — `ForwardToLeader` extraction unit tests.
-    //!
-    //! Drives the `map_raft_error_with_forwarding` helper through
-    //! every branch of `openraft::error::ClientWriteError` to
-    //! validate the mapping invariants documented in the
-    //! `append_delta_with_forwarding` rustdoc table.
+    //! ADR-042 §4: when a write is for the leader.
 
-    use super::{map_raft_error_with_forwarding, C};
-    use crate::error::LogError;
-    use kiseki_common::ids::{NodeId, ShardId};
-    use openraft::error::ClientWriteError;
-    use openraft::errors::{Fatal, RaftError};
+    use super::*;
+    use kiseki_common::ids::NodeId;
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+
+    const SOON: Option<std::time::Duration> = Some(std::time::Duration::from_secs(20));
 
     fn dummy_shard() -> ShardId {
         ShardId(uuid::Uuid::from_u128(
@@ -1774,48 +1768,107 @@ mod adr044_tests {
     }
 
     #[test]
-    fn forward_to_leader_with_known_leader_id_maps_to_forward_variant() {
-        let hint = openraft::error::ForwardToLeader::<C>::new(
-            7,
-            kiseki_raft::KisekiNode::new("127.0.0.1:9100"),
-        );
-        let err: RaftError<C, ClientWriteError<C>> =
-            RaftError::APIError(ClientWriteError::ForwardToLeader(hint));
-        let mapped = map_raft_error_with_forwarding(err, dummy_shard());
-        match mapped {
-            LogError::ForwardToLeader {
-                shard_id,
-                leader_node_id,
-            } => {
-                assert_eq!(shard_id, dummy_shard());
-                assert_eq!(leader_node_id, NodeId(7));
-            }
-            other => panic!("expected ForwardToLeader, got {other:?}"),
+    fn who_does_not_lead_names_the_leader() {
+        let known = led_by(Some(7), dummy_shard());
+        let LogError::ForwardToLeader {
+            shard_id,
+            leader_node_id,
+        } = known
+        else {
+            panic!("expected ForwardToLeader, got {known:?}");
+        };
+        assert_eq!((shard_id, leader_node_id), (dummy_shard(), NodeId(7)));
+        let unknown = led_by(None, dummy_shard());
+        assert!(matches!(unknown, LogError::LeaderUnavailable(id) if id == dummy_shard()));
+    }
+
+    fn request(tenant_id: OrgId) -> AppendDeltaRequest {
+        AppendDeltaRequest {
+            shard_id: dummy_shard(),
+            tenant_id,
+            operation: crate::delta::OperationType::Create,
+            timestamp: DeltaTimestamp {
+                hlc: HybridLogicalClock::zero(NodeId(1)),
+                wall: WallTime {
+                    millis_since_epoch: 0,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ntp,
+            },
+            hashed_key: [1; 32],
+            chunk_refs: Vec::new(),
+            payload: vec![1],
+            has_inline_data: false,
         }
     }
 
-    #[test]
-    fn forward_to_leader_with_unknown_leader_id_falls_back_to_leader_unavailable() {
-        let hint = openraft::error::ForwardToLeader::<C>::empty();
-        let err: RaftError<C, ClientWriteError<C>> =
-            RaftError::APIError(ClientWriteError::ForwardToLeader(hint));
-        let mapped = map_raft_error_with_forwarding(err, dummy_shard());
-        match mapped {
-            LogError::LeaderUnavailable(id) => assert_eq!(id, dummy_shard()),
-            other => panic!("expected LeaderUnavailable, got {other:?}"),
-        }
+    /// The only node that is up of a shard, which it leads. The other voter
+    /// never answers, so nothing is committed any more.
+    async fn alone(tenant: OrgId) -> Arc<OpenRaftLogStore> {
+        let peers = BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let store = OpenRaftLogStore::new(1, dummy_shard(), tenant, &peers, None, None);
+        let store = Arc::new(store.await.unwrap());
+        store.initialize_membership(&peers).await.unwrap();
+        let elected = store.raft.wait(SOON);
+        elected.current_leader(1, "elected").await.unwrap();
+        let silent = KisekiNode::new("127.0.0.1:2");
+        store.raft.add_learner(2, silent, false).await.unwrap();
+        let raft = store.raft.clone();
+        tokio::spawn(async move { raft.change_membership([1, 2], false).await });
+        let two = store.raft.wait(SOON);
+        let two = two.metrics(|m| m.membership_config.voter_ids().count() == 2, "two");
+        two.await.unwrap();
+        store
     }
 
-    #[test]
-    fn raft_fatal_error_maps_to_unavailable() {
-        // Any non-ForwardToLeader Raft error collapses to
-        // `LogError::Unavailable` — clients retry, no forwarding hint.
-        let fatal: Fatal<C> = Fatal::Stopped;
-        let err: RaftError<C, ClientWriteError<C>> = RaftError::Fatal(fatal);
-        let mapped = map_raft_error_with_forwarding(err, dummy_shard());
+    /// A leader that hands over takes no write, and has lost none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leader_that_hands_over_names_the_next_one() {
+        let tenant = OrgId(uuid::Uuid::from_u128(1));
+        let store = alone(tenant).await;
+        store.raft.trigger().transfer_leader(2).await.unwrap();
+        let answer = store.append_delta_with_forwarding(request(tenant)).await;
+        let next = NodeId(2);
         assert!(
-            matches!(mapped, LogError::Unavailable),
-            "expected LogError::Unavailable, got {mapped:?}"
+            matches!(answer, Err(LogError::ForwardToLeader { leader_node_id, .. }) if leader_node_id == next),
+            "{answer:?}"
+        );
+    }
+
+    /// A node leads, puts an append into its log and is cut off. The next leader
+    /// commits that append, and the node catches up by a snapshot. Openraft then
+    /// tells the waiting caller who leads, as if the append were not in the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_append_that_may_be_in_the_log_is_not_for_the_leader() {
+        use openraft::storage::RaftSnapshotBuilder;
+        let tenant = OrgId(uuid::Uuid::from_u128(1));
+        let store = alone(tenant).await;
+        let sent = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move { store.append_delta_with_forwarding(request(tenant)).await })
+        };
+        let metrics = store.raft.metrics().borrow_watched().clone();
+        let last = metrics.last_log_index.unwrap();
+        let logged = store.raft.wait(SOON);
+        let logged = logged.metrics(|m| m.last_log_index > Some(last), "in the log");
+        logged.await.unwrap();
+
+        let mut machine = ShardStateMachine::new(Arc::clone(&store.state));
+        let mut snapshot = machine.build_snapshot().await.unwrap();
+        let committed = store.raft.metrics().borrow_watched().clone();
+        let mut at = committed.last_applied.unwrap();
+        at.index = committed.last_log_index.unwrap();
+        snapshot.meta.last_log_id = Some(at);
+        let vote = openraft::vote::Vote::new_committed(committed.current_term + 1, 2);
+        let installed = store.raft.install_full_snapshot(vote, snapshot);
+        installed.await.unwrap();
+        let answer = sent.await.unwrap();
+        assert!(matches!(answer, Err(LogError::Unavailable)), "{answer:?}");
+        // One that comes now is not in the log: it is for the leader.
+        let answer = store.append_delta_with_forwarding(request(tenant)).await;
+        assert!(
+            matches!(answer, Err(LogError::ForwardToLeader { .. })),
+            "{answer:?}"
         );
     }
 }

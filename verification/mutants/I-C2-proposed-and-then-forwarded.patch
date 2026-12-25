@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -646,7 +646,7 @@
+         if let Some(hint) = refused.forward_to_leader() {
+             // Who has led all the time has lost no entry. It takes none while
+             // it hands the lead over.
+-            if self.still_leads(term).await {
++            if self.still_leads(term).await || true {
+                 return Err(led_by(hint.leader_id, self.shard_id));
+             }
+         }

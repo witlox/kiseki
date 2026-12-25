@@ -191,7 +191,7 @@ pub trait LogOps: Send + Sync {
     /// to `append_delta_with_forwarding` (the same simplification
     /// as `append_chunk_and_delta` itself); the Raft-backed store
     /// overrides with an atomic `ChunkAndDelta` proposal that maps
-    /// the openraft hint via `map_raft_error_with_forwarding`.
+    /// the openraft hint if nothing was proposed here.
     async fn append_chunk_and_delta_with_forwarding(
         &self,
         req: AppendChunkAndDeltaRequest,
