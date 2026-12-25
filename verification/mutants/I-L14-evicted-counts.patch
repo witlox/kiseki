@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -112,7 +112,7 @@
+         }
+         // I-L11, which a merge keeps (I-L13 b).
+         let members = self.last_membership.membership().nodes();
+-        let nodes = members.filter(|(id, _)| !self.evicted_nodes.iter().any(|e| e.0 == **id));
++        let nodes = members.filter(|(id, _)| true || **id == 0);
+         let nodes = u32::try_from(nodes.count()).unwrap_or(u32::MAX);
+         let shards = self.namespaces.get(&ns).map_or(0, |m| m.shards.len());
+         let left = u32::try_from(shards.saturating_sub(1)).unwrap_or(u32::MAX);

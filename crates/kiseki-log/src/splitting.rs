@@ -4,6 +4,9 @@
 //! a *cut* gives the upper half away at one sequence of S's log, and an *end*
 //! closes it. Before the cut an *abort* takes it back. The log of the new
 //! shard N opens with the *birth*, which continues S's sequences.
+//!
+//! A merge (ADR-034 §2a) is a split that gives the whole range away, to the
+//! shard above, which takes it with a *join*.
 
 use kiseki_common::ids::{SequenceNumber, ShardId};
 use kiseki_common::shard_range::key_in_shard_range_bytes32;
@@ -23,6 +26,8 @@ pub struct Begun {
     pub midpoint: [u8; 32],
     /// Index of the begin in the shard's Raft log.
     pub index: u64,
+    /// The whole range goes: the shard is merged into `child`.
+    pub whole: bool,
 }
 
 /// The part of the shard that a cut gave to another shard.
@@ -49,13 +54,18 @@ pub struct Child {
     pub min_acks: Option<u32>,
 }
 
-/// A split that a shard comes from.
+/// A split that a shard comes from, or one that gave it more by a join.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Born {
     /// The shard that was split.
     pub of: ShardId,
     /// The cut's sequence in that shard's log.
     pub cut: SequenceNumber,
+    /// The sequence in this shard's log at which it took the part over: the
+    /// cut's for a birth, that of the join for a join.
+    pub at: SequenceNumber,
+    /// That shard gave all it had: it was merged into another one.
+    pub whole: bool,
 }
 
 /// The replicated record of a shard's splits.
@@ -86,8 +96,8 @@ impl Splits {
         self.children.iter().find(|c| c.number == number)
     }
 
-    /// The part that is to be the new shard `shard`, while its split is not
-    /// over. Afterwards it lacks what a birth has to know.
+    /// The part that is to be the new shard `shard`, or to join it, while the
+    /// split is not over. Afterwards it lacks what a birth has to know.
     pub(crate) fn to_be_born(&self, shard: ShardId) -> Option<&Child> {
         let part = self.child(self.begun()?.number)?;
         (part.shard == shard).then_some(part)
@@ -125,6 +135,7 @@ impl Splits {
             child: shard,
             midpoint: [0x80; 32],
             index: 1,
+            whole: false,
         });
         if cut {
             splits.cut(Child {
@@ -141,6 +152,24 @@ impl Splits {
         }
         splits.begun.take_if(|_| !begun);
         splits
+    }
+
+    /// The same, begun for the whole range.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn whole_for_tests(mut self) -> Self {
+        if let Some(begun) = &mut self.begun {
+            begun.whole = true;
+        }
+        self
+    }
+
+    /// Whether the shard's members have to stay as they are: up to a cut,
+    /// which else would not be taken, and in a merge until the other shard has
+    /// everything.
+    pub(crate) fn holds_members(&self) -> bool {
+        self.begun()
+            .is_some_and(|b| b.whole || self.child(b.number).is_none())
     }
 
     pub(crate) fn begin(&mut self, begun: Begun) {
@@ -202,6 +231,23 @@ pub struct CutNote {
 
 impl CutNote {
     /// The note of a cut or a birth.
+    #[must_use]
+    pub fn of(delta: &Delta) -> Option<Self> {
+        postcard::from_bytes(&delta.payload.ciphertext).ok()
+    }
+}
+
+/// What the delta of a join tells the nodes that apply it (its payload).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct JoinNote {
+    /// The shard whose rows this one takes.
+    pub from: ShardId,
+    /// The sequence in that one's log at which it gave them.
+    pub cut: SequenceNumber,
+}
+
+impl JoinNote {
+    /// The note of a join.
     #[must_use]
     pub fn of(delta: &Delta) -> Option<Self> {
         postcard::from_bytes(&delta.payload.ciphertext).ok()

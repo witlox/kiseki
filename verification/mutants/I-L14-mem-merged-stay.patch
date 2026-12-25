@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -1249,7 +1249,7 @@
+         let merged = line.clone().filter(|b| b.whole);
+         let shard_rows: Vec<CompositionId> = owner
+             .iter()
+-            .filter(|(_, s)| **s == shard || merged.clone().any(|b| b.of == **s))
++            .filter(|(_, s)| **s == shard)
+             .map(|(id, _)| *id)
+             .collect();
+         for id in shard_rows {

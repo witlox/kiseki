@@ -1,11 +1,10 @@
-diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -3485,7 +3485,7 @@
+@@ -3831,7 +3831,7 @@
          if let Some(ref shard_store) = raft_shard_store_for_admin {
              // #342 (ADR-035 §3): every node drives the drain steps for the
              // shards it leads, from the control plane's draining set.
--            crate::drain_driver::spawn(Arc::clone(shard_store));
+-            crate::drain_driver::spawn(Arc::clone(shard_store), cluster_control_store.clone());
 +            let _ = Arc::clone(shard_store);
              // D28k (`I-N5`): and moves the chunk slots its rows place on a
              // draining node.

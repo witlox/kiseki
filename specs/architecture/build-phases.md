@@ -319,6 +319,8 @@ process restart; ratio-floor auto-split fires when nodes are added.
 
 ### Phase 13b: Shard merge (ADR-034)
 
+*Built otherwise, 2026-12-25: ADR-034 §2a. The scanner is not built.*
+
 - Merge candidate scanner (periodic, 5-min interval)
 - Copy-then-cutover merge protocol
 - `ShardMerged` event handling in gateway, view stream processor

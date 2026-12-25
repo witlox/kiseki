@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1504,7 +1504,7 @@
+             .is_some_and(|t| t.elapsed() >= ROWS_WAIT_ALARM);
+         match given {
+             Some(None) => {}
+-            None if !late || log.shard_health(from).await.is_ok() => {
++            None if log.shard_health(from).await.is_ok() => {
+                 let (from, cut) = (from.0, note.cut.0);
+                 self.waits(&format!(
+                     "for shard {from} to be at {cut}, to take its rows"

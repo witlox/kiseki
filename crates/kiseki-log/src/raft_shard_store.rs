@@ -2033,6 +2033,22 @@ impl RaftShardStore {
         })?
     }
 
+    /// Tell `shard_id` which keys are its own, on its leader. Its log believes
+    /// that it has them all until then.
+    ///
+    /// # Errors
+    /// [`LogError::ShardBusy`] once a split or a merge has made the range what
+    /// it is; else as for any write.
+    pub async fn tell_range(
+        &self,
+        shard_id: ShardId,
+        range_start: [u8; 32],
+        range_end: [u8; 32],
+    ) -> Result<(), LogError> {
+        let shard = self.get_shard(shard_id)?;
+        shard.set_shard_range(range_start, range_end).await
+    }
+
     /// Begin split `number` of `shard_id` ([`OpenRaftLogStore::begin_split`]),
     /// on its leader (`I-L17`).
     ///
@@ -2047,6 +2063,42 @@ impl RaftShardStore {
     ) -> Result<(), LogError> {
         let shard = self.get_shard(shard_id)?;
         shard.begin_split(number, child, midpoint).await
+    }
+
+    /// Begin split `number` of `shard_id`, which gives all it has to `into`
+    /// ([`OpenRaftLogStore::begin_merge`]), on its leader (`I-L14`).
+    ///
+    /// # Errors
+    /// As there.
+    pub async fn begin_merge(
+        &self,
+        shard_id: ShardId,
+        number: u64,
+        into: ShardId,
+    ) -> Result<(), LogError> {
+        self.get_shard(shard_id)?.begin_merge(number, into).await
+    }
+
+    /// Give `into` what `from` has cut off for it, as this node's replica of
+    /// `from` has it, on the leader of `into`. Once it is done it changes
+    /// nothing.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`] while there is nothing to give here, or while
+    /// the settled floor of `into` is behind: the leader is asked to raise it.
+    pub async fn join(&self, into: ShardId, from: ShardId) -> Result<(), LogError> {
+        let splits = self.get_shard(from)?.splits().await;
+        let part = splits.to_be_born(into).ok_or(LogError::Unavailable)?;
+        let shard = self.get_shard(into)?;
+        let floor = part.settled.floor();
+        if floor > shard.with_settled(crate::settled::Settled::floor).await {
+            let recovery = read_recovery_of(&self.read_recovery, into);
+            if let Some((recovery, floor)) = recovery.zip(floor) {
+                recovery.give_up(floor);
+            }
+            return Err(LogError::Unavailable);
+        }
+        shard.join(part.clone()).await
     }
 
     /// Rule split `number` of `shard_id` out ([`OpenRaftLogStore::abort_split`]).
@@ -2070,6 +2122,14 @@ impl RaftShardStore {
     pub async fn is_born(&self, shard_id: ShardId) -> bool {
         match self.get_shard(shard_id) {
             Ok(shard) => shard.newest_birth().await.is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether this node's replica of `into` has taken all that `from` had.
+    pub async fn has_joined(&self, into: ShardId, from: ShardId) -> bool {
+        match self.get_shard(into) {
+            Ok(shard) => shard.has_joined(from).await,
             Err(_) => false,
         }
     }
@@ -2573,6 +2633,15 @@ async fn leader_read_barrier(
 ) -> Result<SequenceNumber, LogError> {
     if !store.is_leader() {
         return Err(LogError::LeaderUnavailable(shard_id));
+    }
+    if store.is_unborn().await {
+        // Nothing is acknowledged in it yet, and what its parent acknowledged
+        // is that one's to answer for (ADR-033 §3a). There is no round to wait
+        // for before the birth. If that was committed, it is seen here.
+        let tip = read_index_tip(shard_id, store).await?;
+        if store.is_unborn().await {
+            return Ok(tip);
+        }
     }
     let Some(recovery) = recovery else {
         return read_index_tip(shard_id, store).await;
@@ -3889,9 +3958,8 @@ impl LogOps for RaftShardStore {
         // Raft-replicated mutation: every replica converges on the
         // new range so routing stays consistent across follower
         // reads. Errors are logged — the trait is sync and can't
-        // surface them. Production splits/merges use the
-        // `LogOps::split_shard` / `merge_shards` methods which wrap
-        // this with full error handling.
+        // surface them. `LogOps::split_shard` wraps this with full error
+        // handling.
         let Ok(store) = self.get_shard(shard_id) else {
             tracing::warn!(shard_id = %shard_id.0, "update_shard_range: shard not found");
             return;
@@ -4058,27 +4126,6 @@ impl LogOps for RaftShardStore {
             let _ = self.set_shard_state_blocking(&source, ShardState::Healthy);
         }
         result
-    }
-
-    fn merge_shards(
-        &self,
-        target_shard_id: ShardId,
-        source_shard_id: ShardId,
-    ) -> Result<(), LogError> {
-        // Verify both shards exist.
-        let target = self.get_shard(target_shard_id)?;
-        let source = self.get_shard(source_shard_id)?;
-        let target_info = self.shard_health_blocking(&target)?;
-        let source_info = self.shard_health_blocking(&source)?;
-
-        let new_start = target_info.range_start.min(source_info.range_start);
-        let new_end = target_info.range_end.max(source_info.range_end);
-
-        // Extend the target's range to the union; mark source as
-        // `Retiring` (ADR-034 post-cutover state).
-        self.set_shard_range_blocking(&target, new_start, new_end)?;
-        self.set_shard_state_blocking(&source, ShardState::Retiring)?;
-        Ok(())
     }
 
     async fn register_consumer(

@@ -64,10 +64,9 @@ service backed by the same trait implementation.
 | Query | `ReadDeltas(shard, from, to) → [delta]` | View stream proc | log.feature#StreamProcessorReads |
 | Query | `ShardHealth(shard) → ShardInfo` | Admin, Control | log.feature |
 | Event | `DeltaCommitted(shard, seq)` | → View, Audit | log.feature#SuccessfulDeltaAppend |
-| Command | `MergeShard(shard_a, shard_b) → merged_shard` | System/Admin | log.feature#ShardMerge, ADR-034 |
+| Command | `MergeShards(shard_a, shard_b) → upper_shard` | Admin | multi-node-raft.feature, ADR-034 §2a |
 | Event | `ShardSplit(old, new, boundary)` | → Control, View, Client | log.feature#ShardSplitTriggered |
-| Event | `ShardMerged(input_ids, merged_id, range, hlc)` | → Control, View, Client, Gateway | log.feature#ShardMerge, ADR-034 |
-| Event | `MergeAborted(input_ids, reason)` | → Control | ADR-034 (ADV-034-2) |
+| Delta | `ShardLeave(range)`, `ShardJoin(range)` | → every hydrator of the two shards | ADR-034 §2a |
 | Event | `MaintenanceEntered(shard)` | → Gateway, Client | log.feature#MaintenanceMode |
 
 The operations above are the context's API; the replicated command set
@@ -190,7 +189,8 @@ hooks, and key rotation.
 **Replicated commands (cluster control Raft group, ADR-049).**
 `CreateNamespace`, `PrepareSplit` (the midpoint of the source range),
 `RecordSplit` and `AbandonSplit` (exactly what is prepared; ADR-033 §3a),
-`RecordMerge` (adjacent survivor and retiree), `RetireShard`,
+`PrepareMerge` (two adjacent shards), `RecordMerge` and `AbandonMerge`
+(exactly what is prepared; ADR-034 §2a),
 `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`. Apply
 reads no clock: any timestamp is carried in the command.
 

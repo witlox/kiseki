@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -656,7 +656,7 @@
+         if self.born.iter().any(same) {
+             return LogResponse::Ok;
+         }
+-        let below = part.shard == self.shard_id && part.end == self.range_start;
++        let below = part.shard == self.shard_id;
+         if !below || self.splits.begun().is_some() || !self.settled.join(&part.settled) {
+             return LogResponse::SplitForbids;
+         }

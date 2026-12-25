@@ -81,7 +81,7 @@ def I_V2 (E : Exec) : Prop :=
     w ≤ ((E.sys t).shards ((E.sys t).map r.key)).log.length ∧
     v = ((E.sys t).shards ((E.sys t).map r.key)).viewAt w r.key)
 
-/-- **I-L14**: Shard merge preserves total order across the merged `hashed_key` range. A reader of the resulting shard sees a sequence of deltas that is consistent with the per-shard total orders of both inputs at the time of merge. Merge does not block writes (consistent with A-O1 / I-O1). The merge protocol records a `ShardMerged` event identifying the input shard IDs, the resulting shard ID, the merged range, and the merge HLC timestamp. -/
+/-- **I-L14**: Shard merge preserves state and total order across the merged `hashed_key` range. Immediately after a merge, every key reads the same state through the new shard map as it did through the old one. A reader of the resulting shard sees a sequence of deltas that is consistent with the per-shard total orders of both inputs: what one input had comes in at one position, after all that the other had before it. A write to the range of the shard that stays does not wait. A write to the other range waits until the merge is in the map, or is refused with a retriable error; it is never acknowledged and lost (I-O1 is the same rule for split). The audit log records the request and its outcome with both shard ids (I-A7). -/
 def I_L14 (E : Exec) : Prop :=
   ∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
     fresh.length = 1 → (E.sys t).sigma = (E.sys (t + 1)).sigma

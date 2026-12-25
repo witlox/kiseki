@@ -552,12 +552,11 @@ impl OpenRaftLogStore {
             > 1
     }
 
-    /// ADR-033 §3a: from the begin of a split to its cut the members stay, or
-    /// the cut would not be taken. It is cut or aborted within seconds.
+    /// ADR-033 §3a, ADR-034 §2a: a split or a merge that has begun holds the
+    /// members ([`Splits::holds_members`]). That lasts seconds.
     pub(crate) async fn members_may_change(&self) -> Result<(), LogError> {
         let inner = self.state.lock().await;
-        let begun = inner.splits.begun().map(|b| b.number);
-        if begun.is_some_and(|number| inner.splits.child(number).is_none()) {
+        if inner.splits.holds_members() {
             return Err(LogError::ShardBusy {
                 shard_id: self.shard_id,
                 reason: "split in progress",
@@ -1160,8 +1159,11 @@ impl OpenRaftLogStore {
                 // Canonical derivation (must match the apply path).
                 if d.header.has_inline_data && d.payload.ciphertext.is_empty() {
                     if let Some(ref store) = inner.inline_store {
-                        let inline_key =
-                            derive_inline_key(&d.header.hashed_key, d.header.sequence.0);
+                        let inline_key = derive_inline_key(
+                            d.header.shard_id,
+                            &d.header.hashed_key,
+                            d.header.sequence.0,
+                        );
                         if let Ok(Some(data)) = store.get(&inline_key) {
                             let mut reconstructed = d.clone();
                             reconstructed.payload.ciphertext = data;
@@ -1181,9 +1183,8 @@ impl OpenRaftLogStore {
     }
 
     /// Update the shard's `[range_start, range_end)` key range
-    /// through Raft consensus (ADR-033 §4). Used by `split_shard`
-    /// (shrinks source range, sets new shard's range) and
-    /// `merge_shards` (extends target's range to cover the union).
+    /// through Raft consensus (ADR-033 §4). Used to tell a new shard its
+    /// range, and by the split of a node without a control plane.
     ///
     /// # Errors
     /// `LogError::LeaderUnavailable` if the local replica is not
@@ -1335,6 +1336,20 @@ impl OpenRaftLogStore {
         .await
     }
 
+    /// Begin split `number`, which gives the whole range to the shard above
+    /// (ADR-034 §2a). It goes on as in [`Self::begin_split`].
+    ///
+    /// # Errors
+    /// [`LogError::ShardBusy`] if the shard's state does not allow it.
+    pub async fn begin_merge(&self, number: u64, into: ShardId) -> Result<(), LogError> {
+        self.commit(LogCommand::BeginMerge { number, into }).await
+    }
+
+    /// Take over the part that the shard below gave away.
+    pub(crate) async fn join(&self, part: Child) -> Result<(), LogError> {
+        self.commit(LogCommand::Join { part }).await
+    }
+
     /// Take split `number` back, begun or not.
     ///
     /// # Errors
@@ -1381,16 +1396,26 @@ impl OpenRaftLogStore {
         inner.unborn = inner.tip == 0;
     }
 
-    /// The last cut in the line of splits that this shard comes from. What was
-    /// before it is not in this shard's log.
+    /// Where this shard last took something over from another one. What that
+    /// had said before is not in this shard's log.
     pub(crate) async fn newest_birth(&self) -> Option<SequenceNumber> {
         let inner = self.state.lock().await;
-        inner.born.iter().map(|b| b.cut).max()
+        inner.born.iter().map(|b| b.at).max()
+    }
+
+    /// Whether this replica has seen the shard take all that `from` had.
+    pub(crate) async fn has_joined(&self, from: ShardId) -> bool {
+        self.state.lock().await.has_joined(from)
+    }
+
+    /// Whether this replica has not seen the shard's birth.
+    pub(crate) async fn is_unborn(&self) -> bool {
+        self.state.lock().await.unborn
     }
 
     /// Refuse to propose to a shard that has no birth yet.
     async fn born(&self) -> Result<(), LogError> {
-        if self.state.lock().await.unborn {
+        if self.is_unborn().await {
             return Err(LogError::LeaderUnavailable(self.shard_id));
         }
         Ok(())
@@ -1639,6 +1664,7 @@ impl OpenRaftLogStore {
             for d in &inner.deltas {
                 if d.header.sequence < gc_boundary && d.header.has_inline_data {
                     let _ = store.delete(&derive_inline_key(
+                        d.header.shard_id,
                         &d.header.hashed_key,
                         d.header.sequence.0,
                     ));
@@ -1685,6 +1711,7 @@ impl OpenRaftLogStore {
             for d in &inner.deltas {
                 if d.header.has_inline_data && !surviving_seqs.contains(&d.header.sequence.0) {
                     let _ = store.delete(&derive_inline_key(
+                        d.header.shard_id,
                         &d.header.hashed_key,
                         d.header.sequence.0,
                     ));

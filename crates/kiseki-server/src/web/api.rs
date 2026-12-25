@@ -639,11 +639,6 @@ async fn build_shards_from_state(state: &UiState) -> Vec<ShardInfoJson> {
     let mut shards = Vec::new();
     for (namespace_id, ns_snapshot) in snapshot.namespaces {
         for shard in ns_snapshot.shards {
-            if shard.is_retiring {
-                // Skip retired shards: ADR-033 §4 says routing should
-                // ignore them once the merge has absorbed the range.
-                continue;
-            }
             let leader_id = shard.leader_node.0;
             let leader_data_addr = peer_data_addrs.get(&leader_id).cloned();
             shards.push(ShardInfoJson {
@@ -1301,7 +1296,6 @@ mod cluster_info_rev2_tests {
                             range_end: re,
                             leader_node: NodeId(leader_node),
                             members: vec![],
-                            is_retiring: false,
                             split_from: None,
                         }
                     })

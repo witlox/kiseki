@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -197,7 +197,6 @@
+         let Some(record) = taken else {
+             return refuse(format!("shard {:?} is in no map", lower.0));
+         };
+-        self.prepared_merges.remove(&lower.0);
+         let merged = MergedShard {
+             namespace_id: merge.namespace_id,
+             into: upper,

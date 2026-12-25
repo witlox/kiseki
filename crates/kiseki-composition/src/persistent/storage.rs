@@ -383,7 +383,8 @@ pub trait CompositionStorage: Send + Sync {
     ///
     /// `born` are the splits the shard comes from. The rows are newer than
     /// what the logs of those shards say up to the cut, so from now on their
-    /// [`Self::base_from`] is the cut, in the same batch.
+    /// [`Self::base_from`] is the cut, in the same batch. All that a shard has
+    /// that was merged into this one is older too, and goes.
     fn install_shard_base(
         &self,
         base: ShardBase,
@@ -397,10 +398,21 @@ pub trait CompositionStorage: Send + Sync {
     /// A backend read or decode failure.
     fn base_from(&self, shard_id: ShardId) -> Result<SequenceNumber, PersistentStoreError>;
 
+    /// From now on only a base from `from` or later may bring the shard on.
+    ///
+    /// # Errors
+    /// A backend read, write or decode failure.
+    fn need_base(
+        &self,
+        shard_id: ShardId,
+        from: SequenceNumber,
+    ) -> Result<(), PersistentStoreError>;
+
     /// ADR-033 §3a: a split gives the rows of a part of a shard to another one,
-    /// atomically and with the positions of both. Only the hydrator of
-    /// `part.from` calls it, at the cut. Once that is done, it only makes sure
-    /// that it is durable.
+    /// atomically and with the positions of both. The hydrator of `part.from`
+    /// calls it at the cut. In a merge (ADR-034 §2a) that only notes that all
+    /// rows will go, and the hydrator of `part.to` calls it again for them, at
+    /// the join. Once it is done, it only makes sure that it is durable.
     ///
     /// # Errors
     /// A backend read, write or decode failure. Nothing has changed then.
@@ -468,11 +480,41 @@ pub struct GivenPart {
     pub start: [u8; 32],
     /// The first key behind it.
     pub end: [u8; 32],
-    /// The position of the cut, for both shards.
+    /// The position of the cut.
     pub cut: SequenceNumber,
+    /// The position of the new shard that has the rows: the cut too, or that of
+    /// the join. `None`: they are still to come from the old one.
+    pub at: Option<SequenceNumber>,
 }
 
 impl GivenPart {
+    /// All that a shard has, for the one it is merged into. Its range does not
+    /// matter: no row has a key outside it.
+    pub(crate) fn whole(
+        from: ShardId,
+        to: ShardId,
+        cut: SequenceNumber,
+        at: Option<SequenceNumber>,
+    ) -> Self {
+        Self {
+            from,
+            to,
+            start: [0; 32],
+            end: [0xff; 32],
+            cut,
+            at,
+        }
+    }
+
+    /// The positions that change with this, if the old shard is at `here`.
+    pub(crate) fn moves(
+        &self,
+        here: SequenceNumber,
+    ) -> impl Iterator<Item = (ShardId, SequenceNumber)> {
+        let from = (here < self.cut).then_some((self.from, self.cut));
+        from.into_iter().chain(self.at.map(|at| (self.to, at)))
+    }
+
     /// What the cut makes of a row of the old shard, and whether that goes to
     /// the new one. `None`: it stays as it is. A row goes by its name if it has
     /// one, because what is said about it later goes by that too. For the same
@@ -499,6 +541,38 @@ impl GivenPart {
             (row, goes)
         })
     }
+}
+
+/// Note `part` among the parts that its shard has given. `false` if it is
+/// there as it is.
+pub(crate) fn note_given(given: &mut Vec<GivenPart>, part: GivenPart) -> bool {
+    match given.iter_mut().find(|g| g.cut == part.cut) {
+        Some(known) if *known == part => return false,
+        Some(known) => *known = part,
+        None => given.push(part),
+    }
+    true
+}
+
+/// What a shard has given once a base of it is installed that says `base`, on a
+/// node that knew `here`. `true`: the base has rows that another shard took over
+/// here already.
+pub(crate) fn given_with(here: &[GivenPart], base: &mut [GivenPart]) -> bool {
+    let mut stale = false;
+    for part in base.iter_mut().filter(|part| part.at.is_none()) {
+        let mut taken = here.iter().filter(|g| g.cut == part.cut);
+        part.at = taken.find_map(|g| g.at);
+        stale |= part.at.is_some();
+    }
+    stale
+}
+
+/// The shards in the line of `base`'s shard whose parts it has.
+pub(crate) fn line_up_to(
+    base: SequenceNumber,
+    born: &[Born],
+) -> impl Iterator<Item = &Born> + Clone {
+    born.iter().filter(move |b| b.at <= base)
 }
 
 /// The file of an object once it takes a name (I-V2). `own` is the one it
@@ -1059,13 +1133,14 @@ impl CompositionStorage for MemoryStorage {
     }
 
     fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {
-        if self.last_applied_seq(part.from)? >= part.cut {
+        if !note_given(self.given.lock().entry(part.from).or_default(), *part) {
             return Ok(());
         }
         let mut compositions = self.compositions.lock();
         let names = self.names.lock();
         let mut owner = self.owner.lock();
-        for (id, shard) in owner.iter_mut().filter(|(_, s)| **s == part.from) {
+        let goes = |s: &ShardId| part.at.is_some() && *s == part.from;
+        for (id, shard) in owner.iter_mut().filter(|(_, s)| goes(s)) {
             let name = names.of.get(id).map(|key| key.1);
             let row = compositions.get_mut(id);
             let after = row.and_then(|r| part.after(r, name).map(|after| (r, after)));
@@ -1076,12 +1151,13 @@ impl CompositionStorage for MemoryStorage {
                 }
             }
         }
-        self.given.lock().entry(part.from).or_default().push(*part);
-        let shards = [part.from, part.to];
-        let cut = shards.map(|s| (s, part.cut));
-        self.last_applied_seq.lock().extend(cut);
-        self.stuck_state.lock().extend(shards.map(|s| (s, None)));
-        self.halted.lock().extend(shards.map(|s| (s, false)));
+        let mut positions = self.last_applied_seq.lock();
+        let from = positions.get(&part.from).copied();
+        for (shard, to) in part.moves(from.unwrap_or(SequenceNumber(0))) {
+            positions.insert(shard, to);
+            self.stuck_state.lock().insert(shard, None);
+            self.halted.lock().insert(shard, false);
+        }
         Ok(())
     }
 
@@ -1137,9 +1213,20 @@ impl CompositionStorage for MemoryStorage {
         Ok(from.unwrap_or(SequenceNumber(0)))
     }
 
+    fn need_base(
+        &self,
+        shard_id: ShardId,
+        from: SequenceNumber,
+    ) -> Result<(), PersistentStoreError> {
+        let mut base_from = self.base_from.lock();
+        let known = base_from.entry(shard_id).or_insert(from);
+        *known = from.max(*known);
+        Ok(())
+    }
+
     fn install_shard_base(
         &self,
-        base: ShardBase,
+        mut base: ShardBase,
         born: &[Born],
     ) -> Result<(), PersistentStoreError> {
         let mut compositions = self.compositions.lock();
@@ -1153,9 +1240,16 @@ impl CompositionStorage for MemoryStorage {
         }
         checks.extend(base.name_checks);
         let shard = base.shard_id;
+        let mut given = self.given.lock();
+        let here = given.get(&shard).cloned().unwrap_or_default();
+        if given_with(&here, &mut base.given) {
+            base.compositions.clear();
+        }
+        let line = line_up_to(base.last_applied, born);
+        let merged = line.clone().filter(|b| b.whole);
         let shard_rows: Vec<CompositionId> = owner
             .iter()
-            .filter(|(_, s)| **s == shard)
+            .filter(|(_, s)| **s == shard || merged.clone().any(|b| b.of == **s))
             .map(|(id, _)| *id)
             .collect();
         for id in shard_rows {
@@ -1186,9 +1280,13 @@ impl CompositionStorage for MemoryStorage {
             .insert(shard, base.last_applied);
         self.stuck_state.lock().insert(shard, None);
         self.halted.lock().insert(shard, false);
-        self.given.lock().insert(shard, base.given);
+        given.insert(shard, base.given);
+        for b in merged {
+            let part = GivenPart::whole(b.of, shard, b.cut, Some(b.at));
+            note_given(given.entry(b.of).or_default(), part);
+        }
         let mut base_from = self.base_from.lock();
-        for split in born {
+        for split in line {
             let from = base_from.entry(split.of).or_insert(split.cut);
             *from = split.cut.max(*from);
         }

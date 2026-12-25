@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -90,7 +90,7 @@
+             }
+         }
+         let ns = maps.swap_remove(0);
+-        if maps != [ns.clone()] {
++        if false {
+             return Err(format!(
+                 "shards {:?} and {:?} are of two namespaces",
+                 lower.0, upper.0

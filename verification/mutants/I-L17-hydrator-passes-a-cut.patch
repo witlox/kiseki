@@ -1,9 +1,7 @@
-diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 392e1286..378da8b2 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1171,9 +1171,7 @@ impl CompositionHydrator {
-                         }
+@@ -1187,9 +1187,7 @@
+                         },
                          OperationType::ShardCut => match CutNote::of(delta) {
                              Some(note) => return self.give_rows(log, &note, delta.header.sequence),
 -                            None => DeltaOutcome::TransientSkip {

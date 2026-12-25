@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -677,7 +677,7 @@
+     /// Whether the shard has taken all that `from` had. A part that `from`
+     /// gave when it was split is not that.
+     pub(crate) fn has_joined(&self, from: ShardId) -> bool {
+-        self.born.iter().any(|b| b.whole && b.of == from)
++        self.born.iter().any(|b| b.of == from)
+     }
+ 
+     /// Append an entry that the log itself makes.

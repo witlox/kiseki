@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1848,7 +1848,7 @@
+@@ -1837,7 +1837,7 @@
              // 2026-12-21): every other command is proposed locally by the
              // node that decides it, so over this RPC it could only be a
-             // bypass, e.g. `RecordMerge` around `MergeShards`' refusal.
--            if !forwardable(&cmd, MERGE_COPY_AND_RETIRE_WIRED) {
-+            if false && !forwardable(&cmd, MERGE_COPY_AND_RETIRE_WIRED) { // MUTANT: unchecked
+             // bypass.
+-            if !forwardable(&cmd) {
++            if false && !forwardable(&cmd) { // MUTANT: unchecked
                  return Err(Status::permission_denied(format!(
                      "SubmitControlCommand: {cmd} is not forwarded; it is proposed only \
                       by the node that decides it"

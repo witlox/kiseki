@@ -913,8 +913,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # These scenarios mirror the @library split/merge in storage-admin.feature
   # and log.feature, but drive admin gRPC against a real spawned 3-node
   # cluster — exercising the multiplexed Raft transport (ADR-041) and the
-  # cluster-wide consensus path through `RaftShardStore::split_shard` /
-  # `merge_shards`. Closes the @library→@integration fidelity gap that
+  # cluster-wide consensus path of a split. Closes the @library→@integration fidelity gap that
   # the gate-2 audit flagged for shard lifecycle.
   #
   # These scenarios split the one shard of a namespace. The bootstrap shard
@@ -943,19 +942,6 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
-
-  # GH #338 (owner, 2026-12-15): MergeShards reported success while
-  # copying no deltas. Until its copy and retire phases are wired it
-  # refuses, and the split it would have undone stays in place.
-  @integration @multi-node @shard-mgmt
-  Scenario: MergeShards is refused until its copy and retire phases are wired (GH #338)
-    Given a 3-node kiseki cluster of its own for split routing
-    And a fresh single-shard lifecycle namespace created via admin HTTP
-    When the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC
-    And the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC
-    Then MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases
-    And ListShards via node-1 admin gRPC reports both halves of the split
-    And the lifecycle shard remains queryable on every node
 
   # I-N4 (ADR-035 §3): a 3-node cluster cannot drain a node without first
   # adding one, since the other two cannot hold RF=3 voters.
@@ -1071,6 +1057,18 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And a 3-shard namespace "split-under-load" with leaders distributed across the cluster
     When clients write, replace and delete objects on every node while the admin splits each of the namespace's shards, and a new one
     Then ListShards via node-1 admin gRPC reports both halves of the split
+    And every node has exactly the objects that the clients were told of
+
+  # The restarted node opens the merged shards again, and finds what they gave
+  # away in the one that took it.
+  @integration @multi-node @shard-mgmt @cross-node @lemma:I-L14
+  Scenario: Shards are merged while clients write, replace and delete (I-L14, GH #338)
+    Given a 3-node kiseki cluster of its own for split routing
+    And a 7-shard namespace "merge-under-load" with leaders distributed across the cluster
+    When clients write, replace and delete objects on every node while the admin merges three shards into one, splits it, and merges it back
+    Then every node has exactly the objects that the clients were told of
+    When the current leader is killed
+    Then the killed node is restarted and rejoins the cluster
     And every node has exactly the objects that the clients were told of
 
   # GH #99: `topology namespace-create` fans out the per-shard Raft

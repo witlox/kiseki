@@ -89,6 +89,62 @@ Phase 4: Cleanup
   12. Delete input shard data from redb
 ```
 
+#### 2a. How a merge keeps the state (I-L14; architect default, built 2026-12-25)
+
+This replaces the steps above, "Write availability" and "Convergence timeout" below, §3, and the states of §5. ADR-033 §3a replaced copy-then-cutover for a split by a cut, for a reason that holds
+here too: every node has the rows already. No delta is copied.
+
+**Words.** `A` has `[a, m)` and `B` has `[m, e)`, by the map. **B takes A's part and stays; A leaves the map.** Not a new shard, as in step 3 above: that would leave three Raft groups where
+two were, make both ranges wait, and need two logs to agree. And not A: a shard that gave a part away refuses that part for ever (ADR-033 §3a, "What a voter refuses"), and a merge often
+undoes a split. A cut gives away the upper end, so all that B ever gave away lies at or above `e`, and never in `[a, m)`.
+
+**The one deciding log is A's,** as in a split.
+
+1. **Prepare** (control plane). `PrepareMerge` checks: one map, adjacent, neither reserved for a split or another merge, the floor of I-L11 kept (1.5 shards for each node that is not evicted, so three
+   nodes keep five). It reserves A and B under one number. While they are reserved nothing may refuse the map change (ADR-033 §3a, step 1).
+2. **Begin** (A's log): the whole range leaves. A's leader begins only when, as its node sees it, B is led, every voter of B has a replica of A, B has as many voters as an acknowledged write of A has
+   copies, the logs of A and B have the ranges of the map, and nothing that either has begun or taken is without its End. If that takes more than 30 s, the merge is given up. A's voters note `barred` for every key, and A's leader gathers (ADR-033 §3a, step 3). Before the cut A's leader may abort,
+   and does so after 2 s. A's members do not change from here to the end, and the drain leaves the voters of B alone while the merge is reserved.
+3. **Cut** (A's log) at `P_A`. A's range is empty, and written as `[a, a)`. The child record names B, the part `[a, m)`, `P_A`, what is settled, `min_acks`, and the line of splits and joins that A comes from.
+4. **Join** (B's log) at `Q`, by B's leader, from the child record in its own replica of A. B's range becomes `[a, e)`.
+   - *Settled.* The entry is applied only if B's floor is at or above A's floor at the cut; B's leader runs a round first if it is not. Then the sets above the floors are united. With a lower floor
+     B would take an intent again that A has. B's floor is not just raised: an acknowledged intent of its own can lie below.
+   - `min_acks` becomes the larger one. Begin has checked that B has as many voters.
+   - Maintenance does not refuse it, because the merge is decided. A second Join of the same number changes nothing.
+   - Only a Join widens the range of a shard that has given a part away.
+5. **Map** (control plane): `RecordMerge` makes B's entry `[a, e)` and moves A to the list of parents in one command. Only for the reserved merge, and a command that a node forwards only if the control-plane leader's own replica of B has the Join.
+6. **End** (A's log), after the map change has been seen. A later split or merge of B waits for it. `AbandonMerge` ends the reservation of a merge that A's log has ruled out.
+
+**What each node does at `Q`.** The hydrator of B stops at the Join until this node's A stands at `P_A`, and then takes all rows of A in the batch that sets B's position to `Q`. That batch also notes
+durably that A's rows came. A node whose A is beyond `P_A` without that note has got a base of A without the rows; it pulls a base of B from beyond `Q`. The line of B names, for a join, both
+positions: `P_A` in A and `Q` in B. In a split the two are the same.
+
+*A node that was away* can start B from a base from beyond `Q`. The base brings all of A's rows with it, and replaces what this node had of A. If A itself came from a split of S, this node may still have
+those rows as S's. So B takes no base until every shard in its line that was only split is at its cut here. Otherwise the base would skip those rows, and S would drop them later.
+
+**A payload's key names its shard.** It is made of the row's key and the sequence. B's sequences can be below `P_A`, so B could otherwise overwrite or prune the payload of an entry of A.
+
+**What is left of A.** It leaves the map and stays open, because its log holds the reference counts of the rows that it gave (`refs_in`), and it can be the namespace's own shard, which holds the entries about
+it. It takes no key. The control plane keeps it in the list of parents, which is in the snapshot. A free id, the owner of a shard, the opening of shards at boot and after a snapshot, and the reclaim sweep
+go by that list too; a split or merge that names a listed shard is refused. *So a merge does not save a Raft group yet.* That needs the counts and the namespace's entries to move, and then the closing of A: a step of its own.
+
+**Pause (I-O1, A-O1).** B's range does not wait. A's waits from step 2 to step 5. If B loses its majority after the cut, A's range waits until B is back. The 50 ms above were for a copy that nobody
+measured, and are not promised.
+
+**Reads.** As ADR-033 §3a: a barrier that has waited for A asks whether it has children, and waits for B too. *An object read* is answered from a confirmation of a shard that is a few seconds old (ADR-040, I-CS2). A confirmation is about the range that the map gave the
+shard when it was asked. When the map gives B more, B is asked again: else a node whose A is behind would answer for A's keys from what it knew of B before the join.
+
+**The operator's merge** has to keep the floor of I-L11. The thresholds of I-L13 are for the scanner (§4), which is not built.
+
+**Asking for one.** `MergeShards` takes the two ids in either order, and answers with the id of the upper shard. Any node can be asked. Without a control plane it is refused. `ListShards` goes on listing A,
+with an empty range.
+
+**A shard's log is told its range.** A namespace is made with several shards, and each log starts with the whole key space as its range. A Join needs the ranges to touch. So the leader of a shard writes the range
+of the map into the log, once, before anything is begun. The log refuses it as soon as a split or a merge has made the range what it is.
+
+`RetireShard` is gone, and with it `LogOps::merge_shards`, the copy phase and the events `ShardMerged` and `MergeAborted`: the audit log records the request and the outcome (I-A7). `RecordMerge` without the
+reservation is refused.
+
 #### Write availability during merge
 
 - During Phase 2 (copy): writes continue to input shards normally

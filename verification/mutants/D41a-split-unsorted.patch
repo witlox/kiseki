@@ -1,9 +1,7 @@
-diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
-index 51132d38..7f092bff 100644
 --- a/crates/kiseki-server/src/cluster_control/splits.rs
 +++ b/crates/kiseki-server/src/cluster_control/splits.rs
-@@ -292,7 +292,6 @@ impl StateMachineInner {
-             is_retiring: false,
+@@ -291,7 +291,6 @@
+             members: split.members,
              split_from: Some(split.source),
          });
 -        map.shards.sort_by_key(|s| s.range_start);

@@ -3831,7 +3831,7 @@ pub async fn run_main(
         if let Some(ref shard_store) = raft_shard_store_for_admin {
             // #342 (ADR-035 §3): every node drives the drain steps for the
             // shards it leads, from the control plane's draining set.
-            crate::drain_driver::spawn(Arc::clone(shard_store));
+            crate::drain_driver::spawn(Arc::clone(shard_store), cluster_control_store.clone());
             // D28k (`I-N5`): and moves the chunk slots its rows place on a
             // draining node.
             if let Some(ev) = chunk_evacuation {
@@ -4233,7 +4233,6 @@ pub async fn run_main(
             .with_cluster_control(
                 Arc::clone(ctrl),
                 Arc::clone(raft),
-                bootstrap_tenant.0.to_string(),
                 admin_peers.clone(),
                 Arc::clone(&cluster_control_metrics_for_admin),
             );

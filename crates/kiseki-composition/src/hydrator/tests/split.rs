@@ -71,6 +71,8 @@ fn log_of(shard: ShardId, born: &[(ShardId, u64)], deltas: Vec<Delta>) -> GapInj
     let born = born.iter().map(|&(of, cut)| Born {
         of,
         cut: SequenceNumber(cut),
+        at: SequenceNumber(cut),
+        whole: false,
     });
     log.born = born.collect();
     log
@@ -544,8 +546,346 @@ async fn a_base_says_what_the_shard_gave_away() {
                 start: MID,
                 end: END,
                 cut: SequenceNumber(3),
+                at: Some(SequenceNumber(3)),
             };
             assert_eq!(given, [part]);
+        }
+    }
+}
+
+// ADR-034 §2a, I-L14: `S` has the lower half and is merged into `N`.
+
+fn leave(seq: u64) -> Delta {
+    let note = CutNote {
+        child: N,
+        start: [0; 32],
+        end: MID,
+    };
+    let payload = postcard::to_stdvec(&note).unwrap();
+    delta(seq, OperationType::ShardLeave, [0; 32], payload)
+}
+
+fn join(seq: u64, cut: u64) -> Delta {
+    let cut = SequenceNumber(cut);
+    let payload = postcard::to_stdvec(&JoinNote { from: S, cut }).unwrap();
+    delta(seq, OperationType::ShardJoin, [0; 32], payload)
+}
+
+/// The log of `N`, which `S` joined.
+fn joined(deltas: Vec<Delta>, cut: u64, at: u64) -> GapInjectingLog {
+    let mut log = log_of(N, &[(S, cut)], deltas);
+    log.born[0].at = SequenceNumber(at);
+    log.born[0].whole = true;
+    log
+}
+
+fn given(store: &CompositionStore) -> Vec<(ShardId, Option<u64>)> {
+    let given = store.with_storage_locked(|s| s.given(S).unwrap());
+    let one = |part: &GivenPart| (part.to, part.at.map(|at| at.0));
+    given.iter().map(one).collect()
+}
+
+/// Whichever of the two is further in its log, and whichever hydrator is first.
+#[tokio::test]
+async fn a_join_takes_the_rows_whatever_the_positions_are() {
+    for upper_first in [false, true] {
+        for (more_below, more_above) in [(0, 6), (6, 0)] {
+            let (_dir, stores) = stores();
+            let (low, high) = (name(0, false), name(0, true));
+            let filler = |seq| delta(seq, OperationType::Finalize, LOW, vec![1]);
+            let mut of_s = vec![create(1, 1, LOW), create_named(2, 2, &low)];
+            of_s.extend((3..3 + more_below).map(filler));
+            of_s.push(leave(3 + more_below));
+            let mut of_n = vec![create_named(1, 3, &high)];
+            of_n.extend((2..2 + more_above).map(filler));
+            let join_at = 2 + more_above;
+            of_n.push(join(join_at, 3 + more_below));
+            of_n.push(delta(join_at + 1, OperationType::Delete, LOW, delete_of(1)));
+            of_n.push(create(join_at + 2, 4, LOW));
+            let n_log = joined(of_n, 3 + more_below, join_at);
+            let log = node(vec![log_of(S, &[], of_s), n_log]);
+            for store in stores {
+                let (mut s, mut n) = (hydrator(&store, S), hydrator(&store, N));
+                if upper_first {
+                    while n.poll(&log).await > 0 {}
+                    assert_eq!(at(&store, N), join_at - 1, "it waits for the rows");
+                    assert!(!n.halted());
+                }
+                while s.poll(&log).await > 0 {}
+                // A reader has to ask N from now on, and finds the rows in S.
+                assert_eq!(given(&store), [(N, None)]);
+                assert_eq!(rows(&store, S), [1, 2]);
+                while n.poll(&log).await > 0 {}
+                assert_eq!(at(&store, S), 3 + more_below);
+                assert_eq!(at(&store, N), join_at + 2);
+                assert_eq!((rows(&store, S), rows(&store, N)), (vec![], vec![2, 3, 4]));
+                assert_eq!(given(&store), [(N, Some(join_at))]);
+                let row = store.get(id(2)).unwrap();
+                assert_eq!(row.refs_in, Some(S), "its references are counted there");
+                let found = store.lookup_by_name(NS, &low, &key()).unwrap();
+                assert_eq!(found, Some(id(2)));
+            }
+        }
+    }
+}
+
+fn merged_logs() -> (Vec<Delta>, Vec<Delta>) {
+    let of_s = vec![create(1, 1, LOW), create(2, 2, LOW), leave(3)];
+    let gone = delta(3, OperationType::Delete, LOW, delete_of(1));
+    let of_n = vec![create(1, 3, HIGH), join(2, 3), gone, create(4, 4, LOW)];
+    (of_s, of_n)
+}
+
+/// A node on which both have gone on to the end.
+async fn merged_donor() -> Arc<CompositionStore> {
+    let (of_s, of_n) = merged_logs();
+    let log = node(vec![log_of(S, &[], of_s), joined(of_n, 3, 2)]);
+    let store = fresh_store_with_default_ns();
+    let (mut s, mut n) = (hydrator(&store, S), hydrator(&store, N));
+    while s.poll(&log).await + n.poll(&log).await > 0 {}
+    assert_eq!((rows(&store, S), rows(&store, N)), (vec![], vec![2, 3, 4]));
+    store
+}
+
+/// The base of the lower shard no longer has the rows. By its position alone
+/// that cannot be told, and the upper one would go on without them.
+#[tokio::test]
+async fn rows_that_went_elsewhere_come_with_a_base_of_the_upper_shard() {
+    let donor = merged_donor().await;
+    let base = in_process_fetch(Arc::clone(&donor));
+    let base = base(S, SequenceNumber(3)).await.unwrap();
+    let (_, of_n) = merged_logs();
+    let log = node(vec![log_of(S, &[], vec![leave(3)]), joined(of_n, 3, 2)]);
+    let (_dir, stores) = stores();
+    for store in stores {
+        store.with_storage_locked(|s| s.install_shard_base(base.clone(), &[]).unwrap());
+        let fetch = in_process_fetch(Arc::clone(&donor));
+        let mut n = hydrator(&store, N).with_base_fetch(fetch);
+        while n.last_applied().0 < 4 {
+            assert!(rows(&store, N).is_empty() || rows(&store, N) == [3]);
+            n.poll(&log).await;
+        }
+        assert_eq!(rows(&store, N), [2, 3, 4]);
+    }
+}
+
+/// The upper shard comes by a base, and the lower one's rows are still here:
+/// they are older than what the base says.
+#[tokio::test]
+async fn a_base_of_the_upper_shard_replaces_the_rows_of_the_lower() {
+    let donor = merged_donor().await;
+    let (of_s, of_n) = merged_logs();
+    // N's log does not go back to the join.
+    let pruned = joined(of_n[3..].to_vec(), 3, 2);
+    let both = node(vec![log_of(S, &[], of_s), pruned]);
+    for polls_of_s in [1, 2] {
+        let (_dir, stores) = stores();
+        for store in stores {
+            let fetch = || in_process_fetch(Arc::clone(&donor));
+            let mut s = hydrator(&store, S)
+                .with_batch_window(2)
+                .with_base_fetch(fetch());
+            for _ in 0..polls_of_s {
+                s.poll(&both).await;
+            }
+            assert_eq!(rows(&store, S), [1, 2]);
+            let mut n = hydrator(&store, N).with_base_fetch(fetch());
+            let since = std::time::Instant::now();
+            while n.last_applied().0 < 4 {
+                assert!(since.elapsed().as_secs() < 20, "it waits for the lower one");
+                n.poll(&both).await;
+            }
+            assert_eq!((rows(&store, S), rows(&store, N)), (vec![], vec![2, 3, 4]));
+            assert!(store.get(id(1)).is_err(), "deleted after the join");
+            // The lower shard goes on behind its cut, without them.
+            while s.last_applied().0 < 3 {
+                s.poll(&both).await;
+            }
+            assert_eq!((rows(&store, S), rows(&store, N)), (vec![], vec![2, 3, 4]));
+        }
+    }
+}
+
+/// A base of the lower shard from a node that is behind has the rows still.
+#[tokio::test]
+async fn a_base_from_before_the_join_brings_no_row_back() {
+    let donor = merged_donor().await;
+    let behind = fresh_store_with_default_ns();
+    let (of_s, _) = merged_logs();
+    let only_s = node(vec![log_of(S, &[], of_s)]);
+    let mut s = hydrator(&behind, S);
+    while s.poll(&only_s).await > 0 {}
+    assert_eq!(rows(&behind, S), [1, 2]);
+    let base = |from: &Arc<CompositionStore>, shard| {
+        let fetch = in_process_fetch(Arc::clone(from));
+        async move { fetch(shard, SequenceNumber(1)).await.unwrap() }
+    };
+    let (upper, lower) = (base(&donor, N).await, base(&behind, S).await);
+    let line = joined(vec![], 3, 2).born;
+    let (_dir, stores) = stores();
+    for store in stores {
+        store.with_storage_locked(|s| {
+            s.install_shard_base(upper.clone(), &line).unwrap();
+            assert_eq!(s.base_from(S).unwrap(), SequenceNumber(3));
+            s.install_shard_base(lower.clone(), &[]).unwrap();
+        });
+        assert_eq!((rows(&store, S), rows(&store, N)), (vec![], vec![2, 3, 4]));
+        assert_eq!(given(&store), [(N, Some(2))]);
+    }
+}
+
+/// A base of the upper shard from before the join says nothing about the rows.
+#[tokio::test]
+async fn a_base_of_the_upper_shard_from_before_the_join_leaves_the_lower_alone() {
+    let (of_s, of_n) = merged_logs();
+    let behind = fresh_store_with_default_ns();
+    let start = node(vec![log_of(N, &[], of_n[..1].to_vec())]);
+    assert_eq!(hydrator(&behind, N).poll(&start).await, 1);
+    let fetch = in_process_fetch(Arc::clone(&behind));
+    let base = fetch(N, SequenceNumber(1)).await.unwrap();
+    let log = node(vec![log_of(S, &[], of_s), joined(of_n, 3, 2)]);
+    let (_dir, stores) = stores();
+    for store in stores {
+        let mut s = hydrator(&store, S);
+        while s.poll(&log).await > 0 {}
+        let line = joined(vec![], 3, 2).born;
+        store.with_storage_locked(|s| s.install_shard_base(base.clone(), &line).unwrap());
+        assert_eq!(rows(&store, S), [1, 2]);
+        let mut n = hydrator(&store, N);
+        while n.poll(&log).await > 0 {}
+        assert_eq!(rows(&store, N), [2, 3, 4]);
+    }
+}
+
+/// This node has no copy of the lower shard, and will not get one.
+#[tokio::test]
+async fn the_upper_shard_takes_a_base_where_the_lower_one_is_not() {
+    let donor = merged_donor().await;
+    let (_, of_n) = merged_logs();
+    let log = node(vec![joined(of_n, 3, 2)]);
+    let store = fresh_store_with_default_ns();
+    let mut n = hydrator(&store, N).with_base_fetch(in_process_fetch(donor));
+    while n.poll(&log).await > 0 {}
+    // At a start the other shard may not be open yet.
+    assert_eq!((n.last_applied().0, n.halted()), (1, false));
+    n.waits_since = n.waits_since.unwrap().checked_sub(ROWS_WAIT_ALARM);
+    while n.last_applied().0 < 4 {
+        n.poll(&log).await;
+    }
+    assert_eq!(rows(&store, N), [2, 3, 4]);
+}
+
+#[tokio::test]
+async fn a_join_whose_sync_failed_is_tried_again() {
+    let flag = |on| Arc::new(std::sync::atomic::AtomicBool::new(on));
+    let fail_sync = flag(false);
+    let store = store_on(Box::new(HaltWriteFails {
+        inner: crate::persistent::MemoryStorage::new(),
+        fail_halt: flag(false),
+        fail_reads: flag(false),
+        fail_sync: Arc::clone(&fail_sync),
+        gate: None,
+    }));
+    let (of_s, of_n) = merged_logs();
+    let log = node(vec![log_of(S, &[], of_s), joined(of_n, 3, 2)]);
+    let (mut s, mut n) = (hydrator(&store, S), hydrator(&store, N));
+    while s.poll(&log).await > 0 {}
+    assert_eq!(n.poll(&log).await, 1);
+    fail_sync.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(n.poll(&log).await, 0);
+    assert_eq!(n.last_applied().0, 1);
+    fail_sync.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(n.poll(&log).await, 1, "again");
+    while n.last_applied().0 < 4 {
+        n.poll(&log).await;
+    }
+    assert_eq!(rows(&store, N), [2, 3, 4]);
+}
+
+/// In whatever order the shards are drained at the start.
+#[tokio::test]
+async fn a_rebuild_at_the_start_goes_through_a_merge() {
+    let (of_s, of_n) = merged_logs();
+    let log = node(vec![log_of(S, &[], of_s), joined(of_n, 3, 2)]);
+    let store = fresh_store_with_default_ns();
+    let log: Arc<dyn LogOps + Send + Sync> = Arc::new(log);
+    let registry = crate::hydrator_registry::HydratorRegistry::new(Arc::clone(&store), log, None)
+        .with_name_keys(source());
+    let rebuilt = registry.rebuild_blocking(&[N, S]);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(20), rebuilt).await;
+    assert_eq!(report.expect("it ends").halted, []);
+    assert_eq!(rows(&store, N), [2, 3, 4]);
+}
+
+/// `N` came from `S`, and all of it went on to `M`. A node that was away has
+/// `N`'s rows still as rows of `S`, which `M`'s base must not leave out.
+#[tokio::test]
+async fn a_base_waits_for_the_cut_of_an_older_shard_in_the_line() {
+    let key = [0x85; 32];
+    let of_s = [create(1, 1, key), create(2, 2, key), cut(3, N, MID)];
+    let all = CutNote {
+        child: M,
+        start: MID,
+        end: HIGH,
+    };
+    let all = postcard::to_stdvec(&all).unwrap();
+    let of_n = vec![
+        birth(4, N, MID),
+        delta(5, OperationType::ShardLeave, MID, all),
+    ];
+    let taken = JoinNote {
+        from: N,
+        cut: SequenceNumber(5),
+    };
+    let taken = postcard::to_stdvec(&taken).unwrap();
+    let of_m = [
+        create(1, 5, HIGH),
+        delta(2, OperationType::ShardJoin, MID, taken),
+        delta(3, OperationType::Delete, key, delete_of(1)),
+        create(4, 6, HIGH),
+    ];
+    let logs = |s_from: usize, m_from: usize| {
+        let mut m = log_of(M, &[(S, 3), (N, 5)], of_m[m_from..].to_vec());
+        for line in &mut m.born {
+            line.at = SequenceNumber(2);
+        }
+        m.born[1].whole = true;
+        let s = log_of(S, &[], of_s[s_from..].to_vec());
+        node(vec![s, log_of(N, &[(S, 3)], of_n.clone()), m])
+    };
+    let shards = [S, N, M];
+    let donor = fresh_store_with_default_ns();
+    let all = logs(0, 0);
+    let mut there = shards.map(|shard| hydrator(&donor, shard));
+    while there[2].last_applied().0 < 4 {
+        for h in &mut there {
+            h.poll(&all).await;
+        }
+    }
+    assert_eq!(rows(&donor, M), [2, 5, 6]);
+
+    // The log of S goes back to where the node was, or only to the cut.
+    for s_from in [0, 2] {
+        let (_dir, stores) = stores();
+        for store in stores {
+            let start = node(vec![log_of(S, &[], of_s[..1].to_vec())]);
+            assert_eq!(hydrator(&store, S).poll(&start).await, 1);
+            let here = logs(s_from, 3);
+            let [mut s, mut n, mut m] = shards.map(|shard| {
+                let fetch = in_process_fetch(Arc::clone(&donor));
+                hydrator(&store, shard).with_base_fetch(fetch)
+            });
+            for _ in 0..3 {
+                m.poll(&here).await;
+            }
+            assert!(!rows(&store, M).contains(&6), "without object 2");
+            while m.last_applied().0 < 4 {
+                for h in [&mut s, &mut n, &mut m] {
+                    h.poll(&here).await;
+                }
+            }
+            assert_eq!(rows(&store, M), [2, 5, 6]);
+            assert!(store.get(id(1)).is_err(), "deleted after the join");
         }
     }
 }

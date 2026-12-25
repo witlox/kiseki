@@ -78,8 +78,9 @@ is a majority of the shard's voters.
   dropped, not re-applied. A client retry, which arrives with a new
   sequence, is recognised by its idempotency key (ADR-047 §5, Rev-2 F-2;
   I-L16).
-- **Retirement.** A shard retired by split or merge must first
-  incorporate or carry its intents. No intent outlives its shard
+- **Retirement.** No shard is retired. A shard that is merged into another
+  one is empty and stays open; its voters stop taking intents before the
+  cut, and what is settled goes to the other shard. No intent outlives its shard
   (theorem (T); I-L16).
 
 POSIX surfaces apply synchronously, so their writes are never in the
@@ -180,7 +181,7 @@ Migrations are rate-limited per shard and capped cluster-wide (I-SF4).
 |---|---|
 | Create | A namespace is created with an initial shard topology; leaders are placed best-effort round-robin (I-L10, I-L12, ADR-033) |
 | Split | Mandatory when a shard exceeds its ceiling (I-L6) or the ratio floor would be violated (I-L11). Each child starts with the parent's state restricted to its range; no write of a key that moves is acknowledged between the cut and the map change (I-L17, ADR-033 §3a) |
-| Merge | Adjacent underused shards merge (I-L13); total order is preserved across the merged range (I-L14, ADR-034) |
+| Merge | An operator merges two adjacent shards: the upper one takes the keys of the lower one, and no acknowledged write is lost (I-L14, ADR-034 §2a). The trigger for underused shards (I-L13) is not built |
 | Maintenance | Shard set read-only; writes rejected with a retriable error; no new split, merge or GC triggers fire (I-O6) |
 | Compaction | Header-only; tenant-encrypted payloads are carried opaquely (I-L7, I-O2, I-O5) |
 | GC | Only after every consumer, including the audit log and unexpired pins, has passed the delta (a member unreachable for `KISEKI_PRUNE_MEMBER_WAIT_S`, 24 h by default, is not waited for), **and** the shard base is quorum-durable and obtainable by a joining replica (I-L4, I-A4, I-V4; clause (I)). Matching small-object entries are deleted (I-SF6) |
@@ -202,15 +203,14 @@ differs; see `specs/escalations/2026-12-16-state-machines-spec-and-code-disagree
 | Healthy | creation; end of a split |
 | Splitting | `split_shard`, with no busy or Maintenance check and no rollback on failure |
 | Maintenance | `SetMaintenance` (an overlay flag on Raft shards) |
-| Retiring | merge only, and merge is refused (GH #338) |
-| Merging, Election, QuorumLost | never |
+| Retiring, Merging, Election, QuorumLost | never; a shard that is merged away is `Splitting` until it is empty |
 
 Replicated command sets:
 
 | Group | Commands |
 |---|---|
 | Shard log | `AppendDelta`, `ChunkAndDelta`, `IncorporateIntent(s)`, `Increment/DecrementChunkRefcount`, `SetMaintenance`, `AdvanceWatermark`, `SetShardState`, `UpdateShardRange`, `SetShardConfig` |
-| Control plane | `CreateNamespace`, `RecordSplit`, `RecordMerge`, `RetireShard`, `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`, `SetNodeDraining` (ADR-035 §2, #342) — no tenant commands |
+| Control plane | `CreateNamespace`, `PrepareSplit`, `RecordSplit`, `AbandonSplit`, `PrepareMerge`, `RecordMerge`, `AbandonMerge`, `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`, `SetNodeDraining` (ADR-035 §2, #342) — no tenant commands |
 | System keys and tenant KEKs | one `KeyCommand` type for both groups: `CreateEpoch`, `RotateToEpoch` (no writer), `MarkMigrationComplete`, `CreateTenant`, `RotateTenantKek`, `ShredTenant` |
 | Audit | `AppendEvent`, `AppendEventAt` — the state machine exists but the server does not run it; the audit log is in memory |
 

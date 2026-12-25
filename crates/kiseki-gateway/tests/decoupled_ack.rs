@@ -1441,6 +1441,47 @@ async fn an_object_read_confirms_the_namespace_shard_as_well_as_the_mapped_ones(
     assert_eq!(found, None);
 }
 
+/// I-CS2, I-L14: what was confirmed of a shard before it took the keys of
+/// another one says nothing about those.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmation_from_before_a_merge_does_not_serve_the_keys_it_brought() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let [lower, upper] = [0x5eed, 0x5eee].map(|n| ShardId(uuid::Uuid::from_u128(n)));
+    let shard = |shard_id, start: u8, end: u8| kiseki_control::shard_topology::ShardRange {
+        shard_id,
+        range_start: [start; 32],
+        range_end: [end; 32],
+        leader_node: NodeId(1),
+        members: vec![NodeId(1)],
+    };
+    let map = Arc::new(kiseki_control::shard_topology::NamespaceShardMapStore::new());
+    let shards = vec![shard(lower, 0, 0x80), shard(upper, 0x80, 0xff)];
+    let ns = test_namespace().0.to_string();
+    map.register_namespace_with_shards(&ns, test_tenant(), shards)
+        .expect("register");
+    gw.set_shard_map(Arc::clone(&map), None);
+    for shard in [lower, upper, test_shard()] {
+        log.index_of.lock().unwrap().insert(shard, 0);
+    }
+    let look = || gw.lookup_object_by_name(test_tenant(), test_namespace(), "k");
+    assert_eq!(look().await.expect("confirmed"), None);
+
+    // The upper shard's hydrator is not at the join yet.
+    log.index_of.lock().unwrap().insert(upper, FAR);
+    assert_eq!(look().await.expect("still confirmed"), None);
+    map.record_merge(lower, upper);
+    match look().await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("answered without the rows of the lower shard: {other:?}"),
+    }
+    log.index_of.lock().unwrap().insert(upper, 0);
+    assert_eq!(look().await.expect("confirmed again"), None);
+    let asked = log.index_calls.load(Ordering::SeqCst);
+    look().await.expect("within the bound");
+    assert_eq!(log.index_calls.load(Ordering::SeqCst), asked, "once");
+}
+
 /// I-CS2: a namespace the bootstrap shard's confirmation brings in (its
 /// first-touch `NamespaceCreate`) is read through its own shards' floor,
 /// not reported absent and not answered unconfirmed.
@@ -3597,6 +3638,7 @@ mod across_a_cut {
                     start: MID,
                     end: END,
                     cut: CUT,
+                    at: Some(CUT),
                 };
                 let store = gw.compositions_handle();
                 store.with_storage_locked(|s| s.give_rows(&part)).unwrap();

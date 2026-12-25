@@ -164,9 +164,8 @@ plane carries the decision out. It never makes it, so an abort cannot overtake a
    learns of it by a snapshot. *Limit:* the directory of its log stays on disk. The id of N is used once: the control plane keeps the ids
    that were given up, and takes none of them again, nor one of a Raft group of its own. So a command that comes late or twice is always about the same split.
    `m` is the midpoint of S's range in the *map* (2026-12-25), as this node has it after it has caught up with the control plane. S's log
-   cannot be asked: a shard is made with the whole key space as its range, or, by a split, with the end that its parent's log knew. So the range in
-   the log contains the map's, and can be larger. What S cuts off can then end later than in the map. No key of another shard is
-   in it, because the map routes none to S.
+   is made with the whole key space as its range. S's leader writes the range of the map into it, once, and begins no split before the two are equal
+   (ADR-034 §2a, "A shard's log is told its range").
 2. **Begin** (S's log): `{number, N, m}`, once N has a leader and a majority of its voters have opened it. S is `Splitting`.
    S keeps the highest number it has seen in a begin or an abort, and refuses a begin that is not above it. An abort is valid
    without a begin. Until the cut neither voters nor learners of S change: the leader refuses it, and the cut or the abort

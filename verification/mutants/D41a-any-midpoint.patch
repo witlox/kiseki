@@ -1,8 +1,8 @@
 --- a/crates/kiseki-server/src/cluster_control/splits.rs
 +++ b/crates/kiseki-server/src/cluster_control/splits.rs
-@@ -230,7 +230,7 @@
-         if source.is_retiring {
-             return Err(format!("source shard {id:?} is retiring"));
+@@ -232,7 +232,7 @@
+         if self.is_being_merged(split.source) {
+             return Err(format!("source shard {id:?} is being merged"));
          }
 -        if source.midpoint() != Some(split.midpoint) {
 +        if source.midpoint().is_none() {

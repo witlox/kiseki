@@ -200,16 +200,21 @@ fn nothing_else_ends_a_split_or_moves_the_range() {
         range_start: [0; 32],
         range_end,
     };
+    let part = after_cut().splits.child(5).unwrap().clone();
+    let mut born = shard(N);
+    apply(&mut born, &LogCommand::Birth { part });
+    refused(&mut born, &range(END));
     for mut s in [begun(), after_cut()] {
         refused(&mut s, &state(ShardState::Healthy));
         refused(&mut s, &range([0x40; 32]));
     }
     refused(&mut begun(), &LogCommand::EndSplit { number: 5 });
-    // The shard never has again what it gave away.
+    // The shard never has again what it gave away, nor gives more away like
+    // this.
     let mut s = after_cut();
     apply(&mut s, &LogCommand::EndSplit { number: 5 });
     refused(&mut s, &range(END));
-    assert_eq!(apply(&mut s, &range([0x40; 32])), LogResponse::Ok);
+    refused(&mut s, &range([0x40; 32]));
 }
 
 /// Nobody was told that such an intent is stored: the voters had stopped
@@ -311,4 +316,178 @@ async fn a_snapshot_has_the_splits() {
     let mut n = shard(N);
     n.unborn = true;
     assert!(through_a_snapshot(n).await.unborn);
+}
+
+fn begin_merge(number: u64) -> LogCommand {
+    LogCommand::BeginMerge {
+        number,
+        into: id(N),
+    }
+}
+
+/// The shard above `S`, with one entry, and its floor at `floor`.
+fn above(floor: u64) -> ShardSmInner {
+    let mut n = shard(N);
+    n.range_start = M;
+    apply(&mut n, &LogCommand::SetMinAcks { min_acks: 1 });
+    apply(&mut n, &incorporate(0x90, 15));
+    apply(&mut n, &settle(floor));
+    n
+}
+
+/// `S` as the shard below, with two entries, and all of it cut off.
+fn left() -> ShardSmInner {
+    let mut s = shard(S);
+    s.range_end = M;
+    apply(&mut s, &LogCommand::SetMinAcks { min_acks: 2 });
+    apply(&mut s, &incorporate(0x10, 20));
+    apply(&mut s, &incorporate(0x11, 30));
+    apply(&mut s, &settle(20));
+    assert_eq!(apply(&mut s, &begin_merge(5)), LogResponse::Ok);
+    assert_eq!(apply(&mut s, &cut(5)), LogResponse::Appended(3));
+    s
+}
+
+fn join(from: &ShardSmInner) -> LogCommand {
+    let part = from.splits.child(5).unwrap().clone();
+    LogCommand::Join { part }
+}
+
+/// I-L14: a merge gives the whole range away, and the shard takes no key more.
+#[test]
+fn a_merge_leaves_the_lower_shard_without_a_key() {
+    let mut s = left();
+    let last = s.deltas.last().unwrap();
+    assert_eq!(last.header.operation, OperationType::ShardLeave);
+    let part = s.splits.child(5).unwrap();
+    assert_eq!((part.start, part.end), ([0; 32], M));
+    assert!(part.born[0].whole);
+    for key in [0, 0x10, 0x7f, 0x80, 0xff] {
+        let answer = apply(&mut s, &append(key));
+        assert_eq!(answer, LogResponse::OutOfRange, "{key}");
+    }
+    // The other shard has not everything yet. A split's has at the cut.
+    assert!(s.splits.holds_members());
+    assert!(!after_cut().splits.holds_members());
+    // Nothing is left to give.
+    apply(&mut s, &LogCommand::EndSplit { number: 5 });
+    assert!(!s.splits.holds_members());
+    refused(&mut s, &begin_merge(6));
+}
+
+/// The voters stop for every key, also the first one.
+#[test]
+fn a_merge_stops_the_voters_for_the_whole_range() {
+    let mut s = shard(S);
+    (s.range_start, s.range_end) = ([0x10; 32], M);
+    refused(&mut s, &begin(5)); // M is not inside.
+    let into_itself = LogCommand::BeginMerge {
+        number: 5,
+        into: id(S),
+    };
+    refused(&mut s, &into_itself);
+    apply(&mut s, &begin_merge(5));
+    assert_eq!(s.for_voter().to_cut.unwrap().from, [0x10; 32]);
+    apply(&mut s, &LogCommand::AbortSplit { number: 5 });
+    assert_eq!(apply(&mut s, &append(0x10)), LogResponse::Appended(1));
+}
+
+/// I-L14, I-L16: the upper shard has the whole range from the join on, and
+/// takes no intent that the lower one's log has.
+#[test]
+fn a_join_takes_the_range_and_what_is_settled() {
+    let s = left();
+    let mut n = above(25);
+    // The merge is decided: maintenance does not leave the range without a shard.
+    apply(&mut n, &LogCommand::SetMaintenance { enabled: true });
+    assert_eq!(apply(&mut n, &join(&s)), LogResponse::Appended(2));
+    apply(&mut n, &LogCommand::SetMaintenance { enabled: false });
+    assert_eq!((n.range_start, n.range_end), ([0; 32], END));
+    assert_eq!(n.min_acks, Some(2));
+    let note = JoinNote::of(n.deltas.last().unwrap()).unwrap();
+    assert_eq!((note.from, note.cut.0), (id(S), 3));
+    let line = |b: &Born| (b.of, b.cut.0, b.at.0, b.whole);
+    assert_eq!(
+        n.born.iter().map(line).collect::<Vec<_>>(),
+        [(id(S), 3, 2, true)]
+    );
+    // Below the floor, above it, and new.
+    for (ms, tip) in [(20, 2), (30, 2), (31, 3)] {
+        let answer = apply(&mut n, &incorporate(0x10, ms));
+        assert_eq!(answer, LogResponse::Appended(tip), "{ms}");
+    }
+    assert_eq!(apply(&mut n, &join(&s)), LogResponse::Ok, "once");
+    assert_eq!((n.tip, n.born.len()), (3, 1));
+}
+
+/// What the lower shard has below its floor is known by the floor alone.
+#[test]
+fn a_join_waits_for_the_floor_of_the_lower_shard() {
+    let s = left();
+    let mut n = above(19);
+    refused(&mut n, &join(&s));
+    assert_eq!(n.range_start, M);
+    assert_eq!(apply(&mut n, &settle(20)), LogResponse::Ok);
+    assert_eq!(apply(&mut n, &join(&s)), LogResponse::Appended(2));
+    // It is not raised for the join: 19 may have been acknowledged here.
+    assert_eq!(n.settled.floor(), Some(test_intent(20).perspective_seq));
+}
+
+#[test]
+fn only_the_shard_above_joins() {
+    let s = left();
+    let mut gap = above(25);
+    gap.range_start = [0x81; 32];
+    refused(&mut gap, &join(&s));
+    let mut other = above(25);
+    other.shard_id = id(99);
+    refused(&mut other, &join(&s));
+    let mut split = above(25);
+    let begin = LogCommand::BeginSplit {
+        number: 4,
+        child: id(98),
+        midpoint: [0xa0; 32],
+    };
+    apply(&mut split, &begin);
+    refused(&mut split, &join(&s));
+}
+
+/// The new shard of a split takes the old one back. What the split said of
+/// where its rows come from stays.
+#[test]
+fn a_split_is_merged_back() {
+    let mut s = after_cut();
+    let mut n = shard(N);
+    let part = s.splits.child(5).unwrap().clone();
+    assert_eq!(
+        apply(&mut n, &LogCommand::Birth { part }),
+        LogResponse::Appended(4)
+    );
+    apply(&mut s, &LogCommand::EndSplit { number: 5 });
+    apply(&mut n, &incorporate(0x91, 40));
+    apply(&mut s, &incorporate(0x10, 35));
+    assert_eq!(apply(&mut s, &begin_merge(8)), LogResponse::Ok);
+    assert_eq!(apply(&mut s, &cut(8)), LogResponse::Appended(5));
+    let part = s.splits.child(8).unwrap().clone();
+    let join = LogCommand::Join { part };
+    assert!(!n.has_joined(id(S)), "it has only the half");
+    assert_eq!(apply(&mut n, &join), LogResponse::Appended(6));
+    assert!(n.has_joined(id(S)));
+    assert_eq!((n.range_start, n.range_end), ([0; 32], END));
+    let line = |b: &Born| (b.cut.0, b.at.0, b.whole);
+    let line: Vec<_> = n.born.iter().map(line).collect();
+    assert_eq!(line, [(3, 3, false), (5, 6, true)]);
+    for ms in [20, 30, 35, 40] {
+        let again = apply(&mut n, &incorporate(0x10, ms));
+        assert_eq!(again, LogResponse::Appended(6), "{ms}");
+    }
+    // And it can be split again.
+    let begin = LogCommand::BeginSplit {
+        number: 9,
+        child: id(98),
+        midpoint: M,
+    };
+    assert_eq!(apply(&mut n, &begin), LogResponse::Ok);
+    assert_eq!(apply(&mut n, &cut(9)), LogResponse::Appended(7));
+    assert_eq!((n.range_start, n.range_end), ([0; 32], M));
 }

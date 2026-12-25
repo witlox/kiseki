@@ -18361,3 +18361,115 @@ three of 11 runs had answers of 503: 38, 12 and 7. *Priority raised:* it is the 
 fix, `OpenRaftControlStore::elected`).
 
 **Lemma gate after D4: 19 ENFORCED, 22 WIRED, 4 UNBUILT** (I-L17 WIRED → ENFORCED).
+
+### `I-L14`: a merge that keeps the state (#338): built (2026-12-25)
+
+**What is there.** M1 to M4 of the design below. The code of the first design (`LogOps::merge_shards`, the copy phase, `RetireShard`, five `@library` scenarios of a merge that no server ran) is removed.
+
+**A gap that the test on three nodes found.** The first merge was never joined. Each log of a namespace that is made with several shards believed that it had the whole key space, so the lower shard's part
+did not end where the upper one began. A shard's leader now writes the range of the map into the log, once, before anything is begun (ADR-034 §2a). That was on the owed list of the split.
+
+**Architect defaults (the owner may reverse any).**
+- `MergeShards` takes the two ids in either order, and the upper shard's id is the answer. Any node can be asked. Without a control plane it is refused.
+- The floor of I-L11 counts the nodes that are not evicted, also those that drain: three nodes keep five shards.
+- A merge that cannot begin is given up after 30 s.
+- `ListShards` goes on listing a merged shard, with an empty range.
+- The positions of `RecordMerge` and `RetireShard` in the control plane's log format are used again: nothing that shipped ever proposed them.
+
+**Adversary (gate 2, the code): "fix finding 1 first".** Read-only; what it called traced I reproduced with a failing test where the table says so.
+
+| | Finding | What was done |
+|---|---|---|
+| 1 High | S is split into A, and A is merged into B. A node that was away starts B from a base while it has A's rows still as S's. The base skips them, S drops them later, and B claims to be complete: acknowledged objects are gone on that node | reproduced; B waits for S's cut (`awaits_its_rows`); test `a_base_waits_for_the_cut_of_an_older_shard_in_the_line`, mutant `I-L14-older-line-not-awaited` |
+| 2 Medium | An object read could use a confirmation of B from before the join, so a node whose A is behind answers for A's keys past I-CS2's bound | reproduced; a confirmation is about the range that the map gave the shard; test `a_confirmation_from_before_a_merge_does_not_serve_the_keys_it_brought`, mutant `I-L14-confirmed-for-any-range` |
+| 3 Low | A base of A can come between the look at what A gave and the move of its rows | decided and moved under one lock; no test |
+| 4, 5 Low | B's voters can change after the begin, so its leader can lack a copy of A, or it can have fewer voters than `min_acks` | the drain leaves B's voters while the merge is reserved; no test |
+| 6 | No test changed a leader within a merge; a copied write's answer was ignored; "none twice" said too much | test `a_merge_goes_on_under_new_leaders` (the node that leads both stops after the begin, or after the cut); the answer is asserted; the text says what is checked |
+| 7 | The bridge's step is the change of the map, not the time from the cut | its text says so |
+
+It found nothing wrong with the settled sets, `tell_range`, a split that is merged back, the control plane's commands, refused writes, or the sweeps.
+
+**Checks.**
+- *Scenario* `@lemma:I-L14` on three servers: passes. With `I-L14.patch` (a merge loses a quarter of the rows it moves) a client gets 404 for an object it wrote. With `I-L14-join-passed` (the rows stay behind) and `I-L14-recorded-without-a-cut`, requests are refused for good and nothing wrong is answered.
+- *The scenario was changed for this:* a client now reads an object before it deletes it, and a client that fails says why. Before, a loss only showed as "too few writes".
+- *Slow tests* of the six crates that changed: 44 of 44 pass. `make` and `make verify-lean` pass.
+- *Mutants:* 41 for the merge and its record, all killed. The first round left four alive: `begin-unsettled-taker`, `log-whole`, `range-told-born` and `has-joined-any`. Each has a test now. Two others only hung their test; those tests have a time limit now.
+- *Older mutants:* the 29 patches that no longer applied are made again. `D41a-retiring-split` is deleted, because no shard is ever retired. The six for the read floors were run again and are killed.
+- *Lean:* `bridge_I_L14` is replayed. `REPLAY_DECLS` has 170 entries.
+
+**Lemma gate: 20 ENFORCED, 22 WIRED, 3 UNBUILT** (I-L14 UNBUILT → ENFORCED). Unbuilt: I-V4 (#333, not now), I-WA5 (#341, deferred), I-NG7 (#336, waits for the owner).
+
+**Architect default from 2:** a confirmation of a shard is tied to the range it had in the map, not only to its id.
+
+**Owed:** the counts and the namespace's entries do not move, so a merged shard stays open (M5, not needed for the lemma). `can_merge_post_ratio_milli` and `merge_tiebreak_order_code` have no caller in
+production; the second belongs to the first design and can leave its unit.
+
+#### The design
+
+The design is ADR-034 §2a: **the upper shard takes the lower one's part**, by one cut in A's log and one *join* in B's. Nothing is copied.
+
+**Adversary (gate 1): "change first".** My first draft made a new shard N out of both, as ADR-034 said. The review found:
+- a node could take N for complete with the rows of only one parent (H1); B's cut could be refused after A's had decided (H2); B waited for A before anything was decided (M1); each merge would have
+  added a Raft group (M7);
+- my reason for keeping the parents' settled records apart was wrong: an intent below the floor is refused and not acknowledged (M2);
+- **the simpler protocol,** which is the one above now (Q6), with its traps: payload keys without a shard, the floor, the two positions, the range.
+
+*Taken in as well:* a cut shard whose child left the map is "lost" for ever to the split driver, so "in the map" also means "in the list of parents" (M3); that list has to reach every reader (M4); A's members stay until
+the end (M5); the old commands and texts of ADR-034 are marked (M8).
+
+**A defect of the split, found on the way (M6):** ADR-033 says that an unborn shard answers a read barrier. No code does that, so a POSIX read of the namespace in the
+moments between map and birth runs into its time limit and gets 503. It is fixed with M1, with a test.
+
+**Slices.** M1, the log: begin for the whole range, cut, join, payload keys, the unborn shard's barrier. M2, the rows: the gift at the Join, the note, the line. M3, the control plane, the driver, the
+list of parents, the RPC; then `MERGE_COPY_AND_RETIRE_WIRED` goes, with the preconditions recorded for it (F2b is met since #470's follow-up, F4 by the gather, F5 by `KeyOutOfRange`). M4, the bridge and
+`@lemma:I-L14` on three servers, among them a split that is merged back. M5, *not needed for the lemma:* the counts and the namespace's entries move, and A is closed. The scanner of §4 stays unbuilt.
+
+**Analyst (done):** I-L14's text said that a merge "does not block writes" and asked for a `ShardMerged` event with an HLC. It now says that the lower range waits for a moment, as in a split (I-O1), and that the record is the audit log's (I-A7).
+
+### I-NG7: a record for every data operation (#336): design, second pass of D30c (2026-12-25)
+
+**State: designed and reviewed, not built. Two questions wait for the owner (below). I-L14 is built first.**
+
+**Why D30c cannot be built as written.** It writes one record per operation into the audit group's log. The group's state machine keeps every record in
+memory, each snapshot holds all of them, and nothing is ever deleted (I-A1, ADR-009 note D29d-a). One node has served 27 291 GET/s. Batching lowers
+the number of Raft entries and not the memory. ADR-009 has a second tier for this ("archived events move to cold storage"), and it is not built.
+
+**The design (architect default, after the adversary's review, which said "change first").** The records of the data plane go to that tier at once, and the audit
+log keeps a cursor.
+1. **Segment.** Each node collects its records. A segment is an immutable list: node, incarnation, number, the object id and hash of the segment before it, "complete
+   up to", and one section for each tenant. A record has: sequence, time, protocol, operation, outcome (a closed list, never a text), principal, namespace, object id,
+   workflow_ref, bytes. Never an object's name (I-A3, I-L7).
+2. **Where.** An object in a reserved namespace of a reserved tenant: replicated, repaired, drained and encrypted like all data. The namespace is made with the cluster and
+   has several shards. The tenant's id is one constant, and it is refused by the key manager's state machine (shred, break-glass), the native tenant check, the
+   admin route for namespaces and the first touch. Nothing refuses it today. The writer uses an internal entry that skips admission and recording.
+3. **Cursor.** The audit state machine keeps one for each node and incarnation: number, object id, hash, "complete up to", open or closed. A command moves it by exactly one; a
+   repetition changes nothing. So the memory grows with nodes and not with time. It is a new variant at the end of `AuditCommand`.
+4. **Complete up to** is the earliest start of an operation that is in flight or not yet flushed. A gap begins there and not at the last record's time.
+5. **Time.** `δ_A` is `KISEKI_AUDIT_WINDOW_S`, default 300. A flush at the latest every sixth of it. The leader of the audit group measures a node's silence on its own monotonic
+   clock since it applied the node's last command, anew after an election, and declares a gap at two thirds of `δ_A`. The gap's bounds are in the node's time, and it stays open until the
+   node's next command.
+6. **Admission.** An operation takes its place in the buffer before the read floor and before any effect. The place is a guard: dropped without an outcome it
+   becomes a record "outcome unknown". Refusing after the effect would make the client repeat what is done.
+7. **A record that cannot be stored** (audit group or segment shards without a majority, pool full, buffer full): ADR-009 decided this for the export. *A normal tenant's operations go
+   on, and the interval becomes a gap. A tenant in backpressure mode is refused before the effect.* My first draft refused everybody, against ADR-009. Nothing sets the
+   mode today.
+8. **A planned stop is not a crash.** SIGTERM and eviction: refuse new operations, finish those in flight, flush, command "closed", exit. A closed incarnation is never silent.
+9. **Emission at the protocol's boundary,** one record for each request of a client, because one request can be up to eight calls to the gateway, or none (an empty file, an UNSTABLE
+   write, a repetition). Recorded: read, write, delete, create, rename, change of size or attributes, each multipart step, listing, HEAD, lookup by name in S3 and native, and refusals after the
+   authentication. Node-to-node forwards only on the node that executes. *Not recorded (default):* NFS GETATTR, LOOKUP and ACCESS.
+10. **Reading.** A query walks the chain back from the cursor, with the scope check of `audit_policy_kernel` for each section. Counts for each tenant stay in the segment.
+
+**Spec work first (analyst, G48).** `DeferredRecorded` accepts a gap only after a crash. No design that answers before the record is durable (D29b, owner) can meet that: a node whose shard
+has its majority on one side of a partition and the audit group on the other goes on answering. Proposal: a deferred class's window may also be lost while the audit log cannot be reached or cannot store, never for a tenant
+in backpressure mode. Also: the audit log of the theorem is the group's log *and* the segments that its cursors name.
+
+**For the owner:**
+- *Volume.* About 200 bytes for each operation (assumed) and nothing is ever deleted: at the 27 291 op/s once measured that is about 470 GB a day for one node, before replication. Is one record for each operation, kept for ever, what is wanted? Alternative:
+  an age after which the data plane's segments are deleted, which needs an exception in I-A1.
+- *G48:* may a normal tenant's operations go on with a recorded gap when records cannot be stored? Recommended: yes, as in ADR-009.
+
+*Limits:* a read that a client answers from its own cache never reaches a server.
+
+**Slices.** S1: G48, I-NG7's text ("existing events", "auto-fires"), ADR-009 amendment. S2: segment, buffer, writer, reserved tenant and its refusals. S3: cursor, gap, close. S4: emission, one protocol
+after the other. S5: query and export. S6: `@lemma:I-NG7` on three servers: every protocol; a node killed; a partition with the data's majority on the other side; SIGTERM; an eviction; a full pool; a
+crash between segment and command. For each answered operation a record or a gap.

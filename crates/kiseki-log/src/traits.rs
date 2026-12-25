@@ -447,23 +447,6 @@ pub trait LogOps: Send + Sync {
         Err(LogError::ShardNotFound(shard_id))
     }
 
-    /// Merge `source_shard_id` into `target_shard_id`. Returns
-    /// `Ok(())` on success. Mirrors the ADR-034 merge protocol —
-    /// `LogStore` provides the building blocks
-    /// (`update_shard_range` + `set_shard_state`) but no single
-    /// `merge_shards()` method exists today, so this trait method
-    /// stitches them together (ADR-025 W5 — `MergeShards`).
-    /// Default impl errors so stores that don't implement merge
-    /// signal the gap.
-    fn merge_shards(
-        &self,
-        target_shard_id: ShardId,
-        source_shard_id: ShardId,
-    ) -> Result<(), LogError> {
-        let _ = source_shard_id;
-        Err(LogError::ShardNotFound(target_shard_id))
-    }
-
     // --- Consumer watermarks (ADR-036, I-L4) ---
 
     /// Register a consumer at a starting position.

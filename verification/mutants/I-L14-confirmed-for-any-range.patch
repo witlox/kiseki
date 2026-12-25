@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2809,7 +2809,7 @@
+         let confirm = self.read_confirm_of(shard_id);
+         let fresh = || {
+             let seen = confirm.seen.lock().lock_or_die("read_confirm.seen").from;
+-            seen.is_some_and(|from| from <= start)
++            seen.is_some()
+                 && Self::confirmation_fresh(&confirm, bound_ms, answer_by_ms)
+         };
+         if fresh() {

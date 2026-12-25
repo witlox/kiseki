@@ -1,13 +1,12 @@
-diff --git a/crates/kiseki-log/src/delta.rs b/crates/kiseki-log/src/delta.rs
-index a762c0ad..070f8426 100644
 --- a/crates/kiseki-log/src/delta.rs
 +++ b/crates/kiseki-log/src/delta.rs
-@@ -61,7 +61,7 @@ impl OperationType {
+@@ -67,8 +67,7 @@
      pub const fn goes_by_key(self) -> bool {
          !matches!(
              self,
--            Self::NamespaceCreate | Self::ShardCut | Self::ShardBirth
-+            Self::ShardCut | Self::ShardBirth
-         )
-     }
- 
+-            Self::NamespaceCreate
+-                | Self::ShardCut
++            Self::ShardCut
+                 | Self::ShardBirth
+                 | Self::ShardJoin
+                 | Self::ShardLeave

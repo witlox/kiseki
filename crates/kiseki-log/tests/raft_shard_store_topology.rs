@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! `RaftShardStore` topology integration tests — split / merge / mutations.
+//! `RaftShardStore` topology integration tests — split and mutations.
 //!
 //! These tests exercise the `LogOps` trait surface on
 //! `RaftShardStore` — the production multi-node wrapper that the
@@ -7,7 +7,7 @@
 //! `MemShardStore`). The shape mirrors `MemShardStore`'s algorithm
 //! tests but on the real Raft-replicated path:
 //!
-//! - `split_shard` / `merge_shards` per ADR-033 §3 / ADR-034
+//! - `split_shard` per ADR-033 §3
 //! - `create_shard` (trait method) delegates to the inherent one
 //! - `update_shard_range` / `set_shard_state` / `set_shard_config`
 //!   persist via Raft consensus
@@ -99,50 +99,6 @@ fn split_shard_does_not_return_shard_not_found_for_existing_shard() {
          that exists. The trait default is being used because \
          RaftShardStore doesn't override split_shard. \
          Implement the override per ADR-033 §3."
-    );
-}
-
-/// `LogOps::merge_shards` on `RaftShardStore` must NOT return
-/// `ShardNotFound` for two shards that we just created. Was RED
-/// while the trait default fell through; now wired to a real impl
-/// that extends the target's range to the union and marks the
-/// source as `Retiring`.
-#[test]
-fn merge_shards_does_not_return_shard_not_found_for_existing_shards() {
-    let rt = make_runtime();
-    let port_a = find_port();
-    let port_b = find_port();
-    let mut peers = BTreeMap::new();
-    peers.insert(1u64, format!("127.0.0.1:{port_a}"));
-
-    let store = RaftShardStore::new(1, peers, None);
-    let shard_a = make_shard_id(10);
-    let shard_b = make_shard_id(11);
-    store.create_shard(
-        shard_a,
-        test_tenant(),
-        NodeId(1),
-        ShardConfig::default(),
-        Some(&format!("127.0.0.1:{port_a}")),
-    );
-    store.create_shard(
-        shard_b,
-        test_tenant(),
-        NodeId(1),
-        ShardConfig::default(),
-        Some(&format!("127.0.0.1:{port_b}")),
-    );
-    store.initialize_shard(shard_a).expect("initialize a");
-    store.initialize_shard(shard_b).expect("initialize b");
-    rt.block_on(async { tokio::time::sleep(Duration::from_secs(2)).await });
-
-    let result = LogOps::merge_shards(&store, shard_a, shard_b);
-    assert!(
-        !matches!(result, Err(LogError::ShardNotFound(_))),
-        "RaftShardStore::merge_shards returned ShardNotFound for two \
-         shards that exist. The trait default is being used because \
-         RaftShardStore doesn't override merge_shards. \
-         Implement the override per ADR-034."
     );
 }
 

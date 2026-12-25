@@ -1,0 +1,14 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1029,6 +1029,11 @@
+             let Some(row) = self.get(id)? else {
+                 continue;
+             };
++            // MUTANT: a quarter of the rows that a merge moves are lost.
++            if part.end == [0xff; 32] && part.start == [0; 32] && id.0.as_bytes()[0] < 0x40 {
++                wb.remove(&self.comps, id.0.as_bytes().to_vec());
++                continue;
++            }
+             let name = match self.names_rev.get(id.0.as_bytes())? {
+                 Some(key) => Some(decode_name_key(&key)?.1),
+                 None => None,

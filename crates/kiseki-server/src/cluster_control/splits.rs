@@ -74,7 +74,8 @@ impl PreparedSplit {
 /// The shards that a split made or is to make, each with the shard it comes
 /// from and its voters, and none before that shard.
 pub(super) fn children(snap: &ControlSnapshot) -> Vec<(ShardId, ShardId, Vec<NodeId>)> {
-    let made = snap.namespaces.values().flat_map(|ns| &ns.shards);
+    let mapped = snap.namespaces.values().flat_map(|ns| &ns.shards);
+    let made = mapped.chain(snap.merged_shards.values().map(|m| &m.record));
     let made = made.filter_map(|s| Some((s.split_from?, s.shard_id, s.members.clone())));
     let prepared = snap.prepared_splits.values();
     let prepared = prepared.map(|p| (p.source, p.new, p.members.clone()));
@@ -183,18 +184,16 @@ impl StateMachineInner {
         !OWN_GROUPS.contains(&shard)
             && self.shard_record(shard).is_none()
             && !self.is_of_a_split(shard)
+            && !self.is_merged(shard)
+    }
+
+    /// Whether `shard` was merged into another one.
+    pub(super) fn is_merged(&self, shard: ShardId) -> bool {
+        self.merged_shards.contains_key(&shard.0)
     }
 
     fn is_evicted(&self, node: NodeId) -> bool {
         self.evicted_nodes.contains(&node)
-    }
-
-    /// The refusal of a change to `shard` that would break a reservation.
-    pub(super) fn is_being_split(&self, shard: ShardId) -> Option<ControlResponse> {
-        let mut splits = self.prepared_splits.values();
-        let split = splits.find(|p| p.source == shard || p.new == shard)?;
-        let reason = format!("shard {:?} is being split", split.source.0);
-        Some(ControlResponse::SplitRejected { reason })
     }
 
     /// The namespace and the record of the source, if a split may be made of it
@@ -202,7 +201,7 @@ impl StateMachineInner {
     /// the first failing check decides:
     /// 1. the source must be in exactly one map, and `namespace_id` must name
     ///    it: nothing would route to the upper half of another shard;
-    /// 2. the source must not be retiring;
+    /// 2. the source must not be in a merge;
     /// 3. the midpoint must be exactly `compute_midpoint` of the source
     ///    range (ADR-033 §3);
     /// 4. non-empty members must include the new leader.
@@ -212,6 +211,9 @@ impl StateMachineInner {
             ShardOwner::Mapped(ns) => ns,
             ShardOwner::Bootstrap => {
                 return Err(format!("source shard {id:?} is in no namespace's map"))
+            }
+            ShardOwner::Merged(into) => {
+                return Err(format!("source shard {id:?} was merged into {:?}", into.0))
             }
             ShardOwner::Unknown => return Err(format!("unknown source shard {id:?}")),
             ShardOwner::Ambiguous => {
@@ -227,8 +229,8 @@ impl StateMachineInner {
         let Some(source) = self.shard_record(split.source) else {
             return Err(format!("unknown source shard {id:?}"));
         };
-        if source.is_retiring {
-            return Err(format!("source shard {id:?} is retiring"));
+        if self.is_being_merged(split.source) {
+            return Err(format!("source shard {id:?} is being merged"));
         }
         if source.midpoint() != Some(split.midpoint) {
             return Err(format!(
@@ -287,7 +289,6 @@ impl StateMachineInner {
             range_end: source.range_end,
             leader_node: split.leader,
             members: split.members,
-            is_retiring: false,
             split_from: Some(split.source),
         });
         map.shards.sort_by_key(|s| s.range_start);

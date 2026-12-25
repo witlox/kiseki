@@ -11,10 +11,9 @@ and name the recorded path in the I-A7 row of `enforcement-map.md`.
 It also fails when an entry's own definition is gone. An entry that matches
 nothing proves nothing.
 
-Three kinds of entry:
+Two kinds of entry:
   CALLS   a function with no production caller
   LINES   a line that no production code may hold
-  PINS    a line that must stay, because it is what keeps the class absent
 
 Caveat: a regex over source text, like the caller search it borrows from
 `kernel-coverage.py`. A producer written from scratch under a new name is not
@@ -138,18 +137,7 @@ LINES = [
     ),
     command("SetPlacementPolicy", "placement policy change"),
     command("SetWorkloadParams", "workload parameter change"),
-    command("RetireShard", "shard retirement"),
 ]
-
-# (class, file, line that must be there)
-PINS = [
-    (
-        "shard merge",
-        "crates/kiseki-server/src/storage_admin.rs",
-        re.compile(r"^const MERGE_COPY_AND_RETIRE_WIRED: bool = false;"),
-    ),
-]
-
 
 def is_impl_or_type(text: str) -> bool:
     """`impl VaultProvider {` and `pub struct VaultProvider {` open a
@@ -193,11 +181,6 @@ def problems(index: dict, only: str | None = None) -> list[str]:
                 if path == rel and definition.search(text):
                     continue
                 out.append(f"{cls}: {path}:{n} produces it: {text.strip()}")
-    for cls, rel, pat in PINS:
-        if only not in (None, cls):
-            continue
-        if not defined(rel, pat):
-            out.append(f"{cls}: {rel} no longer holds the line that keeps it off")
     return out
 
 
@@ -231,7 +214,7 @@ def self_test() -> int:
                 failed += 1
                 print(f"self-test FAIL: a test-only producer of '{cls}' was reported")
         gone = [(c, r) for c, _f, r in CALLS] + [(c, r) for c, _p, r, _d, _l, _h in LINES]
-        for cls, rel in gone + [(c, r) for c, r, _ in PINS]:
+        for cls, rel in gone:
             left = {p: r for p, r in real.items() if p != REPO / rel}
             expect(f"'{cls}' without {rel}", left, cls, rel)
     finally:
@@ -250,7 +233,7 @@ def main() -> int:
     if found:
         print("I-A7: record the event first, then update this gate and the I-A7 row.")
         return 1
-    print(f"absent-producers: OK, {len(CALLS) + len(LINES) + len(PINS)} I-A7 classes have no producer")
+    print(f"absent-producers: OK, {len(CALLS) + len(LINES)} I-A7 classes have no producer")
     return 0
 
 

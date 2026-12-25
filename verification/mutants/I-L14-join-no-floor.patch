@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/settled.rs
++++ b/crates/kiseki-log/src/settled.rs
+@@ -62,7 +62,7 @@
+     /// higher: what it has below that is known nowhere else.
+     #[must_use]
+     pub(crate) fn join(&mut self, other: &Self) -> bool {
+-        if other.floor > self.floor {
++        if false && other.floor > self.floor {
+             return false;
+         }
+         let above = other.above.iter().filter(|s| Some(**s) > self.floor);

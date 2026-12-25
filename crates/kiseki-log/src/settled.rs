@@ -57,6 +57,19 @@ impl Settled {
         passed
     }
 
+    /// Take over what another shard's log has, with the part of the keys that
+    /// it gives away (ADR-034 §2a). `false`, and no change, if its floor is
+    /// higher: what it has below that is known nowhere else.
+    #[must_use]
+    pub(crate) fn join(&mut self, other: &Self) -> bool {
+        if other.floor > self.floor {
+            return false;
+        }
+        let above = other.above.iter().filter(|s| Some(**s) > self.floor);
+        self.above.extend(above);
+        true
+    }
+
     /// The floor, once there is one.
     #[must_use]
     pub fn floor(&self) -> Option<PerspectiveSeq> {

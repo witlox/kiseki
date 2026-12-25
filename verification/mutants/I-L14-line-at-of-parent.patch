@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -669,7 +669,7 @@
+         let join = OperationType::ShardJoin;
+         let at = SequenceNumber(self.append_own(join, &part.start, &note, log_index));
+         // Its own line came to it before the cut, and all of it comes here now.
+-        let line = part.born.iter().map(|b| Born { at, ..*b });
++        let line = part.born.iter().copied();
+         self.born.extend(line);
+         LogResponse::Appended(at.0)
+     }

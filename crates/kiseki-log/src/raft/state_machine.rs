@@ -23,7 +23,7 @@ use crate::intent::PerspectiveSeq;
 use crate::raft_store::{IncorporateItem, LogCommand, NewChunkMeta};
 use crate::round::Voters;
 use crate::settled::Settled;
-use crate::splitting::{Begun, Born, Child, CutNote, Splits};
+use crate::splitting::{Begun, Born, Child, CutNote, JoinNote, Splits};
 use crate::watermark::ConsumerWatermarks;
 
 /// Whether `next` may follow `prev` in one batch (`I-L16`).
@@ -517,18 +517,40 @@ impl ShardSmInner {
         applied.is_some_and(|id| id.index == index)
     }
 
-    /// Whether the shard's range may become this one: not while it is split,
-    /// and never larger once it has given a part away.
-    fn range_may_become(&self, start: &[u8; 32], end: &[u8; 32]) -> bool {
-        let within = *start >= self.range_start && *end <= self.range_end;
-        self.splits.begun().is_none() && (within || self.splits.children().is_empty())
+    /// Whether the shard may be told its range: only while no split or merge
+    /// has made it what it is.
+    fn range_may_be_told(&self) -> bool {
+        let splits = &self.splits;
+        splits.begun().is_none() && splits.children().is_empty() && self.born.is_empty()
     }
 
     /// Apply `BeginSplit`.
     fn begin_split(&mut self, split: Begun) -> LogResponse {
         let inside = split.midpoint > self.range_start && split.midpoint < self.range_end;
+        if inside {
+            self.begin(split)
+        } else {
+            LogResponse::SplitForbids
+        }
+    }
+
+    /// Apply `BeginMerge`: a split whose upper half is the whole range.
+    fn begin_merge(&mut self, number: u64, into: ShardId, index: u64) -> LogResponse {
+        if self.range_start >= self.range_end || into == self.shard_id {
+            return LogResponse::SplitForbids;
+        }
+        self.begin(Begun {
+            number,
+            child: into,
+            midpoint: self.range_start,
+            index,
+            whole: true,
+        })
+    }
+
+    fn begin(&mut self, split: Begun) -> LogResponse {
         let free = crate::shard_kernel::split_admits(self.effective_state().as_u8());
-        if !(inside && free && self.splits.may_begin(split.number)) {
+        if !(free && self.splits.may_begin(split.number)) {
             return LogResponse::SplitForbids;
         }
         self.splits.begin(split);
@@ -562,11 +584,19 @@ impl ShardSmInner {
             start: begun.midpoint,
             end: self.range_end,
         };
-        let cut = self.append_own(OperationType::ShardCut, &note, log_index);
+        let whole = begun.whole;
+        let kind = if whole {
+            OperationType::ShardLeave
+        } else {
+            OperationType::ShardCut
+        };
+        let cut = self.append_own(kind, &note.start, &note, log_index);
         let mut born = self.born.clone();
         born.push(Born {
             of: self.shard_id,
             cut: SequenceNumber(cut),
+            at: SequenceNumber(cut),
+            whole,
         });
         self.splits.cut(Child {
             number,
@@ -611,17 +641,59 @@ impl ShardSmInner {
             start: part.start,
             end: part.end,
         };
-        LogResponse::Appended(self.append_own(OperationType::ShardBirth, &note, log_index))
+        let birth = OperationType::ShardBirth;
+        LogResponse::Appended(self.append_own(birth, &part.start, &note, log_index))
+    }
+
+    /// Apply `Join`: the shard also has the range of the one below, and knows
+    /// which intents that one's log had. Maintenance does not refuse it: the
+    /// merge is decided, and until here nobody takes writes for that range.
+    fn join(&mut self, part: &Child, log_index: u64) -> LogResponse {
+        let Some(from) = part.born.last() else {
+            return LogResponse::SplitForbids;
+        };
+        let same = |b: &Born| (b.of, b.cut) == (from.of, from.cut);
+        if self.born.iter().any(same) {
+            return LogResponse::Ok;
+        }
+        let below = part.shard == self.shard_id && part.end == self.range_start;
+        if !below || self.splits.begun().is_some() || !self.settled.join(&part.settled) {
+            return LogResponse::SplitForbids;
+        }
+        self.min_acks = self.min_acks.max(part.min_acks);
+        self.range_start = part.start;
+        let note = JoinNote {
+            from: from.of,
+            cut: from.cut,
+        };
+        let join = OperationType::ShardJoin;
+        let at = SequenceNumber(self.append_own(join, &part.start, &note, log_index));
+        // Its own line came to it before the cut, and all of it comes here now.
+        let line = part.born.iter().map(|b| Born { at, ..*b });
+        self.born.extend(line);
+        LogResponse::Appended(at.0)
+    }
+
+    /// Whether the shard has taken all that `from` had. A part that `from`
+    /// gave when it was split is not that.
+    pub(crate) fn has_joined(&self, from: ShardId) -> bool {
+        self.born.iter().any(|b| b.whole && b.of == from)
     }
 
     /// Append an entry that the log itself makes.
-    fn append_own(&mut self, kind: OperationType, note: &CutNote, log_index: u64) -> u64 {
+    fn append_own(
+        &mut self,
+        kind: OperationType,
+        key: &[u8; 32],
+        note: &impl Serialize,
+        log_index: u64,
+    ) -> u64 {
         let payload = postcard::to_stdvec(note).unwrap_or_default();
         let tenant = *self.tenant_id.0.as_bytes();
         self.append_delta_inner(
             &tenant,
             kind.code(),
-            &note.start,
+            key,
             &[],
             &payload,
             false,
@@ -806,7 +878,10 @@ impl ShardSmInner {
         // match the old per-delta `store.put` whose Result was
         // discarded: ciphertext is cleared regardless of put outcome.
         let ciphertext = if has_inline_data && self.inline_store.is_some() {
-            inline_batch.push((derive_inline_key(hashed_key, self.tip), payload));
+            inline_batch.push((
+                derive_inline_key(self.shard_id, hashed_key, self.tip),
+                payload,
+            ));
             Vec::new()
         } else {
             payload.to_vec()
@@ -983,7 +1058,9 @@ impl ShardSmInner {
             let keys: Vec<[u8; 32]> = self.deltas[..cut]
                 .iter()
                 .filter(|d| d.header.has_inline_data)
-                .map(|d| derive_inline_key(&d.header.hashed_key, d.header.sequence.0))
+                .map(|d| {
+                    derive_inline_key(d.header.shard_id, &d.header.hashed_key, d.header.sequence.0)
+                })
                 .collect();
             if !keys.is_empty() {
                 if let Err(e) = store.delete_many(&keys) {
@@ -1022,7 +1099,11 @@ impl ShardSmInner {
                 let mut sd = SerializableDelta::from_delta(d);
                 if d.header.has_inline_data && sd.ciphertext.is_empty() {
                     if let Some(ref store) = self.inline_store {
-                        let key = derive_inline_key(&d.header.hashed_key, d.header.sequence.0);
+                        let key = derive_inline_key(
+                            d.header.shard_id,
+                            &d.header.hashed_key,
+                            d.header.sequence.0,
+                        );
                         if let Ok(Some(data)) = store.get(&key) {
                             sd.ciphertext = data;
                         }
@@ -1266,6 +1347,7 @@ impl ShardSmInner {
                 child: *child,
                 midpoint: *midpoint,
                 index: log_index,
+                whole: false,
             }),
             LogCommand::AbortSplit { number } => self.abort_split(*number),
             LogCommand::CutSplit {
@@ -1274,6 +1356,8 @@ impl ShardSmInner {
             } => self.cut_split(*number, *membership_index, log_index),
             LogCommand::EndSplit { number } => self.end_split(*number),
             LogCommand::Birth { part } => self.birth(part, log_index),
+            LogCommand::BeginMerge { number, into } => self.begin_merge(*number, *into, log_index),
+            LogCommand::Join { part } => self.join(part, log_index),
             LogCommand::RelocateChunkFragment {
                 tenant_id_bytes,
                 chunk_id,
@@ -1347,7 +1431,7 @@ impl ShardSmInner {
                 range_start,
                 range_end,
             } => {
-                if !self.range_may_become(range_start, range_end) {
+                if !self.range_may_be_told() {
                     return LogResponse::SplitForbids;
                 }
                 self.range_start = *range_start;
@@ -1550,8 +1634,11 @@ impl RaftStateMachine<C> for ShardStateMachine {
                         // deletes) all derive with the sequence mixed
                         // in. Writing at the plain hashed_key left every
                         // snapshot-installed inline payload unreadable.
-                        let key =
-                            derive_inline_key(&delta.header.hashed_key, delta.header.sequence.0);
+                        let key = derive_inline_key(
+                            delta.header.shard_id,
+                            &delta.header.hashed_key,
+                            delta.header.sequence.0,
+                        );
                         let _ = store.put(&key, &sd.ciphertext);
                     }
                 }
@@ -1622,41 +1709,6 @@ mod split_tests;
 
 #[cfg(test)]
 mod tests {
-    /// Inline store key derivation (I-SF5 uniqueness invariant) — the
-    /// SM uses the canonical `kiseki_common::inline_store::derive_inline_key`
-    /// everywhere (#213 fix surface; the open-coded XOR copies are gone).
-    #[test]
-    fn inline_key_differs_for_different_sequences() {
-        let hashed_key = [0xAB_u8; 32];
-        let key_seq1 = derive_inline_key(&hashed_key, 1);
-        let key_seq2 = derive_inline_key(&hashed_key, 2);
-        assert_ne!(
-            key_seq1, key_seq2,
-            "inline keys for same hashed_key with different sequences must differ"
-        );
-    }
-
-    #[test]
-    fn inline_key_same_for_same_sequence() {
-        let hashed_key = [0xCD_u8; 32];
-        let key_a = derive_inline_key(&hashed_key, 42);
-        let key_b = derive_inline_key(&hashed_key, 42);
-        assert_eq!(
-            key_a, key_b,
-            "inline keys for same hashed_key and same sequence must be identical"
-        );
-    }
-
-    #[test]
-    fn inline_key_xor_only_affects_last_8_bytes() {
-        let hashed_key = [0xFF_u8; 32];
-        let key = derive_inline_key(&hashed_key, 1);
-        // First 24 bytes should be unchanged.
-        assert_eq!(&key[..24], &[0xFF_u8; 24]);
-        // Last 8 bytes should differ from original (XOR with non-zero sequence).
-        assert_ne!(&key[24..], &[0xFF_u8; 8]);
-    }
-
     // -----------------------------------------------------------
     // Phase 16a — cluster_chunk_state Raft state machine.
     //
@@ -2761,7 +2813,7 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .get(&derive_inline_key(&[i; 32], u64::from(i)))
+                    .get(&derive_inline_key(inner.shard_id, &[i; 32], u64::from(i)))
                     .unwrap()
                     .as_deref(),
                 Some(&[i; 4][..]),
@@ -2864,15 +2916,15 @@ mod tests {
         assert_eq!(inner.tip, 5, "tip is monotonic, unaffected by pruning");
         // I-SF6: pruned deltas' offloads deleted at the canonical key.
         assert!(store
-            .get(&derive_inline_key(&[1; 32], 1))
+            .get(&derive_inline_key(inner.shard_id, &[1; 32], 1))
             .unwrap()
             .is_none());
         assert!(store
-            .get(&derive_inline_key(&[2; 32], 2))
+            .get(&derive_inline_key(inner.shard_id, &[2; 32], 2))
             .unwrap()
             .is_none());
         assert!(store
-            .get(&derive_inline_key(&[3; 32], 3))
+            .get(&derive_inline_key(inner.shard_id, &[3; 32], 3))
             .unwrap()
             .is_some());
         assert_eq!(store.len(), 3);
@@ -3144,7 +3196,7 @@ mod tests {
             },
             1,
         );
-        let derived = derive_inline_key(&hashed_key, 1);
+        let derived = derive_inline_key(inner_a.shard_id, &hashed_key, 1);
         assert!(inner_a.deltas[0].payload.ciphertext.is_empty(), "offloaded");
         assert_eq!(
             store_a.get(&derived).unwrap().as_deref(),

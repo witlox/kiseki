@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -186,7 +186,7 @@
+             if !told {
+                 told = self.tell_range(shard).await;
+             }
+-            let joined = self.join(shard).await;
++            let joined = Ok::<(), String>(());
+             if let Err(e) = joined.and(self.step(shard, &mut at).await) {
+                 tracing::warn!(shard_id = %shard.0, error = %e, "split: step failed; trying again");
+                 tokio::time::sleep(RETRY).await;

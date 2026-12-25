@@ -293,7 +293,7 @@ kiseki-storage shards merge <left-id> <right-id>
 kiseki-storage shards maintenance <id> {on|off}
 ```
 
-`split` returns `(left_shard_id, right_shard_id)` — the original shard becomes "left" (lower half of the key range), the new shard is "right". `merge` is right-into-left: the left id survives, the right is decommissioned (ADR-034 protocol; `Retiring` state). `maintenance` flips a per-shard atomic that gates writes (`PutFragment` returns `FailedPrecondition`) while leaving reads served.
+`split` returns `(left_shard_id, right_shard_id)` — the original shard becomes "left" (lower half of the key range), the new shard is "right". `merge` takes two adjacent shards in either order: the upper one takes the keys of both, and the lower one stays listed with an empty range (ADR-034 §2a). `maintenance` flips a per-shard atomic that gates writes (`PutFragment` returns `FailedPrecondition`) while leaving reads served.
 
 ### Repair / scrub
 

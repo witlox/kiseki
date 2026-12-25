@@ -1,14 +1,12 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 5e57ccdb..6a43f721 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2725,8 +2725,7 @@ impl InMemoryGateway {
+@@ -2760,8 +2760,7 @@
          let mut next = 0;
-         while let Some(shard_id) = shards.get(next).copied() {
+         while let Some(shard) = shards.get(next).copied() {
              next += 1;
--            self.confirm_shard(log.as_ref(), shard_id, bound, answer_by, deadline)
+-            self.confirm_shard(log.as_ref(), shard, bound, answer_by, deadline)
 -                .await?;
 +            let _ = (&log, bound, answer_by, deadline); // MUTANT: shard floors off
-             self.with_children(shard_id, &mut shards);
+             self.with_children(shard.0, &mut shards);
          }
          Ok(met(true))

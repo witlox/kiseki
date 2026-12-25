@@ -43,6 +43,25 @@
   the parent's id for the lower half, which is `low` here. The model's one
   step is the time from the cut to the map.
 
+  **`I-L14`: bridged, conditional** (`bridge_I_L14`). A merge gives the whole
+  range `[s, m)` of a shard to the one above it, which has `[m, e)`. The bridge
+  derives from the same predicates that a key of either range is in `[s, e)`,
+  so the map sends it to the shard that is left; that the cut gives every row
+  of a key in `[s, m)`; and that no row that comes in has a key of the upper
+  range, so none is replaced. Hypotheses, not kernel facts:
+  - no row of the lower shard has a key outside its range;
+  - the ranges are not empty and touch (`PrepareMerge` checks that they
+    touch);
+  - what the lower shard's log had up to the cut is what the other one takes
+    at the join, and no write to the lower range is acknowledged from the cut
+    to the map;
+  - `route_to_shard` answers the shard whose range has the key.
+  The model's one step is the change of the map: the upper shard goes on
+  taking writes for its own range between the cut and that. The bridge says
+  nothing about a node that is behind, nor about a write that is sent twice.
+  The tests of the hydrator and of the log do.
+  The code keeps the upper shard's id, which is `r` here as well as `up`.
+
   The predicates are restated byte-identical under `kernel-bridge-sync`
   markers.
 -/
@@ -175,6 +194,107 @@ theorem bridge_I_L17 (E : Exec) (h : SplitByKernel E) : I_L17 E := by
     cases hmap k he with
     | inl hL => rw [hL.1, he, hlow k he (lower_is_not_upper hL.2 (hcut k))]
     | inr hU => rw [hU.1, he, hup k he (upper_is_given hend hU.2 (hcut k))]
+
+/-! ## A merge (`I-L14`, ADR-034 §2a) -/
+
+/-- The order answers about any two keys. -/
+theorem before_total (a b : Word4) : ∃ r, Before a b r :=
+  ⟨decide _, decide_eq_true_iff⟩
+
+/-- How a merge uses the kernel. The shard `low` has `[s, m)` in the map and
+    `up` has `[m, e)`; the one that is left is `r`. `goes k` is the cut's
+    answer, for the range from `z` to the end of the key space, and `has k`
+    says that `low` has a row of `k`. -/
+def MergeByKernel (E : Exec) : Prop :=
+  ∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i → fresh.length = 1 →
+    ∃ (low up r : ShardId) (word : Key → Word4) (z s m e e' : Word4)
+      (last : Bool) (goes has : Key → Bool),
+      -- the ranges are not empty, and the cut leaves nothing out
+      Before s m true ∧ (last = true ∨ Before m e true) ∧ (z = s ∨ Before z s true) ∧
+      -- the cut
+      (∀ k, InRange (word k) z e' true (goes k)) ∧
+      (∀ k, (E.sys t).map k = low → goes k = true →
+        ((E.sys (t + 1)).shards r).visible k = ((E.sys t).shards low).visible k) ∧
+      -- what comes in replaces nothing but rows of the same key
+      (∀ k, has k = true → InRange (word k) s m false true) ∧
+      (∀ k, (E.sys t).map k = up → has k = false →
+        ((E.sys (t + 1)).shards r).visible k = ((E.sys t).shards up).visible k) ∧
+      -- the map before, and after
+      (∀ k, (E.sys t).map k = low → InRange (word k) s m false true) ∧
+      (∀ k, (E.sys t).map k = up → InRange (word k) m e last true) ∧
+      (∀ k, InRange (word k) s e last true → (E.sys (t + 1)).map k = r) ∧
+      -- the other shards
+      (∀ k, (E.sys t).map k ≠ low → (E.sys t).map k ≠ up →
+        (E.sys (t + 1)).map k = (E.sys t).map k ∧
+        ((E.sys (t + 1)).shards ((E.sys t).map k)).visible k =
+          ((E.sys t).shards ((E.sys t).map k)).visible k)
+
+/-- A key that is not before `b` is not before an earlier `a`. -/
+theorem not_before_earlier {k a b : Word4} (hk : Before k b false) (hab : Before a b true) :
+    Before k a false := by
+  obtain ⟨r, hr⟩ := before_total k a
+  cases r with
+  | false => exact hr
+  | true => exact absurd (before_trans hr hab hk) (fun h => nomatch h)
+
+/-- The joined range has the keys of the lower one. -/
+theorem lower_in_joined {k s m e : Word4} {last : Bool}
+    (hme : last = true ∨ Before m e true) (h : InRange k s m false true) :
+    InRange k s e last true := by
+  obtain ⟨a, b, ha, hb, hin⟩ := h
+  obtain ⟨be, hbe⟩ := before_total k e
+  refine ⟨a, be, ha, hbe, ⟨fun _ => ⟨(hin.mp rfl).1, ?_⟩, fun _ => rfl⟩⟩
+  have hbt : b = true := (hin.mp rfl).2.resolve_left (fun h => nomatch h)
+  rw [hbt] at hb
+  cases hme with
+  | inl hl => exact Or.inl hl
+  | inr he => exact Or.inr (before_trans hb he hbe)
+
+/-- And those of the upper one. -/
+theorem upper_in_joined {k s m e : Word4} {last : Bool}
+    (hsm : Before s m true) (h : InRange k m e last true) : InRange k s e last true := by
+  obtain ⟨a, b, ha, hb, hin⟩ := h
+  have ha' := ha
+  rw [(hin.mp rfl).1] at ha'
+  exact ⟨false, b, not_before_earlier ha' hsm, hb,
+    ⟨fun _ => ⟨rfl, (hin.mp rfl).2⟩, fun _ => rfl⟩⟩
+
+/-- The cut gives every row of the lower shard. -/
+theorem lower_is_given {k z s m e' : Word4} {ok : Bool}
+    (hz : z = s ∨ Before z s true) (h : InRange k s m false true)
+    (hc : InRange k z e' true ok) : ok = true := by
+  obtain ⟨a, _, ha, _, hin⟩ := h
+  obtain ⟨a', _, ha', _, hin'⟩ := hc
+  rw [(hin.mp rfl).1] at ha
+  refine hin'.mpr ⟨?_, Or.inl rfl⟩
+  cases hz with
+  | inl he => rw [he] at ha'; exact before_unique ha' ha
+  | inr hb => exact before_unique ha' (not_before_earlier ha hb)
+
+/-- **Bridge to `I_L14`.** -/
+theorem bridge_I_L14 (E : Exec) (h : MergeByKernel E) : I_L14 E := by
+  intro t retire fresh map' i hl h1
+  obtain ⟨low, up, r, word, z, s, m, e, e', last, goes, has, hsm, hme, hz, hcut, hlow, hhas, hup,
+    hml, hmu, hmap, hrest⟩ := h t retire fresh map' i hl h1
+  funext k
+  show ((E.sys t).shards ((E.sys t).map k)).visible k =
+    ((E.sys (t + 1)).shards ((E.sys (t + 1)).map k)).visible k
+  cases decEq ((E.sys t).map k) low with
+  | isTrue he =>
+    have hk := hml k he
+    rw [hmap k (lower_in_joined hme hk), he, hlow k he (lower_is_given hz hk (hcut k))]
+  | isFalse hnl =>
+    cases decEq ((E.sys t).map k) up with
+    | isTrue he =>
+      have hk := hmu k he
+      have hno : has k = false := by
+        cases hh : has k with
+        | false => rfl
+        | true => exact absurd (lower_is_not_upper (hhas k hh) hk) (fun h => nomatch h)
+      rw [hmap k (upper_in_joined hsm hk), he, hup k he hno]
+    | isFalse hnu =>
+      have hr := hrest k hnl hnu
+      rw [hr.1, hr.2]
 
 /-! ## No key is without a half -/
 

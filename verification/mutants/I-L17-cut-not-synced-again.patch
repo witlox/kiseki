@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
-index 0d7f1376..717053aa 100644
 --- a/crates/kiseki-composition/src/persistent/fjall.rs
 +++ b/crates/kiseki-composition/src/persistent/fjall.rs
-@@ -1019,7 +1019,7 @@ impl CompositionStorage for FjallStorage {
- 
+@@ -1020,7 +1020,7 @@
      fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {
-         if self.last_applied_seq(part.from)? >= part.cut {
+         let mut given = self.given(part.from)?;
+         if !note_given(&mut given, *part) {
 -            return self.hydration_sync.barrier(&self.db);
 +            return Ok(());
          }
          let mut wb = self.db.batch();
-         for entry in self.owner.prefix(part.from.0.as_bytes()) {
+         let rows = part.at.map(|_| self.owner.prefix(part.from.0.as_bytes()));

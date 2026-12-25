@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -190,7 +190,6 @@
+         let taken = map.and_then(|map| {
+             let at = map.shards.iter().position(|s| s.shard_id == lower)?;
+             let above = map.shards.iter().position(|s| s.shard_id == upper)?;
+-            map.shards[above].range_start = map.shards[at].range_start;
+             map.version += 1;
+             Some(map.shards.remove(at))
+         });

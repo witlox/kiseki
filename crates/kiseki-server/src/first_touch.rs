@@ -407,8 +407,6 @@ mod tests {
                 let mapped = self.maps.get(ns, tenant).is_ok();
                 self.mapped.lock().unwrap().push(mapped);
             }
-            fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
-            fn on_retire(&self, _: &str, _: ShardId) {}
         }
         let maps = Arc::new(NamespaceShardMapStore::new());
         let hook = Arc::new(Registrar {

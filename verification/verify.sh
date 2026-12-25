@@ -439,6 +439,7 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeCrushPlacementKernel.bridge_I_L5
   Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2b
   Kiseki.Theorem.BridgeReclaimFenceKernel.fence_refuses_under_hold
+  Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L14
   Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L17
   Kiseki.Theorem.BridgeShardRangeKernel.split_halves_partition
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds

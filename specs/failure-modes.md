@@ -359,14 +359,14 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Recovery** | Operator adds a replacement node first, then re-issues the drain. The audit log records both the refusal and the eventual successful drain (I-N6). |
 | **Severity** | **P3** (operator workflow — no data path impact) |
 
-### F-O6: Merge / split race on the same shard (ADR-033, ADR-034, spec-only)
+### F-O6: Merge / split race on the same shard (ADR-033, ADR-034)
 
 | Field | Value |
 |---|---|
 | **Description** | A shard becomes simultaneously eligible for both merge (utilization low for merge interval) and split (one of the I-L6 ceilings exceeds threshold), or two competing operations arrive at the orchestrator near the same time (e.g., split fires from a write spike while a merge is mid-execution). |
 | **Blast radius** | One shard — risk of inconsistent shard state if both proceed. Mitigated by ordering rule below. |
 | **Detection** | Orchestrator pre-check: any in-flight membership operation on the candidate shard. |
-| **Degradation** | Ordering rule: an in-flight merge wins — concurrent split is rejected with `shard busy: merge in progress`. An in-flight split wins — concurrent merge is rejected with `shard busy: split in progress`. The losing operation may be re-evaluated against the resulting shard topology after the in-flight operation completes. |
+| **Degradation** | Ordering rule: the one that the control plane has reserved first wins, and the other is refused ("being split or merged"). It may be asked for again after the first is done. |
 | **Recovery** | Automatic — orchestrator re-evaluates after the winning operation completes. Periodic scan re-checks merge eligibility on stable shards. |
 | **Severity** | **P3** (transient; correctness preserved by ordering rule) |
 
@@ -392,16 +392,16 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Recovery** | Restore control plane Raft quorum. Queued mutations resume. No data loss. Production clusters should size the control plane Raft group at 5 voters (not 3) to survive 2 simultaneous failures. |
 | **Severity** | **P2** (topology management blocked; data path unaffected) |
 
-### F-O9: Merge convergence timeout (ADV-034-2)
+### F-O9: A merge that cannot begin, or is stopped half way (ADR-034 §2a)
 
 | Field | Value |
 |---|---|
-| **Description** | During shard merge, the tail-chase (Phase 2 step 7) cannot converge because write rate to input shards exceeds the copy rate to the merged shard. Or the cutover pause exceeds the 50ms budget (> 200 remaining deltas). |
-| **Blast radius** | One namespace — the merge is aborted. No data loss. Input shards continue serving normally. |
-| **Detection** | Merge orchestrator tracks tail-chase progress; timeout (60s) or cutover budget (50ms / 200 deltas) exceeded. |
-| **Degradation** | Merge aborted. Input shards restored to state=Healthy. `MergeAborted` event emitted. The merge candidate scanner re-evaluates on its next scan (5 minutes). If write rate has subsided, merge may be re-attempted. |
-| **Recovery** | Automatic re-evaluation. If workload remains too hot for merge, the shards stay split (correct behavior — they're not actually under-utilized). |
-| **Severity** | **P3** (operational; no data impact) |
+| **Description** | The upper shard is not led or has too few voters when the merge should begin; or it loses its majority after the lower shard is cut. |
+| **Blast radius** | Before the cut: none, the merge is given up. After the cut: the keys of the lower shard take no write until the upper shard has a majority again. |
+| **Detection** | `ListShards`, and the log line and audit record of the outcome. |
+| **Degradation** | Writes to the lower shard's keys wait, and are refused with a retriable error after the gateway's wait. No acknowledged write is lost. |
+| **Recovery** | Automatic. The leader of the lower shard gives the merge up 30 s after it learned of it, or 2 s after the begin if the cut has not come. After the cut the merge goes on when the upper shard has its majority back. |
+| **Severity** | **P3** before the cut, **P2** after it |
 
 ---
 

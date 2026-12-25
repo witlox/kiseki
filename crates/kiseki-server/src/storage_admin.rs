@@ -106,12 +106,6 @@ pub struct StorageAdminGrpc {
     /// Concrete `RaftShardStore` handle: who leads a shard, and its
     /// voters. Required when `cluster_control` is wired.
     raft_store: Option<Arc<kiseki_log::RaftShardStore>>,
-    /// Bootstrap namespace id, still named by `RecordMerge` only. No
-    /// namespace map holds the bootstrap shard: a split names the
-    /// source's owner as the control plane resolves it (D41, 2026-12-21),
-    /// and the merge path is owed the same change before it is wired. Defaults to `Uuid::nil()` when
-    /// running with no control-plane wiring.
-    bootstrap_namespace: String,
     /// Node id → data-port `host:port` map for forwarding admin
     /// RPCs to the control-plane leader. Same shape as
     /// `cfg.fabric_peers` — the data-path gRPC port is where
@@ -175,7 +169,6 @@ impl StorageAdminGrpc {
             cluster_control: None,
             audit_forward: None,
             raft_store: None,
-            bootstrap_namespace: uuid::Uuid::nil().to_string(),
             admin_peers: Vec::new(),
             cluster_control_metrics: None,
             peer_tls: None,
@@ -510,9 +503,7 @@ impl StorageAdminGrpc {
     /// Builder: attach the control-plane Raft store (ADR-033 §4).
     /// When wired, `SplitShard` / `MergeShards` go through the
     /// control-plane consensus layer so every node creates the
-    /// new per-shard Raft group locally on apply. The
-    /// `bootstrap_namespace` is named by `RecordMerge` only; splits
-    /// resolve their namespace from the control plane (D41).
+    /// new per-shard Raft group locally on apply.
     /// Node-to-node admin calls (forwarding to a shard or control-plane
     /// leader) dial the peer's data port with this TLS client config: the
     /// cluster CA and this node's fabric certificate (ADR-025, 2026-12-15
@@ -547,13 +538,11 @@ impl StorageAdminGrpc {
         mut self,
         ctrl: Arc<crate::cluster_control::OpenRaftControlStore>,
         raft_store: Arc<kiseki_log::RaftShardStore>,
-        bootstrap_namespace: String,
         admin_peers: Vec<(u64, String)>,
         metrics: Arc<crate::cluster_control::ClusterControlMetrics>,
     ) -> Self {
         self.cluster_control = Some(ctrl);
         self.raft_store = Some(raft_store);
-        self.bootstrap_namespace = bootstrap_namespace;
         self.admin_peers = admin_peers;
         self.cluster_control_metrics = Some(metrics);
         self
@@ -1758,44 +1747,8 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::MergeShardsRequest>,
     ) -> Result<Response<pb::MergeShardsResponse>, Status> {
         self.with_obs("StorageAdminService.MergeShards", || async move {
-            // GH #338 (owner, 2026-12-15): refuse until the copy and
-            // retire phases are wired. Before, a merge committed
-            // `RecordMerge` and reported success while copying no deltas.
-            // Malformed requests still get INVALID_ARGUMENT; nothing is
-            // forwarded, read or written.
-            {
-                let r = req.get_ref();
-                if r.left_shard_id.is_empty() || r.right_shard_id.is_empty() {
-                    return Err(Status::invalid_argument(
-                        "left_shard_id and right_shard_id are required",
-                    ));
-                }
-                if parse_shard_id(&r.left_shard_id)? == parse_shard_id(&r.right_shard_id)? {
-                    return Err(Status::invalid_argument(
-                        "left and right shards must differ",
-                    ));
-                }
-            }
-            if !MERGE_COPY_AND_RETIRE_WIRED {
-                return Err(Status::failed_precondition(
-                    "StorageAdminService.MergeShards: refused until merge's copy and \
-                     retire phases are wired; the shards are unchanged (GH #338)",
-                ));
-            }
-            // Runs on the surviving (left) shard's leader, as split runs
-            // on the source's; `RecordMerge` goes through `submit_control`.
-            // The retired shard's state write is local only while the same
-            // node leads both halves (a split initializes the new shard on
-            // the source's leader); otherwise it is still remote (owed).
-            if let Some(forwarded) = self.forward_merge_to_survivor_leader(&req).await? {
-                return Ok(forwarded);
-            }
-            let log = self.log_store.as_ref().ok_or_else(|| {
-                Status::failed_precondition(
-                    "StorageAdminService.MergeShards: log_store dep not wired",
-                )
-            })?;
-            let r = req.into_inner();
+            use crate::cluster_control::state_machine::ShardOwner;
+            let r = req.get_ref();
             if r.left_shard_id.is_empty() || r.right_shard_id.is_empty() {
                 return Err(Status::invalid_argument(
                     "left_shard_id and right_shard_id are required",
@@ -1808,69 +1761,35 @@ impl StorageAdminService for StorageAdminGrpc {
                     "left and right shards must differ",
                 ));
             }
-
-            // ADR-033 §4: replicate the merge mutation through the
-            // control-plane group so every node's apply hook
-            // observes the merge and the namespace map version
-            // bumps cluster-wide. The source-side bookkeeping
-            // (range expansion + retirement marker) still flows
-            // through the source's per-shard Raft below.
-            if self.cluster_control.is_some() {
-                let l_info = log
-                    .shard_health(left)
-                    .await
-                    .map_err(|e| Status::internal(format!("merge: read left: {e}")))?;
-                let r_info = log
-                    .shard_health(right)
-                    .await
-                    .map_err(|e| Status::internal(format!("merge: read right: {e}")))?;
-                let new_range_start = l_info.range_start.min(r_info.range_start);
-                let new_range_end = l_info.range_end.max(r_info.range_end);
-                // P3a refusal gate (GH #223) — same fail-fast as
-                // SplitShard: the merge copy phase replays BOTH
-                // inputs' full delta history from sequence 1, so a
-                // pruned log on either side refuses BEFORE the
-                // control-plane RecordMerge mutates topology. The
-                // deep gate in `merge::copy_phase` still guards the
-                // copy itself.
-                for s in [left, right] {
-                    let boundary = log.gc_boundary(s).await.map_or(0, |b| b.0);
-                    if boundary > 1 {
-                        return Err(Status::failed_precondition(
-                            kiseki_log::error::LogError::DeltaLogPruned {
-                                shard_id: s,
-                                gc_boundary: boundary,
-                            }
-                            .to_string(),
-                        ));
-                    }
-                }
-                let cmd = crate::cluster_control::ControlCommand::RecordMerge {
-                    namespace_id: self.bootstrap_namespace.clone(),
-                    surviving_shard_id: left,
-                    retired_shard_id: right,
-                    new_range_start,
-                    new_range_end,
-                };
-                self.submit_control(cmd, "merge").await?;
-            }
-            log.merge_shards(left, right).map_err(|e| match e {
-                kiseki_log::error::LogError::ShardNotFound(_) => {
-                    Status::not_found(format!("merge: {e}"))
-                }
-                // P3a (GH #223): merge copies the retiring shard's
-                // full delta history — same typed refusal as split
-                // once the log is pruned. FAILED_PRECONDITION
-                // mirrors `kiseki_log::grpc::to_status`.
-                kiseki_log::error::LogError::DeltaLogPruned { .. } => {
-                    Status::failed_precondition(format!("merge: {e}"))
-                }
-                _ => Status::internal(format!("merge: {e}")),
+            let admin = caller_identity(&req);
+            let control = self.cluster_control.as_ref().ok_or_else(|| {
+                Status::failed_precondition("MergeShards: no control plane on this node")
             })?;
-            Ok(Response::new(pb::MergeShardsResponse {
-                merged_shard_id: left.0.to_string(),
-                committed_at_log_index: 0,
-            }))
+            // An older map could still have the ranges before the last split.
+            let current = control.catch_up(MAP_SEEN_WITHIN).await;
+            current.map_err(|e| Status::unavailable(format!("MergeShards: {e}")))?;
+            let state = control.state();
+            // The shard below gives its part to the one above, however the
+            // caller names them (ADR-034 §2a).
+            let (lower, upper) = if state.is_above(left, right).await {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let tenant = match state.split_owner(lower).await {
+                ShardOwner::Mapped(ns) => state.namespace_tenant(&ns).await,
+                _ => return Err(Status::not_found(format!("shard {} is in no map", lower.0))),
+            };
+            // I-A7: the request before the merge is reserved, the outcome by
+            // the split driver.
+            self.audited(
+                &admin,
+                tenant,
+                audit_text!["MergeShards ", lower, " into ", upper],
+                self.merge_in_cluster(control, lower, upper),
+                |_: &Response<pb::MergeShardsResponse>| AuditText::default(),
+            )
+            .await
         })
         .await
     }
@@ -1917,8 +1836,8 @@ impl StorageAdminService for StorageAdminGrpc {
             // Only what a forwarding path sends (architect verdict
             // 2026-12-21): every other command is proposed locally by the
             // node that decides it, so over this RPC it could only be a
-            // bypass, e.g. `RecordMerge` around `MergeShards`' refusal.
-            if !forwardable(&cmd, MERGE_COPY_AND_RETIRE_WIRED) {
+            // bypass.
+            if !forwardable(&cmd) {
                 return Err(Status::permission_denied(format!(
                     "SubmitControlCommand: {cmd} is not forwarded; it is proposed only \
                      by the node that decides it"
@@ -1948,7 +1867,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 ));
             }
             first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
-            self.split_is_decided(&ctrl.state(), &cmd).await?;
+            self.is_decided(ctrl, &cmd).await?;
             let cmd = cmd
                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
                 .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;
@@ -2257,51 +2176,69 @@ impl StorageAdminGrpc {
         }
     }
 
-    /// The log of the shard that is split decides the split, not the node that
-    /// says how (D41): a forwarded outcome has to be in this node's replica of
-    /// that log. One without a reservation is judged by apply, if none can
-    /// come any more: an id is used once. Otherwise it could be reserved
-    /// between here and there.
-    async fn split_is_decided(
+    /// The shards' logs decide a split or a merge, not the node that says how
+    /// it went (D41): a forwarded outcome has to be in this node's replicas of
+    /// them. One without a reservation is judged by apply, if none can come any
+    /// more: an id is used once, and a number too. Otherwise it could be
+    /// reserved between here and there.
+    async fn is_decided(
         &self,
-        state: &crate::cluster_control::ControlStateMachine,
+        control: &crate::cluster_control::OpenRaftControlStore,
         cmd: &crate::cluster_control::ControlCommand,
     ) -> Result<(), Status> {
         use crate::cluster_control::ControlCommand as C;
-        let (source, new, made) = match cmd {
+        let state = control.state();
+        // Before the reservation is read, so that one made in between counts.
+        let (shard, number, over) = match cmd {
             C::RecordSplit {
-                source_shard_id,
-                new_shard_id,
+                source_shard_id: source,
+                new_shard_id: new,
                 ..
-            } => (*source_shard_id, *new_shard_id, true),
-            C::AbandonSplit {
-                source_shard_id,
-                new_shard_id,
-            } => (*source_shard_id, *new_shard_id, false),
+            }
+            | C::AbandonSplit {
+                source_shard_id: source,
+                new_shard_id: new,
+            } => {
+                let over = !state.is_new_shard(*new).await;
+                let reserved = state.prepared_split(*source).await;
+                let reserved = reserved.filter(|p| p.new == *new);
+                (*source, reserved.map(|p| p.number), over)
+            }
+            C::RecordMerge {
+                number,
+                lower_shard_id: lower,
+                ..
+            }
+            | C::AbandonMerge {
+                number,
+                lower_shard_id: lower,
+                ..
+            } => {
+                let over = control.applied_index() >= *number;
+                let reserved = state.prepared_merge(*lower).await;
+                let reserved = reserved.filter(|p| p.number == *number);
+                (*lower, reserved.map(|p| p.number), over)
+            }
             _ => return Ok(()),
         };
-        // Before the reservation is read, so that one made in between counts.
-        let unknown = state.is_new_shard(new).await;
-        let reserved = state.prepared_split(source).await;
-        let Some(split) = reserved.filter(|p| p.new == new) else {
-            if unknown {
-                return Err(Status::unavailable(format!(
-                    "no split that makes shard {} is known here",
-                    new.0
-                )));
+        let Some(number) = number else {
+            if over {
+                return Ok(());
             }
-            return Ok(());
+            return Err(Status::unavailable(format!(
+                "SubmitControlCommand: {cmd}: nothing like it is reserved here"
+            )));
         };
         let deadline = std::time::Instant::now() + SPLIT_SEEN_WITHIN;
         while let Some(store) = self.raft_store.as_ref() {
-            let log = store.splits(source).await;
-            let decided = log.is_ok_and(|log| {
-                if made {
-                    log.child(split.number).is_some()
-                } else {
-                    log.ruled_out(split.number)
+            let log = store.splits(shard).await;
+            let decided = match cmd {
+                C::RecordSplit { .. } => log.is_ok_and(|log| log.child(number).is_some()),
+                C::RecordMerge { upper_shard_id, .. } => {
+                    store.has_joined(*upper_shard_id, shard).await
                 }
-            });
+                _ => log.is_ok_and(|log| log.ruled_out(number)),
+            };
             if decided {
                 return Ok(());
             }
@@ -2427,37 +2364,59 @@ impl StorageAdminGrpc {
         Ok(Some(resp))
     }
 
-    /// Forward `MergeShards` to the surviving (left) shard's leader, once.
-    #[tracing::instrument(skip(self, req), fields(self_node_id = self.self_node_id))]
-    async fn forward_merge_to_survivor_leader(
+    /// Merge `lower` into `upper` (I-L14, ADR-034 §2a). The control plane
+    /// reserves the merge, and the split driver ([`crate::split_driver`])
+    /// carries it through; here it is only awaited.
+    async fn merge_in_cluster(
         &self,
-        req: &Request<pb::MergeShardsRequest>,
-    ) -> Result<Option<Response<pb::MergeShardsResponse>>, Status> {
-        let Ok(left) = parse_shard_id(&req.get_ref().left_shard_id) else {
-            return Ok(None);
+        control: &crate::cluster_control::OpenRaftControlStore,
+        lower: ShardId,
+        upper: ShardId,
+    ) -> Result<Response<pb::MergeShardsResponse>, Status> {
+        use crate::cluster_control::state_machine::ShardOwner;
+        use crate::cluster_control::ControlCommand;
+        let deadline = std::time::Instant::now() + SPLIT_ANSWER_WAIT;
+        let cmd = ControlCommand::PrepareMerge {
+            lower_shard_id: lower,
+            upper_shard_id: upper,
         };
-        let Some((leader_id, addr)) = self.shard_leader_elsewhere(req.metadata(), left).await
-        else {
-            return Ok(None);
+        let state = control.state();
+        let made = || {
+            Response::new(pb::MergeShardsResponse {
+                merged_shard_id: upper.0.to_string(),
+                committed_at_log_index: 0,
+            })
         };
-        tracing::debug!(
-            leader_id,
-            "MergeShards: forwarding to the surviving shard's leader"
-        );
-        if let Some(m) = self.cluster_control_metrics.as_ref() {
-            m.record_forwarded(crate::cluster_control::metrics::op::RECORD_MERGE);
+        if let Err(refused) = self.submit_control(cmd, "MergeShards").await {
+            // The answer to the first try was lost, and it is made already.
+            if state.split_owner(lower).await == ShardOwner::Merged(upper) {
+                return Ok(made());
+            }
+            return Err(refused);
         }
-        let mut fwd = Request::new(req.get_ref().clone());
-        fwd.metadata_mut().insert(
-            ADMIN_FORWARDED_HEADER,
-            tonic::metadata::MetadataValue::from_static("1"),
-        );
-        let mut client = open_admin_channel(&addr, self.peer_tls.as_ref()).await?;
-        let resp = client
-            .merge_shards(fwd)
-            .await
-            .map_err(|s| forwarded_admin_status("MergeShards", leader_id, &addr, &s))?;
-        Ok(Some(resp))
+        // From here on this node knows of the reservation, until it ends.
+        let mut known = control.catch_up(MAP_SEEN_WITHIN).await.is_ok();
+        while std::time::Instant::now() < deadline {
+            let reserved = state.prepared_merge(lower).await;
+            let reserved = reserved.is_some_and(|p| p.upper == upper);
+            if state.split_owner(lower).await == ShardOwner::Merged(upper) {
+                return Ok(made());
+            }
+            known |= reserved;
+            if known && !reserved {
+                return Err(Status::aborted(format!(
+                    "MergeShards: the merge of shard {} was given up, and nothing has changed; \
+                     its voters did not stop in time, or shard {} could not take its part",
+                    lower.0, upper.0
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Err(Status::deadline_exceeded(format!(
+            "MergeShards: the merge of shard {} into {} is still under way; ListShards shows when \
+             it is made",
+            lower.0, upper.0
+        )))
     }
 
     /// Commit `cmd` through the control-plane Raft group from any node:
@@ -2637,17 +2596,11 @@ const MAP_SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a forwarded `wait_for_voters` command waits for every voter.
 pub(crate) const CONTROL_VOTER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// GH #338: `MergeShards` refuses while this is false. Set it only when
-/// merge's copy phase (the retiring shard's deltas into the survivor) and
-/// retire phase (the retired shard's state on its own leader) are wired,
-/// each with a failing test first.
-const MERGE_COPY_AND_RETIRE_WIRED: bool = false;
-
 /// Whether `SubmitControlCommand` may carry `cmd`: only the commands a
 /// follower forwards to the control-plane leader. Exhaustive, with no `_`
 /// arm, so a new command does not compile until it is classified (ADR-057
 /// §2b.2).
-const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: bool) -> bool {
+const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
     use crate::cluster_control::ControlCommand as C;
     match cmd {
         // `SplitShard` on a source leader that does not lead the control
@@ -2656,17 +2609,17 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
         C::RecordSplit { .. }
         | C::PrepareSplit { .. }
         | C::AbandonSplit { .. }
+        | C::PrepareMerge { .. }
+        | C::RecordMerge { .. }
+        | C::AbandonMerge { .. }
         | C::CreateNamespace { .. }
         | C::SetRetentionHold { .. }
         | C::ReleaseRetentionHold { .. }
         | C::RecordAccessRequest { .. }
         | C::AnswerAccessRequest { .. } => true,
-        // `MergeShards` forwards it once merge's copy and retire are wired.
-        C::RecordMerge { .. } => merge_wired,
         // Proposed locally by the node that decides them, or (placement
-        // policy, workload params, retire) by nothing in production.
-        C::RetireShard { .. }
-        | C::UpsertNodeInventory { .. }
+        // policy, workload params) by nothing in production.
+        C::UpsertNodeInventory { .. }
         | C::SetPlacementPolicy { .. }
         | C::SetWorkloadParams { .. }
         | C::SetNodeEvicted { .. }
@@ -2716,6 +2669,7 @@ pub(crate) fn refused_by_control_plane(
     use crate::cluster_control::ControlResponse as R;
     match response {
         R::SplitRejected { reason }
+        | R::MergeRejected { reason }
         | R::PolicyRejected { reason }
         | R::AccessRejected { reason } => Err(Status::failed_precondition(format!(
             "{op}: refused by the control plane: {reason}"
@@ -2773,9 +2727,18 @@ async fn relayed(
             source_shard_id: source,
             new_shard_id: new,
         }
+        | C::PrepareMerge {
+            lower_shard_id: source,
+            upper_shard_id: new,
+        }
         | C::RecordMerge {
-            surviving_shard_id: source,
-            retired_shard_id: new,
+            lower_shard_id: source,
+            upper_shard_id: new,
+            ..
+        }
+        | C::AbandonMerge {
+            lower_shard_id: source,
+            upper_shard_id: new,
             ..
         } => {
             let tenant = match (state.split_owner(*source).await, log) {
@@ -5755,13 +5718,6 @@ mod tests {
         ) -> Result<ShardId, kiseki_log::error::LogError> {
             self.inner.split_shard(shard_id, new_shard_id, node_id)
         }
-        fn merge_shards(
-            &self,
-            target_shard_id: ShardId,
-            source_shard_id: ShardId,
-        ) -> Result<(), kiseki_log::error::LogError> {
-            self.inner.merge_shards(target_shard_id, source_shard_id)
-        }
         async fn register_consumer(
             &self,
             shard_id: ShardId,
@@ -6283,8 +6239,7 @@ mod tests {
     }
 
     /// Only forwarded commands cross `SubmitControlCommand`. A node
-    /// certificate cannot commit an eviction, a placement policy or, while
-    /// merge's copy and retire are unwired, a merge.
+    /// certificate cannot commit an eviction or a placement policy.
     #[tokio::test]
     async fn submit_control_command_refuses_unforwardable_commands() {
         use crate::cluster_control::ControlCommand as C;
@@ -6298,10 +6253,6 @@ mod tests {
             },
             C::SetClusterProfile {
                 profile: "dev".into(),
-            },
-            C::RetireShard {
-                namespace_id: "ns".into(),
-                shard_id: ShardId(uuid::Uuid::from_u128(5)),
             },
         ];
         for cmd in refused {
@@ -6579,14 +6530,7 @@ mod tests {
         use kiseki_common::ids::{NodeId, OrgId};
         let sid = |n| ShardId(uuid::Uuid::from_u128(n));
         let ns = || "ns".to_owned();
-        let merge = C::RecordMerge {
-            namespace_id: ns(),
-            surviving_shard_id: sid(1),
-            retired_shard_id: sid(2),
-            new_range_start: [0; 32],
-            new_range_end: [0xff; 32],
-        };
-        // (command, forwardable while merge is unwired, once it is wired)
+        // (command, forwardable)
         let table = [
             (
                 C::CreateNamespace {
@@ -6595,7 +6539,6 @@ mod tests {
                     shards: Vec::new(),
                     fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
                 },
-                true,
                 true,
             ),
             (
@@ -6608,23 +6551,27 @@ mod tests {
                     new_members: Vec::new(),
                 },
                 true,
+            ),
+            (
+                C::RecordMerge {
+                    number: 1,
+                    lower_shard_id: sid(1),
+                    upper_shard_id: sid(2),
+                },
                 true,
             ),
-            (merge, false, true),
             (
-                C::RetireShard {
-                    namespace_id: ns(),
-                    shard_id: sid(3),
+                C::PrepareMerge {
+                    lower_shard_id: sid(1),
+                    upper_shard_id: sid(2),
                 },
-                false,
-                false,
+                true,
             ),
             (
                 C::UpsertNodeInventory {
                     node_id: NodeId(1),
                     inventory: kiseki_common::NodeDeviceInventory::default(),
                 },
-                false,
                 false,
             ),
             (
@@ -6633,7 +6580,6 @@ mod tests {
                     at_ms: 0,
                 },
                 false,
-                false,
             ),
             (
                 C::SetWorkloadParams {
@@ -6641,15 +6587,13 @@ mod tests {
                     at_ms: 0,
                 },
                 false,
-                false,
             ),
-            (C::SetNodeEvicted { node_id: NodeId(2) }, false, false),
+            (C::SetNodeEvicted { node_id: NodeId(2) }, false),
             (
                 C::SetNodeDraining {
                     node_id: NodeId(2),
                     draining: true,
                 },
-                false,
                 false,
             ),
             (
@@ -6663,13 +6607,11 @@ mod tests {
                     },
                 },
                 true,
-                true,
             ),
             (
                 C::ReleaseRetentionHold {
                     hold_id: "h".into(),
                 },
-                true,
                 true,
             ),
             (
@@ -6685,7 +6627,6 @@ mod tests {
                     ),
                 },
                 true,
-                true,
             ),
             (
                 C::AnswerAccessRequest {
@@ -6694,13 +6635,11 @@ mod tests {
                     at_ms: 0,
                 },
                 true,
-                true,
             ),
             (
                 C::SetClusterProfile {
                     profile: "dev".into(),
                 },
-                false,
                 false,
             ),
             (
@@ -6709,14 +6648,12 @@ mod tests {
                     tags: Vec::new(),
                 },
                 false,
-                false,
             ),
             (
                 C::SetReadStaleness {
                     namespace_id: "ns".into(),
                     max_age_ms: None,
                 },
-                false,
                 false,
             ),
             (
@@ -6729,7 +6666,6 @@ mod tests {
                     new_members: Vec::new(),
                 },
                 true,
-                true,
             ),
             (
                 C::AbandonSplit {
@@ -6737,15 +6673,22 @@ mod tests {
                     new_shard_id: sid(2),
                 },
                 true,
+            ),
+            (
+                C::AbandonMerge {
+                    number: 1,
+                    lower_shard_id: sid(1),
+                    upper_shard_id: sid(2),
+                },
                 true,
             ),
         ];
-        assert_eq!(table.len(), 18, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 19, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
             .iter()
-            .map(|(cmd, ..)| {
+            .map(|(cmd, _)| {
                 let name = format!("{cmd:?}");
                 let name = name.split([' ', '{']).next().unwrap_or_default();
                 (postcard::to_stdvec(cmd).unwrap()[0], name.to_owned())
@@ -6756,7 +6699,7 @@ mod tests {
             "CreateNamespace",
             "RecordSplit",
             "RecordMerge",
-            "RetireShard",
+            "PrepareMerge",
             "UpsertNodeInventory",
             "SetPlacementPolicy",
             "SetWorkloadParams",
@@ -6771,12 +6714,12 @@ mod tests {
             "SetReadStaleness",
             "PrepareSplit",
             "AbandonSplit",
+            "AbandonMerge",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);
-        for (cmd, unwired, wired) in &table {
-            assert_eq!(forwardable(cmd, false), *unwired, "{cmd} (merge unwired)");
-            assert_eq!(forwardable(cmd, true), *wired, "{cmd} (merge wired)");
+        for (cmd, may) in &table {
+            assert_eq!(forwardable(cmd), *may, "{cmd}");
         }
     }
 
@@ -6895,45 +6838,155 @@ mod tests {
         assert!(proto_rpcs().iter().any(|r| r == FORWARD_AUDIT_EVENT));
     }
 
+    /// Only the control plane may change what a shard's range is.
     #[tokio::test]
-    async fn merge_shards_is_refused_until_copy_and_retire_are_wired() {
-        // GH #338 (owner, 2026-12-15): MergeShards used to report success
-        // while copying no deltas. Until the copy and retire phases are
-        // wired it refuses, names them, and leaves both shards in place.
-        use kiseki_log::{shard::ShardConfig, MemShardStore};
-        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
-        let left = ShardId(uuid::Uuid::from_u128(1));
-        let right = ShardId(uuid::Uuid::from_u128(2));
-        for s in [left, right] {
-            log.create_shard(
-                s,
-                kiseki_common::ids::OrgId(uuid::Uuid::nil()),
-                kiseki_common::ids::NodeId(0),
-                ShardConfig::default(),
-            );
-        }
-        let grpc = StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log));
+    async fn merge_shards_needs_a_control_plane() {
+        let (grpc, _) = fixture_with_log();
         let err = grpc
             .merge_shards(Request::new(pb::MergeShardsRequest {
-                left_shard_id: left.0.to_string(),
-                right_shard_id: right.0.to_string(),
+                left_shard_id: uuid::Uuid::from_u128(1).to_string(),
+                right_shard_id: uuid::Uuid::from_u128(2).to_string(),
             }))
             .await
-            .expect_err("merge must be refused (#338)");
+            .expect_err("no control plane");
         assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
-        let msg = err.message();
-        assert!(
-            msg.contains("copy") && msg.contains("retire") && msg.contains("#338"),
-            "the refusal must name the unbuilt phases and the issue: {msg}"
+    }
+
+    /// I-L14: as for a split, the logs decide a merge and not the node that
+    /// says how it went. The caller hears that it was given up.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one control plane, to start it once
+    async fn a_forwarded_outcome_of_a_merge_is_the_one_in_the_logs() {
+        use crate::cluster_control::commands::{NamespaceFidelity, ShardRecord};
+        use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
+        use kiseki_audit::store::AuditOps;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let sid = |n| ShardId(uuid::Uuid::from_u128(n));
+        let (lower, upper) = (sid(10), sid(11));
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let peers = std::collections::BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let ctrl = OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &registry,
+            Arc::new(crate::cluster_control::NoopApplyHook),
+            true,
+            None,
+            None,
+            None,
         );
-        for s in [left, right] {
-            let h = log.shard_health(s).await.expect("shard still present");
-            assert_eq!(
-                h.state,
-                kiseki_log::shard::ShardState::Healthy,
-                "{s:?} must be untouched by a refused merge"
-            );
+        let ctrl = Arc::new(ctrl.await.expect("control store").elected().await);
+        let edges = [[0; 32], [0x40; 32], [0x80; 32], [0xff; 32]];
+        let shards = edges.windows(2).zip([lower, upper, sid(12)]);
+        let shards = shards.map(|(range, shard_id)| ShardRecord {
+            shard_id,
+            range_start: range[0],
+            range_end: range[1],
+            leader_node: NodeId(1),
+            members: vec![NodeId(1)],
+        });
+        let create = C::CreateNamespace {
+            namespace_id: "ns".into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards: shards.collect(),
+            fidelity: NamespaceFidelity::default(),
+        };
+        ctrl.submit(create).await.expect("namespace");
+        let store = Arc::new(kiseki_log::RaftShardStore::new(
+            1,
+            std::collections::BTreeMap::new(),
+            None,
+        ));
+        for shard in [lower, upper] {
+            let config = kiseki_log::ShardConfig::default();
+            store.create_shard(shard, OrgId(uuid::Uuid::nil()), NodeId(1), config, None);
         }
+        let serve = |audit| {
+            let grpc = StorageAdminGrpc {
+                self_node_id: 1,
+                cluster_control: Some(Arc::clone(&ctrl)),
+                raft_store: Some(Arc::clone(&store)),
+                ..StorageAdminGrpc::for_tests()
+            };
+            grpc.with_audit(audit)
+        };
+        // The shard above can be named first.
+        let request = || {
+            Request::new(pb::MergeShardsRequest {
+                left_shard_id: upper.0.to_string(),
+                right_shard_id: lower.0.to_string(),
+            })
+        };
+        // I-A7: what cannot be recorded is not reserved.
+        let unrecorded = serve(Arc::new(kiseki_audit::testing::RefusingAudit));
+        let err = unrecorded.merge_shards(request()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(ctrl.state().prepared_merge(lower).await, None);
+
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let grpc = serve(Arc::clone(&audit) as _);
+        let forward = async |cmd: &C| {
+            let request = pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(cmd).unwrap(),
+                wait_for_voters: false,
+            };
+            let answer = grpc.submit_control_command(Request::new(request)).await;
+            answer.err().map(|e| e.code())
+        };
+        let asked = grpc.merge_shards(request());
+        let decided = async {
+            let merge = loop {
+                if let Some(merge) = ctrl.state().prepared_merge(lower).await {
+                    break merge;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            let unavailable = Some(tonic::Code::Unavailable);
+            assert_eq!(forward(&merge.abandon()).await, unavailable, "not decided");
+            assert_eq!(forward(&merge.record()).await, unavailable, "not joined");
+            assert_eq!(
+                ctrl.state().prepared_merge(lower).await.as_ref(),
+                Some(&merge)
+            );
+            let later = C::RecordMerge {
+                number: merge.number + 100,
+                lower_shard_id: lower,
+                upper_shard_id: upper,
+            };
+            assert_eq!(
+                forward(&later).await,
+                unavailable,
+                "it can still be reserved"
+            );
+
+            store.initialize_shard_async(lower).await.expect("members");
+            while store.abort_split(lower, merge.number).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(forward(&merge.record()).await, unavailable, "ruled out");
+            assert_eq!(forward(&merge.abandon()).await, None);
+            assert_eq!(forward(&merge.abandon()).await, None, "a repetition");
+            let refused = Some(tonic::Code::FailedPrecondition);
+            assert_eq!(forward(&merge.record()).await, refused, "given up");
+        };
+        let decided = tokio::time::timeout(std::time::Duration::from_secs(30), decided);
+        let (answer, decided) = tokio::join!(asked, decided);
+        decided.expect("in time");
+        assert_eq!(answer.unwrap_err().code(), tonic::Code::Aborted);
+        let trail = audit.query(&kiseki_audit::store::AuditQuery {
+            tenant_id: Some(OrgId(uuid::Uuid::nil())),
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 100,
+            event_type: None,
+        });
+        let first = trail.into_iter().next().expect("a record").description;
+        let request = format!("MergeShards {} into {}: requested", lower.0, upper.0);
+        assert_eq!(first.into_string(), request);
+        assert_eq!(ctrl.state().namespace("ns").await.unwrap().shards.len(), 3);
+        // Its runtime must not end in async code.
+        std::mem::forget(store);
     }
 
     // -- W7 (Streaming) — landed --

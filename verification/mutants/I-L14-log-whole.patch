@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/splitting.rs
++++ b/crates/kiseki-log/src/splitting.rs
+@@ -169,7 +169,7 @@
+     /// everything.
+     pub(crate) fn holds_members(&self) -> bool {
+         self.begun()
+-            .is_some_and(|b| b.whole || self.child(b.number).is_none())
++            .is_some_and(|b| self.child(b.number).is_none())
+     }
+ 
+     pub(crate) fn begin(&mut self, begun: Begun) {

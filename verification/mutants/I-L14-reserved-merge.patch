@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/merges.rs
++++ b/crates/kiseki-server/src/cluster_control/merges.rs
+@@ -106,7 +106,7 @@
+                 upper.0, lower.0
+             ));
+         }
+-        let reserved = |s: &ShardId| self.is_being_merged(*s) || self.is_being_split(*s);
++        let reserved = |s: &ShardId| self.is_being_split(*s);
+         if let Some(shard) = [lower, upper].into_iter().find(reserved) {
+             return Err(format!("shard {:?} is being split or merged", shard.0));
+         }
