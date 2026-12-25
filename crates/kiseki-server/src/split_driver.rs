@@ -740,7 +740,11 @@ mod tests {
             audit: Arc::new(kiseki_audit::store::AuditLog::new()),
             node_id: 1,
         };
-        assert!(driver.can_take(shard(12), shard(11)).await);
+        // This node may still have to hear of a shard that another one leads.
+        eventually("what has taken a part can take the next", || {
+            driver.can_take(shard(12), shard(11))
+        })
+        .await;
         assert!(!driver.can_take(shard(12), shard(10)).await);
 
         // One that the shard's log has ruled out before it begins.
