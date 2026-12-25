@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1118,7 +1118,7 @@
+         // the work is slow — that contract is what keeps openraft's
+         // apply task moving through subsequent entries promptly.
+         for cmd in &hook_dispatch {
+-            let split = matches!(cmd, ControlCommand::RecordSplit { .. });
++            let split = false;
+             if !split {
+                 map(cmd);
+             }

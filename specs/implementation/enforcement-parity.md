@@ -18480,3 +18480,21 @@ The slow run of `main` at `c47576ab` (51744597993) had 439 of 440 scenarios pass
 
 - **Not a fault of the server.** `AdvanceWatermark` is an entry of the Raft log. A node that replays that log slowly can take up every row before it comes to the prune. It then misses nothing and needs no base.
 - **Fixed in the scenario:** if no base was installed, the node stops again, the objects get another new content, and so on, at most four rounds. Each round also checks that nothing old is answered. One forced repetition was run on real servers: it passes.
+
+### A split no longer stops the control plane (2026-12-25)
+
+The first item of availability after D4 (`I-CS2` and `I-L17` are the lemmas it touches; no kernel or bridge moves).
+
+- **Before:** each node opened the new shard inside the control plane's `apply`: 1 to 3 s per split on every node, during which no read was confirmed.
+- **Now:** `cluster_control/opener.rs`, one thread per node, opens and closes the shards of splits in the order of the log. `PrepareSplit` queues. `RecordSplit` waits until the shard is open here, and only then the gateway's map names it. A snapshot queues all, then waits for the recorded ones.
+- **Measured** on three servers, three runs of `@lemma:I-L17`: the hook takes 0.05 to 0.1 ms for a reservation and under 0.02 ms for a record, so no node had to wait. No answer of 503 named the control plane any more. The runs had 1, 3 and 0 answers of 503, all "read barrier: none for shard … within the read budget", which is the new shard's own.
+- **Mutants:** ten, all caught (`waits-for-a-dead-thread` by a test that hangs).
+- **Adversary review:** no deadlock, no lost or stale answer. What it found:
+
+  | # | Severity | Finding | Result |
+  |---|---|---|---|
+  | 1 | High (new) | A split is recorded in the state before the node has opened its shard. In between, the evictor saw neither a reservation nor a view of that shard, and could evict a drained node that is one of its voters | Fixed: a shard that the control plane knows and that has no view here holds back every eviction. The views are read before the state |
+  | 2 | Medium | `apply` waited on its worker without saying so. The task that had just been given the state's lock could be stuck behind it, and with it every read that asks for the staleness bound | Fixed for all hooks, a new namespace's too: `block_in_place`. Test with one worker |
+  | 3 | Low | Opens are one after the other, and 30 s after its reservation a split is given up. Many splits at once can be given up | Left: nothing is lost, the admin asks again |
+  | 4 | Low, older | At the install of a snapshot the map comes before the shards are open | Left: such a write is refused. The hook's text says so |
+- **Not changed, owed (low):** a new namespace's shards are still opened inside `apply`: 2.2 to 2.5 s for three shards. A write can follow the answer at once, so the shards have to be there. *Default:* open them at the same time instead of one after the other.

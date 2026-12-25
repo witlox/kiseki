@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -80,7 +80,7 @@
+     /// node's control plane, as it does for a new namespace.
+     pub(crate) fn push(&self, job: Job) {
+         if let Job::Open { new, .. } = job {
+-            self.shared.pending().opening.insert(new);
++            let _ = new;
+         }
+         let taken = self.jobs.send(job);
+         taken.expect("a shard could not be opened here (see the panic before this)");

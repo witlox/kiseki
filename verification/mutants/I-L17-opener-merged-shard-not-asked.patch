@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -954,7 +954,8 @@
+         let inner = self.inner.lock().await;
+         let mapped = inner.namespaces.values().flat_map(|ns| &ns.shards);
+         let merged = inner.merged_shards.values().map(|m| &m.record);
+-        let shards = mapped.chain(merged).map(|s| s.shard_id).collect();
++        let _ = merged;
++        let shards = mapped.map(|s| s.shard_id).collect();
+         (shards, inner.prepared_splits.values().cloned().collect())
+     }
+ 

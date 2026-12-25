@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/opener.rs
++++ b/crates/kiseki-server/src/cluster_control/opener.rs
+@@ -44,7 +44,6 @@
+ 
+ impl Drop for Ended {
+     fn drop(&mut self) {
+-        self.0.pending().dead = true;
+         self.0.changed.notify_all();
+     }
+ }

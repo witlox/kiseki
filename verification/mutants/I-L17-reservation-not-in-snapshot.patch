@@ -1,6 +1,6 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1175,7 +1175,7 @@
+@@ -1210,7 +1210,7 @@
              inner.retention_holds = snap.retention_holds;
              inner.access_requests = snap.access_requests;
              inner.staleness = snap.staleness;

@@ -513,6 +513,10 @@ mod tests {
             ShardOwner::Merged(sid(11))
         );
         assert_eq!(follower.merged_into(sid(9)).await, [sid(10)]);
+        // Each of them can have a voter on a node that drains.
+        let mut all = follower.shards_and_splits().await.0;
+        all.sort_by_key(|s| s.0);
+        assert_eq!(all, [sid(9), sid(10), sid(11), sid(12)]);
         let shards = |map: &NamespaceShardMapStore| format!("{:?}", map.get("ns", TENANT));
         assert_eq!(shards(&map), shards(&live));
         assert_eq!(map.shard_count("ns"), Some(2));

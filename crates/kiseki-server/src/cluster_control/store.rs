@@ -27,6 +27,7 @@ use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
 
 use super::commands::ControlCommand;
+use super::opener::{Job, ShardOpener};
 use super::state_machine::ControlStateMachine;
 use super::types::{ControlResponse, ControlTypeConfig};
 
@@ -103,9 +104,18 @@ pub trait ApplyHook: Send + Sync + 'static {
 
     /// I-L17: a split of `parent` into itself and `new` is reserved, or was
     /// recorded before this node came by. The node opens `new` as a shard
-    /// that takes nothing before its birth. Default no-op.
+    /// that takes nothing before its birth. That takes a second or more, and
+    /// must not be waited for here. Default no-op.
     fn on_prepare_split(&self, parent: ShardId, new: ShardId) {
         let _ = (parent, new);
+    }
+
+    /// I-L17: the split that makes `new` is recorded. Called before the
+    /// gateway's map names `new`, and returns when `new` is open here: a key
+    /// must not be sent to a shard that is not there. At the install of a
+    /// snapshot the map comes first, and such a write is refused. Default no-op.
+    fn on_record_split(&self, new: ShardId) {
+        let _ = new;
     }
 
     /// I-L17: the split that was to make `new` was given up. Default no-op.
@@ -235,10 +245,9 @@ fn wall_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-pub struct ShardStoreApplyHook {
+/// Opens and closes this node's shards, each with its hydrator.
+struct Shards {
     raft_store: Arc<kiseki_log::RaftShardStore>,
-    /// This node's id — recorded for tracing only; the apply hook
-    /// no longer differentiates leader vs follower behavior.
     self_node_id: u64,
     /// Default shard config for new shards.
     config: kiseki_log::ShardConfig,
@@ -257,148 +266,31 @@ pub struct ShardStoreApplyHook {
     /// registry step (no shards are committed before boot reaches
     /// the attach point in any normal flow).
     hydrator_registry: std::sync::OnceLock<Arc<kiseki_composition::HydratorRegistry>>,
-    /// ADR-038: recall pNFS layouts naming a node when it starts
-    /// draining. Attached late, like the hydrator registry, because the
-    /// MDS layout manager is built after the control-plane Raft.
-    pnfs_recall: std::sync::OnceLock<PnfsDrainRecall>,
-    /// This node's native lease store (I-NG14), attached once the native
-    /// server exists. A replicated drain of this node puts it in drain
-    /// mode; a cancel takes it out.
-    lease_drain: std::sync::OnceLock<Arc<kiseki_gateway::native::lease_store::LeaseStore>>,
-    /// GH #192: gateway namespace registrar. Same late-attachment
-    /// shape as `hydrator_registry` (the gateway is constructed
-    /// after the control-plane Raft). Pre-attach applies (restart
-    /// log replay racing boot) are recovered by the explicit
-    /// `rehydrate_gateway_namespaces` drain pass the runtime runs
-    /// right after attaching — attach-then-drain leaves no window.
-    namespace_registrar: std::sync::OnceLock<Arc<dyn NamespaceRegistrar>>,
-    /// Raft runtime handle. GH #101: when this node is the assigned
-    /// `leader_node` for a freshly-created shard, the apply hook
-    /// spawns `initialize_shard` for it onto this runtime so per-shard
-    /// leadership distributes across nodes (rather than the control-
-    /// plane leader leading every shard). Spawned, never inline —
-    /// inline `Raft::initialize()` inside `create_shard` deadlocks the
-    /// apply pipeline (see the struct doc above).
-    raft_runtime: tokio::runtime::Handle,
+    /// Where the control plane runs, and with it the hydrators.
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
-impl ShardStoreApplyHook {
-    /// Build a hook bound to the given `RaftShardStore`. The
-    /// composition-hydrator registry is attached separately via
-    /// [`Self::attach_hydrator_registry`] because the registry
-    /// needs the gateway's `CompositionStore` handle which isn't
-    /// constructed until later in `runtime::run`.
-    #[must_use]
-    pub fn new(
-        raft_store: Arc<kiseki_log::RaftShardStore>,
-        self_node_id: u64,
-        raft_runtime: tokio::runtime::Handle,
-    ) -> Self {
-        Self {
-            raft_store,
-            self_node_id,
-            config: kiseki_log::ShardConfig::default(),
-            hydrator_registry: std::sync::OnceLock::new(),
-            pnfs_recall: std::sync::OnceLock::new(),
-            lease_drain: std::sync::OnceLock::new(),
-            namespace_registrar: std::sync::OnceLock::new(),
-            raft_runtime,
-        }
-    }
-
-    /// GH #101: the assigned `leader_node` initializes a fresh shard's
-    /// Raft membership so leadership distributes across nodes. Spawned
-    /// onto the Raft runtime (never inline — inline init deadlocks the
-    /// apply pipeline) with a bounded retry that absorbs the window
-    /// where peer replicas are still registering their local group.
-    /// Idempotent: a re-fired apply (snapshot install + tail catch-up)
-    /// re-spawns, but `initialize_membership` maps the already-
-    /// initialized `NotAllowed` to `Ok`.
-    fn spawn_initialize_as_leader(&self, shard_id: ShardId) {
-        let store = Arc::clone(&self.raft_store);
-        self.raft_runtime.spawn(async move {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            loop {
-                match store.initialize_shard_async(shard_id).await {
-                    Ok(()) => {
-                        tracing::info!(
-                            shard_id = %shard_id.0,
-                            "apply hook: initialized per-shard Raft membership as assigned leader (GH #101)",
-                        );
-                        return;
-                    }
-                    Err(e) if std::time::Instant::now() < deadline => {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        let _ = e;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            shard_id = %shard_id.0,
-                            error = %e,
-                            "apply hook: initialize_shard failed after 15s — shard will not accept writes",
-                        );
-                        return;
-                    }
-                }
+impl Shards {
+    /// What the opener's thread does with a job.
+    fn work(&self, job: Job) {
+        // A hydrator is a task of that runtime.
+        let _inside = self.runtime.get().map(tokio::runtime::Handle::enter);
+        match job {
+            Job::Open { parent, new } => {
+                let Some(tenant_id) = self.raft_store.shard_tenant(parent) else {
+                    tracing::error!(source = %parent.0, new = %new.0, "apply hook: a split of a shard that this node does not host; the new shard is not opened here");
+                    return;
+                };
+                self.create_shard_idempotent(new, tenant_id, Some(parent));
             }
-        });
-    }
-
-    /// Attach the composition-hydrator registry to an existing
-    /// hook. Once attached, every shard the apply hook locally
-    /// registers (on create or split) also gets a per-shard
-    /// hydrator task. Idempotent — calling twice keeps the first
-    /// registry.
-    pub fn attach_hydrator_registry(&self, registry: Arc<kiseki_composition::HydratorRegistry>) {
-        let _ = self.hydrator_registry.set(registry);
-    }
-
-    /// Attach this node's native lease store (ADR-042 §16.1 phase 6,
-    /// I-NG14), then apply the drain state already replicated, so a drain
-    /// applied before the native server existed is not missed.
-    pub fn attach_lease_drain(&self, leases: Arc<kiseki_gateway::native::lease_store::LeaseStore>) {
-        let _ = self.lease_drain.set(leases);
-        let draining = self
-            .raft_store
-            .draining_nodes()
-            .contains(&self.self_node_id);
-        self.sync_lease_drain(draining);
-    }
-
-    fn sync_lease_drain(&self, draining: bool) {
-        let Some(leases) = self.lease_drain.get() else {
-            return;
-        };
-        if draining {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            leases.begin_drain(now_ms);
-        } else {
-            leases.end_drain();
+            Job::Close(new) => {
+                if let Some(registry) = self.hydrator_registry.get() {
+                    registry.unregister(new);
+                }
+                // The id is never used again.
+                self.raft_store.retire_shard(new);
+            }
         }
-    }
-
-    /// ADR-038: attach this node's pNFS MDS layout manager, so a drain
-    /// applied here recalls the layouts that name the draining node's
-    /// data server. Idempotent.
-    ///
-    /// At attach the already-replicated draining set is applied, so a
-    /// drain applied before the layout manager existed is not missed.
-    pub fn attach_pnfs_recall(&self, recall: PnfsDrainRecall) {
-        let _ = self.pnfs_recall.set(recall);
-        if let Some(recall) = self.pnfs_recall.get() {
-            recall.sync(&self.raft_store.draining_nodes(), wall_ms());
-        }
-    }
-
-    /// GH #192: attach the gateway namespace registrar. Once
-    /// attached, every applied `CreateNamespace` (live submit, log
-    /// replay after restart, snapshot install) registers the
-    /// namespace with the local gateway's composition store.
-    /// Idempotent — calling twice keeps the first registrar.
-    pub fn attach_namespace_registrar(&self, registrar: Arc<dyn NamespaceRegistrar>) {
-        let _ = self.namespace_registrar.set(registrar);
     }
 
     /// `parent`: the shard whose split makes this one (I-L17).
@@ -471,6 +363,167 @@ impl ShardStoreApplyHook {
     }
 }
 
+pub struct ShardStoreApplyHook {
+    raft_store: Arc<kiseki_log::RaftShardStore>,
+    /// This node's id — recorded for tracing only; the apply hook
+    /// no longer differentiates leader vs follower behavior.
+    self_node_id: u64,
+    shards: Arc<Shards>,
+    /// Opens the shards of splits apart from the control plane's log.
+    opener: ShardOpener,
+    /// ADR-038: recall pNFS layouts naming a node when it starts
+    /// draining. Attached late, like the hydrator registry, because the
+    /// MDS layout manager is built after the control-plane Raft.
+    pnfs_recall: std::sync::OnceLock<PnfsDrainRecall>,
+    /// This node's native lease store (I-NG14), attached once the native
+    /// server exists. A replicated drain of this node puts it in drain
+    /// mode; a cancel takes it out.
+    lease_drain: std::sync::OnceLock<Arc<kiseki_gateway::native::lease_store::LeaseStore>>,
+    /// GH #192: gateway namespace registrar. Same late-attachment
+    /// shape as `hydrator_registry` (the gateway is constructed
+    /// after the control-plane Raft). Pre-attach applies (restart
+    /// log replay racing boot) are recovered by the explicit
+    /// `rehydrate_gateway_namespaces` drain pass the runtime runs
+    /// right after attaching — attach-then-drain leaves no window.
+    namespace_registrar: std::sync::OnceLock<Arc<dyn NamespaceRegistrar>>,
+    /// Raft runtime handle. GH #101: when this node is the assigned
+    /// `leader_node` for a freshly-created shard, the apply hook
+    /// spawns `initialize_shard` for it onto this runtime so per-shard
+    /// leadership distributes across nodes (rather than the control-
+    /// plane leader leading every shard). Spawned, never inline —
+    /// inline `Raft::initialize()` inside `create_shard` deadlocks the
+    /// apply pipeline (see the struct doc above).
+    raft_runtime: tokio::runtime::Handle,
+}
+
+impl ShardStoreApplyHook {
+    /// Build a hook bound to the given `RaftShardStore`. The
+    /// composition-hydrator registry is attached separately via
+    /// [`Self::attach_hydrator_registry`] because the registry
+    /// needs the gateway's `CompositionStore` handle which isn't
+    /// constructed until later in `runtime::run`.
+    #[must_use]
+    pub fn new(
+        raft_store: Arc<kiseki_log::RaftShardStore>,
+        self_node_id: u64,
+        raft_runtime: tokio::runtime::Handle,
+    ) -> Self {
+        let shards = Arc::new(Shards {
+            raft_store: Arc::clone(&raft_store),
+            self_node_id,
+            config: kiseki_log::ShardConfig::default(),
+            hydrator_registry: std::sync::OnceLock::new(),
+            runtime: std::sync::OnceLock::new(),
+        });
+        let opens = Arc::clone(&shards);
+        Self {
+            raft_store,
+            self_node_id,
+            shards,
+            opener: ShardOpener::start(move |job| opens.work(job)),
+            pnfs_recall: std::sync::OnceLock::new(),
+            lease_drain: std::sync::OnceLock::new(),
+            namespace_registrar: std::sync::OnceLock::new(),
+            raft_runtime,
+        }
+    }
+
+    /// GH #101: the assigned `leader_node` initializes a fresh shard's
+    /// Raft membership so leadership distributes across nodes. Spawned
+    /// onto the Raft runtime (never inline — inline init deadlocks the
+    /// apply pipeline) with a bounded retry that absorbs the window
+    /// where peer replicas are still registering their local group.
+    /// Idempotent: a re-fired apply (snapshot install + tail catch-up)
+    /// re-spawns, but `initialize_membership` maps the already-
+    /// initialized `NotAllowed` to `Ok`.
+    fn spawn_initialize_as_leader(&self, shard_id: ShardId) {
+        let store = Arc::clone(&self.raft_store);
+        self.raft_runtime.spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                match store.initialize_shard_async(shard_id).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            shard_id = %shard_id.0,
+                            "apply hook: initialized per-shard Raft membership as assigned leader (GH #101)",
+                        );
+                        return;
+                    }
+                    Err(e) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        let _ = e;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            shard_id = %shard_id.0,
+                            error = %e,
+                            "apply hook: initialize_shard failed after 15s — shard will not accept writes",
+                        );
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Attach the composition-hydrator registry to an existing
+    /// hook. Once attached, every shard the apply hook locally
+    /// registers (on create or split) also gets a per-shard
+    /// hydrator task. Idempotent — calling twice keeps the first
+    /// registry.
+    pub fn attach_hydrator_registry(&self, registry: Arc<kiseki_composition::HydratorRegistry>) {
+        let _ = self.shards.hydrator_registry.set(registry);
+    }
+
+    /// Attach this node's native lease store (ADR-042 §16.1 phase 6,
+    /// I-NG14), then apply the drain state already replicated, so a drain
+    /// applied before the native server existed is not missed.
+    pub fn attach_lease_drain(&self, leases: Arc<kiseki_gateway::native::lease_store::LeaseStore>) {
+        let _ = self.lease_drain.set(leases);
+        let draining = self
+            .raft_store
+            .draining_nodes()
+            .contains(&self.self_node_id);
+        self.sync_lease_drain(draining);
+    }
+
+    fn sync_lease_drain(&self, draining: bool) {
+        let Some(leases) = self.lease_drain.get() else {
+            return;
+        };
+        if draining {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            leases.begin_drain(now_ms);
+        } else {
+            leases.end_drain();
+        }
+    }
+
+    /// ADR-038: attach this node's pNFS MDS layout manager, so a drain
+    /// applied here recalls the layouts that name the draining node's
+    /// data server. Idempotent.
+    ///
+    /// At attach the already-replicated draining set is applied, so a
+    /// drain applied before the layout manager existed is not missed.
+    pub fn attach_pnfs_recall(&self, recall: PnfsDrainRecall) {
+        let _ = self.pnfs_recall.set(recall);
+        if let Some(recall) = self.pnfs_recall.get() {
+            recall.sync(&self.raft_store.draining_nodes(), wall_ms());
+        }
+    }
+
+    /// GH #192: attach the gateway namespace registrar. Once
+    /// attached, every applied `CreateNamespace` (live submit, log
+    /// replay after restart, snapshot install) registers the
+    /// namespace with the local gateway's composition store.
+    /// Idempotent — calling twice keeps the first registrar.
+    pub fn attach_namespace_registrar(&self, registrar: Arc<dyn NamespaceRegistrar>) {
+        let _ = self.namespace_registrar.set(registrar);
+    }
+}
+
 impl ApplyHook for ShardStoreApplyHook {
     fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
         let ids: std::collections::BTreeSet<u64> = draining.iter().map(|n| n.0).collect();
@@ -518,7 +571,8 @@ impl ApplyHook for ShardStoreApplyHook {
         shard_id: ShardId,
         leader_node: NodeId,
     ) {
-        self.create_shard_idempotent(shard_id, tenant_id, None);
+        self.shards
+            .create_shard_idempotent(shard_id, tenant_id, None);
         // GH #101: every node registers the group locally above; the
         // assigned `leader_node` additionally initializes membership so
         // it becomes this shard's Raft leader. Distributing the
@@ -557,21 +611,18 @@ impl ApplyHook for ShardStoreApplyHook {
     }
 
     fn on_prepare_split(&self, parent: ShardId, new: ShardId) {
-        let Some(tenant_id) = self.raft_store.shard_tenant(parent) else {
-            tracing::error!(source = %parent.0, new = %new.0, "apply hook: a split of a shard that this node does not host; the new shard is not opened here");
-            return;
-        };
-        self.create_shard_idempotent(new, tenant_id, Some(parent));
+        if let Ok(here) = tokio::runtime::Handle::try_current() {
+            let _ = self.shards.runtime.set(here);
+        }
+        self.opener.push(Job::Open { parent, new });
+    }
+
+    fn on_record_split(&self, new: ShardId) {
+        self.opener.wait_open(new);
     }
 
     fn on_abandon_split(&self, new: ShardId) {
-        if let Some(registry) = self.hydrator_registry.get() {
-            registry.unregister(new);
-        }
-        // It waits for the shard's supervisor, and the control plane's log must
-        // not wait for that. The id is never used again.
-        let store = Arc::clone(&self.raft_store);
-        std::thread::spawn(move || store.retire_shard(new));
+        self.opener.push(Job::Close(new));
     }
 }
 
@@ -1177,6 +1228,9 @@ impl OpenRaftControlStore {
                 hook.on_shard_members(*new_shard_id, new_members);
                 hook.on_prepare_split(*source_shard_id, *new_shard_id);
             }
+            ControlCommand::RecordSplit { new_shard_id, .. } => {
+                hook.on_record_split(*new_shard_id);
+            }
             ControlCommand::AbandonSplit { new_shard_id, .. } => {
                 hook.on_abandon_split(*new_shard_id);
             }
@@ -1197,8 +1251,6 @@ impl OpenRaftControlStore {
             | ControlCommand::RecordAccessRequest { .. }
             | ControlCommand::AnswerAccessRequest { .. }
             | ControlCommand::SetClusterProfile { .. }
-            // Every node opened the new shard when the split was prepared.
-            | ControlCommand::RecordSplit { .. }
             // Both shards stay open on every node.
             | ControlCommand::PrepareMerge { .. }
             | ControlCommand::RecordMerge { .. }
@@ -1473,6 +1525,7 @@ mod tests {
         #[derive(Default)]
         struct Recording {
             calls: std::sync::Mutex<Vec<String>>,
+            map: Arc<kiseki_control::shard_topology::NamespaceShardMapStore>,
         }
         impl ApplyHook for Recording {
             fn on_shard_members(&self, shard_id: ShardId, _: &[NodeId]) {
@@ -1488,6 +1541,11 @@ mod tests {
                     .unwrap()
                     .push(format!("split {:?}", new.0));
             }
+            fn on_record_split(&self, new: ShardId) {
+                let map = self.map.get("ns", OrgId(Uuid::nil())).unwrap();
+                let call = format!("record {:x}, {} mapped", new.0.as_u128(), map.shards.len());
+                self.calls.lock().unwrap().push(call);
+            }
         }
         let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
         let registry = listener.registry();
@@ -1502,7 +1560,7 @@ mod tests {
             Arc::clone(&hook) as Arc<dyn ApplyHook>,
             true,
             None,
-            None,
+            Some(Arc::clone(&hook.map)),
             None,
         )
         .await
@@ -1547,12 +1605,94 @@ mod tests {
         store.submit(split(7, root_mid)).await.expect("committed");
         store.submit(split(7, root_mid)).await.expect("committed");
         assert_eq!(hook.calls.lock().unwrap().len(), 2, "{:?}", hook.calls);
+        // The gateway's map names the new shard only once the hook returns.
+        let prepared = store
+            .state()
+            .prepared_split(source)
+            .await
+            .expect("reserved");
+        store.submit(prepared.record()).await.expect("committed");
+        let last = hook.calls.lock().unwrap().pop();
+        assert_eq!(last.as_deref(), Some("record 7, 1 mapped"));
+        let map = hook.map.get("ns", OrgId(Uuid::nil())).unwrap();
+        assert_eq!(map.shards.len(), 2);
         // The new shard is polled from a node's start on, too.
         let mut shards = Vec::new();
         let registrar = RecordingRegistrar::default();
         let registered = store.rehydrate_gateway_namespaces(&registrar, |s| shards.push(s));
         assert_eq!(registered.await, 1);
         assert_eq!(shards, [source, ShardId(Uuid::from_u128(7))]);
+    }
+
+    /// While a hook waits, the other tasks of its worker go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_hook_that_waits_does_not_hold_up_its_worker() {
+        struct Waits(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+        impl ApplyHook for Waits {
+            fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {
+                let soon = std::time::Duration::from_secs(20);
+                let told = self.0.lock().unwrap().recv_timeout(soon);
+                told.expect("the other task ran");
+            }
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let peers = BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let hook = Arc::new(Waits(std::sync::Mutex::new(told)));
+        let store =
+            OpenRaftControlStore::new(1, &peers, None, &registry, hook, true, None, None, None);
+        let store = Arc::new(store.await.expect("control store").elected().await);
+        let submits = Arc::clone(&store);
+        let submit = async move {
+            submits
+                .submit(two_shard_create("ns", OrgId(Uuid::nil())))
+                .await
+        };
+        let submit = tokio::spawn(submit);
+        // On the one worker, once the hook waits there.
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                tell.send(()).unwrap();
+            }
+        });
+        submit.await.unwrap().expect("applied");
+        let applied = store.raft().wait(Some(std::time::Duration::from_secs(20)));
+        let last = store.state().inner.lock().await.last_applied_log;
+        let applied = applied.metrics(|m| m.last_applied >= last, "applied").await;
+        applied.expect("the hook came back");
+    }
+
+    /// The control plane's log does not wait while a split's shard is opened.
+    /// Once the split is recorded the shard is there, and one that was given up
+    /// is closed, in whatever hurry both come.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_splits_shard_is_opened_apart_from_the_log() {
+        let dir = tempfile::tempdir().expect("dir");
+        let peers = BTreeMap::new();
+        let shards = kiseki_log::RaftShardStore::new(1, peers, Some(dir.path().to_path_buf()));
+        let shards = Arc::new(shards);
+        let runtime = shards.raft_runtime_handle();
+        let hook = ShardStoreApplyHook::new(Arc::clone(&shards), 1, runtime);
+        let id = |n| ShardId(Uuid::from_u128(n));
+        hook.on_create_namespace("ns", OrgId(Uuid::nil()), id(1), NodeId(1));
+        assert!(shards.has_shard(id(1)));
+
+        hook.on_prepare_split(id(1), id(2));
+        // Its databases are made on disk, which takes many times longer.
+        assert!(!shards.has_shard(id(2)), "the log waited for the shard");
+        // A shard that is split off a shard that is not open yet.
+        hook.on_prepare_split(id(2), id(3));
+        hook.on_prepare_split(id(1), id(4));
+        hook.on_abandon_split(id(4));
+        hook.on_record_split(id(3));
+        assert!(shards.has_shard(id(2)) && shards.has_shard(id(3)));
+        hook.on_prepare_split(id(1), id(5));
+        hook.on_record_split(id(5));
+        assert!(!shards.has_shard(id(4)), "it was given up");
+        // Its runtime must not end in async code.
+        std::mem::forget(shards);
     }
 
     /// Single-node smoke: create namespace via Raft, observe it in

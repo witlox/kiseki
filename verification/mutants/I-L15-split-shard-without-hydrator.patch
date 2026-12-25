@@ -1,6 +1,6 @@
 --- a/crates/kiseki-server/src/cluster_control/store.rs
 +++ b/crates/kiseki-server/src/cluster_control/store.rs
-@@ -1138,7 +1138,6 @@
+@@ -1189,7 +1189,6 @@
          for merged in snap.merged_shards.values() {
              register_shard(merged.record.shard_id);
          }

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -479,8 +479,7 @@
+ /// I-L17: nor while a shard that a split is about to make has a slot on it.
+ fn drain_complete(target: u64, slots: &Slots, rows_by_shard: &[Option<ChunkRows>]) -> bool {
+     let member = |p: &PreparedSplit| p.members.iter().any(|m| m.0 == target);
+-    !slots.unseen
+-        && evictable(target, &slots.views)
++    evictable(target, &slots.views)
+         && !slots.splits.iter().any(member)
+         && rows_by_shard
+             .iter()
