@@ -1,0 +1,13 @@
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -636,9 +636,7 @@
+     /// [`LogError::ForwardToLeader`] or [`LogError::LeaderUnavailable`]: not
+     /// proposed. [`LogError::Unavailable`]: it may be in the log or get there.
+     async fn propose_as_leader(&self, cmd: LogCommand) -> Result<LogResponse, LogError> {
+-        let Some(term) = self.leading_term() else {
+-            return Err(led_by(self.current_leader_id(), self.shard_id));
+-        };
++        let term = self.leading_term().unwrap_or(0);
+         let refused = match self.raft.client_write(cmd).await {
+             Ok(done) => return Ok(done.data),
+             Err(refused) => refused,

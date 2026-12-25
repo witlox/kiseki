@@ -18498,3 +18498,24 @@ The first item of availability after D4 (`I-CS2` and `I-L17` are the lemmas it t
   | 3 | Low | Opens are one after the other, and 30 s after its reservation a split is given up. Many splits at once can be given up | Left: nothing is lost, the admin asks again |
   | 4 | Low, older | At the install of a snapshot the map comes before the shards are open | Left: such a write is refused. The hook's text says so |
 - **Not changed, owed (low):** a new namespace's shards are still opened inside `apply`: 2.2 to 2.5 s for three shards. A write can follow the answer at once, so the shards have to be there. *Default:* open them at the same time instead of one after the other.
+
+### A write that had been proposed was sent a second time (2026-12-25)
+
+Found by the review of the design for `I-L16`, slice E. It breaks `I-L16` and `I-C2`. No verdict moves.
+
+- **Before:** a gateway sends an append, or the release of a chunk reference, to the shard's leader if this node answers
+  "ask the leader" (`append_forwarding_to`, `ChangeSender::release`). Openraft gives that answer in three cases: the node did
+  not lead; it is handing the lead over, and takes no write; or it led, put the entry into its log, was cut off, and came back by
+  a snapshot of the next leader. In the third case the entry can be committed. It was then sent and applied again. For a release that means a count that is one too low, and a
+  chunk that is freed while an object still has it.
+- **Shown** by `an_append_that_may_be_in_the_log_is_not_for_the_leader`: a leader with an entry that is not committed yet, and a
+  snapshot of the next leader that covers it. Red before the fix.
+- **Fixed:** `OpenRaftLogStore::propose_as_leader`. A node names the leader only if it did not lead, or if it still leads in the same term: then it lost
+  no entry, and is handing over. Everything else has no known outcome, and is `Unavailable`. A release is not sent again after that. A flush, a rename and a
+  removal over NFS still are, which slice E of `I-L16` is for.
+- **Architect default:** if a leader loses its place while a write waits, that write is now answered 503 where it was
+  forwarded before, and a release is given up with an error in the log. That leaves a chunk that nobody frees; the other way loses one.
+- **Mutants:** `I-C2-proposed-and-then-forwarded`, `I-C2-proposed-without-the-lead`, `I-C2-hand-over-has-no-outcome`.
+- **Review (adversary):** the hole is closed. It found the third case, in which the first version refused writes and lost releases while a drain hands a
+  shard over. The control plane and the audit log also send commands again, and that does no harm there: they are known by a number, a key or a
+  state that is there already.
