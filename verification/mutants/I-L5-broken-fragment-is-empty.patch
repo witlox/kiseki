@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/server.rs
++++ b/crates/kiseki-chunk-cluster/src/server.rs
+@@ -546,7 +546,7 @@
+                 Ok(bytes) => Ok(self.envelope_from_bytes(chunk_id, bytes)),
+                 // Only then. The writer of an EC chunk has a record without
+                 // data: that is not the answer for a fragment that is broken.
+-                Err(ChunkError::NotFound(_)) => self.local.read_chunk(&chunk_id, None).await,
++                Err(_) if chunk_id.0.len() == 32 => self.local.read_chunk(&chunk_id, None).await,
+                 Err(e) => Err(e),
+             }
+         } else {

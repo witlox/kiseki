@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -594,7 +594,7 @@
+                 .is_empty()
+         {
+             self.flush()?;
+-            got = self.device.alloc_in_tier(size, tier);
++            drop(self.device.alloc_in_tier(size, tier));
+         }
+         got.map_err(|e| ChunkError::Io(e.to_string()))
+     }

@@ -18519,3 +18519,43 @@ Found by the review of the design for `I-L16`, slice E. It breaks `I-L16` and `I
 - **Review (adversary):** the hole is closed. It found the third case, in which the first version refused writes and lost releases while a drain hands a
   shard over. The control plane and the audit log also send commands again, and that does no harm there: they are known by a number, a key or a
   state that is there already.
+
+### A killed node lost chunks it had acknowledged, or wrote over them (2026-12-25)
+
+Found by the scenario for `I-L16`, slice E: three servers, the leader killed three times under load, 10,804 acknowledged names.
+One object answered 500 on the node that had been killed. It breaks `I-C8`, and with it `I-L5` and (D). No verdict of a lemma moves: `I-L5` is WIRED already.
+
+- **What was wrong,** each shown by a test that failed:
+  1. The device's space map is written every 100 ms. After a kill it could be older than the chunk records. The node believed the map, and gave the space of
+     acknowledged chunks to new ones.
+  2. The records were not with the operating system either. `FjallMetaStore` asked fjall for no durability at all, which leaves them in the library's own buffer. A
+     kill lost them, on a quiet node however long ago they were written, because the periodic sync and the hook for a client's `fsync` synced the device only. Two sibling stores had been corrected for exactly this.
+  3. Two changes of one record could be stored in the other order: in 102 of 200 rounds with eight writers, what was stored was not what was in memory. The next start then had a count that is too
+     low, and could free a chunk in use (`I-C2`), or a fragment's old place.
+  4. The space of a replaced or removed record was free before the change was stored.
+  5. With replication, a node whose own copy cannot be read answered with that error, although two others had the chunk. With erasure coding, the node that wrote the chunk
+     answered with an empty fragment 0 if the real one was broken.
+  6. A raw device that did not open at the start was left out. Every record after it then pointed into another device.
+  7. Who lost the race to store a chunk left its copy on the device for good.
+- **Fixed:** records go to the operating system before the acknowledgement; the store takes the space of every record when it is opened; one writer at a time changes
+  a record, on the disk and then in memory; space is free only after the change of its record is synced; the periodic task and the hook sync data and records; the reads ask others; the race's loser frees its copy.
+- **Architect default:** a node does not start if one of its raw devices does not open. Before, it started and damaged its data.
+- **What was wrong in the documents:** `I-C8` was marked ENFORCED on 2026-12-13, because the store syncs with each write by default. The server switches that off. It is PARTIAL now. Corrected in
+  `invariants.md`, the map and ADR-029. `docs/operations/durability.md` said that a killed process loses nothing. For the chunk store that is true since this change.
+- **Tests:** thirteen new ones. **Mutants:** 18, all killed: `I-C2-two-changes-at-once` and seventeen `I-L5-*`.
+- **Review (adversary):** the first version had only the first fix and half of the fifth. The review found the second, which undid it, that its test closed the store instead of killing it, and the rest except the race's leftover. A second review of the rework found no
+  fault in its locks, its order or what it frees. Taken from it: a full device flushes and tries again, a fragment's length is checked too, a flush that fails has a test, and texts.
+- **Not shown by a test:** that the records are synced before their space is free. The test makes the device's sync fail, not theirs.
+- **Not measured:** the cost. The records' journal is now synced every 100 ms, and changes of records wait for that.
+- **Owed:**
+  - *Before `I-C8` can be ENFORCED:* nothing notices if `KISEKI_RAW_DEVICES` is given in another order, or shorter (**to be done right after slice E of `I-L16`**: an operator with a dead disk is led
+    to it, and the start error can only warn). *Default for the build (architect):* the store writes down which devices it has, by the id in the superblock, their size and their order. At the start each device takes
+    the place it had, whatever the order of the list, and a new one comes last. A device that is not there keeps its place and takes no data, and records that point to it are not loaded, so that
+    the repair stores those chunks again (`I-D1`, F-I4). The node starts.
+  - A broken copy still counts as a copy: for `min_acks` when a chunk is written again, and for the repair. It is not replaced, and the node asks the others at every read (default: a read that finds it writes the good copy over it).
+  - A chunk's bytes on the device have a checksum, but its record does not say which. Another write's bytes of the same length pass, and only decryption refuses them (default: the checksum in the record). It needs a power
+    loss now, or damage from before this change.
+  - Space without a record is never reclaimed; the scrub only logs that it ran (default: free it when the store is opened, where all records are known). What was released in
+    the last two intervals before a stop is lost that way, also with a clean stop.
+  - With erasure coding, the nonce, tag and epochs of another node's fragment (`envelope_meta`) are in a store that nothing syncs. After a power loss a node can answer with zeros for them, and the
+    read takes them from whoever answers first (default: sync that store with the others, and pass over an answer without them).

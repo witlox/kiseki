@@ -47,6 +47,13 @@ pub trait DeviceBackend: Send + Sync {
     /// Free an extent, returning blocks to the free pool.
     fn free(&self, extent: &Extent) -> Result<(), AllocError>;
 
+    /// Take the space of `extents`, whatever the stored space map says of it.
+    /// The map reaches the device with [`sync`](Self::sync) only, so after a
+    /// crash it can say "free" of space that a record names. Whoever keeps
+    /// records calls this before it allocates. Returns how many blocks the map
+    /// had free.
+    fn reserve(&self, extents: &[Extent]) -> u64;
+
     /// Sync all pending writes to stable storage.
     fn sync(&self) -> Result<(), BlockError>;
 

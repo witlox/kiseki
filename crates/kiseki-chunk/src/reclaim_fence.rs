@@ -2,7 +2,8 @@
 //! decision 4, "Alternative C"; D28e).
 //!
 //! While any retention hold exists anywhere in the cluster, no node
-//! physically reclaims chunk data. Every reclaim path ends in the node's
+//! reclaims chunk data. (A chunk is reclaimed when its record is removed. Its
+//! space can be free a moment later, when that removal is synced.) Every reclaim path ends in the node's
 //! local store ([`crate::SyncBridge`]) through `delete_fragment` or `gc`,
 //! so the fence is consulted there and nothing can go around it.
 //!

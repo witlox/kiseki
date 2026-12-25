@@ -119,7 +119,7 @@ an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
 Kernel coverage is **146/164** referenced from production (18 orphaned,
-18 allowlisted, 8 wrapper-only, 25 test-only, re-measured 2026-12-25, after
+18 allowlisted, 8 wrapper-only, 27 test-only, re-measured 2026-12-25, after
 the new `key_before` and `key_in_range` came with their caller
 `key_in_shard_range_bytes32`, and before that
 the new `intent_follows` and `intent_enters` came with their callers

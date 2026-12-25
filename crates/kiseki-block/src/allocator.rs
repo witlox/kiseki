@@ -219,6 +219,36 @@ impl BitmapAllocator {
         Ok(())
     }
 
+    /// Take the blocks of `extents`, free or not. Returns how many were free:
+    /// the bitmap that was loaded is older than whatever names those. An extent
+    /// that is not on this device is skipped, and logged.
+    pub fn reserve(&mut self, extents: &[Extent]) -> u64 {
+        let bs = u64::from(self.block_size);
+        let mut were_free = 0;
+        for extent in extents {
+            let (first, count) = (extent.offset / bs, extent.length.div_ceil(bs));
+            if !free_range_in_bounds(first, count, self.total_blocks) {
+                tracing::error!(
+                    offset = extent.offset,
+                    length = extent.length,
+                    total_blocks = self.total_blocks,
+                    "block reserve: extent beyond device",
+                );
+                continue;
+            }
+            for block in first..first + count {
+                if !self.get_bit(block) {
+                    self.set_bit(block, true);
+                    were_free += 1;
+                }
+            }
+        }
+        if were_free > 0 {
+            self.rebuild_free_list();
+        }
+        were_free
+    }
+
     /// Get the raw bitmap bytes (for writing to device).
     #[must_use]
     pub fn bitmap_bytes(&self) -> &[u8] {
@@ -342,6 +372,22 @@ mod tests {
 
         alloc.free(&ext).unwrap();
         assert_eq!(alloc.free_blocks(), 1024);
+    }
+
+    #[test]
+    fn reserved_blocks_are_not_given_out() {
+        let mut alloc = BitmapAllocator::new(10, 4096);
+        let first = alloc.alloc(4096).unwrap();
+        let taken = Extent::new(2 * 4096, 3 * 4096);
+        let not_here = Extent::new(9 * 4096, 2 * 4096);
+        assert_eq!(alloc.reserve(&[first, taken, not_here]), 3);
+        assert_eq!(alloc.reserve(&[first, taken]), 0);
+        assert_eq!(alloc.used_bytes(), 4 * 4096);
+        let rest: Vec<u64> = std::iter::from_fn(|| alloc.alloc(4096).ok())
+            .map(|e| e.offset / 4096)
+            .collect();
+        assert_eq!(rest.len(), 6);
+        assert!(rest.iter().all(|b| ![0, 2, 3, 4].contains(b)), "{rest:?}");
     }
 
     #[test]

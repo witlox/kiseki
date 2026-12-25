@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -656,7 +656,6 @@
+             return Err(ChunkError::Io(e.to_string()));
+         }
+ 
+-        let _changing = self.one_at_a_time(chunk_id);
+         self.meta.put_fragment(&FragmentRecord {
+             chunk_id: chunk_id.0,
+             fragment_index,

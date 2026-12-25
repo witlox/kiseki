@@ -25,9 +25,9 @@
 //!
 //! - `sync_per_write = true`  → `WriteBatch.durability(Some(SyncAll))`
 //!   (per-write fsync; POSIX-immediate semantics)
-//! - `sync_per_write = false` → `WriteBatch` default durability
-//!   (no fsync per commit; the runtime's periodic flush task
-//!   forces the WAL fsync at a bounded cadence)
+//! - `sync_per_write = false` → `WriteBatch.durability(Some(Buffer))`
+//!   (with the operating system at commit, so a killed process loses
+//!   nothing; the runtime's periodic flush task syncs at a bounded cadence)
 //!
 //! The gateway's `fsync_pending` hook gets a [`FjallMetaFlusher`]
 //! handle clone so explicit `fsync(2)` from FUSE / NFS clients
@@ -112,15 +112,19 @@ impl FjallMetaStore {
     }
 
     /// Build a fresh batch with the durability mode the
-    /// `sync_per_write` flag dictates. `None` durability =
-    /// "queue the WAL bytes; periodic flusher fsyncs".
+    /// `sync_per_write` flag dictates.
+    ///
+    /// `Buffer`, NOT `None`: with `None` the record stays in fjall's own
+    /// buffer, and a server that is killed loses chunks it has acknowledged.
+    /// The page cache is what I-L5 counts on; the periodic flusher bounds what
+    /// a power loss takes.
     fn batch_for_write(&self) -> OwnedWriteBatch {
         let durability = if self.sync_per_write.load(Ordering::Relaxed) {
-            Some(PersistMode::SyncAll)
+            PersistMode::SyncAll
         } else {
-            None
+            PersistMode::Buffer
         };
-        self.db.batch().durability(durability)
+        self.db.batch().durability(Some(durability))
     }
 
     // -- Chunk-record operations -------------------------------------

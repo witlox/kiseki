@@ -528,6 +528,25 @@ fn nfs_security_gate(
     )
 }
 
+/// All of them, or the server does not start. Where a chunk is, is counted
+/// over all devices in their order. With one left out, every record after it
+/// points into another device, and its space is then freed or written over
+/// there.
+fn open_raw_devices(paths: &[String]) -> Result<Vec<Arc<dyn kiseki_block::DeviceBackend>>, String> {
+    let open = |path: &String| {
+        let device = kiseki_block::RawBlockDevice::open_or_init(std::path::Path::new(path));
+        match device {
+            Ok(device) => Ok(Arc::new(device) as _),
+            Err(e) => Err(format!(
+                "raw device {path} cannot be opened: {e}. Do not take it out \
+                 of KISEKI_RAW_DEVICES, and do not change the order: the data \
+                 on the other devices would be overwritten"
+            )),
+        }
+    };
+    paths.iter().map(open).collect()
+}
+
 /// The S3 and NFS listeners' TLS: as [`listener_tls`], and a client
 /// certificate naming a tenant other than `bootstrap` fails the
 /// handshake (I-T1). Both surfaces serve every request as the bootstrap
@@ -1757,7 +1776,8 @@ pub async fn run_main(
     // both the chunk-store section below and the composition-store
     // section further down can write into the same scope.
     let mut comp_flusher_for_fsync: Option<kiseki_composition::persistent::FjallFlusher> = None;
-    let mut chunk_device_for_fsync: Option<std::sync::Arc<dyn kiseki_block::DeviceBackend>> = None;
+    let mut chunk_device: Option<std::sync::Arc<dyn kiseki_block::DeviceBackend>> = None;
+    let mut chunk_flusher_for_fsync: Option<kiseki_chunk::ChunkFlusher> = None;
 
     // GH #39 wiring: the `io_uring` Cargo feature on `kiseki-block`
     // adds a `UringFileBackedDevice` alongside `FileBackedDevice`.
@@ -1826,33 +1846,13 @@ pub async fn run_main(
             kiseki_block::open_or_init_device(&dev_path, size)
                 .map_err(|e| format!("chunk device backend init: {e}"))?
         } else {
-            let mut members: Vec<std::sync::Arc<dyn kiseki_block::DeviceBackend>> = Vec::new();
-            for dev_path in &cfg.raw_devices {
-                match kiseki_block::RawBlockDevice::open_or_init(std::path::Path::new(dev_path)) {
-                    Ok(d) => members.push(std::sync::Arc::new(d)),
-                    Err(e) => {
-                        tracing::error!(
-                            device = dev_path,
-                            error = %e,
-                            "raw device open failed — excluding from pool",
-                        );
-                    }
-                }
-            }
-            if members.is_empty() {
-                return Err(format!(
-                    "KISEKI_RAW_DEVICES set ({} device(s)) but none could be opened",
-                    cfg.raw_devices.len()
-                )
-                .into());
-            }
+            let members = open_raw_devices(&cfg.raw_devices)?;
             let n_members = members.len();
             let pool = kiseki_block::DevicePool::new(members)
                 .map_err(|e| format!("device pool init: {e}"))?;
             let total = kiseki_block::DeviceBackend::capacity(&pool).1;
             tracing::info!(
                 devices = n_members,
-                configured = cfg.raw_devices.len(),
                 total_gb = total / (1024 * 1024 * 1024),
                 "chunk store: raw block-device pool (KISEKI_RAW_DEVICES)",
             );
@@ -1873,11 +1873,12 @@ pub async fn run_main(
         // recovered by the under-replication scrub when the node
         // returns. See `PersistentChunkStore::sync_per_write` doc.
         store.set_sync_per_write(false);
-        let device_for_flush = store.device_handle();
+        let flusher = store.flusher();
         // Capture for the gateway `fsync_pending` hook so explicit
-        // `fsync(2)` from FUSE / NFS clients forces a real device
-        // sync rather than waiting for the periodic task.
-        chunk_device_for_fsync = Some(std::sync::Arc::clone(&device_for_flush));
+        // `fsync(2)` from FUSE / NFS clients forces a real sync of
+        // data and records rather than waiting for the periodic task.
+        chunk_flusher_for_fsync = Some(flusher.clone());
+        chunk_device = Some(store.device_handle());
         let flush_interval_ms = std::env::var("KISEKI_CHUNK_FLUSH_INTERVAL_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -1888,8 +1889,8 @@ pub async fn run_main(
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let device = std::sync::Arc::clone(&device_for_flush);
-                let res = tokio::task::spawn_blocking(move || device.sync())
+                let flusher = flusher.clone();
+                let res = tokio::task::spawn_blocking(move || flusher.flush())
                     .await
                     .ok()
                     .and_then(Result::ok);
@@ -1975,7 +1976,7 @@ pub async fn run_main(
     // These feed the cluster aggregator and `kiseki-admin capacity`.
     {
         let stats_store = Arc::clone(&local_chunk_store);
-        let stats_device = chunk_device_for_fsync.clone();
+        let stats_device = chunk_device.clone();
         let g_used = metrics.storage_device_used_bytes.clone();
         let g_total = metrics.storage_device_total_bytes.clone();
         let g_logical = metrics.storage_logical_bytes.clone();
@@ -3313,13 +3314,13 @@ pub async fn run_main(
         }));
         tracing::info!("fsync hook: composition store (fjall) registered");
     }
-    if let Some(device) = chunk_device_for_fsync {
+    if let Some(flusher) = chunk_flusher_for_fsync {
         gw.register_fsync_hook(std::sync::Arc::new(move || {
-            device.sync().map_err(|e| {
+            flusher.flush().map_err(|e| {
                 kiseki_gateway::error::GatewayError::Upstream(format!("chunk fsync: {e}"))
             })
         }));
-        tracing::info!("fsync hook: chunk-store device registered");
+        tracing::info!("fsync hook: chunk store (device and records) registered");
     }
     if let Some(flusher) = small_flusher_for_fsync {
         // #212: the small-object store runs on group commit by default;
@@ -5085,7 +5086,26 @@ mod startup_peer_verdict_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::nfs_security_gate;
+    use super::{nfs_security_gate, open_raw_devices};
+
+    /// I-C8. A pool without one of its devices counts every place after it
+    /// from another start.
+    #[test]
+    fn a_node_does_not_start_without_one_of_its_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["a", "gone", "b"].map(|name| {
+            let path = dir.path().join(name);
+            if name != "gone" {
+                let file = std::fs::File::create(&path).unwrap();
+                file.set_len(32 << 20).unwrap();
+            }
+            path.to_str().unwrap().to_owned()
+        });
+        let refused = open_raw_devices(&paths).err().expect("it starts");
+        assert!(refused.contains("gone"), "{refused}");
+        let there = [paths[0].clone(), paths[2].clone()];
+        assert_eq!(open_raw_devices(&there).unwrap().len(), 2);
+    }
 
     /// ADR-038 §D4.2.4 and I-T1: a TLS cluster refuses the plaintext NFS
     /// fallback, since another tenant could reach the bootstrap tenant's

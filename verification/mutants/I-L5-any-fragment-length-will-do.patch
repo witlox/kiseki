@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1069,7 +1069,7 @@
+         };
+         let bytes = self.device.read(&extent);
+         let bytes = bytes.map_err(|e| ChunkError::Io(e.to_string()))?;
+-        as_long_as_recorded(&bytes, data_bytes)?;
++        as_long_as_recorded(&[], data_bytes.min(0))?;
+         Ok(bytes)
+     }
+ 

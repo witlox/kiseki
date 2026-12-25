@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-chunk/src/persistent_store.rs b/crates/kiseki-chunk/src/persistent_store.rs
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -976,7 +976,7 @@
+@@ -946,7 +946,7 @@
          for (id, extents, pool_name, data_bytes) in &to_remove {
              // I-C2b: each chunk's free runs inside the reclaim fence; the
              // sweep stops at the first refusal.
 -            let ran = fenced(&mut || {
 +            let ran = (|f: &mut dyn FnMut()| { f(); true })(&mut || { // MUTANT: the persistent sweep frees without the fence
-                 // Free every extent for this chunk; only drop metadata if
-                 // ALL frees succeed. A partial-free leaves the in-memory
-                 // entry in place so a future GC retries cleanly.
+                 // The record first: as long as it is there, nobody else may
+                 // write where it points. If it stays, the next gc tries again.
+                 if let Err(e) = self.meta.remove_chunk(id) {

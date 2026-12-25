@@ -43,7 +43,7 @@ pub use ec::EcEncoded;
 pub use error::ChunkError;
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-rocm", test))]
 pub use gpu_direct::{GpuBackend, GpuDmaAllocator, GpuDmaBuffer, MockDmaAllocator};
-pub use persistent_store::PersistentChunkStore;
+pub use persistent_store::{ChunkFlusher, PersistentChunkStore};
 pub use pool::{select_pool_for_write, AffinityPool, DeviceClass, DurabilityStrategy};
 pub use reclaim_fence::ReclaimFence;
 pub use small_object_store::{SmallObjectFlusher, SmallObjectStore};

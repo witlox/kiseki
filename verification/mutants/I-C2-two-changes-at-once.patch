@@ -1,0 +1,10 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -469,7 +469,6 @@
+         chunk_id: &ChunkId,
+         change: impl FnOnce(&mut ChunkRecord) -> Result<(), ChunkError>,
+     ) -> Result<Option<u64>, ChunkError> {
+-        let _changing = self.one_at_a_time(chunk_id);
+         self.change_record_held(chunk_id, change)
+     }
+ 

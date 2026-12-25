@@ -309,6 +309,11 @@ impl DeviceBackend for FileBackedDevice {
         alloc.free(extent)
     }
 
+    fn reserve(&self, extents: &[Extent]) -> u64 {
+        let mut alloc = self.allocator.lock().lock_or_die("file.allocator");
+        alloc.reserve(extents)
+    }
+
     fn sync(&self) -> Result<(), BlockError> {
         self.flush_bitmap()?;
         let file = self.file.lock().lock_or_die("file.file");

@@ -1027,11 +1027,17 @@ impl AsyncChunkOps for ClusteredChunkStore {
         // collects ≥data shards from peers and decodes the original
         // ciphertext. Replication mode keeps the local fast-path —
         // there the local store has the WHOLE chunk by construction.
+        // What this node says if no other one has the chunk.
+        let mut here = None;
         if !matches!(self.cfg.ec_strategy, crate::ec::EcStrategy::Ec { .. }) {
             match self.local.read_chunk(chunk_id, original_len).await {
                 Ok(env) => return Ok(env),
-                Err(ChunkError::NotFound(_)) => {} // fall through to fabric
-                Err(other) => return Err(other),
+                Err(ChunkError::NotFound(_)) => {}
+                // One copy that cannot be read is what the others are for.
+                Err(e) => {
+                    tracing::warn!(chunk_id = %chunk_id, error = %e, "this node's copy cannot be read, asking the others");
+                    here = Some(e);
+                }
             }
         }
 
@@ -1072,7 +1078,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
         // hangs we observed on the 3-node compose. Surfacing the
         // real error class lets the caller decide retry/give-up
         // policy instead of inferring "data is gone".
-        let mut transient_error: Option<ChunkError> = None;
+        let mut transient_error: Option<ChunkError> = here;
         for peer in &self.peers {
             match tokio::time::timeout(self.cfg.get_timeout, peer.get_fragment(*chunk_id, 0)).await
             {
@@ -1179,6 +1185,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
+    use kiseki_chunk::persistent_store::PersistentChunkStore;
     use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy};
     use kiseki_chunk::store::ChunkStore;
     use kiseki_chunk::SyncBridge;
@@ -1560,6 +1567,35 @@ mod tests {
 
     /// Read prefers local — does not call peers when the chunk is
     /// stored locally.
+    #[tokio::test]
+    async fn read_falls_back_to_peer_when_the_local_copy_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, meta) = (dir.path().join("chunks.dev"), dir.path().join("meta"));
+        let env = make_envelope(0x55);
+        let local = PersistentChunkStore::init(&device, &meta, 64 << 20).unwrap();
+        let local: Arc<dyn AsyncChunkOps> = Arc::new(SyncBridge::new(local));
+        local.write_chunk(env.clone(), "p").await.unwrap();
+        // Its bytes on the disk change.
+        let mut disk = std::fs::read(&device).unwrap();
+        let sealed = &env.ciphertext;
+        let at = disk.windows(sealed.len()).position(|w| w == &sealed[..]);
+        disk[at.unwrap()] ^= 1;
+        std::fs::write(&device, disk).unwrap();
+
+        let p2 = MockPeer::new("node2");
+        let store = ClusteredChunkStore::new(
+            local,
+            vec![Arc::clone(&p2) as Arc<dyn FabricPeer>],
+            ClusterCfg::new(OrgId(uuid::Uuid::nil()), "p"),
+        );
+        // Nobody has it: the error is about this copy, not "no such chunk".
+        let alone = store.read_chunk(&env.chunk_id, None).await;
+        assert!(matches!(alone, Err(ChunkError::Io(_))), "{alone:?}");
+        p2.store.lock().unwrap().insert(env.chunk_id, env.clone());
+        let read = store.read_chunk(&env.chunk_id, None).await.unwrap();
+        assert_eq!(read.ciphertext, env.ciphertext);
+    }
+
     #[tokio::test]
     async fn read_prefers_local_and_does_not_query_peers_on_hit() {
         let local = local_bridge("p");

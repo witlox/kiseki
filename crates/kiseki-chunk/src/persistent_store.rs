@@ -53,6 +53,7 @@ struct ChunkEntry {
 /// on restart, so we don't keep a copy in RAM.
 struct FragmentEntry {
     extent: Extent,
+    data_bytes: u64,
 }
 
 /// Build the in-memory `extents: Vec<Extent>` view from a
@@ -153,6 +154,57 @@ pub struct PersistentChunkStore {
     /// This is the standard async-replication tradeoff used by
     /// Cassandra, Kafka, etc.
     sync_per_write: std::sync::atomic::AtomicBool,
+    /// One record is changed by one caller at a time, from what it is in
+    /// memory to what is stored: see [`Self::one_at_a_time`].
+    changing: [Mutex<()>; CHANGING],
+    /// Space whose record is gone, but maybe not from the disk yet.
+    released: Released,
+}
+
+/// More than the writers of one node, so that they seldom meet.
+const CHANGING: usize = 64;
+
+type Released = std::sync::Arc<Mutex<Vec<Extent>>>;
+
+/// Makes durable what a [`PersistentChunkStore`] was told, without its lock.
+#[derive(Clone)]
+pub struct ChunkFlusher {
+    device: std::sync::Arc<dyn DeviceBackend>,
+    meta: crate::persistent::FjallMetaFlusher,
+    released: Released,
+}
+
+impl ChunkFlusher {
+    /// Data first, so that a record that is on the disk has its data there. A
+    /// record that comes in between can still be there without: its read fails.
+    ///
+    /// Then the space that was released is free: from here on no power loss
+    /// brings back the record that names it (I-C8).
+    ///
+    /// # Errors
+    /// Returns `ChunkError` if the device or the record store cannot sync.
+    pub fn flush(&self) -> Result<(), ChunkError> {
+        let gone = std::mem::take(&mut *self.released.lock().lock_or_die("chunk.released"));
+        let synced = self
+            .device
+            .sync()
+            .map_err(|e| ChunkError::Io(e.to_string()));
+        if let Err(e) = synced.and_then(|()| self.meta.flush()) {
+            let mut released = self.released.lock().lock_or_die("chunk.released");
+            released.extend(gone);
+            return Err(e);
+        }
+        free_all(&*self.device, &gone);
+        Ok(())
+    }
+}
+
+fn free_all(device: &dyn DeviceBackend, extents: &[Extent]) {
+    for extent in extents {
+        if let Err(e) = device.free(extent) {
+            tracing::warn!(offset = extent.offset, error = %e, "chunk space not freed");
+        }
+    }
 }
 
 /// Load the pools-config JSON if present. Missing file → empty map
@@ -222,6 +274,8 @@ impl PersistentChunkStore {
             pools_path,
             write_phase_metric: std::sync::RwLock::new(None),
             sync_per_write: std::sync::atomic::AtomicBool::new(true),
+            changing: [const { Mutex::new(()) }; CHANGING],
+            released: Released::default(),
         })
     }
 
@@ -230,40 +284,7 @@ impl PersistentChunkStore {
     pub fn open(device_path: &Path, meta_path: &Path) -> Result<Self, ChunkError> {
         let device =
             FileBackedDevice::open(device_path).map_err(|e| ChunkError::Io(e.to_string()))?;
-        let meta = FjallMetaStore::open(meta_path)?;
-        let pools_path = pools_path_for(meta_path);
-        let pools = load_pools(&pools_path)?;
-
-        // Hydrate chunk cache.
-        let mut chunk_map = HashMap::new();
-        for record in meta.iter_chunks()? {
-            let id = ChunkId(record.chunk_id);
-            let extents = extents_from_record(&record);
-            chunk_map.insert(id, ChunkEntry { record, extents });
-        }
-
-        // Hydrate fragment cache.
-        let mut frag_map = HashMap::new();
-        for record in meta.iter_fragments()? {
-            let id = ChunkId(record.chunk_id);
-            let extent = Extent::new(record.extent_offset, record.extent_length);
-            frag_map.insert((id, record.fragment_index), FragmentEntry { extent });
-        }
-
-        // Seed the cached snapshot from the just-hydrated DashMap so
-        // the first write_chunk doesn't see an empty pool list.
-        let initial_snapshot: Vec<AffinityPool> = pools.iter().map(|e| e.value().clone()).collect();
-        Ok(Self {
-            chunks: Mutex::new(chunk_map),
-            fragments: Mutex::new(frag_map),
-            pools,
-            pools_snapshot: arc_swap::ArcSwap::from_pointee(initial_snapshot),
-            device: std::sync::Arc::new(device),
-            meta,
-            pools_path,
-            write_phase_metric: std::sync::RwLock::new(None),
-            sync_per_write: std::sync::atomic::AtomicBool::new(true),
-        })
+        Self::from_device(std::sync::Arc::new(device), meta_path)
     }
 
     /// Rebuild the cached `pools_snapshot` from the `DashMap`. Call
@@ -335,7 +356,23 @@ impl PersistentChunkStore {
         for record in meta.iter_fragments()? {
             let id = ChunkId(record.chunk_id);
             let extent = Extent::new(record.extent_offset, record.extent_length);
-            frag_map.insert((id, record.fragment_index), FragmentEntry { extent });
+            let data_bytes = record.data_bytes;
+            let entry = FragmentEntry { extent, data_bytes };
+            frag_map.insert((id, record.fragment_index), entry);
+        }
+
+        // I-C8: the space map on the device is as old as its last sync, and
+        // the records can be newer.
+        let of_chunks = chunk_map.values().flat_map(|c| c.extents.iter().copied());
+        let in_use: Vec<Extent> = of_chunks
+            .chain(frag_map.values().map(|f| f.extent))
+            .collect();
+        let were_free = device.reserve(&in_use);
+        if were_free > 0 {
+            tracing::warn!(
+                blocks = were_free,
+                "chunk store: the device's space map was older than its records",
+            );
         }
 
         let initial_snapshot: Vec<AffinityPool> = pools.iter().map(|e| e.value().clone()).collect();
@@ -349,6 +386,8 @@ impl PersistentChunkStore {
             pools_path,
             write_phase_metric: std::sync::RwLock::new(None),
             sync_per_write: std::sync::atomic::AtomicBool::new(true),
+            changing: [const { Mutex::new(()) }; CHANGING],
+            released: Released::default(),
         })
     }
 
@@ -393,40 +432,82 @@ impl PersistentChunkStore {
         self.meta.set_sync_per_write(enabled);
     }
 
-    /// Flush pending writes to stable storage. Calls
-    /// `device.sync()` (which itself flushes the bitmap +
-    /// `sync_all`s the file). Safe to call concurrently with
-    /// `write_chunk`; serializes only on the underlying device's
-    /// own sync semantics.
-    ///
-    /// In group-commit mode the runtime calls this periodically
-    /// from a background task; tests and rollback paths can call
-    /// it directly to force durability.
+    /// [`ChunkFlusher::flush`].
     ///
     /// # Errors
-    /// Returns `ChunkError::Io` if the device backend reports a
-    /// sync failure.
+    /// Returns `ChunkError` if the device or the record store cannot sync.
     pub fn flush(&self) -> Result<(), ChunkError> {
-        // Order: meta WAL fsync first, then device sync. The device
-        // is the data; the meta is the index — losing a meta entry
-        // for data that did fsync just leaks an extent (the scrub
-        // reclaims). Losing data for a meta entry that did fsync
-        // leaves a dangling pointer (read-time error). Better to
-        // promote the meta first.
-        self.meta.flush()?;
-        self.device
-            .sync()
-            .map_err(|e| ChunkError::Io(e.to_string()))
+        self.flusher().flush()
     }
 
-    /// Off-thread fsync handle for the gateway `fsync_pending` hook.
-    /// Returns a [`crate::persistent::FjallMetaFlusher`] clone — the
-    /// hook chain calls this in addition to `device.sync()` so a
-    /// FUSE / NFS `fsync(2)` from one thread doesn't queue behind a
-    /// concurrent `write_chunk` on another's `&self` mutex chain.
+    /// For whoever makes the store durable: the server's periodic task, and
+    /// its hook for a client's `fsync(2)`. Neither waits for a writer.
     #[must_use]
-    pub fn meta_flusher(&self) -> crate::persistent::FjallMetaFlusher {
-        self.meta.flusher()
+    pub fn flusher(&self) -> ChunkFlusher {
+        ChunkFlusher {
+            device: self.device_handle(),
+            meta: self.meta.flusher(),
+            released: std::sync::Arc::clone(&self.released),
+        }
+    }
+
+    /// Held from the look at a record until its change is stored and in
+    /// memory. Two changes at once could be stored in the other order: the
+    /// next start would then go by a count that is too low, or by space that
+    /// is free.
+    fn one_at_a_time(&self, chunk_id: &ChunkId) -> std::sync::MutexGuard<'_, ()> {
+        let which = usize::from(chunk_id.0[0]) % CHANGING;
+        self.changing[which]
+            .lock()
+            .lock_or_die("persistent_store.changing")
+    }
+
+    /// Changes a chunk's record, on the disk and then in memory. `None` if
+    /// there is no such chunk.
+    fn change_record(
+        &self,
+        chunk_id: &ChunkId,
+        change: impl FnOnce(&mut ChunkRecord) -> Result<(), ChunkError>,
+    ) -> Result<Option<u64>, ChunkError> {
+        let _changing = self.one_at_a_time(chunk_id);
+        self.change_record_held(chunk_id, change)
+    }
+
+    /// [`Self::change_record`] for a caller that has [`Self::one_at_a_time`].
+    fn change_record_held(
+        &self,
+        chunk_id: &ChunkId,
+        change: impl FnOnce(&mut ChunkRecord) -> Result<(), ChunkError>,
+    ) -> Result<Option<u64>, ChunkError> {
+        let mut record = {
+            let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+            let Some(entry) = chunks.get(chunk_id) else {
+                return Ok(None);
+            };
+            entry.record.clone()
+        };
+        change(&mut record)?;
+        self.meta.put_chunk(&record)?;
+        let count = record.refcount;
+        let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+        if let Some(entry) = chunks.get_mut(chunk_id) {
+            entry.record = record;
+        }
+        Ok(Some(count))
+    }
+
+    /// Space that no record names any more. If records are not synced one by
+    /// one, it is free after the next [`ChunkFlusher::flush`].
+    fn release(&self, extents: &[Extent]) {
+        if self
+            .sync_per_write
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            free_all(&*self.device, extents);
+        } else {
+            let mut released = self.released.lock().lock_or_die("chunk.released");
+            released.extend_from_slice(extents);
+        }
     }
 
     /// Borrow the device backend handle. Returns a cheap `Arc`
@@ -481,6 +562,10 @@ impl PersistentChunkStore {
                 .map_err(|e| ChunkError::Io(e.to_string()))?;
             ciphertext.extend_from_slice(&part);
         }
+        // An erasure-coded chunk has a record here and its data elsewhere.
+        if !extents.is_empty() {
+            as_long_as_recorded(&ciphertext, record.data_bytes)?;
+        }
 
         Ok(Envelope {
             ciphertext,
@@ -491,6 +576,27 @@ impl PersistentChunkStore {
             tenant_wrapped_material: record.tenant_wrapped_material.clone(),
             chunk_id: ChunkId(record.chunk_id),
         })
+    }
+
+    /// Space on the device. If there is none, what was released is free after a
+    /// flush, and that is not left to the next one.
+    fn alloc(
+        &self,
+        size: u64,
+        tier: Option<kiseki_block::StorageTier>,
+    ) -> Result<Extent, ChunkError> {
+        let mut got = self.device.alloc_in_tier(size, tier);
+        if got.is_err()
+            && !self
+                .released
+                .lock()
+                .lock_or_die("chunk.released")
+                .is_empty()
+        {
+            self.flush()?;
+            got = self.device.alloc_in_tier(size, tier);
+        }
+        got.map_err(|e| ChunkError::Io(e.to_string()))
     }
 
     /// Allocate + write a payload across one or more extents.
@@ -509,13 +615,13 @@ impl PersistentChunkStore {
         let mut written = 0;
         while written < data.len() {
             let take = (data.len() - written).min(max_payload);
-            let extent = match self.device.alloc_in_tier(take as u64, tier) {
+            let extent = match self.alloc(take as u64, tier) {
                 Ok(e) => e,
                 Err(e) => {
                     for ext in &extents {
                         let _ = self.device.free(ext);
                     }
-                    return Err(ChunkError::Io(e.to_string()));
+                    return Err(e);
                 }
             };
             if let Err(e) = self.device.write(&extent, &data[written..written + take]) {
@@ -544,42 +650,51 @@ impl PersistentChunkStore {
         let key = (*chunk_id, fragment_index);
         let data_bytes = bytes.len() as u64;
 
-        // Allocate device space + write before touching the in-memory
-        // index so a write failure leaves no half-state. If a prior
-        // entry exists for this key, free its extent after the new
-        // write succeeds.
-        let extent = self
-            .device
-            .alloc_in_tier(data_bytes, tier)
-            .map_err(|e| ChunkError::Io(e.to_string()))?;
-        self.device
-            .write(&extent, bytes)
-            .map_err(|e| ChunkError::Io(e.to_string()))?;
+        let extent = self.alloc(data_bytes, tier)?;
+        if let Err(e) = self.device.write(&extent, bytes) {
+            free_all(&*self.device, &[extent]);
+            return Err(ChunkError::Io(e.to_string()));
+        }
 
-        let (old_extent, persisted_record) = {
+        let _changing = self.one_at_a_time(chunk_id);
+        self.meta.put_fragment(&FragmentRecord {
+            chunk_id: chunk_id.0,
+            fragment_index,
+            extent_offset: extent.offset,
+            extent_length: extent.length,
+            data_bytes,
+        })?;
+        let old = {
             let mut fragments = self
                 .fragments
                 .lock()
                 .lock_or_die("persistent_store.fragments");
-            let old = fragments.remove(&key).map(|e| e.extent);
-            let record = FragmentRecord {
-                chunk_id: chunk_id.0,
-                fragment_index,
-                extent_offset: extent.offset,
-                extent_length: extent.length,
-                data_bytes,
-            };
-            fragments.insert(key, FragmentEntry { extent });
-            (old, record)
+            fragments.insert(key, FragmentEntry { extent, data_bytes })
         };
-        if let Some(old) = old_extent {
-            // Best-effort — if free fails, we leak an extent (the
-            // periodic scrub will reclaim). Don't fail the write.
-            let _ = self.device.free(&old);
+        if let Some(old) = old {
+            self.release(&[old.extent]);
         }
-        self.meta.put_fragment(&persisted_record)?;
         Ok(())
     }
+}
+
+/// What is on the device has a checksum of its own, so another write's bytes
+/// pass that. Most of them have another length.
+fn as_long_as_recorded(bytes: &[u8], recorded: u64) -> Result<(), ChunkError> {
+    if bytes.len() as u64 == recorded {
+        return Ok(());
+    }
+    Err(ChunkError::Io(format!(
+        "{} bytes on the device, the record says {recorded}",
+        bytes.len()
+    )))
+}
+
+/// One reference more.
+fn one_more(record: &mut ChunkRecord) -> Result<(), ChunkError> {
+    let more = record.refcount.checked_add(1);
+    record.refcount = more.ok_or_else(|| ChunkError::Io("refcount overflow".into()))?;
+    Ok(())
 }
 
 impl ChunkOps for PersistentChunkStore {
@@ -589,38 +704,20 @@ impl ChunkOps for PersistentChunkStore {
         // GH #137: the chunks index lock is released across the device
         // I/O so concurrent writers parallelize. Correctness against
         // the dedup race is preserved by a re-check after I/O (see the
-        // "lost-race" branch below); the only side effect of a lost
-        // race is an orphan extent, which the periodic scrub reclaims.
+        // "lost-race" branch below); who loses the race frees what it wrote.
         let dedup_started = std::time::Instant::now();
-        {
-            let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-            // Dedup fast path: chunk already present → bump refcount,
-            // clone the updated record, release the lock, persist meta.
-            if let Some(entry) = chunks.get_mut(&chunk_id) {
-                entry.record.refcount = entry
-                    .record
-                    .refcount
-                    .checked_add(1)
-                    .ok_or_else(|| ChunkError::Io("refcount overflow".into()))?;
-                let updated = entry.record.clone();
-                drop(chunks);
-                self.observe_write_phase("dedup_check", dedup_started.elapsed());
-                let save_started = std::time::Instant::now();
-                self.meta.put_chunk(&updated)?;
-                self.observe_write_phase("save_meta", save_started.elapsed());
-                return Ok(false);
-            }
-            // Absent: release the lock immediately — do NOT hold it
-            // across the device I/O below.
+        // Dedup fast path: the chunk is here, so it has one reference more.
+        if self.change_record(&chunk_id, one_more)?.is_some() {
+            self.observe_write_phase("save_meta", dedup_started.elapsed());
+            return Ok(false);
         }
         self.observe_write_phase("dedup_check", dedup_started.elapsed());
 
         // Allocate + write ciphertext WITHOUT the chunks lock held,
         // splitting across multiple extents if it exceeds the
-        // per-extent cap (Bug 5 fix). On crash between writes and
-        // metadata persist — or if we lose the dedup race below —
-        // orphan extents are reclaimed by periodic scrub (ADR-029
-        // F-I6).
+        // per-extent cap (Bug 5 fix). After a crash between writes and
+        // metadata persist the extents stay in use (ADR-029 F-I6; nothing
+        // reclaims them today).
         //
         // Empty payloads (POSIX `touch` / NFSv4 OPEN-CREATE on a
         // zero-byte file) skip device allocation entirely. The
@@ -667,55 +764,28 @@ impl ChunkOps for PersistentChunkStore {
             tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
         };
 
-        // Re-lock and re-check for the dedup race: another concurrent
-        // writer may have inserted this chunk_id while we did I/O.
-        let updated_for_dedup = {
-            let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-            if let Some(entry) = chunks.get_mut(&chunk_id) {
-                // Lost the race. Bump the winner's refcount and clone
-                // its record; our just-written extents become orphans
-                // reclaimed by the periodic scrub (do NOT free them
-                // inline, and do NOT charge pools.used_bytes — the
-                // winner already accounted for the chunk).
-                entry.record.refcount = entry
-                    .record
-                    .refcount
-                    .checked_add(1)
-                    .ok_or_else(|| ChunkError::Io("refcount overflow".into()))?;
-                Some(entry.record.clone())
-            } else {
-                // Still absent — we win. Charge pool usage and insert.
-                // DashMap shard lock — a writer for pool A doesn't
-                // contend with a writer for pool B.
-                if let Some(mut p) = self.pools.get_mut(pool) {
-                    p.used_bytes += data_bytes;
-                }
-                chunks.insert(
-                    chunk_id,
-                    ChunkEntry {
-                        record: record.clone(),
-                        extents,
-                    },
-                );
-                None
+        // Look again: another writer may have stored this chunk during our I/O.
+        let changing = self.one_at_a_time(&chunk_id);
+        let save_started = std::time::Instant::now();
+        let lost = self.change_record_held(&chunk_id, one_more)?.is_some();
+        if lost {
+            // No record ever named what we wrote.
+            free_all(&*self.device, &extents);
+        } else {
+            self.meta.put_chunk(&record)?;
+            // DashMap shard lock — a writer for pool A doesn't
+            // contend with a writer for pool B.
+            if let Some(mut p) = self.pools.get_mut(pool) {
+                p.used_bytes += data_bytes;
             }
-        };
-
-        if let Some(updated) = updated_for_dedup {
-            // Lost-race dedup hit: persist the winner's bumped record
-            // and return "not new". Our orphan extents stay on device
-            // for the scrub.
-            let save_started = std::time::Instant::now();
-            self.meta.put_chunk(&updated)?;
-            self.observe_write_phase("save_meta", save_started.elapsed());
+            let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+            chunks.insert(chunk_id, ChunkEntry { record, extents });
+        }
+        drop(changing);
+        self.observe_write_phase("save_meta", save_started.elapsed());
+        if lost {
             return Ok(false);
         }
-
-        // We won the race — persist metadata; sync only when
-        // group-commit is OFF.
-        let save_started = std::time::Instant::now();
-        self.meta.put_chunk(&record)?;
-        self.observe_write_phase("save_meta", save_started.elapsed());
         if self
             .sync_per_write
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -734,31 +804,9 @@ impl ChunkOps for PersistentChunkStore {
     /// section (no device I/O), so the gateway's per-write
     /// `try_increment_if_exists` runs under `SyncBridge`'s read lock and
     /// no longer serializes writers. Overrides the two-step trait default
-    /// (which is only atomic under `&mut self` exclusivity). The meta
-    /// persist runs after the lock is released — same ordering as the
-    /// dedup-hit fast path in `write_chunk`.
+    /// (which is only atomic under `&mut self` exclusivity).
     fn try_increment_if_exists(&self, chunk_id: &ChunkId) -> Result<Option<u64>, ChunkError> {
-        let updated = {
-            let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-            match chunks.get_mut(chunk_id) {
-                Some(entry) => {
-                    entry.record.refcount = entry
-                        .record
-                        .refcount
-                        .checked_add(1)
-                        .ok_or_else(|| ChunkError::Io("refcount overflow".into()))?;
-                    Some(entry.record.clone())
-                }
-                None => None,
-            }
-        };
-        match updated {
-            Some(rec) => {
-                self.meta.put_chunk(&rec)?;
-                Ok(Some(rec.refcount))
-            }
-            None => Ok(None),
-        }
+        self.change_record(chunk_id, one_more)
     }
 
     fn read_chunk(&self, chunk_id: &ChunkId) -> Result<Envelope, ChunkError> {
@@ -798,65 +846,36 @@ impl ChunkOps for PersistentChunkStore {
         let chunk_id = envelope.chunk_id;
         let data_bytes = envelope.ciphertext.len() as u64;
 
-        // Dedup fast path: already registered → bump refcount, persist
-        // the updated record, return false (= not new).
-        let updated = {
-            let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-            if let Some(entry) = chunks.get_mut(&chunk_id) {
-                entry.record.refcount = entry
-                    .record
-                    .refcount
-                    .checked_add(1)
-                    .ok_or_else(|| ChunkError::Io("refcount overflow".into()))?;
-                Some(entry.record.clone())
-            } else {
-                let record = ChunkRecord {
-                    chunk_id: chunk_id.0,
-                    refcount: 1,
-                    retention_holds: Vec::new(),
-                    pool_name: pool.to_owned(),
-                    // EC fragments aren't extents on THIS node — the
-                    // stored bytes count is across the cluster, so
-                    // we don't double-count local bytes here. data
-                    // bytes is the pre-EC ciphertext length used for
-                    // trimming on decode.
-                    stored_bytes: 0,
-                    data_bytes,
-                    extent_offset: 0,
-                    extent_length: 0,
-                    extra_extents: Vec::new(),
-                    nonce: envelope.nonce,
-                    auth_tag: envelope.auth_tag,
-                    system_epoch: envelope.system_epoch.0,
-                    tenant_epoch: envelope.tenant_epoch.map(|e| e.0),
-                    tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
-                };
-                chunks.insert(
-                    chunk_id,
-                    ChunkEntry {
-                        record: record.clone(),
-                        extents: Vec::new(),
-                    },
-                );
-                None
-            }
-        };
-
-        if let Some(rec) = updated {
-            self.meta.put_chunk(&rec)?;
-            Ok(false)
-        } else {
-            // Re-clone the just-inserted record for persistence.
-            let rec = {
-                let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-                chunks
-                    .get(&chunk_id)
-                    .map(|e| e.record.clone())
-                    .ok_or_else(|| ChunkError::Io("just-inserted EC chunk vanished".into()))?
-            };
-            self.meta.put_chunk(&rec)?;
-            Ok(true)
+        let _changing = self.one_at_a_time(&chunk_id);
+        if self.change_record_held(&chunk_id, one_more)?.is_some() {
+            return Ok(false);
         }
+        let record = ChunkRecord {
+            chunk_id: chunk_id.0,
+            refcount: 1,
+            retention_holds: Vec::new(),
+            pool_name: pool.to_owned(),
+            // EC fragments aren't extents on THIS node — the
+            // stored bytes count is across the cluster, so
+            // we don't double-count local bytes here. data
+            // bytes is the pre-EC ciphertext length used for
+            // trimming on decode.
+            stored_bytes: 0,
+            data_bytes,
+            extent_offset: 0,
+            extent_length: 0,
+            extra_extents: Vec::new(),
+            nonce: envelope.nonce,
+            auth_tag: envelope.auth_tag,
+            system_epoch: envelope.system_epoch.0,
+            tenant_epoch: envelope.tenant_epoch.map(|e| e.0),
+            tenant_wrapped_material: envelope.tenant_wrapped_material.clone(),
+        };
+        self.meta.put_chunk(&record)?;
+        let extents = Vec::new();
+        let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+        chunks.insert(chunk_id, ChunkEntry { record, extents });
+        Ok(true)
     }
 
     fn storage_stats(&self) -> crate::store::StorageStats {
@@ -888,36 +907,18 @@ impl ChunkOps for PersistentChunkStore {
     }
 
     fn increment_refcount(&self, chunk_id: &ChunkId) -> Result<u64, ChunkError> {
-        let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        let entry = chunks
-            .get_mut(chunk_id)
-            .ok_or(ChunkError::NotFound(*chunk_id))?;
-        entry.record.refcount = entry
-            .record
-            .refcount
-            .checked_add(1)
-            .ok_or_else(|| ChunkError::Io("refcount overflow".into()))?;
-        let rc = entry.record.refcount;
-        let updated = entry.record.clone();
-        drop(chunks);
-        self.meta.put_chunk(&updated)?;
-        Ok(rc)
+        self.change_record(chunk_id, one_more)?
+            .ok_or(ChunkError::NotFound(*chunk_id))
     }
 
     fn decrement_refcount(&self, chunk_id: &ChunkId) -> Result<u64, ChunkError> {
-        let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        let entry = chunks
-            .get_mut(chunk_id)
-            .ok_or(ChunkError::NotFound(*chunk_id))?;
-        if entry.record.refcount == 0 {
-            return Err(ChunkError::RefcountUnderflow(*chunk_id));
-        }
-        entry.record.refcount -= 1;
-        let rc = entry.record.refcount;
-        let updated = entry.record.clone();
-        drop(chunks);
-        self.meta.put_chunk(&updated)?;
-        Ok(rc)
+        let one_less = |record: &mut ChunkRecord| {
+            let less = record.refcount.checked_sub(1);
+            record.refcount = less.ok_or(ChunkError::RefcountUnderflow(*chunk_id))?;
+            Ok(())
+        };
+        self.change_record(chunk_id, one_less)?
+            .ok_or(ChunkError::NotFound(*chunk_id))
     }
 
     fn set_retention_hold(
@@ -925,17 +926,15 @@ impl ChunkOps for PersistentChunkStore {
         chunk_id: &ChunkId,
         hold_name: &str,
     ) -> Result<(), ChunkError> {
-        let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        let entry = chunks
-            .get_mut(chunk_id)
-            .ok_or(ChunkError::NotFound(*chunk_id))?;
-        if !entry.record.retention_holds.contains(&hold_name.to_owned()) {
-            entry.record.retention_holds.push(hold_name.to_owned());
-        }
-        let updated = entry.record.clone();
-        drop(chunks);
-        self.meta.put_chunk(&updated)?;
-        Ok(())
+        let hold = |record: &mut ChunkRecord| {
+            if !record.retention_holds.iter().any(|h| h == hold_name) {
+                record.retention_holds.push(hold_name.to_owned());
+            }
+            Ok(())
+        };
+        self.change_record(chunk_id, hold)?
+            .map(drop)
+            .ok_or(ChunkError::NotFound(*chunk_id))
     }
 
     fn release_retention_hold(
@@ -943,15 +942,13 @@ impl ChunkOps for PersistentChunkStore {
         chunk_id: &ChunkId,
         hold_name: &str,
     ) -> Result<(), ChunkError> {
-        let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        let entry = chunks
-            .get_mut(chunk_id)
-            .ok_or(ChunkError::NotFound(*chunk_id))?;
-        entry.record.retention_holds.retain(|h| h != hold_name);
-        let updated = entry.record.clone();
-        drop(chunks);
-        self.meta.put_chunk(&updated)?;
-        Ok(())
+        let release = |record: &mut ChunkRecord| {
+            record.retention_holds.retain(|h| h != hold_name);
+            Ok(())
+        };
+        self.change_record(chunk_id, release)?
+            .map(drop)
+            .ok_or(ChunkError::NotFound(*chunk_id))
     }
 
     fn gc_fenced(&mut self, fenced: &dyn Fn(&mut dyn FnMut()) -> bool) -> u64 {
@@ -974,31 +971,22 @@ impl ChunkOps for PersistentChunkStore {
             .collect();
 
         let mut freed_count: u64 = 0;
-        let mut removed_ids: Vec<ChunkId> = Vec::new();
 
         for (id, extents, pool_name, data_bytes) in &to_remove {
             // I-C2b: each chunk's free runs inside the reclaim fence; the
             // sweep stops at the first refusal.
             let ran = fenced(&mut || {
-                // Free every extent for this chunk; only drop metadata if
-                // ALL frees succeed. A partial-free leaves the in-memory
-                // entry in place so a future GC retries cleanly.
-                let mut all_freed = true;
-                for ext in extents {
-                    if let Err(e) = self.device.free(ext) {
-                        tracing::warn!(chunk_id = %id, error = %e, "gc free failed, skipping");
-                        all_freed = false;
-                        break;
-                    }
+                // The record first: as long as it is there, nobody else may
+                // write where it points. If it stays, the next gc tries again.
+                if let Err(e) = self.meta.remove_chunk(id) {
+                    tracing::warn!(chunk_id = %id, error = %e, "gc: record not removed, skipping");
+                    return;
                 }
-                if all_freed {
-                    chunks.remove(id);
-                    removed_ids.push(*id);
-                    freed_count += 1;
-                    // Update pool usage.
-                    if let Some(mut p) = self.pools.get_mut(pool_name.as_str()) {
-                        p.used_bytes = p.used_bytes.saturating_sub(*data_bytes);
-                    }
+                chunks.remove(id);
+                self.release(extents);
+                freed_count += 1;
+                if let Some(mut p) = self.pools.get_mut(pool_name.as_str()) {
+                    p.used_bytes = p.used_bytes.saturating_sub(*data_bytes);
                 }
             });
             if !ran {
@@ -1007,15 +995,12 @@ impl ChunkOps for PersistentChunkStore {
         }
 
         drop(chunks);
-        // Per-record removes — fjall journal absorbs each removal in
-        // O(1). The pre-rev-4 path called save_meta() once at the
-        // end of gc() which rewrote the entire file; per-record
-        // removes are also O(removed) total which is bounded by what
-        // the freed-count loop already touched.
-        for id in removed_ids {
-            let _ = self.meta.remove_chunk(&id);
+        if freed_count == 0 {
+            return 0;
         }
-        let _ = self.device.sync();
+        if let Err(e) = self.flush() {
+            tracing::warn!(error = %e, "gc: not synced, the space is free after the next flush");
+        }
 
         freed_count
     }
@@ -1044,7 +1029,7 @@ impl ChunkOps for PersistentChunkStore {
     /// (every fragment with `fragment_index > 0` failed; only the
     /// `index=0` ack went through the legacy `write_chunk` path).
     /// Idempotent — re-writing the same `(chunk_id, fragment_index)`
-    /// frees the old extent before allocating a new one so the
+    /// frees the old extent once the new record is stored, so the
     /// device doesn't accumulate orphan extents on retries.
     fn write_fragment(
         &self,
@@ -1072,19 +1057,20 @@ impl ChunkOps for PersistentChunkStore {
         fragment_index: u32,
     ) -> Result<Vec<u8>, ChunkError> {
         let key = (*chunk_id, fragment_index);
-        let extent = {
+        let (extent, data_bytes) = {
             let fragments = self
                 .fragments
                 .lock()
                 .lock_or_die("persistent_store.fragments");
             fragments
                 .get(&key)
-                .map(|e| e.extent)
+                .map(|e| (e.extent, e.data_bytes))
                 .ok_or(ChunkError::NotFound(*chunk_id))?
         };
-        self.device
-            .read(&extent)
-            .map_err(|e| ChunkError::Io(e.to_string()))
+        let bytes = self.device.read(&extent);
+        let bytes = bytes.map_err(|e| ChunkError::Io(e.to_string()))?;
+        as_long_as_recorded(&bytes, data_bytes)?;
+        Ok(bytes)
     }
 
     fn delete_fragment(
@@ -1093,6 +1079,10 @@ impl ChunkOps for PersistentChunkStore {
         fragment_index: u32,
     ) -> Result<bool, ChunkError> {
         let key = (*chunk_id, fragment_index);
+        if !self.holds_fragment(chunk_id, fragment_index) {
+            return Ok(false);
+        }
+        self.meta.remove_fragment(chunk_id, fragment_index)?;
         let removed = {
             let mut fragments = self
                 .fragments
@@ -1100,67 +1090,45 @@ impl ChunkOps for PersistentChunkStore {
                 .lock_or_die("persistent_store.fragments");
             fragments.remove(&key)
         };
-        let Some(entry) = removed else {
-            return Ok(false);
-        };
-        let _ = self.device.free(&entry.extent);
-        self.meta.remove_fragment(chunk_id, fragment_index)?;
+        if let Some(entry) = removed {
+            self.release(&[entry.extent]);
+        }
         Ok(true)
     }
 
     fn delete_chunk_force(&mut self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
-        let mut anything_removed = false;
-        // Whole-envelope path (Replication-N + dedup, server.put_fragment
-        // for fragment_index=0). Removes from chunks map AND frees the
-        // device extent, bypassing refcount (test-only).
-        let chunk_entry = {
+        // Looked up one by one: a walk over all fragments of the node
+        // would hold the lock too long for each chunk freed.
+        let indices: Vec<u32> = (0..=MAX_FRAGMENT_INDEX)
+            .filter(|i| self.holds_fragment(chunk_id, *i))
+            .collect();
+        if indices.is_empty() && self.refcount(chunk_id).is_err() {
+            return Ok(false);
+        }
+        // The records first, all in one batch: as long as one is there, nobody
+        // else may write where it points.
+        self.meta.remove_chunk_and_fragments(chunk_id, &indices)?;
+        let chunk = {
             let mut chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
             chunks.remove(chunk_id)
         };
-        if let Some(entry) = chunk_entry {
-            for ext in &entry.extents {
-                let _ = self.device.free(ext);
-            }
+        if let Some(entry) = chunk {
+            self.release(&entry.extents);
             if let Some(mut p) = self.pools.get_mut(entry.record.pool_name.as_str()) {
                 p.used_bytes = p.used_bytes.saturating_sub(entry.record.data_bytes);
             }
-            anything_removed = true;
         }
-        // Per-fragment path (EC, server.put_fragment for fragment_index>0).
-        // Drain every (chunk_id, *) tuple.
-        let (frag_extents, removed_indices): (Vec<_>, Vec<u32>) = {
-            let mut fragments = self
-                .fragments
-                .lock()
-                .lock_or_die("persistent_store.fragments");
-            // Looked up one by one: a walk over all fragments of the node
-            // would hold the lock too long for each chunk freed.
-            let keys = (0..=MAX_FRAGMENT_INDEX).map(|i| (*chunk_id, i));
-            let keys: Vec<_> = keys.filter(|k| fragments.contains_key(k)).collect();
-            let mut extents = Vec::with_capacity(keys.len());
-            let mut indices = Vec::with_capacity(keys.len());
-            for k in keys {
-                if let Some(entry) = fragments.remove(&k) {
-                    extents.push(entry.extent);
-                    indices.push(k.1);
-                }
-            }
-            (extents, indices)
-        };
-        for extent in frag_extents {
-            let _ = self.device.free(&extent);
-            anything_removed = true;
-        }
-        if anything_removed {
-            // Atomic cross-keyspace removal — the chunks +
-            // fragments rows of `chunk_id` go in one fjall batch.
-            // Strictly stronger than the pre-rev-4 split where the
-            // two JSON files were rewritten sequentially and a
-            // crash between them left a hung-state.
-            self.meta
-                .remove_chunk_and_fragments(chunk_id, &removed_indices)?;
-        }
-        Ok(anything_removed)
+        let mut fragments = self
+            .fragments
+            .lock()
+            .lock_or_die("persistent_store.fragments");
+        let gone = indices
+            .iter()
+            .filter_map(|i| fragments.remove(&(*chunk_id, *i)));
+        let gone: Vec<Extent> = gone.map(|f| f.extent).collect();
+        drop(fragments);
+        self.release(&gone);
+        Ok(true)
     }
 
     fn reclaim(&mut self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
@@ -1301,6 +1269,7 @@ impl ChunkOps for PersistentChunkStore {
 mod tests {
     use super::*;
     use kiseki_common::tenancy::KeyEpoch;
+    use std::path::PathBuf;
 
     fn test_envelope(key: u8) -> Envelope {
         Envelope {
@@ -1459,6 +1428,260 @@ mod tests {
             assert_eq!(read_back.ciphertext, vec![0x99u8; 256]);
             assert_eq!(read_back.chunk_id, chunk_id);
         }
+    }
+
+    /// What is on the disks of a server that is killed now: the files as they
+    /// are while the store is open. To close it would save more.
+    fn killed(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+        fn copy(from: &Path, to: &Path) {
+            if from.is_file() {
+                std::fs::copy(from, to).unwrap();
+                return;
+            }
+            std::fs::create_dir(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                copy(&entry.path(), &to.join(entry.file_name()));
+            }
+        }
+        let to = dir.join(name);
+        std::fs::create_dir(&to).unwrap();
+        copy(&dir.join("dev"), &to.join("dev"));
+        copy(&dir.join("meta"), &to.join("meta"));
+        (to.join("dev"), to.join("meta"))
+    }
+
+    fn as_the_server_runs_it(dir: &Path) -> PersistentChunkStore {
+        let (dev, meta) = (dir.join("dev"), dir.join("meta"));
+        let store = PersistentChunkStore::init(&dev, &meta, 64 * 1024 * 1024).unwrap();
+        store.set_sync_per_write(false);
+        store
+    }
+
+    /// I-L5, I-C8. The server syncs the device a few times per second, not with
+    /// each write. When it is killed, the space map on the device is older than
+    /// the records. What was stored is there, and nothing is put over it.
+    #[test]
+    fn a_kill_does_not_give_away_the_space_of_a_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (chunk, fragment) = (test_envelope(0x11), ChunkId([0x22; 32]));
+        let store = as_the_server_runs_it(dir.path());
+        store.write_chunk(chunk.clone(), "p").unwrap();
+        store.write_fragment(&fragment, 1, vec![0x22; 256]).unwrap();
+
+        let opened: [fn(&Path, &Path) -> PersistentChunkStore; 2] = [
+            |dev, meta| PersistentChunkStore::open(dev, meta).unwrap(),
+            |dev, meta| {
+                let device = FileBackedDevice::open(dev).unwrap();
+                PersistentChunkStore::from_device(std::sync::Arc::new(device), meta).unwrap()
+            },
+        ];
+        for (n, open) in (0x33..).zip(opened) {
+            let (dev, meta) = killed(dir.path(), &n.to_string());
+            let store = open(&dev, &meta);
+            store.set_sync_per_write(false);
+            let new = test_envelope(n);
+            store.write_chunk(new.clone(), "p").unwrap();
+            for there in [&chunk, &new] {
+                let read = store.read_chunk(&there.chunk_id).unwrap();
+                assert!(read.ciphertext == there.ciphertext, "another chunk's bytes");
+            }
+            let read = store.read_fragment(&fragment, 1).unwrap();
+            assert!(read == [0x22; 256], "another chunk's bytes");
+        }
+    }
+
+    /// I-C8. A record that was replaced or removed can be back after a power
+    /// loss, until its change is synced. Its space is not used before that.
+    #[test]
+    fn space_is_used_again_only_after_its_record_is_gone_from_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = as_the_server_runs_it(dir.path());
+        let ids = [0x41, 0x42, 0x43].map(|b| ChunkId([b; 32]));
+        store.write_chunk(test_envelope(0x44), "p").unwrap();
+        for id in &ids {
+            store.write_fragment(id, 1, vec![1; 256]).unwrap();
+        }
+        store.flush().unwrap();
+        let (used, _) = store.device.capacity();
+
+        store.write_fragment(&ids[0], 1, vec![2; 256]).unwrap();
+        assert!(store.delete_fragment(&ids[1], 1).unwrap());
+        assert!(store.delete_chunk_force(&ids[2]).unwrap());
+        assert!(store.delete_chunk_force(&ChunkId([0x44; 32])).unwrap());
+        let block = used / 4;
+        assert_eq!(store.device.capacity().0, used + block, "given out again");
+        store.flusher().flush().unwrap();
+        assert_eq!(store.device.capacity().0, used - 3 * block);
+        assert_eq!(store.read_fragment(&ids[0], 1).unwrap(), [2; 256]);
+    }
+
+    /// I-C2. Two changes of a count are stored in the order in which they are
+    /// made. What is stored is what the next start goes by.
+    #[test]
+    fn the_stored_count_is_the_one_in_memory() {
+        const WRITERS: u64 = 8;
+        const ROUNDS: u64 = 200;
+        let dir = tempfile::tempdir().unwrap();
+        let store = as_the_server_runs_it(dir.path());
+        let chunk = test_envelope(0x51);
+        store.write_chunk(chunk.clone(), "p").unwrap();
+        let mut wrong = 0;
+        for _ in 0..ROUNDS {
+            std::thread::scope(|s| {
+                for _ in 0..WRITERS {
+                    s.spawn(|| store.try_increment_if_exists(&chunk.chunk_id).unwrap());
+                }
+            });
+            let count = store.meta.iter_chunks().unwrap()[0].refcount;
+            wrong += u32::from(count != store.refcount(&chunk.chunk_id).unwrap());
+        }
+        assert_eq!(wrong, 0, "of {ROUNDS} rounds");
+        let count = store.refcount(&chunk.chunk_id).unwrap();
+        assert_eq!(count, 1 + WRITERS * ROUNDS);
+    }
+
+    /// I-C8. The same for where a fragment is: while one writer has stored its
+    /// record and memory does not say so yet, the next one waits.
+    #[test]
+    fn a_fragment_is_replaced_by_one_writer_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = as_the_server_runs_it(dir.path());
+        let id = ChunkId([0x52; 32]);
+        let stored = || {
+            let records = store.meta.iter_fragments().unwrap();
+            records.first().map(|r| r.extent_offset)
+        };
+        std::thread::scope(|s| {
+            let memory = store.fragments.lock().unwrap();
+            s.spawn(|| store.write_fragment(&id, 1, vec![1; 64]).unwrap());
+            while stored().is_none() {
+                std::thread::yield_now();
+            }
+            let first = stored();
+            s.spawn(|| store.write_fragment(&id, 1, vec![2; 64]).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!(stored(), first);
+            drop(memory);
+        });
+        let there = store.fragments.lock().unwrap()[&(id, 1)].extent;
+        assert_eq!(stored(), Some(there.offset));
+    }
+
+    /// A device that cannot sync as long as it is told so.
+    struct Unsynced(FileBackedDevice, std::sync::atomic::AtomicBool);
+
+    impl DeviceBackend for Unsynced {
+        fn alloc(&self, size: u64) -> Result<Extent, kiseki_block::AllocError> {
+            self.0.alloc(size)
+        }
+        fn write(&self, at: &Extent, data: &[u8]) -> Result<(), kiseki_block::BlockError> {
+            self.0.write(at, data)
+        }
+        fn read(&self, at: &Extent) -> Result<Vec<u8>, kiseki_block::BlockError> {
+            self.0.read(at)
+        }
+        fn free(&self, at: &Extent) -> Result<(), kiseki_block::AllocError> {
+            self.0.free(at)
+        }
+        fn reserve(&self, extents: &[Extent]) -> u64 {
+            self.0.reserve(extents)
+        }
+        fn sync(&self) -> Result<(), kiseki_block::BlockError> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(kiseki_block::BlockError::NotInitialized);
+            }
+            self.0.sync()
+        }
+        fn capacity(&self) -> (u64, u64) {
+            self.0.capacity()
+        }
+        fn characteristics(&self) -> &kiseki_block::DeviceCharacteristics {
+            self.0.characteristics()
+        }
+        fn device_id(&self) -> [u8; 16] {
+            self.0.device_id()
+        }
+        fn bitmap_bytes(&self) -> Vec<u8> {
+            self.0.bitmap_bytes()
+        }
+    }
+
+    /// I-C8. What was not synced may be undone: the space stays in use, and is
+    /// free after the flush that succeeds.
+    #[test]
+    fn a_flush_that_fails_frees_nothing_and_forgets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = FileBackedDevice::init(&dir.path().join("dev"), 64 << 20).unwrap();
+        let device = std::sync::Arc::new(Unsynced(device, true.into()));
+        let mut store =
+            PersistentChunkStore::from_device(device.clone(), &dir.path().join("meta")).unwrap();
+        store.set_sync_per_write(false);
+        let id = test_envelope(0x71).chunk_id;
+        store.write_chunk(test_envelope(0x71), "p").unwrap();
+        assert!(store.delete_chunk_force(&id).unwrap());
+        let (used, _) = device.capacity();
+        assert!(store.flush().is_err());
+        assert_eq!(device.capacity().0, used);
+        device.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.flush().unwrap();
+        assert_eq!(device.capacity().0, 0);
+    }
+
+    /// A full device with space that was released takes the next chunk.
+    #[test]
+    fn a_full_device_uses_what_was_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = as_the_server_runs_it(dir.path());
+        let large = |n: u8| Envelope {
+            ciphertext: vec![n; 8 << 20],
+            ..test_envelope(n)
+        };
+        let full = (1..20).find(|n| store.write_chunk(large(*n), "p").is_err());
+        assert!(full.is_some());
+        assert!(store.delete_chunk_force(&ChunkId([1; 32])).unwrap());
+        assert!(store.write_chunk(large(1), "p").unwrap());
+        let read = store.read_chunk(&ChunkId([1; 32])).unwrap();
+        assert!(read.ciphertext == large(1).ciphertext);
+    }
+
+    /// What is on the device has a checksum of its own, so another write's bytes
+    /// pass it.
+    #[test]
+    fn a_chunk_of_another_length_is_not_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = as_the_server_runs_it(dir.path());
+        let chunk = test_envelope(0x61);
+        store.write_chunk(chunk.clone(), "p").unwrap();
+        store
+            .write_fragment(&chunk.chunk_id, 1, vec![1; 64])
+            .unwrap();
+        let at = store.chunks.lock().unwrap()[&chunk.chunk_id].extents[0];
+        let fragment = store.fragments.lock().unwrap()[&(chunk.chunk_id, 1)].extent;
+        for at in [at, fragment] {
+            store.device.write(&at, &[0x62; 100]).unwrap();
+        }
+        let read = store.read_chunk(&chunk.chunk_id);
+        assert!(matches!(read, Err(ChunkError::Io(_))), "{read:?}");
+        let read = store.read_fragment(&chunk.chunk_id, 1);
+        assert!(matches!(read, Err(ChunkError::Io(_))), "{read:?}");
+    }
+
+    /// Who loses the race to store a chunk has written it for nothing. Nobody
+    /// else would ever free that space.
+    #[test]
+    fn a_lost_race_leaves_no_space_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = as_the_server_runs_it(dir.path());
+        for n in 0..50 {
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| store.write_chunk(test_envelope(n), "p").unwrap());
+                }
+            });
+        }
+        let blocks = store.device.capacity().0 / 4096;
+        assert_eq!(blocks, 50);
     }
 
     #[test]

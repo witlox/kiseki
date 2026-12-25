@@ -1,0 +1,13 @@
+--- a/crates/kiseki-chunk/src/persistent/fjall_meta.rs
++++ b/crates/kiseki-chunk/src/persistent/fjall_meta.rs
+@@ -124,7 +124,9 @@
+         } else {
+             PersistMode::Buffer
+         };
+-        self.db.batch().durability(Some(durability))
++        self.db
++            .batch()
++            .durability(Some(durability).filter(|d| *d == PersistMode::SyncAll))
+     }
+ 
+     // -- Chunk-record operations -------------------------------------
