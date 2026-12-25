@@ -98,6 +98,12 @@ struct Cluster {
 
 impl Cluster {
     fn new() -> Self {
+        Self::begun_by(1)
+    }
+
+    /// The node that begins a group leads it at first: the others know of no
+    /// member that they could ask for a vote.
+    fn begun_by(first: u64) -> Self {
         let ports = ports::find_ports(NODES.len());
         let addrs = ports.iter().map(|p| format!("127.0.0.1:{p}"));
         let mut cluster = Self {
@@ -109,7 +115,7 @@ impl Cluster {
         for node in NODES {
             cluster.start(node);
         }
-        cluster.up[&1].initialize_shard(S).unwrap();
+        cluster.up[&first].initialize_shard(S).unwrap();
         cluster
     }
 
@@ -123,10 +129,14 @@ impl Cluster {
     }
 
     fn open_child(&self) {
+        self.open_child_begun_by(1);
+    }
+
+    fn open_child_begun_by(&self, first: u64) {
         for (node, store) in &self.up {
             store.create_child_shard(N, TENANT, S, Some(&self.peers[node]));
         }
-        self.up[&1].initialize_shard(N).unwrap();
+        self.up[&first].initialize_shard(N).unwrap();
     }
 
     fn leader(&self, shard: ShardId) -> u64 {
@@ -485,11 +495,11 @@ fn a_merge_under_load_loses_and_doubles_no_acknowledged_write() {
 #[ignore = "slow: 3-node Raft with elections"]
 fn a_merge_goes_on_under_new_leaders() {
     for wait_for_the_cut in [false, true] {
-        let mut cluster = Cluster::new();
+        let mut cluster = Cluster::begun_by(3);
         eventually("a first write", || {
             cluster.write(S, intent(S, 0, false)).is_ok()
         });
-        cluster.open_child();
+        cluster.open_child_begun_by(3);
         cluster.leader(N);
         cluster.begin(5).unwrap();
         eventually("a write to the new shard", || {
@@ -500,6 +510,7 @@ fn a_merge_goes_on_under_new_leaders() {
             cluster.rt.block_on(leader.end_split(S, 5)).is_ok()
         });
         for shard in [S, N] {
+            // Only a node that stood still for seconds has lost the lead.
             eventually("node 3 leads", || {
                 let leader = cluster.leader(shard);
                 if leader != 3 {
