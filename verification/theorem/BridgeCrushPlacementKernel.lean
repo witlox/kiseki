@@ -32,11 +32,15 @@ theorem kernel_durable_min_acks (a m f : Nat) (h : SatisfiesIL5ChunkDurable a m 
   (h.mp rfl).1
 
 /-- **`I-L5`** from the kernel. `gate t c` is the kernel's result for chunk
-    `c`'s write as of step `t` over `acks t c` acks. -/
-theorem bridge_I_L5 (E : Exec) (m : Nat) (acks : Nat → ChunkId → Nat)
-    (frag : ChunkId → Nat) (gate : Nat → ChunkId → Bool)
-    (hk : ∀ t c, SatisfiesIL5ChunkDurable (acks t c) m (frag c) (gate t c))
-    (hdur : ∀ t c, m ≤ acks t c → (E.sys t).durable c = true)
+    `c`'s write as of step `t` over `acks t c` acks. The minimum is that of the
+    chunk as it is stored at that step (ADR-005): in a cluster that has grown,
+    older chunks are whole copies and newer ones fragments, and content that is
+    deleted and stored again is stored as new content is. `acks t c` counts the
+    fragments of one ciphertext; those of another do not add to it. -/
+theorem bridge_I_L5 (E : Exec) (m : Nat → ChunkId → Nat) (acks : Nat → ChunkId → Nat)
+    (frag : Nat → ChunkId → Nat) (gate : Nat → ChunkId → Bool)
+    (hk : ∀ t c, SatisfiesIL5ChunkDurable (acks t c) (m t c) (frag t c) (gate t c))
+    (hdur : ∀ t c, m t c ≤ acks t c → (E.sys t).durable c = true)
     (h0 : ∀ c, ((E.sys 0).refsLive c ∨ (E.sys 0).refsIntent c) → gate 0 c = true)
     (hord : ∀ t c, ((E.sys (t + 1)).refsLive c ∨ (E.sys (t + 1)).refsIntent c) →
       ((E.sys t).refsLive c ∨ (E.sys t).refsIntent c) ∨ gate (t + 1) c = true) :
