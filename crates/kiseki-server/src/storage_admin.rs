@@ -5852,7 +5852,9 @@ mod tests {
                 None,
             )
             .await
-            .expect("control store"),
+            .expect("control store")
+            .elected()
+            .await,
         );
         // Not 1: that is the bootstrap shard, which no map holds.
         let source = ShardId(uuid::Uuid::from_u128(5));
@@ -5939,7 +5941,7 @@ mod tests {
             None,
             None,
         );
-        let ctrl = Arc::new(ctrl.await.expect("control store"));
+        let ctrl = Arc::new(ctrl.await.expect("control store").elected().await);
         let source = ShardId(uuid::Uuid::from_u128(5));
         let split = crate::cluster_control::splits::PreparedSplit {
             number: 0,
@@ -6045,7 +6047,9 @@ mod tests {
                 None,
             )
             .await
-            .expect("control store"),
+            .expect("control store")
+            .elected()
+            .await,
         );
         let grpc = StorageAdminGrpc {
             self_node_id: 1,
@@ -6340,10 +6344,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store");
-        while ctrl.raft().current_leader().await.is_none() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        .expect("control store")
+        .elected()
+        .await;
         let ctrl = Arc::new(ctrl);
         let grpc_with = |audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>| StorageAdminGrpc {
             self_node_id: 1,

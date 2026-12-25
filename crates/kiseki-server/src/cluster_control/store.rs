@@ -1237,6 +1237,18 @@ impl OpenRaftControlStore {
 }
 
 #[cfg(test)]
+impl OpenRaftControlStore {
+    /// This store once its node leads the group. A test that writes before
+    /// the first election is refused.
+    pub(crate) async fn elected(self) -> Self {
+        let waiting = self.raft().wait(Some(std::time::Duration::from_secs(30)));
+        let leads = waiting.metrics(|m| m.current_leader == Some(m.id), "elected");
+        leads.await.expect("this node leads");
+        self
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     /// D28e: the fence opens only when this node has applied through a
@@ -1519,7 +1531,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
         let root_mid = kiseki_log::auto_split::compute_midpoint(&[0u8; 32], &[0xFFu8; 32]).unwrap();
         let source = ShardId(Uuid::from_u128(5));
         store
@@ -1586,7 +1600,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
         let ns_id = "ns-test".to_owned();
         let cmd = ControlCommand::CreateNamespace {
             namespace_id: ns_id.clone(),
@@ -1750,7 +1766,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
 
         let tenant = OrgId(Uuid::from_u128(0xBEEF));
         let ns_id = "6658810a-0000-0000-0000-000000000192";
@@ -1829,7 +1847,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
 
         let tenant = OrgId(Uuid::from_u128(0xFEED));
         let ns_id = "6658810a-0000-0000-0000-000000000193";
@@ -2028,6 +2048,8 @@ mod tests {
                 )
                 .await
                 .expect("control store init")
+                .elected()
+                .await
             }
         };
         let first = open(Arc::new(kiseki_chunk::ReclaimFence::new())).await;
