@@ -542,10 +542,13 @@ impl ClusterChunkServer {
             // Discovered 2026-05-02 — the prior unconditional read_chunk
             // path returned NotFound for EC chunks (leader never wrote
             // a whole envelope under EC).
-            if let Ok(bytes) = self.local.read_fragment(&chunk_id, 0).await {
-                return Ok(self.envelope_from_bytes(chunk_id, bytes));
+            match self.local.read_fragment(&chunk_id, 0).await {
+                Ok(bytes) => Ok(self.envelope_from_bytes(chunk_id, bytes)),
+                // Only then. The writer of an EC chunk has a record without
+                // data: that is not the answer for a fragment that is broken.
+                Err(ChunkError::NotFound(_)) => self.local.read_chunk(&chunk_id, None).await,
+                Err(e) => Err(e),
             }
-            self.local.read_chunk(&chunk_id, None).await
         } else {
             let bytes = self.local.read_fragment(&chunk_id, fragment_index).await?;
             Ok(self.envelope_from_bytes(chunk_id, bytes))
@@ -1359,6 +1362,34 @@ mod tests {
         // The bytes returned ARE the shard body — for the test
         // envelope the shard body equals the input ciphertext.
         assert_eq!(proto_env.ciphertext, env.ciphertext);
+    }
+
+    /// The node that wrote an erasure-coded chunk has a record of it without
+    /// data. If its fragment 0 cannot be read, that record is not the fragment.
+    #[tokio::test]
+    async fn a_broken_fragment_is_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, meta) = (dir.path().join("dev"), dir.path().join("meta"));
+        let store = kiseki_chunk::PersistentChunkStore::init(&device, &meta, 64 << 20).unwrap();
+        let local: Arc<dyn AsyncChunkOps> = Arc::new(SyncBridge::new(store));
+        let env = make_envelope(0xE6);
+        local.register_ec_chunk(&env, "p").await.unwrap();
+        let fragment = env.ciphertext.clone();
+        local
+            .write_fragment(&env.chunk_id, 0, fragment)
+            .await
+            .unwrap();
+        let server = ClusterChunkServer::new(local, "p");
+        let read = server.handle_get_fragment(env.chunk_id, 0).await.unwrap();
+        assert_eq!(read.ciphertext, env.ciphertext);
+
+        let mut disk = std::fs::read(&device).unwrap();
+        let sealed = &env.ciphertext;
+        let at = disk.windows(sealed.len()).position(|w| w == &sealed[..]);
+        disk[at.unwrap()] ^= 1;
+        std::fs::write(&device, disk).unwrap();
+        let read = server.handle_get_fragment(env.chunk_id, 0).await;
+        assert!(matches!(read, Err(ChunkError::Io(_))), "{read:?}");
     }
 
     // In-process `FabricPeer` that records every put and serves

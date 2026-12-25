@@ -166,6 +166,16 @@ impl DeviceBackend for DevicePool {
         self.members[i].free(&Extent::new(local, extent.length))
     }
 
+    fn reserve(&self, extents: &[Extent]) -> u64 {
+        let mut of_member = vec![Vec::new(); self.members.len()];
+        for extent in extents {
+            let (i, local) = self.route(extent.offset);
+            of_member[i].push(Extent::new(local, extent.length));
+        }
+        let members = self.members.iter().zip(&of_member);
+        members.map(|(m, extents)| m.reserve(extents)).sum()
+    }
+
     fn sync(&self) -> Result<(), BlockError> {
         // Sync every member; surface the first error after attempting
         // all so a single bad device can't leave others unflushed.
@@ -223,6 +233,28 @@ mod tests {
 
     fn member(dir: &std::path::Path, name: &str, size: u64) -> Arc<dyn DeviceBackend> {
         Arc::new(FileBackedDevice::init(&dir.join(name), size).unwrap())
+    }
+
+    #[test]
+    fn each_member_reserves_its_own_extents() {
+        let dir = tempdir().unwrap();
+        let members = || {
+            let names = ["a.dev", "b.dev"];
+            names.map(|n| Arc::new(FileBackedDevice::open(&dir.path().join(n)).unwrap()) as _)
+        };
+        member(dir.path(), "a.dev", 32 * MB);
+        member(dir.path(), "b.dev", 32 * MB);
+        let there: Vec<Extent> = {
+            let pool = DevicePool::new(members().into()).unwrap();
+            // A full pool has extents on both.
+            std::iter::from_fn(|| pool.alloc(8 * MB).ok()).collect()
+        };
+        let pool = DevicePool::new(members().into()).unwrap();
+        assert_eq!(pool.capacity().0, 0, "the map was not synced");
+        pool.reserve(&there);
+        let bytes: u64 = there.iter().map(|e| e.length).sum();
+        assert_eq!(pool.capacity().0, bytes);
+        assert!(pool.alloc(8 * MB).is_err());
     }
 
     #[test]
@@ -341,6 +373,9 @@ mod tests {
         }
         fn free(&self, e: &Extent) -> Result<(), AllocError> {
             self.inner.free(e)
+        }
+        fn reserve(&self, e: &[Extent]) -> u64 {
+            self.inner.reserve(e)
         }
         fn sync(&self) -> Result<(), BlockError> {
             self.inner.sync()

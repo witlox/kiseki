@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/shared_flush.rs
++++ b/crates/kiseki-chunk/src/shared_flush.rs
+@@ -34,7 +34,7 @@
+         while runs.running {
+             runs = self.ended.wait(runs).lock_or_die("shared_flush");
+             let ended = runs.begun - u64::from(runs.running);
+-            if ended >= enough {
++            if ended >= enough + 100 {
+                 let failed = runs.error.clone();
+                 return failed.map_or(Ok(()), |e| Err(ChunkError::Io(e)));
+             }

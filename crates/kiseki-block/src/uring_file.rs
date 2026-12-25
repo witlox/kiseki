@@ -520,6 +520,11 @@ impl DeviceBackend for UringFileBackedDevice {
         alloc.free(extent)
     }
 
+    fn reserve(&self, extents: &[Extent]) -> u64 {
+        let mut alloc = self.allocator.lock().lock_or_die("uring.allocator");
+        alloc.reserve(extents)
+    }
+
     fn sync(&self) -> Result<(), BlockError> {
         self.flush_bitmap()?;
         self.fsync_uring()

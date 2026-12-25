@@ -25,9 +25,9 @@
 //!
 //! - `sync_per_write = true`  → `WriteBatch.durability(Some(SyncAll))`
 //!   (per-write fsync; POSIX-immediate semantics)
-//! - `sync_per_write = false` → `WriteBatch` default durability
-//!   (no fsync per commit; the runtime's periodic flush task
-//!   forces the WAL fsync at a bounded cadence)
+//! - `sync_per_write = false` → `WriteBatch.durability(Some(Buffer))`
+//!   (with the operating system at commit, so a killed process loses
+//!   nothing; the runtime's periodic flush task syncs at a bounded cadence)
 //!
 //! The gateway's `fsync_pending` hook gets a [`FjallMetaFlusher`]
 //! handle clone so explicit `fsync(2)` from FUSE / NFS clients
@@ -37,10 +37,12 @@
 #![allow(clippy::missing_errors_doc)]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode};
 use kiseki_common::ids::ChunkId;
+use kiseki_common::locks::LockOrDie;
 
 use super::encoding::{
     chunk_key, decode_chunk, decode_fragment, decode_fragment_key, encode_chunk, encode_fragment,
@@ -65,6 +67,51 @@ pub struct FjallMetaStore {
     /// per-write on the commit path, set via
     /// `PersistentChunkStore::set_sync_per_write`.
     sync_per_write: AtomicBool,
+    unsynced: Arc<Unsynced>,
+}
+
+/// Whether there is anything to sync. The server asks ten times a second, and
+/// a sync of a file that did not change still makes the disk empty its cache.
+struct Unsynced {
+    /// Changes that are written. The first stands for what a killed server
+    /// left in the page cache, so that the first sync after a start runs.
+    changes: AtomicU64,
+    synced: Mutex<u64>,
+}
+
+impl Default for Unsynced {
+    fn default() -> Self {
+        Self {
+            changes: AtomicU64::new(1),
+            synced: Mutex::new(0),
+        }
+    }
+}
+
+impl Unsynced {
+    /// To be called when the change is written, and before it is acknowledged:
+    /// one that is counted first can miss the sync that takes its count.
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
+    /// Runs `persist`, with a sync unless one that worked began after the last
+    /// change. Without one it still runs: a database that failed says so then,
+    /// and nothing that depends on it may be called durable. Who comes while it
+    /// runs waits, since what it has not synced yet is not durable.
+    fn sync(
+        &self,
+        persist: impl FnOnce(PersistMode) -> Result<(), ChunkError>,
+    ) -> Result<(), ChunkError> {
+        let mut synced = self.synced.lock().lock_or_die("fjall_meta.synced");
+        let changes = self.changes.load(Ordering::Acquire);
+        if *synced == changes {
+            return persist(PersistMode::Buffer);
+        }
+        persist(PersistMode::SyncAll)?;
+        *synced = changes;
+        Ok(())
+    }
 }
 
 impl FjallMetaStore {
@@ -81,6 +128,7 @@ impl FjallMetaStore {
             chunks_ks,
             fragments_ks,
             sync_per_write: AtomicBool::new(true),
+            unsynced: Arc::default(),
         })
     }
 
@@ -95,8 +143,7 @@ impl FjallMetaStore {
     /// Force an fsync of the WAL. Used by the runtime's periodic
     /// flusher and the gateway's `fsync_pending` hook.
     pub fn flush(&self) -> Result<(), ChunkError> {
-        self.db.persist(PersistMode::SyncAll)?;
-        Ok(())
+        self.flusher().flush()
     }
 
     /// Cheap clonable handle to the underlying database for off-
@@ -108,19 +155,30 @@ impl FjallMetaStore {
     pub fn flusher(&self) -> FjallMetaFlusher {
         FjallMetaFlusher {
             db: self.db.clone(),
+            unsynced: Arc::clone(&self.unsynced),
         }
     }
 
     /// Build a fresh batch with the durability mode the
-    /// `sync_per_write` flag dictates. `None` durability =
-    /// "queue the WAL bytes; periodic flusher fsyncs".
+    /// `sync_per_write` flag dictates.
+    ///
+    /// `Buffer`, NOT `None`: with `None` the record stays in fjall's own
+    /// buffer, and a server that is killed loses chunks it has acknowledged.
+    /// The page cache is what I-L5 counts on; the periodic flusher bounds what
+    /// a power loss takes.
     fn batch_for_write(&self) -> OwnedWriteBatch {
         let durability = if self.sync_per_write.load(Ordering::Relaxed) {
-            Some(PersistMode::SyncAll)
+            PersistMode::SyncAll
         } else {
-            None
+            PersistMode::Buffer
         };
-        self.db.batch().durability(durability)
+        self.db.batch().durability(Some(durability))
+    }
+
+    fn commit(&self, batch: OwnedWriteBatch) -> Result<(), ChunkError> {
+        batch.commit()?;
+        self.unsynced.changed();
+        Ok(())
     }
 
     // -- Chunk-record operations -------------------------------------
@@ -139,7 +197,7 @@ impl FjallMetaStore {
         let key = chunk_key(&ChunkId(record.chunk_id));
         let mut batch = self.batch_for_write();
         batch.insert(&self.chunks_ks, key.to_vec(), bytes);
-        batch.commit().map_err(ChunkError::from)
+        self.commit(batch)
     }
 
     /// Remove a chunk record. Used by `gc` and `delete_chunk_force`.
@@ -147,7 +205,7 @@ impl FjallMetaStore {
         let key = chunk_key(id);
         let mut batch = self.batch_for_write();
         batch.remove(&self.chunks_ks, key.to_vec());
-        batch.commit().map_err(ChunkError::from)
+        self.commit(batch)
     }
 
     /// Drain every persisted chunk record into memory. Called once
@@ -177,7 +235,7 @@ impl FjallMetaStore {
         let key = fragment_key(&ChunkId(record.chunk_id), record.fragment_index);
         let mut batch = self.batch_for_write();
         batch.insert(&self.fragments_ks, key.to_vec(), bytes);
-        batch.commit().map_err(ChunkError::from)
+        self.commit(batch)
     }
 
     /// Remove a single `(chunk_id, fragment_index)` row. Used by the
@@ -189,7 +247,7 @@ impl FjallMetaStore {
         let key = fragment_key(id, fragment_index);
         let mut batch = self.batch_for_write();
         batch.remove(&self.fragments_ks, key.to_vec());
-        batch.commit().map_err(ChunkError::from)
+        self.commit(batch)
     }
 
     /// Atomically remove the chunk record AND every fragment under
@@ -208,7 +266,7 @@ impl FjallMetaStore {
         for &idx in fragment_indices {
             batch.remove(&self.fragments_ks, fragment_key(id, idx).to_vec());
         }
-        batch.commit().map_err(ChunkError::from)
+        self.commit(batch)
     }
 
     /// Drain every persisted fragment record into memory. Called
@@ -244,18 +302,19 @@ impl FjallMetaStore {
 #[derive(Clone)]
 pub struct FjallMetaFlusher {
     db: Database,
+    unsynced: Arc<Unsynced>,
 }
 
 impl FjallMetaFlusher {
     /// Force a `PersistMode::SyncAll` against the underlying
     /// database — drives the WAL fsync that the per-write path
-    /// would otherwise skip when `sync_per_write = false`.
+    /// would otherwise skip when `sync_per_write = false`. If no record
+    /// changed since the last one, it only asks whether the database works.
     ///
     /// # Errors
     /// [`ChunkError::Fjall`] if the persist call fails.
     pub fn flush(&self) -> Result<(), ChunkError> {
-        self.db.persist(PersistMode::SyncAll)?;
-        Ok(())
+        self.unsynced.sync(|mode| Ok(self.db.persist(mode)?))
     }
 }
 
@@ -280,6 +339,68 @@ mod tests {
             tenant_epoch: None,
             tenant_wrapped_material: None,
         }
+    }
+
+    /// How many syncs run, of the two asked for one after the other. A
+    /// database that does not work is noticed by both.
+    fn syncs(unsynced: &Unsynced, works: bool) -> usize {
+        let ran = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            let result = unsynced.sync(|mode| {
+                ran.set(ran.get() + usize::from(mode == PersistMode::SyncAll));
+                works
+                    .then_some(())
+                    .ok_or_else(|| ChunkError::Io("disk".into()))
+            });
+            assert_eq!(result.is_ok(), works);
+        }
+        ran.get()
+    }
+
+    #[test]
+    fn records_are_synced_once_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallMetaStore::open(dir.path()).unwrap();
+        assert_eq!(syncs(&store.unsynced, false), 2, "a failed one is no sync");
+        assert_eq!(syncs(&store.unsynced, true), 1, "the first after a start");
+        assert_eq!(syncs(&store.unsynced, true), 0, "nothing changed");
+        assert_eq!(syncs(&store.unsynced, false), 0, "and then it failed");
+
+        let id = ChunkId([7; 32]);
+        let fragment = FragmentRecord {
+            chunk_id: id.0,
+            fragment_index: 0,
+            extent_offset: 0,
+            extent_length: 4096,
+            data_bytes: 4000,
+        };
+        let changes: [&dyn Fn() -> Result<(), ChunkError>; 5] = [
+            &|| store.put_chunk(&sample(7)),
+            &|| store.put_fragment(&fragment),
+            &|| store.remove_fragment(&id, 0),
+            &|| store.remove_chunk_and_fragments(&id, &[0]),
+            &|| store.remove_chunk(&id),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            change().unwrap();
+            assert_eq!(syncs(&store.unsynced, true), 1, "change {i}");
+        }
+        // The server's flusher counts for the store.
+        store.put_chunk(&sample(8)).unwrap();
+        store.flusher().flush().unwrap();
+        assert_eq!(syncs(&store.unsynced, true), 0);
+    }
+
+    /// A change that comes while a sync runs may not be in it.
+    #[test]
+    fn a_change_during_a_sync_needs_another() {
+        let unsynced = Unsynced::default();
+        let during = |_| {
+            unsynced.changed();
+            Ok(())
+        };
+        unsynced.sync(during).unwrap();
+        assert_eq!(syncs(&unsynced, true), 1);
     }
 
     #[test]

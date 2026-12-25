@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1036,7 +1036,7 @@
+                 // One copy that cannot be read is what the others are for.
+                 Err(e) => {
+                     tracing::warn!(chunk_id = %chunk_id, error = %e, "this node's copy cannot be read, asking the others");
+-                    here = Some(e);
++                    return Err(e);
+                 }
+             }
+         }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent/fjall_meta.rs
++++ b/crates/kiseki-chunk/src/persistent/fjall_meta.rs
+@@ -109,7 +109,7 @@
+             return persist(PersistMode::Buffer);
+         }
+         persist(PersistMode::SyncAll)?;
+-        *synced = changes;
++        *synced = self.changes.load(Ordering::Acquire);
+         Ok(())
+     }
+ }

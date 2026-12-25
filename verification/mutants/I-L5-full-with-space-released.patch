@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -598,7 +598,7 @@
+         tier: Option<kiseki_block::StorageTier>,
+     ) -> Result<Extent, ChunkError> {
+         let got = match self.device.alloc_in_tier(size, tier) {
+-            Err(kiseki_block::AllocError::DeviceFull { .. }) if self.flush().is_ok() => {
++            Err(kiseki_block::AllocError::DeviceFull { .. }) if self.flush().is_err() => {
+                 self.device.alloc_in_tier(size, tier)
+             }
+             got => got,

@@ -124,7 +124,7 @@ behaviour is:
 
 | Event | Effect |
 |-------|--------|
-| Process crash / SIGKILL | no loss — the kernel still owns the dirty pages |
+| Process crash / SIGKILL | no loss — the kernel still owns the dirty pages (for the chunk store since 2026-12-25; before, a killed process lost its latest chunk records) |
 | Power loss / kernel panic | up to ~100 ms of chunk, inline and intent writes on that node that were accepted but not yet flushed |
 
 Do not read this as "per-write fsync by default": three of the five
@@ -155,9 +155,9 @@ per-write fsync and ~10 000+ op/s with it windowed (May 2026 matrix).
 
 When `KISEKI_DATA_DIR` is set, the chunk store ALWAYS runs in group-
 commit mode: per-write fsync is skipped, and a periodic flush task
-issues one `device.sync()` every N ms. The env var only tunes N.
-The gateway's `fsync_pending` hook also drives an explicit
-`device.sync()` so FUSE / NFS callers using `fsync(2)` still get
+syncs the device, and then the chunk records if any changed, every N ms. The env var only tunes N.
+The gateway's `fsync_pending` hook does the same, and callers at the same
+time share one sync, so FUSE / NFS callers using `fsync(2)` still get
 POSIX-compliant durability.
 
 This was landed in `681de37` because per-write fsync was serializing
@@ -170,7 +170,10 @@ mitigation on multi-node, and single-node deployments without
 replication shouldn't be hosting durable data anyway.
 
 **Loss window on power loss:** up to N ms of chunk data that the
-gateway accepted but the kernel hadn't yet flushed.
+gateway accepted but the kernel hadn't yet flushed. With erasure coding
+there is one gap: the nonce, tag and key epochs that a node keeps for
+another node's fragment are in a store that nothing syncs, so after a
+power loss it can have the fragment without them.
 
 **Multi-node mitigation:** the under-replication scrub (`kiseki-chunk-
 cluster::scrub_scheduler`) walks `cluster_chunk_state` rows on
@@ -469,7 +472,7 @@ POSIX defines `close(2)` and `fsync(2)` differently:
 
 **The design** (specified): `fsync(2)` drives `gateway.fsync_pending()`,
 which runs every registered server-side fsync hook (composition store +
-chunk-store device + small-object store + per-shard intent stores, #212)
+chunk store (device and records) + small-object store + per-shard intent stores, #212)
 and returns only once data is durable.
 
 **What ships** — verified 2026-12-15:

@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use cucumber::{given, then, when};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use crate::steps::multi_node::{cluster, cluster_mut, scrape_metrics, sum_counter_matching_all};
 use crate::KisekiWorld;
@@ -130,7 +130,9 @@ async fn when_volume_writes(w: &mut KisekiWorld, n: u64) {
     assert!(!targets.is_empty(), "no alive node to write to");
 
     let started = Instant::now();
-    let results: Vec<Result<(), String>> = futures::stream::iter(0..n)
+    // Ends at the first write that failed for good: with a shard that does not
+    // answer, 12,000 of them take longer than the CI job may.
+    let written: Result<Vec<()>, String> = futures::stream::iter(0..n)
         .map(|i| {
             let key_idx = offset + i;
             // Round-robin ingress across alive nodes — the gateway
@@ -153,25 +155,22 @@ async fn when_volume_writes(w: &mut KisekiWorld, n: u64) {
                         Err(_) => "no response within 30s".to_string(),
                     };
                     if Instant::now() >= deadline {
-                        return Err(format!("PUT v255-{key_idx} kept failing: {last}"));
+                        return Err(format!("PUT {url} kept failing: {last}"));
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
         })
         .buffer_unordered(WRITE_CONCURRENCY)
-        .collect()
+        .try_collect()
         .await;
 
-    let failures: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
-    assert!(
-        failures.is_empty(),
-        "GH #255 volume phase: {}/{n} writes failed permanently \
-         (first: {}); elapsed {:?}",
-        failures.len(),
-        failures[0],
-        started.elapsed(),
-    );
+    if let Err(failed) = written {
+        panic!(
+            "GH #255 volume phase, after {:?}: {failed}",
+            started.elapsed()
+        );
+    }
     w.cluster
         .name_index_state
         .insert("v255_offset".into(), (offset + n).to_string());

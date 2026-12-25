@@ -1,0 +1,11 @@
+--- a/crates/kiseki-block/src/allocator.rs
++++ b/crates/kiseki-block/src/allocator.rs
+@@ -243,7 +243,7 @@
+                 }
+             }
+         }
+-        if were_free > 0 {
++        if were_free > u64::MAX - 1 {
+             self.rebuild_free_list();
+         }
+         were_free

@@ -18519,3 +18519,57 @@ Found by the review of the design for `I-L16`, slice E. It breaks `I-L16` and `I
 - **Review (adversary):** the hole is closed. It found the third case, in which the first version refused writes and lost releases while a drain hands a
   shard over. The control plane and the audit log also send commands again, and that does no harm there: they are known by a number, a key or a
   state that is there already.
+
+### A killed node lost chunks it had acknowledged, or wrote over them (2026-12-25)
+
+Found by the scenario for `I-L16`, slice E: three servers, the leader killed three times under load, 10,804 acknowledged names.
+One object answered 500 on the node that had been killed. It breaks `I-C8`, and with it `I-L5` and (D). No verdict of a lemma moves: `I-L5` is WIRED already.
+
+- **What was wrong,** each shown by a test that failed:
+  1. The device's space map is written every 100 ms. After a kill it could be older than the chunk records. The node believed the map, and gave the space of
+     acknowledged chunks to new ones.
+  2. The records were not with the operating system either. `FjallMetaStore` asked fjall for no durability at all, which leaves them in the library's own buffer. A
+     kill lost them, on a quiet node however long ago they were written, because the periodic sync and the hook for a client's `fsync` synced the device only. Two sibling stores had been corrected for exactly this.
+  3. Two changes of one record could be stored in the other order: in 102 of 200 rounds with eight writers, what was stored was not what was in memory. The next start then had a count that is too
+     low, and could free a chunk in use (`I-C2`), or a fragment's old place.
+  4. The space of a replaced or removed record was free before the change was stored.
+  5. With replication, a node whose own copy cannot be read answered with that error, although two others had the chunk. With erasure coding, the node that wrote the chunk
+     answered with an empty fragment 0 if the real one was broken.
+  6. A raw device that did not open at the start was left out. Every record after it then pointed into another device.
+  7. Who lost the race to store a chunk left its copy on the device for good.
+- **Fixed:** records go to the operating system before the acknowledgement; the store takes the space of every record when it is opened; one writer at a time changes
+  a record, on the disk and then in memory; space is free only after the change of its record is synced; the periodic task and the hook sync data and records; the reads ask others; the race's loser frees its copy.
+- **Architect default:** a node does not start if one of its raw devices does not open. Before, it started and damaged its data.
+- **What was wrong in the documents:** `I-C8` was marked ENFORCED on 2026-12-13, because the store syncs with each write by default. The server switches that off. It is PARTIAL now. Corrected in
+  `invariants.md`, the map and ADR-029. `docs/operations/durability.md` said that a killed process loses nothing. For the chunk store that is true since this change.
+- **Tests:** eighteen new ones. **Mutants:** 26, all killed: `I-C2-two-changes-at-once` and 25 `I-L5-*`.
+- **Review (adversary):** the first version had only the first fix and half of the fifth. The review found the second, which undid it, that its test closed the store instead of killing it, and the rest except the race's leftover. A second review of the rework found no
+  fault in its locks, its order or what it frees. A third one looked at the shared sync: a sync that fails now fails for all who waited. Taken from the second: a full device flushes and tries again, a fragment's length is checked too, a flush that fails has a test, and texts.
+- **Not shown by a test:** that the records are synced before their space is free. The test makes the device's sync fail, not theirs.
+- **Cost, measured on the development machine:** a client's `fsync` syncs the data and now the records too, and each caller did so by itself. In the scenario of `I-L16` the servers then stored 1,695 and
+  4,906 names, against 12,040 and 12,874 in the runs between them without the fix. So callers at the same time share one sync (`shared_flush.rs`): who comes while one runs waits for the next. With eight writers of 4 KiB (two runs of 4 s each), who
+  each ask for it, there are about 330 writes/s, where there were 59 and 161 before the fix. Without asking, they are 11 and 21 % slower. In the scenario: 7,913, 8,619 and 8,541 names with the fix, 3,673 and 10,476
+  without. That varies too much to show a difference.
+- **An idle node does not sync its records** (added 2026-12-25). The periodic task asks ten times a second, and a sync of an unchanged file still makes the disk empty its cache.
+  A change is counted once it is written, and a sync runs only if one was counted since the last that worked. The first after a start always runs, for what a killed server left in the page cache.
+  A review of this step found that a skipped sync no longer noticed a record database that had failed, and a client's `fsync` was told that all is well. It asks the database now, without a sync. A narrow case is older than
+  this step and stays owed (low): one of the database's own syncs fails, and a flush that already waits for it syncs again and is told that all is well, before the database counts as failed.
+- **Full scenarios on GitHub:** run 51780591347 failed twice on the second commit. The first attempt took 14.7 min for the tests and failed in two scenarios that run in the test's own process and depend on the
+  runner's speed (`workflow-advisory.feature:42` allows 100 ms by the clock; `operational.feature:109` got `raft unavailable`). The second failed in the merge scenario (`GetShard` said NotFound), then hung in the
+  second write step of GH #255 until the job's limit. The same commit and `main`, started together afterwards, took 4.8 and 4.9 min, 435 of 435 each (runs 51791517250, 51791519928); nine earlier runs without the change took 3.4 to 9.9.
+  The hanging scenario writes no chunk record (seen in the record store's journal), so no write in it waits for the new sync. Three runs of it on four cores here, with this change and slice E of `I-L16`, passed in about 100 s
+  each. **The hang is not explained.** It is noted in `specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md` (#548).
+  Owed (low): measure `workflow-advisory.feature:42` against the same round trip without the outage; say in `operational.feature:109`'s error which wait ran out.
+- **Owed:**
+  - *Before `I-C8` can be ENFORCED:* nothing notices if `KISEKI_RAW_DEVICES` is given in another order, or shorter (**to be done right after slice E of `I-L16`**: an operator with a dead disk is led
+    to it, and the start error can only warn). *Default for the build (architect):* the store writes down which devices it has, by the id in the superblock, their size and their order. At the start each device takes
+    the place it had, whatever the order of the list, and a new one comes last. A device that is not there keeps its place and takes no data, and records that point to it are not loaded (and a chunk that was deleted meanwhile must not come back with the device), so that
+    the repair stores those chunks again (`I-D1`, F-I4). The node starts.
+  - A broken copy still counts as a copy: for `min_acks` when a chunk is written again, and for the repair. It is not replaced, and the node asks the others at every read (default: a read that finds it writes the good copy over it).
+  - A chunk's bytes on the device have a checksum, but its record does not say which. Another write's bytes of the same length pass, and only decryption refuses them (default: the checksum in the record). It needs a power
+    loss now, or damage from before this change.
+  - After a device's sync has failed, the next one can succeed although data was lost (the system reports it once). A later `fsync` is then told that all is well (default: the device counts as failed until the node starts again, as the record store does).
+  - Space without a record is never reclaimed; the scrub only logs that it ran (default: free it when the store is opened, where all records are known). What was released in
+    the last two intervals before a stop is lost that way, also with a clean stop.
+  - With erasure coding, the nonce, tag and epochs of another node's fragment (`envelope_meta`) are in a store that nothing syncs. After a power loss a node can answer with zeros for them, and the
+    read takes them from whoever answers first (default: sync that store with the others, and pass over an answer without them).

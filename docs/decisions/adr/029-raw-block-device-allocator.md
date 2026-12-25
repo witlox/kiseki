@@ -12,7 +12,7 @@
 >
 > **Status of this amendment**: the DECISION below stands; its crash-safety
 > *mechanism* did not ship as written, and the shipped alternative is
-> stronger. Nothing here needs building.
+> stronger. Nothing here needs building. (**Not so:** see "Corrected 2026-12-25" below.)
 >
 > §"Crash safety" (`:174-177`), the allocation flow (`:179-193`), the
 > dealloc flow (`:200`), the table definition (`:270`) and risk row 1
@@ -33,6 +33,19 @@
 >    its own module. It is a JSON WAL, not redb — the "journaled in redb"
 >    wording at `:174`, `:148`, `:340` and `:370` was never true in any
 >    engine, which ADR-022 rev-7 also records.
+>
+> **Corrected 2026-12-25.** The next three paragraphs describe a store that syncs with each write. The server does not:
+> it switches `sync_per_write` off and syncs every 100 ms (`KISEKI_CHUNK_FLUSH_INTERVAL_MS`). Three things followed, all shown by tests:
+> - After a kill the bitmap could be older than the chunk records. The node then gave the space of acknowledged chunks to new writes.
+> - The records themselves were in the buffer of the record store's library, not yet with the operating system. A kill lost them.
+>   The periodic sync did not include them either.
+> - Space was free again before the change of its record was on the disk.
+>
+> **What provides the guarantee now:** a record is handed to the operating system before the write is acknowledged (I-L5). When the store
+> is opened it takes the space of every record before it allocates (`DeviceBackend::reserve`). Space that is released is free only after the
+> next sync of the records (`ChunkFlusher::flush`: data first, then records, then the space). The order "records before data", described
+> below, is no longer used. Without an intent journal, space that was allocated for a write that never got its record stays in use;
+> nothing reclaims it today (`DeviceBackend::scrub` does nothing).
 >
 > **What provides the guarantee instead.** `sync_per_write` defaults true
 > (`kiseki-chunk/src/persistent_store.rs:221,262,348`), so every
@@ -64,12 +77,13 @@
 > `specs/architecture/build-phases.md:141-144` ("journal crash recovery —
 > simulate crash between journal and bitmap apply") was never met as
 > written, because the condition it simulates cannot arise on the shipped
-> path.
+> path. (**It could:** see "Corrected 2026-12-25".)
 >
 > Recorded here rather than in a new ADR: the earlier ADR wins, and this is
 > a correction to its mechanism, not a competing decision. I-C8 is marked
 > **ENFORCED** in `specs/architecture/enforcement-map.md` — the first row
-> ever to carry that verdict — with the caller evidence.
+> ever to carry that verdict — with the caller evidence. (PARTIAL since
+> 2026-12-25.)
 
 ## Problem
 

@@ -83,7 +83,9 @@ KISEKI_DATA_DIR/
   keys/epochs/              Key epoch metadata (<10 MB)
   chunks/meta/              Chunk + fragment extent index (scales with file count)
   chunks/data.dev           File-backed chunk device — only when
-                            KISEKI_RAW_DEVICES is unset (a file, not a directory)
+                            KISEKI_RAW_DEVICES is unset (a file, not a directory).
+                            Never reorder or shorten KISEKI_RAW_DEVICES: nothing
+                            notices, and the data on the devices is overwritten
   small/objects/            Small-file encrypted content (capacity-managed).
                             Relocated to <resolved SmallObject mount>/kiseki/small-object/
                             when an ADR-049 tier-pointer file resolves that tier.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -377,7 +377,7 @@
+         let in_use: Vec<Extent> = of_chunks
+             .chain(frag_map.values().map(|f| f.extent))
+             .collect();
+-        let were_free = device.reserve(&in_use);
++        let were_free = device.reserve(&in_use[..0]);
+         if were_free > 0 {
+             tracing::warn!(
+                 blocks = were_free,
