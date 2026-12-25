@@ -188,7 +188,8 @@ hooks, and key rotation.
 | Query | `GetEffectiveAdvisoryPolicy(workload) → policy` | kiseki-advisory | ADR-021 §6 (computed as min across cluster/org/project/workload) |
 
 **Replicated commands (cluster control Raft group, ADR-049).**
-`CreateNamespace`, `RecordSplit` (midpoint inside the source range),
+`CreateNamespace`, `PrepareSplit` (the midpoint of the source range),
+`RecordSplit` and `AbandonSplit` (exactly what is prepared; ADR-033 §3a),
 `RecordMerge` (adjacent survivor and retiree), `RetireShard`,
 `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`. Apply
 reads no clock: any timestamp is carried in the command.

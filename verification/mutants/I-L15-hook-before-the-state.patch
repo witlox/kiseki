@@ -1,19 +1,20 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index 0b81bd64..ff534e2a 100644
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1220,6 +1220,7 @@
-                 Self::hydrate_shard_map(shard_map.as_ref(), cmd);
+@@ -1200,6 +1200,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
              }
          }
-+        let late = std::mem::take(&mut self.inner.lock().await.namespaces); // MUTANT
          if let Some(hook) = self.apply_hook.as_ref() {
++            let late = std::mem::take(&mut self.inner.lock().await.namespaces);
              for cmd in &creations {
                  super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
-@@ -1235,6 +1236,7 @@
+             }
+@@ -1213,6 +1214,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
+             }
              // #342: a node catching up by snapshot learns the draining set.
              hook.on_draining_nodes(&draining);
++            self.inner.lock().await.namespaces = late;
          }
-+        self.inner.lock().await.namespaces = late;
          Ok(())
      }
- 

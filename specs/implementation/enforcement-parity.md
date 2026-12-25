@@ -18245,3 +18245,74 @@ more than 200 ms, that one is left out each time, and the split is given up. Not
 *For D3 from it:* a flush that is refused by range must become "ask again" and not an I/O error (`keep_or_drop` in `nfs_ops.rs` drops the client's
 data today); what a node does that will never host the new shard.
 
+
+**D3, the control plane and the gateway, built (2026-12-25)** (`kiseki-server`, `kiseki-gateway`, `kiseki-log`):
+- `PrepareSplit` reserves the split, and every node opens the new shard. `RecordSplit` changes the map only for exactly that split, and
+  `AbandonSplit` ends the reservation of one that was given up. A snapshot carries the reservations (`cluster_control/splits.rs`);
+- the driver (`split_driver.rs`) begins the split in the log of the shard, and takes the outcome to the map. It reads everything anew at each step,
+  so the next leader goes on;
+- `SplitShard` prepares and waits. `refuse_data` and the refusal of a pruned log are left only for a node without a control plane;
+- the gateway follows a key to its new shard (`moved_to`, `append_by_key`): objects, multipart completions, directories, deletes, renames.
+  `GatewayError::KeyOutOfRange` is gone: what is left after 10 s is a 503, so NFS says "ask again" and keeps the data of a flush. The
+  forwarder keeps the reason (`append_forwarder.rs::refusal`);
+- a write that comes while the voters have stopped waits for the cut (`await_cut`), and one that comes before the birth on its node waits for that.
+
+**The rules from D1 and D2, looked at:** every member opens the new shard as a child, also after a restart (the snapshot's children and
+`prepared_splits`); the end comes after the birth; maintenance refuses the begin and the cut, and not the birth; `compact_shard` still has no
+caller; every node hosts every shard, so none is without the new one.
+
+**Architect defaults with it** (the owner may reverse any; the reasons are in ADR-033 §3a):
+- a shard in no namespace's map is not split. Before, only such shards were, and without data. The list of them is gone, and the escalation of
+  2026-12-21 is settled by it;
+- the new shard's voters are those of the old one; the other nodes learn;
+- a split is given up if the new shard has no leader within 30 s;
+- `SplitShard` answers within 18 s, and the driver goes on after that;
+- the RPC records the request in the audit log, and the driver the outcome.
+
+**On three real servers** (`multi-node-raft.feature`, `@lemma:I-L17`): clients of every node write, replace and delete while the shard is
+split. Afterwards every node has exactly what they were told of, and each write was read on another node with its token. No error but 503 is
+allowed at any time; four runs had 0 to 2 of those.
+
+*Owed, new:* an abandoned shard's directory stays on disk (low); an S3 listing shows the content that an overwrite replaced, under its id
+(seen in that scenario, older than this, belongs to "replaced content is never deleted"); two test processes can still take each other's
+ports in `kiseki-log` (one failure in a full run, none in 60 runs of the test).
+
+**Adversary review of it: "change first", nine findings, all real.** With honest nodes it found no order of events that loses, doubles or undoes an
+acknowledged write.
+- D3-1 (high): a second `SplitShard` before the log had ended the first split blocked the shard for good. The driver now ends the old one first
+  (`split_driver.rs::current`). The three-node test makes two splits right after each other.
+- D3-2 (high): one shard without a majority stopped the driver for every shard on the node. Each shard has its own task now, and the audit record of the
+  outcome holds nothing up. *Not tested:* two shards of which one has no majority.
+- D3-3 (high): a node could end or record a split against the shard's log. The control-plane leader looks in its own replica (`split_is_decided`).
+- D3-4 (medium): the id of a split that was given up could be reserved again by a late command. An id is used once now
+  (`given_up_shards`). The intent store of a closed shard stayed open; it does not any more.
+- D3-5 (medium): a node that learned of an abandonment by snapshot kept the shard open.
+- D3-6 (low): the evictor read the shards before the reservations; an evicted node could be a member.
+- D3-7, D3-9 (low): the ADR's text. *On D3-9:* the entry in the map needs the relay record when the shard's leader does not lead the control plane, so
+  without an audit majority the upper half stays closed after a cut (I-A7).
+- D3-8 (low): at boot a split given up at that moment left a hydrator without a shard. The registration holds the state now.
+
+**Second look: "change first" again, for the new check.** The other fixes hold, and so do E1 to E5 of the review of D2.
+- F1 (high): a draining node that leads the control plane has left the shard, so it never saw the cut and refused its record until the drain was over.
+  Such a node now hands the control plane over (ADR-035, amendment 2026-12-25; architect default). The three-node test drains the leader; it does not split
+  a shard at that moment.
+- F2 (high): a forwarded outcome that came before its reservation went to apply unchecked, and the reservation could overtake it. It is refused now
+  unless the id is used already. *Owed to the merge (#338):* a merge takes a shard out of the map, and its id would then be free again.
+- F3 (low): the rest of D3-8. Only the bootstrap shard's hydrator starts before the registry is attached. *Not tested.*
+- F4 (low): `SplitShard` answered "already exists" for its own split after a lost answer.
+
+**Third look: "merge",** with three low points.
+- G1: the ADR said that the control plane goes to a chosen voter. The transport drops that message, so it is an ordinary election after a pause. Text
+  corrected. *Owed, an item of its own:* carry the message in `tcp_transport.rs`; it shortens the drain of every shard too (I-N2).
+- G2: the leader chose a voter by its log only, so with every staying voter down, draining nodes would pass the leadership round. It now counts
+  only voters that answered it in the last 3 s.
+- G3: `SplitShard` can still answer "already exists" after a lost answer if its own node has not applied the reservation yet. The state is right. Owed, low.
+
+**Found by the scenario: the control plane stands still while a split's shard is opened.** Five of 50 runs had some deletes answered with 503 (`I-CS2: no control-plane read
+index`). Each node creates the new shard's two databases inside the control plane's apply (`on_prepare_split`): 1 s as a rule, 2.7 s in the run that
+was traced. Nothing is lost. A new namespace does the same for each of its shards, and did before this work. *Owed, with a default:* open and close
+a split's shard in a task of its own, in the order of the log; a new namespace's shards need more, because a write can follow at once. The scenario
+now counts writes and not seconds, and prints the reason of each 503.
+
+**Lemma gate after D3: 18 ENFORCED, 23 WIRED, 4 UNBUILT** (I-L17 UNBUILT → WIRED). Unbuilt: I-L14 (#338), I-V4 (#333, not now), I-WA5 (#341, deferred), I-NG7 (#336).
+

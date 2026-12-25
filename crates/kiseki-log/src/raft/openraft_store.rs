@@ -209,6 +209,13 @@ fn map_raft_error_with_forwarding(
     }
 }
 
+/// How long a write waits for the birth of its shard.
+const BIRTH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a write waits for a cut, which is given up after 2 s.
+const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often either looks.
+const SPLIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
 impl OpenRaftLogStore {
     /// Create a Raft log store for a shard. **Does not call
     /// `initialize()`** — handle construction is always non-blocking.
@@ -221,7 +228,7 @@ impl OpenRaftLogStore {
     /// cluster-wide split: the apply hook on every node creates
     /// (and registers) the new shard's Raft group locally without
     /// blocking on votes from peers that haven't yet applied the
-    /// same `RecordSplit`. The leader of the new shard then calls
+    /// same command. The leader of the new shard then calls
     /// `initialize_membership` once every replica is registered.
     ///
     /// When `peers` is empty, runs in single-node mode with a stub
@@ -662,13 +669,31 @@ impl OpenRaftLogStore {
         operation: crate::delta::OperationType,
         hashed_key: &[u8; 32],
     ) -> Result<(), LogError> {
-        self.born().await?;
+        // The shard map has a new shard once its leader has the birth. The other
+        // nodes have it a moment later.
+        let began = std::time::Instant::now();
+        while let Err(unborn) = self.born().await {
+            if began.elapsed() >= BIRTH_WAIT {
+                return Err(unborn);
+            }
+            tokio::time::sleep(SPLIT_POLL).await;
+        }
         let inner = self.state.lock().await;
         inner.effective_state().admit_write(self.shard_id)?;
         if !inner.takes(operation, hashed_key) {
             return Err(LogError::KeyOutOfRange(self.shard_id));
         }
         Ok(())
+    }
+
+    /// Wait while a split has stopped the writes about `key` (ADR-033 §3a). The
+    /// voters would refuse an intent now. After the cut the shard does, and
+    /// then the writer knows that it can go to the new one.
+    pub(crate) async fn await_cut(&self, key: &[u8; 32]) {
+        let began = std::time::Instant::now();
+        while began.elapsed() < CUT_WAIT && self.state.lock().await.splits.is_leaving(key) {
+            tokio::time::sleep(SPLIT_POLL).await;
+        }
     }
 
     /// Append a delta through Raft consensus.

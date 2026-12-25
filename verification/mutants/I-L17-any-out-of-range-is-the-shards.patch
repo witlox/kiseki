@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/append_forwarder.rs b/crates/kiseki-gateway/src/native/append_forwarder.rs
+index 294655f6..2b583ab3 100644
+--- a/crates/kiseki-gateway/src/native/append_forwarder.rs
++++ b/crates/kiseki-gateway/src/native/append_forwarder.rs
+@@ -39,7 +39,7 @@ impl ProxyAppendForwarder {
+ fn refusal(answer: &tonic::Status, shard: ShardId) -> LogError {
+     let moved = LogError::KeyOutOfRange(shard);
+     // Word for word: gRPC itself has other uses for the code.
+-    if answer.code() == tonic::Code::OutOfRange && answer.message() == moved.to_string() {
++    if answer.code() == tonic::Code::OutOfRange {
+         return moved;
+     }
+     LogError::Unavailable

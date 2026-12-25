@@ -1,12 +1,13 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
---- a/crates/kiseki-server/src/cluster_control/state_machine.rs
-+++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -354,7 +354,7 @@
-                 source_shard_id.0
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..1f3204ec 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -237,7 +237,7 @@ impl StateMachineInner {
+                 "the midpoint is not the source shard {id:?}'s midpoint"
              ));
          }
--        if !new_members.is_empty() && !new_members.contains(new_leader) {
-+        if false && !new_members.contains(new_leader) { // MUTANT
-             return refuse(format!(
+-        if !split.members.is_empty() && !split.members.contains(&split.leader) {
++        if false && !split.members.contains(&split.leader) {
+             return Err(format!(
                  "the new shard's members omit its leader, node {}",
-                 new_leader.0
+                 split.leader.0

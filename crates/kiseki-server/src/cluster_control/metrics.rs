@@ -61,6 +61,10 @@ pub mod op {
     pub const RECORD_TENANT_TAGS: &str = "record_tenant_tags";
     /// `SetReadStaleness` (I-CS2).
     pub const SET_READ_STALENESS: &str = "set_read_staleness";
+    /// `PrepareSplit` (I-L17).
+    pub const PREPARE_SPLIT: &str = "prepare_split";
+    /// `AbandonSplit` (I-L17).
+    pub const ABANDON_SPLIT: &str = "abandon_split";
 }
 
 /// Outcome label values for `kiseki_cluster_control_submit_total`.
@@ -220,6 +224,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetClusterProfile { .. } => op::SET_CLUSTER_PROFILE,
             super::ControlCommand::RecordTenantTags { .. } => op::RECORD_TENANT_TAGS,
             super::ControlCommand::SetReadStaleness { .. } => op::SET_READ_STALENESS,
+            super::ControlCommand::PrepareSplit { .. } => op::PREPARE_SPLIT,
+            super::ControlCommand::AbandonSplit { .. } => op::ABANDON_SPLIT,
         }
     }
 }

@@ -38,14 +38,6 @@ pub enum GatewayError {
         lag_ms: u64,
     },
 
-    /// Delta's `hashed_key` is outside the target shard's key range (ADR-033).
-    /// Gateway should refresh shard map and retry with the correct shard.
-    #[error("key out of range for shard {shard_id:?}")]
-    KeyOutOfRange {
-        /// The shard that rejected the key.
-        shard_id: ShardId,
-    },
-
     /// Write attempted on a read-only namespace. Maps to POSIX EROFS at
     /// the FUSE/POSIX boundary (kiseki-client::fuse_fs).
     #[error("namespace is read-only")]

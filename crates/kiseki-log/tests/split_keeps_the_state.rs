@@ -207,16 +207,20 @@ fn a_split_under_load_loses_and_doubles_no_acknowledged_write() {
         let (cluster, stop) = (&cluster, &stop);
         let writers = [false, true].map(|upper| {
             scope.spawn(move || {
-                let mut acknowledged = Vec::new();
+                let (mut acknowledged, mut failed) = (Vec::new(), 0);
                 for n in 1.. {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
                     let write = intent(S, n * 2 + u32::from(upper), upper);
-                    if cluster.write(S, write.clone()).is_ok() {
-                        acknowledged.push(write);
+                    match cluster.write(S, write.clone()) {
+                        Ok(()) => acknowledged.push(write),
+                        Err(LogError::KeyOutOfRange(_)) => {}
+                        Err(_) => failed += 1,
                     }
                 }
+                // What was on its way when the voters stopped. The others wait.
+                assert!(failed <= 2, "{failed} writes failed, upper half: {upper}");
                 acknowledged
             })
         });
@@ -322,6 +326,8 @@ fn a_split_whose_voters_cannot_be_counted_is_given_up() {
         cluster.begin(number.get()).is_ok()
     });
     assert_eq!(cluster.state(1), ShardState::Splitting);
+    let _ = cluster.write(S, intent(S, 8, true));
+    assert_eq!(cluster.splits(1).begun(), None, "the write did not wait");
     eventually("the split given up", || {
         cluster.state(1) == ShardState::Healthy
     });

@@ -103,6 +103,15 @@ impl ControlRaftRegistry {
         self.submit("CreateNamespace", cmd, Reach::Majority).await
     }
 
+    /// I-L17: a step of a split, from the leader of the shard that is split.
+    ///
+    /// # Errors
+    /// `FAILED_PRECONDITION` if the control plane refuses it; `UNAVAILABLE` if
+    /// it is not confirmed.
+    pub(crate) async fn split(&self, cmd: ControlCommand) -> Result<(), Status> {
+        self.submit("Split", cmd, Reach::Majority).await
+    }
+
     /// Commit `cmd` if this node leads the control plane. It is not one that
     /// a node may forward for another.
     ///

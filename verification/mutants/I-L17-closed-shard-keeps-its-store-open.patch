@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index 8e7b18f2..905c7dbf 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1305,6 +1305,7 @@ impl RaftShardStore {
+         );
+         // It ends with the store, when the shard is retired.
+         let flush_store = Arc::downgrade(store);
++        let _held = std::mem::ManuallyDrop::new(Arc::clone(store));
+         self.rt.handle().spawn(async move {
+             let mut tick = tokio::time::interval(Duration::from_millis(ms));
+             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

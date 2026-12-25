@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+index 527ab8f0..1111c932 100644
 --- a/crates/kiseki-server/src/cluster_control/store.rs
 +++ b/crates/kiseki-server/src/cluster_control/store.rs
-@@ -1146,7 +1146,7 @@
+@@ -1151,7 +1151,6 @@ impl OpenRaftControlStore {
+                 register_shard(shard.shard_id);
              }
          }
-         // The shards split off the bootstrap shard are in no namespace's map.
--        for shard in snap.unmapped_shards.values() {
-+        for shard in snap.unmapped_shards.values().take(0) { // MUTANT
-             register_shard(shard.shard_id);
-         }
+-        self.state.for_each_prepared(&mut register_shard).await;
          snap.namespaces.len()
+     }
+ 

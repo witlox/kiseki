@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index 1a184c4c..c0418c0c 100644
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2361,7 +2361,6 @@ impl StorageAdminGrpc {
+         if let Err(refused) = self.submit_control(cmd, "SplitShard").await {
+             // Nobody else knows the id. If the control plane does, an answer
+             // was lost and this one is about the second try.
+-            seen = !state.is_new_shard(new).await;
+             if !seen {
+                 return Err(refused);
+             }

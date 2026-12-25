@@ -1,12 +1,13 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
---- a/crates/kiseki-server/src/cluster_control/state_machine.rs
-+++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -339,7 +339,7 @@
-                 source_shard_id.0
-             ));
-         }
--        if namespace_id != named {
-+        if false && namespace_id != named { // MUTANT
-             return refuse(format!(
-                 "source shard {:?} belongs to {named:?}, not {namespace_id:?}",
-                 source_shard_id.0
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..7c5db471 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -218,7 +218,7 @@ impl StateMachineInner {
+                 return Err(format!("source shard {id:?} is in more than one map"))
+             }
+         };
+-        if split.namespace_id != named {
++        if split.namespace_id != named && named.is_empty() {
+             return Err(format!(
+                 "source shard {id:?} belongs to {named:?}, not {:?}",
+                 split.namespace_id

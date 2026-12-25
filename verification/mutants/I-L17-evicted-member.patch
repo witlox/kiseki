@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..d03fdf40 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -148,7 +148,7 @@ impl StateMachineInner {
+         match self.may_split(&split) {
+             Err(reason) => refuse(reason),
+             Ok(_) if split.members.is_empty() => refuse("the new shard has no members".into()),
+-            Ok(_) if evicted.is_some() => refuse("a member of the new shard is evicted".into()),
++            Ok(_) if evicted.is_some() && split.members.is_empty() => refuse("a member of the new shard is evicted".into()),
+             Ok(_) => {
+                 let index = |id| openraft::log_id::RaftLogId::index(id);
+                 split.number = self.last_applied_log.as_ref().map_or(0, index);

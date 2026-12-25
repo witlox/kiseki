@@ -1176,8 +1176,7 @@ pub async fn run_main(
     // §4 only applies when there's a real cluster to coordinate
     // across).
     let mut cluster_control_store: Option<Arc<crate::cluster_control::OpenRaftControlStore>> = None;
-    // Typed `RaftShardStore` handle for the storage admin RPC's
-    // `initialize_shard` call after `RecordSplit` commits. Same
+    // Typed `RaftShardStore` handle for the storage admin RPCs. Same
     // gating as `cluster_control_store` — only set on multi-node.
     let mut raft_shard_store_for_admin: Option<Arc<kiseki_log::RaftShardStore>> = None;
     // ADR-033 §5: gateway-readable shard map. Hydrated by the control-
@@ -1294,7 +1293,7 @@ pub async fn run_main(
         // ADR-033 §4: control-plane Raft group. Built on the same
         // tokio runtime as the per-shard groups (mixing runtimes
         // deadlocks openraft). Apply hook bridges to RaftShardStore
-        // so RecordSplit on every node creates the new shard's
+        // so PrepareSplit on every node creates the new shard's
         // per-shard Raft group locally — closes the cluster-wide
         // split gap surfaced by the @shard-mgmt BDD scenarios.
         let raft_rt = store_arc.raft_runtime_handle();
@@ -3799,7 +3798,7 @@ pub async fn run_main(
     // into followers' local CompositionStore. The `HydratorRegistry`
     // owns one hydrator task per known shard; the control-plane
     // `ShardStoreApplyHook` calls `register(shard_id)` on every
-    // `CreateNamespace` / `RecordSplit` commit, so a fresh tenant
+    // `CreateNamespace` / `PrepareSplit` commit, so a fresh tenant
     // shard is hydrated immediately after the apply hook installs the
     // local Raft group. Sibling of the view stream processor above;
     // both consume the same delta stream with non-overlapping
@@ -3844,6 +3843,18 @@ pub async fn run_main(
                     Arc::clone(ctrl),
                     Arc::clone(&audit_for_ui),
                 );
+            }
+            if let (Some(control), Some(registry)) =
+                (cluster_control_store.as_ref(), control_registry.as_ref())
+            {
+                let driver = crate::split_driver::SplitDriver {
+                    store: Arc::clone(shard_store),
+                    control: Arc::clone(control),
+                    registry: Arc::clone(registry),
+                    audit: Arc::clone(&audit_for_ui),
+                    node_id: cfg.node_id,
+                };
+                driver.spawn();
             }
             if let Some(ref ss) = small_store {
                 crate::payload_repair::spawn(
@@ -3952,11 +3963,10 @@ pub async fn run_main(
             );
         }
 
-        // Now start the background poll loops, resuming from where the
-        // rebuild left each shard.
-        for shard_id in &boot_shards {
-            registry.register(*shard_id);
-        }
+        // Now start the background poll loop of the bootstrap shard. The
+        // others start below, after the attach: a split that was given up
+        // during the rebuild has closed its new shard by then.
+        registry.register(bootstrap_shard);
         // Hand the registry to the cluster-control apply hook so
         // every subsequent shard creation also registers a hydrator.
         // Shards created after boot start empty, so they need no
@@ -4213,9 +4223,7 @@ pub async fn run_main(
     ) {
         // ADR-033 §4: route SplitShard / MergeShards through the
         // control-plane Raft group so every node creates the new
-        // per-shard Raft group locally on apply. Pass the typed
-        // RaftShardStore handle so `initialize_shard` is callable
-        // after the control-plane RecordSplit commits.
+        // per-shard Raft group locally on apply.
         // `cfg.fabric_peers` doubles as the admin-RPC peer list
         // because `StorageAdminService` is mounted on the data
         // port — forwarding non-leader admin calls to the leader

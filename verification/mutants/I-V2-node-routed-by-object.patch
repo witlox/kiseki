@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 7d4899f3..292b7e31 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3826,7 +3826,7 @@
-                 .map_err(|e| name_error(&e))?;
-             return Ok(id);
+@@ -4321,7 +4321,7 @@ impl GatewayOps for InMemoryGateway {
+             tenant: tenant_id,
+             namespace: namespace_id,
+             home: ns.shard_id,
+-            key: key.token(namespace_id, name).0,
++            key: kiseki_composition::composition_hash_key(namespace_id, id),
          };
--        let hashed_key = key.token(namespace_id, name).0;
-+        let hashed_key = kiseki_composition::composition_hash_key(namespace_id, id); // MUTANT
-         let shard = self.write_shard(tenant_id, namespace_id, ns.shard_id, &hashed_key)?;
          let payload = kiseki_composition::encode_node_create_payload(id, namespace_id, name, &node)
              .map_err(|e| name_error(&e))?;

@@ -2537,10 +2537,12 @@ impl CompositionStore {
     }
 
     /// `intent` is about to be given to the log and creates `object`. From
-    /// here on the upload keeps it, whatever the answer (ADR-047 R3-6).
+    /// here on the upload keeps it, whatever the answer (ADR-047 R3-6). It
+    /// takes the place of one that a shard refused because it was split.
     pub fn completion_sent(&self, upload_id: &str, object: CompositionId, intent: &WriteIntent) {
         if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
             self.sent_completions.lock().insert(object, false);
+            upload.sent.retain(|s| s.object != object);
             upload.sent.push(SentCompletion {
                 object,
                 shard_id: intent.append.delta.shard_id,

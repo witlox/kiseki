@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index 1a184c4c..c5e3f1a8 100644
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2910,7 +2910,7 @@ fn admit_control_forward(
+         ));
+     }
+     if let crate::cluster_control::ControlCommand::PrepareSplit { new_leader, .. } = cmd {
+-        if new_leader.0 != caller {
++        if new_leader.0 != caller && caller == 0 {
+             return Err(denied(format!(
+                 "a forwarded split must name its caller (node {caller}) as the new \
+                  shard's leader, not node {}",

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..67e0564d 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -271,7 +271,7 @@ impl StateMachineInner {
+         let prepared = self.prepared_splits.get(&split.source.0);
+         split.number = prepared.map_or(0, |p| p.number);
+         let map = self.namespaces.get_mut(&split.namespace_id);
+-        let (true, Some(map)) = (prepared == Some(&split), map) else {
++        let (true, Some(map)) = (true, map) else {
+             return refuse(format!(
+                 "this split of shard {:?} is not prepared",
+                 split.source.0

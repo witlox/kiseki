@@ -36,6 +36,7 @@ pub(crate) mod payload_repair;
 pub(crate) mod pool_overrides;
 pub(crate) mod replicated_audit;
 mod runtime;
+pub(crate) mod split_driver;
 mod starts;
 pub(crate) mod storage_admin;
 pub(crate) mod tenant_keys;

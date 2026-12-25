@@ -39,7 +39,7 @@ type C = ControlTypeConfig;
 /// applies a topology mutation. The runtime supplies an
 /// implementation that bridges to `RaftShardStore`:
 ///
-/// * `on_split` — locally creates the new per-shard Raft group on
+/// * `on_prepare_split` — locally creates the new per-shard Raft group on
 ///   this node (`bootstrap = false` for non-leader nodes; the leader
 ///   also drives the source-side rebalancing through the source
 ///   shard's existing Raft group).
@@ -53,7 +53,7 @@ type C = ControlTypeConfig;
 /// shard map.
 pub trait ApplyHook: Send + Sync + 'static {
     /// D28g: a shard's placed voters, delivered just before the
-    /// `on_create_namespace` or `on_split` that creates it. Empty means
+    /// `on_create_namespace` or `on_prepare_split` that creates it. Empty means
     /// every node votes. Default no-op.
     fn on_shard_members(&self, shard_id: ShardId, members: &[NodeId]) {
         let _ = (shard_id, members);
@@ -103,16 +103,17 @@ pub trait ApplyHook: Send + Sync + 'static {
         let _ = (namespace_id, tenant_id, fidelity);
     }
 
-    /// Called on every node after `RecordSplit` commits. The node
-    /// locally creates the new shard's Raft group with the same id;
-    /// the multiplexed listener picks it up automatically.
-    fn on_split(
-        &self,
-        namespace_id: &str,
-        source_shard_id: ShardId,
-        new_shard_id: ShardId,
-        new_leader: NodeId,
-    );
+    /// I-L17: a split of `parent` into itself and `new` is reserved, or was
+    /// recorded before this node came by. The node opens `new` as a shard
+    /// that takes nothing before its birth. Default no-op.
+    fn on_prepare_split(&self, parent: ShardId, new: ShardId) {
+        let _ = (parent, new);
+    }
+
+    /// I-L17: the split that was to make `new` was given up. Default no-op.
+    fn on_abandon_split(&self, new: ShardId) {
+        let _ = new;
+    }
 
     /// Called on every node after `RecordMerge` commits. Hook for
     /// quiescing the retired shard's Raft group — the actual
@@ -166,7 +167,6 @@ pub struct NoopApplyHook;
 
 impl ApplyHook for NoopApplyHook {
     fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {}
-    fn on_split(&self, _: &str, _: ShardId, _: ShardId, _: NodeId) {}
     fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
     fn on_retire(&self, _: &str, _: ShardId) {}
 }
@@ -253,12 +253,10 @@ pub struct ShardStoreApplyHook {
     /// This node's id — recorded for tracing only; the apply hook
     /// no longer differentiates leader vs follower behavior.
     self_node_id: u64,
-    /// Default shard config for new shards. `RecordSplit` inherits
-    /// the source's config implicitly via the per-shard Raft state
-    /// machine; this default is for `CreateNamespace` apply.
+    /// Default shard config for new shards.
     config: kiseki_log::ShardConfig,
     /// Optional composition-hydrator registry. When set, every
-    /// `on_create_namespace` / `on_split` also registers the new
+    /// `on_create_namespace` / `on_prepare_split` also registers the new
     /// shard with the registry so a per-shard hydrator task spawns
     /// alongside the per-shard Raft group. Without this the
     /// follower's composition store never installs Create deltas
@@ -416,7 +414,13 @@ impl ShardStoreApplyHook {
         let _ = self.namespace_registrar.set(registrar);
     }
 
-    fn create_shard_idempotent(&self, shard_id: ShardId, tenant_id: OrgId) {
+    /// `parent`: the shard whose split makes this one (I-L17).
+    fn create_shard_idempotent(
+        &self,
+        shard_id: ShardId,
+        tenant_id: OrgId,
+        parent: Option<ShardId>,
+    ) {
         if self.raft_store.has_shard(shard_id) {
             tracing::debug!(
                 shard_id = %shard_id.0,
@@ -445,16 +449,20 @@ impl ShardStoreApplyHook {
         // (the runtime called `ensure_listener_started` before this
         // store was constructed); subsequent shards register via the
         // already-cached `RegistryHandle` inside RaftShardStore.
-        // No `bootstrap` flag — `create_shard` no longer initializes
-        // membership inline. The admin RPC handler runs
-        // `initialize_shard` after submit returns.
-        self.raft_store.create_shard(
-            shard_id,
-            tenant_id,
-            kiseki_common::ids::NodeId(self.self_node_id),
-            self.config.clone(),
-            None,
-        );
+        // Neither call initializes membership.
+        match parent {
+            Some(parent) => {
+                self.raft_store
+                    .create_child_shard(shard_id, tenant_id, parent, None);
+            }
+            None => self.raft_store.create_shard(
+                shard_id,
+                tenant_id,
+                kiseki_common::ids::NodeId(self.self_node_id),
+                self.config.clone(),
+                None,
+            ),
+        }
         // The hydrator registry must learn about every per-shard
         // Raft group this node hosts. Without this the composition
         // hydrator only polls the bootstrap shard and Create deltas
@@ -523,7 +531,7 @@ impl ApplyHook for ShardStoreApplyHook {
         shard_id: ShardId,
         leader_node: NodeId,
     ) {
-        self.create_shard_idempotent(shard_id, tenant_id);
+        self.create_shard_idempotent(shard_id, tenant_id, None);
         // GH #101: every node registers the group locally above; the
         // assigned `leader_node` additionally initializes membership so
         // it becomes this shard's Raft leader. Distributing the
@@ -561,24 +569,22 @@ impl ApplyHook for ShardStoreApplyHook {
         }
     }
 
-    fn on_split(
-        &self,
-        _namespace_id: &str,
-        source_shard_id: ShardId,
-        new_shard_id: ShardId,
-        _new_leader: NodeId,
-    ) {
-        // Tenant inherited from source shard.
-        let Some(tenant_id) = self.raft_store.shard_tenant(source_shard_id) else {
-            tracing::warn!(
-                source = %source_shard_id.0,
-                new = %new_shard_id.0,
-                "apply hook on_split: source shard tenant unknown locally — \
-                 cluster-wide split fan-out skipped on this node",
-            );
+    fn on_prepare_split(&self, parent: ShardId, new: ShardId) {
+        let Some(tenant_id) = self.raft_store.shard_tenant(parent) else {
+            tracing::error!(source = %parent.0, new = %new.0, "apply hook: a split of a shard that this node does not host; the new shard is not opened here");
             return;
         };
-        self.create_shard_idempotent(new_shard_id, tenant_id);
+        self.create_shard_idempotent(new, tenant_id, Some(parent));
+    }
+
+    fn on_abandon_split(&self, new: ShardId) {
+        if let Some(registry) = self.hydrator_registry.get() {
+            registry.unregister(new);
+        }
+        // It waits for the shard's supervisor, and the control plane's log must
+        // not wait for that. The id is never used again.
+        let store = Arc::clone(&self.raft_store);
+        std::thread::spawn(move || store.retire_shard(new));
     }
 
     fn on_merge(
@@ -1145,10 +1151,7 @@ impl OpenRaftControlStore {
                 register_shard(shard.shard_id);
             }
         }
-        // The shards split off the bootstrap shard are in no namespace's map.
-        for shard in snap.unmapped_shards.values() {
-            register_shard(shard.shard_id);
-        }
+        self.state.for_each_prepared(&mut register_shard).await;
         snap.namespaces.len()
     }
 
@@ -1178,16 +1181,17 @@ impl OpenRaftControlStore {
                 // registration is policy-exact on every path.
                 hook.on_namespace_applied(namespace_id, *tenant_id, fidelity);
             }
-            ControlCommand::RecordSplit {
-                namespace_id,
+            ControlCommand::PrepareSplit {
                 source_shard_id,
                 new_shard_id,
-                new_leader,
                 new_members,
                 ..
             } => {
                 hook.on_shard_members(*new_shard_id, new_members);
-                hook.on_split(namespace_id, *source_shard_id, *new_shard_id, *new_leader);
+                hook.on_prepare_split(*source_shard_id, *new_shard_id);
+            }
+            ControlCommand::AbandonSplit { new_shard_id, .. } => {
+                hook.on_abandon_split(*new_shard_id);
             }
             ControlCommand::RecordMerge {
                 namespace_id,
@@ -1220,6 +1224,8 @@ impl OpenRaftControlStore {
             | ControlCommand::RecordAccessRequest { .. }
             | ControlCommand::AnswerAccessRequest { .. }
             | ControlCommand::SetClusterProfile { .. }
+            // Every node opened the new shard when the split was prepared.
+            | ControlCommand::RecordSplit { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
@@ -1227,6 +1233,18 @@ impl OpenRaftControlStore {
                 hook.on_node_draining(*node_id, *draining);
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl OpenRaftControlStore {
+    /// This store once its node leads the group. A test that writes before
+    /// the first election is refused.
+    pub(crate) async fn elected(self) -> Self {
+        let waiting = self.raft().wait(Some(std::time::Duration::from_secs(30)));
+        let leads = waiting.metrics(|m| m.current_leader == Some(m.id), "elected");
+        leads.await.expect("this node leads");
+        self
     }
 }
 
@@ -1487,7 +1505,7 @@ mod tests {
                     .push(format!("members {:?}", shard_id.0));
             }
             fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {}
-            fn on_split(&self, _: &str, _: ShardId, new: ShardId, _: NodeId) {
+            fn on_prepare_split(&self, _: ShardId, new: ShardId) {
                 self.calls
                     .lock()
                     .unwrap()
@@ -1513,11 +1531,30 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
         let root_mid = kiseki_log::auto_split::compute_midpoint(&[0u8; 32], &[0xFFu8; 32]).unwrap();
-        let split = |new: u128, midpoint: [u8; 32]| ControlCommand::RecordSplit {
-            namespace_id: String::new(),
-            source_shard_id: ShardId(Uuid::from_u128(1)),
+        let source = ShardId(Uuid::from_u128(5));
+        store
+            .submit(ControlCommand::CreateNamespace {
+                namespace_id: "ns".into(),
+                tenant_id: OrgId(Uuid::nil()),
+                shards: vec![super::super::commands::ShardRecord {
+                    shard_id: source,
+                    range_start: [0u8; 32],
+                    range_end: [0xFFu8; 32],
+                    leader_node: NodeId(1),
+                    members: vec![],
+                }],
+                fidelity: NamespaceFidelity::default(),
+            })
+            .await
+            .expect("committed");
+        hook.calls.lock().unwrap().clear();
+        let split = |new: u128, midpoint: [u8; 32]| ControlCommand::PrepareSplit {
+            namespace_id: "ns".into(),
+            source_shard_id: source,
             new_shard_id: ShardId(Uuid::from_u128(new)),
             midpoint,
             new_leader: NodeId(1),
@@ -1526,7 +1563,7 @@ mod tests {
         // Rejected: not the midpoint; and a new id equal to the source.
         let mut wrong = root_mid;
         wrong[31] ^= 1;
-        for cmd in [split(7, wrong), split(1, root_mid)] {
+        for cmd in [split(7, wrong), split(5, root_mid)] {
             let r = store.submit(cmd).await.expect("committed");
             assert!(matches!(r, ControlResponse::SplitRejected { .. }), "{r}");
         }
@@ -1535,6 +1572,12 @@ mod tests {
         store.submit(split(7, root_mid)).await.expect("committed");
         store.submit(split(7, root_mid)).await.expect("committed");
         assert_eq!(hook.calls.lock().unwrap().len(), 2, "{:?}", hook.calls);
+        // The new shard is polled from a node's start on, too.
+        let mut shards = Vec::new();
+        let registrar = RecordingRegistrar::default();
+        let registered = store.rehydrate_gateway_namespaces(&registrar, |s| shards.push(s));
+        assert_eq!(registered.await, 1);
+        assert_eq!(shards, [source, ShardId(Uuid::from_u128(7))]);
     }
 
     /// Single-node smoke: create namespace via Raft, observe it in
@@ -1557,7 +1600,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
         let ns_id = "ns-test".to_owned();
         let cmd = ControlCommand::CreateNamespace {
             namespace_id: ns_id.clone(),
@@ -1640,7 +1685,6 @@ mod tests {
                 .unwrap()
                 .push((ns.to_owned(), tenant_id, fidelity.clone()));
         }
-        fn on_split(&self, _: &str, _: ShardId, _: ShardId, _: NodeId) {}
         fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
         fn on_retire(&self, _: &str, _: ShardId) {}
     }
@@ -1722,7 +1766,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
 
         let tenant = OrgId(Uuid::from_u128(0xBEEF));
         let ns_id = "6658810a-0000-0000-0000-000000000192";
@@ -1801,7 +1847,9 @@ mod tests {
             None,
         )
         .await
-        .expect("control store init");
+        .expect("control store init")
+        .elected()
+        .await;
 
         let tenant = OrgId(Uuid::from_u128(0xFEED));
         let ns_id = "6658810a-0000-0000-0000-000000000193";
@@ -2000,6 +2048,8 @@ mod tests {
                 )
                 .await
                 .expect("control store init")
+                .elected()
+                .await
             }
         };
         let first = open(Arc::new(kiseki_chunk::ReclaimFence::new())).await;
@@ -2074,19 +2124,26 @@ mod tests {
         let tenant = OrgId(Uuid::from_u128(7));
         let create = two_shard_create("ns-purged", tenant);
         first.submit(create).await.expect("create");
-        let split = ControlCommand::RecordSplit {
-            namespace_id: String::new(),
-            source_shard_id: super::super::state_machine::BOOTSTRAP_SHARD,
-            new_shard_id: ShardId(Uuid::from_u128(0x12)),
-            midpoint: kiseki_log::auto_split::compute_midpoint(&[0; 32], &[0xff; 32]).unwrap(),
-            new_leader: NodeId(1),
-            new_members: vec![NodeId(1)],
+        // One split is recorded, and the other only prepared (I-L17).
+        let split = |source: [u8; 32], end, from, new| {
+            let mid = kiseki_log::auto_split::compute_midpoint(&source, &end);
+            super::super::splits::PreparedSplit {
+                number: 0,
+                namespace_id: "ns-purged".into(),
+                source: ShardId(Uuid::from_u128(from)),
+                new: ShardId(Uuid::from_u128(new)),
+                midpoint: mid.expect("divisible"),
+                leader: NodeId(1),
+                members: vec![NodeId(1)],
+            }
         };
-        let answer = first.submit(split).await.expect("split");
-        assert!(
-            matches!(answer, ControlResponse::SplitRecorded { .. }),
-            "{answer:?}"
-        );
+        let made = split([0; 32], [0x7f; 32], 0x10, 0x12);
+        let prepared = split([0x80; 32], [0xff; 32], 0x11, 0x13);
+        for cmd in [made.prepare(), made.record(), prepared.prepare()] {
+            let answer = first.submit(cmd).await.expect("split");
+            let refused = matches!(answer, ControlResponse::SplitRejected { .. });
+            assert!(!refused, "{answer:?}");
+        }
         let hold = ControlCommand::SetRetentionHold {
             hold_id: "h1".to_owned(),
             record: super::super::commands::RetentionHoldRecord {
@@ -2144,15 +2201,15 @@ mod tests {
         let applied = applied.metrics(|m| m.last_applied > Some(last), "the log after it");
         applied.await.expect("the drain is applied again");
         assert_eq!(second.state().snapshot().await, before);
-        assert_eq!(map.shard_count("ns-purged"), Some(2));
+        assert_eq!(map.shard_count("ns-purged"), Some(3));
         assert_eq!(fence.held(), 1);
         let recorder = RecordingRegistrar::default();
         let mut known = Vec::new();
         let namespaces = second.rehydrate_gateway_namespaces(&recorder, |id| known.push(id));
         assert_eq!(namespaces.await, 1);
-        for (id, owner) in [(0x10, tenant), (0x11, tenant), (0x12, own)] {
+        for id in 0x10..=0x13 {
             let id = ShardId(Uuid::from_u128(id));
-            assert_eq!(shards.shard_tenant(id), Some(owner), "the group of {id:?}");
+            assert_eq!(shards.shard_tenant(id), Some(tenant), "the group of {id:?}");
             assert!(known.contains(&id), "{id:?} gets no hydrator");
         }
         second.raft.shutdown().await.expect("shutdown");

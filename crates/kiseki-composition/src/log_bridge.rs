@@ -262,25 +262,30 @@ pub async fn emit_chunk_and_delta_forwarding_to<L: LogOps + ?Sized>(
     new_chunks: Vec<NewChunkMeta>,
     inline_payloads: Vec<(ChunkId, Vec<u8>)>,
 ) -> Result<SequenceNumber, LogError> {
-    let timestamp = now_timestamp();
-    let delta = AppendDeltaRequest {
-        shard_id,
-        tenant_id,
-        operation,
-        timestamp,
-        hashed_key,
-        chunk_refs,
-        payload,
-        has_inline_data: !inline_payloads.is_empty(),
-    };
-    // Keep a copy of the built append for the forward path (the local
-    // attempt consumes its inputs). The payload here is the composition
-    // metadata, not the file data, so the clone is cheap.
-    let forward_req = AppendChunkAndDeltaRequest {
-        delta: delta.clone(),
-        new_chunks: new_chunks.clone(),
-        inline_payloads: inline_payloads.clone(),
-    };
+    let mut append = build_chunk_and_delta_request(
+        shard_id, tenant_id, operation, hashed_key, chunk_refs, payload, new_chunks,
+    );
+    append.delta.has_inline_data = !inline_payloads.is_empty();
+    append.inline_payloads = inline_payloads;
+    append_forwarding_to(log, forwarder, &append).await
+}
+
+/// [`emit_chunk_and_delta_forwarding_to`] for an append that is built.
+///
+/// # Errors
+/// Those of the local append, or of the leader it was forwarded to.
+pub async fn append_forwarding_to<L: LogOps + ?Sized>(
+    log: &L,
+    forwarder: Option<&dyn AppendForwarder>,
+    append: &AppendChunkAndDeltaRequest,
+) -> Result<SequenceNumber, LogError> {
+    // The caller keeps the append for the forward path. The payload here is the
+    // composition metadata, not the file data, so the clone is cheap.
+    let AppendChunkAndDeltaRequest {
+        delta,
+        new_chunks,
+        inline_payloads,
+    } = append.clone();
     // #129 — when the inline path produced ciphertexts, every replica's
     // SM apply needs them, so route through `append_chunk_and_delta_*`
     // even if `new_chunks` is empty (small-file PUTs typically have no
@@ -300,7 +305,7 @@ pub async fn emit_chunk_and_delta_forwarding_to<L: LogOps + ?Sized>(
             shard_id: sid,
             leader_node_id,
         }) => match forwarder {
-            Some(fwd) => fwd.forward_append(leader_node_id, forward_req).await,
+            Some(fwd) => fwd.forward_append(leader_node_id, append.clone()).await,
             None => Err(LogError::ForwardToLeader {
                 shard_id: sid,
                 leader_node_id,

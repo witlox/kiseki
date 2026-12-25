@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 7d4899f3..cc971910 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3560,7 +3560,7 @@ impl InMemoryGateway {
+                 .lock_or_die("mem_gateway.unknown")
+                 .is_some()
+         };
+-        if !matches!(refused, KeyOutOfRange(_)) || !mapped() {
++        if !matches!(refused, KeyOutOfRange(_)) || mapped() {
+             return None;
+         }
+         self.pause_before_again(deadline).await.ok()?;

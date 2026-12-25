@@ -106,6 +106,43 @@ impl Splits {
         self.begun.is_none() && number > self.highest
     }
 
+    /// Whether split `number` can no longer happen: it was aborted, or a later
+    /// one came first.
+    #[must_use]
+    pub fn ruled_out(&self, number: u64) -> bool {
+        let begun = self.begun().is_some_and(|b| b.number == number);
+        number <= self.highest && !begun && self.child(number).is_none()
+    }
+
+    /// The record of split `number`: in progress or not, cut or not.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_tests(number: u64, begun: bool, cut: bool) -> Self {
+        let shard = ShardId(uuid::Uuid::from_u128(11));
+        let mut splits = Self::default();
+        splits.begin(Begun {
+            number,
+            child: shard,
+            midpoint: [0x80; 32],
+            index: 1,
+        });
+        if cut {
+            splits.cut(Child {
+                number,
+                index: 1,
+                born: Vec::new(),
+                shard,
+                start: [0x80; 32],
+                end: [0xff; 32],
+                cut: SequenceNumber(9),
+                settled: Settled::default(),
+                min_acks: None,
+            });
+        }
+        splits.begun.take_if(|_| !begun);
+        splits
+    }
+
     pub(crate) fn begin(&mut self, begun: Begun) {
         self.highest = begun.number;
         self.begun = Some(begun);
@@ -119,6 +156,13 @@ impl Splits {
         }
         self.highest = self.highest.max(number);
         Some(self.begun.take_if(|b| b.number == number).is_some())
+    }
+
+    /// Whether the voters acknowledge nothing about `key` just now: it goes
+    /// to another shard at a cut that is still to come.
+    pub(crate) fn is_leaving(&self, key: &[u8; 32]) -> bool {
+        self.begun()
+            .is_some_and(|b| *key >= b.midpoint && self.child(b.number).is_none())
     }
 
     /// The split `number`, if it has begun and is not cut.

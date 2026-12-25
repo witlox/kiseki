@@ -465,6 +465,48 @@ impl NamespaceShardMapStore {
         Ok(map)
     }
 
+    /// The control plane recorded a split (I-L17): `source` keeps the keys
+    /// below `midpoint`, and the new shard, with its leader and members, has
+    /// the rest. Nothing changes if the map has the new shard already.
+    pub fn record_split(
+        &self,
+        namespace_id: &str,
+        source: ShardId,
+        midpoint: [u8; 32],
+        (new, leader_node, members): (ShardId, NodeId, Vec<NodeId>),
+    ) {
+        let mut maps = self.maps.write().lock_or_die("shard_topology.unknown");
+        let Some(map) = maps.get_mut(namespace_id) else {
+            return;
+        };
+        if map.shards.iter().any(|s| s.shard_id == new) {
+            return;
+        }
+        let Some(at) = map.shards.iter().position(|s| s.shard_id == source) else {
+            return;
+        };
+        let range_end = std::mem::replace(&mut map.shards[at].range_end, midpoint);
+        let new = ShardRange {
+            shard_id: new,
+            range_start: midpoint,
+            range_end,
+            leader_node,
+            members,
+        };
+        map.shards.insert(at + 1, new);
+        map.version += 1;
+    }
+
+    /// Take `map` from a snapshot of the control plane, unless this node has a
+    /// newer one.
+    pub fn install(&self, map: NamespaceShardMap) {
+        let mut maps = self.maps.write().lock_or_die("shard_topology.unknown");
+        let newer = |here: &NamespaceShardMap| here.version >= map.version;
+        if !maps.get(&map.namespace_id).is_some_and(newer) {
+            maps.insert(map.namespace_id.clone(), map);
+        }
+    }
+
     /// Get the shard map for a namespace, validating tenant authorization (ADV-033-9).
     pub fn get(
         &self,

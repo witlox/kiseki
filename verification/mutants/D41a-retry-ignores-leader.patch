@@ -1,12 +1,12 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
---- a/crates/kiseki-server/src/cluster_control/state_machine.rs
-+++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -347,7 +347,7 @@
-         }
-         if let Some(existing) = self.shard_record(*new_shard_id) {
-             let exact_retry = existing.range_start == *midpoint
--                && existing.leader_node == *new_leader
-+                && true // MUTANT
-                 && existing.members == *new_members;
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..e42ad0bb 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -256,7 +256,6 @@ impl StateMachineInner {
+         };
+         if let Some(existing) = self.shard_record(split.new) {
+             let exact_retry = existing.range_start == split.midpoint
+-                && existing.leader_node == split.leader
+                 && existing.members == split.members
+                 && existing.split_from == Some(split.source);
              if exact_retry {
-                 return (

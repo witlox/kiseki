@@ -20,12 +20,16 @@
 //!
 //! A shard whose voters are every node (the bootstrap shard) has no learner
 //! to promote; step 3 removes the target once the rest hold RF.
+//!
+//! The control plane keeps its voters, but a draining node does not lead it
+//! ([`control_heir`]).
 
 use kiseki_audit::{audit_text, AuditText, Reported};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::cluster_control::splits::PreparedSplit;
 use kiseki_control::node_drain_kernel::can_promote_caught_up_learner;
 use kiseki_log::raft::MembershipView;
 use kiseki_log::raft_shard_store::RaftShardStore;
@@ -143,6 +147,30 @@ fn hold_removal(step: DrainStep, min_acks: Option<usize>) -> DrainStep {
         DrainStep::Remove(_) if min_acks.is_none() => DrainStep::Idle,
         step => step,
     }
+}
+
+/// A voter that has been silent for longer is not given the control plane.
+const HEIR_ANSWERED_WITHIN: Duration = Duration::from_secs(3);
+
+/// To whom a draining leader of the control plane hands it. A drained node
+/// has left the shards, and the leader of the control plane has to see in a
+/// shard's log how its split went (ADR-033 §3a). Among the voters that
+/// answer, the one that has most of the log gets it. `others` is
+/// `(voter, last index, time since it answered)`.
+fn control_heir(
+    local: u64,
+    draining: &BTreeSet<u64>,
+    others: impl IntoIterator<Item = (u64, u64, Option<Duration>)>,
+) -> Option<u64> {
+    if !draining.contains(&local) {
+        return None;
+    }
+    let answers = |age: Option<Duration>| age.is_some_and(|age| age < HEIR_ANSWERED_WITHIN);
+    let others = others.into_iter().filter(|(v, _, _)| *v != local);
+    let staying = others.filter(|(v, _, age)| !draining.contains(v) && answers(*age));
+    staying
+        .max_by_key(|(_, index, _)| *index)
+        .map(|(v, _, _)| v)
 }
 
 /// Run the driver on `store`'s runtime until the process exits.
@@ -410,13 +438,17 @@ type ChunkRows = Vec<(
 
 /// D28k (`I-N5`), pure: a draining node may be evicted only when no shard
 /// keeps it in its Raft membership and no live chunk row places a slot on
-/// it. A shard whose rows could not be read counts as naming it.
+/// it. A shard whose rows could not be read counts as naming it. I-L17: nor
+/// while a shard that one of `splits` is about to make has a slot on it.
 pub(crate) fn drain_complete(
     target: u64,
     views: &[MembershipView],
     rows_by_shard: &[Option<ChunkRows>],
+    splits: &[PreparedSplit],
 ) -> bool {
+    let member = |p: &PreparedSplit| p.members.iter().any(|m| m.0 == target);
     evictable(target, views)
+        && !splits.iter().any(member)
         && rows_by_shard
             .iter()
             .all(|rows| rows.as_ref().is_some_and(|r| !chunks_name(target, r)))
@@ -519,7 +551,26 @@ pub(crate) fn spawn_evictor(
                 continue;
             }
             let state = control.state();
+            let draining = state.draining_nodes().await;
+            let leaving = draining.iter().map(|n| n.0).collect();
+            let voters: BTreeSet<u64> = m.membership_config.membership().voter_ids().collect();
+            let others = m.replication.iter().flatten();
+            let others = others.filter(|(v, _)| voters.contains(v));
+            let others = others.map(|(v, matched)| {
+                let at = m.heartbeat.as_ref().and_then(|h| h.get(v)?.as_ref());
+                let age = at.map(|at| openraft::Instant::elapsed(&**at));
+                (*v, matched.as_ref().map_or(0, |l| l.index), age)
+            });
+            if let Some(heir) = control_heir(m.id, &leaving, others) {
+                tracing::info!(heir, "this node drains: handing the control plane over");
+                if let Err(e) = control.raft().trigger().transfer_leader(heir).await {
+                    tracing::warn!(heir, error = %e, "control plane not handed over");
+                }
+                continue;
+            }
             let evicted = state.evicted_nodes().await;
+            // Before the views: what is recorded in between is in both.
+            let splits = state.prepared_splits().await;
             let views: Vec<MembershipView> = store
                 .shard_ids()
                 .into_iter()
@@ -535,7 +586,8 @@ pub(crate) fn spawn_evictor(
                     .entry(node.0)
                     .or_insert_with(std::time::Instant::now);
                 // D28k (`I-N5`): no slot and no live chunk placement.
-                let done = drain_complete(node.0, &views, &chunk_rows_by_shard(&store).await);
+                let rows = chunk_rows_by_shard(&store).await;
+                let done = drain_complete(node.0, &views, &rows, &splits);
                 let action = evictor_action(done, since.elapsed(), timeout);
                 let cmd = match action {
                     EvictorAction::Wait => continue,
@@ -682,6 +734,49 @@ mod tests {
 
     /// GH #540: a member that pruning did not wait for can have the whole
     /// Raft log and still lack the base.
+    /// A draining node gives the control plane to the voter that stays and
+    /// has most of its log.
+    /// I-L17: a shard that is about to be made keeps its members.
+    #[test]
+    fn a_member_of_a_shard_being_made_is_not_evicted() {
+        use kiseki_common::ids::{NodeId, ShardId};
+        let split = PreparedSplit {
+            number: 1,
+            namespace_id: "ns".into(),
+            source: ShardId(uuid::Uuid::from_u128(1)),
+            new: ShardId(uuid::Uuid::from_u128(2)),
+            midpoint: [0x80; 32],
+            leader: NodeId(1),
+            members: vec![NodeId(1), NodeId(2)],
+        };
+        let no_slot = [view(1, &[1, 3, 4], &[], &[])];
+        assert!(drain_complete(2, &no_slot, &[], &[]));
+        assert!(!drain_complete(2, &no_slot, &[], &[split]));
+    }
+
+    #[test]
+    fn a_draining_leader_of_the_control_plane_has_an_heir() {
+        let now = Some(Duration::ZERO);
+        let others = [(2, 9, now), (3, 7, now), (4, 8, now)];
+        let heir = |draining: &[u64]| control_heir(1, &set(draining), others);
+        assert_eq!(heir(&[]), None);
+        assert_eq!(heir(&[2]), None, "another node drains");
+        assert_eq!(heir(&[1]), Some(2));
+        assert_eq!(heir(&[1, 2]), Some(4));
+        assert_eq!(heir(&[1, 2, 3, 4]), None);
+        let silent = [
+            (2, 9, None),
+            (3, 7, now),
+            (4, 8, Some(HEIR_ANSWERED_WITHIN)),
+        ];
+        assert_eq!(control_heir(1, &set(&[1]), silent), Some(3));
+        assert_eq!(
+            control_heir(1, &set(&[1, 3]), silent),
+            None,
+            "nobody answers"
+        );
+    }
+
     #[test]
     fn a_drain_keeps_the_base_with_a_majority_of_the_voters() {
         let step = |v: &MembershipView, draining: &[u64], holders: &[u64]| {
@@ -823,18 +918,19 @@ mod tests {
         assert!(drain_complete(
             2,
             &no_slot,
-            &[Some(vec![row(vec![1, 3, 4])])]
+            &[Some(vec![row(vec![1, 3, 4])])],
+            &[]
         ));
         assert!(
-            !drain_complete(2, &no_slot, &[Some(vec![row(vec![1, 2, 4])])]),
+            !drain_complete(2, &no_slot, &[Some(vec![row(vec![1, 2, 4])])], &[]),
             "a live chunk slot on the node must hold its eviction"
         );
         assert!(
-            !drain_complete(2, &no_slot, &[Some(Vec::new()), None]),
+            !drain_complete(2, &no_slot, &[Some(Vec::new()), None], &[]),
             "an unreadable shard must hold its eviction"
         );
         let slot = [view(1, &[1, 2, 3], &[], &[])];
-        assert!(!drain_complete(2, &slot, &[Some(Vec::new())]));
+        assert!(!drain_complete(2, &slot, &[Some(Vec::new())], &[]));
     }
 
     /// ADR-035 amendment: evict when done, abort past the bound, else wait.

@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 8a0d51e5..d7a3fb98 100644
+index 7d4899f3..000873c8 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1637,7 +1637,7 @@ impl InMemoryGateway {
-                 sent
-             } else {
-                 let hashed_key = match (name, &name_key) {
+@@ -1653,7 +1653,7 @@ impl InMemoryGateway {
+                 namespace: emit_params.2,
+                 home: emit_params.0,
+                 key: match (name, &name_key) {
 -                    (Some(name), Some(key)) => key.token(emit_params.2, name).0,
-+                    (Some(name), Some(key)) if false => key.token(emit_params.2, name).0, // MUTANT
++                    (Some(name), Some(key)) if false => key.token(emit_params.2, name).0,
                      _ => kiseki_composition::composition_hash_key(emit_params.2, comp_id),
-                 };
-                 let shard_id =
+                 },
+             };

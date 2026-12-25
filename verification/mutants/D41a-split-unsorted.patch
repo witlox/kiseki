@@ -1,13 +1,12 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
---- a/crates/kiseki-server/src/cluster_control/state_machine.rs
-+++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -399,8 +399,7 @@
-             {
-                 src.range_end = *midpoint;
-             }
--            map.shards.push(new_shard);
--            map.shards.sort_by_key(|s| s.range_start);
-+            map.shards.push(new_shard); // MUTANT: unsorted
-             map.version += 1;
-         } else {
-             let mut narrowed = source;
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..7f092bff 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -292,7 +292,6 @@ impl StateMachineInner {
+             is_retiring: false,
+             split_from: Some(split.source),
+         });
+-        map.shards.sort_by_key(|s| s.range_start);
+         map.version += 1;
+         (recorded, true)
+     }

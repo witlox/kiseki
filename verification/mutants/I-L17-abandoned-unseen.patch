@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/split_driver.rs b/crates/kiseki-server/src/split_driver.rs
+index b052898b..e9d111ab 100644
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -81,7 +81,7 @@ fn next(number: u64, reserved: bool, log: &Splits, new: NewShard, waited: Durati
+     }
+     if !reserved || log.begun().is_some() {
+         Step::Wait
+-    } else if log.ruled_out(number) {
++    } else if log.ruled_out(number) && late {
+         Step::Abandon
+     } else if late {
+         Step::GiveUp

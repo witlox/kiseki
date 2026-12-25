@@ -1,12 +1,13 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
---- a/crates/kiseki-server/src/cluster_control/state_machine.rs
-+++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -343,7 +343,7 @@
-         let Some(source) = self.shard_record(*source_shard_id) else {
-             return refuse(format!("unknown source shard {:?}", source_shard_id.0));
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..b6b5a477 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -227,7 +227,7 @@ impl StateMachineInner {
+         let Some(source) = self.shard_record(split.source) else {
+             return Err(format!("unknown source shard {id:?}"));
          };
 -        if source.is_retiring {
-+        if false && source.is_retiring { // MUTANT
-             return refuse(format!("source shard {:?} is retiring", source_shard_id.0));
++        if false && source.is_retiring {
+             return Err(format!("source shard {id:?} is retiring"));
          }
-         let expected =
+         let midpoint =

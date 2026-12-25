@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..4783086f 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -192,7 +192,7 @@ impl StateMachineInner {
+     /// The refusal of a change to `shard` that would break a reservation.
+     pub(super) fn is_being_split(&self, shard: ShardId) -> Option<ControlResponse> {
+         let mut splits = self.prepared_splits.values();
+-        let split = splits.find(|p| p.source == shard || p.new == shard)?;
++        let split = splits.find(|p| p.new == shard)?;
+         let reason = format!("shard {:?} is being split", split.source.0);
+         Some(ControlResponse::SplitRejected { reason })
+     }

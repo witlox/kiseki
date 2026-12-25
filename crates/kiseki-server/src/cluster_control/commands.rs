@@ -206,6 +206,30 @@ pub enum ControlCommand {
         /// The preference, in milliseconds.
         max_age_ms: Option<u64>,
     },
+    /// Reserve a split (ADR-033 §3a, step 1): every check that `RecordSplit`
+    /// would fail on is made now, and nothing may break them until the split
+    /// is recorded or given up. The answer has the split's number.
+    PrepareSplit {
+        /// Whose map has the source.
+        namespace_id: String,
+        /// The shard that is split.
+        source_shard_id: ShardId,
+        /// The id of the new one.
+        new_shard_id: ShardId,
+        /// The first key of the new one.
+        midpoint: [u8; 32],
+        /// Where the new one is led from.
+        new_leader: NodeId,
+        /// The new one's voters: those of the source.
+        new_members: Vec<NodeId>,
+    },
+    /// End the reservation of a split that the source's log has ruled out.
+    AbandonSplit {
+        /// The shard that is not split.
+        source_shard_id: ShardId,
+        /// The shard that is not made.
+        new_shard_id: ShardId,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -306,6 +330,24 @@ impl std::fmt::Display for ControlCommand {
             } => write!(
                 f,
                 "RecordSplit(ns={namespace_id}, src={:?}, new={:?})",
+                source_shard_id.0, new_shard_id.0
+            ),
+            Self::PrepareSplit {
+                namespace_id,
+                source_shard_id,
+                new_shard_id,
+                ..
+            } => write!(
+                f,
+                "PrepareSplit(ns={namespace_id}, src={:?}, new={:?})",
+                source_shard_id.0, new_shard_id.0
+            ),
+            Self::AbandonSplit {
+                source_shard_id,
+                new_shard_id,
+            } => write!(
+                f,
+                "AbandonSplit(src={:?}, new={:?})",
                 source_shard_id.0, new_shard_id.0
             ),
             Self::RecordMerge {

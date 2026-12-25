@@ -7,14 +7,14 @@
 //! NamespaceShardMap>` — the canonical truth for which shards exist
 //! per namespace, their key ranges, and their lifecycle state.
 //!
-//! Mutations to topology (create namespace, record split, record
-//! merge, retire shard) are submitted as `ControlCommand`s through
+//! Mutations to topology (create namespace, prepare and record a
+//! split, record merge, retire shard) are submitted as `ControlCommand`s through
 //! `client_write` on the leader and replicated to every follower.
 //! Each node's apply hook runs deterministically — the same sequence
 //! of commands produces the same `HashMap` state on every replica.
 //!
 //! **Apply-side fan-out into `RaftShardStore`.** When a node applies
-//! `ControlCommand::RecordSplit { new_shard_id, .. }`, it locally
+//! `ControlCommand::PrepareSplit { new_shard_id, .. }`, it locally
 //! triggers creation of the per-shard Raft group for `new_shard_id`
 //! on this node. That fixes the multi-node split limitation that
 //! ADR-033 §3 surfaces: pre-#4 the new shard's Raft group only
@@ -31,6 +31,7 @@ pub mod hold_registry;
 pub mod metrics;
 pub mod profile_watch;
 #[allow(missing_docs)]
+pub mod splits;
 pub mod state_machine;
 #[allow(missing_docs)]
 pub mod store;

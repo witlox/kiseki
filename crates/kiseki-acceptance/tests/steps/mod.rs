@@ -44,4 +44,5 @@ pub mod raft;
 pub mod restart_recovery;
 pub mod small_file;
 pub mod smoke;
+pub mod split;
 pub mod view;

@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-log/src/splitting.rs b/crates/kiseki-log/src/splitting.rs
-index ab222868..f43cf603 100644
+index 899ddeb4..5fddbcb8 100644
 --- a/crates/kiseki-log/src/splitting.rs
 +++ b/crates/kiseki-log/src/splitting.rs
-@@ -84,7 +84,7 @@ impl Splits {
+@@ -103,7 +103,7 @@ impl Splits {
      /// Whether `number` may still begin: neither it nor a later split has
      /// begun or was aborted.
      pub(crate) fn may_begin(&self, number: u64) -> bool {
@@ -10,4 +10,4 @@ index ab222868..f43cf603 100644
 +        self.begun.is_none() && number > 0
      }
  
-     pub(crate) fn begin(&mut self, begun: Begun) {
+     /// Whether split `number` can no longer happen: it was aborted, or a later

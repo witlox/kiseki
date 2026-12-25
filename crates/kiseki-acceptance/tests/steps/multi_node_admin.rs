@@ -151,9 +151,9 @@ async fn get_json(
         .unwrap_or_else(|e| panic!("GET {url}: not JSON: {e}"))
 }
 
-#[given("the bootstrap shard's leadership is moved off the control-plane leader")]
-async fn given_bootstrap_leader_moved(w: &mut KisekiWorld) {
-    let shard = bootstrap_shard_id_string();
+#[given("the lifecycle shard's leadership is moved off the control-plane leader")]
+async fn given_lifecycle_leader_moved(w: &mut KisekiWorld) {
+    let shard = split_id(w, "lifecycle_shard_id");
     let guard = cluster(w);
     let shard_leader =
         |v: serde_json::Value| v.get("leader_id").and_then(serde_json::Value::as_u64);
@@ -173,7 +173,7 @@ async fn given_bootstrap_leader_moved(w: &mut KisekiWorld) {
         }
         assert!(
             std::time::Instant::now() < known_by,
-            "node-1 reports no leader within 30s (control {ctl:?}, bootstrap shard {shd:?})"
+            "node-1 reports no leader within 30s (control {ctl:?}, lifecycle shard {shd:?})"
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     };
@@ -213,27 +213,26 @@ async fn given_bootstrap_leader_moved(w: &mut KisekiWorld) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "could not separate the bootstrap shard's leader from the control-plane \
+            "could not separate the lifecycle shard's leader from the control-plane \
              leader within 15s (shard {now:?}, control {ctl:?})"
         );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }
 
-#[when("the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC")]
-async fn when_admin_split_bootstrap(w: &mut KisekiWorld) {
-    let shard_id = bootstrap_shard_id_string();
-    // node-1 is the bootstrap node and the convention initial leader;
-    // SplitShard mutations run via the source's Raft group so the
-    // call should land on the leader to avoid a no-leader retry.
+#[when("the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC")]
+async fn when_admin_split_lifecycle(w: &mut KisekiWorld) {
+    let shard_id = split_id(w, "lifecycle_shard_id");
+    split_shard(w, shard_id).await;
+}
+
+/// Split `shard_id`, and note both halves.
+pub async fn split_shard(w: &mut KisekiWorld, shard_id: String) {
     let port = node1_admin_port(w);
     let mut client = admin_client_for_port(port).await;
     let resp = client
         .split_shard(pb::SplitShardRequest {
             shard_id: shard_id.clone(),
-            // Empty pivot_key = engine picks midpoint (the multi-node
-            // RaftShardStore::split_shard always computes its own
-            // midpoint from the source shard's range).
             pivot_key: String::new(),
         })
         .await;
@@ -284,7 +283,7 @@ fn split_id(w: &KisekiWorld, key: &str) -> String {
         .name_index_state
         .get(key)
         .cloned()
-        .unwrap_or_else(|| panic!("{key} missing — the SplitShard step must run first"))
+        .unwrap_or_else(|| panic!("{key} missing — the step that notes it must run first"))
 }
 
 /// Enumeration: before the `ListShards` rewrite, this handler returned the
@@ -382,7 +381,7 @@ async fn then_split_boundary_is_full_width_midpoint(w: &mut KisekiWorld) {
 
     // Oracle: the verified full-width midpoint of the original range.
     let expected = kiseki_log::auto_split::compute_midpoint(&l_start, &r_end)
-        .expect("the bootstrap range must have an interior point");
+        .expect("the range must have an interior point");
 
     // And the value the defect would have produced.
     let mut per_byte = [0u8; 32];
@@ -395,7 +394,7 @@ async fn then_split_boundary_is_full_width_midpoint(w: &mut KisekiWorld) {
     assert_ne!(
         expected,
         per_byte,
-        "this bootstrap range ({:?}..{:?}) makes the correct and per-byte \
+        "this range ({:?}..{:?}) makes the correct and per-byte \
          midpoints identical, so this scenario cannot detect the defect",
         &l_start[..4],
         &r_end[..4]
@@ -434,18 +433,13 @@ async fn then_split_response_has_right(w: &mut KisekiWorld) {
         left, right,
         "SplitShard left and right shard ids must differ",
     );
-    // Sanity: the left should be the original bootstrap shard (the
-    // proto convention is that the original keeps the lower half).
-    assert_eq!(
-        left,
-        bootstrap_shard_id_string(),
-        "SplitShard left_shard_id should be the original bootstrap shard",
-    );
+    // The original keeps the lower half.
+    assert_eq!(left, split_id(w, "lifecycle_shard_id"));
 }
 
-#[then("the bootstrap shard remains queryable on every node")]
-async fn then_bootstrap_queryable_on_every_node(w: &mut KisekiWorld) {
-    let shard_id = bootstrap_shard_id_string();
+#[then("the lifecycle shard remains queryable on every node")]
+async fn then_lifecycle_queryable_on_every_node(w: &mut KisekiWorld) {
+    let shard_id = split_id(w, "lifecycle_shard_id");
     let ports = snapshot_admin_ports(w);
     for (node_id, port) in ports {
         let mut client = admin_client_for_port(port).await;
@@ -463,7 +457,7 @@ async fn then_bootstrap_queryable_on_every_node(w: &mut KisekiWorld) {
                 );
             }
             Err(s) => panic!(
-                "node-{node_id}: GetShard for bootstrap shard failed: {:?}: {}",
+                "node-{node_id}: GetShard for the lifecycle shard failed: {:?}: {}",
                 s.code(),
                 s.message()
             ),
@@ -792,18 +786,6 @@ async fn then_no_drain_listed(w: &mut KisekiWorld) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// P3a DeltaLogPruned refusal contract (error-taxonomy 41b23b5, GH #223).
-//
-// The cluster harness pins KISEKI_WATERMARK_ADVANCE_INTERVAL_MS high,
-// so the supervisor's own watermark round never advances a harnessed
-// shard's GC boundary — these steps advance it explicitly through the
-// `/admin/test/shard/{id}/advance-watermark/{pos}` knob (real Raft
-// AdvanceWatermark consensus + state-machine prune, not a mock) on a
-// scenario-private 1-shard namespace, then assert SplitShard refuses
-// with the typed FAILED_PRECONDITION refusal.
-// ---------------------------------------------------------------------------
-
 #[given("a fresh single-shard lifecycle namespace created via admin HTTP")]
 async fn given_fresh_lifecycle_namespace(w: &mut KisekiWorld) {
     // Snapshot (node_id, metrics_port) without holding the borrow
@@ -885,113 +867,14 @@ async fn given_fresh_lifecycle_namespace(w: &mut KisekiWorld) {
         .insert("lifecycle_shard_id".into(), shard_id);
 }
 
-#[when("the test knob advances the lifecycle shard's hydrator watermark past the replay floor")]
-async fn when_advance_lifecycle_watermark(w: &mut KisekiWorld) {
-    let shard_id = w
-        .cluster
-        .name_index_state
-        .get("lifecycle_shard_id")
-        .cloned()
-        .expect("lifecycle namespace step must run first");
-    let ports: Vec<(u64, u16)> = {
-        let g = cluster(w);
-        g.nodes().map(|n| (n.node_id, n.ports.metrics)).collect()
-    };
-    // Position 8 — any value > 1 trips the DeltaLogPruned gate
-    // (echoes the boundary=8 the 2026-06-10 Tier-2 run observed on
-    // the bootstrap shard). The knob is leader-only; try every node.
-    let http = reqwest::Client::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let mut accepted = false;
-    let mut last_err = String::new();
-    'outer: loop {
-        for (node_id, port) in &ports {
-            let url =
-                format!("http://127.0.0.1:{port}/admin/test/shard/{shard_id}/advance-watermark/8");
-            match http.post(&url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    accepted = true;
-                    break 'outer;
-                }
-                Ok(resp) => last_err = format!("node-{node_id} HTTP {}", resp.status()),
-                Err(e) => last_err = format!("node-{node_id} POST failed: {e}"),
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-    assert!(
-        accepted,
-        "advance-watermark knob not accepted by any node within 20s \
-         (last: {last_err}) — is KISEKI_ENABLE_TEST_KNOBS=1 set on the harness?",
-    );
-    // The knob acks after the shard LEADER applied the replicated
-    // AdvanceWatermark; the SplitShard below may be served by a
-    // different node (control-plane forwarding) whose replica applies
-    // one heartbeat later (~ms). 1 s is 10-100× margin — and the deep
-    // gate inside `redistribute_upper_half` keeps the refusal correct
-    // even if the handler's fail-fast read were to lag.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-}
-
-#[then(
-    "SplitShard for the lifecycle shard via node-1 admin gRPC is refused as FAILED_PRECONDITION citing a pruned delta log"
-)]
-async fn then_split_lifecycle_refused(w: &mut KisekiWorld) {
-    let shard_id = w
-        .cluster
-        .name_index_state
-        .get("lifecycle_shard_id")
-        .cloned()
-        .expect("lifecycle namespace step must run first");
-    let port = node1_admin_port(w);
-    let mut client = admin_client_for_port(port).await;
-    let resp = client
-        .split_shard(pb::SplitShardRequest {
-            shard_id: shard_id.clone(),
-            pivot_key: String::new(),
-        })
-        .await;
-    match resp {
-        Ok(r) => panic!(
-            "GH #223: SplitShard on the pruned lifecycle shard {shard_id} must \
-             refuse, but it SUCCEEDED (right_shard_id={}) — the DeltaLogPruned \
-             gate silently lost the pruned history",
-            r.into_inner().right_shard_id,
-        ),
-        Err(s) => {
-            // Assert the error CLASS (typed refusal → gRPC
-            // FAILED_PRECONDITION, matching kiseki_log::grpc::
-            // to_status) plus the minimal pruned-delta-log marker
-            // that distinguishes it from MaintenanceMode (which
-            // shares the class) — NOT the full message string.
-            assert_eq!(
-                s.code(),
-                tonic::Code::FailedPrecondition,
-                "GH #223: expected FAILED_PRECONDITION refusal, got {:?}: {}",
-                s.code(),
-                s.message(),
-            );
-            assert!(
-                s.message().contains("pruned"),
-                "GH #223: refusal must cite the pruned delta log \
-                 (DeltaLogPruned), got: {}",
-                s.message(),
-            );
-        }
-    }
-}
-
 #[then("every node logged the apply hook registering the new shard locally")]
 async fn then_apply_hook_fired_on_every_node(w: &mut KisekiWorld) {
     // The post-#4 control-plane apply hook hits a metric we already
     // export: each node's `kiseki_raft_transport_registry_size` jumps
     // by +1 when its multiplexed listener gets a new shard
-    // registration. Bootstrap baseline is 2 (the per-node bootstrap
-    // shard's group + the control-plane group); after a split the
-    // gauge should read 3 on every node.
+    // registration. The baseline is 3 (the per-node bootstrap shard's
+    // group, the control-plane group and the namespace's one shard);
+    // after a split the gauge should read 4 on every node.
     //
     // The cluster harness is a process-level singleton reused across
     // every `@multi-node` scenario, so a node may have been killed +
@@ -1029,7 +912,7 @@ async fn then_apply_hook_fired_on_every_node(w: &mut KisekiWorld) {
                     .unwrap_or(0.0),
                 Err(_) => 0.0,
             };
-            if value < 3.0 {
+            if value < 4.0 {
                 missing.push(*node_id);
             }
         }
@@ -1045,8 +928,8 @@ async fn then_apply_hook_fired_on_every_node(w: &mut KisekiWorld) {
         "ADR-033 §4 cluster-wide split: nodes {missing:?} did not register the \
          new shard's Raft group locally within 10 s — apply hook either did \
          not fire or RaftShardStore::create_shard returned without \
-         registration. Expected `kiseki_raft_transport_registry_size >= 3` on \
-         every node, got <3 on {missing:?}. (Note: the cluster harness is a \
+         registration. Expected `kiseki_raft_transport_registry_size >= 4` on \
+         every node, got <4 on {missing:?}. (Note: the cluster harness is a \
          process-level singleton; if a prior `@leader-change` scenario killed \
          a node, the restarted node's listener registry takes a few seconds \
          to re-populate via control-plane hydration — the 10 s deadline \

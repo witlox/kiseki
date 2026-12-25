@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index 1a184c4c..7e523b3f 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1561,7 +1561,7 @@
+@@ -1652,7 +1652,7 @@ impl StorageAdminService for StorageAdminGrpc {
              // the audit log cannot record is not attempted.
              self.audited(
                  &admin,
 -                Some(tenant),
-+                None, // MUTANT: in the system trail
++                Some(tenant).filter(|_| false),
                  // The new shard is named up front: a failure after
-                 // `RecordSplit` commits is recorded as refused, and the trail
+                 // `PrepareSplit` commits is recorded as refused, and the trail
                  // must still identify the shard that now exists in topology.

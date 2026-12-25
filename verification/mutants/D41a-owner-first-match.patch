@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index 0b81bd64..e5c18992 100644
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -264,7 +264,7 @@
-         match (mapped.len(), unmapped) {
-             (0, false) => ShardOwner::Unknown,
-             (0, true) => ShardOwner::Unmapped,
--            (1, false) => ShardOwner::Mapped(mapped.remove(0).clone()),
-+            (_, false) if !mapped.is_empty() => ShardOwner::Mapped(mapped.remove(0).clone()), // MUTANT
+@@ -324,7 +324,7 @@ impl StateMachineInner {
+         match (mapped.next(), mapped.next(), shard == BOOTSTRAP_SHARD) {
+             (None, _, true) => ShardOwner::Bootstrap,
+             (None, _, false) => ShardOwner::Unknown,
+-            (Some((ns, _)), None, false) => ShardOwner::Mapped(ns.clone()),
++            (Some((ns, _)), _, false) => ShardOwner::Mapped(ns.clone()),
              _ => ShardOwner::Ambiguous,
          }
      }
