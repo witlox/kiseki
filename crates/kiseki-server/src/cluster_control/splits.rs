@@ -230,9 +230,7 @@ impl StateMachineInner {
         if source.is_retiring {
             return Err(format!("source shard {id:?} is retiring"));
         }
-        let midpoint =
-            kiseki_log::auto_split::compute_midpoint(&source.range_start, &source.range_end);
-        if midpoint != Some(split.midpoint) {
+        if source.midpoint() != Some(split.midpoint) {
             return Err(format!(
                 "the midpoint is not the source shard {id:?}'s midpoint"
             ));

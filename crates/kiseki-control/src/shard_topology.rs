@@ -16,6 +16,7 @@ use crate::shard_topology_kernel::{
     resolve_tenant_requested_shards,
 };
 use kiseki_common::locks::LockOrDie;
+use kiseki_common::shard_range::key_in_shard_range_bytes32;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -246,14 +247,9 @@ pub fn route_to_shard(map: &NamespaceShardMap, hashed_key: &[u8; 32]) -> Option<
     }
 
     let shard = &map.shards[idx - 1];
-    // Verify key is within [range_start, range_end).
-    // The last shard's range_end is [0xFF; 32] and is inclusive (absorbs remainder).
-    let is_last = idx == map.shards.len();
-    if !is_last && hashed_key.as_slice() >= shard.range_end.as_slice() {
-        return None;
-    }
-
-    Some(shard.shard_id)
+    // The same check as the shard's own log makes, and the cut (I-L17).
+    key_in_shard_range_bytes32(hashed_key, &shard.range_start, &shard.range_end)
+        .then_some(shard.shard_id)
 }
 
 /// Check whether the ratio floor is violated for a namespace and compute
@@ -737,11 +733,34 @@ mod tests {
 
     use super::*;
 
-    /// `route_to_shard` (map-level, positional "last") and
-    /// `kiseki_common::shard_range::key_in_shard_range_bytes32`
-    /// (replica-local, value-based "last") are two expressions of one rule
-    /// living in two crates that cannot depend on each other. They must
-    /// agree on every shard of a real computed topology, or a key the router
+    /// I-L17: the router answers a shard only for a key in that shard's own
+    /// range, also when the map does not cover the key.
+    #[test]
+    fn a_key_in_no_shards_range_is_not_routed() {
+        let mut shards = compute_shard_ranges(2, &[NodeId(1)]);
+        shards[0].range_end = [0x10; 32];
+        let map = NamespaceShardMap {
+            namespace_id: "ns".to_owned(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            version: 1,
+            shards,
+            state: NamespaceCreationState::Active,
+        };
+        assert_eq!(
+            route_to_shard(&map, &[0x0F; 32]),
+            Some(map.shards[0].shard_id)
+        );
+        assert_eq!(route_to_shard(&map, &[0x10; 32]), None);
+        assert_eq!(
+            route_to_shard(&map, &[0xFF; 32]),
+            Some(map.shards[1].shard_id)
+        );
+    }
+
+    /// `route_to_shard` picks a candidate from the map and then asks
+    /// `kiseki_common::shard_range::key_in_shard_range_bytes32`, as the
+    /// shard's own log does. The candidate must be the right one on every
+    /// shard of a real computed topology, or a key the router
     /// sends to a shard will be refused by that shard's own append
     /// pre-check -- a write that fails with no correct destination.
     ///
@@ -751,8 +770,6 @@ mod tests {
     /// the two forms could differ.
     #[test]
     fn scenario_router_and_replica_range_check_agree_on_every_boundary() {
-        use kiseki_common::shard_range::key_in_shard_range_bytes32;
-
         let nodes: Vec<NodeId> = (1..=3).map(NodeId).collect();
         for shard_count in [1u32, 2, 3, 4, 7, 9, 16, 64] {
             let ranges = compute_shard_ranges(shard_count, &nodes);

@@ -7,6 +7,8 @@
 //! `kiseki-log` carries `kiseki-control` as a dev-dependency only -- the log
 //! layer sits below the control plane and must stay there.
 
+use crate::shard_range_kernel::{key_before, key_in_range};
+
 /// Does `hashed_key` fall inside `[range_start, range_end)` at full 256-bit
 /// width, with the key-space tail absorbed inclusively?
 ///
@@ -16,22 +18,14 @@
 /// then applies this same comparison, whereas a shard replica already knows
 /// which shard it is and only needs to confirm the key belongs to it.
 ///
-/// # Width: why not the verified kernel
+/// # The verified kernel
 ///
-/// Deliberately **not**
-/// `kiseki_control::shard_topology_kernel::key_in_shard_range_u64`, which is
-/// the Anneal-verified predicate for this rule but takes `u64` prefixes.
-/// `compute_shard_ranges` subdivides the 256-bit space uniformly, so
-/// boundaries carry significant bytes far past the first eight -- for three
-/// shards the first boundary is `0x55` repeated in all 32 bytes. A key
-/// sharing a boundary's leading 8 bytes but lower in the remaining 24 is
-/// inside the lower shard by the routing comparison, yet a `u64`-prefix
-/// comparison sees `key_prefix == range_end_prefix` and rejects it. Wiring
-/// the verified predicate here would make the shipped path refuse writes the
-/// router had just assigned to this very shard. Escalated in
-/// `specs/escalations/2026-12-12-il15-range-kernel-domain-mismatch.md`;
-/// the fix is a 256-bit predicate appended in Phase 19, after which this
-/// body becomes a call to it.
+/// The decision is [`crate::shard_range_kernel`]'s, proven over all 256 bits.
+/// This function only cuts the keys into words. The older
+/// `kiseki_control::shard_topology_kernel::key_in_shard_range_u64` compares
+/// eight bytes and is not the rule: `compute_shard_ranges` makes boundaries
+/// with significant bytes far past the eighth
+/// (`specs/escalations/2026-12-12-il15-range-kernel-domain-mismatch.md`).
 ///
 /// # Last shard
 ///
@@ -42,21 +36,33 @@
 /// agree by construction.
 ///
 /// A shard that has never received an `UpdateShardRange` carries the default
-/// full range `[0x00..00, 0xFF..FF]`, so this returns `true` for every key:
-/// single-shard namespaces are unaffected.
+/// full range `[0x00..00, 0xFF..FF]`, so this returns `true` for every key.
+/// That is right for the only shard of a namespace. For one of several it
+/// means that the shard's own check refuses nothing: its range in the map is
+/// smaller (ADR-033 §3a, step 1).
 #[must_use]
 pub fn key_in_shard_range_bytes32(
     hashed_key: &[u8; 32],
     range_start: &[u8; 32],
     range_end: &[u8; 32],
 ) -> bool {
-    if hashed_key.as_slice() < range_start.as_slice() {
-        return false;
+    let [k0, k1, k2, k3] = words(hashed_key);
+    let [s0, s1, s2, s3] = words(range_start);
+    let [e0, e1, e2, e3] = words(range_end);
+    key_in_range(
+        key_before(k0, k1, k2, k3, s0, s1, s2, s3),
+        key_before(k0, k1, k2, k3, e0, e1, e2, e3),
+        *range_end == [0xFF; 32],
+    )
+}
+
+/// A key as four big-endian words, which compare as its bytes do.
+fn words(key: &[u8; 32]) -> [u64; 4] {
+    let mut words = [0; 4];
+    for (word, bytes) in words.iter_mut().zip(key.chunks_exact(8)) {
+        *word = bytes.iter().fold(0, |w, b| (w << 8) | u64::from(*b));
     }
-    if range_end.iter().all(|b| *b == 0xFF) {
-        return true;
-    }
-    hashed_key.as_slice() < range_end.as_slice()
+    words
 }
 
 #[cfg(test)]
@@ -70,6 +76,31 @@ mod tests {
         let mut k = [rest; 32];
         k[0] = first;
         k
+    }
+
+    /// The words must compare as the bytes do, wherever the first
+    /// difference is.
+    #[test]
+    fn every_byte_of_a_key_counts() {
+        let start = [0x55; 32];
+        for at in 0..32 {
+            let (mut below, mut above) = (start, start);
+            below[at] = 0x54;
+            above[at] = 0x56;
+            // What follows the first difference must not matter.
+            below[at + 1..].fill(0xFF);
+            above[at + 1..].fill(0x00);
+            assert!(
+                !key_in_shard_range_bytes32(&below, &start, &FULL_END),
+                "{at}"
+            );
+            assert!(
+                key_in_shard_range_bytes32(&above, &start, &FULL_END),
+                "{at}"
+            );
+            assert!(key_in_shard_range_bytes32(&below, &ZERO, &start), "{at}");
+            assert!(!key_in_shard_range_bytes32(&above, &ZERO, &start), "{at}");
+        }
     }
 
     #[test]

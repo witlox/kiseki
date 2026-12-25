@@ -125,6 +125,11 @@
       "id": "inplace_reclaim_fence_kernel",
       "request": "inplace_reclaim_fence_kernel/request.json",
       "receipt_out": "receipts/inplace_reclaim_fence_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_shard_range_kernel",
+      "request": "inplace_shard_range_kernel/request.json",
+      "receipt_out": "receipts/inplace_shard_range_kernel.receipt.json"
     }
   ]
 }

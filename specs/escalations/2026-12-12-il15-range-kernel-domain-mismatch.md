@@ -3,7 +3,7 @@
 **Raised by**: implementer, Phase 18e
 **Date**: 2026-12-12
 **Goes to**: architect (kernel domain), analyst (I-L15 wording)
-**Status**: open — code fix landed, proof gap remains
+**Status**: settled 2026-12-25. The shipped check decides by two proven functions over all 256 bits (`shard_range_kernel.rs`, unit 26; how the keys are cut into words is tested, not proven); see "What settled it".
 
 ## Summary
 
@@ -84,3 +84,11 @@ a 256-bit boundary. The boundary-witness check proposed in Phase 22b would
 not have caught this one; a **domain** check would. Worth adding: every
 `Satisfies*` predicate's argument widths should match the production types
 of the values it is claimed to govern.
+
+## What settled it (2026-12-25)
+
+1. `kiseki_common::shard_range_kernel` has the rule in two proven functions: `key_before` orders two keys as four 64-bit words, `key_in_range`
+   puts the two comparisons together. `key_in_shard_range_bytes32` only cuts the keys into words. The router, the log's check and the cut of a
+   split all call it. It is a module of `kiseki-common`, not of `shard_topology_kernel.rs`: `kiseki-log` cannot depend on `kiseki-control`.
+2. `key_in_shard_range_u64` stays as it is, without a caller and on the allowlist: it compares eight bytes and is not the rule.
+3. The width is in `I-L17`'s kernel. `I-L15`'s text does not need it: it says where the map is kept.

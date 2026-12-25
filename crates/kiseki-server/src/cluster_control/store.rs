@@ -888,6 +888,24 @@ impl OpenRaftControlStore {
             .map_or(0, RaftLogId::index)
     }
 
+    /// Wait until this node has applied every command that was committed when
+    /// the call began.
+    ///
+    /// # Errors
+    /// The control plane cannot confirm how far that is, or this node is not
+    /// there `within` the time.
+    pub(crate) async fn catch_up(&self, within: std::time::Duration) -> std::io::Result<()> {
+        let applied = async {
+            let confirmed = self.confirmed_read_index().await?;
+            while self.applied_index() < confirmed {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok(())
+        };
+        let late = |_| std::io::Error::other("control plane: this node lags behind");
+        tokio::time::timeout(within, applied).await.map_err(late)?
+    }
+
     /// Borrow the underlying state machine — for tests and read-side
     /// admin RPCs that want to inspect the namespace map without
     /// going through Raft.

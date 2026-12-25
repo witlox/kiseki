@@ -2,7 +2,7 @@
 
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
-1. **25 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **164 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
+1. **26 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **172 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **81 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
@@ -22,12 +22,12 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
    `lemma-index.py` checks `theorem.md` §5 against the derivation's signatures.
 
-   **73 bridge theorems** are replayed too (`Bridge*.lean`). Forty-two map one protocol module each into the abstract model and prove an abstract lemma from that module's own theorems. Thirty-one, in nine `Bridge*Kernel.lean` files (Phase 24 step 2, Phase 25, the reclaim fence and drain floor of 2026-12-21, the POSIX read floor of 2026-12-22 , the presented-sequence floor of 2026-12-23 and the hydrator's next delta of 2026-12-24), do the same for Anneal units. They restate a unit's predicates, and `verify.sh` has Lean check each restatement equal by `rfl` to the definition in the unit's own `Spec.lean`, compiled from the file Anneal proves the Rust against (`kernel-bridge-sync.py`'s byte comparison is only `make`'s fast pre-check). From those predicates they prove, conditionally: `I_V4`, `I_CS2`, `I_V3`, `I_V5`, `I_V2`, `I_A2`, `I_K9`, `I_C2`, `I_C2b` (twice: the tenant-policy unit and the reclaim fence), `I_T1`, `I_K15`, `I_CC12`, `I_K10`, `I_K6`, `I_L5`, `I_X3` and `I_L3` whole (`I_L3` with pruning as a named hypothesis), `I_C2` a second time from the log unit, `I_CS1` given its POSIX conjunct, `I_N3` given its `transferable` conjunct, plus `I_A1`'s append-only conjunct and three of `I_L4`'s five. `specs/architecture/enforcement-map.md`'s lemma-obligations table records the hypotheses each bridge takes. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
+   **75 bridge theorems** are replayed too (`Bridge*.lean`). Forty-two map one protocol module each into the abstract model and prove an abstract lemma from that module's own theorems. Thirty-three, in ten `Bridge*Kernel.lean` files (Phase 24 step 2, Phase 25, the reclaim fence and drain floor of 2026-12-21, the POSIX read floor of 2026-12-22 , the presented-sequence floor of 2026-12-23, the hydrator's next delta and the log's intent order of 2026-12-24, and the shard range of 2026-12-25), do the same for Anneal units. They restate a unit's predicates, and `verify.sh` has Lean check each restatement equal by `rfl` to the definition in the unit's own `Spec.lean`, compiled from the file Anneal proves the Rust against (`kernel-bridge-sync.py`'s byte comparison is only `make`'s fast pre-check). From those predicates they prove, conditionally: `I_V4`, `I_CS2`, `I_V3`, `I_V5`, `I_V2`, `I_L16`, `I_L17`, `I_A2`, `I_K9`, `I_C2`, `I_C2b` (twice: the tenant-policy unit and the reclaim fence), `I_T1`, `I_K15`, `I_CC12`, `I_K10`, `I_K6`, `I_L5`, `I_X3` and `I_L3` whole (`I_L3` with pruning as a named hypothesis), `I_C2` a second time from the log unit, `I_CS1` given its POSIX conjunct, `I_N3` given its `transferable` conjunct, plus `I_A1`'s append-only conjunct and three of `I_L4`'s five. `specs/architecture/enforcement-map.md`'s lemma-obligations table records the hypotheses each bridge takes. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
 
 **Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
-- **159 of the 221 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
-- **184 of 221 are named** (2026-12-24) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
+- **160 of the 221 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
+- **184 of 221 are named** (2026-12-25) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
 
 Lemma hypotheses in `verification/theorem/` are excluded by rule, because naming an ID there assumes the invariant.
 
@@ -38,13 +38,13 @@ Before the review the figures were 201 claimed and 202 of 211 named. The drop co
 
 Phase 23c then trimmed rows 9 and 11 to what their bridges support (160 → 156). `I-TQ` and `I-DI` now have no claim. Per-module verdicts are in `enforcement-parity.md` Phases 23b and 23c.
 
-Read that number for exactly what it measures: an invariant is "named" when a `.lean` file references its ID. It is a *claim-attribution* figure, gated by `verification/invariant-attribution.py` (**180 claims supported, 0 unsupported, 0 allowlisted** across 35 rows). It is **not** an enforcement figure and not a per-invariant proof-depth figure: for the protocol modules the haystack is the module's own file, so those claims are self-witnessing. The bridges in `verification/theorem/` are what show a module's theorems support an abstract lemma. No protocol module is bound to production Rust. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
+Read that number for exactly what it measures: an invariant is "named" when a `.lean` file references its ID. It is a *claim-attribution* figure, gated by `verification/invariant-attribution.py` (**181 claims supported, 0 unsupported, 0 allowlisted** across 36 rows). It is **not** an enforcement figure and not a per-invariant proof-depth figure: for the protocol modules the haystack is the module's own file, so those claims are self-witnessing. The bridges in `verification/theorem/` are what show a module's theorems support an abstract lemma. No protocol module is bound to production Rust. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
 
 ---
 
 ## 1. In-Place Rust MIR Units (`verification/inplace_*/`)
 
-All 25 in-place Anneal units (170 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
+All 26 in-place Anneal units (172 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
 > **Reachability caveat.** A receipt proves a theorem about a captured function
 > body. It says nothing about whether production code ever *calls* that body, so
@@ -117,6 +117,7 @@ All 25 in-place Anneal units (170 live production callable functions) pass stand
 | 23 | `inplace_native_gateway_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-proto/src/native_gateway_kernel.rs` (11 fns) | **`I-NG6c`**, **`I-NG9`**, **`I-NG11`**, **`I-NG12`**, **`I-NG14`**, **`I-NG18`**, **`I-NG19`**, **`I-NG22`**, **`I-NG24`**, **`I-NG26`**, **`I-NG28`**, **`ADR-042`**: Trusted-compute dual opt-in, unary / streaming / 64 MiB-multipart write tiering, pre-allocation stream cap, fencing token validated strictly *before* idempotency dedup (`I-NG18`), drain-quiesce lease TTL gate, `workflow_ref` write policy, single-`first`-frame stream automaton, never-reused monotonic inode plus its exhaustion guard `inode_successor_exists` (Phase 19a), `NodeBindings` drain-state table, CXI 4-gate pre-decode DoS limiter | `crate_verified` |
 | 24 | `inplace_fuse_safety_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` (9 fns) | **`I-FUSE-1`..`I-FUSE-4`**, **`I-FUSE-7`**, **`I-FUSE-8`**, **`ADR-043`**: Exactly-once `ReplySlot` finalization & `EIO` drop fallback, panic/cancel isolation & guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` backpressure, watchdog recovery | `crate_verified` |
 | 25 | `inplace_reclaim_fence_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-chunk/src/reclaim_fence_kernel.rs` (1 fn) | **`I-C2b`**, **`ADR-051`**: Node reclaim fence (Alternative C): no physical reclaim while any retention hold is in the replicated state or the node is behind its leader | `crate_verified` |
+| 26 | `inplace_shard_range_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/shard_range_kernel.rs` (2 fns) | **`I-L17`**, **`ADR-033`**: The order of two 256-bit keys, word by word, and whether a key is in a shard's range (`[start, end)`, without an end for the last range). The router, the log's range check and the cut of a split all use it | `crate_verified` |
 
 ### Claimed but not proven
 
@@ -267,9 +268,9 @@ with a reason rather than a silent omission.
 
 Four of these (`I-FUSE-5`, `I-FUSE-6`, `I-K13`, `I-O7`) would be better served
 by a falsifiable test than by a proof, and `I-O4` cannot be served by either
-until its mechanism is specified. Together with the two unclaimed G34 invariants (named only as lemma
-hypotheses), `I-K21` (Phase 23e), named only as a lemma hypothesis, and the 50 claims the bridge reviews dropped and no later module restored,
-they are the 62 unclaimed IDs. Do not read the 62 as "proofs outstanding".
+until its mechanism is specified. Together with the one unclaimed G34 invariant (named only as a lemma
+hypothesis), `I-K21` (Phase 23e), named only as a lemma hypothesis, and the 50 claims the bridge reviews dropped and no later module restored,
+they are the 61 unclaimed IDs. Do not read the 61 as "proofs outstanding".
 
 ---
 
@@ -314,6 +315,7 @@ verification/
 ├── inplace_native_gateway_kernel/                 # Unit 23: crates/kiseki-proto/src/native_gateway_kernel.rs
 ├── inplace_fuse_safety_kernel/                    # Unit 24: crates/kiseki-fuse/src/fuse_safety_kernel.rs
 ├── inplace_reclaim_fence_kernel/                  # Unit 25: crates/kiseki-chunk/src/reclaim_fence_kernel.rs
+├── inplace_shard_range_kernel/                    # Unit 26: crates/kiseki-common/src/shard_range_kernel.rs
 ├── protocols/                                     # Mechanized Lean 4.35.0 distributed protocol & crash proofs
 │   ├── lean-toolchain                             # Pinned leanprover/lean4:v4.35.0
 │   ├── DecoupledAckRaft.lean                      # Quorum intersection, ADR-047 durability, I-L1/I-L2/I-L3/I-L5/I-NG16

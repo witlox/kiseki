@@ -18316,3 +18316,48 @@ now counts writes and not seconds, and prints the reason of each 503.
 
 **Lemma gate after D3: 18 ENFORCED, 23 WIRED, 4 UNBUILT** (I-L17 UNBUILT → WIRED). Unbuilt: I-L14 (#338), I-V4 (#333, not now), I-WA5 (#341, deferred), I-NG7 (#336).
 
+#### D4: the kernel and the bridge for `I-L17` (2026-12-25)
+
+**One question, one function.** After a split three places must agree on every key: the router (`route_to_shard`), the shard's log, and the cut that
+moves the rows. They compared in three ways. All of them ask `key_in_shard_range_bytes32` now, whose decision is two proven functions
+(`kiseki_common::shard_range_kernel`, unit 26): `key_before` orders two 256-bit keys word by word, `key_in_range` says whether a key is in
+`[start, end)`, without an end for the last range. How the bytes become words is tested, not proven.
+- `bridge_I_L17`: a key that the map sends to a half has its row in that half, so every key reads the same before and after. With either predicate
+  replaced by `True` the proof fails (tried).
+- `split_halves_partition`: no key of the shard is without a half, and none has two.
+- *Premises, not proven,* listed in the bridge's header: one key and one midpoint for cut and map; the log's end is not before the map's; the rows
+  given at the cut are the shard's state there; no write to the part that goes is acknowledged until the map changes; a split touches no other shard.
+- The router first picks a shard by the starts of the ranges, and then asks. Three places in the log still compare with the midpoint directly: the voter's
+  note, `is_leaving` and `Cutting::of`. For the keys of the shard that is split they say the same.
+- *Changed with it:* the single-node log takes the very last key (`FF…FF`) in the last range; it used to refuse it.
+
+This settles the escalation of 2026-12-12 (the proven range check compared 8 of 32 bytes). `key_in_shard_range_u64` stays, unused.
+
+**Adversary review: "change first",** seven findings, all right. It found no order of events in which a split loses, doubles or misplaces state.
+- F2 (the serious one, from D3): **in a namespace with several shards most shards could not be split.** A shard's log is not told its range when the
+  shard is made, so it takes itself for the whole key space, and `SplitShard` took the midpoint from there. The control plane compared it with the
+  map's and refused: 8 of 9 shards of a default namespace on three nodes. All tests had one shard. The midpoint is the map's now
+  (`ControlStateMachine::split_midpoint`), and the scenario splits each shard of a namespace with three; without the fix it fails.
+  *Owed, with a default:* the leader of a shard writes the map's range into its log (`UpdateShardRange`) when the shard is made. Until then the
+  range in a shard's log contains the map's and can be larger, also after a split: the log's own check then refuses too little, and `GetShard` shows
+  the larger range. The gateway's map routes right without it.
+- F1: the new text of `I-L17` said that no read is served between cut and map change. Reads are, with the state at the cut, which is right. Text corrected.
+- F3: the new text of `I-O1` left out that a delete of any key can be refused while the nodes open the new shard. Text corrected, and A-O1 with it.
+- F4, F5: the premises above were not all named, and "proven over all 256 bits" said too much. The bridge now allows the log and the map to have different
+  ends, which needs the order's transitivity.
+- F6, F7: the direct comparisons above; old figures in three documents.
+
+**Second look: "merge",** six small findings, all fixed. The larger range in the log moves no foreign row, because the rows are given by their owner and not by
+their key. A node whose map was old could refuse a second split for good ("not the midpoint"): it catches up with the control plane first now, or answers
+UNAVAILABLE (no test for that wait). The scenario also splits a shard that a split made. A unit test guards the midpoint in Tier 1.
+
+**The wording that was owed (analyst):** `I-L17` said "one atomic control-plane update", but the state is cut in the shard's log and the map is in
+the control plane's. `I-O1` is Confirmed, with what a split does to writes.
+
+**The control plane stands still while a split's shard is opened:** measured again, 3 s for one split in a run with the scenario's load, on all three nodes. With three splits
+three of 11 runs had answers of 503: 38, 12 and 7. *Priority raised:* it is the first item of availability after this; the default is in D3's section.
+
+*Also:* the PR of D3 failed one unit test on GitHub. The test wrote before its only node had elected itself (92 of 600 runs here, 0 of 600 after the
+fix, `OpenRaftControlStore::elected`).
+
+**Lemma gate after D4: 19 ENFORCED, 22 WIRED, 4 UNBUILT** (I-L17 WIRED → ENFORCED).

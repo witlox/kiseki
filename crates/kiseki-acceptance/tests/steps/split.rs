@@ -91,10 +91,10 @@ impl Client {
     }
 }
 
-#[when("clients write, replace and delete objects on every node while the admin splits the namespace's shard")]
+#[when("clients write, replace and delete objects on every node while the admin splits each of the namespace's shards, and a new one")]
 async fn when_split_under_load(w: &mut KisekiWorld) {
     let state = &w.cluster.name_index_state;
-    let (bucket, shard) = (state["fwd_bucket"].clone(), state["fwd_shard_ids"].clone());
+    let (bucket, shards) = (state["fwd_bucket"].clone(), state["fwd_shard_ids"].clone());
     let nodes: Vec<_> = {
         let guard = w.cluster.cluster_guard.as_ref().expect("a cluster");
         let nodes = guard.nodes();
@@ -126,8 +126,15 @@ async fn when_split_under_load(w: &mut KisekiWorld) {
         }
     };
     more(20).await;
-    super::multi_node_admin::split_shard(w, shard).await;
-    more(20).await;
+    // Last, a shard that a split made: the range in its log is not the map's.
+    let mut shards: Vec<_> = shards.split(',').map(str::to_owned).collect();
+    for i in 0..=shards.len() {
+        super::multi_node_admin::split_shard(w, shards[i].clone()).await;
+        if i == 0 {
+            shards.push(w.cluster.name_index_state["split_right_shard_id"].clone());
+        }
+        more(20).await;
+    }
     stop.store(true, Ordering::Release);
     let mut made = BTreeMap::new();
     for client in clients {

@@ -1,8 +1,6 @@
-diff --git a/crates/kiseki-log/src/store.rs b/crates/kiseki-log/src/store.rs
-index f765a85c..68144bd5 100644
 --- a/crates/kiseki-log/src/store.rs
 +++ b/crates/kiseki-log/src/store.rs
-@@ -383,7 +383,7 @@ impl LogOps for MemShardStore {
+@@ -387,7 +387,7 @@
              .get_mut(&req.shard_id)
              .ok_or(LogError::ShardNotFound(req.shard_id))?;
  
@@ -10,4 +8,4 @@ index f765a85c..68144bd5 100644
 +        // MUTANT: MemShardStore admits in any state.
  
          if req.operation.goes_by_key()
-             && (req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end)
+             && !kiseki_common::shard_range::key_in_shard_range_bytes32(
