@@ -1,11 +1,11 @@
 --- a/crates/kiseki-chunk-cluster/src/lib.rs
 +++ b/crates/kiseki-chunk-cluster/src/lib.rs
-@@ -387,7 +387,7 @@
+@@ -376,7 +376,7 @@
          // policy instead of inferring "data is gone".
          let mut transient_error: Option<ChunkError> = here;
          let mut peers: Vec<_> = self.peers.iter().collect();
 -        peers.sort_by_key(|p| !placement.iter().any(|node| is_node(p.name(), *node)));
 +        peers.sort_by_key(|p| placement.is_empty() && p.name().is_empty());
          for peer in peers {
-             let copy = peer.get_fragment(*chunk_id, WHOLE_COPY);
+             let copy = peer.get_fragment(*chunk_id, WHOLE_COPY, None);
              match tokio::time::timeout(self.cfg.get_timeout, copy).await {

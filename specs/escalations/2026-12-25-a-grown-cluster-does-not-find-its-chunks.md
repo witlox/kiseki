@@ -93,7 +93,8 @@ cluster that never changed. What it did find, each run in process:
    **Fixed:** a read tries more places than a write (ADR-005).
 2. With two living rows a read tried only the first. **Fixed** by the same.
 3. A whole copy goes to every node, any two answers count, and the row names three
-   nodes. **Open**, the next step. A read asks the nodes of the row first now.
+   nodes. A read asks the nodes of the row first now. **Fixed** in the change after
+   that one: only the nodes of the row get a copy, and only they count.
 4. A multipart upload looks twice for the place of a part. If an older object with
    the same content is deleted in between, the completion says that a part must be
    sent again. **Open**, low.

@@ -407,9 +407,9 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And the killed nodes are restarted and rejoin the cluster
 
   # Witness for the GCP 2026-05-02 "1 of 6 readers fails AEAD" bug
-  # (leader's local-fragment write bypassed the chunk_envelope_meta
-  # side table, so peers fetching the leader's fragment received
-  # zero crypto). A single PUT/GET pair has only ~33% chance of
+  # (the crypto fields were in a side table that the leader's
+  # local-fragment write bypassed, so peers fetching the leader's
+  # fragment received zeros; they are in the fragment's record now). A single PUT/GET pair has only ~33% chance of
   # reproducing it (the bug fires when rendezvous-hash placement
   # puts the leader at index 0 or 1) and reading from a single
   # follower roulettes inside that. N=10 PUT/GET cycles reading

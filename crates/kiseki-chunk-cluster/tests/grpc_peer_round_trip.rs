@@ -15,7 +15,7 @@ use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::WHOLE_COPY;
 use kiseki_chunk::{AsyncChunkOps, SyncBridge};
 use kiseki_chunk_cluster::metrics::{op as op_label, outcome};
-use kiseki_chunk_cluster::peer::FabricPeerError;
+use kiseki_chunk_cluster::peer::{FabricPeerError, TcpFramedFabricListener, TcpFramedFabricPeer};
 use kiseki_chunk_cluster::{ClusterChunkServer, FabricMetrics, FabricPeer, GrpcFabricPeer};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_common::tenancy::KeyEpoch;
@@ -97,11 +97,15 @@ async fn round_trip_put_get_has_delete() {
     assert!(stored, "first put returns stored=true");
 
     // Has.
-    let present = peer.has_fragment(chunk_id, WHOLE_COPY).await.expect("has");
+    let present = peer.fragment_sets(chunk_id, WHOLE_COPY).await;
+    let present = !present.expect("has").is_empty();
     assert!(present, "fragment is present after put");
 
     // Get returns the same envelope bytes.
-    let got = peer.get_fragment(chunk_id, WHOLE_COPY).await.expect("get");
+    let got = peer
+        .get_fragment(chunk_id, WHOLE_COPY, None)
+        .await
+        .expect("get");
     assert_eq!(got.chunk_id, chunk_id);
     assert_eq!(got.ciphertext, env.ciphertext);
     assert_eq!(got.system_epoch, env.system_epoch);
@@ -158,7 +162,9 @@ async fn fabric_metrics_record_per_op_outcomes() {
     peer.put_fragment(chunk_id, WHOLE_COPY, tenant, "p".into(), env)
         .await
         .expect("put");
-    peer.get_fragment(chunk_id, WHOLE_COPY).await.expect("get");
+    peer.get_fragment(chunk_id, WHOLE_COPY, None)
+        .await
+        .expect("get");
 
     let put_ok = metrics
         .ops_total
@@ -242,11 +248,91 @@ async fn put_phase_histograms_observe_on_real_round_trip() {
 async fn get_missing_chunk_maps_to_fabric_not_found() {
     let (_local, peer) = start_server_and_client("p").await;
     let err = peer
-        .get_fragment(ChunkId([0u8; 32]), 0)
+        .get_fragment(ChunkId([0u8; 32]), 0, None)
         .await
         .expect_err("must not find");
     assert!(
         matches!(err, FabricPeerError::NotFound),
         "Status::not_found must map to FabricPeerError::NotFound, got {err:?}"
     );
+}
+
+/// I-L5. A node can have two fragments of one chunk, with the keys of two
+/// epochs. The question which ones, and which of them is wanted, crosses the
+/// wire, and so does all that the reader needs to open what it gets.
+async fn both_sets_cross_the_wire(local: Arc<dyn AsyncChunkOps>, peer: &dyn FabricPeer) {
+    let sealed = |n: u8| Envelope {
+        auth_tag: [n; 16],
+        nonce: [n + 1; 12],
+        system_epoch: KeyEpoch(u64::from(n)),
+        tenant_epoch: Some(KeyEpoch(u64::from(n) + 2)),
+        tenant_wrapped_material: Some(vec![n; 5]),
+        chunk_id: ChunkId([7; 32]),
+        ciphertext: vec![n; 64],
+    };
+    let (old, new) = (sealed(1), sealed(2));
+    let (id, tenant) = (old.chunk_id, OrgId(uuid::Uuid::nil()));
+    for part in [&old, &new] {
+        let put = peer.put_fragment(id, 3, tenant, "p".into(), part.clone());
+        assert!(put.await.unwrap());
+    }
+    assert_eq!(local.fragment_sets(&id, 3).await.len(), 2);
+    let mut sets = peer.fragment_sets(id, 3).await.unwrap();
+    sets.sort_unstable();
+    assert_eq!(sets, [old.auth_tag, new.auth_tag]);
+    let wanted = [
+        (Some(old.auth_tag), &old),
+        (Some(new.auth_tag), &new),
+        (None, &new),
+    ];
+    for (set, part) in wanted {
+        let got = peer.get_fragment(id, 3, set).await.unwrap();
+        assert_eq!(got.ciphertext, part.ciphertext, "{set:?}");
+        assert_eq!(got.auth_tag, part.auth_tag);
+        assert_eq!(got.nonce, part.nonce);
+        assert_eq!(got.system_epoch, part.system_epoch);
+        assert_eq!(got.tenant_epoch, part.tenant_epoch);
+        assert_eq!(got.tenant_wrapped_material, part.tenant_wrapped_material);
+    }
+    let none = peer.get_fragment(id, 3, Some([9; 16])).await;
+    assert!(matches!(none, Err(FabricPeerError::NotFound)), "{none:?}");
+}
+
+#[tokio::test]
+async fn grpc_carries_the_sets() {
+    let (local, peer) = start_server_and_client("p").await;
+    both_sets_cross_the_wire(local, &*peer).await;
+}
+
+/// The transport that a server uses for its peers.
+#[tokio::test]
+async fn tcp_framed_carries_the_sets() {
+    let local = local_bridge("p");
+    let handler = Arc::new(ClusterChunkServer::new(Arc::clone(&local), "p"));
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    tokio::spawn(TcpFramedFabricListener::new(addr, handler).run());
+    let peer = loop {
+        match TcpFramedFabricPeer::connect_plaintext("p".into(), addr.to_string()).await {
+            Ok(peer) => break peer,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    both_sets_cross_the_wire(local, &*peer).await;
+}
+
+/// A tag of another length names no set. It is refused, not taken for "any".
+#[tokio::test]
+async fn a_tag_of_another_length_is_refused() {
+    use kiseki_proto::v1 as pb;
+    use pb::cluster_chunk_service_server::ClusterChunkService as _;
+    let server = ClusterChunkServer::new(local_bridge("p"), "p");
+    let asked = pb::GetFragmentRequest {
+        chunk_id: Some(pb::ChunkId { value: vec![7; 32] }),
+        fragment_index: 3,
+        auth_tag: vec![1; 15],
+    };
+    let refused = server.get_fragment(tonic::Request::new(asked)).await;
+    assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
 }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
++++ b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+@@ -400,7 +400,7 @@
+         let meta = GetFragmentMeta {
+             chunk_id,
+             fragment_index,
+-            set,
++            set: set.filter(|_| false),
+         };
+         let meta_bytes = postcard::to_allocvec(&meta)
+             .map_err(|e| FabricPeerError::Transport(format!("encode meta: {e}")))?;

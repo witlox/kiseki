@@ -251,7 +251,9 @@ async fn handle_put_fragment(
         Ok(m) => m,
         Err(e) => return err_outcome(WireStatus::InvalidArgument, &format!("bad meta: {e}")),
     };
+    let decoding = std::time::Instant::now();
     let envelope = meta.envelope.with_ciphertext(view.bulk.to_vec());
+    handler.decoded(decoding);
     let pool = if meta.pool_id.is_empty() {
         handler.default_pool_for_tcp_framed().to_owned()
     } else {
@@ -277,7 +279,7 @@ async fn handle_get_fragment(
         Err(e) => return err_outcome(WireStatus::InvalidArgument, &format!("bad meta: {e}")),
     };
     match handler
-        .handle_get_fragment(meta.chunk_id, meta.fragment_index)
+        .handle_get_fragment(meta.chunk_id, meta.fragment_index, meta.set)
         .await
     {
         Ok(env) => {
@@ -320,13 +322,8 @@ async fn handle_has_fragment(
         Ok(m) => m,
         Err(e) => return err_outcome(WireStatus::InvalidArgument, &format!("bad meta: {e}")),
     };
-    match handler
-        .handle_has_fragment(meta.chunk_id, meta.fragment_index)
-        .await
-    {
-        Ok(present) => ok_with(&HasFragmentResponse { present }),
-        Err(e) => err_from_chunk(&e),
-    }
+    let sets = handler.handle_fragment_sets(meta.chunk_id, meta.fragment_index);
+    ok_with(&HasFragmentResponse { sets: sets.await })
 }
 
 fn ok_with<T: serde::Serialize>(resp: &T) -> (WireStatus, Vec<u8>, Vec<u8>) {

@@ -19,11 +19,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kiseki_chunk::{AsyncChunkOps, WHOLE_COPY};
+use kiseki_chunk::{AsyncChunkOps, FragmentSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId, OrgId};
 
 use crate::peer::FabricPeer;
 use crate::scrub::{FragmentAvailabilityOracle, OrphanDeleter, Repairer};
+use crate::sets::most_complete;
 
 /// Production [`OrphanDeleter`] backed by an `AsyncChunkOps`. On
 /// reclaim it lists every `fragment_index` held locally for the
@@ -100,22 +101,20 @@ impl FabricAvailabilityOracle {
         self
     }
 
-    /// The same presence rule the `HasFragment` handler applies
-    /// (`server.rs::handle_has_fragment`).
-    async fn probe(&self, peer_id: u64, chunk_id: ChunkId, fragment_index: u32) -> bool {
+    /// The sets of which `node` has the fragment. One that cannot be asked has
+    /// none, so that the scrub repairs it.
+    async fn ask(&self, node: u64, chunk_id: ChunkId, fragment_index: u32) -> Vec<FragmentSet> {
         if let Some((id, store)) = &self.local {
-            if *id == peer_id {
-                return holds_fragment(store.as_ref(), &chunk_id, fragment_index).await;
+            if *id == node {
+                return store.fragment_sets(&chunk_id, fragment_index).await;
             }
         }
-        if let Some(peer) = self.by_id.get(&peer_id) {
-            peer.has_fragment(chunk_id, fragment_index)
-                .await
-                .unwrap_or(false)
-        } else {
-            // Unknown peer id — treat as missing so the
-            // under-replication scrub can repair it.
-            false
+        match self.by_id.get(&node) {
+            Some(peer) => {
+                let sets = peer.fragment_sets(chunk_id, fragment_index).await;
+                sets.unwrap_or_default()
+            }
+            None => Vec::new(),
         }
     }
 }
@@ -123,12 +122,12 @@ impl FabricAvailabilityOracle {
 #[async_trait]
 impl FragmentAvailabilityOracle for FabricAvailabilityOracle {
     async fn check(&self, chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
-        let mut out = Vec::with_capacity(peer_ids.len());
-        for (i, peer_id) in peer_ids.iter().enumerate() {
-            let fragment_index = u32::try_from(i).unwrap_or(u32::MAX);
-            out.push(self.probe(*peer_id, chunk_id, fragment_index).await);
+        let mut held = Vec::with_capacity(peer_ids.len());
+        for (index, node) in (0..).zip(peer_ids) {
+            held.push(self.ask(*node, chunk_id, index).await);
         }
-        out
+        let best = most_complete(&held);
+        best.map_or_else(|| vec![false; held.len()], |(_, has)| has)
     }
 
     /// Every node of the row has a whole copy. Probing slot
@@ -137,7 +136,8 @@ impl FragmentAvailabilityOracle for FabricAvailabilityOracle {
     async fn check_replicas(&self, chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
         let mut out = Vec::with_capacity(peer_ids.len());
         for peer_id in peer_ids {
-            out.push(self.probe(*peer_id, chunk_id, WHOLE_COPY).await);
+            let copy = self.ask(*peer_id, chunk_id, WHOLE_COPY).await;
+            out.push(!copy.is_empty());
         }
         out
     }
@@ -191,7 +191,7 @@ impl Repairer for FabricRepairer {
 
         // Every peer has the whole copy; a simple GET+PUT is sufficient.
         let envelope = src
-            .get_fragment(chunk_id, WHOLE_COPY)
+            .get_fragment(chunk_id, WHOLE_COPY, None)
             .await
             .map_err(|e| format!("get_fragment: {e}"))?;
         dst.put_fragment(
@@ -236,44 +236,41 @@ impl Repairer for FabricRepairer {
             ));
         }
 
+        // A source can have fragments of two sets. Take the set that
+        // `FabricAvailabilityOracle::check` goes by. A source that does not
+        // answer is left out, there and here: a drain must not wait for a node
+        // that is gone. What is copied is always of a set that can be read,
+        // because enough sources of it are needed below.
+        let asked = healthy_peers.iter().map(|(node, index)| async move {
+            match self.by_id.get(node) {
+                Some(peer) => peer.fragment_sets(chunk_id, *index).await,
+                None => Ok(Vec::new()),
+            }
+        });
+        let held = futures::future::join_all(asked).await;
+        let held: Vec<_> = held.into_iter().map(Result::unwrap_or_default).collect();
+        let Some((set, has)) = most_complete(&held) else {
+            return Err("ec repair: no source has a fragment".into());
+        };
+
         // GET each healthy fragment.
         let mut responses: Vec<crate::ec::FragmentResponse> =
             Vec::with_capacity(healthy_peers.len());
-        // The chunk-level crypto fields every fragment carries (auth tag,
-        // nonce, epochs, wrapped material). The repaired fragment must carry
-        // them too: the EC read takes them from the first peer to answer,
-        // so zeroed ones fail AES-GCM (D28k found this).
-        let mut crypto: Option<kiseki_crypto::envelope::Envelope> = None;
-        for (peer_id, fragment_index) in healthy_peers {
+        let mut sealed: Option<kiseki_crypto::envelope::Envelope> = None;
+        for ((peer_id, fragment_index), _) in healthy_peers.iter().zip(has).filter(|(_, h)| *h) {
             let Some(peer) = self.by_id.get(peer_id) else {
                 continue;
             };
-            match peer.get_fragment(chunk_id, *fragment_index).await {
-                Ok(env) => {
-                    let kiseki_crypto::envelope::Envelope {
-                        ciphertext,
-                        auth_tag,
-                        nonce,
-                        system_epoch,
-                        tenant_epoch,
-                        tenant_wrapped_material,
-                        ..
-                    } = env;
-                    if crypto.is_none() && (auth_tag != [0u8; 16] || nonce != [0u8; 12]) {
-                        crypto = Some(kiseki_crypto::envelope::Envelope {
-                            chunk_id,
-                            ciphertext: Vec::new(),
-                            auth_tag,
-                            nonce,
-                            system_epoch,
-                            tenant_epoch,
-                            tenant_wrapped_material,
-                        });
-                    }
+            match peer
+                .get_fragment(chunk_id, *fragment_index, Some(set))
+                .await
+            {
+                Ok(mut fragment) => {
                     responses.push(crate::ec::FragmentResponse {
                         fragment_index: *fragment_index,
-                        bytes: ciphertext,
+                        bytes: std::mem::take(&mut fragment.ciphertext),
                     });
+                    sealed = Some(fragment);
                 }
                 Err(e) => {
                     tracing::warn!(error=%e, peer_id, "ec repair: source get_fragment failed; trying next");
@@ -314,9 +311,7 @@ impl Repairer for FabricRepairer {
             .by_id
             .get(&missing.0)
             .ok_or_else(|| format!("ec repair: destination peer {} unknown", missing.0))?;
-        let Some(mut envelope) = crypto else {
-            return Err("ec repair: no source fragment carried the chunk's crypto fields".into());
-        };
+        let mut envelope = sealed.ok_or("ec repair: no source")?;
         envelope.ciphertext = route.bytes;
         dst.put_fragment(
             chunk_id,
@@ -328,21 +323,6 @@ impl Repairer for FabricRepairer {
         .await
         .map_err(|e| format!("ec repair put_fragment: {e}"))?;
         Ok(())
-    }
-}
-
-/// Whether `store` holds fragment `index` of `chunk_id`, or its whole copy
-/// ([`WHOLE_COPY`]). The dedup record of a node that wrote an EC chunk is
-/// neither (D28k).
-pub(crate) async fn holds_fragment(
-    store: &dyn AsyncChunkOps,
-    chunk_id: &ChunkId,
-    index: u32,
-) -> bool {
-    if index == WHOLE_COPY {
-        store.holds_chunk_bytes(chunk_id).await
-    } else {
-        store.holds_fragment(chunk_id, index).await
     }
 }
 
@@ -378,24 +358,27 @@ mod tests {
         Arc::new(SyncBridge::new(store))
     }
 
+    fn fragment(chunk: u8) -> Envelope {
+        Envelope {
+            chunk_id: cid(chunk),
+            ciphertext: vec![chunk; 2],
+            auth_tag: [1; 16],
+            nonce: [1; 12],
+            system_epoch: kiseki_common::tenancy::KeyEpoch(1),
+            tenant_epoch: None,
+            tenant_wrapped_material: None,
+        }
+    }
+
     /// Phase 16d step 4: deleter walks `list_fragments` + drops each
     /// index. After the call `list_fragments` returns empty for the
     /// chunk.
     #[tokio::test]
     async fn local_chunk_deleter_drops_every_fragment_index() {
         let store = local();
-        store
-            .write_fragment(&cid(0xA1), 0, b"f0".to_vec())
-            .await
-            .unwrap();
-        store
-            .write_fragment(&cid(0xA1), 2, b"f2".to_vec())
-            .await
-            .unwrap();
-        store
-            .write_fragment(&cid(0xA1), 5, b"f5".to_vec())
-            .await
-            .unwrap();
+        store.write_fragment(0, fragment(0xA1), "p").await.unwrap();
+        store.write_fragment(2, fragment(0xA1), "p").await.unwrap();
+        store.write_fragment(5, fragment(0xA1), "p").await.unwrap();
 
         let deleter = LocalChunkDeleter::new(Arc::clone(&store));
         let removed = deleter.delete(cid(0xA1)).await.expect("delete");
@@ -456,6 +439,7 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             _fragment_index: u32,
+            _set: Option<FragmentSet>,
         ) -> Result<Envelope, FabricPeerError> {
             if !*self.present.lock().unwrap() {
                 return Err(FabricPeerError::NotFound);
@@ -478,13 +462,14 @@ mod tests {
         ) -> Result<bool, FabricPeerError> {
             Ok(true)
         }
-        async fn has_fragment(
+        async fn fragment_sets(
             &self,
             _chunk_id: ChunkId,
             _fragment_index: u32,
-        ) -> Result<bool, FabricPeerError> {
+        ) -> Result<Vec<FragmentSet>, FabricPeerError> {
             self.has_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(*self.present.lock().unwrap())
+            let present = *self.present.lock().unwrap();
+            Ok(present.then_some([0; 16]).into_iter().collect())
         }
     }
 
@@ -631,6 +616,7 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
+            _set: Option<FragmentSet>,
         ) -> Result<Envelope, FabricPeerError> {
             let bytes = self
                 .store
@@ -657,16 +643,14 @@ mod tests {
         ) -> Result<bool, FabricPeerError> {
             Ok(true)
         }
-        async fn has_fragment(
+        async fn fragment_sets(
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
-        ) -> Result<bool, FabricPeerError> {
-            Ok(self
-                .store
-                .lock()
-                .unwrap()
-                .contains_key(&(chunk_id, fragment_index)))
+        ) -> Result<Vec<FragmentSet>, FabricPeerError> {
+            let store = self.store.lock().unwrap();
+            let there = store.contains_key(&(chunk_id, fragment_index));
+            Ok(there.then_some(TEST_TAG).into_iter().collect())
         }
     }
 

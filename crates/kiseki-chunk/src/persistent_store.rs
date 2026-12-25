@@ -26,7 +26,7 @@ use crate::error::ChunkError;
 use crate::persistent::encoding::{ChunkRecord, FragmentRecord};
 use crate::persistent::FjallMetaStore;
 use crate::pool::AffinityPool;
-use crate::store::ChunkOps;
+use crate::store::{ChunkOps, FragmentSet, WHOLE_COPY};
 
 /// `data + parity` are two `u8`s (`EcStrategy::Ec`).
 const MAX_FRAGMENT_INDEX: u32 = 2 * u8::MAX as u32;
@@ -55,13 +55,9 @@ impl ChunkEntry {
     }
 }
 
-/// In-memory cache row for an EC fragment. Only the resolved
-/// `extent` participates in `read_fragment` / `delete_fragment` —
-/// `FragmentRecord` lives durably in the meta store and is hydrated
-/// on restart, so we don't keep a copy in RAM.
-struct FragmentEntry {
-    extent: Extent,
-    data_bytes: u64,
+/// Where the bytes of a fragment are.
+fn extent_of(fragment: &FragmentRecord) -> Extent {
+    Extent::new(fragment.extent_offset, fragment.extent_length)
 }
 
 /// Build the in-memory `extents: Vec<Extent>` view from a
@@ -104,7 +100,9 @@ pub struct PersistentChunkStore {
     /// fragment with `fragment_index > 0` returned `Status::unavailable`
     /// because the inherited default trait impl returned
     /// `Io("write_fragment not implemented")`.
-    fragments: Mutex<HashMap<(ChunkId, u32), FragmentEntry>>,
+    /// More than one if the content was stored again after a rotation of the
+    /// system key ([`FragmentSet`]).
+    fragments: Mutex<HashMap<(ChunkId, u32), Vec<FragmentRecord>>>,
     /// Pools — `DashMap` for sharded concurrent reads. The
     /// `pools.get(pool)` durability-strategy lookup runs once per
     /// `write_chunk`; the previous `Mutex<HashMap>` serialized every
@@ -180,7 +178,7 @@ pub struct PersistentChunkStore {
 struct Away {
     /// Its extents are those on the devices that are there.
     chunk: Option<ChunkEntry>,
-    fragments: Vec<u32>,
+    fragments: Vec<(u32, FragmentSet)>,
 }
 
 /// More than the writers of one node, so that they seldom meet.
@@ -459,16 +457,16 @@ impl PersistentChunkStore {
                 away.entry(id).or_default().chunk = Some(entry);
             }
         }
-        let mut frag_map = HashMap::new();
+        let mut frag_map: HashMap<_, Vec<FragmentRecord>> = HashMap::new();
         for record in fragment_records {
             let id = ChunkId(record.chunk_id);
-            let extent = Extent::new(record.extent_offset, record.extent_length);
-            let (index, data_bytes) = (record.fragment_index, record.data_bytes);
+            let (index, extent) = (record.fragment_index, extent_of(&record));
             if pool.has(&extent) {
                 in_use.push(extent);
-                frag_map.insert((id, index), FragmentEntry { extent, data_bytes });
+                frag_map.entry((id, index)).or_default().push(record);
             } else {
-                away.entry(id).or_default().fragments.push(index);
+                let of_chunk = away.entry(id).or_default();
+                of_chunk.fragments.push((index, record.auth_tag));
             }
         }
         if !away.is_empty() {
@@ -638,18 +636,19 @@ impl PersistentChunkStore {
         }
     }
 
-    /// Whether a fragment of this chunk is recorded on a device that is gone.
-    /// `forget` it if its record was replaced or removed.
-    fn has_away_fragment(&self, chunk_id: &ChunkId, index: u32, forget: bool) -> bool {
+    /// The sets of fragment `index` that are recorded on a device that is gone.
+    fn away_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<(u32, FragmentSet)> {
+        let away = self.away.lock().lock_or_die("persistent_store.away");
+        let there = away.get(chunk_id).into_iter().flat_map(|a| &a.fragments);
+        there.filter(|(i, _)| *i == index).copied().collect()
+    }
+
+    /// The records of these fragments were replaced or removed.
+    fn forget_away(&self, chunk_id: &ChunkId, gone: &[(u32, FragmentSet)]) {
         let mut away = self.away.lock().lock_or_die("persistent_store.away");
-        let Some(of_chunk) = away.get_mut(chunk_id) else {
-            return false;
-        };
-        let has = of_chunk.fragments.contains(&index);
-        if forget {
-            of_chunk.fragments.retain(|i| *i != index);
+        if let Some(of_chunk) = away.get_mut(chunk_id) {
+            of_chunk.fragments.retain(|f| !gone.contains(f));
         }
-        has
     }
 
     /// The retention holds of a chunk that is stored again because a device is
@@ -801,45 +800,14 @@ impl PersistentChunkStore {
         Ok(extents)
     }
 
-    /// Fragment-write body, parameterized by a placement tier (ADR-045
-    /// §D4). `write_fragment` calls it with `None` (fastest-fit);
-    /// `write_fragment_in_pool` derives the tier from the pool name.
-    fn write_fragment_tier(
-        &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: &[u8],
-        tier: Option<kiseki_block::StorageTier>,
-    ) -> Result<(), ChunkError> {
-        let key = (*chunk_id, fragment_index);
-        let data_bytes = bytes.len() as u64;
-
-        let extent = self.alloc(data_bytes, tier)?;
-        if let Err(e) = self.device.write(&extent, bytes) {
-            free_all(&*self.device, &[extent]);
-            return Err(ChunkError::Io(e.to_string()));
-        }
-
-        let _changing = self.one_at_a_time(chunk_id);
-        self.meta.put_fragment(&FragmentRecord {
-            chunk_id: chunk_id.0,
-            fragment_index,
-            extent_offset: extent.offset,
-            extent_length: extent.length,
-            data_bytes,
-        })?;
-        let old = {
-            let mut fragments = self
-                .fragments
-                .lock()
-                .lock_or_die("persistent_store.fragments");
-            fragments.insert(key, FragmentEntry { extent, data_bytes })
-        };
-        if let Some(old) = old {
-            self.release(&[old.extent]);
-        }
-        self.has_away_fragment(chunk_id, fragment_index, true);
-        Ok(())
+    /// The records of fragment `index`, one for each set.
+    fn fragments_of(&self, chunk_id: &ChunkId, index: u32) -> Vec<FragmentRecord> {
+        let fragments = self
+            .fragments
+            .lock()
+            .lock_or_die("persistent_store.fragments");
+        let sets = fragments.get(&(*chunk_id, index));
+        sets.cloned().unwrap_or_default()
     }
 }
 
@@ -1202,56 +1170,88 @@ impl ChunkOps for PersistentChunkStore {
         chunks.keys().copied().collect()
     }
 
-    /// EC fragment write — addresses bytes by `(chunk_id, fragment_index)`
-    /// in a separate index from the legacy `chunks` map. The default
-    /// trait impl returned `Io("not implemented")` which the gRPC
-    /// fabric server mapped to `Status::unavailable`, surfacing on a
-    /// 6-node cluster as `quorum lost: only 1/4 replicas acked`
-    /// (every fragment with `fragment_index > 0` failed; only the
-    /// `index=0` ack went through the legacy `write_chunk` path).
-    /// Idempotent — re-writing the same `(chunk_id, fragment_index)`
-    /// frees the old extent once the new record is stored, so the
-    /// device doesn't accumulate orphan extents on retries.
-    fn write_fragment(
-        &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: Vec<u8>,
-    ) -> Result<(), ChunkError> {
-        self.write_fragment_tier(chunk_id, fragment_index, &bytes, None)
-    }
+    fn write_fragment(&self, index: u32, fragment: Envelope, pool: &str) -> Result<(), ChunkError> {
+        let chunk_id = fragment.chunk_id;
+        let data_bytes = fragment.ciphertext.len() as u64;
+        let extent = self.alloc(data_bytes, crate::store::tier_for_pool(pool))?;
+        if let Err(e) = self.device.write(&extent, &fragment.ciphertext) {
+            free_all(&*self.device, &[extent]);
+            return Err(ChunkError::Io(e.to_string()));
+        }
+        let record = FragmentRecord {
+            chunk_id: chunk_id.0,
+            fragment_index: index,
+            extent_offset: extent.offset,
+            extent_length: extent.length,
+            data_bytes,
+            nonce: fragment.nonce,
+            auth_tag: fragment.auth_tag,
+            system_epoch: fragment.system_epoch.0,
+            tenant_epoch: fragment.tenant_epoch.map(|e| e.0),
+            tenant_wrapped_material: fragment.tenant_wrapped_material,
+        };
 
-    fn write_fragment_in_pool(
-        &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: Vec<u8>,
-        pool: &str,
-    ) -> Result<(), ChunkError> {
-        let tier = crate::store::tier_for_pool(pool);
-        self.write_fragment_tier(chunk_id, fragment_index, &bytes, tier)
+        let set = record.auth_tag;
+        let _changing = self.one_at_a_time(&chunk_id);
+        self.meta.put_fragment(&record)?;
+        let old = {
+            let mut fragments = self
+                .fragments
+                .lock()
+                .lock_or_die("persistent_store.fragments");
+            let sets = fragments.entry((chunk_id, index)).or_default();
+            let old = sets.iter().position(|f| f.auth_tag == set);
+            let old = old.map(|at| sets.swap_remove(at));
+            sets.push(record);
+            old
+        };
+        // Space is given back once the new record is stored.
+        if let Some(old) = old {
+            self.release(&[extent_of(&old)]);
+        }
+        self.forget_away(&chunk_id, &[(index, set)]);
+        Ok(())
     }
 
     fn read_fragment(
         &self,
         chunk_id: &ChunkId,
-        fragment_index: u32,
-    ) -> Result<Vec<u8>, ChunkError> {
-        let key = (*chunk_id, fragment_index);
-        let (extent, data_bytes) = {
-            let fragments = self
-                .fragments
-                .lock()
-                .lock_or_die("persistent_store.fragments");
-            fragments
-                .get(&key)
-                .map(|e| (e.extent, e.data_bytes))
-                .ok_or(ChunkError::NotFound(*chunk_id))?
-        };
-        let bytes = self.device.read(&extent);
-        let bytes = bytes.map_err(|e| ChunkError::Io(e.to_string()))?;
-        as_long_as_recorded(&bytes, data_bytes)?;
-        Ok(bytes)
+        index: u32,
+        set: Option<FragmentSet>,
+    ) -> Result<Envelope, ChunkError> {
+        let sets = self.fragments_of(chunk_id, index).into_iter();
+        let fragment = sets
+            .filter(|f| set.is_none_or(|set| f.auth_tag == set))
+            .max_by_key(|f| (f.system_epoch, f.auth_tag))
+            .ok_or(ChunkError::NotFound(*chunk_id))?;
+        let ciphertext = self.device.read(&extent_of(&fragment));
+        let ciphertext = ciphertext.map_err(|e| ChunkError::Io(e.to_string()))?;
+        as_long_as_recorded(&ciphertext, fragment.data_bytes)?;
+        Ok(Envelope {
+            ciphertext,
+            auth_tag: fragment.auth_tag,
+            nonce: fragment.nonce,
+            system_epoch: kiseki_common::tenancy::KeyEpoch(fragment.system_epoch),
+            tenant_epoch: fragment.tenant_epoch.map(kiseki_common::tenancy::KeyEpoch),
+            tenant_wrapped_material: fragment.tenant_wrapped_material,
+            chunk_id: *chunk_id,
+        })
+    }
+
+    fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<FragmentSet> {
+        if index == WHOLE_COPY {
+            let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+            // An empty file is a whole copy of nothing.
+            let copy = chunks.get(chunk_id);
+            let copy = copy.filter(|e| e.record.refcount > 0 && !e.is_without_bytes());
+            return copy.map(|e| e.record.auth_tag).into_iter().collect();
+        }
+        let fragments = self
+            .fragments
+            .lock()
+            .lock_or_die("persistent_store.fragments");
+        let sets = fragments.get(&(*chunk_id, index)).into_iter().flatten();
+        sets.map(|f| f.auth_tag).collect()
     }
 
     fn delete_fragment(
@@ -1259,32 +1259,32 @@ impl ChunkOps for PersistentChunkStore {
         chunk_id: &ChunkId,
         fragment_index: u32,
     ) -> Result<bool, ChunkError> {
-        let key = (*chunk_id, fragment_index);
-        let away = self.has_away_fragment(chunk_id, fragment_index, false);
-        if !away && !self.holds_fragment(chunk_id, fragment_index) {
+        let mut gone = self.away_sets(chunk_id, fragment_index);
+        let here = self.fragments_of(chunk_id, fragment_index);
+        gone.extend(here.iter().map(|f| (fragment_index, f.auth_tag)));
+        if gone.is_empty() {
             return Ok(false);
         }
-        self.meta.remove_fragment(chunk_id, fragment_index)?;
-        self.has_away_fragment(chunk_id, fragment_index, true);
-        let removed = {
-            let mut fragments = self
-                .fragments
-                .lock()
-                .lock_or_die("persistent_store.fragments");
-            fragments.remove(&key)
-        };
-        if let Some(entry) = removed {
-            self.release(&[entry.extent]);
-        }
+        self.meta.remove_fragments(chunk_id, &gone)?;
+        self.forget_away(chunk_id, &gone);
+        let mut fragments = self
+            .fragments
+            .lock()
+            .lock_or_die("persistent_store.fragments");
+        fragments.remove(&(*chunk_id, fragment_index));
+        drop(fragments);
+        self.release(&here.iter().map(extent_of).collect::<Vec<_>>());
         Ok(true)
     }
 
     fn delete_chunk_force(&mut self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
         // Looked up one by one: a walk over all fragments of the node
         // would hold the lock too long for each chunk freed.
-        let mut indices: Vec<u32> = (0..=MAX_FRAGMENT_INDEX)
-            .filter(|i| self.holds_fragment(chunk_id, *i))
+        let here: Vec<FragmentRecord> = (0..=MAX_FRAGMENT_INDEX)
+            .flat_map(|i| self.fragments_of(chunk_id, i))
             .collect();
+        let set = |f: &FragmentRecord| (f.fragment_index, f.auth_tag);
+        let mut records: Vec<(u32, FragmentSet)> = here.iter().map(set).collect();
         // Also what is recorded on a device that is gone: it must not come
         // back with the device, and what is left of it here is in use.
         let away = {
@@ -1293,13 +1293,13 @@ impl ChunkOps for PersistentChunkStore {
             let of_chunk = of_chunk.filter(|a| a.chunk.is_some() || !a.fragments.is_empty());
             of_chunk.map(|a| a.fragments.clone())
         };
-        if indices.is_empty() && away.is_none() && self.refcount(chunk_id).is_err() {
+        if records.is_empty() && away.is_none() && self.refcount(chunk_id).is_err() {
             return Ok(false);
         }
-        indices.extend(away.into_iter().flatten());
+        records.extend(away.into_iter().flatten());
         // The records first, all in one batch: as long as one is there, nobody
         // else may write where it points.
-        self.meta.remove_chunk_and_fragments(chunk_id, &indices)?;
+        self.meta.remove_chunk_and_fragments(chunk_id, &records)?;
         self.replaced_away_chunk(chunk_id);
         let mut away = self.away.lock().lock_or_die("persistent_store.away");
         away.remove(chunk_id);
@@ -1320,12 +1320,11 @@ impl ChunkOps for PersistentChunkStore {
             .fragments
             .lock()
             .lock_or_die("persistent_store.fragments");
-        let gone = indices
-            .iter()
-            .filter_map(|i| fragments.remove(&(*chunk_id, *i)));
-        let gone: Vec<Extent> = gone.map(|f| f.extent).collect();
+        for f in &here {
+            fragments.remove(&(*chunk_id, f.fragment_index));
+        }
         drop(fragments);
-        self.release(&gone);
+        self.release(&here.iter().map(extent_of).collect::<Vec<_>>());
         Ok(true)
     }
 
@@ -1341,16 +1340,6 @@ impl ChunkOps for PersistentChunkStore {
         self.delete_chunk_force(chunk_id)
     }
 
-    /// A live record with extents, or a genuinely empty chunk (an empty
-    /// file: `data_bytes == 0`). An EC writer's dedup record has
-    /// `data_bytes > 0` and no extents: it holds no bytes.
-    fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
-        let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        chunks
-            .get(chunk_id)
-            .is_some_and(|e| e.record.refcount > 0 && !e.is_without_bytes())
-    }
-
     fn list_fragments(&self, chunk_id: &ChunkId) -> Vec<u32> {
         let target = *chunk_id;
         let fragments = self
@@ -1362,13 +1351,6 @@ impl ChunkOps for PersistentChunkStore {
             .filter(|(cid, _)| *cid == target)
             .map(|(_, idx)| *idx)
             .collect()
-    }
-
-    fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
-        self.fragments
-            .lock()
-            .lock_or_die("persistent_store.fragments")
-            .contains_key(&(*chunk_id, fragment_index))
     }
 
     fn snapshot_pools(&self) -> Vec<crate::pool::AffinityPool> {
@@ -1478,6 +1460,15 @@ mod tests {
             tenant_epoch: None,
             tenant_wrapped_material: None,
             chunk_id: ChunkId([key; 32]),
+        }
+    }
+
+    /// A fragment with these bytes, of a chunk sealed as `test_envelope`.
+    fn part(id: ChunkId, bytes: Vec<u8>) -> Envelope {
+        Envelope {
+            ciphertext: bytes,
+            chunk_id: id,
+            ..test_envelope(0)
         }
     }
 
@@ -1665,7 +1656,9 @@ mod tests {
         let (chunk, fragment) = (test_envelope(0x11), ChunkId([0x22; 32]));
         let store = as_the_server_runs_it(dir.path());
         store.write_chunk(chunk.clone(), "p").unwrap();
-        store.write_fragment(&fragment, 1, vec![0x22; 256]).unwrap();
+        store
+            .write_fragment(1, part(fragment, vec![0x22; 256]), "p")
+            .unwrap();
 
         let opened: [fn(&Path, &Path) -> PersistentChunkStore; 2] = [
             |dev, meta| PersistentChunkStore::open(dev, meta).unwrap(),
@@ -1684,7 +1677,7 @@ mod tests {
                 let read = store.read_chunk(&there.chunk_id).unwrap();
                 assert!(read.ciphertext == there.ciphertext, "another chunk's bytes");
             }
-            let read = store.read_fragment(&fragment, 1).unwrap();
+            let read = store.read_fragment(&fragment, 1, None).unwrap().ciphertext;
             assert!(read == [0x22; 256], "another chunk's bytes");
         }
     }
@@ -1698,12 +1691,16 @@ mod tests {
         let ids = [0x41, 0x42, 0x43].map(|b| ChunkId([b; 32]));
         store.write_chunk(test_envelope(0x44), "p").unwrap();
         for id in &ids {
-            store.write_fragment(id, 1, vec![1; 256]).unwrap();
+            store
+                .write_fragment(1, part(*id, vec![1; 256]), "p")
+                .unwrap();
         }
         store.flush().unwrap();
         let (used, _) = store.device.capacity();
 
-        store.write_fragment(&ids[0], 1, vec![2; 256]).unwrap();
+        store
+            .write_fragment(1, part(ids[0], vec![2; 256]), "p")
+            .unwrap();
         assert!(store.delete_fragment(&ids[1], 1).unwrap());
         assert!(store.delete_chunk_force(&ids[2]).unwrap());
         assert!(store.delete_chunk_force(&ChunkId([0x44; 32])).unwrap());
@@ -1711,7 +1708,10 @@ mod tests {
         assert_eq!(store.device.capacity().0, used + block, "given out again");
         store.flusher().flush().unwrap();
         assert_eq!(store.device.capacity().0, used - 3 * block);
-        assert_eq!(store.read_fragment(&ids[0], 1).unwrap(), [2; 256]);
+        assert_eq!(
+            store.read_fragment(&ids[0], 1, None).unwrap().ciphertext,
+            [2; 256]
+        );
     }
 
     /// I-C2. Two changes of a count are stored in the order in which they are
@@ -1752,17 +1752,17 @@ mod tests {
         };
         std::thread::scope(|s| {
             let memory = store.fragments.lock().unwrap();
-            s.spawn(|| store.write_fragment(&id, 1, vec![1; 64]).unwrap());
+            s.spawn(|| store.write_fragment(1, part(id, vec![1; 64]), "p").unwrap());
             while stored().is_none() {
                 std::thread::yield_now();
             }
             let first = stored();
-            s.spawn(|| store.write_fragment(&id, 1, vec![2; 64]).unwrap());
+            s.spawn(|| store.write_fragment(1, part(id, vec![2; 64]), "p").unwrap());
             std::thread::sleep(std::time::Duration::from_millis(200));
             assert_eq!(stored(), first);
             drop(memory);
         });
-        let there = store.fragments.lock().unwrap()[&(id, 1)].extent;
+        let there = extent_of(&store.fragments.lock().unwrap()[&(id, 1)][0]);
         assert_eq!(stored(), Some(there.offset));
     }
 
@@ -1832,7 +1832,7 @@ mod tests {
             }
             for (n, chunk) in (1u32..).zip(&chunks[1..]) {
                 store
-                    .write_fragment(&chunk.chunk_id, n, vec![9; 64])
+                    .write_fragment(n, part(chunk.chunk_id, vec![9; 64]), "p")
                     .unwrap();
             }
             store.flush().unwrap();
@@ -1868,7 +1868,13 @@ mod tests {
         assert_eq!(there(&store, &chunks), [1, 2, 3, 4, 5]);
         assert_eq!(there(&store, &new).len(), new.len());
         for (n, chunk) in (1u32..).zip(&chunks[1..]) {
-            assert_eq!(store.read_fragment(&chunk.chunk_id, n).unwrap(), [9; 64]);
+            assert_eq!(
+                store
+                    .read_fragment(&chunk.chunk_id, n, None)
+                    .unwrap()
+                    .ciphertext,
+                [9; 64]
+            );
         }
         // The repaired one's old place is free, and nothing else.
         for chunk in &new {
@@ -1952,7 +1958,9 @@ mod tests {
         let ids: Vec<ChunkId> = (0x90..0x94).map(|b| ChunkId([b; 32])).collect();
         let store = open_devices(dir.path(), &["a", "b"]);
         for id in &ids {
-            store.write_fragment(id, 1, vec![9; 1 << 20]).unwrap();
+            store
+                .write_fragment(1, part(*id, vec![9; 1 << 20]), "p")
+                .unwrap();
         }
         store.flush().unwrap();
         drop(store);
@@ -2018,6 +2026,56 @@ mod tests {
         store.register_ec_chunk(&bare, "p").unwrap();
         store.decrement_refcount(&bare.chunk_id).unwrap();
         assert_eq!((store.gc(), used(&store)), (1, len));
+    }
+
+    /// I-L5. Content that is stored again after a key rotation has other bytes
+    /// under the same id. A node keeps what it had of the chunk, also after a
+    /// restart, and all of it goes with the chunk.
+    #[test]
+    fn a_fragment_takes_no_other_sets_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_devices(dir.path(), &["a"]);
+        let id = ChunkId([0x95; 32]);
+        let sealed = |key: u8, bytes: u8| Envelope {
+            ciphertext: vec![bytes; 1 << 20],
+            auth_tag: [key; 16],
+            nonce: [key; 12],
+            system_epoch: KeyEpoch(u64::from(key)),
+            tenant_epoch: Some(KeyEpoch(9)),
+            tenant_wrapped_material: Some(vec![key; 8]),
+            chunk_id: id,
+        };
+        let (before, after) = (sealed(1, 0x11), sealed(2, 0x22));
+        for f in [&after, &before, &after] {
+            store.write_fragment(3, f.clone(), "p").unwrap();
+        }
+        store.flush().unwrap();
+        let two = store.device.capacity().0;
+        assert!(two < 3 << 20, "the second of a set takes the first's place");
+        for opened in 0..2 {
+            let read = |set| store.read_fragment(&id, 3, set).unwrap();
+            assert_eq!(read(Some([1; 16])), before);
+            assert_eq!(read(Some([2; 16])), after);
+            assert_eq!(read(None), after, "the newest key");
+            assert!(store.read_fragment(&id, 3, Some([3; 16])).is_err());
+            let mut sets = store.fragment_sets(&id, 3);
+            sets.sort_unstable();
+            assert_eq!(sets, [[1; 16], [2; 16]], "{opened}");
+            assert_eq!(store.list_fragments(&id), [3]);
+            drop(store);
+            store = open_devices(dir.path(), &["a"]);
+        }
+        assert!(store.delete_fragment(&id, 3).unwrap());
+        assert!(!store.holds_fragment(&id, 3));
+        for f in [before, after] {
+            store.write_fragment(3, f, "p").unwrap();
+        }
+        assert!(store.delete_chunk_force(&id).unwrap());
+        store.flush().unwrap();
+        assert_eq!(store.device.capacity().0, 0);
+        drop(store);
+        let store = open_devices(dir.path(), &["a"]);
+        assert!(!store.holds_fragment(&id, 3));
     }
 
     /// Space that nothing names is free after the next start.
@@ -2154,16 +2212,16 @@ mod tests {
         let chunk = test_envelope(0x61);
         store.write_chunk(chunk.clone(), "p").unwrap();
         store
-            .write_fragment(&chunk.chunk_id, 1, vec![1; 64])
+            .write_fragment(1, part(chunk.chunk_id, vec![1; 64]), "p")
             .unwrap();
         let at = store.chunks.lock().unwrap()[&chunk.chunk_id].extents[0];
-        let fragment = store.fragments.lock().unwrap()[&(chunk.chunk_id, 1)].extent;
+        let fragment = extent_of(&store.fragments.lock().unwrap()[&(chunk.chunk_id, 1)][0]);
         for at in [at, fragment] {
             store.device.write(&at, &[0x62; 100]).unwrap();
         }
         let read = store.read_chunk(&chunk.chunk_id);
         assert!(matches!(read, Err(ChunkError::Io(_))), "{read:?}");
-        let read = store.read_fragment(&chunk.chunk_id, 1);
+        let read = store.read_fragment(&chunk.chunk_id, 1, None);
         assert!(matches!(read, Err(ChunkError::Io(_))), "{read:?}");
     }
 
@@ -2449,12 +2507,13 @@ mod tests {
         let chunk_id = ChunkId([0xEC; 32]);
 
         store
-            .write_fragment(&chunk_id, 1, frag_bytes.clone())
+            .write_fragment(1, part(chunk_id, frag_bytes.clone()), "p")
             .expect("16 MiB EC fragment must fit in a single allocator call");
 
         let read_back = store
-            .read_fragment(&chunk_id, 1)
-            .expect("read_fragment after write_fragment must succeed");
+            .read_fragment(&chunk_id, 1, None)
+            .expect("read_fragment after write_fragment must succeed")
+            .ciphertext;
         assert_eq!(
             read_back.len(),
             frag_bytes.len(),

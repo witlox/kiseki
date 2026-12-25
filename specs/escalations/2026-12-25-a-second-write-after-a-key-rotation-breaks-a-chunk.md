@@ -1,6 +1,7 @@
 # A second write after a key rotation breaks an EC chunk
 
-**Status:** open. Raised 2026-12-25, adversary review of the grown-cluster change.
+**Status:** fixed on branch `parity/i-l5-key-epoch`, option B, 2026-12-25; not
+merged yet. Raised 2026-12-25, adversary review of the grown-cluster change.
 **To:** architect, implementer.
 **Severity:** high. Acknowledged data cannot be read (clause (D)). It blocks
 I-L5 from ENFORCED.
@@ -27,8 +28,9 @@ A chunk's id comes from its content and does not depend on the system key's
 epoch. Its ciphertext does. So after `rotate_system` the same content gives other
 bytes under the same id.
 
-A second write of content that is held everywhere stores nothing. If it is *not*
-held everywhere, because one node is away or one fragment is lost, the writer
+A second write of content that is held everywhere stores nothing, if it goes
+through the node that wrote it first: only that one has a record of the chunk. If
+it goes through another, or the content is *not* held everywhere, because one node is away or one fragment is lost, the writer
 seals the content under today's epoch and sends six fragments
 (`ClusteredChunkStore::write_chunk_ec`). A node that has a fragment replaces it
 (`write_fragment_in_pool`). A node that is away keeps the old one.
@@ -62,8 +64,44 @@ the epoch alone tells the sets apart.
 - **B.** A node keeps both sets, each fragment with its epoch, and the reader
   takes four of one set. It costs the space twice, and both must be freed.
 
-Default (architect, the owner may reverse): A, and in the reader also the rule
-that it takes fragments of one epoch only. For 3, the crypto fields go into the
-fragment's own record, and the side table goes away. That also closes two older
-points about it: it is never synced, and an answer without crypto fields (zeros)
-is taken for the chunk's.
+## Decision (architect, 2026-12-25, the owner may reverse): B
+
+The first default was A. It does not hold when two nodes write the same content
+at the same time. Each asks the holders for their key epoch, finds none or
+different answers, and seals under its own. Their fragments then replace each
+other's, and a write that was acknowledged can end with too few of its own. To
+prevent that, all nodes of a chunk would have to agree on the epoch before a
+fragment is stored. B needs no agreement: a write only adds.
+
+What B is:
+
+- A *set* is the fragments of one ciphertext of a chunk. Its name is the
+  ciphertext's authentication tag, not the epoch.
+- A fragment's record has the nonce, the tag, the epochs and the wrapped key
+  material. They are stored and freed with the fragment. The side table is gone.
+- A node keeps a fragment of each set it was sent. A write replaces a fragment
+  of its own set only. When the chunk is freed, all of them are.
+- A reader takes fragments of one set. If the newest ones are not enough, it asks
+  each node which sets it has, and takes the one with the most fragments. If too
+  many of those cannot be read, it takes the next one.
+- The question whether a chunk is held counts each set for itself. The scrub and
+  the drain repair the set with the most fragments.
+
+Cost: content that is written again after a rotation, through another node or
+while it is not held everywhere, takes its space once more, until it is freed.
+That is once per rotation. Owed, two things:
+
+- a node that has no record of a chunk, but finds that it is held, takes that as
+  "stored already" (default). It then need not write it. What a record on that
+  node is needed for has to be looked at first;
+- the scrub frees sets that are not needed.
+
+## Review (adversary, 2026-12-25)
+
+No critical or high finding. 1500 random steps with three epochs, up to four nodes
+away, scrubs and lost disks broke nothing. Found and fixed: the reader did not
+look for an older set if the first round brought fewer than four fragments, and
+tried one set only, so that broken fragments of a set nobody needs could hide a
+good one; no test had a set cross the wire; `bridge_I_L5` had one minimum per chunk for all
+time. Left as it is: the repairer asks anew which set to take. Refusing when a
+source is silent stopped every drain while a node of the row was gone.

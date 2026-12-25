@@ -1,11 +1,11 @@
 --- a/crates/kiseki-chunk/src/persistent_store.rs
 +++ b/crates/kiseki-chunk/src/persistent_store.rs
-@@ -1263,7 +1263,7 @@
+@@ -1293,7 +1293,7 @@
              let of_chunk = of_chunk.filter(|a| a.chunk.is_some() || !a.fragments.is_empty());
              of_chunk.map(|a| a.fragments.clone())
          };
--        if indices.is_empty() && away.is_none() && self.refcount(chunk_id).is_err() {
-+        if indices.is_empty() && self.refcount(chunk_id).is_err() {
+-        if records.is_empty() && away.is_none() && self.refcount(chunk_id).is_err() {
++        if records.is_empty() && self.refcount(chunk_id).is_err() {
              return Ok(false);
          }
-         indices.extend(away.into_iter().flatten());
+         records.extend(away.into_iter().flatten());

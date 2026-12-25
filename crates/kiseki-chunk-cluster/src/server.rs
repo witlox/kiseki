@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use kiseki_chunk::{AsyncChunkOps, ChunkError, WHOLE_COPY};
+use kiseki_chunk::{AsyncChunkOps, ChunkError, FragmentSet, WHOLE_COPY};
 use kiseki_common::ids::{ChunkId as RustChunkId, OrgId as RustOrgId};
 use kiseki_crypto::envelope::Envelope as RustEnvelope;
 use kiseki_proto::v1 as pb;
@@ -26,7 +26,6 @@ use kiseki_proto::v1::cluster_chunk_service_server::{
 use tonic::{Request, Response, Status};
 
 use crate::auth::{verify_fabric_san, FabricAuthError};
-use kiseki_common::locks::LockOrDie;
 
 /// Test-only knobs surfaced via admin endpoints (see
 /// `kiseki-server::admin`). Process-global because the chunk-cluster
@@ -67,23 +66,6 @@ pub struct ClusterChunkServer {
         Arc<crate::maintenance::MaintenanceMode>,
         kiseki_common::ids::ShardId,
     )>,
-    /// Per-chunk envelope crypto fields (`auth_tag`, `nonce`, epochs,
-    /// optional tenant-wrapped material). EC fragments persist only
-    /// the ciphertext slice — the chunk-level crypto fields would
-    /// otherwise be lost across the fabric, and the read path
-    /// reconstructs ciphertext from EC shards but can't validate AEAD
-    /// without the original tag/nonce. Every `PutFragment` for the
-    /// same chunk carries identical crypto fields so writing them N
-    /// times is idempotent. Discovered 2026-05-02 — without this, a
-    /// 6-node EC 4+2 read returns "AEAD authentication failed" even
-    /// though every fragment fetch succeeds.
-    ///
-    /// The map is wrapped in an `Arc` so the leader's client-side
-    /// (`ClusteredChunkStore`) can deposit crypto for chunks it
-    /// wrote locally without going through the `PutFragment` RPC.
-    /// See `record_local_envelope_crypto` and the GCP 2026-05-02
-    /// "1 of 6 readers fails AEAD" finding.
-    chunk_envelope_meta: ChunkEnvelopeRegistry,
     /// Optional fabric metrics — when wired, every `PutFragment`
     /// observes its `decode` and `write_chunk` phase durations on
     /// the server side. The 2026-05-04 GCP perf cluster left fabric
@@ -93,271 +75,13 @@ pub struct ClusterChunkServer {
     metrics: Option<Arc<crate::FabricMetrics>>,
 }
 
-/// Shared handle to the per-chunk envelope crypto side table. Cloning
-/// this is cheap (single `Arc` bump). Hand the same registry to the
-/// `ClusterChunkServer` (server side, populated by `PutFragment`) and
-/// to the `ClusteredChunkStore` (client side, populated by the leader's
-/// own local-write path) so reads always see consistent crypto fields
-/// regardless of which node wrote the fragment.
-///
-/// Issue #92 (deeper fix, 2026-05-19) — when constructed via
-/// [`ChunkEnvelopeRegistry::with_data_dir`] the registry persists every
-/// `record` to a fjall keyspace and falls back to disk on memory miss.
-/// Without persistence the in-memory map is lost on restart, and any
-/// EC chunk written before restart has no metadata available on read,
-/// surfacing as `ChunkError::NotFound` from `read_chunk_ec` (after the
-/// PR-1 fix; pre-fix it was a misleading "AEAD verify failed").
-///
-/// `ChunkEnvelopeRegistry::default()` keeps the in-memory-only behavior
-/// for tests and dev compose.
-#[derive(Clone, Default)]
-pub struct ChunkEnvelopeRegistry {
-    inner: Arc<std::sync::Mutex<std::collections::HashMap<RustChunkId, EnvelopeMeta>>>,
-    disk: Option<Arc<PersistentEnvelopeStore>>,
-}
-
-impl ChunkEnvelopeRegistry {
-    /// Build a registry backed by both an in-memory cache and a fjall
-    /// keyspace at `data_dir.join("envelope_meta")`. The keyspace is
-    /// opened (or created) immediately so a failure surfaces during
-    /// runtime bootstrap rather than on first write.
-    ///
-    /// Existing entries on disk are NOT eager-loaded into memory; the
-    /// in-memory map starts empty and warms up on lookup. For a
-    /// freshly-started node servicing a steady-state read workload,
-    /// every chunk's metadata fetched once gets cached for subsequent
-    /// reads.
-    pub fn with_data_dir(data_dir: &std::path::Path) -> Result<Self, PersistentEnvelopeError> {
-        let store = PersistentEnvelopeStore::open(data_dir)?;
-        Ok(Self {
-            inner: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            disk: Some(Arc::new(store)),
-        })
-    }
-
-    /// Insert envelope crypto for `chunk_id` if not already present.
-    /// First write wins — every fragment of the same chunk carries
-    /// identical crypto, so re-recording is a no-op. When persistence
-    /// is enabled, also writes to disk; a disk-write failure is logged
-    /// but does NOT propagate (the in-memory cache always wins for the
-    /// current process; persistence is for restart recovery only).
-    pub fn record(
-        &self,
-        chunk_id: RustChunkId,
-        auth_tag: [u8; 16],
-        nonce: [u8; 12],
-        system_epoch: kiseki_common::tenancy::KeyEpoch,
-        tenant_epoch: Option<kiseki_common::tenancy::KeyEpoch>,
-        tenant_wrapped_material: Option<Vec<u8>>,
-    ) {
-        let meta = EnvelopeMeta {
-            auth_tag,
-            nonce,
-            system_epoch,
-            tenant_epoch,
-            tenant_wrapped_material,
-        };
-        let inserted = {
-            let mut map = self.inner.lock().lock_or_die("server.inner");
-            match map.entry(chunk_id) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(meta.clone());
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            }
-        };
-        if inserted {
-            if let Some(disk) = &self.disk {
-                if let Err(e) = disk.put(&chunk_id, &meta) {
-                    tracing::warn!(
-                        ?chunk_id,
-                        error = %e,
-                        "envelope registry: disk write failed — entry cached in memory only",
-                    );
-                }
-            }
-        }
-    }
-
-    pub(crate) fn lookup(&self, chunk_id: &RustChunkId) -> Option<EnvelopeMeta> {
-        // Memory fast path.
-        if let Some(meta) = self
-            .inner
-            .lock()
-            .lock_or_die("server.inner")
-            .get(chunk_id)
-            .cloned()
-        {
-            return Some(meta);
-        }
-        // Disk fallback — populates the memory cache on hit so
-        // subsequent lookups don't repeat the disk read.
-        let disk = self.disk.as_ref()?;
-        match disk.get(chunk_id) {
-            Ok(Some(meta)) => {
-                self.inner
-                    .lock()
-                    .lock_or_die("server.inner")
-                    .insert(*chunk_id, meta.clone());
-                Some(meta)
-            }
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    ?chunk_id,
-                    error = %e,
-                    "envelope registry: disk read failed — treating as cache miss",
-                );
-                None
-            }
-        }
-    }
-}
-
-impl EnvelopeMeta {
-    pub(crate) fn auth_tag(&self) -> [u8; 16] {
-        self.auth_tag
-    }
-    pub(crate) fn nonce(&self) -> [u8; 12] {
-        self.nonce
-    }
-    pub(crate) fn system_epoch(&self) -> kiseki_common::tenancy::KeyEpoch {
-        self.system_epoch
-    }
-    pub(crate) fn tenant_epoch(&self) -> Option<kiseki_common::tenancy::KeyEpoch> {
-        self.tenant_epoch
-    }
-    pub(crate) fn tenant_wrapped_material(&self) -> Option<Vec<u8>> {
-        self.tenant_wrapped_material.clone()
-    }
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct EnvelopeMeta {
-    auth_tag: [u8; 16],
-    nonce: [u8; 12],
-    system_epoch: kiseki_common::tenancy::KeyEpoch,
-    tenant_epoch: Option<kiseki_common::tenancy::KeyEpoch>,
-    tenant_wrapped_material: Option<Vec<u8>>,
-}
-
-/// Persistent backing store for [`ChunkEnvelopeRegistry`] (issue #92,
-/// 2026-05-19 deeper fix). One fjall database per node, opened at
-/// `<data_dir>/envelope_meta`. Entries are tiny (~60 B fixed +
-/// optional tenant-wrapped material); even at 1 B chunks per node
-/// (cluster-wide ~67 PB at the 64 MiB chunk cap) the metadata
-/// footprint is ~60 GB — fine on the per-node SSD.
-///
-/// Keys: 32-byte chunk ID raw bytes. Values: postcard-serialized
-/// `EnvelopeMeta`.
-pub struct PersistentEnvelopeStore {
-    // `_db` is kept alive (drops would tear down the keyspace).
-    _db: fjall::Database,
-    keyspace: fjall::Keyspace,
-}
-
-/// Errors from the persistent envelope store.
-#[derive(Debug, thiserror::Error)]
-pub enum PersistentEnvelopeError {
-    /// Opening / creating the underlying fjall database or keyspace
-    /// failed. Surfaces when the data-dir is not writable, the
-    /// database is locked by another process, or the on-disk format
-    /// is incompatible.
-    #[error("envelope store: open failed: {0}")]
-    Open(#[source] fjall::Error),
-    /// `postcard` failed to serialize an `EnvelopeMeta`. Indicates a
-    /// programmer bug — the struct's wire format is fixed-shape so
-    /// encoding should never fail at runtime.
-    #[error("envelope store: encode failed: {0}")]
-    Encode(#[source] postcard::Error),
-    /// `postcard` failed to deserialize an on-disk `EnvelopeMeta`.
-    /// Surfaces on cross-version schema mismatch or on-disk corruption.
-    #[error("envelope store: decode failed: {0}")]
-    Decode(#[source] postcard::Error),
-    /// fjall read/write returned an I/O error.
-    #[error("envelope store: io failed: {0}")]
-    Io(#[source] fjall::Error),
-}
-
-impl PersistentEnvelopeStore {
-    /// Open or create the persistent envelope store at
-    /// `data_dir.join("envelope_meta")`. Idempotent across server
-    /// restarts; the first open creates the database, subsequent
-    /// opens reuse it.
-    pub fn open(data_dir: &std::path::Path) -> Result<Self, PersistentEnvelopeError> {
-        let path = data_dir.join("envelope_meta");
-        std::fs::create_dir_all(&path)
-            .map_err(|e| PersistentEnvelopeError::Open(fjall::Error::from(e)))?;
-        let db = fjall::Database::builder(path)
-            .open()
-            .map_err(PersistentEnvelopeError::Open)?;
-        let keyspace = db
-            .keyspace("envelopes", fjall::KeyspaceCreateOptions::default)
-            .map_err(PersistentEnvelopeError::Open)?;
-        Ok(Self { _db: db, keyspace })
-    }
-
-    fn put(
-        &self,
-        chunk_id: &RustChunkId,
-        meta: &EnvelopeMeta,
-    ) -> Result<(), PersistentEnvelopeError> {
-        let bytes = postcard::to_allocvec(meta).map_err(PersistentEnvelopeError::Encode)?;
-        self.keyspace
-            .insert(chunk_id.0.as_slice(), bytes.as_slice())
-            .map_err(PersistentEnvelopeError::Io)?;
-        // Best-effort durability — fjall buffers writes; the WAL
-        // flushes asynchronously. A hard sync on every record would
-        // crater fragment-write throughput. Restart loses at most
-        // the in-flight WAL window's worth of metadata; fragments
-        // written within that window will surface as ChunkNotFound
-        // post-restart (operator can re-write or trigger a scrub).
-        Ok(())
-    }
-
-    fn get(&self, chunk_id: &RustChunkId) -> Result<Option<EnvelopeMeta>, PersistentEnvelopeError> {
-        match self
-            .keyspace
-            .get(chunk_id.0.as_slice())
-            .map_err(PersistentEnvelopeError::Io)?
-        {
-            None => Ok(None),
-            Some(bytes) => {
-                let meta: EnvelopeMeta = postcard::from_bytes(bytes.as_ref())
-                    .map_err(PersistentEnvelopeError::Decode)?;
-                Ok(Some(meta))
-            }
-        }
-    }
-}
-
 impl ClusterChunkServer {
-    /// Build a server delegating to `local`. Allocates a private
-    /// envelope registry; for the production wiring where the leader's
-    /// client-side needs to deposit crypto for its own local writes,
-    /// use `with_envelope_registry` and pass the same handle to
-    /// `ClusteredChunkStore::with_envelope_registry`.
+    /// Build a server delegating to `local`.
     #[must_use]
     pub fn new(local: Arc<dyn AsyncChunkOps>, default_pool: impl Into<String>) -> Self {
-        Self::with_envelope_registry(local, default_pool, ChunkEnvelopeRegistry::default())
-    }
-
-    /// Build a server with an externally-supplied envelope registry.
-    /// Cloning the same `ChunkEnvelopeRegistry` and handing it to the
-    /// leader's `ClusteredChunkStore` is what makes the leader's
-    /// own local-fragment writes visible to peers fetching via this
-    /// server (closing the GCP 2026-05-02 zero-crypto gap).
-    #[must_use]
-    pub fn with_envelope_registry(
-        local: Arc<dyn AsyncChunkOps>,
-        default_pool: impl Into<String>,
-        registry: ChunkEnvelopeRegistry,
-    ) -> Self {
         Self {
             local,
             default_pool: default_pool.into(),
-            chunk_envelope_meta: registry,
             maintenance: None,
             metrics: None,
         }
@@ -391,14 +115,6 @@ impl ClusterChunkServer {
         self
     }
 
-    /// Borrow the envelope registry — typically to clone it and hand
-    /// the clone to a `ClusteredChunkStore` so the leader records
-    /// crypto for its own local fragment writes here.
-    #[must_use]
-    pub fn envelope_registry(&self) -> ChunkEnvelopeRegistry {
-        self.chunk_envelope_meta.clone()
-    }
-
     /// Wrap into a tonic server ready to be added to a `Router`.
     /// The returned server has **no** SAN-role interceptor — useful
     /// for plaintext / single-node test setups.
@@ -411,8 +127,7 @@ impl ClusterChunkServer {
     /// Produce a handle suitable for the TCP-framed fabric listener
     /// to share with the gRPC adapter. All internal references are
     /// already `Arc<>` / `Clone` types, so this is a cheap clone of
-    /// handles — the same `local` ops, the same envelope registry,
-    /// the same metrics. A fragment arriving on either transport
+    /// handles — the same `local` ops and the same metrics. A fragment arriving on either transport
     /// hits the same backend state.
     ///
     /// Used at runtime startup to wire one handler into both the
@@ -424,18 +139,24 @@ impl ClusterChunkServer {
             local: Arc::clone(&self.local),
             default_pool: self.default_pool.clone(),
             maintenance: self.maintenance.clone(),
-            chunk_envelope_meta: self.chunk_envelope_meta.clone(),
             metrics: self.metrics.clone(),
         }
     }
 
     /// `default_pool` accessor — used by the TCP-framed adapter
     /// when the wire didn't carry a pool hint. The other shared
-    /// state (local ops, envelope registry, metrics) is reached
+    /// state (local ops, metrics) is reached
     /// through the `handle_*` methods below; this is the one piece
     /// the codec needs to see before calling the handler.
     pub(crate) fn default_pool_for_tcp_framed(&self) -> &str {
         &self.default_pool
+    }
+
+    /// A `PutFragment` request that began at `since` is an envelope now.
+    pub(crate) fn decoded(&self, since: std::time::Instant) {
+        if let Some(m) = self.metrics.as_ref() {
+            m.observe_put_recv("decode", since.elapsed());
+        }
     }
 
     // ---- shared handlers (used by both gRPC and TCP-framed adapters) ----
@@ -451,8 +172,7 @@ impl ClusterChunkServer {
     // before these handlers.
 
     /// Shared handler for `PutFragment`. Stores the fragment via the
-    /// local chunk store, recording crypto fields on the envelope
-    /// registry and observing the receiver-side phase histograms.
+    /// local chunk store and observes the receiver-side write histogram.
     ///
     /// Returns `Ok(true)` when a fresh copy was stored, `Ok(false)`
     /// on dedup. `Err(ChunkError)` on I/O or capacity failures.
@@ -466,26 +186,12 @@ impl ClusterChunkServer {
         pool: String,
         envelope: kiseki_crypto::envelope::Envelope,
     ) -> Result<bool, ChunkError> {
-        let decode_started = std::time::Instant::now();
-        let chunk_id = envelope.chunk_id;
-        self.chunk_envelope_meta.record(
-            chunk_id,
-            envelope.auth_tag,
-            envelope.nonce,
-            envelope.system_epoch,
-            envelope.tenant_epoch,
-            envelope.tenant_wrapped_material.clone(),
-        );
-        if let Some(m) = self.metrics.as_ref() {
-            m.observe_put_recv("decode", decode_started.elapsed());
-        }
-
         let write_started = std::time::Instant::now();
         let stored = if fragment_index == WHOLE_COPY {
             self.local.write_chunk(envelope, &pool).await?
         } else {
             self.local
-                .write_fragment_in_pool(&chunk_id, fragment_index, envelope.ciphertext, &pool)
+                .write_fragment(fragment_index, envelope, &pool)
                 .await?;
             // EC fragment writes don't carry refcount semantics; report
             // stored=true so callers can count this as a successful ack.
@@ -506,12 +212,14 @@ impl ClusterChunkServer {
         &self,
         chunk_id: RustChunkId,
         fragment_index: u32,
+        set: Option<FragmentSet>,
     ) -> Result<kiseki_crypto::envelope::Envelope, ChunkError> {
         if fragment_index == WHOLE_COPY {
             return self.local.read_chunk(&chunk_id, None).await;
         }
-        let bytes = self.local.read_fragment(&chunk_id, fragment_index).await?;
-        Ok(self.envelope_from_bytes(chunk_id, bytes))
+        self.local
+            .read_fragment(&chunk_id, fragment_index, set)
+            .await
     }
 
     /// Shared handler for `DeleteFragment`. Idempotent — deleting an
@@ -545,85 +253,14 @@ impl ClusterChunkServer {
         }
     }
 
-    /// Shared handler for `HasFragment`. Probes whether the peer
-    /// holds a fragment (for the repair scrub).
-    ///
-    /// # Errors
-    /// `ChunkError::Io` on backend failure (other than `NotFound`,
-    /// which is reported as `Ok(false)`).
-    pub(crate) async fn handle_has_fragment(
+    /// Shared handler for `HasFragment`: the sets of which this node has the
+    /// fragment.
+    pub(crate) async fn handle_fragment_sets(
         &self,
         chunk_id: RustChunkId,
         fragment_index: u32,
-    ) -> Result<bool, ChunkError> {
-        Ok(
-            crate::scrub_adapters::holds_fragment(self.local.as_ref(), &chunk_id, fragment_index)
-                .await,
-        )
-    }
-
-    /// Deposit chunk-level crypto fields for a chunk this node is
-    /// going to (or just did) write a local fragment for. The leader
-    /// of an EC write fans out `PutFragment` RPCs to peers — those
-    /// RPCs naturally populate the registry on each peer's server.
-    /// The leader's OWN fragment goes directly to the local store via
-    /// `local.write_fragment`, bypassing the RPC. Without this method,
-    /// the registry stays empty for chunks the leader wrote, and any
-    /// peer that later fetches the leader's fragment via `get_fragment`
-    /// receives an envelope with ZERO `auth_tag` / `nonce` / epochs.
-    /// Readers that capture crypto from that response then fail
-    /// AES-GCM verify with "AEAD authentication failed" — the GCP
-    /// 2026-05-02 finding.
-    pub fn record_local_envelope_crypto(
-        &self,
-        chunk_id: RustChunkId,
-        auth_tag: [u8; 16],
-        nonce: [u8; 12],
-        system_epoch: kiseki_common::tenancy::KeyEpoch,
-        tenant_epoch: Option<kiseki_common::tenancy::KeyEpoch>,
-        tenant_wrapped_material: Option<Vec<u8>>,
-    ) {
-        self.chunk_envelope_meta.record(
-            chunk_id,
-            auth_tag,
-            nonce,
-            system_epoch,
-            tenant_epoch,
-            tenant_wrapped_material,
-        );
-    }
-
-    /// Build an `Envelope` for a fragment-shard read by combining the
-    /// raw shard bytes with the chunk-level crypto fields the server
-    /// captured on the corresponding `PutFragment`. Falls back to a
-    /// zeroed envelope only when the chunk's metadata isn't in the
-    /// side table (older Replication-N writes that hit the legacy
-    /// path before the side-table existed) — in that case AEAD
-    /// validation on the caller will fail loudly, which is the right
-    /// signal.
-    fn envelope_from_bytes(&self, chunk_id: RustChunkId, bytes: Vec<u8>) -> RustEnvelope {
-        let meta = self.chunk_envelope_meta.lookup(&chunk_id);
-        if let Some(m) = meta {
-            RustEnvelope {
-                chunk_id,
-                ciphertext: bytes,
-                auth_tag: m.auth_tag,
-                nonce: m.nonce,
-                system_epoch: m.system_epoch,
-                tenant_epoch: m.tenant_epoch,
-                tenant_wrapped_material: m.tenant_wrapped_material,
-            }
-        } else {
-            RustEnvelope {
-                chunk_id,
-                ciphertext: bytes,
-                auth_tag: [0u8; 16],
-                nonce: [0u8; 12],
-                system_epoch: kiseki_common::tenancy::KeyEpoch(1),
-                tenant_epoch: None,
-                tenant_wrapped_material: None,
-            }
-        }
+    ) -> Vec<FragmentSet> {
+        self.local.fragment_sets(&chunk_id, fragment_index).await
     }
 
     /// Wrap into a tonic server with the [`fabric_san_interceptor`]
@@ -695,8 +332,10 @@ impl ClusterChunkService for ClusterChunkServer {
         let envelope = req
             .envelope
             .ok_or_else(|| Status::invalid_argument("envelope missing"))?;
+        let decoding = std::time::Instant::now();
         let envelope = proto_envelope_to_rust(envelope)
             .map_err(|e| Status::invalid_argument(format!("bad envelope: {e}")))?;
+        self.decoded(decoding);
         let pool = req
             .pool_id
             .as_ref()
@@ -716,8 +355,15 @@ impl ClusterChunkService for ClusterChunkServer {
     ) -> Result<Response<pb::GetFragmentResponse>, Status> {
         let req = request.into_inner();
         let chunk_id = proto_chunk_id_to_rust(req.chunk_id.as_ref())?;
+        let set = match req.auth_tag {
+            none if none.is_empty() => None,
+            tag => Some(
+                FragmentSet::try_from(tag)
+                    .map_err(|_| Status::invalid_argument("auth_tag must be 16 bytes"))?,
+            ),
+        };
         let env = self
-            .handle_get_fragment(chunk_id, req.fragment_index)
+            .handle_get_fragment(chunk_id, req.fragment_index, set)
             .await
             .map_err(|e| chunk_err_to_status(&e))?;
         Ok(Response::new(pb::GetFragmentResponse {
@@ -744,12 +390,9 @@ impl ClusterChunkService for ClusterChunkServer {
     ) -> Result<Response<pb::HasFragmentResponse>, Status> {
         let req = request.into_inner();
         let chunk_id = proto_chunk_id_to_rust(req.chunk_id.as_ref())?;
-        let present = self
-            .handle_has_fragment(chunk_id, req.fragment_index)
-            .await
-            .map_err(|e| chunk_err_to_status(&e))?;
+        let sets = self.handle_fragment_sets(chunk_id, req.fragment_index);
         Ok(Response::new(pb::HasFragmentResponse {
-            present,
+            auth_tags: sets.await.into_iter().map(Vec::from).collect(),
             stored_age_ms: 0,
         }))
     }
@@ -922,80 +565,6 @@ mod tests {
 
     use super::*;
 
-    /// Issue #92 deeper fix: envelope metadata recorded on one process
-    /// generation must be readable by the next, simulating server
-    /// restart. The first `with_data_dir` opens the store and records;
-    /// dropping the registry closes fjall; a second `with_data_dir`
-    /// re-opens against the same dir and lookup MUST find the entry
-    /// even though the in-memory cache starts empty (cold-start path).
-    #[test]
-    fn envelope_registry_round_trips_across_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let chunk_id = ChunkId([0xAB; 32]);
-        let auth_tag = [0x11u8; 16];
-        let nonce = [0x22u8; 12];
-        let system_epoch = KeyEpoch(7);
-        let tenant_epoch = Some(KeyEpoch(3));
-        let tenant_wrapped = Some(vec![0xCC, 0xDD, 0xEE, 0xFF]);
-
-        // Process generation 1: record + drop.
-        {
-            let reg = ChunkEnvelopeRegistry::with_data_dir(dir.path()).expect("open");
-            reg.record(
-                chunk_id,
-                auth_tag,
-                nonce,
-                system_epoch,
-                tenant_epoch,
-                tenant_wrapped.clone(),
-            );
-            // Sanity: same-process lookup hits the in-memory cache.
-            let m = reg.lookup(&chunk_id).expect("hot lookup");
-            assert_eq!(m.auth_tag(), auth_tag);
-        } // reg dropped here, _db drop closes fjall
-
-        // Process generation 2: open fresh, lookup must hit disk.
-        let reg = ChunkEnvelopeRegistry::with_data_dir(dir.path()).expect("reopen");
-        // Cache is empty at this point — only disk has the entry.
-        let m = reg
-            .lookup(&chunk_id)
-            .expect("post-restart lookup must find the persisted entry");
-        assert_eq!(m.auth_tag(), auth_tag, "auth_tag round-trips");
-        assert_eq!(m.nonce(), nonce, "nonce round-trips");
-        assert_eq!(m.system_epoch(), system_epoch, "system_epoch round-trips");
-        assert_eq!(m.tenant_epoch(), tenant_epoch, "tenant_epoch round-trips");
-        assert_eq!(
-            m.tenant_wrapped_material(),
-            tenant_wrapped,
-            "tenant_wrapped_material round-trips",
-        );
-
-        // Second lookup is a cache hit (no disk read); verify the
-        // entry is identical.
-        let m2 = reg.lookup(&chunk_id).expect("cached lookup");
-        assert_eq!(m2.auth_tag(), auth_tag);
-    }
-
-    #[test]
-    fn envelope_registry_in_memory_default_works_unchanged() {
-        // The in-memory-only construction path (tests, single-node
-        // compose) must keep working. No data_dir, no disk fallback,
-        // pure in-memory semantics.
-        let reg = ChunkEnvelopeRegistry::default();
-        let chunk_id = ChunkId([0xFE; 32]);
-        reg.record(chunk_id, [0; 16], [0; 12], KeyEpoch(1), None, None);
-        assert!(reg.lookup(&chunk_id).is_some());
-
-        // Cold start (drop and rebuild) — in-memory has no persistence,
-        // so the entry is gone.
-        drop(reg);
-        let reg = ChunkEnvelopeRegistry::default();
-        assert!(
-            reg.lookup(&chunk_id).is_none(),
-            "in-memory registry MUST NOT pretend to persist",
-        );
-    }
-
     fn local_bridge(pool: &str) -> Arc<dyn AsyncChunkOps> {
         let store = ChunkStore::new();
         store.add_pool(AffinityPool {
@@ -1095,6 +664,7 @@ mod tests {
                     value: env.chunk_id.0.to_vec(),
                 }),
                 fragment_index: 0,
+                auth_tag: Vec::new(),
             }))
             .await
             .expect("get ok")
@@ -1138,7 +708,10 @@ mod tests {
             .await
             .expect("EC writer's dedup record");
         assert!(
-            !server.handle_has_fragment(env.chunk_id, 0).await.unwrap(),
+            server
+                .handle_fragment_sets(env.chunk_id, 0)
+                .await
+                .is_empty(),
             "a dataless EC record was reported as holding fragment 0"
         );
         server
@@ -1148,9 +721,10 @@ mod tests {
             }))
             .await
             .expect("put");
-        assert!(server.handle_has_fragment(env.chunk_id, 0).await.unwrap());
-        let whole = server.handle_has_fragment(env.chunk_id, WHOLE_COPY).await;
-        assert!(!whole.unwrap(), "a fragment is not a whole copy");
+        let there = server.handle_fragment_sets(env.chunk_id, 0).await;
+        assert_eq!(there, [env.auth_tag]);
+        let whole = server.handle_fragment_sets(env.chunk_id, WHOLE_COPY).await;
+        assert!(whole.is_empty(), "a fragment is not a whole copy");
 
         let empty = Envelope {
             ciphertext: Vec::new(),
@@ -1158,11 +732,9 @@ mod tests {
         };
         let empty_id = empty.chunk_id;
         local.write_chunk(empty, "p").await.expect("empty chunk");
+        let whole = server.handle_fragment_sets(empty_id, WHOLE_COPY).await;
         assert!(
-            server
-                .handle_has_fragment(empty_id, WHOLE_COPY)
-                .await
-                .unwrap(),
+            !whole.is_empty(),
             "an empty file's chunk holds its fragment 0"
         );
     }
@@ -1185,6 +757,7 @@ mod tests {
                     value: chunk_id.0.to_vec(),
                 }),
                 fragment_index: WHOLE_COPY,
+                auth_tag: Vec::new(),
             }))
             .await
             .expect("get ok")
@@ -1204,6 +777,7 @@ mod tests {
                     value: vec![0u8; 32],
                 }),
                 fragment_index: WHOLE_COPY,
+                auth_tag: Vec::new(),
             }))
             .await
             .expect_err("must fail");
@@ -1246,7 +820,10 @@ mod tests {
             .await
             .expect("has ok")
             .into_inner();
-        assert!(!resp.present, "unstored fragment must report present=false");
+        assert!(
+            resp.auth_tags.is_empty(),
+            "unstored fragment must report present=false"
+        );
 
         // After put: present.
         server
@@ -1263,7 +840,11 @@ mod tests {
             .await
             .expect("has ok")
             .into_inner();
-        assert!(resp2.present, "stored fragment must report present=true");
+        assert_eq!(
+            resp2.auth_tags.len(),
+            1,
+            "stored fragment must report present=true"
+        );
     }
 
     /// Phase 16d step 2: a fragment is stored via `write_fragment`, keyed
@@ -1321,6 +902,7 @@ mod tests {
                     value: chunk_id.0.to_vec(),
                 }),
                 fragment_index: 2,
+                auth_tag: Vec::new(),
             }))
             .await
             .expect("get ok")
@@ -1341,21 +923,20 @@ mod tests {
         let local: Arc<dyn AsyncChunkOps> = Arc::new(SyncBridge::new(store));
         let env = make_envelope(0xE6);
         local.register_ec_chunk(&env, "p").await.unwrap();
-        let fragment = env.ciphertext.clone();
-        local
-            .write_fragment(&env.chunk_id, 0, fragment)
+        local.write_fragment(0, env.clone(), "p").await.unwrap();
+        let server = ClusterChunkServer::new(local, "p");
+        let read = server
+            .handle_get_fragment(env.chunk_id, 0, None)
             .await
             .unwrap();
-        let server = ClusterChunkServer::new(local, "p");
-        let read = server.handle_get_fragment(env.chunk_id, 0).await.unwrap();
-        assert_eq!(read.ciphertext, env.ciphertext);
+        assert_eq!(read, env);
 
         let mut disk = std::fs::read(&device).unwrap();
         let sealed = &env.ciphertext;
         let at = disk.windows(sealed.len()).position(|w| w == &sealed[..]);
         disk[at.unwrap()] ^= 1;
         std::fs::write(&device, disk).unwrap();
-        let read = server.handle_get_fragment(env.chunk_id, 0).await;
+        let read = server.handle_get_fragment(env.chunk_id, 0, None).await;
         assert!(matches!(read, Err(ChunkError::Io(_))), "{read:?}");
     }
 
@@ -1399,6 +980,7 @@ mod tests {
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
+            _set: Option<FragmentSet>,
         ) -> Result<Envelope, crate::peer::FabricPeerError> {
             self.store
                 .lock()
@@ -1415,40 +997,30 @@ mod tests {
         ) -> Result<bool, crate::peer::FabricPeerError> {
             Ok(false)
         }
-        async fn has_fragment(
+        async fn fragment_sets(
             &self,
             chunk_id: ChunkId,
             fragment_index: u32,
-        ) -> Result<bool, crate::peer::FabricPeerError> {
-            Ok(self
-                .store
-                .lock()
-                .unwrap()
-                .contains_key(&(chunk_id, fragment_index)))
+        ) -> Result<Vec<FragmentSet>, crate::peer::FabricPeerError> {
+            let store = self.store.lock().unwrap();
+            let fragment = store.get(&(chunk_id, fragment_index));
+            Ok(fragment.map(|f| f.auth_tag).into_iter().collect())
         }
     }
 
     /// GCP 2026-05-02 regression: in a multi-node EC cluster the
-    /// leader writes its own fragment locally via the chunk store,
-    /// bypassing the server-side `put_fragment` RPC that would
-    /// otherwise capture chunk-level crypto fields (`auth_tag`,
-    /// `nonce`, epochs) into the server's envelope registry. When a
-    /// peer later asks the leader's server for that fragment via
-    /// `get_fragment`, the response carries ZERO crypto. The reader's
-    /// `read_chunk_ec` captures crypto from the first peer response;
-    /// if that response is the leader's, AES-GCM verify on the
-    /// reassembled ciphertext fails with "AEAD authentication failed"
-    /// even though every fragment fetch succeeded. Surfaced on the
-    /// GCP 6-node EC 4+2 perf cluster as exactly 1 of 6 readers
-    /// failing per chunk.
+    /// leader writes its own fragment locally via the chunk store, not
+    /// through the server-side `put_fragment` RPC. The nonce, tag and
+    /// epochs once were in a table that only the RPC filled, so a peer
+    /// that asked the leader for its fragment got zeros, and AES-GCM
+    /// verify failed for 1 of 6 readers. Now they are in the fragment's
+    /// own record.
     ///
-    /// This test drives the existing production-path APIs only: the
+    /// This test drives the production-path APIs only: the
     /// leader's `ClusteredChunkStore::write_chunk` performs the real
     /// EC encode + local-fragment write, then a peer-side
     /// `ClusterChunkServer::get_fragment` (the real RPC handler) runs
-    /// against the same local store. The bug manifests because the
-    /// two halves don't share the envelope registry — the fix wires
-    /// a shared `ChunkEnvelopeRegistry` handle into both.
+    /// against the same local store.
     #[tokio::test]
     async fn leader_local_fragment_carries_crypto_through_get_fragment() {
         use kiseki_chunk::AsyncChunkOps;
@@ -1458,13 +1030,8 @@ mod tests {
         //    the same `local_chunk_store` (see runtime.rs).
         let local = local_bridge("p");
 
-        // 2. The shared crypto registry. The fix must wire this so a
-        //    leader-local `write_fragment` deposits crypto here too;
-        //    today, only the server-side `put_fragment` RPC writes
-        //    to it.
-        let registry = ChunkEnvelopeRegistry::default();
-        let server =
-            ClusterChunkServer::with_envelope_registry(Arc::clone(&local), "p", registry.clone());
+        // 2. The leader's server.
+        let server = ClusterChunkServer::new(Arc::clone(&local), "p");
 
         // 3. The leader's client (`ClusteredChunkStore`). Configured
         //    as `node-1` with one MockPeer (`node-2`) so EC 1+1
@@ -1481,8 +1048,7 @@ mod tests {
             Arc::clone(&local),
             vec![Arc::clone(&p2) as Arc<dyn crate::FabricPeer>],
             cfg,
-        )
-        .with_envelope_registry(registry);
+        );
 
         // 4. A real envelope with non-zero crypto. AES-GCM auth_tag is
         //    16 bytes, nonce is 12 bytes; both must survive the
@@ -1500,7 +1066,7 @@ mod tests {
 
         // 5. Production write path. write_chunk → write_chunk_ec →
         //    for placement[i] == self_node_id, calls
-        //    `local.write_fragment` (no crypto captured); for the
+        //    `local.write_fragment`; for the
         //    other slot, fans out to `p2`.
         client
             .write_chunk(envelope.clone(), "p")
@@ -1524,25 +1090,21 @@ mod tests {
 
         // 7. Production read path: simulate a peer's fabric client
         //    asking the leader's server for the leader's local
-        //    fragment. The bug surfaces because the server's
-        //    envelope registry was never populated for this chunk.
+        //    fragment.
         let resp = server
             .get_fragment(Request::new(pb::GetFragmentRequest {
                 chunk_id: Some(pb::ChunkId {
                     value: chunk_id.0.to_vec(),
                 }),
                 fragment_index: leader_idx,
+                auth_tag: Vec::new(),
             }))
             .await
             .expect("get_fragment must succeed")
             .into_inner();
         let proto_env = resp.envelope.expect("envelope present");
 
-        // 8. The crypto must round-trip. Today, without the fix
-        //    wiring the registry, these assertions fail because the
-        //    leader's client never deposits crypto on the leader's
-        //    server registry — get_fragment falls through to the
-        //    zero-fill envelope.
+        // 8. The crypto must round-trip.
         assert_eq!(
             proto_env.auth_tag.as_slice(),
             envelope.auth_tag.as_slice(),

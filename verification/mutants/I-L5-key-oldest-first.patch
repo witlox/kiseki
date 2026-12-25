@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1221,7 +1221,7 @@
+         let sets = self.fragments_of(chunk_id, index).into_iter();
+         let fragment = sets
+             .filter(|f| set.is_none_or(|set| f.auth_tag == set))
+-            .max_by_key(|f| (f.system_epoch, f.auth_tag))
++            .min_by_key(|f| (f.system_epoch, f.auth_tag))
+             .ok_or(ChunkError::NotFound(*chunk_id))?;
+         let ciphertext = self.device.read(&extent_of(&fragment));
+         let ciphertext = ciphertext.map_err(|e| ChunkError::Io(e.to_string()))?;

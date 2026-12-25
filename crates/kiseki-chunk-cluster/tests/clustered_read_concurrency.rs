@@ -243,7 +243,7 @@ async fn clustered_read_chunk_concurrent_fanout_completes_within_deadline() {
             id[0] = peer_idx_u8;
             id[1] = frag_idx_u8;
             let env = peer
-                .get_fragment(ChunkId(id), WHOLE_COPY)
+                .get_fragment(ChunkId(id), WHOLE_COPY, None)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("sanity get_fragment peer={peer_idx} frag={frag_idx}: {e}")

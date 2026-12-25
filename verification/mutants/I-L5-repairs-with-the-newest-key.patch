@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_adapters.rs
+@@ -259,7 +259,7 @@
+                 continue;
+             };
+             match peer
+-                .get_fragment(chunk_id, *fragment_index, Some(set))
++                .get_fragment(chunk_id, *fragment_index, None)
+                 .await
+             {
+                 Ok(mut fragment) => {

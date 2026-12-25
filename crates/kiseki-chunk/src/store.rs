@@ -104,6 +104,12 @@ pub fn tier_for_pool(pool: &str) -> Option<kiseki_block::StorageTier> {
 /// got more nodes between two writes (I-L5): one is not the other.
 pub const WHOLE_COPY: u32 = u32::MAX;
 
+/// Which fragments of a chunk belong together: those of one ciphertext, told
+/// by its authentication tag. A chunk's id comes from its content. So content
+/// that is stored again after a rotation of the system key has the same id and
+/// other bytes, and fragments of the two do not make a chunk (I-L5).
+pub type FragmentSet = [u8; 16];
+
 /// Chunk storage operations trait.
 pub trait ChunkOps {
     /// Write a chunk. If the chunk ID already exists (dedup hit),
@@ -206,46 +212,42 @@ pub trait ChunkOps {
         Vec::new()
     }
 
-    /// Phase 16c step 6: write one fragment of a chunk, addressed by
-    /// `(chunk_id, fragment_index)`. Used by the cluster fabric when
-    /// a peer receives a `PutFragment` RPC under EC mode (the chunk
-    /// is split into N fragments, each peer holds one). Default
-    /// returns `Io("not implemented")` so production stores can opt
-    /// in piecewise; the in-memory `ChunkStore` overrides it.
+    /// Store fragment `index` of an EC chunk. `fragment` has the fragment's
+    /// bytes, and the nonce, tag and key epoch of the whole chunk. `pool`
+    /// tells the device class (ADR-045 §D4).
+    ///
+    /// It takes the place of the same fragment of the same set, and of no
+    /// other ([`FragmentSet`]).
     fn write_fragment(
         &self,
-        _chunk_id: &ChunkId,
-        _fragment_index: u32,
-        _bytes: Vec<u8>,
+        _index: u32,
+        _fragment: Envelope,
+        _pool: &str,
     ) -> Result<(), ChunkError> {
         Err(ChunkError::Io("write_fragment not implemented".into()))
     }
 
-    /// Write a fragment with a placement-tier hint derived from `pool`
-    /// (ADR-045 §D4). Default ignores the pool and delegates to
-    /// [`write_fragment`](Self::write_fragment); the persistent store
-    /// overrides it to place the fragment on the pool's device class.
-    fn write_fragment_in_pool(
-        &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: Vec<u8>,
-        _pool: &str,
-    ) -> Result<(), ChunkError> {
-        self.write_fragment(chunk_id, fragment_index, bytes)
-    }
-
-    /// Read a fragment by `(chunk_id, fragment_index)`. Returns
-    /// `NotFound` if the (id, index) pair isn't present.
+    /// Fragment `index` of `set`, or of the set with the newest key.
+    ///
+    /// # Errors
+    /// `NotFound` if this node does not have it.
     fn read_fragment(
         &self,
         chunk_id: &ChunkId,
-        _fragment_index: u32,
-    ) -> Result<Vec<u8>, ChunkError> {
+        _index: u32,
+        _set: Option<FragmentSet>,
+    ) -> Result<Envelope, ChunkError> {
         Err(ChunkError::NotFound(*chunk_id))
     }
 
-    /// Delete a single fragment. Idempotent — returns `Ok(false)`
+    /// The sets of which this node has fragment `index`, or the one of its whole
+    /// copy ([`WHOLE_COPY`]). The record of a node that wrote an EC chunk
+    /// (`register_ec_chunk`) is neither.
+    fn fragment_sets(&self, _chunk_id: &ChunkId, _index: u32) -> Vec<FragmentSet> {
+        Vec::new()
+    }
+
+    /// Delete a fragment, of every set. Idempotent — returns `Ok(false)`
     /// when the fragment was already absent.
     fn delete_fragment(
         &mut self,
@@ -286,16 +288,7 @@ pub trait ChunkOps {
     /// Whether this node holds one fragment. The stores look it up, where
     /// `list_fragments` walks all they have.
     fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
-        self.list_fragments(chunk_id).contains(&fragment_index)
-    }
-
-    /// Whether this node holds a whole copy ([`WHOLE_COPY`]) as data: a live
-    /// record that is not the dataless dedup record the EC write path
-    /// registers on the writing node (`register_ec_chunk`). The default
-    /// cannot tell the two apart and answers "a live record exists"; the
-    /// persistent store, which production uses, answers exactly.
-    fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
-        self.refcount(chunk_id).is_ok_and(|rc| rc > 0)
+        !self.fragment_sets(chunk_id, fragment_index).is_empty()
     }
 
     /// Snapshot every affinity pool with its current device list.
@@ -368,7 +361,7 @@ pub struct ChunkStore {
     /// rows. Distinct from `chunks` (whole-envelope keyed by
     /// `chunk_id`) — the data path picks one or the other based on
     /// `EcStrategy` (Phase 16c step 7).
-    fragments: parking_lot::Mutex<HashMap<(ChunkId, u32), Vec<u8>>>,
+    fragments: parking_lot::Mutex<HashMap<(ChunkId, u32), Vec<Envelope>>>,
 }
 
 impl ChunkStore {
@@ -776,24 +769,27 @@ impl ChunkOps for ChunkStore {
 
     fn write_fragment(
         &self,
-        chunk_id: &ChunkId,
-        fragment_index: u32,
-        bytes: Vec<u8>,
+        index: u32,
+        fragment: Envelope,
+        _pool: &str,
     ) -> Result<(), ChunkError> {
-        self.fragments
-            .lock()
-            .insert((*chunk_id, fragment_index), bytes);
+        let mut fragments = self.fragments.lock();
+        let sets = fragments.entry((fragment.chunk_id, index)).or_default();
+        sets.retain(|f| f.auth_tag != fragment.auth_tag);
+        sets.push(fragment);
         Ok(())
     }
 
     fn read_fragment(
         &self,
         chunk_id: &ChunkId,
-        fragment_index: u32,
-    ) -> Result<Vec<u8>, ChunkError> {
-        self.fragments
-            .lock()
-            .get(&(*chunk_id, fragment_index))
+        index: u32,
+        set: Option<FragmentSet>,
+    ) -> Result<Envelope, ChunkError> {
+        let fragments = self.fragments.lock();
+        let sets = fragments.get(&(*chunk_id, index)).into_iter().flatten();
+        sets.filter(|f| set.is_none_or(|set| f.auth_tag == set))
+            .max_by_key(|f| (f.system_epoch.0, f.auth_tag))
             .cloned()
             .ok_or(ChunkError::NotFound(*chunk_id))
     }
@@ -847,9 +843,15 @@ impl ChunkOps for ChunkStore {
             .collect()
     }
 
-    fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
-        let key = (*chunk_id, fragment_index);
-        self.fragments.lock().contains_key(&key)
+    fn fragment_sets(&self, chunk_id: &ChunkId, index: u32) -> Vec<FragmentSet> {
+        if index == WHOLE_COPY {
+            let chunks = self.chunks.lock();
+            let copy = chunks.get(chunk_id).filter(|c| c.refcount > 0);
+            return copy.map(|c| c.envelope.auth_tag).into_iter().collect();
+        }
+        let fragments = self.fragments.lock();
+        let sets = fragments.get(&(*chunk_id, index)).into_iter().flatten();
+        sets.map(|f| f.auth_tag).collect()
     }
 
     fn snapshot_pools(&self) -> Vec<AffinityPool> {
@@ -1003,7 +1005,7 @@ mod tests {
     }
 
     /// Phase 16c step 6: fragment storage is keyed by
-    /// `(chunk_id, fragment_index)`. The whole-envelope `chunks` map
+    /// `(chunk_id, fragment_index)` and the set. The whole-envelope `chunks` map
     /// and the per-fragment `fragments` map are independent — a
     /// chunk can have one without the other while the EC switch
     /// (step 7) is mid-rollout.
@@ -1011,17 +1013,16 @@ mod tests {
     fn fragments_round_trip_independently_of_whole_chunks() {
         let store = setup_store();
         let cid = ChunkId([0x42; 32]);
-        store
-            .write_fragment(&cid, 0, b"frag-zero".to_vec())
-            .unwrap();
-        store
-            .write_fragment(&cid, 5, b"frag-five".to_vec())
-            .unwrap();
+        let part = |bytes: &[u8]| Envelope {
+            ciphertext: bytes.to_vec(),
+            ..test_envelope(0x42)
+        };
+        let (zero, five) = (part(b"frag-zero"), part(b"frag-five"));
+        store.write_fragment(0, zero.clone(), "p").unwrap();
+        store.write_fragment(5, five.clone(), "p").unwrap();
 
-        let f0 = store.read_fragment(&cid, 0).unwrap();
-        let f5 = store.read_fragment(&cid, 5).unwrap();
-        assert_eq!(f0, b"frag-zero");
-        assert_eq!(f5, b"frag-five");
+        assert_eq!(store.read_fragment(&cid, 0, None).unwrap(), zero);
+        assert_eq!(store.read_fragment(&cid, 5, None).unwrap(), five);
 
         // The whole-envelope map is untouched.
         assert!(matches!(store.refcount(&cid), Err(ChunkError::NotFound(_))));
@@ -1036,7 +1037,7 @@ mod tests {
     fn read_fragment_returns_not_found_for_missing_index() {
         let store = setup_store();
         let err = store
-            .read_fragment(&ChunkId([0; 32]), 0)
+            .read_fragment(&ChunkId([0; 32]), 0, None)
             .expect_err("absent fragment");
         assert!(matches!(err, ChunkError::NotFound(_)));
     }
@@ -1045,7 +1046,7 @@ mod tests {
     fn delete_fragment_is_idempotent() {
         let mut store = setup_store();
         let cid = ChunkId([0x55; 32]);
-        store.write_fragment(&cid, 1, b"x".to_vec()).unwrap();
+        store.write_fragment(1, test_envelope(0x55), "p").unwrap();
         // First delete: removes.
         assert!(store.delete_fragment(&cid, 1).unwrap());
         // Second delete: idempotent no-op.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -446,7 +446,7 @@
+     /// Who has the whole copies of a chunk that is placed there. Without a list
+     /// of the cluster's nodes (unit tests) it is this node and every peer.
+     fn whole_copy_holders(&self, placement: &[u64]) -> Vec<Holder<'_>> {
+-        if self.cfg.cluster_nodes.is_empty() {
++        if placement.len() < 99 {
+             let peers = self.peers.iter().map(Holder::Peer);
+             return std::iter::once(Holder::Here).chain(peers).collect();
+         }

@@ -30,9 +30,9 @@ import "kiseki/v1/chunk.proto";
 
 service ClusterChunkService {
   // Place a fragment on this node's local chunk store. Idempotent:
-  // re-PUTting the same (chunk_id, fragment_index) is a no-op (the
-  // ciphertext is content-addressed by `chunk_id`; collisions imply
-  // the same plaintext).
+  // re-PUTting the same (chunk_id, fragment_index) of the same ciphertext
+  // changes nothing. A fragment of another ciphertext of the chunk (its
+  // content stored again under another system key) is kept beside it.
   rpc PutFragment(PutFragmentRequest) returns (PutFragmentResponse);
 
   // Read a fragment from this node's local chunk store. Returns
@@ -88,6 +88,10 @@ message PutFragmentResponse {
 message GetFragmentRequest {
   ChunkId chunk_id = 1;
   uint32  fragment_index = 2;
+  // The authentication tag (16 bytes) of the ciphertext that the fragment is
+  // of. A node can have a chunk's fragment under two system keys, and
+  // fragments of the two do not make a chunk. Empty: the newest key.
+  bytes   auth_tag = 3;
 }
 
 message GetFragmentResponse {
@@ -112,7 +116,10 @@ message HasFragmentRequest {
 }
 
 message HasFragmentResponse {
-  bool present = 1;
+  reserved 1;
+  // The authentication tag of each ciphertext of which the node has this
+  // fragment. Empty: it does not have the fragment.
+  repeated bytes auth_tags = 3;
   // Local-only: how old is the fragment relative to the receiving
   // node's clock. Useful for the orphan-fragment-scrub TTL check
   // when comparing across peers.

@@ -1,0 +1,13 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -811,9 +811,7 @@
+             if fragments.len() >= need {
+                 return fragments;
+             }
+-            for sets in &mut held {
+-                sets.retain(|s| *s != set);
+-            }
++            held.clear();
+         }
+         Vec::new()
+     }

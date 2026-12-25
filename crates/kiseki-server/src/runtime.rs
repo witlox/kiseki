@@ -2455,7 +2455,9 @@ pub async fn run_main(
     // (16d steps 1+5) routes a 6+ node cluster through the EC
     // path, honoring I-C4 ("EC is the default") + I-D1 ("repaired
     // from EC parity").
-    let cluster_nodes_for_cfg: Vec<u64> = cfg.raft_peers.iter().map(|(id, _)| *id).collect();
+    // A list of one node is a node by itself, whatever id it has: its copy is here.
+    let nodes = Some(&cfg.raft_peers).filter(|nodes| nodes.len() > 1);
+    let cluster_nodes_for_cfg: Vec<u64> = nodes.into_iter().flatten().map(|n| n.0).collect();
     let cluster_cfg =
         kiseki_chunk_cluster::ClusterCfg::new(bootstrap_tenant_for_cluster, "default")
             .with_min_acks(durability.min_acks)
@@ -2511,37 +2513,6 @@ pub async fn run_main(
                 )),
             }
         });
-    // GCP 2026-05-02 fix: share one envelope registry between the
-    // local-node ClusterChunkServer (populated by incoming
-    // PutFragment RPCs) and the local-node ClusteredChunkStore
-    // (populated by the leader's own local-fragment writes). Without
-    // this, peers fetching the leader's local fragment receive an
-    // envelope with zero auth_tag/nonce — AES-GCM verify fails.
-    // Issue #92 deeper fix (2026-05-19): persist envelope metadata so
-    // the registry survives restart. Pre-fix the registry was
-    // `Mutex<HashMap>` in-memory only; any chunk written by a
-    // previous server generation had no metadata on read, which
-    // post-PR-1 surfaces as `ChunkError::NotFound` (pre-PR-1
-    // surfaced as a misleading AEAD verify failure). With persistence
-    // wired here, restart is transparent — the in-memory cache warms
-    // back up via `lookup` falling back to disk on miss.
-    //
-    // In-memory-only mode is preserved when `cfg.data_dir` is `None`
-    // (single-node compose, tests).
-    let envelope_registry = if let Some(ref dir) = cfg.data_dir {
-        match kiseki_chunk_cluster::ChunkEnvelopeRegistry::with_data_dir(dir) {
-            Ok(reg) => reg,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "envelope registry: failed to open persistent store — falling back to in-memory only (post-restart cross-leader reads will fail until chunks are re-written)",
-                );
-                kiseki_chunk_cluster::ChunkEnvelopeRegistry::default()
-            }
-        }
-    } else {
-        kiseki_chunk_cluster::ChunkEnvelopeRegistry::default()
-    };
     // ADR-048 §"Decision" — keep a typed Arc to the ClusteredChunkStore
     // so we can hand it to `FabricSlabStore::open` after the gateway is
     // built (the trait-object form below can't be down-cast back to the
@@ -2553,7 +2524,6 @@ pub async fn run_main(
             cluster_cfg,
         )
         .with_metrics(Arc::clone(&metrics.fabric))
-        .with_envelope_registry(envelope_registry.clone())
         .with_placement_overrides(Arc::clone(&placement_overrides)),
     );
     let chunk_store: Arc<dyn kiseki_chunk::AsyncChunkOps> =
@@ -4264,19 +4234,16 @@ pub async fn run_main(
     // mutually exclusive with multi-tenant access on this port, so
     // plaintext-mode is a development-only posture.
     let cluster_chunk_svc_intercepted = cfg.tls.is_some();
-    let cluster_chunk_server = kiseki_chunk_cluster::ClusterChunkServer::with_envelope_registry(
-        Arc::clone(&local_chunk_store),
-        "default",
-        envelope_registry.clone(),
-    )
-    // ADR-025 W4 — same `Arc<MaintenanceMode>` shared with
-    // `StorageAdminGrpc` above so the admin-flipped flag is
-    // visible on this node's data path.
-    .with_maintenance(Arc::clone(&maintenance_mode), bootstrap_shard)
-    // Receiver-side fabric phase histograms — every incoming
-    // PutFragment observes its decode + write_chunk latency on
-    // `kiseki_fabric_put_recv_phase_duration_seconds`.
-    .with_metrics(cluster_chunk_server_fabric);
+    let cluster_chunk_server =
+        kiseki_chunk_cluster::ClusterChunkServer::new(Arc::clone(&local_chunk_store), "default")
+            // ADR-025 W4 — same `Arc<MaintenanceMode>` shared with
+            // `StorageAdminGrpc` above so the admin-flipped flag is
+            // visible on this node's data path.
+            .with_maintenance(Arc::clone(&maintenance_mode), bootstrap_shard)
+            // Receiver-side fabric phase histograms — every incoming
+            // PutFragment observes its decode + write_chunk latency on
+            // `kiseki_fabric_put_recv_phase_duration_seconds`.
+            .with_metrics(cluster_chunk_server_fabric);
 
     let mut builder = tonic::transport::Server::builder()
         // HTTP/2 flow-control windows. Match the fabric Channel
@@ -5266,7 +5233,7 @@ mod tests {
         // listener hangs rather than failing, because the client sets no
         // per-call timeout.
         let answer = loop {
-            let call = peer.has_fragment(kiseki_common::ids::ChunkId([9; 32]), 0);
+            let call = peer.fragment_sets(kiseki_common::ids::ChunkId([9; 32]), 0);
             match tokio::time::timeout(std::time::Duration::from_secs(2), call).await {
                 Ok(Ok(present)) => break present,
                 outcome => {
@@ -5278,7 +5245,7 @@ mod tests {
                 }
             }
         };
-        assert!(!answer, "an empty store holds no fragment");
+        assert!(answer.is_empty(), "an empty store holds no fragment");
     }
 
     /// GH #192 / PR #232: the gateway namespace registrar (a)

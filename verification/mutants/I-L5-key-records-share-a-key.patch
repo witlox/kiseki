@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent/encoding.rs
++++ b/crates/kiseki-chunk/src/persistent/encoding.rs
+@@ -200,7 +200,7 @@
+     let mut out = [0u8; 52];
+     out[..32].copy_from_slice(&id.0);
+     out[32..36].copy_from_slice(&fragment_index.to_be_bytes());
+-    out[36..].copy_from_slice(&set);
++    let _ = set;
+     out
+ }
+ 

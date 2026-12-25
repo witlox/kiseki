@@ -10,6 +10,7 @@
 //!   is on a binary with the TCP-framed listener wired in.
 
 use async_trait::async_trait;
+use kiseki_chunk::FragmentSet;
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 use thiserror::Error;
@@ -62,11 +63,13 @@ pub trait FabricPeer: Send + Sync {
         envelope: Envelope,
     ) -> Result<bool, FabricPeerError>;
 
-    /// Read a fragment from the peer's local chunk store.
+    /// Read a fragment from the peer's local chunk store: that of `set`, or
+    /// the one with the newest key.
     async fn get_fragment(
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
+        set: Option<FragmentSet>,
     ) -> Result<Envelope, FabricPeerError>;
 
     /// Delete a peer's local fragment. Idempotent: deleting an
@@ -78,11 +81,11 @@ pub trait FabricPeer: Send + Sync {
         tenant_id: OrgId,
     ) -> Result<bool, FabricPeerError>;
 
-    /// Probe whether the peer holds a fragment (for repair scrub —
-    /// step 16b).
-    async fn has_fragment(
+    /// The sets of which the peer has this fragment. None: it has no such
+    /// fragment.
+    async fn fragment_sets(
         &self,
         chunk_id: ChunkId,
         fragment_index: u32,
-    ) -> Result<bool, FabricPeerError>;
+    ) -> Result<Vec<FragmentSet>, FabricPeerError>;
 }

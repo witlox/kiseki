@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1017,7 +1017,7 @@
+             || kiseki_tracing::hot_span!("chunk.save_meta", {
+                 self.local.write_chunk(envelope.clone(), pool).await
+             })?;
+-        let mut acks = usize::from(here);
++        let mut acks = usize::from(!holders.is_empty());
+         let elsewhere = (!here).then(|| (without_bytes(&envelope), envelope.ciphertext.len()));
+ 
+         // The brief's `chunk.derive_or_dedup` and `chunk.encrypt`
