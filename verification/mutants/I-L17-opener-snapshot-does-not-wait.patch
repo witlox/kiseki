@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1243,7 +1243,7 @@
+                     hook.on_shard_members(*new, members);
+                     hook.on_prepare_split(*parent, *new);
+                 }
+-                for (_, new, _) in children.iter().filter(|c| !reserved.contains(&c.1)) {
++                for (_, new, _) in children.iter().filter(|_| false) {
+                     hook.on_record_split(*new);
+                 }
+                 for new in given_up {

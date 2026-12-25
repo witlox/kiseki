@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -615,6 +615,7 @@
+             let _ = self.shards.runtime.set(here);
+         }
+         self.opener.push(Job::Open { parent, new });
++        self.opener.wait_open(new);
+     }
+ 
+     fn on_record_split(&self, new: ShardId) {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -622,7 +622,7 @@
+     }
+ 
+     fn on_abandon_split(&self, new: ShardId) {
+-        self.opener.push(Job::Close(new));
++        self.shards.work(Job::Close(new));
+     }
+ }
+ 

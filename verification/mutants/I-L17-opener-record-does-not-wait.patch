@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -618,7 +618,7 @@
+     }
+ 
+     fn on_record_split(&self, new: ShardId) {
+-        self.opener.wait_open(new);
++        let _ = new;
+     }
+ 
+     fn on_abandon_split(&self, new: ShardId) {

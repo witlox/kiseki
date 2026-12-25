@@ -605,6 +605,19 @@ fn shard_record_to_snapshot(r: &ShardRecord) -> ShardSnapshot {
     }
 }
 
+/// Do what can take seconds in the middle of async code. The task that this
+/// worker would run next may have just been given the lock of the state, and no
+/// other worker takes it over unless this one says that it blocks.
+fn may_block(f: impl FnOnce()) {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    let flavor = Handle::try_current().map(|here| here.runtime_flavor());
+    if matches!(flavor, Ok(RuntimeFlavor::MultiThread)) {
+        tokio::task::block_in_place(f);
+    } else {
+        f();
+    }
+}
+
 /// openraft state machine implementation for the control-plane group.
 ///
 /// Holds the apply hook so it fires on every node from `apply()` —
@@ -935,6 +948,16 @@ impl ControlStateMachine {
         inner.prepared_splits.values().for_each(|p| f(p.new));
     }
 
+    /// The shards that are in a map or merged, and the splits in progress, at
+    /// one moment.
+    pub(crate) async fn shards_and_splits(&self) -> (Vec<ShardId>, Vec<PreparedSplit>) {
+        let inner = self.inner.lock().await;
+        let mapped = inner.namespaces.values().flat_map(|ns| &ns.shards);
+        let merged = inner.merged_shards.values().map(|m| &m.record);
+        let shards = mapped.chain(merged).map(|s| s.shard_id).collect();
+        (shards, inner.prepared_splits.values().cloned().collect())
+    }
+
     /// I-L17: the splits in progress.
     pub async fn prepared_splits(&self) -> Vec<PreparedSplit> {
         let inner = self.inner.lock().await;
@@ -1082,19 +1105,24 @@ impl RaftStateMachine<C> for ControlStateMachine {
         // which node fields the request. Idempotent against replay
         // (already-existing → `AlreadyExists` is swallowed below).
         // Before the hook, which registers a namespace with the gateway:
-        // without its map the gateway cannot route a write.
-        if let Some(shard_map) = self.shard_map.as_ref() {
-            for cmd in &hook_dispatch {
+        // without its map the gateway cannot route a write. A split is the
+        // other way round: the hook waits until the new shard is open.
+        let map = |cmd: &ControlCommand| {
+            if let Some(shard_map) = self.shard_map.as_ref() {
                 Self::hydrate_shard_map(shard_map.as_ref(), cmd);
             }
-        }
+        };
         // Apply hook fires AFTER state mutation. Each method on
         // `ApplyHook` is contracted to be safe against replay
         // (idempotent) and to do its own background spawning when
         // the work is slow — that contract is what keeps openraft's
         // apply task moving through subsequent entries promptly.
-        if let Some(hook) = self.apply_hook.as_ref() {
-            for cmd in &hook_dispatch {
+        for cmd in &hook_dispatch {
+            let split = matches!(cmd, ControlCommand::RecordSplit { .. });
+            if !split {
+                map(cmd);
+            }
+            if let Some(hook) = self.apply_hook.as_ref() {
                 let op = super::ClusterControlMetrics::op_label(cmd);
                 let started = std::time::Instant::now();
                 let _span = tracing::debug_span!(
@@ -1103,10 +1131,15 @@ impl RaftStateMachine<C> for ControlStateMachine {
                     cmd = %cmd,
                 )
                 .entered();
-                super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
+                may_block(|| {
+                    super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
+                });
                 if let Some(m) = self.metrics.as_ref() {
                     m.record_hook_duration(op, started.elapsed());
                 }
+            }
+            if split {
+                map(cmd);
             }
         }
         Ok(())
@@ -1156,6 +1189,8 @@ impl RaftStateMachine<C> for ControlStateMachine {
         let maps = maps.map(NamespaceShardMapSnapshot::to_topology);
         let maps: Vec<NamespaceShardMap> = maps.collect();
         let children = super::splits::children(&snap);
+        let reserved = snap.prepared_splits.values().map(|p| p.new);
+        let reserved: Vec<ShardId> = reserved.collect();
         let draining = snap.draining_nodes.clone();
         // The state first, as in `apply`: while a node boots, the runtime
         // attaches the hook's parts and then reads this state, so whatever
@@ -1199,19 +1234,24 @@ impl RaftStateMachine<C> for ControlStateMachine {
             }
         }
         if let Some(hook) = self.apply_hook.as_ref() {
-            for cmd in &creations {
-                super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
-            }
-            // I-L17: parents first, then what is being split.
-            for (parent, new, members) in &children {
-                hook.on_shard_members(*new, members);
-                hook.on_prepare_split(*parent, *new);
-            }
-            for new in given_up {
-                hook.on_abandon_split(new);
-            }
-            // #342: a node catching up by snapshot learns the draining set.
-            hook.on_draining_nodes(&draining);
+            may_block(|| {
+                for cmd in &creations {
+                    super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
+                }
+                // I-L17: parents first, then what is being split.
+                for (parent, new, members) in &children {
+                    hook.on_shard_members(*new, members);
+                    hook.on_prepare_split(*parent, *new);
+                }
+                for (_, new, _) in children.iter().filter(|c| !reserved.contains(&c.1)) {
+                    hook.on_record_split(*new);
+                }
+                for new in given_up {
+                    hook.on_abandon_split(new);
+                }
+                // #342: a node catching up by snapshot learns the draining set.
+                hook.on_draining_nodes(&draining);
+            });
         }
         Ok(())
     }
@@ -2208,6 +2248,10 @@ mod split_rule_tests {
                     .unwrap()
                     .push(format!("{new:x} of {parent:x}"));
             }
+            fn on_record_split(&self, new: ShardId) {
+                let call = format!("wait for {:x}", new.0.as_u128());
+                self.0.lock().unwrap().push(call);
+            }
             fn on_abandon_split(&self, new: ShardId) {
                 let call = format!("close {:x}", new.0.as_u128());
                 self.0.lock().unwrap().push(call);
@@ -2237,7 +2281,9 @@ mod split_rule_tests {
             .await
             .unwrap();
         let opened = hook.0.lock().unwrap().clone();
-        assert_eq!(opened, ["create a", "9 of a", "8 of 9", "7 of 8"]);
+        let there = ["create a", "9 of a", "8 of 9", "7 of 8"];
+        // The last one is only reserved.
+        assert_eq!(opened, [&there[..], &["wait for 9", "wait for 8"]].concat());
         let there = map.get("ns", OrgId(uuid::Uuid::nil())).unwrap();
         let ids: Vec<_> = there.shards.iter().map(|s| s.shard_id).collect();
         assert_eq!(ids, [sid(10), sid(9), sid(8)], "7 is not in the map yet");
@@ -2256,7 +2302,17 @@ mod split_rule_tests {
             .await
             .unwrap();
         let calls = hook.0.lock().unwrap().clone();
-        assert_eq!(calls, ["create a", "9 of a", "8 of 9", "close 7"]);
+        assert_eq!(
+            calls,
+            [
+                "create a",
+                "9 of a",
+                "8 of 9",
+                "wait for 9",
+                "wait for 8",
+                "close 7"
+            ]
+        );
         assert!(!follower.is_new_shard(sid(7)).await);
     }
 

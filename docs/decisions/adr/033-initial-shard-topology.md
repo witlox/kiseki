@@ -166,6 +166,9 @@ plane carries the decision out. It never makes it, so an abort cannot overtake a
    `m` is the midpoint of S's range in the *map* (2026-12-25), as this node has it after it has caught up with the control plane. S's log
    is made with the whole key space as its range. S's leader writes the range of the map into it, once, and begins no split before the two are equal
    (ADR-034 §2a, "A shard's log is told its range").
+   *Opening is apart from the control plane's log (2026-12-25):* it takes a second or more, and while the log waited for it no node confirmed a read
+   (`I-CS2`). Each node has one thread that opens and closes the shards of splits in the order of the log. Step 6 waits for it: the gateway's map of a
+   node names N only once N is open there. A shard that cannot be opened still stops that node's control plane.
 2. **Begin** (S's log): `{number, N, m}`, once N has a leader and a majority of its voters have opened it. S is `Splitting`.
    S keeps the highest number it has seen in a begin or an abort, and refuses a begin that is not above it. An abort is valid
    without a begin. Until the cut neither voters nor learners of S change: the leader refuses it, and the cut or the abort

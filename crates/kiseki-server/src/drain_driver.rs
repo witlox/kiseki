@@ -24,8 +24,10 @@
 //! The control plane keeps its voters, but a draining node does not lead it
 //! ([`control_heir`]).
 
+use crate::cluster_control::state_machine::ControlStateMachine;
 use kiseki_audit::{audit_text, AuditText, Reported};
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -447,19 +449,39 @@ type ChunkRows = Vec<(
     kiseki_log::raft::state_machine::ClusterChunkStateEntry,
 )>;
 
+/// Which nodes the shards are on, as this node knows it.
+struct Slots {
+    views: Vec<MembershipView>,
+    /// The splits that are about to make a shard.
+    splits: Vec<PreparedSplit>,
+    /// Whether the control plane knows of a shard that has no view here. A
+    /// split's shard can be recorded before this node has opened it.
+    unseen: bool,
+}
+
+impl Slots {
+    /// The views come first: a shard that is recorded in between is unseen.
+    async fn read(store: &RaftShardStore, state: &ControlStateMachine) -> Self {
+        let view = |s| Some((s, store.membership_view(s)?));
+        let views: HashMap<_, _> = store.shard_ids().into_iter().filter_map(view).collect();
+        let (made, splits) = state.shards_and_splits().await;
+        Self {
+            unseen: !made.iter().all(|s| views.contains_key(s)),
+            views: views.into_values().collect(),
+            splits,
+        }
+    }
+}
+
 /// D28k (`I-N5`), pure: a draining node may be evicted only when no shard
 /// keeps it in its Raft membership and no live chunk row places a slot on
-/// it. A shard whose rows could not be read counts as naming it. I-L17: nor
-/// while a shard that one of `splits` is about to make has a slot on it.
-pub(crate) fn drain_complete(
-    target: u64,
-    views: &[MembershipView],
-    rows_by_shard: &[Option<ChunkRows>],
-    splits: &[PreparedSplit],
-) -> bool {
+/// it. A shard whose members or rows could not be read counts as naming it.
+/// I-L17: nor while a shard that a split is about to make has a slot on it.
+fn drain_complete(target: u64, slots: &Slots, rows_by_shard: &[Option<ChunkRows>]) -> bool {
     let member = |p: &PreparedSplit| p.members.iter().any(|m| m.0 == target);
-    evictable(target, views)
-        && !splits.iter().any(member)
+    !slots.unseen
+        && evictable(target, &slots.views)
+        && !slots.splits.iter().any(member)
         && rows_by_shard
             .iter()
             .all(|rows| rows.as_ref().is_some_and(|r| !chunks_name(target, r)))
@@ -580,13 +602,7 @@ pub(crate) fn spawn_evictor(
                 continue;
             }
             let evicted = state.evicted_nodes().await;
-            // Before the views: what is recorded in between is in both.
-            let splits = state.prepared_splits().await;
-            let views: Vec<MembershipView> = store
-                .shard_ids()
-                .into_iter()
-                .filter_map(|s| store.membership_view(s))
-                .collect();
+            let slots = Slots::read(&store, &state).await;
             let draining = state.draining_nodes().await;
             first_seen.retain(|n, _| draining.contains(&kiseki_common::ids::NodeId(*n)));
             for node in draining {
@@ -598,7 +614,7 @@ pub(crate) fn spawn_evictor(
                     .or_insert_with(std::time::Instant::now);
                 // D28k (`I-N5`): no slot and no live chunk placement.
                 let rows = chunk_rows_by_shard(&store).await;
-                let done = drain_complete(node.0, &views, &rows, &splits);
+                let done = drain_complete(node.0, &slots, &rows);
                 let action = evictor_action(done, since.elapsed(), timeout);
                 let cmd = match action {
                     EvictorAction::Wait => continue,
@@ -760,9 +776,54 @@ mod tests {
             leader: NodeId(1),
             members: vec![NodeId(1), NodeId(2)],
         };
-        let no_slot = [view(1, &[1, 3, 4], &[], &[])];
-        assert!(drain_complete(2, &no_slot, &[], &[]));
-        assert!(!drain_complete(2, &no_slot, &[], &[split]));
+        let mut slots = slots(view(1, &[1, 3, 4], &[], &[]));
+        assert!(drain_complete(2, &slots, &[]));
+        slots.splits.push(split);
+        assert!(!drain_complete(2, &slots, &[]));
+        slots.splits.clear();
+        slots.unseen = true;
+        assert!(!drain_complete(2, &slots, &[]));
+    }
+
+    fn slots(view: MembershipView) -> Slots {
+        Slots {
+            views: vec![view],
+            splits: vec![],
+            unseen: false,
+        }
+    }
+
+    /// A split is recorded, and this node has not opened its shard yet: who
+    /// its voters are is not known here.
+    #[tokio::test]
+    async fn a_recorded_shard_that_is_not_open_here_is_unseen() {
+        use crate::cluster_control::commands::ShardRecord;
+        use crate::cluster_control::ControlCommand;
+        use kiseki_common::ids::{NodeId, OrgId, ShardId};
+        let id = |n| ShardId(uuid::Uuid::from_u128(n));
+        let store = RaftShardStore::new(1, std::collections::BTreeMap::new(), None);
+        let config = kiseki_log::ShardConfig::default();
+        store.create_shard(id(1), OrgId(uuid::Uuid::nil()), NodeId(1), config, None);
+        let state = ControlStateMachine::new();
+        let namespace = |name: &str, shard_id| ControlCommand::CreateNamespace {
+            namespace_id: name.into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards: vec![ShardRecord {
+                shard_id,
+                range_start: [0; 32],
+                range_end: [0xff; 32],
+                leader_node: NodeId(1),
+                members: vec![NodeId(1)],
+            }],
+            fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+        };
+        state.apply_for_tests(&namespace("open", id(1))).await;
+        let before = Slots::read(&store, &state).await;
+        assert!(!before.unseen && before.views.len() == 1);
+        state.apply_for_tests(&namespace("not yet", id(2))).await;
+        assert!(Slots::read(&store, &state).await.unseen);
+        // Its runtime must not end in async code.
+        std::mem::forget(store);
     }
 
     #[test]
@@ -924,24 +985,26 @@ mod tests {
                 },
             )
         };
-        let no_slot = [view(1, &[1, 3, 4], &[], &[])];
-        assert!(evictable(2, &no_slot), "fixture: node 2 holds no slot");
+        let no_slot = slots(view(1, &[1, 3, 4], &[], &[]));
+        assert!(
+            evictable(2, &no_slot.views),
+            "fixture: node 2 holds no slot"
+        );
         assert!(drain_complete(
             2,
             &no_slot,
             &[Some(vec![row(vec![1, 3, 4])])],
-            &[]
         ));
         assert!(
-            !drain_complete(2, &no_slot, &[Some(vec![row(vec![1, 2, 4])])], &[]),
+            !drain_complete(2, &no_slot, &[Some(vec![row(vec![1, 2, 4])])]),
             "a live chunk slot on the node must hold its eviction"
         );
         assert!(
-            !drain_complete(2, &no_slot, &[Some(Vec::new()), None], &[]),
+            !drain_complete(2, &no_slot, &[Some(Vec::new()), None]),
             "an unreadable shard must hold its eviction"
         );
-        let slot = [view(1, &[1, 2, 3], &[], &[])];
-        assert!(!drain_complete(2, &slot, &[Some(Vec::new())], &[]));
+        let slot = slots(view(1, &[1, 2, 3], &[], &[]));
+        assert!(!drain_complete(2, &slot, &[Some(Vec::new())]));
     }
 
     /// ADR-035 amendment: evict when done, abort past the bound, else wait.

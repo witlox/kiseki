@@ -1,15 +1,13 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
-index 0b81bd64..de344ce5 100644
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1201,7 +1201,9 @@ impl RaftStateMachine<C> for ControlStateMachine {
-         }
+@@ -1236,7 +1236,9 @@
          if let Some(hook) = self.apply_hook.as_ref() {
-             for cmd in &creations {
--                super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
-+                if let ControlCommand::CreateNamespace { namespace_id, tenant_id, fidelity, .. } = cmd {
-+                    hook.on_namespace_applied(namespace_id, *tenant_id, fidelity);
-+                }
-             }
-             // I-L17: parents first, then what is being split.
-             for (parent, new, members) in &children {
+             may_block(|| {
+                 for cmd in &creations {
+-                    super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
++                    if let ControlCommand::CreateNamespace { namespace_id, tenant_id, fidelity, .. } = cmd {
++                        hook.on_namespace_applied(namespace_id, *tenant_id, fidelity);
++                    }
+                 }
+                 // I-L17: parents first, then what is being split.
+                 for (parent, new, members) in &children {

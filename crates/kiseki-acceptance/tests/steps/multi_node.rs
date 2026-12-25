@@ -3690,13 +3690,20 @@ async fn given_ns_roles(w: &mut KisekiWorld) {
 #[when("the namespace shard's learner stops after it has applied them")]
 async fn when_learner_stops(w: &mut KisekiWorld) {
     let learner = paused_follower(w);
-    let status = shard_status(w, learner, &ns_shard_id(w)).await;
-    let applied = status_seq(&status, learner, "hydrator_applied_seq");
-    let tip = status_seq(&status, learner, "last_committed_seq");
-    assert!(
-        applied == tip && tip > 0,
-        "node-{learner} has applied {applied} of {tip}, so it does not have the old content"
-    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let applied = loop {
+        let status = shard_status(w, learner, &ns_shard_id(w)).await;
+        let applied = status_seq(&status, learner, "hydrator_applied_seq");
+        let tip = status_seq(&status, learner, "last_committed_seq");
+        if applied == tip && tip > 0 {
+            break applied;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node-{learner} has applied {applied} of {tip}, so it does not have the old content"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     w.cluster
         .name_index_state
         .insert("applied_at_stop".to_owned(), applied.to_string());
@@ -3704,13 +3711,23 @@ async fn when_learner_stops(w: &mut KisekiWorld) {
     guard.kill_node(learner).await.expect("kill the learner");
 }
 
+/// What the objects have after they were replaced the last time.
+fn new_content(w: &KisekiWorld, key: &str) -> String {
+    let round = &w.cluster.name_index_state["replaced_times"];
+    format!("new-{round}-{key}")
+}
+
 #[when("a client replaces all of the objects via the shard leader")]
 async fn when_objects_replaced(w: &mut KisekiWorld) {
+    let state = &mut w.cluster.name_index_state;
+    let times = state.entry("replaced_times".to_owned()).or_default();
+    times.push('i');
     let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
     let keys = written_keys(w);
     // The learner's stop may have moved the leadership.
     let gone = paused_follower(w);
     for k in &keys {
+        let new = new_content(w, k);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         'stored: loop {
             let targets: Vec<_> = cluster(w)
@@ -3720,7 +3737,7 @@ async fn when_objects_replaced(w: &mut KisekiWorld) {
                 .collect();
             for (base, http) in targets {
                 let put = http.put(format!("{base}/{bucket}/{k}"));
-                if let Ok(r) = put.body(format!("new-{k}")).send().await {
+                if let Ok(r) = put.body(new.clone()).send().await {
                     if r.status().is_success() {
                         break 'stored;
                     }
@@ -3772,7 +3789,8 @@ async fn then_pruned_past_stopped_learner(w: &mut KisekiWorld, secs: u64) {
 async fn when_learner_starts(w: &mut KisekiWorld) {
     let id = paused_follower(w);
     let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
-    let keys = written_keys(w);
+    let keys = written_keys(w).into_iter();
+    let keys: Vec<_> = keys.map(|k| (new_content(w, &k), k)).collect();
     let (base, http) = {
         let g = cluster(w);
         (g.node(id).s3_base.clone(), g.node(id).http.clone())
@@ -3781,12 +3799,12 @@ async fn when_learner_starts(w: &mut KisekiWorld) {
     let reads = tokio::spawn(async move {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         let mut stale = Vec::new();
-        for k in keys {
+        for (new, k) in keys {
             loop {
                 if let Ok(r) = http.get(format!("{base}/{bucket}/{k}")).send().await {
                     let status = r.status();
                     let body = r.text().await.unwrap_or_default();
-                    if status.is_success() && body == format!("new-{k}") {
+                    if status.is_success() && body == new {
                         break;
                     }
                     if status.is_success() || status.as_u16() == 404 {
@@ -3822,8 +3840,21 @@ async fn when_learner_starts(w: &mut KisekiWorld) {
 )]
 async fn then_nothing_old(w: &mut KisekiWorld) {
     let id = paused_follower(w);
-    let stale = &w.cluster.name_index_state["stale_answers"];
-    assert!(stale.is_empty(), "I-V1: node-{id} answered: {stale}");
+    // The prune is an entry of the Raft log too. A node that replays that log
+    // slowly can take up all that it missed before it comes to the prune, and
+    // then needs no base. That is right, but it is not what this is about.
+    for again in (0..4).rev() {
+        let stale = &w.cluster.name_index_state["stale_answers"];
+        assert!(stale.is_empty(), "I-V1: node-{id} answered: {stale}");
+        if again == 0 || base_installs(cluster(w).node(id)).await > 0 {
+            break;
+        }
+        eprintln!("node-{id} came back without a shard base; once more");
+        when_learner_stops(w).await;
+        when_objects_replaced(w).await;
+        then_pruned_past_stopped_learner(w, 60).await;
+        when_learner_starts(w).await;
+    }
     assert_installed_base(w, id).await;
 }
 

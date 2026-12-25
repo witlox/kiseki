@@ -30,6 +30,7 @@ pub mod commands;
 pub mod hold_registry;
 pub mod merges;
 pub mod metrics;
+pub(crate) mod opener;
 pub mod profile_watch;
 #[allow(missing_docs)]
 pub mod splits;

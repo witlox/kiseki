@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
-index 0b81bd64..cd1bb5f3 100644
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1205,7 +1205,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
-             }
-             // I-L17: parents first, then what is being split.
-             for (parent, new, members) in &children {
--                hook.on_shard_members(*new, members);
-+                let _ = members;
-                 hook.on_prepare_split(*parent, *new);
-             }
-             for new in given_up {
+@@ -1240,7 +1240,7 @@
+                 }
+                 // I-L17: parents first, then what is being split.
+                 for (parent, new, members) in &children {
+-                    hook.on_shard_members(*new, members);
++                    let _ = members;
+                     hook.on_prepare_split(*parent, *new);
+                 }
+                 for (_, new, _) in children.iter().filter(|c| !reserved.contains(&c.1)) {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -611,7 +611,7 @@
+ fn may_block(f: impl FnOnce()) {
+     use tokio::runtime::{Handle, RuntimeFlavor};
+     let flavor = Handle::try_current().map(|here| here.runtime_flavor());
+-    if matches!(flavor, Ok(RuntimeFlavor::MultiThread)) {
++    if matches!(flavor, Ok(RuntimeFlavor::MultiThread)) && false {
+         tokio::task::block_in_place(f);
+     } else {
+         f();
