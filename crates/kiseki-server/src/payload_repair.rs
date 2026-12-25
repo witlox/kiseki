@@ -52,7 +52,16 @@ async fn repair(
     fn text(e: impl std::fmt::Display) -> String {
         e.to_string()
     }
-    let states = log.cluster_chunk_state_iter(shard).await.map_err(text)?;
+    let mut states = log.cluster_chunk_state_iter(shard).await.map_err(text)?;
+    // The references of a row that came with a split are counted where it was
+    // (ADR-033 §3a). One that is not hosted here says nothing.
+    for split in log.shard_health(shard).await.map_err(text)?.born {
+        states.extend(
+            log.cluster_chunk_state_iter(split.of)
+                .await
+                .unwrap_or_default(),
+        );
+    }
     let in_chunk_store: HashSet<_> = states
         .into_iter()
         .filter(|(_, _, state)| !state.tombstoned)
@@ -201,6 +210,7 @@ mod tests {
             chunk_locations: Vec::new(),
             node: kiseki_composition::node::Node::default(),
             hashed_key: [0; 32],
+            refs_in: None,
         };
         let mut packed = row(tenant, &[3, 4]);
         packed.chunk_locations = vec![

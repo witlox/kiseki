@@ -276,7 +276,7 @@ async fn a_shard_base_keeps_names_sealed_and_checks_the_key() {
         backend
             .apply_hydration_batch(HydrationBatch::advance(SHARD, SequenceNumber(0)))
             .unwrap();
-        backend.install_shard_base(base.clone()).unwrap();
+        backend.install_shard_base(base.clone(), &[]).unwrap();
         assert_eq!(backend.name_check(NS).unwrap(), Some(key().check()));
         let name = format!("{NAME}-0");
         let store = CompositionStore::with_storage(backend);
@@ -288,7 +288,7 @@ async fn a_shard_base_keeps_names_sealed_and_checks_the_key() {
         let mut other = base.clone();
         other.name_checks = vec![(NS, key_from([0x43; 32]).check())];
         assert!(matches!(
-            store.with_storage_locked(|s| s.install_shard_base(other)),
+            store.with_storage_locked(|s| s.install_shard_base(other, &[])),
             Err(PersistentStoreError::NameKeyMismatch(ns)) if ns == NS
         ));
         assert_eq!(store.lookup_by_name(NS, &name, &key()).unwrap(), Some(id));

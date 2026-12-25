@@ -407,6 +407,10 @@ impl LogOps for InstrumentedLogOps {
         self.inner.payloads_owed(shard_id)
     }
 
+    fn owe_payloads(&self, shard_id: ShardId, upto: SequenceNumber) -> Result<(), LogError> {
+        self.inner.owe_payloads(shard_id, upto)
+    }
+
     fn payloads_fetched(&self, shard_id: ShardId) -> u64 {
         self.inner.payloads_fetched(shard_id)
     }

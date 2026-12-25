@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..68fee0f7 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1572,10 +1572,7 @@
-     };
-     // Apply against the staged-or-durable view; the same composition
-     // can appear in an earlier Create + this Migrate in one batch.
+@@ -1896,10 +1896,7 @@ fn stage_migrate_chunk_locations(
+         Ok(true) => return ELSEWHERE,
+         Err(e) => return lookup_failed(&e),
+     }
 -    let row = match staging.view(store, decoded.composition_id) {
 -        Ok(row) => row,
 -        Err(e) => return lookup_failed(&e),

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::inline_store::InlineStore;
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
@@ -73,6 +74,21 @@ fn intent(shard_id: ShardId, n: u32, upper: bool) -> WriteIntent {
     }
 }
 
+#[derive(Default)]
+struct Bytes(std::sync::Mutex<BTreeMap<[u8; 32], Vec<u8>>>);
+
+impl InlineStore for Bytes {
+    fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+        Ok(self.0.lock().unwrap().insert(*key, data.to_vec()).is_none())
+    }
+    fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().get(key).cloned())
+    }
+    fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+        Ok(self.0.lock().unwrap().remove(key).is_some())
+    }
+}
+
 struct Cluster {
     peers: BTreeMap<u64, String>,
     dirs: BTreeMap<u64, tempfile::TempDir>,
@@ -99,7 +115,8 @@ impl Cluster {
 
     fn start(&mut self, node: u64) {
         let dir = Some(self.dirs[&node].path().to_path_buf());
-        let store = RaftShardStore::new(node, self.peers.clone(), dir);
+        let store = RaftShardStore::new(node, self.peers.clone(), dir)
+            .with_inline_store(std::sync::Arc::new(Bytes::default()));
         let addr = Some(self.peers[&node].as_str());
         store.create_shard(S, TENANT, NodeId(node), ShardConfig::default(), addr);
         self.up.insert(node, store);
@@ -222,6 +239,8 @@ fn a_split_under_load_loses_and_doubles_no_acknowledged_write() {
         "{refused:?}"
     );
     let part = cluster.splits(1).child(5).unwrap().clone();
+    let health = cluster.up[&1].shard_health(S);
+    assert_eq!(cluster.rt.block_on(health).unwrap().children, [N]);
     let cut = part.cut.0;
     let key = |w: &WriteIntent| w.append.delta.hashed_key;
     eventually("all acknowledged writes in the log, once", || {
@@ -249,8 +268,26 @@ fn a_split_under_load_loses_and_doubles_no_acknowledged_write() {
     assert_eq!((born[0].0, born[0].1), (cut + 1, OperationType::ShardBirth));
     assert!(born.iter().all(|(_, _, k)| *k != key(&copy)));
 
-    // A node that restarts knows both.
+    // I-SF5. The new shard's log does not have what was before the cut. A node
+    // whose rows have not come yet does not know what it lacks, whatever its
+    // log says. Another one, that is away, may have it.
     drop(cluster.up.remove(&3));
+    let node = &cluster.up[&1];
+    let holders = || cluster.rt.block_on(node.base_holders(N, &NODES)).unwrap();
+    let nowhere = || {
+        let ask = node.fetch_missing_payloads(N, vec![[7; 32]], cut);
+        cluster.rt.block_on(ask).unwrap().nowhere
+    };
+    let at = |of: u64, seq| {
+        let seq = SequenceNumber(seq);
+        cluster.up[&of].report_consumer_position(N, "hydrator", seq);
+    };
+    at(2, cut - 1);
+    assert_eq!((holders(), nowhere()), ([].into(), false));
+    at(2, cut);
+    assert_eq!((holders(), nowhere()), ([2].into(), true));
+
+    // A node that restarts knows both.
     cluster.start(3);
     cluster.up[&3].create_child_shard(N, TENANT, S, Some(&cluster.peers[&3]));
     eventually("the restarted node", || {

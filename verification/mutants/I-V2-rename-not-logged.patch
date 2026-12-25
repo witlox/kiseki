@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..068ce5e6 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4124,7 +4124,7 @@
-             .ok_or_else(|| composition_missing(change.file))?
-             .object;
-         let object = self.owned_object(tenant_id, ns, object.id, confirmed)?;
+@@ -4546,7 +4546,7 @@ impl GatewayOps for InMemoryGateway {
+             self.owned_object(tenant_id, ns, found.object.id, confirmed)
+         };
+         let mut object = find()?;
 -        let Some(log) = self.compositions.log() else {
 +        let Some(log) = self.compositions.log().filter(|_| false) else { // MUTANT
              let comps = self.compositions.as_ref();

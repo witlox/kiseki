@@ -1,11 +1,12 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3007,6 +3007,7 @@
-                 Some((log, shard)) if log.counts_chunk_references() => {
-                     self.decrement_cluster_refcount(log.as_ref(), shard, tenant_id, *chunk_id)
-                         .await;
-+                    let _ = self.chunks.delete_distributed(chunk_id, tenant_id).await; // MUTANT
-                 }
-                 _ => {
-                     let _ = self.chunks.decrement_refcount(chunk_id).await;
+diff --git a/crates/kiseki-gateway/src/logged_change.rs b/crates/kiseki-gateway/src/logged_change.rs
+index 6439707e..f1417b35 100644
+--- a/crates/kiseki-gateway/src/logged_change.rs
++++ b/crates/kiseki-gateway/src/logged_change.rs
+@@ -127,6 +127,7 @@ impl ChangeSender {
+                 let shard = removed.counted_in;
+                 self.decrement_cluster_refcount(self.log.as_ref(), shard, tenant_id, *chunk_id)
+                     .await;
++                let _ = self.chunks.delete_distributed(chunk_id, tenant_id).await; // MUTANT
+             } else {
+                 let _ = self.chunks.decrement_refcount(chunk_id).await;
+             }

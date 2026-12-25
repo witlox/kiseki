@@ -40,8 +40,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, SequenceNumber, ShardId};
+use kiseki_common::shard_range::key_in_shard_range_bytes32;
 use kiseki_log::delta::{Delta, OperationType};
 use kiseki_log::shard_kernel::hydrator_admits;
+use kiseki_log::splitting::{Born, CutNote};
 use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
 use crate::composition::{
@@ -49,11 +51,12 @@ use crate::composition::{
     decode_composition_update_payload, Composition, CompositionStore,
     COMPOSITION_DELETE_PAYLOAD_LEN, INLINE_DATA_THRESHOLD,
 };
+use crate::hydration_signal::{Judged, Outcome, Removed};
 use crate::metrics::{skip_reason, CompositionMetrics};
 use crate::naming::{NameKeySource, NameToken, SealedName};
 use crate::node::{NameCondition, NamedChange, Node};
 use crate::persistent::storage::lww_accepts_bind;
-use crate::persistent::{HydrationBatch, NameOp, PersistentStoreError};
+use crate::persistent::{GivenPart, HydrationBatch, NameOp, PersistentStoreError};
 use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
@@ -62,8 +65,8 @@ use kiseki_log::intent::PerspectiveSeq;
 /// functions see the effects of earlier deltas in the same batch
 /// (e.g. Update of a comp that was Created earlier in the same poll
 /// — the Update needs to see the staged Create, not the empty store).
-#[derive(Default)]
 struct Staging {
+    shard: ShardId,
     /// `comp_id` → composition value, keyed for in-batch lookup.
     /// `puts` and `removes` are mutually exclusive: a remove
     /// supersedes any earlier put in the same batch.
@@ -92,8 +95,10 @@ struct Staging {
     /// to `Cold`. The eviction hook reads this on commit + decrements
     /// the local chunk-store refcount on each id (I-SE4).
     migrated_chunk_evictions: Vec<kiseki_common::ids::ChunkId>,
-    /// Whether each change with a condition was made, by its id.
-    outcomes: Vec<(uuid::Uuid, bool)>,
+    /// What became of each delete, and of each change with a condition.
+    outcomes: Vec<(Judged, Outcome)>,
+    /// The references that go with the rows those removed.
+    removed: Vec<(Judged, Removed)>,
 }
 
 type NameKeyOf = (NamespaceId, NameToken);
@@ -233,6 +238,57 @@ impl NamesNow {
 }
 
 impl Staging {
+    fn new(shard: ShardId) -> Self {
+        Self {
+            shard,
+            puts: HashMap::new(),
+            removes: HashSet::new(),
+            owned: HashSet::new(),
+            name_ops: Vec::new(),
+            names: NamesNow::default(),
+            namespace_inserts: Vec::new(),
+            migrated_chunk_evictions: Vec::new(),
+            outcomes: Vec::new(),
+            removed: Vec::new(),
+        }
+    }
+
+    /// Whether the row of `id` is another shard's (ADR-033 §3a). Then this
+    /// log's entries change nothing of it: they have no order with that
+    /// shard's, and nodes would come to different rows.
+    fn is_elsewhere(
+        &self,
+        store: &CompositionStore,
+        id: CompositionId,
+    ) -> Result<bool, PersistentStoreError> {
+        if self.puts.contains_key(&id) || self.removes.contains(&id) || self.owned.contains(&id) {
+            return Ok(false);
+        }
+        let owner = store.with_storage_locked(|s| s.owner_of(id))?;
+        Ok(owner.is_some_and(|shard| shard != self.shard))
+    }
+
+    /// Remove the row that `by` found.
+    fn remove_by(&mut self, store: &CompositionStore, by: Judged, row: &Composition) {
+        let removed = Removed {
+            chunks: store.released_with(row),
+            counted_in: row.refs_in.unwrap_or(self.shard),
+        };
+        self.removed.push((by, removed));
+        self.remove(row.id);
+    }
+
+    /// Whether the shard has given away the part that has `key`.
+    fn gave_away(
+        &self,
+        store: &CompositionStore,
+        key: &[u8; 32],
+    ) -> Result<bool, PersistentStoreError> {
+        let given = store.with_storage_locked(|s| s.given(self.shard))?;
+        let has = |part: &GivenPart| key_in_shard_range_bytes32(key, &part.start, &part.end);
+        Ok(given.iter().any(has))
+    }
+
     /// The owner and shard of a namespace. First in this batch's staged ones
     /// (ADR-040 Phase 18: a `NamespaceCreate` delta may immediately precede the
     /// Create in the same poll), then in the registered ones.
@@ -303,8 +359,8 @@ impl Staging {
             .map(|(object, _)| object))
     }
 
-    /// The name and the node of a Create whose condition holds. `None`: it does
-    /// not, and every node decides that alike.
+    /// The name and the node of a Create whose condition holds. Else why it
+    /// does nothing, and every node decides that alike.
     fn judge(
         &mut self,
         store: &CompositionStore,
@@ -312,14 +368,18 @@ impl Staging {
         name: Option<SealedName>,
         node: Node,
         condition: NameCondition,
-    ) -> Result<Option<(Option<SealedName>, Node)>, PersistentStoreError> {
+    ) -> Result<Result<(Option<SealedName>, Node), Outcome>, PersistentStoreError> {
         match (condition, name) {
             (NameCondition::Absent, Some(name)) => {
                 let taken = self.name_now(store, ns, &name.token)?.is_some();
-                Ok((!taken).then_some((Some(name), node)))
+                Ok(if taken {
+                    Err(Outcome::Refused)
+                } else {
+                    Ok((Some(name), node))
+                })
             }
             (NameCondition::Continues(file), _) => self.next_version(store, ns, file),
-            (_, name) => Ok(Some((name, node))),
+            (_, name) => Ok(Ok((name, node))),
         }
     }
 
@@ -332,14 +392,17 @@ impl Staging {
         store: &CompositionStore,
         ns: NamespaceId,
         file: CompositionId,
-    ) -> Result<Option<(Option<SealedName>, Node)>, PersistentStoreError> {
+    ) -> Result<Result<(Option<SealedName>, Node), Outcome>, PersistentStoreError> {
         self.names.catch_up(store, &self.name_ops)?;
         let Some((in_ns, name, object)) = self.names.file(store, file)? else {
-            return Ok(None);
+            return Ok(Err(Outcome::Refused));
         };
+        if self.is_elsewhere(store, object)? {
+            return Ok(Err(Outcome::Elsewhere));
+        }
         let row = self.view(store, object)?;
         let Some(row) = row.filter(|row| in_ns == ns && row.node.is_file()) else {
-            return Ok(None);
+            return Ok(Err(Outcome::Refused));
         };
         if row.size == 0 && row.chunks.is_empty() {
             // The row alone: its successor finds the file by the name.
@@ -347,7 +410,7 @@ impl Staging {
             self.owned.remove(&object);
             self.removes.insert(object);
         }
-        Ok(Some((Some(name), row.node)))
+        Ok(Ok((Some(name), row.node)))
     }
 
     /// Stage a name bind for the hydration batch.
@@ -386,6 +449,11 @@ impl Staging {
 /// A name cannot be sealed yet.
 const NO_KEY: DeltaOutcome = DeltaOutcome::TransientSkip {
     reason: skip_reason::TENANT_KEY_UNAVAILABLE,
+};
+
+/// The entry is about a row that went to another shard.
+const ELSEWHERE: DeltaOutcome = DeltaOutcome::PermanentSkip {
+    reason: skip_reason::ROW_ELSEWHERE,
 };
 
 /// Per-poll outcome for a single delta. See ADR-040 §D5.1 + I-CP6.
@@ -488,7 +556,13 @@ pub struct CompositionHydrator {
     base_fetch: Option<crate::base_transfer::BaseFetchFn>,
     /// When the last pull was attempted, for [`BASE_PULL_INTERVAL`].
     last_base_pull: Option<std::time::Instant>,
+    /// Since when it waits for another shard ([`Self::waits`]), or when it last
+    /// said so.
+    waits_since: Option<std::time::Instant>,
 }
+
+/// How long a shard waits for another one at a cut before the node says so.
+const ROWS_WAIT_ALARM: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// ADR-040 §D6.2: minimum time between two base pulls by one halted
 /// hydrator.
@@ -519,6 +593,7 @@ impl CompositionHydrator {
             names: None,
             base_fetch: None,
             last_base_pull: None,
+            waits_since: None,
         };
         hydrator.read_position();
         hydrator
@@ -580,10 +655,26 @@ impl CompositionHydrator {
         {
             return 0;
         }
-        self.last_base_pull = Some(std::time::Instant::now());
         let shard_id = self.shard_id;
+        let Some(born) = self.born(log).await else {
+            return 0;
+        };
+        let base_from = self
+            .compositions
+            .with_storage_locked(|s| s.base_from(shard_id));
+        let Ok(base_from) = base_from else {
+            return 0;
+        };
+        if self.awaits_its_rows(log, &born).await {
+            return 0;
+        }
+        self.last_base_pull = Some(std::time::Instant::now());
         let useful = match log.earliest_visible_seq(shard_id).await {
-            Ok(e) => e.0.saturating_sub(1).max(self.last_applied_cache.0 + 1),
+            Ok(e) => {
+                e.0.saturating_sub(1)
+                    .max(self.last_applied_cache.0 + 1)
+                    .max(base_from.0)
+            }
             Err(e) => {
                 tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: earliest_visible_seq failed; no base pulled");
                 return 0;
@@ -597,7 +688,7 @@ impl CompositionHydrator {
             }
         };
         let p = base.last_applied;
-        if p.0 <= self.last_applied_cache.0 {
+        if p.0 <= self.last_applied_cache.0 || p < base_from {
             tracing::warn!(shard = %shard_id.0, base = p.0, at = self.last_applied_cache.0, "composition hydrator: pulled base is not ahead of us; not installed");
             return 0;
         }
@@ -612,13 +703,25 @@ impl CompositionHydrator {
             tracing::warn!(shard = %shard_id.0, base = p.0, earliest = earliest.0, "composition hydrator: pulled base ends before the retained log starts; not installed");
             return 0;
         }
+        // The pull took a while.
+        if self.awaits_its_rows(log, &born).await {
+            return 0;
+        }
+        // I-SF5: the log of a shard that comes from a split does not have the
+        // bytes of the small objects from before that.
+        if !born.is_empty() {
+            if let Err(e) = log.owe_payloads(shard_id, p) {
+                tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: cannot note that bytes are missing; base not installed");
+                return 0;
+            }
+        }
         let rows = base.compositions.len() as u64;
         self.compositions
             .applying(shard_id, self.last_applied_cache);
         let namespaces = base.namespaces.clone();
         let installed = self
             .compositions
-            .with_storage_locked(|s| s.install_shard_base(base));
+            .with_storage_locked(|s| s.install_shard_base(base, &born));
         if let Err(e) = installed {
             tracing::error!(shard = %shard_id.0, error = %e, "composition hydrator: shard base install failed; still halted");
             return 0;
@@ -900,6 +1003,7 @@ impl CompositionHydrator {
         if !self.read_position() {
             return 0;
         }
+        self.was_given_rows();
         // Cheap cache check; the durable flag was read into halted_cache
         // either at boot or by the prior poll's commit.
         if self.halted_cache {
@@ -920,6 +1024,20 @@ impl CompositionHydrator {
         }
 
         let from = SequenceNumber(self.last_applied_cache.0.saturating_add(1));
+        // A shard that comes from this one is further here than this one.
+        let base_from = self
+            .compositions
+            .with_storage_locked(|s| s.base_from(shard_id));
+        match base_from {
+            Ok(cut) if cut > self.last_applied_cache => {
+                return self.enter_halt_mode(shard_id, from.0, cut.0 + 1);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: cannot read the store; will retry");
+                return 0;
+            }
+        }
         // Bounded batch to keep backend commit duration reasonable.
         // Window size = `KISEKI_HYDRATOR_BATCH` (#231): all deltas in
         // the window land in ONE atomic backend commit + ONE fsync, so
@@ -952,6 +1070,10 @@ impl CompositionHydrator {
         // halt flag.
         if let Some(first) = deltas.first() {
             if first.header.sequence.0 > from.0 {
+                match self.born(log).await {
+                    Some(born) if !self.awaits_its_rows(log, &born).await => {}
+                    _ => return 0,
+                }
                 return self.enter_halt_mode(shard_id, from.0, first.header.sequence.0);
             }
         } else {
@@ -961,6 +1083,10 @@ impl CompositionHydrator {
             // `hydrator_does_not_halt_on_advanced_tip_without_compaction_evidence`.
             if let Ok(earliest) = log.earliest_visible_seq(shard_id).await {
                 if earliest.0 > from.0 {
+                    match self.born(log).await {
+                        Some(born) if !self.awaits_its_rows(log, &born).await => {}
+                        _ => return 0,
+                    }
                     return self.enter_halt_mode(shard_id, from.0, earliest.0);
                 }
             }
@@ -981,7 +1107,7 @@ impl CompositionHydrator {
         let prior_stuck_state =
             store.with_storage_locked(|s| s.stuck_state(shard_id).ok().flatten());
 
-        let mut staging = Staging::default();
+        let mut staging = Staging::new(shard_id);
         let mut last_applied_in_batch = self.last_applied_cache;
         let mut applied_count: u64 = 0;
         let mut new_stuck_state: Option<(SequenceNumber, u32)> = None;
@@ -1017,7 +1143,7 @@ impl CompositionHydrator {
                         OperationType::Delete
                             if delta.payload.ciphertext.len() == COMPOSITION_DELETE_PAYLOAD_LEN =>
                         {
-                            stage_delete(&mut staging, delta)
+                            stage_delete(store, &mut staging, delta)
                         }
                         OperationType::Delete | OperationType::Rename => {
                             match self.open_change(store, &staging, delta).await {
@@ -1037,11 +1163,20 @@ impl CompositionHydrator {
                         OperationType::SetAttribute | OperationType::Finalize => {
                             DeltaOutcome::Applied
                         }
-                        OperationType::ShardCut | OperationType::ShardBirth => {
-                            DeltaOutcome::TransientSkip {
-                                reason: skip_reason::SPLIT_NOT_SUPPORTED,
-                            }
+                        // Alone, after all that comes before it.
+                        OperationType::ShardCut
+                            if last_applied_in_batch != self.last_applied_cache =>
+                        {
+                            break;
                         }
+                        OperationType::ShardCut => match CutNote::of(delta) {
+                            Some(note) => return self.give_rows(log, &note, delta.header.sequence),
+                            None => DeltaOutcome::TransientSkip {
+                                reason: skip_reason::CUT_UNREADABLE,
+                            },
+                        },
+                        // Its rows came with the cut.
+                        OperationType::ShardBirth => DeltaOutcome::Applied,
                     }
                 }
             };
@@ -1189,6 +1324,7 @@ impl CompositionHydrator {
         // doesn't release chunks that are still hot-tier-only.
         let migrated_for_eviction = batch.migrated_chunk_evictions.clone();
         store.hydration().note_outcomes(staging.outcomes);
+        store.hydration().note_removed(staging.removed);
         store.applying(shard_id, self.last_applied_cache);
         let apply_result = store.with_storage_locked(|s| {
             // ADR-047 hot-path timer (hydrator.persistent_apply_batch)
@@ -1253,6 +1389,114 @@ impl CompositionHydrator {
             );
         }
         applied_count
+    }
+
+    /// The splits this shard comes from. `None`: not to be learnt now.
+    async fn born(&self, log: &(impl LogOps + ?Sized)) -> Option<Vec<Born>> {
+        Some(log.shard_health(self.shard_id).await.ok()?.born)
+    }
+
+    /// The log cut this shard: hand the rows of the part over (ADR-033 §3a).
+    fn give_rows(
+        &mut self,
+        log: &(impl LogOps + ?Sized),
+        note: &CutNote,
+        cut: SequenceNumber,
+    ) -> u64 {
+        let part = GivenPart {
+            from: self.shard_id,
+            to: note.child,
+            start: note.start,
+            end: note.end,
+            cut,
+        };
+        // I-SF5: if bytes of small objects are missing here, some may be those of
+        // the rows that go. From now on the new shard's members are asked.
+        if log.payloads_owed(part.from).is_some() {
+            if let Err(e) = log.owe_payloads(part.to, cut) {
+                self.waits(&format!(
+                    "for shard {}, to note there that small objects' bytes are missing: {e}",
+                    part.to.0
+                ));
+                return 0;
+            }
+        }
+        let store: &CompositionStore = self.compositions.as_ref();
+        store.applying(part.from, self.last_applied_cache);
+        store.applying(part.to, SequenceNumber(0));
+        if let Err(e) = store.with_storage_locked(|s| s.give_rows(&part)) {
+            tracing::warn!(shard = %part.from.0, to = %part.to.0, error = %e, "composition hydrator: rows not given to the new shard; will retry");
+            return 0;
+        }
+        store.clear_cache();
+        // This order: who sees the cut applied in the old shard finds the new
+        // one's position ([`Self::awaits_its_rows`]).
+        store.set_applied(part.to, cut);
+        store.set_applied(part.from, cut);
+        self.last_applied_cache = cut;
+        if let Some(m) = &self.metrics {
+            m.set_shard_stalled(part.from, false);
+        }
+        self.waits_since = None;
+        tracing::info!(shard = %part.from.0, to = %part.to.0, cut = cut.0, "composition hydrator: gave the rows of a part to the new shard");
+        1
+    }
+
+    /// The cut of a shard that this one comes from brought it further, a halt
+    /// for want of a base included.
+    fn was_given_rows(&mut self) -> bool {
+        let given = self.compositions.applied(self.shard_id);
+        let given = given.unwrap_or(self.last_applied_cache);
+        let further = given > self.last_applied_cache;
+        if further {
+            self.last_applied_cache = given;
+            self.halted_cache = false;
+            if let Some(m) = self.metrics.as_ref().filter(|_| self.waits_since.is_some()) {
+                m.set_shard_stalled(self.shard_id, false);
+            }
+            self.waits_since = None;
+        }
+        further
+    }
+
+    /// The log begins behind a gap. Whether that is a birth, and the rows from
+    /// before it are still to come from this node's copy of a shard that this
+    /// one comes from (ADR-033 §3a). If this node has none, or has one from
+    /// behind the cut, only a base brings them.
+    async fn awaits_its_rows(&mut self, log: &(impl LogOps + ?Sized), born: &[Born]) -> bool {
+        let here = self.last_applied_cache;
+        for split in born.iter().filter(|b| here < b.cut) {
+            let Ok(there) = self.compositions.applied(split.of) else {
+                return true;
+            };
+            // After that one: the cut sets this one first.
+            if self.was_given_rows() {
+                return true;
+            }
+            if there < split.cut && (there.0 > 0 || log.shard_health(split.of).await.is_ok()) {
+                self.waits(&format!(
+                    "for the rows from shard {}, which is at {} and gives them at {}",
+                    split.of.0, there.0, split.cut.0
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// It cannot go on yet, and `what` says why. After a while that is said
+    /// aloud.
+    fn waits(&mut self, what: &str) {
+        let now = std::time::Instant::now();
+        let since = *self.waits_since.get_or_insert(now);
+        if now.duration_since(since) < ROWS_WAIT_ALARM {
+            return;
+        }
+        self.waits_since = Some(now);
+        if let Some(m) = &self.metrics {
+            m.set_shard_stalled(self.shard_id, true);
+        }
+        tracing::warn!(shard = %self.shard_id.0, "composition hydrator: still waits {what}");
     }
 
     fn enter_halt_mode(
@@ -1355,20 +1599,35 @@ fn stage_create(
         Err(e) => return lookup_failed(&e),
     };
     let at = delta.header.sequence;
+    let elsewhere = match staging.is_elsewhere(store, comp_id) {
+        Ok(elsewhere) => there && elsewhere,
+        Err(e) => return lookup_failed(&e),
+    };
+    if elsewhere {
+        // Applied before the row went to that shard.
+        if condition != NameCondition::Any {
+            staging
+                .outcomes
+                .push((Judged::Change(comp_id.0), Outcome::Made));
+        }
+        return DeltaOutcome::Applied;
+    }
     if there && condition != NameCondition::Any {
         // Applied before. The file may have a later version or another name by
         // now, and what has this one may be another's.
         staging.owned.insert(comp_id);
-        staging.outcomes.push((comp_id.0, true));
+        staging
+            .outcomes
+            .push((Judged::Change(comp_id.0), Outcome::Made));
         return DeltaOutcome::Applied;
     }
     let at_ms = node.at_ms;
     let judged = staging.judge(store, namespace_id, name, node, condition);
     let (name, node) = match judged {
-        Ok(Some((name, node))) => (name, Node { at_ms, ..node }),
+        Ok(Ok((name, node))) => (name, Node { at_ms, ..node }),
         // The gateway that logged it finds the outcome.
-        Ok(None) => {
-            staging.outcomes.push((comp_id.0, false));
+        Ok(Err(outcome)) => {
+            staging.outcomes.push((Judged::Change(comp_id.0), outcome));
             return DeltaOutcome::Applied;
         }
         Err(e) => return lookup_failed(&e),
@@ -1410,7 +1669,9 @@ fn stage_create(
         };
     };
     if condition != NameCondition::Any {
-        staging.outcomes.push((comp_id.0, true));
+        staging
+            .outcomes
+            .push((Judged::Change(comp_id.0), Outcome::Made));
     }
     let chunks = delta.header.chunk_refs.clone();
     let has_inline_data = chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD;
@@ -1438,6 +1699,7 @@ fn stage_create(
         chunk_locations: Vec::new(),
         node,
         hashed_key: delta.header.hashed_key,
+        refs_in: None,
     });
     if let Some(name) = name {
         // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create
@@ -1462,6 +1724,11 @@ fn stage_update(
         };
     };
     let chunks = delta.header.chunk_refs.clone();
+    match staging.is_elsewhere(store, comp_id) {
+        Ok(false) => {}
+        Ok(true) => return ELSEWHERE,
+        Err(e) => return lookup_failed(&e),
+    }
     let row = match staging.view(store, comp_id) {
         Ok(row) => row,
         Err(e) => return lookup_failed(&e),
@@ -1488,7 +1755,11 @@ fn stage_update(
     DeltaOutcome::Applied
 }
 
-fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> DeltaOutcome {
+fn stage_delete(
+    store: &CompositionStore,
+    staging: &mut Staging,
+    delta: &kiseki_log::delta::Delta,
+) -> DeltaOutcome {
     let Some(comp_id) = decode_composition_delete_payload(&delta.payload.ciphertext) else {
         return DeltaOutcome::PermanentSkip {
             reason: "delete_payload_decode",
@@ -1498,7 +1769,18 @@ fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> Delt
     // GET-by-key after the delete would resolve to a composition that is
     // gone. Deletes come from the synchronous path only (ADR-014) and carry
     // no `PerspectiveSeq`; Raft order decides.
-    staging.remove(comp_id);
+    let entry = Judged::Entry(staging.shard, delta.header.sequence);
+    let row = staging.view(store, comp_id);
+    let outcome = match row.and_then(|row| Ok((row, staging.is_elsewhere(store, comp_id)?))) {
+        Ok((Some(_), true)) => Outcome::Elsewhere,
+        Ok((Some(row), false)) => {
+            staging.remove_by(store, entry, &row);
+            Outcome::Made
+        }
+        Ok((None, _)) => Outcome::Refused,
+        Err(e) => return lookup_failed(&e),
+    };
+    staging.outcomes.push((entry, outcome));
     DeltaOutcome::Applied
 }
 
@@ -1518,32 +1800,47 @@ fn stage_change(
 ) -> DeltaOutcome {
     let id = change.id;
     match try_change(store, staging, change) {
-        Ok(made) => {
-            staging.outcomes.push((id, made));
+        Ok(outcome) => {
+            staging.outcomes.push((Judged::Change(id), outcome));
             DeltaOutcome::Applied
         }
         Err(e) => lookup_failed(&e),
     }
 }
 
-/// Whether the change was made. Nothing is staged if it was not.
+/// What becomes of the change. Nothing is staged if it is not made.
 fn try_change(
     store: &CompositionStore,
     staging: &mut Staging,
     change: ChangeRow,
-) -> Result<bool, PersistentStoreError> {
+) -> Result<Outcome, PersistentStoreError> {
     let ChangeRow {
-        ns, file, name, to, ..
+        id,
+        ns,
+        file,
+        name,
+        to,
     } = change;
     let Some(object) = staging.has_name(store, ns, &name.token, file)? else {
-        return Ok(false);
+        return Ok(Outcome::Refused);
     };
+    if staging.is_elsewhere(store, object)? {
+        return Ok(Outcome::Elsewhere);
+    }
     let Some(to) = to else {
-        staging.remove(object);
-        return Ok(true);
+        // A flush may have been first in the log: then this removes what that
+        // stored, and not the object that the sender saw.
+        if let Some(row) = staging.view(store, object)? {
+            staging.remove_by(store, Judged::Change(id), &row);
+        }
+        return Ok(Outcome::Made);
     };
+    // Its gateway did not know of the cut: the two are in different shards now.
+    if staging.gave_away(store, &to.token.0)? {
+        return Ok(Outcome::Elsewhere);
+    }
     let Some(moved) = staging.view(store, object)? else {
-        return Ok(false);
+        return Ok(Outcome::Refused);
     };
     let replaced = match staging.name_now(store, ns, &to.token)? {
         Some((id, _)) if id != object => staging.view(store, id)?,
@@ -1553,7 +1850,7 @@ fn try_change(
         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
         // The gateway looked before, but one may have been made since.
         if gone.node.is_directory() != moved.node.is_directory() {
-            return Ok(false);
+            return Ok(Outcome::Refused);
         }
         // A directory or a symlink exists only by its name.
         if !gone.node.is_file() {
@@ -1562,7 +1859,7 @@ fn try_change(
     }
     // The store drops the name the object had, and its file goes along.
     staging.bind_name(ns, to, object, object, None);
-    Ok(true)
+    Ok(Outcome::Made)
 }
 
 /// ADR-048 — apply a `MigrateChunkLocations` delta. Flips the
@@ -1593,6 +1890,12 @@ fn stage_migrate_chunk_locations(
     };
     // Apply against the staged-or-durable view; the same composition
     // can appear in an earlier Create + this Migrate in one batch.
+    match staging.is_elsewhere(store, decoded.composition_id) {
+        Ok(false) => {}
+        // The compactor finds it again, in the shard it is in.
+        Ok(true) => return ELSEWHERE,
+        Err(e) => return lookup_failed(&e),
+    }
     let row = match staging.view(store, decoded.composition_id) {
         Ok(row) => row,
         Err(e) => return lookup_failed(&e),
@@ -2510,6 +2813,22 @@ mod tests {
         earliest_visible: kiseki_common::ids::SequenceNumber,
         shard_id: ShardId,
         tenant_id: OrgId,
+        born: Vec<Born>,
+        /// The logs of other shards here. If there are none, this one answers
+        /// for every shard.
+        others: Vec<GapInjectingLog>,
+        /// The shards whose small objects' bytes may be missing here.
+        owed: std::sync::Mutex<HashMap<ShardId, u64>>,
+    }
+
+    impl GapInjectingLog {
+        fn of(&self, shard: ShardId) -> Result<&Self, kiseki_log::error::LogError> {
+            if self.others.is_empty() || self.shard_id == shard {
+                return Ok(self);
+            }
+            let other = self.others.iter().find(|log| log.shard_id == shard);
+            other.ok_or(kiseki_log::error::LogError::ShardNotFound(shard))
+        }
     }
 
     use kiseki_log::delta::Delta;
@@ -2542,7 +2861,7 @@ mod tests {
             &self,
             req: ReadDeltasRequest,
         ) -> Result<Vec<Delta>, kiseki_log::error::LogError> {
-            let d = self.deltas.lock().unwrap();
+            let d = self.of(req.shard_id)?.deltas.lock().unwrap();
             Ok(d.iter()
                 .filter(|x| x.header.sequence >= req.from && x.header.sequence <= req.to)
                 .cloned()
@@ -2550,28 +2869,43 @@ mod tests {
         }
         async fn shard_health(
             &self,
-            _shard_id: ShardId,
+            shard_id: ShardId,
         ) -> Result<ShardInfo, kiseki_log::error::LogError> {
+            let log = self.of(shard_id)?;
             Ok(ShardInfo {
-                shard_id: self.shard_id,
-                tenant_id: self.tenant_id,
+                shard_id: log.shard_id,
+                tenant_id: log.tenant_id,
                 raft_members: vec![NodeId(1)],
                 voters: vec![NodeId(1)],
                 leader: Some(NodeId(1)),
-                tip: self.tip,
-                delta_count: self.deltas.lock().unwrap().len() as u64,
+                tip: log.tip,
+                delta_count: log.deltas.lock().unwrap().len() as u64,
                 byte_size: 0,
                 state: ShardState::Healthy,
                 config: LogShardConfig::default(),
                 range_start: [0u8; 32],
                 range_end: [0xFFu8; 32],
+                born: log.born.clone(),
+                children: Vec::new(),
             })
         }
         async fn earliest_visible_seq(
             &self,
-            _shard_id: ShardId,
+            shard_id: ShardId,
         ) -> Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError> {
-            Ok(self.earliest_visible)
+            Ok(self.of(shard_id)?.earliest_visible)
+        }
+        fn payloads_owed(&self, shard_id: ShardId) -> Option<u64> {
+            self.owed.lock().unwrap().get(&shard_id).copied()
+        }
+        fn owe_payloads(
+            &self,
+            shard_id: ShardId,
+            upto: SequenceNumber,
+        ) -> Result<(), kiseki_log::error::LogError> {
+            self.of(shard_id)?;
+            self.owed.lock().unwrap().insert(shard_id, upto.0);
+            Ok(())
         }
         async fn set_maintenance(
             &self,
@@ -2781,6 +3115,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(0),
             shard_id: shard,
             tenant_id: tenant,
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         };
 
         {
@@ -2878,8 +3215,37 @@ mod tests {
         fn install_shard_base(
             &self,
             base: crate::persistent::ShardBase,
+            born: &[Born],
         ) -> Result<(), crate::persistent::PersistentStoreError> {
-            self.inner.install_shard_base(base)?;
+            self.inner.install_shard_base(base, born)?;
+            self.sync()
+        }
+        fn base_from(
+            &self,
+            shard_id: ShardId,
+        ) -> Result<SequenceNumber, crate::persistent::PersistentStoreError> {
+            self.may_read()?;
+            self.inner.base_from(shard_id)
+        }
+        fn given(
+            &self,
+            shard_id: ShardId,
+        ) -> Result<Vec<GivenPart>, crate::persistent::PersistentStoreError> {
+            self.may_read()?;
+            self.inner.given(shard_id)
+        }
+        fn owner_of(
+            &self,
+            id: CompositionId,
+        ) -> Result<Option<ShardId>, crate::persistent::PersistentStoreError> {
+            self.may_read()?;
+            self.inner.owner_of(id)
+        }
+        fn give_rows(
+            &self,
+            part: &GivenPart,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.give_rows(part)?;
             self.sync()
         }
         fn namespaces(&self) -> Result<Vec<Namespace>, crate::persistent::PersistentStoreError> {
@@ -3172,24 +3538,22 @@ mod tests {
     /// another shard's. A hydrator that passed it without moving them would
     /// serve them from the wrong shard for good.
     #[tokio::test]
-    async fn a_hydrator_does_not_pass_a_cut_or_a_birth_it_cannot_apply() {
-        for kind in [OperationType::ShardCut, OperationType::ShardBirth] {
-            let store = fresh_store_with_default_ns();
-            let shard = ShardId(uuid::Uuid::from_u128(1));
-            let ns = NamespaceId(uuid::Uuid::from_u128(2));
-            let create = |seq, id| {
-                let id = CompositionId(uuid::Uuid::from_u128(id));
-                build_delta_at_seq(seq, enc_create(id, ns, 1))
-            };
-            let mut own = build_delta_at_seq(2, vec![1; 80]);
-            own.header.operation = kind;
-            let log = shard_log(vec![create(1, 7), own, create(3, 8)], 1, 3);
-            let mut hydrator =
-                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
-            assert_eq!(hydrator.poll(&log).await, 1);
-            assert_eq!(hydrator.poll(&log).await, 0);
-            assert_eq!(hydrator.last_applied().0, 1, "{kind:?}");
-        }
+    async fn a_hydrator_does_not_pass_a_cut_that_it_cannot_read() {
+        let store = fresh_store_with_default_ns();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let create = |seq, id| {
+            let id = CompositionId(uuid::Uuid::from_u128(id));
+            build_delta_at_seq(seq, enc_create(id, ns, 1))
+        };
+        let mut cut = build_delta_at_seq(2, vec![1; 80]);
+        cut.header.operation = OperationType::ShardCut;
+        let log = shard_log(vec![create(1, 7), cut, create(3, 8)], 1, 3);
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+        assert_eq!(hydrator.poll(&log).await, 1);
+        assert_eq!(hydrator.poll(&log).await, 0);
+        assert_eq!(hydrator.last_applied().0, 1);
     }
 
     /// #374 item 2: a halt that did not reach storage must not be taken
@@ -3223,6 +3587,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(10),
             shard_id: shard,
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         };
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
@@ -3286,6 +3653,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(10),
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         };
 
         let mut hydrator =
@@ -3338,6 +3708,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(10),
             shard_id,
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         });
 
         let report = crate::hydrator_registry::HydratorRegistry::new(Arc::clone(&store), log, None)
@@ -3385,6 +3758,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(0),
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         };
 
         let mut hydrator =
@@ -3419,6 +3795,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(30),
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         };
 
         let mut hydrator =
@@ -3451,6 +3830,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(30),
             shard_id: shard_a,
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         };
         let mut hydrator_a =
             CompositionHydrator::new(Arc::clone(&store), shard_a).with_name_keys(source());
@@ -3508,6 +3890,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(0),
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         };
         let mut hydrator =
             CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
@@ -3934,8 +4319,15 @@ mod tests {
         let row = store.get(id(3)).unwrap();
         assert_eq!((row.size, row.node.verifier), (6, Some([7; 8])));
         assert_eq!(file_now(&store, 1), Some(("b".into(), id(3))));
-        let made = [2, 3, 4].map(|n| store.hydration().outcome(id(n).0));
-        assert_eq!(made, [Some(true), Some(true), Some(false)]);
+        let made = [2, 3, 4].map(|n| store.hydration().outcome(Judged::Change(id(n).0)));
+        assert_eq!(
+            made,
+            [
+                Some(Outcome::Made),
+                Some(Outcome::Made),
+                Some(Outcome::Refused)
+            ]
+        );
     }
 
     /// Two clients claim a file by renaming it. Both saw it under its first
@@ -3962,8 +4354,13 @@ mod tests {
             }
             hydrator.poll(&log).await;
             assert_eq!(file_now(&store, 1), Some(("a".into(), id(1))));
-            let made = |n| store.hydration().outcome(change(n));
-            let expected = [None, Some(true), Some(false), Some(false)];
+            let made = |n| store.hydration().outcome(Judged::Change(change(n)));
+            let expected = [
+                None,
+                Some(Outcome::Made),
+                Some(Outcome::Refused),
+                Some(Outcome::Refused),
+            ];
             assert_eq!([0, 1, 2, 3].map(made), expected);
         }
     }
@@ -4295,6 +4692,9 @@ mod tests {
             earliest_visible: kiseki_common::ids::SequenceNumber(earliest),
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            born: Vec::new(),
+            others: Vec::new(),
+            owed: std::sync::Mutex::default(),
         }
     }
 
@@ -4571,4 +4971,6 @@ mod tests {
             kiseki_common::ids::SequenceNumber(n as u64)
         );
     }
+
+    mod split;
 }

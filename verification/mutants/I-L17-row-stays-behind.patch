@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/storage.rs b/crates/kiseki-composition/src/persistent/storage.rs
+index 58271bcb..2aad9354 100644
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -483,7 +483,7 @@ impl GivenPart {
+         row: &Composition,
+         name: Option<NameToken>,
+     ) -> Option<(Composition, bool)> {
+-        let key = name.map_or(row.hashed_key, |token| token.0);
++        let key = name.map_or(row.hashed_key, |_| row.hashed_key);
+         let goes = key_in_shard_range_bytes32(&key, &self.start, &self.end);
+         let refs_in = if goes {
+             row.refs_in.or(Some(self.from))

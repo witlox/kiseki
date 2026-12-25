@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..52b5471a 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1412,7 +1412,7 @@
+@@ -1698,7 +1698,7 @@ fn stage_create(
          // `MigrateChunkLocations` after a slab is durable.
          chunk_locations: Vec::new(),
          node,
 -        hashed_key: delta.header.hashed_key,
-+        hashed_key: [0; 32] /* MUTANT */,
++        hashed_key: [0; 32], // MUTANT
+         refs_in: None,
      });
      if let Some(name) = name {
-         // ADR-047 hot-path timer (hydrator.bind_name) — fresh-create

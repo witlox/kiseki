@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator_registry.rs b/crates/kiseki-composition/src/hydrator_registry.rs
+index d864e3f7..65aff206 100644
+--- a/crates/kiseki-composition/src/hydrator_registry.rs
++++ b/crates/kiseki-composition/src/hydrator_registry.rs
+@@ -311,7 +311,7 @@ impl HydratorRegistry {
+                     report.deltas_applied += applied;
+                 }
+             }
+-            if report.deltas_applied == before {
++            if report.deltas_applied >= before {
+                 break;
+             }
+         }

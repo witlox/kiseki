@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..5c94a6de 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1482,7 +1482,7 @@
+@@ -1849,7 +1849,7 @@ fn try_change(
      if let Some(gone) = replaced {
          // RFC 8881 §18.26.3: a directory and a file do not replace each other.
          // The gateway looked before, but one may have been made since.
 -        if gone.node.is_directory() != moved.node.is_directory() {
 +        if false { // MUTANT
-             return Ok(false);
+             return Ok(Outcome::Refused);
          }
          // A directory or a symlink exists only by its name.

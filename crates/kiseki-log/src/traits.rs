@@ -570,6 +570,15 @@ pub trait LogOps: Send + Sync {
         None
     }
 
+    /// I-SF5: note durably that this node may lack the bytes of small objects up
+    /// to `upto`, so that it asks the shard's other members for them.
+    ///
+    /// # Errors
+    /// The shard is not hosted here, or the note cannot be stored.
+    fn owe_payloads(&self, _shard_id: ShardId, _upto: SequenceNumber) -> Result<(), LogError> {
+        Ok(())
+    }
+
     /// I-SF5: how many small objects' bytes other members have sent this node
     /// since it started.
     fn payloads_fetched(&self, _shard_id: ShardId) -> u64 {

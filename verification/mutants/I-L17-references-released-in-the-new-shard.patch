@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..5fbf17ab 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -272,7 +272,7 @@ impl Staging {
+     fn remove_by(&mut self, store: &CompositionStore, by: Judged, row: &Composition) {
+         let removed = Removed {
+             chunks: store.released_with(row),
+-            counted_in: row.refs_in.unwrap_or(self.shard),
++            counted_in: self.shard,
+         };
+         self.removed.push((by, removed));
+         self.remove(row.id);

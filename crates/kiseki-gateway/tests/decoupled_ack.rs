@@ -104,8 +104,22 @@ struct DecoupledSpyLog {
     settled_after_wait: AtomicU64,
     /// The position by which every intent sent so far is decided on.
     decided: Mutex<Option<u64>>,
+    /// The references given up, if the shards count them.
+    released: Mutex<Vec<(ShardId, kiseki_common::ids::ChunkId)>>,
+    counts: AtomicBool,
+    /// Giving one up never ends.
+    releases_hang: AtomicBool,
     /// The small objects another member of the shard has the bytes of.
     elsewhere: Mutex<Vec<(kiseki_common::ids::ChunkId, Vec<u8>)>>,
+}
+
+/// A position that no store here comes to.
+const FAR: u64 = 1_000_000;
+
+/// Where the spy's log has its `n`th synchronous append. The intents come
+/// between them.
+fn seq_of(n: usize) -> u64 {
+    100 * n as u64
 }
 
 impl DecoupledSpyLog {
@@ -126,7 +140,11 @@ impl DecoupledSpyLog {
         &self,
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        self.appended.lock().unwrap().push(req.clone());
+        let seq = {
+            let mut appended = self.appended.lock().unwrap();
+            appended.push(req.clone());
+            seq_of(appended.len())
+        };
         self.sync_calls.fetch_add(1, Ordering::SeqCst);
         self.committing();
         if self.keyless.load(Ordering::SeqCst) {
@@ -139,12 +157,29 @@ impl DecoupledSpyLog {
             }
             return appended;
         }
-        Ok(SequenceNumber(1))
+        Ok(SequenceNumber(seq))
     }
 }
 
 #[async_trait::async_trait]
 impl LogOps for DecoupledSpyLog {
+    fn counts_chunk_references(&self) -> bool {
+        self.counts.load(Ordering::SeqCst)
+    }
+
+    async fn decrement_chunk_refcount(
+        &self,
+        shard_id: ShardId,
+        _tenant_id: OrgId,
+        chunk_id: kiseki_common::ids::ChunkId,
+    ) -> Result<bool, LogError> {
+        self.released.lock().unwrap().push((shard_id, chunk_id));
+        if self.releases_hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(true)
+    }
+
     async fn fetch_inline_payload(
         &self,
         shard_id: ShardId,
@@ -160,6 +195,9 @@ impl LogOps for DecoupledSpyLog {
         let hook = self.on_barrier.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
+        }
+        if let Some(i) = self.index_of.lock().unwrap().get(&shard_id) {
+            return Ok(SequenceNumber(*i));
         }
         if let Some(log) = self.behind.get() {
             return log.read_barrier(shard_id).await;
@@ -375,10 +413,37 @@ async fn incorporated(
     hydrate::apply(gw, write.expect("the log was given this write")).await;
 }
 
-/// The hydrator applies the Delete that the log was given last.
-async fn delete_incorporated(log: &DecoupledSpyLog, gw: &InMemoryGateway) {
-    let delete = log.appended.lock().unwrap().last().unwrap().clone();
-    hydrate::apply(gw, delete).await;
+/// The hydrator applies what the log was given last.
+async fn last_incorporated(log: &DecoupledSpyLog, gw: &InMemoryGateway) {
+    let (last, seq) = {
+        let appended = log.appended.lock().unwrap();
+        (appended.last().unwrap().clone(), seq_of(appended.len()))
+    };
+    hydrate::apply_at(gw, last, seq).await;
+}
+
+/// `call` beside a hydrator that applies what the log is given from now on.
+async fn hydrated<T>(
+    log: &DecoupledSpyLog,
+    gw: &InMemoryGateway,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    let mut done = log.appended.lock().unwrap().len();
+    let hydrator = async {
+        loop {
+            let next = log.appended.lock().unwrap().get(done).cloned();
+            let Some(next) = next else {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                continue;
+            };
+            done += 1;
+            hydrate::apply_at(gw, next, seq_of(done)).await;
+        }
+    };
+    tokio::select! {
+        answer = call => answer,
+        () = hydrator => unreachable!(),
+    }
 }
 
 /// A file that is stored over NFS and applied here.
@@ -592,7 +657,7 @@ async fn posix_read_waits_for_the_leaders_barrier() {
     };
 
     // The leader's barrier is ahead of this node's hydrator (nothing applied).
-    log.barrier.store(5, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     match gw.read(read(ReadSurface::Posix)).await {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("a POSIX read below the barrier must wait, got {other:?}"),
@@ -629,7 +694,7 @@ async fn a_presented_sequence_waits_for_the_control_plane_and_the_barrier() {
     let refused = |r| matches!(r, Err(GatewayError::ServiceUnavailable(_)));
     assert!(floor().await.is_ok(), "everything is applied");
 
-    log.barrier.store(5, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     assert!(refused(floor().await), "the shard is behind the barrier");
     log.barrier.store(0, Ordering::SeqCst);
     // Confirmed a moment ago, and that is not enough.
@@ -652,7 +717,7 @@ async fn a_delete_waits_for_the_writes_before_it() {
     let object = put.await.unwrap().composition_id;
     incorporated(&log, &gw, object).await;
 
-    log.barrier.store(5, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     let by_id = gw.delete(tenant, ns, object).await;
     assert!(matches!(by_id, Err(GatewayError::ServiceUnavailable(_))));
     let by_name = gw.delete_by_name(tenant, ns, "obj").await;
@@ -660,7 +725,8 @@ async fn a_delete_waits_for_the_writes_before_it() {
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 0, "no Delete landed");
 
     log.barrier.store(0, Ordering::SeqCst);
-    assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+    let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "obj"));
+    assert!(deleted.await.unwrap());
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -691,12 +757,14 @@ async fn a_delete_is_not_judged_on_an_older_shard_map() {
 #[tokio::test]
 async fn a_delete_the_hydrator_applied_first_succeeds() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
-    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
     let put = gw.write(write_req(WriteSurface::Nfs, vec![1; 64])).await;
     let object = put.unwrap().composition_id;
     incorporated(&log, &gw, object).await;
-    let store = gw.compositions_handle();
-    *log.on_commit.lock().unwrap() = Some(Box::new(move || store.delete_at(object).unwrap()));
+    let (entering, hydrator) = (Arc::clone(&log), Arc::clone(&gw));
+    *log.on_commit.lock().unwrap() = Some(Box::new(move || {
+        futures::executor::block_on(last_incorporated(&entering, &hydrator));
+    }));
     gw.delete(test_tenant(), test_namespace(), object)
         .await
         .expect("deleted");
@@ -843,7 +911,7 @@ async fn an_object_is_not_read_through_a_namespace_it_is_not_in() {
         surface,
     };
     // Its own shard's store is behind; the other namespace's is not.
-    log.index_of.lock().unwrap().insert(test_shard(), 5);
+    log.index_of.lock().unwrap().insert(test_shard(), FAR);
     for surface in [ReadSurface::Object, ReadSurface::Posix] {
         for ns in [other, unknown] {
             let got = gw.read(read(ns, surface)).await;
@@ -953,7 +1021,7 @@ async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
         .expect("S3 write must fast-ack")
         .composition_id;
     incorporated(&log, &gw, id).await;
-    log.barrier.store(5, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     let absent = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
     for target in [id, absent] {
         match gw.delete(test_tenant(), test_namespace(), target).await {
@@ -968,10 +1036,9 @@ async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
         "a delete through another namespace must answer as missing: {got:?}"
     );
     assert!(gw.compositions_handle().get(id).is_ok(), "it was deleted");
-    gw.delete(test_tenant(), test_namespace(), id)
+    hydrated(&log, &gw, gw.delete(test_tenant(), test_namespace(), id))
         .await
         .expect("deleted through its own namespace");
-    delete_incorporated(&log, &gw).await;
     assert!(gw.compositions_handle().get(id).is_err());
 }
 
@@ -1086,7 +1153,7 @@ async fn an_nfs_remove_on_a_store_behind_the_log_is_not_answered() {
         test_tenant(),
         test_namespace(),
     );
-    log.index.store(5, Ordering::SeqCst);
+    log.index.store(FAR, Ordering::SeqCst);
     for name in ["obj", "nosuchfile"] {
         match ctx.remove_file(name).await {
             Err(GatewayError::ServiceUnavailable(_)) => {}
@@ -1094,7 +1161,7 @@ async fn an_nfs_remove_on_a_store_behind_the_log_is_not_answered() {
         }
     }
     // On the wire (RFC 1813 §3.3.12): JUKEBOX, then an empty wcc_data.
-    log.barrier.store(5, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     let mut call = XdrWriter::new();
     for word in [7, 0, 2, 100_003, 3, 12, 0, 0, 0, 0] {
         call.write_u32(word); // xid, CALL, RPC v2, NFS v3 REMOVE, no auth
@@ -1115,7 +1182,7 @@ async fn an_nfs_remove_on_a_store_behind_the_log_is_not_answered() {
     let wait = std::time::Duration::from_millis(100);
     let answer = tokio::time::timeout(wait, ctx.remove_file("obj")).await;
     assert!(answer.is_err(), "{answer:?}");
-    delete_incorporated(&log, &gw).await;
+    last_incorporated(&log, &gw).await;
     ctx.remove_file("obj").await.expect("removed");
 }
 
@@ -1132,7 +1199,7 @@ async fn a_conditional_write_is_not_judged_on_a_store_behind_the_log() {
         conditional: Some(cond),
         ..write_req(WriteSurface::S3, vec![1; 64])
     };
-    log.barrier.store(5, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     for cond in [
         WriteConditional::IfNoneMatch,
         WriteConditional::IfMatch(kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9))),
@@ -1157,7 +1224,7 @@ async fn a_conditional_write_is_not_judged_on_a_store_behind_the_log() {
         Err(GatewayError::NamespaceNotFound(_)) => {}
         other => panic!("an unknown bucket must be reported as such: {other:?}"),
     }
-    log.barrier.store(5, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     // An unconditional write reads nothing, so it does not wait.
     let put = gw
         .write(write_req(WriteSurface::S3, vec![2; 64]))
@@ -1256,7 +1323,7 @@ async fn native_posix_verbs_are_not_fast_acked_and_meet_the_read_floor() {
         key: Some(np::get_object_request::Key::CompositionId(comp.unwrap())),
     })
     .unwrap();
-    log.barrier.store(9, Ordering::SeqCst);
+    log.barrier.store(FAR, Ordering::SeqCst);
     let (st, _, _) = dispatch_verb(&server, &principal, "get_object_posix", &get, b"").await;
     assert_ne!(
         st,
@@ -1318,7 +1385,7 @@ async fn an_object_read_refreshes_once_its_confirmation_is_older_than_the_bound(
     // The leader's confirmed tip is ahead of this node's store: refused,
     // never served stale.
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    log.index.store(5, Ordering::SeqCst);
+    log.index.store(FAR, Ordering::SeqCst);
     match gw.read(read()).await {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("a store behind the confirmed tip must not serve, got {other:?}"),
@@ -1350,7 +1417,7 @@ async fn an_object_read_confirms_the_namespace_shard_as_well_as_the_mapped_ones(
     .expect("register");
     gw.set_shard_map(map, None);
     log.index_of.lock().unwrap().insert(mapped, 0);
-    log.index_of.lock().unwrap().insert(test_shard(), 4);
+    log.index_of.lock().unwrap().insert(test_shard(), FAR);
 
     match gw
         .lookup_object_by_name(test_tenant(), test_namespace(), "k")
@@ -1390,7 +1457,7 @@ async fn a_namespace_learned_during_the_bootstrap_confirm_meets_its_own_floor() 
             read_staleness_pref_ms: None,
         });
     }));
-    log.index_of.lock().unwrap().insert(own, 4);
+    log.index_of.lock().unwrap().insert(own, FAR);
 
     match gw.lookup_object_by_name(test_tenant(), late, "k").await {
         Err(GatewayError::ServiceUnavailable(_)) => {}
@@ -1600,7 +1667,7 @@ async fn an_unknown_namespace_is_absent_only_once_confirmed() {
 
     // Control plane confirmed, but the bootstrap shard is behind its tip.
     control.applied.store(3, Ordering::SeqCst);
-    log.index.store(5, Ordering::SeqCst);
+    log.index.store(FAR, Ordering::SeqCst);
     match gw.lookup_object_by_name(test_tenant(), unknown, "k").await {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("an unconfirmed bootstrap shard must not report absence, got {other:?}"),
@@ -1947,7 +2014,8 @@ async fn a_retried_completion_is_one_object_and_is_released_once() {
     req.name = None;
     let other = gw.write(req).await.unwrap().composition_id;
     incorporated(&log, &gw, other).await;
-    let (a, b) = tokio::join!(gw.delete(tenant, ns, made), gw.delete(tenant, ns, made));
+    let both = async { tokio::join!(gw.delete(tenant, ns, made), gw.delete(tenant, ns, made)) };
+    let (a, b) = hydrated(&log, &gw, both).await;
     assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
     let left = gw
         .read(ReadRequest {
@@ -2042,8 +2110,8 @@ async fn a_completion_in_the_log_is_not_written_again() {
         let up = refused_completion(&log, &gw).await;
         hydrate::apply(&gw, sent(&log)[0].append.clone()).await;
         if deleted {
-            assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
-            delete_incorporated(&log, &gw).await;
+            let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "obj"));
+            assert!(deleted.await.unwrap());
         }
         gw.complete_multipart(&up, Some("other")).await.unwrap_err();
         let made = gw.complete_multipart(&up, Some("obj")).await.unwrap();
@@ -2219,6 +2287,48 @@ async fn a_synchronous_write_is_stored_by_the_hydrator_only() {
     assert!(stored());
 }
 
+/// I-C2: the client went away before this node had applied its delete. The log
+/// removes the object all the same, and its reference goes.
+#[tokio::test]
+async fn a_delete_whose_client_went_away_releases_its_reference() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    log.counts.store(true, Ordering::SeqCst);
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
+    let id = put.unwrap().composition_id;
+    incorporated(&log, &gw, id).await;
+    let chunk = {
+        use kiseki_composition::composition::CompositionOps as _;
+        gw.compositions_handle().get(id).unwrap().chunks[0].chunk_id
+    };
+    let deleting = delete_in_the_log(&gw, id).await;
+    deleting.abort();
+    assert!(deleting.await.unwrap_err().is_cancelled());
+    assert!(log.released.lock().unwrap().is_empty());
+    last_incorporated(&log, &gw).await;
+    for _ in 0..500 {
+        if !log.released.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(*log.released.lock().unwrap(), [(test_shard(), chunk)]);
+}
+
+/// Delete `id`, and return when that is in the log.
+async fn delete_in_the_log(
+    gw: &Arc<InMemoryGateway>,
+    id: kiseki_common::ids::CompositionId,
+) -> tokio::task::JoinHandle<Result<(), GatewayError>> {
+    let here = Arc::clone(gw);
+    let deleting =
+        tokio::spawn(async move { here.delete(test_tenant(), test_namespace(), id).await });
+    while !gw.compositions_handle().awaits_delete(id) {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    deleting
+}
+
 /// I-V2: the node that serves a delete keeps the row until its hydrator has
 /// applied the Delete, or its store would be ahead of older deltas. A read
 /// that comes after the delete waits for that, whichever way it asks.
@@ -2231,7 +2341,7 @@ async fn a_read_waits_for_an_acknowledged_delete() {
         let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
         let id = put.unwrap().composition_id;
         incorporated(&log, &gw, id).await;
-        assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+        let deleting = delete_in_the_log(&gw, id).await;
         let store = gw.compositions_handle();
         let stored = store.with_storage_locked(|s| s.get(id).unwrap());
         assert!(stored.is_some(), "removed ahead of the log");
@@ -2239,7 +2349,7 @@ async fn a_read_waits_for_an_acknowledged_delete() {
         let (hydrator, entering) = (Arc::clone(&gw), Arc::clone(&log));
         let applying = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            delete_incorporated(&entering, &hydrator).await;
+            last_incorporated(&entering, &hydrator).await;
         });
         let gone = match way {
             "name" => (gw.lookup_object_by_name(tenant, ns, "obj").await)
@@ -2266,6 +2376,7 @@ async fn a_read_waits_for_an_acknowledged_delete() {
         };
         assert!(gone, "{way} shows the deleted object");
         applying.await.unwrap();
+        deleting.await.unwrap().unwrap();
     }
 }
 
@@ -2274,12 +2385,12 @@ async fn a_read_waits_for_an_acknowledged_delete() {
 #[tokio::test]
 async fn a_read_is_refused_while_a_delete_is_not_applied() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
-    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
     let (tenant, ns) = (test_tenant(), test_namespace());
     let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
     let id = put.unwrap().composition_id;
     incorporated(&log, &gw, id).await;
-    gw.delete(tenant, ns, id).await.unwrap();
+    let deleting = delete_in_the_log(&gw, id).await;
     let read = ReadRequest {
         tenant_id: tenant,
         namespace_id: ns,
@@ -2297,6 +2408,8 @@ async fn a_read_is_refused_while_a_delete_is_not_applied() {
     let got = [name.err(), size.err(), read.err(), list.err()];
     let refused = |e: &Option<_>| matches!(e, Some(GatewayError::ServiceUnavailable(_)));
     assert!(got.iter().all(refused), "{got:?}");
+    assert!(!deleting.is_finished(), "answered before it was applied");
+    deleting.abort();
 }
 
 /// A refused overwrite leaves the acknowledged write before it where it was:
@@ -2407,7 +2520,8 @@ async fn an_nfs_rename_goes_through_the_log() {
     assert_eq!(renames[0].delta.operation, OperationType::Rename);
     assert!(nfs().lookup_by_name("new").await.unwrap().is_none());
 
-    hydrate::apply(&gw, renames[0].clone()).await;
+    log.appended.lock().unwrap().extend(renames);
+    last_incorporated(&log, &gw).await;
     assert!(nfs().lookup_by_name("new").await.unwrap().is_some());
     assert!(nfs().lookup_by_name("old").await.unwrap().is_none());
 }
@@ -2433,8 +2547,8 @@ async fn a_condition_is_not_judged_on_a_write_that_never_entered_the_log() {
     assert!(matches!(on_lost, Err(GatewayError::PreconditionFailed(_))));
     let made = put(Some(WriteConditional::IfMatch(logged))).await.unwrap();
     incorporated(&log, &gw, made.composition_id).await;
-    assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
-    delete_incorporated(&log, &gw).await;
+    let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "obj"));
+    assert!(deleted.await.unwrap());
     put(Some(WriteConditional::IfNoneMatch)).await.unwrap();
 }
 
@@ -2581,7 +2695,8 @@ mod nfs_names {
     async fn apply_rename(log: &DecoupledSpyLog, gw: &Gw) {
         let last = log.appended.lock().unwrap().last().cloned().unwrap();
         assert_eq!(last.delta.operation, OperationType::Rename);
-        hydrate::apply(gw, last).await;
+        assert_eq!(last.delta.shard_id, test_shard());
+        last_incorporated(log, gw).await;
     }
 
     async fn size(n: &Node, name: &str) -> Option<u64> {
@@ -2622,10 +2737,11 @@ mod nfs_names {
         let n = node(&gw);
         put(&log, &gw, &n, "old", 64).await;
         let comps = gw.compositions_handle();
-        let base = HydrationBatch::advance(test_shard(), SequenceNumber(1));
+        let base = HydrationBatch::advance(test_shard(), SequenceNumber(seq_of(2)));
         comps
             .with_storage_locked(|s| s.apply_hydration_batch(base))
             .unwrap();
+        comps.set_applied(test_shard(), SequenceNumber(seq_of(2)));
         let unknown = n.rename_file("old", "new").await;
         assert!(matches!(unknown, Err(GatewayError::ServiceUnavailable(_))));
         apply_rename(&log, &gw).await;
@@ -2644,7 +2760,7 @@ mod nfs_names {
             log.index_of.lock().unwrap().clear();
             let shard = Arc::clone(&log);
             *log.on_commit.lock().unwrap() = Some(Box::new(move || {
-                shard.index_of.lock().unwrap().insert(test_shard(), 1000);
+                shard.index_of.lock().unwrap().insert(test_shard(), FAR);
             }));
         };
         let node = kiseki_composition::node::NodeCreate {
@@ -2702,8 +2818,8 @@ mod nfs_names {
         put(&log, &gw, &a, "old", 64).await;
         let other = put(&log, &gw, &a, "other", 32).await;
         let (tenant, ns) = (test_tenant(), test_namespace());
-        assert!(gw.delete_by_name(tenant, ns, "old").await.unwrap());
-        delete_incorporated(&log, &gw).await;
+        let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "old"));
+        assert!(deleted.await.unwrap());
         let refused = a.rename_file("old", "other").await;
         assert!(matches!(refused, Err(GatewayError::NotFound(_))));
         assert!(stored(&gw, other));
@@ -3325,5 +3441,352 @@ mod nfs_names {
         gw.change_name(a.tenant_id, change).await.unwrap();
         assert_eq!(operations(&log).len(), logged);
         assert_eq!(size(&a, "g").await, Some(4));
+    }
+}
+
+/// ADR-033 §3a: a shard is cut while a change is on its way into its log.
+mod across_a_cut {
+    use super::*;
+    use kiseki_common::ids::CompositionId;
+    use kiseki_common::shard_range::key_in_shard_range_bytes32;
+    use kiseki_composition::composition::CompositionOps as _;
+    use kiseki_composition::naming::NameKeySource as _;
+    use kiseki_composition::node::NamedChange;
+    use kiseki_composition::persistent::GivenPart;
+    use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardRange};
+    use kiseki_log::delta::OperationType;
+    use kiseki_log::MemShardStore;
+
+    const N: ShardId = ShardId(uuid::Uuid::from_u128(0x51));
+    const MID: [u8; 32] = [0x80; 32];
+    const END: [u8; 32] = [0xff; 32];
+    /// The entry that cuts. Before it come a write and a rename.
+    const CUT: SequenceNumber = SequenceNumber(3);
+
+    struct Env {
+        log: Arc<DecoupledSpyLog>,
+        shards: Arc<MemShardStore>,
+        gw: Arc<InMemoryGateway>,
+        file: CompositionId,
+        chunk: kiseki_common::ids::ChunkId,
+        /// Names whose keys go to the new shard, and names that stay.
+        upper: [String; 3],
+        lower: [String; 2],
+        /// The object's.
+        name: String,
+    }
+
+    fn map_the_new_shard(gw: &InMemoryGateway) {
+        let range = |shard_id, range_start, range_end| ShardRange {
+            shard_id,
+            range_start,
+            range_end,
+            leader_node: NodeId(1),
+            members: vec![NodeId(1)],
+        };
+        let ranges = vec![range(test_shard(), [0; 32], MID), range(N, MID, END)];
+        let map = Arc::new(NamespaceShardMapStore::new());
+        let ns = test_namespace().0.to_string();
+        map.register_namespace_with_shards(&ns, test_tenant(), ranges)
+            .unwrap();
+        gw.set_shard_map(map, None);
+    }
+
+    /// Say nothing at the next place of the shard's log.
+    async fn say_nothing(shards: &MemShardStore, like: &AppendDeltaRequest, shard: ShardId) {
+        let mut nothing = like.clone();
+        (nothing.shard_id, nothing.operation) = (shard, OperationType::Finalize);
+        nothing.payload.clear();
+        nothing.chunk_refs.clear();
+        shards.append_delta(nothing).await.unwrap();
+    }
+
+    /// An object that was made under a lower name and has an upper one now. Its
+    /// changes go by the lower one until the cut.
+    async fn env() -> Env {
+        env_with(false, true).await
+    }
+
+    async fn env_with(made_upper: bool, upper_now: bool) -> Env {
+        let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+        log.counts.store(true, Ordering::SeqCst);
+        let shards = Arc::new(MemShardStore::new());
+        for shard in [test_shard(), N] {
+            let config = ShardConfig::default();
+            shards.create_shard(shard, test_tenant(), NodeId(1), config);
+        }
+        assert!(log.behind.set(Arc::clone(&shards)).is_ok());
+        let ops = Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>;
+        let gw = Arc::new(setup_with_staleness(ops, Some(0), Vec::new()));
+        let store = Arc::clone(&shards) as _;
+        let hydrators =
+            kiseki_composition::HydratorRegistry::new(gw.compositions_handle(), store, None)
+                .with_name_keys(hydrate::tenant_keys());
+        hydrators.register(test_shard());
+        hydrators.register(N);
+
+        let key = hydrate::tenant_keys()
+            .name_key(test_tenant())
+            .await
+            .unwrap();
+        let is_upper = |name: &String| key.token(test_namespace(), name).0 >= MID;
+        let names = || (0..).map(|n| format!("n{n}"));
+        let mut upper = names().filter(is_upper);
+        let upper = [0; 3].map(|_| upper.next().unwrap());
+        let mut lower = names().filter(|name| !is_upper(name));
+        let lower = [0; 2].map(|_| lower.next().unwrap());
+        let made = [&lower[1], &upper[2]][usize::from(made_upper)].clone();
+        let name = [&lower[0], &upper[0]][usize::from(upper_now)].clone();
+        let mut req = write_req(WriteSurface::Nfs, vec![1; 64]);
+        req.name = Some(made.clone());
+        let file = gw.write(req).await.unwrap().composition_id;
+        let like = log.appended.lock().unwrap()[0].delta.clone();
+        for _ in 0..CUT.0 {
+            say_nothing(&shards, &like, N).await;
+        }
+        let chunk = like.chunk_refs[0].chunk_id;
+        let env = Env {
+            log,
+            shards,
+            gw,
+            file,
+            chunk,
+            upper,
+            lower,
+            name,
+        };
+        env.change(&made, Some(&env.name)).await.unwrap();
+        env
+    }
+
+    impl Env {
+        async fn change(&self, name: &str, to: Option<&str>) -> Result<(), GatewayError> {
+            let change = NamedChange {
+                id: uuid::Uuid::new_v4(),
+                namespace_id: test_namespace(),
+                file: self.file,
+                name: name.into(),
+                to: to.map(str::to_owned),
+            };
+            self.gw.change_name(test_tenant(), change).await
+        }
+
+        /// Cut the shard, and tell this node's map of it if `mapped`.
+        fn cut(&self, mapped: bool) -> impl FnOnce() + Send + 'static {
+            let (gw, shards) = (Arc::clone(&self.gw), Arc::clone(&self.shards));
+            let like = self.log.appended.lock().unwrap()[0].delta.clone();
+            move || {
+                let part = GivenPart {
+                    from: test_shard(),
+                    to: N,
+                    start: MID,
+                    end: END,
+                    cut: CUT,
+                };
+                let store = gw.compositions_handle();
+                store.with_storage_locked(|s| s.give_rows(&part)).unwrap();
+                store.clear_cache();
+                store.set_applied(N, CUT);
+                store.set_applied(test_shard(), CUT);
+                futures::executor::block_on(say_nothing(&shards, &like, test_shard()));
+                if mapped {
+                    map_the_new_shard(&gw);
+                }
+            }
+        }
+
+        fn map_the_new_shard(&self) {
+            map_the_new_shard(&self.gw);
+        }
+
+        /// Cut the shard once the next entry is on its way to it.
+        fn cut_before_the_next_entry(&self) {
+            *self.log.on_commit.lock().unwrap() = Some(Box::new(self.cut(true)));
+        }
+
+        /// The shards that were given an entry since the cut was prepared.
+        fn sent_to(&self, before: usize) -> Vec<ShardId> {
+            let appended = self.log.appended.lock().unwrap();
+            appended[before..]
+                .iter()
+                .map(|a| a.delta.shard_id)
+                .collect()
+        }
+
+        fn row(&self) -> Option<kiseki_composition::Composition> {
+            self.gw.compositions_handle().get(self.file).ok()
+        }
+    }
+
+    /// @lemma I-L17. The entry comes behind the cut, where it says nothing about
+    /// the object. The delete goes on in the new shard, and gives the
+    /// reference up where it was counted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_follows_its_object() {
+        for by_id in [true, false] {
+            let env = env().await;
+            env.cut_before_the_next_entry();
+            let before = env.log.appended.lock().unwrap().len();
+            if by_id {
+                let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+                deleted.await.unwrap();
+            } else {
+                env.change(&env.upper[0], None).await.unwrap();
+            }
+            assert_eq!(env.sent_to(before), [test_shard(), N], "by id: {by_id}");
+            assert!(env.row().is_none());
+            let released = env.log.released.lock().unwrap().clone();
+            assert_eq!(released, [(test_shard(), env.chunk)], "by id: {by_id}");
+        }
+    }
+
+    /// I-C2. An object can have more references than can be given up while the
+    /// client waits. It is gone all the same, and the answer says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_does_not_fail_over_its_references() {
+        let env = env().await;
+        env.log.releases_hang.store(true, Ordering::SeqCst);
+        let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+        deleted.await.unwrap();
+        assert!(env.row().is_none());
+        assert_eq!(env.log.released.lock().unwrap().len(), 1);
+    }
+
+    /// I-C2. The new shard counts the references of what is written there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_object_is_counted_in_the_new_shard() {
+        let env = env().await;
+        env.cut(true)();
+        let mut req = write_req(WriteSurface::Nfs, vec![2; 64]);
+        req.name = Some(env.upper[1].clone());
+        let made = env.gw.write(req).await.unwrap().composition_id;
+        let chunk = {
+            let appended = env.log.appended.lock().unwrap();
+            let made = &appended.last().unwrap().delta;
+            assert_eq!(made.shard_id, N);
+            made.chunk_refs[0].chunk_id
+        };
+        let deleted = env.gw.delete(test_tenant(), test_namespace(), made);
+        deleted.await.unwrap();
+        let released = env.log.released.lock().unwrap().clone();
+        assert_eq!(released, [(N, chunk)]);
+    }
+
+    /// I-C2. Two deletes found the object, and the log has one before the other.
+    /// Both are answered, and the references go once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_later_of_two_deletes_releases_nothing() {
+        let env = env().await;
+        let gw = Arc::clone(&env.gw);
+        let file = env.file;
+        *env.log.on_commit.lock().unwrap() = Some(Box::new(move || {
+            let first = gw.delete(test_tenant(), test_namespace(), file);
+            // Its own task may be on this thread.
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(first).unwrap();
+            });
+        }));
+        let later = env.gw.delete(test_tenant(), test_namespace(), file);
+        later.await.unwrap();
+        let released = env.log.released.lock().unwrap().clone();
+        assert_eq!(released, [(test_shard(), env.chunk)]);
+    }
+
+    /// It was made under a name of the upper half and has a lower one now, so it
+    /// stays: what is done to it later goes to the old shard.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_object_that_stays_can_be_deleted() {
+        for by_id in [true, false] {
+            let env = env_with(true, false).await;
+            env.cut(true)();
+            let before = env.log.appended.lock().unwrap().len();
+            if by_id {
+                let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+                deleted.await.unwrap();
+            } else {
+                env.change(&env.name, None).await.unwrap();
+            }
+            assert_eq!(env.sent_to(before), [test_shard()], "by id: {by_id}");
+            assert!(env.row().is_none());
+        }
+    }
+
+    /// The map had the new shard before this node came to the cut. The row that
+    /// the delete saw does not say that its reference is counted elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reference_is_released_where_it_was_counted() {
+        let env = env_with(true, true).await;
+        env.map_the_new_shard();
+        *env.log.on_commit.lock().unwrap() = Some(Box::new(env.cut(false)));
+        let before = env.log.appended.lock().unwrap().len();
+        let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+        deleted.await.unwrap();
+        assert_eq!(env.sent_to(before), [N]);
+        let released = env.log.released.lock().unwrap().clone();
+        assert_eq!(released, [(test_shard(), env.chunk)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_follows_its_object() {
+        let env = env().await;
+        env.cut_before_the_next_entry();
+        let before = env.log.appended.lock().unwrap().len();
+        let [now, next, _] = &env.upper;
+        env.change(now, Some(next)).await.unwrap();
+        assert_eq!(env.sent_to(before), [test_shard(), N]);
+        let row = env.row().unwrap();
+        assert!(key_in_shard_range_bytes32(&row.hashed_key, &MID, &END));
+        assert_eq!(row.refs_in, Some(test_shard()));
+        let found = env
+            .gw
+            .lookup_object_by_name(test_tenant(), test_namespace(), next)
+            .await;
+        assert_eq!(found.unwrap(), Some(env.file));
+    }
+
+    /// The two names were in one shard when the client asked, and are not now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_that_the_cut_splits_is_refused() {
+        let env = env().await;
+        env.cut_before_the_next_entry();
+        let refused = env.change(&env.upper[0], Some(&env.lower[1])).await;
+        assert!(
+            matches!(refused, Err(GatewayError::CrossShardRename)),
+            "{refused:?}"
+        );
+        assert!(env.row().is_some());
+    }
+    /// @lemma I-L17, I-V3, I-CS2. This node's map does not have the new shard
+    /// yet, and a write in it can be acknowledged: a read waits for it too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_with_an_old_map_waits_for_the_new_shard() {
+        let env = env().await;
+        let size = || {
+            env.gw
+                .object_size(test_tenant(), test_namespace(), env.file)
+        };
+        // This one meets the POSIX floor and no other.
+        let posix = || {
+            env.gw.read(ReadRequest {
+                tenant_id: test_tenant(),
+                namespace_id: test_namespace(),
+                composition_id: env.file,
+                offset: 0,
+                length: 64,
+                surface: ReadSurface::Posix,
+            })
+        };
+        // Nothing is read from the shard before it is one of the namespace's.
+        env.log.index_of.lock().unwrap().insert(N, FAR);
+        assert_eq!(size().await.unwrap(), Some(64));
+        assert_eq!(posix().await.unwrap().data.len(), 64);
+
+        env.cut(false)();
+        let refused = |e: &GatewayError| matches!(e, GatewayError::ServiceUnavailable(_));
+        assert!(size().await.is_err_and(|e| refused(&e)));
+        assert!(posix().await.is_err_and(|e| refused(&e)));
+        env.log.index_of.lock().unwrap().clear();
+        assert_eq!(size().await.unwrap(), Some(64));
+        assert_eq!(posix().await.unwrap().data.len(), 64);
     }
 }

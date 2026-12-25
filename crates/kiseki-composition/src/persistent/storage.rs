@@ -19,7 +19,9 @@
 use std::collections::HashMap;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, SequenceNumber, ShardId};
+use kiseki_common::shard_range::key_in_shard_range_bytes32;
 use kiseki_log::intent::PerspectiveSeq;
+use kiseki_log::splitting::Born;
 
 use super::encoding::NameRow;
 use super::error::PersistentStoreError;
@@ -378,7 +380,44 @@ pub trait CompositionStorage: Send + Sync {
     /// `last_applied_seq = base.last_applied`, and clear the shard's
     /// stuck state and halt flag. The caller decides whether the base
     /// may be installed (it closes the gap and does not regress).
-    fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError>;
+    ///
+    /// `born` are the splits the shard comes from. The rows are newer than
+    /// what the logs of those shards say up to the cut, so from now on their
+    /// [`Self::base_from`] is the cut, in the same batch.
+    fn install_shard_base(
+        &self,
+        base: ShardBase,
+        born: &[Born],
+    ) -> Result<(), PersistentStoreError>;
+
+    /// A position of the shard that only a base may bring it to, because a
+    /// shard that comes from it is already behind it here. 0 if there is none.
+    ///
+    /// # Errors
+    /// A backend read or decode failure.
+    fn base_from(&self, shard_id: ShardId) -> Result<SequenceNumber, PersistentStoreError>;
+
+    /// ADR-033 §3a: a split gives the rows of a part of a shard to another one,
+    /// atomically and with the positions of both. Only the hydrator of
+    /// `part.from` calls it, at the cut. Once that is done, it only makes sure
+    /// that it is durable.
+    ///
+    /// # Errors
+    /// A backend read, write or decode failure. Nothing has changed then.
+    fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError>;
+
+    /// The parts that the shard gave away, as of its position here.
+    ///
+    /// # Errors
+    /// A backend read or decode failure.
+    fn given(&self, shard_id: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError>;
+
+    /// The shard whose log last wrote the row. `None`: there is no row, or no
+    /// log wrote it.
+    ///
+    /// # Errors
+    /// A backend read or decode failure.
+    fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError>;
 
     /// Whether `ns` may have directories. An object PUT asks this before it
     /// looks its name up, which it does not pay for where only S3 writes.
@@ -414,6 +453,52 @@ pub struct ShardBase {
     /// The namespaces the shard's log recorded (§D11): their deltas are
     /// pruned with the rest.
     pub namespaces: Vec<Namespace>,
+    /// The parts that the shard gave away up to `last_applied`.
+    pub given: Vec<GivenPart>,
+}
+
+/// What a cut gives to another shard (ADR-033 §3a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GivenPart {
+    /// The shard that is split.
+    pub from: ShardId,
+    /// The new one.
+    pub to: ShardId,
+    /// The first key of the part.
+    pub start: [u8; 32],
+    /// The first key behind it.
+    pub end: [u8; 32],
+    /// The position of the cut, for both shards.
+    pub cut: SequenceNumber,
+}
+
+impl GivenPart {
+    /// What the cut makes of a row of the old shard, and whether that goes to
+    /// the new one. `None`: it stays as it is. A row goes by its name if it has
+    /// one, because what is said about it later goes by that too. For the same
+    /// reason a row that stays gets its name's key: it may have been made under
+    /// a name whose key is the new shard's.
+    pub(crate) fn after(
+        &self,
+        row: &Composition,
+        name: Option<NameToken>,
+    ) -> Option<(Composition, bool)> {
+        let key = name.map_or(row.hashed_key, |token| token.0);
+        let goes = key_in_shard_range_bytes32(&key, &self.start, &self.end);
+        let refs_in = if goes {
+            row.refs_in.or(Some(self.from))
+        } else {
+            row.refs_in
+        };
+        (goes || key != row.hashed_key).then(|| {
+            let row = Composition {
+                hashed_key: key,
+                refs_in,
+                ..row.clone()
+            };
+            (row, goes)
+        })
+    }
 }
 
 /// The file of an object once it takes a name (I-V2). `own` is the one it
@@ -664,6 +749,10 @@ pub struct MemoryStorage {
     /// Halt flag is **per-shard** (I-CP5b, issue #87 PR-2). A shard
     /// not present in the map is treated as not-halted.
     halted: parking_lot::Mutex<HashMap<ShardId, bool>>,
+    /// See [`CompositionStorage::given`].
+    given: parking_lot::Mutex<HashMap<ShardId, Vec<GivenPart>>>,
+    /// See [`CompositionStorage::base_from`].
+    base_from: parking_lot::Mutex<HashMap<ShardId, SequenceNumber>>,
     /// ADR-040 §D6.2: the log shard whose hydrator last wrote each row.
     owner: parking_lot::Mutex<HashMap<CompositionId, ShardId>>,
     /// ADR-040 §D11: namespaces recorded from the log.
@@ -691,6 +780,8 @@ impl MemoryStorage {
             last_applied_seq: parking_lot::Mutex::new(HashMap::new()),
             stuck_state: parking_lot::Mutex::new(HashMap::new()),
             halted: parking_lot::Mutex::new(HashMap::new()),
+            base_from: parking_lot::Mutex::new(HashMap::new()),
+            given: parking_lot::Mutex::new(HashMap::new()),
             owner: parking_lot::Mutex::new(HashMap::new()),
             namespaces: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -958,6 +1049,42 @@ impl CompositionStorage for MemoryStorage {
         Ok(self.namespaces.lock().values().cloned().collect())
     }
 
+    fn given(&self, shard_id: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError> {
+        let given = self.given.lock().get(&shard_id).cloned();
+        Ok(given.unwrap_or_default())
+    }
+
+    fn owner_of(&self, id: CompositionId) -> Result<Option<ShardId>, PersistentStoreError> {
+        Ok(self.owner.lock().get(&id).copied())
+    }
+
+    fn give_rows(&self, part: &GivenPart) -> Result<(), PersistentStoreError> {
+        if self.last_applied_seq(part.from)? >= part.cut {
+            return Ok(());
+        }
+        let mut compositions = self.compositions.lock();
+        let names = self.names.lock();
+        let mut owner = self.owner.lock();
+        for (id, shard) in owner.iter_mut().filter(|(_, s)| **s == part.from) {
+            let name = names.of.get(id).map(|key| key.1);
+            let row = compositions.get_mut(id);
+            let after = row.and_then(|r| part.after(r, name).map(|after| (r, after)));
+            if let Some((row, (after, goes))) = after {
+                *row = after;
+                if goes {
+                    *shard = part.to;
+                }
+            }
+        }
+        self.given.lock().entry(part.from).or_default().push(*part);
+        let shards = [part.from, part.to];
+        let cut = shards.map(|s| (s, part.cut));
+        self.last_applied_seq.lock().extend(cut);
+        self.stuck_state.lock().extend(shards.map(|s| (s, None)));
+        self.halted.lock().extend(shards.map(|s| (s, false)));
+        Ok(())
+    }
+
     fn export_shard_base(&self, shard_id: ShardId) -> Result<ShardBase, PersistentStoreError> {
         // Hold every lock the hydrator's apply takes, so the read is one
         // instant.
@@ -996,10 +1123,25 @@ impl CompositionStorage for MemoryStorage {
             names,
             name_checks,
             namespaces: recorded.cloned().collect(),
+            given: self
+                .given
+                .lock()
+                .get(&shard_id)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
-    fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError> {
+    fn base_from(&self, shard_id: ShardId) -> Result<SequenceNumber, PersistentStoreError> {
+        let from = self.base_from.lock().get(&shard_id).copied();
+        Ok(from.unwrap_or(SequenceNumber(0)))
+    }
+
+    fn install_shard_base(
+        &self,
+        base: ShardBase,
+        born: &[Born],
+    ) -> Result<(), PersistentStoreError> {
         let mut compositions = self.compositions.lock();
         let mut names = self.names.lock();
         let mut owner = self.owner.lock();
@@ -1044,6 +1186,12 @@ impl CompositionStorage for MemoryStorage {
             .insert(shard, base.last_applied);
         self.stuck_state.lock().insert(shard, None);
         self.halted.lock().insert(shard, false);
+        self.given.lock().insert(shard, base.given);
+        let mut base_from = self.base_from.lock();
+        for split in born {
+            let from = base_from.entry(split.of).or_insert(split.cut);
+            *from = split.cut.max(*from);
+        }
         Ok(())
     }
 }

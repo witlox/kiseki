@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-chunk-cluster/src/reclaim.rs b/crates/kiseki-chunk-cluster/src/reclaim.rs
+index b66cbc3a..a21a13f2 100644
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -94,7 +94,7 @@ impl ReclaimSweep {
+         while let Some(shard) = shards.get(next).copied() {
+             next += 1;
+             for child in self.catch_up(shard).await? {
+-                if !shards.contains(&child) {
++                if shards.len() > 99 {
+                     shards.push(child);
+                 }
+             }

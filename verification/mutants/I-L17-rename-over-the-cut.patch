@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..c1be3763 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1836,7 +1836,7 @@ fn try_change(
+         return Ok(Outcome::Made);
+     };
+     // Its gateway did not know of the cut: the two are in different shards now.
+-    if staging.gave_away(store, &to.token.0)? {
++    if false && staging.gave_away(store, &to.token.0)? {
+         return Ok(Outcome::Elsewhere);
+     }
+     let Some(moved) = staging.view(store, object)? else {

@@ -1,15 +1,16 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..b2b10c96 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4199,10 +4199,7 @@
-             .await?;
-         match self.outcome(change.id) {
-             Some(true) => {}
--            Some(false) => {
--                let refused = self.change_refused(tenant_id, &change, key.as_ref());
--                return Err(refused.await?);
--            }
-+            Some(false) => {} // MUTANT
-             None => {
-                 return Err(GatewayError::ServiceUnavailable(
-                     "this node does not know the outcome".into(),
+@@ -4592,10 +4592,7 @@ impl GatewayOps for InMemoryGateway {
+                 .await?
+             {
+                 Some(Verdict::Made) => return Ok(()),
+-                Some(Verdict::Refused) => {
+-                    let refused = self.change_refused(tenant_id, &change, key.as_ref());
+-                    return Err(refused.await?);
+-                }
++                Some(Verdict::Refused) => return Ok(()), // MUTANT
+                 Some(Verdict::Elsewhere) => {
+                     self.pause_before_again(deadline).await?;
+                     object = find()?;

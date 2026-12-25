@@ -9,6 +9,7 @@ use kiseki_common::ids::{SequenceNumber, ShardId};
 use kiseki_common::shard_range::key_in_shard_range_bytes32;
 use serde::{Deserialize, Serialize};
 
+use crate::delta::Delta;
 use crate::settled::Settled;
 
 /// A split that has begun and not ended.
@@ -31,6 +32,8 @@ pub struct Child {
     pub number: u64,
     /// Index of the split's begin in the shard's Raft log.
     pub index: u64,
+    /// The splits that the new shard comes from, this one last.
+    pub born: Vec<Born>,
     /// The new shard.
     pub shard: ShardId,
     /// The first key of the part.
@@ -44,6 +47,15 @@ pub struct Child {
     pub settled: Settled,
     /// The copies an acknowledged intent had at the cut.
     pub min_acks: Option<u32>,
+}
+
+/// A split that a shard comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Born {
+    /// The shard that was split.
+    pub of: ShardId,
+    /// The cut's sequence in that shard's log.
+    pub cut: SequenceNumber,
 }
 
 /// The replicated record of a shard's splits.
@@ -142,4 +154,12 @@ pub struct CutNote {
     pub start: [u8; 32],
     /// The first key behind its part.
     pub end: [u8; 32],
+}
+
+impl CutNote {
+    /// The note of a cut or a birth.
+    #[must_use]
+    pub fn of(delta: &Delta) -> Option<Self> {
+        postcard::from_bytes(&delta.payload.ciphertext).ok()
+    }
 }

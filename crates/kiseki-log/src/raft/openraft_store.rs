@@ -1356,6 +1356,13 @@ impl OpenRaftLogStore {
         inner.unborn = inner.tip == 0;
     }
 
+    /// The last cut in the line of splits that this shard comes from. What was
+    /// before it is not in this shard's log.
+    pub(crate) async fn newest_birth(&self) -> Option<SequenceNumber> {
+        let inner = self.state.lock().await;
+        inner.born.iter().map(|b| b.cut).max()
+    }
+
     /// Refuse to propose to a shard that has no birth yet.
     async fn born(&self) -> Result<(), LogError> {
         if self.state.lock().await.unborn {
@@ -1566,6 +1573,8 @@ impl OpenRaftLogStore {
             config: inner.config.clone(),
             range_start: inner.range_start,
             range_end: inner.range_end,
+            born: inner.born.clone(),
+            children: inner.splits.children().iter().map(|c| c.shard).collect(),
         }
     }
 

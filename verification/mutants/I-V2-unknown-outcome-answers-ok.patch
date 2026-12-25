@@ -1,16 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..28e8cccb 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4203,11 +4203,7 @@
-                 let refused = self.change_refused(tenant_id, &change, key.as_ref());
-                 return Err(refused.await?);
+@@ -4600,7 +4600,7 @@ impl GatewayOps for InMemoryGateway {
+                     self.pause_before_again(deadline).await?;
+                     object = find()?;
+                 }
+-                None => return Err(outcome_unknown()),
++                None => return Ok(()), // MUTANT
              }
--            None => {
--                return Err(GatewayError::ServiceUnavailable(
--                    "this node does not know the outcome".into(),
--                ))
--            }
-+            None => {} // MUTANT
          }
-         // A flush may have been first in the log, and then this removed what
-         // that stored. The references of the object above went with its row.
+     }

@@ -212,6 +212,10 @@ pub struct ShardInfo {
     pub range_start: [u8; 32],
     /// Key range upper bound (exclusive).
     pub range_end: [u8; 32],
+    /// The splits it comes from, the first one first (ADR-033 §3a).
+    pub born: Vec<crate::splitting::Born>,
+    /// The shards it gave a part of its keys to, as of `tip`.
+    pub children: Vec<ShardId>,
 }
 
 #[cfg(test)]

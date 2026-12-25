@@ -19,6 +19,12 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 13** (2026-12-25, I-L17, architect default): §D1.1 and §D6.2, for a
+  shard that is split (ADR-033 §3a). A row says which shard counts its
+  chunk references, a base says what its shard gave away, and installing
+  one bars the shards it comes from from replaying their logs up to their
+  cuts. Record version 5 and store layout 7; an older store is refused at
+  open, as in rev 11.
 - **rev 12** (2026-12-24, GH #540, owner decision): §D6.2. A member that
   was unreachable for `KISEKI_PRUNE_MEMBER_WAIT_S` is pruned past and needs
   a base when it returns. Architect defaults: the base also carries the
@@ -549,6 +555,10 @@ Rev 6 records the construction:
   node donated).
 - **Namespaces (rev 12).** The base carries the namespaces the shard's log
   recorded (§D11), whose deltas are pruned like any other.
+- **Splits (rev 13).** The base carries the parts its shard gave to other
+  shards. Its rows are newer than what the logs of the shards it comes
+  from say up to their cuts, so the same batch notes for each of those that
+  only a base may bring it that far.
 - **Layout (D4).** A store written before attribution is refused at
   open; the operator wipes it and the node pulls its bases.
 - **Limits.** Donor and receiver each hold one base in memory during a

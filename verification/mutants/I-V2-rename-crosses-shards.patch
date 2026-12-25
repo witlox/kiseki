@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 5e57ccdb..372348db 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4163,7 +4163,7 @@
-         // different one would keep different files on the new name.
-         if let Some(to) = &change.to {
-             let to = key.token(ns, to).0;
--            if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
-+            if false && self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard { // MUTANT
-                 return Err(GatewayError::CrossShardRename);
+@@ -4567,7 +4567,7 @@ impl GatewayOps for InMemoryGateway {
+             // different one would keep different files on the new name.
+             if let Some(to) = &change.to {
+                 let to = key.token(ns, to).0;
+-                if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
++                if false && self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard { // MUTANT
+                     return Err(GatewayError::CrossShardRename);
+                 }
              }
-         }

@@ -34,12 +34,12 @@ use crate::composition::{
 };
 use crate::naming::{NameToken, SealedName};
 use crate::persistent::encoding::{decode_composition, encode_composition};
-use crate::persistent::ShardBase;
+use crate::persistent::{GivenPart, ShardBase};
 
-/// Version of the messages below. 4 = with namespaces. A donor refuses a
+/// Version of the messages below. 5 = with the parts given away. A donor refuses a
 /// request of any other version, so no page of another format is ever
 /// decoded.
-pub const TRANSFER_VERSION: u8 = 4;
+pub const TRANSFER_VERSION: u8 = 5;
 
 /// Compositions per page. A page stays far below the aux frame limit.
 pub const PAGE_ROWS: usize = 256;
@@ -86,6 +86,8 @@ pub enum PageResponse {
         /// The namespaces the shard's log recorded, encoded as in their
         /// deltas; on page 0.
         namespaces: Vec<serde_bytes::ByteBuf>,
+        /// The parts that the shard gave away (ADR-033 §3a); on page 0.
+        given: Vec<GivenPart>,
     },
     /// The donor cannot serve this base.
     Refused(String),
@@ -141,6 +143,7 @@ struct Session {
     last_applied: u64,
     name_checks: Vec<([u8; 16], [u8; 32])>,
     namespaces: Vec<serde_bytes::ByteBuf>,
+    given: Vec<GivenPart>,
     pages: Vec<(Vec<serde_bytes::ByteBuf>, Vec<WireName>)>,
 }
 
@@ -217,6 +220,11 @@ impl BaseExportService {
             } else {
                 Vec::new()
             },
+            given: if req.page == 0 {
+                s.given.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -265,6 +273,7 @@ impl BaseExportService {
                 .iter()
                 .map(|ns| encode_namespace_create_payload(ns).into())
                 .collect(),
+            given: base.given,
             pages,
         })
     }
@@ -313,6 +322,7 @@ async fn pull_from(
         names: Vec::new(),
         name_checks: Vec::new(),
         namespaces: Vec::new(),
+        given: Vec::new(),
     };
     let (mut session, mut page, mut pages) = (0u64, 0u32, 1u32);
     while page < pages {
@@ -335,8 +345,10 @@ async fn pull_from(
                 names,
                 name_checks,
                 namespaces,
+                given,
             } => {
                 if page == 0 {
+                    base.given = given;
                     if last_applied < at_least.0 {
                         return Err(format!(
                             "its base ends at {last_applied}, {} is needed",

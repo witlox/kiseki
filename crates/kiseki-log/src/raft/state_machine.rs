@@ -23,7 +23,7 @@ use crate::intent::PerspectiveSeq;
 use crate::raft_store::{IncorporateItem, LogCommand, NewChunkMeta};
 use crate::round::Voters;
 use crate::settled::Settled;
-use crate::splitting::{Begun, Child, CutNote, Splits};
+use crate::splitting::{Begun, Born, Child, CutNote, Splits};
 use crate::watermark::ConsumerWatermarks;
 
 /// Whether `next` may follow `prev` in one batch (`I-L16`).
@@ -202,6 +202,7 @@ struct SnapshotChunks {
 struct SnapshotSplits {
     splits: Splits,
     unborn: bool,
+    born: Vec<Born>,
 }
 
 /// What an image holds. A section that an older one lacks is `None`.
@@ -369,6 +370,8 @@ pub struct ShardSmInner {
     /// The shard was made by a split, and its log has no birth yet. The nodes
     /// that open it then know so; its log takes nothing else before.
     pub(crate) unborn: bool,
+    /// The splits it comes from, the first one first.
+    pub(crate) born: Vec<Born>,
     /// The sequences the floor has passed since the node's prune last asked
     /// ([`Self::take_passed`]). Local, not replicated. `None` after a
     /// snapshot: which ones it passed is not known then.
@@ -459,6 +462,7 @@ impl ShardSmInner {
             min_acks: None,
             splits: Splits::default(),
             unborn: false,
+            born: Vec::new(),
             passed: Some(BTreeSet::new()),
             newly_tombstoned: Vec::new(),
         }
@@ -559,9 +563,15 @@ impl ShardSmInner {
             end: self.range_end,
         };
         let cut = self.append_own(OperationType::ShardCut, &note, log_index);
+        let mut born = self.born.clone();
+        born.push(Born {
+            of: self.shard_id,
+            cut: SequenceNumber(cut),
+        });
         self.splits.cut(Child {
             number,
             index: begun.index,
+            born,
             shard: note.child,
             start: note.start,
             end: note.end,
@@ -590,6 +600,7 @@ impl ShardSmInner {
             return LogResponse::Ok;
         }
         self.unborn = false;
+        self.born.clone_from(&part.born);
         self.tip = part.cut.0;
         self.range_start = part.start;
         self.range_end = part.end;
@@ -1058,6 +1069,7 @@ impl ShardSmInner {
         let splits = SnapshotSplits {
             splits: self.splits.clone(),
             unborn: self.unborn,
+            born: self.born.clone(),
         };
         data.extend(postcard::to_stdvec(&splits).map_err(io::Error::other)?);
         if data.len() > snapshot_size_cap() {
@@ -1502,6 +1514,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         if let Some(s) = splits {
             inner.splits = s.splits;
             inner.unborn = s.unborn;
+            inner.born = s.born;
         }
         if let Some(t) = topology {
             inner.range_start = t.range_start;

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+index 392e1286..e8227b9f 100644
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -265,7 +265,7 @@ impl Staging {
+             return Ok(false);
+         }
+         let owner = store.with_storage_locked(|s| s.owner_of(id))?;
+-        Ok(owner.is_some_and(|shard| shard != self.shard))
++        Ok(owner.is_some_and(|_| false))
+     }
+ 
+     /// Remove the row that `by` found.

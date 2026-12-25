@@ -23,6 +23,7 @@ use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::tenancy::DedupPolicy;
 use kiseki_composition::composition::{CompositionOps, CompositionStore, ConditionalCheck};
+use kiseki_composition::hydration_signal::{Judged, Outcome as Verdict};
 use kiseki_composition::naming::{NameKey, NameKeySource as _};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
@@ -2459,6 +2460,8 @@ const OUTCOME_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Default)]
 struct ShardReadConfirm {
     confirmed_at_ms: std::sync::atomic::AtomicU64,
+    /// The shards it had given keys to by then (ADR-033 §3a).
+    children: std::sync::Mutex<Vec<kiseki_common::ids::ShardId>>,
     refresh: tokio::sync::Mutex<()>,
     /// Requests for a refresh that begins after them, and how many of them a
     /// finished refresh has served.
@@ -2718,9 +2721,13 @@ impl InMemoryGateway {
             self.confirm_control(control.as_ref(), bound, answer_by, deadline)
                 .await?;
         }
-        for shard_id in self.namespace_read_shards(&ns) {
+        let mut shards = self.namespace_read_shards(&ns);
+        let mut next = 0;
+        while let Some(shard_id) = shards.get(next).copied() {
+            next += 1;
             self.confirm_shard(log.as_ref(), shard_id, bound, answer_by, deadline)
                 .await?;
+            self.with_children(shard_id, &mut shards);
         }
         Ok(met(true))
     }
@@ -2777,10 +2784,47 @@ impl InMemoryGateway {
             log.read_index(shard_id)
         })
         .await?;
+        self.shard_confirmed(shard_id, asked_at)
+    }
+
+    /// This node's store has what the shard's leader had at `asked_at`.
+    fn shard_confirmed(
+        &self,
+        shard_id: kiseki_common::ids::ShardId,
+        asked_at: u64,
+    ) -> Result<(), GatewayError> {
+        let confirm = self.read_confirm_of(shard_id);
+        {
+            // Read under the lock: two reads can confirm at once, and the one
+            // that looked first must not take a new shard off the list again.
+            let mut children = confirm.children.lock().lock_or_die("read_confirm.children");
+            let given = self.compositions.with_storage_locked(|s| s.given(shard_id));
+            let given = given.map_err(|e| {
+                let text = format!("the splits of a shard are unreadable: {e}");
+                GatewayError::ServiceUnavailable(text)
+            })?;
+            *children = given.into_iter().map(|part| part.to).collect();
+        }
         confirm
             .confirmed_at_ms
             .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Add the shards that a confirmed one was split into. This node's map may
+    /// not have them yet, and a write in one of them can be acknowledged.
+    fn with_children(
+        &self,
+        shard_id: kiseki_common::ids::ShardId,
+        shards: &mut Vec<kiseki_common::ids::ShardId>,
+    ) {
+        let confirm = self.read_confirm_of(shard_id);
+        let children = confirm.children.lock().lock_or_die("read_confirm.children");
+        for child in children.iter() {
+            if !shards.contains(child) {
+                shards.push(*child);
+            }
+        }
     }
 
     /// I-CS2: confirm this node's namespace registry and shard map within
@@ -2907,16 +2951,18 @@ impl InMemoryGateway {
                 None => return Ok(false),
             }
         };
-        for shard_id in self.namespace_read_shards(&ns) {
+        let mut shards = self.namespace_read_shards(&ns);
+        let mut next = 0;
+        while let Some(shard_id) = shards.get(next).copied() {
+            next += 1;
             let asked_at = confirm_clock_ms();
             self.await_applied(shard_id, deadline, "I-V3: read barrier", || {
                 log.read_barrier(shard_id)
             })
             .await?;
             // A completed barrier is also a leader-confirmed tip (I-CS2).
-            self.read_confirm_of(shard_id)
-                .confirmed_at_ms
-                .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
+            self.shard_confirmed(shard_id, asked_at)?;
+            self.with_children(shard_id, &mut shards);
         }
         Ok(true)
     }
@@ -3358,29 +3404,47 @@ impl InMemoryGateway {
         }
     }
 
-    /// Give up the references of an object that a delete removed, on the shard
-    /// that counted them.
-    async fn release_references(
-        &self,
-        tenant_id: kiseki_common::ids::OrgId,
-        counted: Option<(&SharedLog, kiseki_common::ids::ShardId)>,
-        released: &[kiseki_common::ids::ChunkId],
-    ) {
+    /// Give up the references of an object that a gateway without a log removed.
+    async fn release_references(&self, released: &[kiseki_common::ids::ChunkId]) {
         for chunk_id in released {
-            match counted {
-                Some((log, shard)) if log.counts_chunk_references() => {
-                    self.decrement_cluster_refcount(log.as_ref(), shard, tenant_id, *chunk_id)
-                        .await;
-                }
-                _ => {
-                    let _ = self.chunks.decrement_refcount(chunk_id).await;
-                }
+            let _ = self.chunks.decrement_refcount(chunk_id).await;
+        }
+    }
+
+    /// Put `change` into the log and wait until this node has applied it. The
+    /// log goes on without this request, and gives up the references of what
+    /// it removed, if the request is given up or `deadline` passes.
+    async fn log_change(
+        &self,
+        log: &SharedLog,
+        change: LoggedChange,
+        what: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Option<Verdict>, GatewayError> {
+        let sender = ChangeSender {
+            log: Arc::clone(log),
+            forwarder: self.forwarder.clone(),
+            compositions: Arc::clone(&self.compositions),
+            chunks: Arc::clone(&self.chunks),
+        };
+        let (tell, mut told) = tokio::sync::oneshot::channel();
+        let sent = tokio::spawn(sender.send(change, deadline, tell));
+        match tokio::time::timeout_at(deadline.into(), sent).await {
+            Ok(Ok(Ok(outcome))) => Ok(outcome),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!(error = %e, "gateway: {what} is not logged");
+                Err(append_error(what, &e))
             }
+            Ok(Err(e)) => Err(GatewayError::Upstream(format!("{what}: {e}"))),
+            // It may be applied, with many references still to give up.
+            Err(_) => told.try_recv().map_err(|_| {
+                let text = format!("I-V2: {what}: not applied here in time");
+                GatewayError::ServiceUnavailable(text)
+            }),
         }
     }
 
     /// Delete an object once [`Self::await_delete_floor`] was met.
-    #[allow(clippy::too_many_lines)]
     async fn delete_confirmed(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
@@ -3388,80 +3452,57 @@ impl InMemoryGateway {
         composition_id: kiseki_common::ids::CompositionId,
         confirmed: bool,
     ) -> Result<(), GatewayError> {
+        let find = || self.owned_object(tenant_id, requested_ns, composition_id, confirmed);
+        let mut comp = find()?;
+        let Some(log) = self.compositions.log() else {
+            let removed = self.compositions.delete(composition_id);
+            let removed = removed.map_err(|e| composition_error(&e))?;
+            if let kiseki_composition::DeleteResult::Removed(released) = removed {
+                self.release_references(&released).await;
+            }
+            return Ok(());
+        };
         // The Delete goes into the log, and every node's hydrator removes the
         // object, this node's too (I-V2).
-        tracing::debug!("gateway delete: entry");
-        let comp = self.owned_object(tenant_id, requested_ns, composition_id, confirmed)?;
-        let (shard_id, namespace_id, hashed_key) =
-            (comp.shard_id, comp.namespace_id, comp.hashed_key);
-        let log = self.compositions.log();
-
-        // If this fails nothing has changed here, and the client can try again.
-        let mut logged = None;
-        if let Some(ref log) = log {
-            let routed_shard = self.write_shard(tenant_id, namespace_id, shard_id, &hashed_key)?;
-            let payload = kiseki_composition::encode_composition_delete_payload(composition_id);
-            tracing::debug!(
-                shard_id = %routed_shard.0,
-                "gateway delete: emit_chunk_and_delta(Delete) start",
-            );
-            // #111: forward-aware so a delete routed to a remote-led
-            // shard commits on the leader (delta-only append; the
-            // refcount decrement + fan-out run on the leader).
-            let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
-                log.as_ref(),
-                self.forwarder.as_deref(),
-                routed_shard,
+        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+        loop {
+            let shard = self.shard_of(&comp)?;
+            let delete = LoggedChange {
+                shard,
                 tenant_id,
-                kiseki_log::delta::OperationType::Delete,
-                hashed_key,
-                Vec::new(),
-                payload,
-                Vec::new(),
-                Vec::new(),
-            )
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "gateway delete: delete delta emit failed");
-                append_error("delete delta emit", &e)
-            })?;
-            tracing::debug!("gateway delete: delete delta committed");
-            logged = Some((Arc::clone(log), routed_shard, seq));
-        }
-
-        let marked = match logged {
-            Some((_, shard, seq)) => self.compositions.mark_deleted(composition_id, shard, seq),
-            None => self.compositions.delete(composition_id),
-        };
-        let delete_result = match marked {
-            Ok(result) => result,
-            // The hydrator, or a delete beside this one, was first: the
-            // object is gone, as asked. Its chunks are not released here:
-            // two deletes of one object would release them twice.
-            Err(kiseki_composition::error::CompositionError::CompositionNotFound(_))
-                if log.is_some() =>
-            {
-                return Ok(());
+                operation: kiseki_log::delta::OperationType::Delete,
+                hashed_key: comp.hashed_key,
+                payload: kiseki_composition::encode_composition_delete_payload(composition_id),
+                named: None,
+                deletes: Some(composition_id),
+            };
+            match self.log_change(&log, delete, "delete", deadline).await? {
+                // By this delete or by another one.
+                Some(Verdict::Made | Verdict::Refused) => return Ok(()),
+                Some(Verdict::Elsewhere) => self.pause_before_again(deadline).await?,
+                None if !self.has_row(composition_id)? => return Ok(()),
+                None => return Err(outcome_unknown()),
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "gateway delete: local delete failed");
-                return Err(composition_error(&e));
-            }
-        };
-
-        // I-C2: only when the object was removed (not hidden by a delete
-        // marker) are its references given up, on the shard that counted
-        // them. What no shard references any more, each node frees by itself
-        // (`kiseki_chunk_cluster::reclaim`): neither this shard's count nor
-        // this node's says that a chunk is unused. A log that counts no
-        // references leaves it to the chunk store's own count.
-        if let kiseki_composition::DeleteResult::Removed(ref released) = delete_result {
-            let counted = logged.as_ref().map(|(log, shard, _)| (log, *shard));
-            self.release_references(tenant_id, counted, released).await;
+            comp = match find() {
+                Err(GatewayError::NotFound(_)) => return Ok(()),
+                found => found?,
+            };
         }
+    }
 
+    /// The object went to another shard, and with it the change has to
+    /// (ADR-033 §3a). This node may still have to learn of that shard.
+    async fn pause_before_again(&self, deadline: std::time::Instant) -> Result<(), GatewayError> {
+        if std::time::Instant::now() >= deadline {
+            return Err(outcome_unknown());
+        }
+        tokio::time::sleep(POSIX_FLOOR_POLL_MAX).await;
         Ok(())
     }
+}
+
+fn outcome_unknown() -> GatewayError {
+    GatewayError::ServiceUnavailable("this node does not know the outcome".into())
 }
 
 /// What [`InMemoryGateway::find_file`] finds.
@@ -3471,7 +3512,7 @@ struct FoundFile {
     object: kiseki_composition::Composition,
 }
 
-type SharedLog = Arc<dyn kiseki_log::traits::LogOps + Send + Sync>;
+use crate::logged_change::{ChangeSender, LoggedChange, SharedLog};
 
 /// I-V1 (D5): the refusal for something found under a namespace no read
 /// floor could confirm, because this node does not know the namespace.
@@ -4031,7 +4072,8 @@ impl GatewayOps for InMemoryGateway {
                 match self.chunks.read_chunk(chunk_id, original_len).await {
                     Ok(env) => env,
                     Err(e) => {
-                        let sent = self.inline_from_member(comp.shard_id, chunk_id).await;
+                        let shard = self.shard_of(&comp)?;
+                        let sent = self.inline_from_member(shard, chunk_id).await;
                         sent.ok_or_else(|| {
                             tracing::warn!(?chunk_id, error = %e, "gateway read: chunks.read_chunk failed");
                             GatewayError::Upstream(e.to_string())
@@ -4497,12 +4539,13 @@ impl GatewayOps for InMemoryGateway {
         let Some(key) = self.name_key(tenant_id, ns).await? else {
             return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
         };
-        let found = self.find_file(ns, FileRef::Id(change.file), key.as_ref())?;
-        let found = found.filter(|f| f.name == change.name);
-        let object = found
-            .ok_or_else(|| composition_missing(change.file))?
-            .object;
-        let object = self.owned_object(tenant_id, ns, object.id, confirmed)?;
+        let find = || {
+            let found = self.find_file(ns, FileRef::Id(change.file), key.as_ref())?;
+            let found = found.filter(|f| f.name == change.name);
+            let found = found.ok_or_else(|| composition_missing(change.file))?;
+            self.owned_object(tenant_id, ns, found.object.id, confirmed)
+        };
+        let mut object = find()?;
         let Some(log) = self.compositions.log() else {
             let comps = self.compositions.as_ref();
             if let Some(to) = &change.to {
@@ -4511,78 +4554,68 @@ impl GatewayOps for InMemoryGateway {
             }
             let removed = comps.delete(object.id).map_err(|e| composition_error(&e))?;
             if let kiseki_composition::DeleteResult::Removed(released) = removed {
-                self.release_references(tenant_id, None, &released).await;
+                self.release_references(&released).await;
             }
             return Ok(());
         };
-        // The key of the object's Create, so this follows it in one shard.
-        let hashed_key = object.hashed_key;
-        let shard = self.write_shard(tenant_id, ns, object.shard_id, &hashed_key)?;
-        // I-L8: shards have no common order. Nodes that apply two of them in a
-        // different one would keep different files on the new name.
-        if let Some(to) = &change.to {
-            let to = key.token(ns, to).0;
-            if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
-                return Err(GatewayError::CrossShardRename);
-            }
-        }
-        let operation = match change.to {
-            Some(_) => kiseki_log::delta::OperationType::Rename,
-            None => kiseki_log::delta::OperationType::Delete,
-        };
-        let payload = kiseki_composition::encode_named_change(&change);
-        let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
-            log.as_ref(),
-            self.forwarder.as_deref(),
-            shard,
-            tenant_id,
-            operation,
-            hashed_key,
-            Vec::new(),
-            payload.map_err(|e| name_error(&e))?,
-            Vec::new(),
-            Vec::new(),
-        )
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "gateway change_name: delta emit failed");
-            append_error("named change emit", &e)
-        })?;
-        // The mark says who gives up the references, if two delete it.
-        let marked = match change.to {
-            Some(_) => None,
-            None => self.compositions.mark_deleted(object.id, shard, seq).ok(),
-        };
-        // The log judges it: by then the file may have another name, or
-        // something else the new one.
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
-        self.await_applied(shard, deadline, "I-V2: named change", || async { Ok(seq) })
-            .await?;
-        match self.outcome(change.id) {
-            Some(true) => {}
-            Some(false) => {
-                let refused = self.change_refused(tenant_id, &change, key.as_ref());
-                return Err(refused.await?);
+        loop {
+            // The key of the object's Create, so this follows it in one shard.
+            let hashed_key = object.hashed_key;
+            let shard = self.write_shard(tenant_id, ns, object.shard_id, &hashed_key)?;
+            // I-L8: shards have no common order. Nodes that apply two of them in a
+            // different one would keep different files on the new name.
+            if let Some(to) = &change.to {
+                let to = key.token(ns, to).0;
+                if self.write_shard(tenant_id, ns, object.shard_id, &to)? != shard {
+                    return Err(GatewayError::CrossShardRename);
+                }
             }
-            None => {
-                return Err(GatewayError::ServiceUnavailable(
-                    "this node does not know the outcome".into(),
-                ))
+            let operation = match change.to {
+                Some(_) => kiseki_log::delta::OperationType::Rename,
+                None => kiseki_log::delta::OperationType::Delete,
+            };
+            let payload = kiseki_composition::encode_named_change(&change);
+            let logged = LoggedChange {
+                shard,
+                tenant_id,
+                operation,
+                hashed_key,
+                payload: payload.map_err(|e| name_error(&e))?,
+                named: Some(change.id),
+                deletes: change.to.is_none().then_some(object.id),
+            };
+            // The log judges it: by then the file may have another name, or
+            // something else the new one.
+            match self
+                .log_change(&log, logged, "named change", deadline)
+                .await?
+            {
+                Some(Verdict::Made) => return Ok(()),
+                Some(Verdict::Refused) => {
+                    let refused = self.change_refused(tenant_id, &change, key.as_ref());
+                    return Err(refused.await?);
+                }
+                Some(Verdict::Elsewhere) => {
+                    self.pause_before_again(deadline).await?;
+                    object = find()?;
+                }
+                None => return Err(outcome_unknown()),
             }
         }
-        // A flush may have been first in the log, and then this removed what
-        // that stored. The references of the object above went with its row.
-        if let Some(kiseki_composition::DeleteResult::Removed(released)) = marked {
-            if !self.has_row(object.id)? {
-                self.release_references(tenant_id, Some((&log, shard)), &released)
-                    .await;
-            }
-        }
-        Ok(())
     }
 
     fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
-        self.compositions.hydration().outcome(change)
+        match self
+            .compositions
+            .hydration()
+            .outcome(Judged::Change(change))?
+        {
+            Verdict::Made => Some(true),
+            Verdict::Refused => Some(false),
+            // It says nothing about the file.
+            Verdict::Elsewhere => None,
+        }
     }
 
     #[tracing::instrument(skip(self, prefix), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
@@ -4608,75 +4641,6 @@ impl GatewayOps for InMemoryGateway {
 }
 
 impl InMemoryGateway {
-    /// I-C2 (#111, delete half): commit one released chunk's
-    /// `cluster_chunk_state` refcount decrement, forwarding to the
-    /// shard leader when this node is a follower. Returns the
-    /// tombstone signal (`true` iff the entry transitioned to
-    /// refcount 0).
-    ///
-    /// The decrement is a Raft `client_write` — it can ONLY commit on
-    /// the shard leader. When the DELETE lands on a follower (the BDD
-    /// singleton's leadership churns under CI load; real clusters
-    /// route DELETEs to any node), the typed `ForwardToLeader` hint is
-    /// re-issued via the #111 forwarder, exactly like the Delete delta
-    /// emit. Silently dropping it (the pre-2026-06-11 `unwrap_or(false)`)
-    /// leaked the refcount forever: the chunk never tombstoned and the
-    /// GC scrub had no signal. Residual failures (no forwarder wired,
-    /// election in flight on both hops) return `false` and log at
-    /// ERROR — a dropped decrement is a permanent leak until an
-    /// operator audit, so it must never be quiet.
-    async fn decrement_cluster_refcount(
-        &self,
-        log: &(dyn kiseki_log::traits::LogOps + Send + Sync),
-        shard_id: kiseki_common::ids::ShardId,
-        tenant_id: kiseki_common::ids::OrgId,
-        chunk_id: kiseki_common::ids::ChunkId,
-    ) -> bool {
-        match log
-            .decrement_chunk_refcount(shard_id, tenant_id, chunk_id)
-            .await
-        {
-            Ok(t) => t,
-            Err(kiseki_log::error::LogError::ForwardToLeader {
-                shard_id: fwd_shard,
-                leader_node_id,
-            }) => {
-                let Some(fwd) = self.forwarder.as_deref() else {
-                    tracing::error!(
-                        leader = leader_node_id.0,
-                        chunk_id = %chunk_id,
-                        "gateway delete: cluster refcount decrement needs the shard \
-                         leader but no append-forwarder is wired — I-C2 refcount leak",
-                    );
-                    return false;
-                };
-                fwd.forward_decrement_chunk_refcount(leader_node_id, fwd_shard, tenant_id, chunk_id)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::error!(
-                            error = %e,
-                            leader = leader_node_id.0,
-                            chunk_id = %chunk_id,
-                            "gateway delete: forwarded cluster refcount decrement \
-                             FAILED — I-C2 refcount leak (chunk will never tombstone \
-                             without operator action)",
-                        );
-                        false
-                    })
-            }
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    chunk_id = %chunk_id,
-                    "gateway delete: cluster refcount decrement FAILED — I-C2 \
-                     refcount leak (chunk will never tombstone without operator \
-                     action)",
-                );
-                false
-            }
-        }
-    }
-
     /// Shared `write` body. The `with_forwarding` flag toggles the
     /// `LogOps` call used to emit the composition delta: when `true`,
     /// the route through `*_with_forwarding` returns
@@ -5751,7 +5715,13 @@ impl InMemoryGateway {
                         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
                         self.await_applied(shard_id, deadline, "I-V2: flush", || async { Ok(seq) })
                             .await?;
-                        if !(self.outcome(comp_id.0) == Some(true) || self.has_row(comp_id)?) {
+                        let judged = Judged::Change(comp_id.0);
+                        let outcome = self.compositions.hydration().outcome(judged);
+                        if outcome == Some(Verdict::Elsewhere) {
+                            // The client sends it again, and then it goes there.
+                            return Err(outcome_unknown());
+                        }
+                        if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
                             return Err(composition_missing(file));
                         }
                     } else {
