@@ -1874,11 +1874,12 @@ impl CompositionStore {
     ///
     /// # Errors
     /// [`CompositionError::CompositionNotFound`]: `file` has no name there.
+    /// [`CompositionError::FileChanged`]: it is not `from` any more.
     pub fn continue_file(
         &self,
         id: CompositionId,
         namespace_id: NamespaceId,
-        file: CompositionId,
+        (file, from): (CompositionId, CompositionId),
         chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<(), CompositionError> {
@@ -1893,6 +1894,9 @@ impl CompositionStore {
         });
         let now = now.ok_or_else(gone)?;
         let old = now.object;
+        if old.id != from {
+            return Err(CompositionError::FileChanged);
+        }
         let (old_id, empty) = (old.id, old.size == 0 && old.chunks.is_empty());
         let comp = Composition {
             id,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -408,7 +408,7 @@
+         let Some(row) = row.filter(|row| in_ns == ns && row.node.is_file()) else {
+             return Ok(Err(Outcome::Refused));
+         };
+-        if object != from {
++        if false && object != from {
+             return Ok(Err(Outcome::Outdated));
+         }
+         if row.size == 0 && row.chunks.is_empty() {

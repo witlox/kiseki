@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -751,7 +751,6 @@
+             let sent = buffer.sent.take();
+             buffer.changes = sent.map(|s| s.changes).unwrap_or_default();
+             buffer.changes.append(later);
+-            buffer.data = Arc::new(buffer.changes.make_in(data, &buffer.data));
+             buffer.from = from;
+         }
+         Ok(())

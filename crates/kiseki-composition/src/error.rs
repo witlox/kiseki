@@ -33,6 +33,10 @@ pub enum CompositionError {
     #[error("a directory has this name")]
     NameIsDirectory,
 
+    /// The file is not the version any more that the new one was made from.
+    #[error("the file was changed meanwhile")]
+    FileChanged,
+
     /// Something has the name already.
     #[error("the name is taken")]
     NameTaken,

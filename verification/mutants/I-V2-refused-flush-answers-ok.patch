@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5965,7 +5965,7 @@
-                             self.send_anew(sends, sent_as, comp_id.0);
-                             return Err(outcome_unknown());
+@@ -5770,7 +5770,7 @@
+                         if outcome == Some(Verdict::Outdated) || !judged_here {
+                             return Err(GatewayError::FileChanged);
                          }
 -                        if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
-+                        if false { // MUTANT
++                        if false {
                              return Err(composition_missing(*file));
                          }
                      } else {

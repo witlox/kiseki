@@ -560,8 +560,11 @@ impl<G: GatewayOps> NfsContext<G> {
             buffer.apply(edit);
             return Ok(());
         }
+        let (from, data) = self.contents(file, *edit != Edit::Size(0)).await?;
         let mut buffer = WriteBuffer {
-            data: Arc::new(self.contents(file, *edit != Edit::Size(0)).await?),
+            from,
+            data: Arc::new(data),
+            changes: Changes::default(),
             writes: 0,
             sent: None,
         };
@@ -605,15 +608,20 @@ impl<G: GatewayOps> NfsContext<G> {
         self.flush_locked(file, Some(edit.into_owned())).await
     }
 
-    /// What the file holds; nothing unless `keep`, but it has to be there.
-    async fn contents(&self, file: CompositionId, keep: bool) -> Result<Vec<u8>, GatewayError> {
+    /// The object that the file is now and what it holds; nothing unless
+    /// `keep`, but it has to be there.
+    async fn contents(
+        &self,
+        file: CompositionId,
+        keep: bool,
+    ) -> Result<(CompositionId, Vec<u8>), GatewayError> {
         let now = self.opened(&file_handle(file), ReadSurface::Posix).await?;
         let size = now.size;
         if size > MAX_FILE_BYTES {
             return Err(GatewayError::FileTooLarge);
         }
         if !keep || size == 0 {
-            return Ok(Vec::new());
+            return Ok((now.object, Vec::new()));
         }
         let mut data = Vec::new();
         while (data.len() as u64) < size {
@@ -633,7 +641,7 @@ impl<G: GatewayOps> NfsContext<G> {
             }
             data.extend_from_slice(&part);
         }
-        Ok(data)
+        Ok((now.object, data))
     }
 
     /// Before the data goes that a client has to send again.
@@ -698,16 +706,34 @@ impl<G: GatewayOps> NfsContext<G> {
     async fn flush_locked(
         &self,
         file: CompositionId,
-        edit: Option<Edit<'static>>,
+        mut edit: Option<Edit<'static>>,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
         let wanted = self.buffers().get(&file).map_or(0, |b| b.writes);
         let mut last = None;
+        let mut refused = 0;
+        let began = std::time::Instant::now();
         while let Some((sent, again)) = self.to_send(file, edit.as_ref()) {
-            last = Some(self.send(file, &sent, again).await?);
+            match self.send(file, &sent, again).await {
+                Ok(stored) => last = Some(stored),
+                Err(GatewayError::FileChanged)
+                    if refused < MAX_REFUSED && began.elapsed() < MAX_CONTESTED =>
+                {
+                    refused += 1;
+                    self.change_again(file).await?;
+                    edit = edit.or(sent.edit);
+                    continue;
+                }
+                Err(GatewayError::FileChanged) => {
+                    let busy = "others keep changing the file";
+                    return Err(GatewayError::ServiceUnavailable(busy.into()));
+                }
+                Err(e) => return Err(e),
+            }
             let mut buffers = self.buffers();
             if let Some(buffer) = buffers.get_mut(&file).filter(|b| b.writes > sent.writes) {
                 // Written while the file was stored, so not in it.
                 buffer.sent = None;
+                buffer.from = sent.id;
             } else {
                 buffers.remove(&file);
             }
@@ -716,6 +742,27 @@ impl<G: GatewayOps> NfsContext<G> {
             }
         }
         Ok(last)
+    }
+
+    /// Another node, or another surface, stored the file since this buffer was
+    /// loaded, so the log refused what was made from it. The clients changed
+    /// parts of the file: change them in the file as it is now.
+    async fn change_again(&self, file: CompositionId) -> Result<(), GatewayError> {
+        let now = self.contents(file, true).await;
+        let (from, data) = now.map_err(|e| match e {
+            // The clients' data waits here for a read that succeeds.
+            GatewayError::Upstream(why) => GatewayError::ServiceUnavailable(why),
+            e => e,
+        })?;
+        if let Some(buffer) = self.buffers().get_mut(&file) {
+            let later = std::mem::take(&mut buffer.changes);
+            let sent = buffer.sent.take();
+            buffer.changes = sent.map(|s| s.changes).unwrap_or_default();
+            buffer.changes.append(later);
+            buffer.data = Arc::new(buffer.changes.make_in(data, &buffer.data));
+            buffer.from = from;
+        }
+        Ok(())
     }
 
     /// What to store of the file next. What was sent and had no answer comes
@@ -729,7 +776,9 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         let sent = Sent {
             id: CompositionId(uuid::Uuid::new_v4()),
+            from: buffer.from,
             data: Arc::clone(&buffer.data),
+            changes: std::mem::take(&mut buffer.changes),
             writes: buffer.writes,
             edit: edit.cloned(),
             sends: Sends::default(),
@@ -767,6 +816,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 name: None,
                 continues: Some(NextVersion {
                     file,
+                    from: sent.from,
                     sends: sent.sends.clone(),
                 }),
             })
@@ -1359,6 +1409,14 @@ enum Asked {
     Done,
 }
 
+/// How often a flush makes its changes again before the client is told to ask
+/// again. Each time another one was stored.
+const MAX_REFUSED: usize = 16;
+
+/// How long it goes on doing that. Each time it reads and stores the whole
+/// file, and who reads the file, or shares the connection, waits for it.
+const MAX_CONTESTED: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A change of a file's data. A file is written to in memory first.
 #[derive(Clone, Debug, PartialEq)]
 enum Edit<'a> {
@@ -1377,10 +1435,77 @@ impl Edit<'_> {
     }
 }
 
+/// Which parts of a file were changed.
+#[derive(Clone, Debug, Default)]
+struct Changes {
+    /// The smallest size that was set: nothing of the file is left beyond it.
+    cut: Option<usize>,
+    /// What was written, from where to where. They do not touch.
+    written: std::collections::BTreeMap<usize, usize>,
+}
+
+impl Changes {
+    fn note(&mut self, edit: &Edit<'_>) {
+        match edit {
+            Edit::Write(end, data) => self.write(end - data.len(), *end),
+            Edit::Size(size) => self.cut(*size),
+        }
+    }
+
+    fn write(&mut self, mut start: usize, mut end: usize) {
+        while let Some((&s, &e)) = self.written.range(..=end).next_back() {
+            if e < start {
+                break;
+            }
+            self.written.remove(&s);
+            (start, end) = (start.min(s), end.max(e));
+        }
+        self.written.insert(start, end);
+    }
+
+    fn cut(&mut self, size: usize) {
+        self.cut = Some(self.cut.map_or(size, |cut| cut.min(size)));
+        drop(self.written.split_off(&size));
+        if let Some(mut last) = self.written.last_entry() {
+            let end = last.get_mut();
+            *end = size.min(*end);
+        }
+    }
+
+    /// These, and then those.
+    fn append(&mut self, later: Changes) {
+        if let Some(size) = later.cut {
+            self.cut(size);
+        }
+        for (start, end) in later.written {
+            self.write(start, end);
+        }
+    }
+
+    /// Make them in `file`. `changed` is a file that has them.
+    fn make_in(&self, mut file: Vec<u8>, changed: &[u8]) -> Vec<u8> {
+        if let Some(size) = self.cut {
+            file.truncate(size);
+            file.resize(changed.len(), 0);
+        }
+        for (&start, &end) in &self.written {
+            if file.len() < end {
+                file.resize(end, 0);
+            }
+            file[start..end].copy_from_slice(&changed[start..end]);
+        }
+        file
+    }
+}
+
 /// What clients wrote to a file and the server holds until it is stored.
 struct WriteBuffer {
+    /// The object that the file was when it was loaded.
+    from: CompositionId,
     /// The whole file.
     data: Arc<Vec<u8>>,
+    /// What clients changed in it since it was sent last.
+    changes: Changes,
     /// How many changes are in it.
     writes: u64,
     /// The flush that is under way, or that had no answer.
@@ -1392,7 +1517,11 @@ struct WriteBuffer {
 struct Sent {
     /// The object it becomes.
     id: CompositionId,
+    /// See [`WriteBuffer::from`].
+    from: CompositionId,
     data: Arc<Vec<u8>>,
+    /// What is in it that `from` does not have.
+    changes: Changes,
     /// How many changes of the buffer are in it.
     writes: u64,
     /// The change that its client waits for, if it is one of those that are
@@ -1403,6 +1532,7 @@ struct Sent {
 
 impl WriteBuffer {
     fn apply(&mut self, edit: &Edit<'_>) {
+        self.changes.note(edit);
         // Copies the file only while a flush of it is under way.
         let file = Arc::make_mut(&mut self.data);
         match edit {
@@ -1948,6 +2078,50 @@ mod tests {
             resp.data, expected,
             "read content does not match concatenated writes — flush_writes dropped data (#50)"
         );
+    }
+
+    /// Changes that are made again in another file do there what they did.
+    #[test]
+    fn changes_made_again_are_the_same_changes() {
+        let mut seed = 7_u32;
+        let mut below = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        let mut next = |n| usize::try_from(below(n)).unwrap();
+        for case in 0..2_000 {
+            let files = [vec![1; next(12)], vec![2; next(12)]];
+            // Some of them were sent, and some came later.
+            let edits: Vec<_> = (0..=next(6))
+                .map(|_| {
+                    if next(4) == 0 {
+                        return Edit::Size(next(12));
+                    }
+                    let data = vec![u8::try_from(3 + next(200)).unwrap(); 1 + next(4)];
+                    Edit::Write(next(8) + data.len(), Cow::Owned(data))
+                })
+                .collect();
+            let sent = next(6).min(edits.len());
+            let of = |data: &Vec<u8>, edits: &[Edit<'_>]| {
+                let mut buffer = WriteBuffer {
+                    from: CompositionId(uuid::Uuid::nil()),
+                    data: Arc::new(data.clone()),
+                    changes: Changes::default(),
+                    writes: 0,
+                    sent: None,
+                };
+                for edit in edits {
+                    buffer.apply(edit);
+                }
+                buffer
+            };
+            let here = of(&files[0], &edits);
+            let mut changes = of(&files[0], &edits[..sent]).changes;
+            changes.append(of(&files[0], &edits[sent..]).changes);
+            let again = changes.make_in(files[1].clone(), &here.data);
+            let there = of(&files[1], &edits);
+            assert_eq!(again, *there.data, "case {case}: {edits:?}");
+        }
     }
 
     /// Build N `NfsContext`s that share ONE composition store (via

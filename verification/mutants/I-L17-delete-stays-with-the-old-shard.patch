@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3519,9 +3519,7 @@
-             match self.log_change(&log, delete, "delete", deadline).await? {
-                 // By this delete or by another one.
-                 Became::Judged(Verdict::Made | Verdict::Refused) => return Ok(()),
+@@ -3480,9 +3480,7 @@
+                 Became::Judged(Verdict::Made | Verdict::Refused | Verdict::Outdated) => {
+                     return Ok(());
+                 }
 -                Became::Judged(Verdict::Elsewhere) | Became::Moved => {
 -                    self.pause_before_again(deadline).await?;
 -                }

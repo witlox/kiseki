@@ -18826,3 +18826,21 @@ proto file, and no server implements them. The earlier ADR wins, so they are wha
 A name that the workload itself keeps in use (an open file, its working directory) stays visible to it: ADR-031 §7 and `theorem.md` §8 have to say so.
 
 *Found by the review, older than this design, owed:* `fsync(2)` on a FUSE mount never reaches the server (slice 3 fixes it; the data is in the log by then, but with group commit perhaps not on disk); the buffers of the native client are freed without being overwritten (slice 4); the shipped client connects in plaintext only, so it cannot mount from a TLS cluster (low priority until slice 3, then next).
+
+### Two NFS servers no longer take back each other's bytes (2026-12-25)
+
+**No verdict changes.** Slice 1 of the design above, and a fault of NFS as it shipped (**high: acknowledged data was lost**). Found by looking for the same thing in the design.
+
+- **Before:** a server loads a file whole, changes a part of it, and stores it whole. The log asked only whether the file was still there. Two clients that wrote different parts of one file through two servers could both be answered `FILE_SYNC`, and the bytes of one were gone. In the test, 40 single bytes from two servers, 8 were lost. Also an S3 PUT to the file's name that came between a server's load and its store.
+- **Now:** `NameCondition::Continues { file, from }`: a version names the object that it was made from. If the file is another one when the log reaches it, the entry does nothing (`Outcome::Outdated`, decided from the log alone, so alike on every node). The server keeps which parts its clients changed (`Changes`), loads the file again and changes them there. An entry that was applied before still counts as made.
+- **Architect defaults:** 16 refusals in a row, or 5 s of them, then the client is told to ask again and its data is kept. Of two writes of the same bytes, the later one in the log stays. `O_APPEND` from two clients at once is not atomic (ADR-013 now says so).
+- **Cost:** none without a conflict; with one, the file is read and stored again. **Owed (known before, more often now):** the references of a refused version's chunks are never given up: space only.
+- **Tests:** `two_nodes_change_parts_of_one_file` over NFSv3 and v4, `two_nodes_append_to_one_file_side_by_side`, `a_write_while_the_changes_are_made_again_is_kept`, `changes_made_again_are_the_same_changes` (2,000 generated cases), `a_flush_follows_its_file`. Mutants `I-V2-flush-from-an-old-version`, `-kept`, `I-V2-cut-is-not-made-again`, `I-V2-what-came-later-is-not-made-again`; eight stale ones made anew.
+- **Without a test:** that a client which repeats a stable write after a refusal in between is recognised (`edit.or(sent.edit)`).
+- **Adversary review (2026-12-25): no way to lose, double or misplace an acknowledged byte silently.** It ran 60 random sequences on three servers against an exact model, and 15 rounds of six clients at once. Its findings, all fixed with a test and a mutant each:
+  - **F1, medium.** A node that passed a refused flush by installing a base has neither an answer nor a row for it, and told the client that the file was gone. Its unsent data was dropped, with an error. Now the change is made again.
+  - **F2, low to medium.** A contested flush held the file for up to 17 rounds however long each took. Now it stops after 5 s too.
+  - **F3, low.** A read that failed while the changes were made again dropped them. Now the client is told to ask again.
+  - **F5, text.** ADR-013's table still called `O_APPEND` atomic.
+- **F4, stated:** the log entry of a flush has a new form, and a log written before this change cannot be read by it. No installation exists.
+- **Not checked by the review:** a split while flushes are refused, a base that comes over the network, files of several chunks.

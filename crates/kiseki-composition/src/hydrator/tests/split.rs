@@ -372,7 +372,7 @@ async fn an_entry_changes_only_rows_of_its_own_shard() {
         let payload = enc_change_as(change(n), file, from, to);
         delta(seq, kind, key_of(&made), payload)
     };
-    let flush = enc_file(id(9), "", NameCondition::Continues(id(1)));
+    let flush = enc_file(id(9), "", continues(1, 1));
     let again = enc_file(id(1), &made, NameCondition::Absent);
     let slab = crate::composition::encode_migrate_chunk_locations_payload(
         id(1),
@@ -470,7 +470,7 @@ async fn an_entry_says_which_references_went() {
         create.header.chunk_refs = vec![ChunkRef::without_secret(ChunkId([n; 32]))];
         create
     };
-    let flush = enc_file(id(2), "", NameCondition::Continues(id(1)));
+    let flush = enc_file(id(2), "", continues(1, 1));
     let change = uuid::Uuid::from_u128(0xC1);
     let unlink = enc_change_as(change, 1, &file, None);
     let of_s = vec![with_chunk(create_named(1, 1, &file), 1), cut(2, N, MID)];

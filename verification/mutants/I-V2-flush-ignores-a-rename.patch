@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5627,7 +5627,7 @@
+@@ -5556,7 +5556,7 @@
              // LWW guard engages on followers.
-             let comp_payload = if let Some(NextVersion { file, .. }) = req.continues {
+             let comp_payload = if let Some(NextVersion { file, from, .. }) = req.continues {
                  let node = NodeCreate {
--                    condition: NameCondition::Continues(file),
-+                    condition: { let _ = file; NameCondition::Any }, // MUTANT
+-                    condition: NameCondition::Continues { file, from },
++                    condition: { let _ = (file, from); NameCondition::Any },
                      ..NodeCreate::default()
                  };
                  let name = req.name.as_deref().unwrap_or_default();

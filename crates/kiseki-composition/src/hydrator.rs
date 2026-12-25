@@ -378,12 +378,15 @@ impl Staging {
                     Ok((Some(name), node))
                 })
             }
-            (NameCondition::Continues(file), _) => self.next_version(store, ns, file),
+            (NameCondition::Continues { file, from }, _) => {
+                self.next_version(store, ns, file, from)
+            }
             (_, name) => Ok(Ok((name, node))),
         }
     }
 
-    /// What the next version of `file` gets from the one there is. An empty one
+    /// What the next version of `file` gets from the one there is, which has to
+    /// be the one it was made `from`. An empty one
     /// that only a CREATE made goes, for nothing would lead to it any more. Any
     /// other has chunks, also if it is empty, and stays as every replaced
     /// object does.
@@ -392,6 +395,7 @@ impl Staging {
         store: &CompositionStore,
         ns: NamespaceId,
         file: CompositionId,
+        from: CompositionId,
     ) -> Result<Result<(Option<SealedName>, Node), Outcome>, PersistentStoreError> {
         self.names.catch_up(store, &self.name_ops)?;
         let Some((in_ns, name, object)) = self.names.file(store, file)? else {
@@ -404,6 +408,9 @@ impl Staging {
         let Some(row) = row.filter(|row| in_ns == ns && row.node.is_file()) else {
             return Ok(Err(Outcome::Refused));
         };
+        if object != from {
+            return Ok(Err(Outcome::Outdated));
+        }
         if row.size == 0 && row.chunks.is_empty() {
             // The row alone: its successor finds the file by the name.
             self.puts.remove(&object);
@@ -4286,6 +4293,12 @@ mod tests {
         crate::encode_node_create_payload(c, ns, name, &node).unwrap()
     }
 
+    /// The next version of a file, made from that object of it.
+    fn continues(file: u128, from: u128) -> NameCondition {
+        let [file, from] = [file, from].map(|n| CompositionId(uuid::Uuid::from_u128(n)));
+        NameCondition::Continues { file, from }
+    }
+
     /// What can have happened to the name `n` before.
     fn changes_of_a_name(ns_id: NamespaceId) -> Vec<(OperationType, Vec<u8>)> {
         use crate::node::NodeKind;
@@ -4384,8 +4397,11 @@ mod tests {
                 // Two flushes of a file that began as 13, in whatever it is now.
                 let files = || -> Vec<_> { (10..=14).map(|f| file_now(&store, f)).collect() };
                 let before = files();
-                for c in [98, 97] {
-                    let flush = enc_file(id(c), "stale", NameCondition::Continues(id(13)));
+                let first = before[3]
+                    .as_ref()
+                    .map_or(13, |(_, object)| object.0.as_u128());
+                for (c, from) in [(98, first), (97, 98)] {
+                    let flush = enc_file(id(c), "stale", continues(13, from));
                     append_create(&log, shard, flush, vec![]).await;
                     if one_by_one {
                         hydrator.poll(&log).await;
@@ -4481,39 +4497,42 @@ mod tests {
         append_create(&log, shard, empty, vec![]).await;
         let rename = enc_change(1, "a", Some("b"));
         append_delta_op(&log, shard, OperationType::Rename, rename, vec![]).await;
-        let flush = |new, size, file| {
+        let flush = |new, size, (file, from)| {
             let node = crate::node::NodeCreate {
-                condition: NameCondition::Continues(id(file)),
+                condition: continues(file, from),
                 ..Default::default()
             };
             crate::composition::encode_flush_payload(id(new), ns_id, "a", size, &node).unwrap()
         };
-        // 2 is the file's version and no file; 9 never was. The last one is
-        // applied again: it does not come back over what followed it.
+        // 2 is the file's version and no file; 9 never was. 5 was made from a
+        // version that 3 replaced. The last one is applied again: it does not
+        // come back over what followed it.
         for payload in [
-            flush(2, 5, 1),
-            flush(3, 6, 1),
-            flush(4, 7, 2),
-            flush(4, 7, 9),
-            flush(2, 5, 1),
+            flush(2, 5, (1, 1)),
+            flush(3, 6, (1, 2)),
+            flush(4, 7, (2, 3)),
+            flush(4, 7, (9, 3)),
+            flush(5, 7, (1, 2)),
+            flush(2, 5, (1, 1)),
         ] {
             append_create(&log, shard, payload, vec![]).await;
         }
         hydrator.poll(&log).await;
         let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
         assert_eq!((at("a"), at("b")), (None, Some(id(3))));
-        let there: Vec<_> = (1..=4).map(|c| store.get(id(c)).is_ok()).collect();
-        assert_eq!(there, [false, true, true, false]);
+        let there: Vec<_> = (1..=5).map(|c| store.get(id(c)).is_ok()).collect();
+        assert_eq!(there, [false, true, true, false, false]);
         let row = store.get(id(3)).unwrap();
         assert_eq!((row.size, row.node.verifier), (6, Some([7; 8])));
         assert_eq!(file_now(&store, 1), Some(("b".into(), id(3))));
-        let made = [2, 3, 4].map(|n| store.hydration().outcome(Judged::Change(id(n).0)));
+        let made = [2, 3, 4, 5].map(|n| store.hydration().outcome(Judged::Change(id(n).0)));
         assert_eq!(
             made,
             [
                 Some(Outcome::Made),
                 Some(Outcome::Made),
-                Some(Outcome::Refused)
+                Some(Outcome::Refused),
+                Some(Outcome::Outdated)
             ]
         );
     }
@@ -4576,10 +4595,7 @@ mod tests {
                 CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
             for (op, payload) in [
                 (OperationType::Create, complete(5)),
-                (
-                    OperationType::Create,
-                    enc_file(id(2), "", NameCondition::Continues(id(1))),
-                ),
+                (OperationType::Create, enc_file(id(2), "", continues(1, 1))),
                 (OperationType::Rename, enc_change(1, "n", Some("m"))),
                 (OperationType::Create, complete(8)),
             ] {
@@ -4677,7 +4693,7 @@ mod tests {
             vec![ChunkRef::without_secret(ChunkId([7; 32]))],
         )
         .await;
-        let flush = enc_file(id(2), "f", NameCondition::Continues(id(1)));
+        let flush = enc_file(id(2), "f", continues(1, 1));
         append_create(&log, shard, flush, vec![]).await;
         hydrator.poll(&log).await;
         assert_eq!(store.get(id(1)).unwrap().chunks.len(), 1);

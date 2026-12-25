@@ -344,6 +344,7 @@ async fn a_rename_is_refused_only_across_shards() {
         let mut flush = write(None, WriteSurface::Nfs);
         flush.continues = Some(NextVersion {
             file: moved,
+            from: flushed,
             sends: Sends::default(),
         });
         flush.data = vec![n; 4];

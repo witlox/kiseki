@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 392e1286..e74a76f5 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -404,7 +404,7 @@ impl Staging {
-         let Some(row) = row.filter(|row| in_ns == ns && row.node.is_file()) else {
-             return Ok(Err(Outcome::Refused));
-         };
+@@ -411,7 +411,7 @@
+         if object != from {
+             return Ok(Err(Outcome::Outdated));
+         }
 -        if row.size == 0 && row.chunks.is_empty() {
-+        if row.size == 0 { // MUTANT
++        if row.size == 0 {
              // The row alone: its successor finds the file by the name.
              self.puts.remove(&object);
              self.owned.remove(&object);
