@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent/fjall_meta.rs
++++ b/crates/kiseki-chunk/src/persistent/fjall_meta.rs
+@@ -106,7 +106,7 @@
+         let mut synced = self.synced.lock().lock_or_die("fjall_meta.synced");
+         let changes = self.changes.load(Ordering::Acquire);
+         if *synced == changes {
+-            return persist(PersistMode::Buffer);
++            return Ok(());
+         }
+         persist(PersistMode::SyncAll)?;
+         *synced = changes;

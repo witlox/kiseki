@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent/fjall_meta.rs
 +++ b/crates/kiseki-chunk/src/persistent/fjall_meta.rs
-@@ -171,7 +171,6 @@
+@@ -177,7 +177,6 @@
  
      fn commit(&self, batch: OwnedWriteBatch) -> Result<(), ChunkError> {
          batch.commit()?;

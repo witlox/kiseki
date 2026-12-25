@@ -18542,7 +18542,7 @@ One object answered 500 on the node that had been killed. It breaks `I-C8`, and 
 - **Architect default:** a node does not start if one of its raw devices does not open. Before, it started and damaged its data.
 - **What was wrong in the documents:** `I-C8` was marked ENFORCED on 2026-12-13, because the store syncs with each write by default. The server switches that off. It is PARTIAL now. Corrected in
   `invariants.md`, the map and ADR-029. `docs/operations/durability.md` said that a killed process loses nothing. For the chunk store that is true since this change.
-- **Tests:** eighteen new ones. **Mutants:** 25, all killed: `I-C2-two-changes-at-once` and 24 `I-L5-*`.
+- **Tests:** eighteen new ones. **Mutants:** 26, all killed: `I-C2-two-changes-at-once` and 25 `I-L5-*`.
 - **Review (adversary):** the first version had only the first fix and half of the fifth. The review found the second, which undid it, that its test closed the store instead of killing it, and the rest except the race's leftover. A second review of the rework found no
   fault in its locks, its order or what it frees. A third one looked at the shared sync: a sync that fails now fails for all who waited. Taken from the second: a full device flushes and tries again, a fragment's length is checked too, a flush that fails has a test, and texts.
 - **Not shown by a test:** that the records are synced before their space is free. The test makes the device's sync fail, not theirs.
@@ -18552,6 +18552,8 @@ One object answered 500 on the node that had been killed. It breaks `I-C8`, and 
   without. That varies too much to show a difference.
 - **An idle node does not sync its records** (added 2026-12-25). The periodic task asks ten times a second, and a sync of an unchanged file still makes the disk empty its cache.
   A change is counted once it is written, and a sync runs only if one was counted since the last that worked. The first after a start always runs, for what a killed server left in the page cache.
+  A review of this step found that a skipped sync no longer noticed a record database that had failed, and a client's `fsync` was told that all is well. It asks the database now, without a sync. A narrow case is older than
+  this step and stays owed (low): one of the database's own syncs fails, and a flush that already waits for it syncs again and is told that all is well, before the database counts as failed.
 - **Full scenarios on GitHub:** run 51780591347 failed twice on the second commit. The first attempt took 14.7 min for the tests and failed in two scenarios that run in the test's own process and depend on the
   runner's speed (`workflow-advisory.feature:42` allows 100 ms by the clock; `operational.feature:109` got `raft unavailable`). The second failed in the merge scenario (`GetShard` said NotFound), then hung in the
   second write step of GH #255 until the job's limit. The same commit and `main`, started together afterwards, took 4.8 and 4.9 min, 435 of 435 each (runs 51791517250, 51791519928); nine earlier runs without the change took 3.4 to 9.9.

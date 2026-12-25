@@ -1,6 +1,6 @@
 --- a/crates/kiseki-chunk/src/persistent/fjall_meta.rs
 +++ b/crates/kiseki-chunk/src/persistent/fjall_meta.rs
-@@ -166,7 +166,9 @@
+@@ -172,7 +172,9 @@
          } else {
              PersistMode::Buffer
          };

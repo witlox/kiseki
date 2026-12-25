@@ -95,15 +95,21 @@ impl Unsynced {
         self.changes.fetch_add(1, Ordering::Release);
     }
 
-    /// Runs `sync`, unless one that worked began after the last change. Who
-    /// comes while it runs waits: what it has not synced yet is not durable.
-    fn sync(&self, sync: impl FnOnce() -> Result<(), ChunkError>) -> Result<(), ChunkError> {
+    /// Runs `persist`, with a sync unless one that worked began after the last
+    /// change. Without one it still runs: a database that failed says so then,
+    /// and nothing that depends on it may be called durable. Who comes while it
+    /// runs waits, since what it has not synced yet is not durable.
+    fn sync(
+        &self,
+        persist: impl FnOnce(PersistMode) -> Result<(), ChunkError>,
+    ) -> Result<(), ChunkError> {
         let mut synced = self.synced.lock().lock_or_die("fjall_meta.synced");
         let changes = self.changes.load(Ordering::Acquire);
-        if *synced != changes {
-            sync()?;
-            *synced = changes;
+        if *synced == changes {
+            return persist(PersistMode::Buffer);
         }
+        persist(PersistMode::SyncAll)?;
+        *synced = changes;
         Ok(())
     }
 }
@@ -302,14 +308,13 @@ pub struct FjallMetaFlusher {
 impl FjallMetaFlusher {
     /// Force a `PersistMode::SyncAll` against the underlying
     /// database — drives the WAL fsync that the per-write path
-    /// would otherwise skip when `sync_per_write = false`. Does nothing if
-    /// no record changed since the last one.
+    /// would otherwise skip when `sync_per_write = false`. If no record
+    /// changed since the last one, it only asks whether the database works.
     ///
     /// # Errors
     /// [`ChunkError::Fjall`] if the persist call fails.
     pub fn flush(&self) -> Result<(), ChunkError> {
-        self.unsynced
-            .sync(|| Ok(self.db.persist(PersistMode::SyncAll)?))
+        self.unsynced.sync(|mode| Ok(self.db.persist(mode)?))
     }
 }
 
@@ -336,12 +341,13 @@ mod tests {
         }
     }
 
-    /// How many syncs run, of the two asked for one after the other.
+    /// How many syncs run, of the two asked for one after the other. A
+    /// database that does not work is noticed by both.
     fn syncs(unsynced: &Unsynced, works: bool) -> usize {
         let ran = std::cell::Cell::new(0);
         for _ in 0..2 {
-            let result = unsynced.sync(|| {
-                ran.set(ran.get() + 1);
+            let result = unsynced.sync(|mode| {
+                ran.set(ran.get() + usize::from(mode == PersistMode::SyncAll));
                 works
                     .then_some(())
                     .ok_or_else(|| ChunkError::Io("disk".into()))
@@ -358,6 +364,7 @@ mod tests {
         assert_eq!(syncs(&store.unsynced, false), 2, "a failed one is no sync");
         assert_eq!(syncs(&store.unsynced, true), 1, "the first after a start");
         assert_eq!(syncs(&store.unsynced, true), 0, "nothing changed");
+        assert_eq!(syncs(&store.unsynced, false), 0, "and then it failed");
 
         let id = ChunkId([7; 32]);
         let fragment = FragmentRecord {
@@ -388,7 +395,7 @@ mod tests {
     #[test]
     fn a_change_during_a_sync_needs_another() {
         let unsynced = Unsynced::default();
-        let during = || {
+        let during = |_| {
             unsynced.changed();
             Ok(())
         };
