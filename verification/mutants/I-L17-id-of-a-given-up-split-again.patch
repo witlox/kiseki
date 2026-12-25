@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..f9ddc0be 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -165,7 +165,6 @@ impl StateMachineInner {
+         let ends = there.is_some_and(|p| p.new == new);
+         if ends {
+             self.prepared_splits.remove(&source.0);
+-            self.given_up_shards.insert(new.0);
+         }
+         ends
+     }

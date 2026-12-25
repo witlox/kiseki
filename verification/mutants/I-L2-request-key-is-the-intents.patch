@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 79876e9c..d6d62659 100644
+index 7d4899f3..2fadcad8 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5234,7 +5234,7 @@ impl InMemoryGateway {
-                 // Until I-NG5 is built, a retry is a write of its own (#338).
-                 let intent = kiseki_log::intent::WriteIntent {
-                     perspective_seq: seq,
--                    idempotency_key: None,
-+                    idempotency_key: req.idempotency_key.as_deref().and_then(|k| k.try_into().ok()), // MUTANT
-                     append,
+@@ -5592,7 +5592,7 @@ impl InMemoryGateway {
+                     // Until I-NG5 is built, a retry is a write of its own (#338).
+                     Ok(kiseki_log::intent::WriteIntent {
+                         perspective_seq: seq,
+-                        idempotency_key: None,
++                        idempotency_key: req.idempotency_key.as_deref().and_then(|k| k.try_into().ok()),
+                         append,
+                     })
                  };
-                 // ADR-047 §"Problem" / §11 — EC/Raft parallelization.

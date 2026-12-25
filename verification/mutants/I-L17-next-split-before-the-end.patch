@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/split_driver.rs b/crates/kiseki-server/src/split_driver.rs
+index b052898b..31a7bc2d 100644
+--- a/crates/kiseki-server/src/split_driver.rs
++++ b/crates/kiseki-server/src/split_driver.rs
+@@ -64,7 +64,7 @@ struct NewShard {
+ /// log has not ended comes before the next one that is reserved.
+ fn current(prepared: Option<&PreparedSplit>, log: &Splits) -> Option<(u64, ShardId)> {
+     let reserved = prepared.map(|p| (p.number, p.new));
+-    log.begun().map(|b| (b.number, b.child)).or(reserved)
++    reserved.or(log.begun().map(|b| (b.number, b.child)))
+ }
+ 
+ /// The next step of split `number` for a shard whose log says `log`. This

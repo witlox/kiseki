@@ -95,22 +95,19 @@ pub struct StorageAdminGrpc {
     /// `FailedPrecondition`.
     log_store: Option<Arc<dyn LogOps + Send + Sync>>,
     /// Control-plane Raft store for cluster-wide topology
-    /// consensus (ADR-033 §4). When `Some`, `SplitShard` /
-    /// `MergeShards` route through `RecordSplit` / `RecordMerge`
-    /// commands so every node creates the new per-shard Raft
-    /// group locally on apply. `None` falls back to the legacy
-    /// direct-`LogOps` path (single-node only).
+    /// consensus (ADR-033 §4). When `Some`, `SplitShard` prepares the
+    /// split there, and every node opens the new shard on apply (§3a).
+    /// `None` falls back to the legacy direct-`LogOps` path (single-node
+    /// only).
     cluster_control: Option<Arc<crate::cluster_control::OpenRaftControlStore>>,
     /// The leader side of audit forwarding (D38b S3d). `None` until the
     /// replicated audit group runs on this node (step 2d).
     audit_forward: Option<Arc<crate::audit_forward::AuditForwardHandler>>,
-    /// Concrete `RaftShardStore` handle for `initialize_shard`
-    /// after a control-plane `RecordSplit` commits. Required when
-    /// `cluster_control` is wired — the trait `LogOps` doesn't
-    /// surface initialization, only the concrete type does.
+    /// Concrete `RaftShardStore` handle: who leads a shard, and its
+    /// voters. Required when `cluster_control` is wired.
     raft_store: Option<Arc<kiseki_log::RaftShardStore>>,
     /// Bootstrap namespace id, still named by `RecordMerge` only. No
-    /// namespace map holds the bootstrap shard: `RecordSplit` names the
+    /// namespace map holds the bootstrap shard: a split names the
     /// source's owner as the control plane resolves it (D41, 2026-12-21),
     /// and the merge path is owed the same change before it is wired. Defaults to `Uuid::nil()` when
     /// running with no control-plane wiring.
@@ -1623,9 +1620,8 @@ impl StorageAdminService for StorageAdminGrpc {
         self.with_obs("StorageAdminService.SplitShard", || async move {
             // ADR-033 §4 + split escalation (2026-12-15, option 1): a
             // split writes the source shard's Raft group and the new
-            // shard's, so it runs on the source shard's leader. The one
-            // control-plane write (`RecordSplit`) is forwarded to the
-            // control-plane leader by `submit_control`.
+            // shard's, so it runs on the source shard's leader. What it
+            // writes to the control plane, `submit_control` forwards.
             if let Some(forwarded) = self.forward_split_to_source_leader(&req).await? {
                 return Ok(forwarded);
             }
@@ -1652,62 +1648,34 @@ impl StorageAdminService for StorageAdminGrpc {
             let tenant = log.shard_health(shard).await.map_err(source)?.tenant_id;
             // I-A7 (shard topology changes), route (a), owner decision
             // 2026-12-21 (R1 rev 4): the request is committed before
-            // `RecordSplit` carries the change, and the outcome after. A split
+            // `PrepareSplit` reserves the split, and the outcome after. A split
             // the audit log cannot record is not attempted.
             self.audited(
                 &admin,
                 Some(tenant),
                 // The new shard is named up front: a failure after
-                // `RecordSplit` commits is recorded as refused, and the trail
+                // `PrepareSplit` commits is recorded as refused, and the trail
                 // must still identify the shard that now exists in topology.
                 audit_text!["SplitShard ", shard, " into ", new_shard],
                 async {
-                    // ADR-033 §4 path: read source range, submit RecordSplit
-                    // through control-plane consensus so every node's apply
-                    // hook registers the new shard locally, then explicitly
-                    // initialize the new shard's membership, then drive
-                    // source-side rebalancing.
-                    //
-                    // Single-node setups (in-memory / persistent stores) skip
-                    // the control-plane step — there's no cluster to
-                    // coordinate across. The legacy `LogOps::split_shard` is
-                    // self-contained for those.
+                    if let Some(control) = self.cluster_control.as_ref() {
+                        return self.split_in_cluster(control, shard, new_shard).await;
+                    }
+                    // Without a control plane there is one node, and the
+                    // legacy `LogOps::split_shard` is self-contained.
                     let source_info = log.shard_health(shard).await.map_err(source)?;
-                    // I-L6 split point via the full-width `(start + end) / 2`
-                    // (tested in `auto_split.rs`; no Lean or Anneal unit covers it,
-                    // though this comment claimed one until 2026-12-21). The per-byte form this replaces
-                    // (`start[i]/2 + end[i]/2`) drops the carry between bytes, and
-                    // the error compounds as ranges narrow: three successive
-                    // lower-half splits from a default 64-shard topology put the
-                    // midpoint exactly on `range_start`, leaving the source shard
-                    // an empty range while the new shard claims the whole original
-                    // one. Above ~129 shards it can land *below* `range_start`,
-                    // producing an inverted source range and an overlap with the
-                    // preceding shard. Neither case was checked for.
                     let midpoint = kiseki_log::auto_split::compute_midpoint(
                         &source_info.range_start,
                         &source_info.range_end,
-                    )
-                    .ok_or_else(|| {
-                        Status::failed_precondition(
+                    );
+                    if midpoint.is_none() {
+                        return Err(Status::failed_precondition(
                             kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string(),
-                        )
-                    })?;
+                        ));
+                    }
 
-                    // P3a refusal gate (GH #223, error-taxonomy 41b23b5):
-                    // split redistribution replays the source's delta history
-                    // from sequence 1; once watermark-advance GC has pruned
-                    // the log (gc boundary > 1) that replay would silently
-                    // lose every upper-half key whose only deltas are gone.
-                    // Refuse FAIL-FAST — before the control-plane RecordSplit
-                    // — so a refused split leaves no dangling topology entry
-                    // or empty per-shard Raft group behind. The deep gate
-                    // inside `redistribute_upper_half` still guards the
-                    // replay itself (defense in depth against the boundary
-                    // advancing between this check and step 3).
-                    // FAILED_PRECONDITION mirrors `kiseki_log::grpc::
-                    // to_status` — retrying cannot un-prune history; the
-                    // compacted-replay unlock is #223/#220 follow-up.
+                    // P3a (GH #223): this split replays the log from sequence 1,
+                    // and a pruned one would silently lose keys.
                     let boundary = log.gc_boundary(shard).await.map_or(0, |b| b.0);
                     if boundary > 1 {
                         return Err(Status::failed_precondition(
@@ -1721,117 +1689,8 @@ impl StorageAdminService for StorageAdminGrpc {
 
                     Self::refuse_data(log.as_ref(), shard, source_info.tip.0).await?;
 
-                    if self.cluster_control.is_some() {
-                        // 1. Replicate the topology mutation. Apply hook on
-                        //    every node registers the new shard's per-shard
-                        //    Raft group with its multiplexed listener.
-                        // The source's owner, by the same function apply checks
-                        // (D41 architect verdict). Splits of namespace-mapped shards
-                        // wait on gateway hydration of `RecordSplit` (slice B):
-                        // until then the gateway would never learn of the new shard.
-                        let owner = match self.cluster_control.as_ref() {
-                            Some(ctrl) => ctrl.state().split_owner(shard).await,
-                            None => crate::cluster_control::state_machine::ShardOwner::Unknown,
-                        };
-                        let namespace_id = match owner {
-                            crate::cluster_control::state_machine::ShardOwner::Unmapped => {
-                                String::new()
-                            }
-                            crate::cluster_control::state_machine::ShardOwner::Mapped(ns) => {
-                                return Err(Status::failed_precondition(format!(
-                                    "SplitShard: shard {} belongs to namespace {ns}; splits of \
-                             namespace-mapped shards wait on gateway map hydration",
-                                    shard.0
-                                )))
-                            }
-                            other => {
-                                return Err(Status::failed_precondition(format!(
-                            "SplitShard: shard {} cannot be split: {other:?} in the control plane",
-                            shard.0
-                        )))
-                            }
-                        };
-                        let cmd = crate::cluster_control::ControlCommand::RecordSplit {
-                            namespace_id,
-                            source_shard_id: shard,
-                            new_shard_id: new_shard,
-                            midpoint,
-                            new_leader: kiseki_common::ids::NodeId(self.self_node_id.max(1)),
-                            // D28g: 3 placed voters starting at the new leader.
-                            new_members: self.raft_store.as_ref().map_or_else(Vec::new, |rs| {
-                                // #342: no new placements on a draining node.
-                                let draining = rs.draining_nodes();
-                                let nodes: Vec<kiseki_common::ids::NodeId> = rs
-                                    .peer_ids()
-                                    .into_iter()
-                                    .filter(|id| !draining.contains(id))
-                                    .map(kiseki_common::ids::NodeId)
-                                    .collect();
-                                kiseki_control::shard_topology::place_members(
-                                    kiseki_common::ids::NodeId(self.self_node_id.max(1)),
-                                    &nodes,
-                                    kiseki_control::shard_topology::SHARD_REPLICATION_FACTOR,
-                                )
-                            }),
-                        };
-                        let response = self.submit_control(cmd, "split").await?;
-                        if let Some(r) = response {
-                            if r != (crate::cluster_control::ControlResponse::SplitRecorded {
-                                new_shard_id: new_shard,
-                            }) {
-                                return Err(Status::internal(format!(
-                                    "SplitShard: the control plane answered {r}"
-                                )));
-                            }
-                        }
-
-                        // 2. Initialize membership on the new shard's Raft
-                        //    group (this node is the new leader). Retry
-                        //    briefly to absorb follower-apply lag — followers
-                        //    apply RecordSplit ~ms after commit, but the
-                        //    initialize() vote sweep can still race.
-                        let raft_store = self.raft_store.as_ref().ok_or_else(|| {
-                            Status::failed_precondition(
-                                "SplitShard: raft_store dep not wired alongside cluster_control",
-                            )
-                        })?;
-                        let deadline =
-                            std::time::Instant::now() + std::time::Duration::from_secs(15);
-                        let mut attempt = 0u32;
-                        loop {
-                            match raft_store.initialize_shard_async(new_shard).await {
-                                Ok(()) => break,
-                                Err(e) if std::time::Instant::now() < deadline => {
-                                    attempt += 1;
-                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                                    tracing::debug!(
-                                        attempt,
-                                        error = %e,
-                                        "SplitShard: initialize_shard retry",
-                                    );
-                                }
-                                Err(e) => {
-                                    return Err(Status::internal(format!(
-                                        "split: initialize new shard: {e}"
-                                    )));
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Drive source-side rebalancing through the source's
-                    //    existing per-shard Raft group. Tightens range,
-                    //    redistributes upper-half deltas, resets state.
-                    //    `LogOps::split_shard` short-circuits the create-
-                    //    new-shard step when `has_shard(new_shard)` is true
-                    //    — which it is now, post-RecordSplit.
-                    //
-                    //    Retry on `LeaderUnavailable` / `ForwardToLeader`: the
-                    //    RecordSplit at step 1 + initialize at step 2 ran
-                    //    against the control-plane Raft group; the *source*
-                    //    shard's own per-shard Raft group can be mid-election
-                    //    or mid-handoff at this point. The 15 s budget mirrors
-                    //    `submit_control`.
+                    // Retry while the shard has no leader. The 15 s mirror
+                    // `submit_control`.
                     let split_deadline =
                         std::time::Instant::now() + std::time::Duration::from_secs(15);
                     let mut split_attempt = 0u32;
@@ -2089,6 +1948,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 ));
             }
             first_touch_shape(&ctrl.state(), &voters, &cmd).await?;
+            self.split_is_decided(&ctrl.state(), &cmd).await?;
             let cmd = cmd
                 .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
                 .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;
@@ -2397,6 +2257,143 @@ impl StorageAdminGrpc {
         }
     }
 
+    /// The log of the shard that is split decides the split, not the node that
+    /// says how (D41): a forwarded outcome has to be in this node's replica of
+    /// that log. One without a reservation is judged by apply, if none can
+    /// come any more: an id is used once. Otherwise it could be reserved
+    /// between here and there.
+    async fn split_is_decided(
+        &self,
+        state: &crate::cluster_control::ControlStateMachine,
+        cmd: &crate::cluster_control::ControlCommand,
+    ) -> Result<(), Status> {
+        use crate::cluster_control::ControlCommand as C;
+        let (source, new, made) = match cmd {
+            C::RecordSplit {
+                source_shard_id,
+                new_shard_id,
+                ..
+            } => (*source_shard_id, *new_shard_id, true),
+            C::AbandonSplit {
+                source_shard_id,
+                new_shard_id,
+            } => (*source_shard_id, *new_shard_id, false),
+            _ => return Ok(()),
+        };
+        // Before the reservation is read, so that one made in between counts.
+        let unknown = state.is_new_shard(new).await;
+        let reserved = state.prepared_split(source).await;
+        let Some(split) = reserved.filter(|p| p.new == new) else {
+            if unknown {
+                return Err(Status::unavailable(format!(
+                    "no split that makes shard {} is known here",
+                    new.0
+                )));
+            }
+            return Ok(());
+        };
+        let deadline = std::time::Instant::now() + SPLIT_SEEN_WITHIN;
+        while let Some(store) = self.raft_store.as_ref() {
+            let log = store.splits(source).await;
+            let decided = log.is_ok_and(|log| {
+                if made {
+                    log.child(split.number).is_some()
+                } else {
+                    log.ruled_out(split.number)
+                }
+            });
+            if decided {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(Status::unavailable(format!(
+            "SubmitControlCommand: {cmd}: the log of the shard does not say so on this node"
+        )))
+    }
+
+    /// Split `shard` into itself and `new` (I-L17, ADR-033 §3a). This node
+    /// leads it. The control plane reserves the split, and the split driver
+    /// ([`crate::split_driver`]) carries it through; here it is only awaited.
+    async fn split_in_cluster(
+        &self,
+        control: &crate::cluster_control::OpenRaftControlStore,
+        shard: ShardId,
+        new: ShardId,
+    ) -> Result<Response<pb::SplitShardResponse>, Status> {
+        use crate::cluster_control::state_machine::ShardOwner;
+        let (id, refused) = (shard.0, Status::failed_precondition);
+        let ShardOwner::Mapped(namespace_id) = control.state().split_owner(shard).await else {
+            return Err(refused(format!(
+                "SplitShard: shard {id} is in no namespace's map, or in several; nothing would \
+                 route to a new shard"
+            )));
+        };
+        let raft_store = self.raft_store.as_ref();
+        let raft_store = raft_store.ok_or_else(|| refused("SplitShard: no shard store".into()))?;
+        let health = LogOps::shard_health(raft_store.as_ref(), shard).await;
+        let health = health.map_err(|e| Status::internal(format!("SplitShard: {e}")))?;
+        let midpoint =
+            kiseki_log::auto_split::compute_midpoint(&health.range_start, &health.range_end);
+        let midpoint = midpoint.ok_or_else(|| {
+            refused(kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string())
+        })?;
+        // The new shard's rows come from the source's nodes.
+        let members = raft_store.membership_view(shard);
+        let members = members.map_or_else(Vec::new, |view| view.voters.into_iter().collect());
+        let cmd = crate::cluster_control::ControlCommand::PrepareSplit {
+            namespace_id: namespace_id.clone(),
+            source_shard_id: shard,
+            new_shard_id: new,
+            midpoint,
+            new_leader: kiseki_common::ids::NodeId(self.self_node_id),
+            new_members: members
+                .into_iter()
+                .map(kiseki_common::ids::NodeId)
+                .collect(),
+        };
+        let deadline = std::time::Instant::now() + SPLIT_ANSWER_WAIT;
+        let state = control.state();
+        let mut seen = false;
+        if let Err(refused) = self.submit_control(cmd, "SplitShard").await {
+            // Nobody else knows the id. If the control plane does, an answer
+            // was lost and this one is about the second try.
+            seen = !state.is_new_shard(new).await;
+            if !seen {
+                return Err(refused);
+            }
+        }
+        while std::time::Instant::now() < deadline {
+            if state.split_owner(new).await == ShardOwner::Mapped(namespace_id.clone()) {
+                return Ok(Response::new(pb::SplitShardResponse {
+                    left_shard_id: id.to_string(),
+                    right_shard_id: new.0.to_string(),
+                    committed_at_log_index: 0,
+                }));
+            }
+            // It is in the map or reserved, from when this node has applied
+            // the reservation until it is given up.
+            let prepared = state.prepared_splits().await;
+            let reserved = prepared.iter().any(|p| p.new == new);
+            if seen && !reserved && state.split_owner(new).await == ShardOwner::Unknown {
+                return Err(Status::aborted(format!(
+                    "SplitShard: the split of shard {id} was given up, and nothing has changed; \
+                     its voters did not stop in time, or the new shard got no leader"
+                )));
+            }
+            seen |= reserved;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Err(Status::deadline_exceeded(format!(
+            "SplitShard: the split of shard {id} into {} is still under way; ListShards shows \
+             when it is made",
+            new.0
+        )))
+    }
+
     /// Forward `SplitShard` to the source shard's leader, once.
     #[tracing::instrument(skip(self, req), fields(self_node_id = self.self_node_id))]
     async fn forward_split_to_source_leader(
@@ -2624,6 +2621,14 @@ fn forwarded_admin_status(op: &str, leader_id: u64, leader_addr: &str, s: &Statu
 /// receiver runs it locally instead of forwarding again.
 const ADMIN_FORWARDED_HEADER: &str = "x-kiseki-admin-forwarded";
 
+/// How long `SplitShard` waits for the split, or for a refusal. Shorter than a
+/// forwarded call lasts ([`open_admin_channel`]). The split goes on without it.
+const SPLIT_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(18);
+
+/// How far this node's replica of a shard's log may be behind the shard's
+/// leader when that reports the outcome of a split.
+const SPLIT_SEEN_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long a forwarded `wait_for_voters` command waits for every voter.
 pub(crate) const CONTROL_VOTER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2644,6 +2649,8 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
         // plane; retention holds, access requests and their answers taken
         // by a follower; a gateway's first touch (`first_touch_shape`).
         C::RecordSplit { .. }
+        | C::PrepareSplit { .. }
+        | C::AbandonSplit { .. }
         | C::CreateNamespace { .. }
         | C::SetRetentionHold { .. }
         | C::ReleaseRetentionHold { .. }
@@ -2752,6 +2759,15 @@ async fn relayed(
             new_shard_id: new,
             ..
         }
+        | C::PrepareSplit {
+            source_shard_id: source,
+            new_shard_id: new,
+            ..
+        }
+        | C::AbandonSplit {
+            source_shard_id: source,
+            new_shard_id: new,
+        }
         | C::RecordMerge {
             surviving_shard_id: source,
             retired_shard_id: new,
@@ -2849,9 +2865,7 @@ async fn first_touch_shape(
     if !is_voter(&shard.leader_node) || !shard.members.iter().all(is_voter) {
         return denied("is placed on voters");
     }
-    if state.split_owner(shard.shard_id).await
-        != crate::cluster_control::state_machine::ShardOwner::Unknown
-    {
+    if !state.is_new_shard(shard.shard_id).await {
         return denied("names a new shard");
     }
     Ok(())
@@ -2866,8 +2880,9 @@ async fn first_touch_shape(
 ///   unbound, as before (ADR-025 amended).
 /// - A fabric id must bind to exactly one current control-plane voter
 ///   other than this node: a leader never forwards to itself.
-/// - A `RecordSplit` names its new shard's leader; the source leader that
-///   forwards it names itself, so `new_leader` must be the caller.
+/// - A `PrepareSplit` names its new shard's leader; the source leader that
+///   forwards it names itself, so `new_leader` must be the caller. What
+///   follows is bound by the reservation that it makes.
 ///
 /// Returns the caller's voter id, or `None` for an unbound dev/test call.
 fn admit_control_forward(
@@ -2894,7 +2909,7 @@ fn admit_control_forward(
             "a forward may not be bound to the leader itself".into(),
         ));
     }
-    if let crate::cluster_control::ControlCommand::RecordSplit { new_leader, .. } = cmd {
+    if let crate::cluster_control::ControlCommand::PrepareSplit { new_leader, .. } = cmd {
         if new_leader.0 != caller {
             return Err(denied(format!(
                 "a forwarded split must name its caller (node {caller}) as the new \
@@ -5814,9 +5829,8 @@ mod tests {
     }
 
     /// The split rule through the handler, against a live single-node
-    /// control plane: apply refuses a wrong midpoint (`FAILED_PRECONDITION`,
-    /// the map unchanged), and until slice B refuses a mapped shard's split
-    /// at its true midpoint too.
+    /// control plane: apply refuses a wrong midpoint, and a map change that
+    /// was not prepared (I-L17), as `FAILED_PRECONDITION`.
     #[tokio::test]
     async fn submit_control_command_refuses_a_split_outside_the_source_range() {
         use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
@@ -5865,127 +5879,145 @@ mod tests {
             cluster_control: Some(Arc::clone(&ctrl)),
             ..StorageAdminGrpc::for_tests()
         };
-        let split = |midpoint: [u8; 32]| pb::SubmitControlCommandRequest {
-            command_json: serde_json::to_vec(&C::RecordSplit {
-                namespace_id: "ns".into(),
-                source_shard_id: source,
-                new_shard_id: ShardId(uuid::Uuid::from_u128(2)),
-                midpoint,
-                new_leader: NodeId(1),
-                new_members: Vec::new(),
-            })
-            .unwrap(),
-            wait_for_voters: false,
+        let prepared = |midpoint: [u8; 32]| crate::cluster_control::splits::PreparedSplit {
+            number: 0,
+            namespace_id: "ns".into(),
+            source,
+            new: ShardId(uuid::Uuid::from_u128(2)),
+            midpoint,
+            leader: NodeId(1),
+            members: vec![NodeId(1)],
         };
-        let err = grpc
-            .submit_control_command(Request::new(split([0xff; 32])))
-            .await
-            .expect_err("outside the range");
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
-        let shards = |ctrl: &OpenRaftControlStore| {
-            let ctrl = ctrl.state();
-            async move { ctrl.namespace("ns").await.unwrap().shards.len() }
-        };
-        assert_eq!(shards(&ctrl).await, 1, "a refused split leaves the map");
         let mid = kiseki_log::auto_split::compute_midpoint(&lo, &hi).unwrap();
-        // Review F5: a forwarded split of a namespace-mapped shard is
-        // refused in apply even at the right midpoint, until slice B.
-        let err = grpc
-            .submit_control_command(Request::new(split(mid)))
-            .await
-            .expect_err("mapped splits wait on slice B");
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
-        assert!(err.message().contains("namespace-mapped"), "{err:?}");
-        assert_eq!(shards(&ctrl).await, 1);
+        let shards = || async { ctrl.state().namespace("ns").await.unwrap().shards.len() };
+        for (cmd, want) in [
+            (
+                prepared([0xff; 32]).prepare(),
+                tonic::Code::FailedPrecondition,
+            ),
+            // A reservation could still come before this one is applied.
+            (prepared(mid).record(), tonic::Code::Unavailable),
+            (
+                crate::cluster_control::ControlCommand::AbandonSplit {
+                    source_shard_id: source,
+                    new_shard_id: ShardId(uuid::Uuid::from_u128(2)),
+                },
+                tonic::Code::Unavailable,
+            ),
+            (prepared(mid).prepare(), tonic::Code::Ok),
+        ] {
+            let request = pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(&cmd).unwrap(),
+                wait_for_voters: false,
+            };
+            let answer = grpc.submit_control_command(Request::new(request)).await;
+            let code = answer.err().map_or(tonic::Code::Ok, |e| e.code());
+            assert_eq!(code, want, "{cmd}");
+            assert_eq!(shards().await, 1, "{cmd}");
+        }
+        ctrl.submit(prepared(mid).record()).await.expect("recorded");
+        assert_eq!(shards().await, 2);
     }
 
-    /// Slice A: a shard in a namespace map is not split until the gateway
-    /// learns of splits (slice B). Refused before the control plane or the
-    /// log store is touched.
-    #[tokio::test]
-    async fn split_shard_refuses_a_namespace_mapped_shard_for_now() {
+    /// D41: a node cannot end a split, or put it in the map, against the log
+    /// of the shard that is split.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forwarded_outcome_of_a_split_must_be_in_the_shards_log() {
         use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
         use kiseki_common::ids::{NodeId, OrgId};
-        use kiseki_log::{shard::ShardConfig, MemShardStore};
-        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
-        let shard = ShardId(uuid::Uuid::from_u128(42));
-        log.create_shard(
-            shard,
-            OrgId(uuid::Uuid::nil()),
-            NodeId(0),
-            ShardConfig::default(),
-        );
-        let before = log.shard_health(shard).await.unwrap();
         let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
         let registry = listener.registry();
-        let mut peers = std::collections::BTreeMap::new();
-        peers.insert(1, "127.0.0.1:1".to_owned());
-        let ctrl = Arc::new(
-            OpenRaftControlStore::new(
-                1,
-                &peers,
-                None,
-                &registry,
-                Arc::new(crate::cluster_control::NoopApplyHook),
-                true,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("control store"),
+        let peers = std::collections::BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
+        let ctrl = OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &registry,
+            Arc::new(crate::cluster_control::NoopApplyHook),
+            true,
+            None,
+            None,
+            None,
         );
-        ctrl.submit(C::CreateNamespace {
-            namespace_id: "tenant-ns".into(),
+        let ctrl = Arc::new(ctrl.await.expect("control store"));
+        let source = ShardId(uuid::Uuid::from_u128(5));
+        let split = crate::cluster_control::splits::PreparedSplit {
+            number: 0,
+            namespace_id: "ns".into(),
+            source,
+            new: ShardId(uuid::Uuid::from_u128(6)),
+            midpoint: kiseki_log::auto_split::compute_midpoint(&[0; 32], &[0xff; 32]).unwrap(),
+            leader: NodeId(1),
+            members: vec![NodeId(1)],
+        };
+        let create = C::CreateNamespace {
+            namespace_id: "ns".into(),
             tenant_id: OrgId(uuid::Uuid::nil()),
             shards: vec![crate::cluster_control::commands::ShardRecord {
-                shard_id: shard,
-                range_start: before.range_start,
-                range_end: before.range_end,
+                shard_id: source,
+                range_start: [0; 32],
+                range_end: [0xff; 32],
                 leader_node: NodeId(1),
-                members: vec![],
+                members: vec![NodeId(1)],
             }],
             fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
-        })
-        .await
-        .expect("namespace");
+        };
+        ctrl.submit(create).await.expect("namespace");
+        ctrl.submit(split.prepare()).await.expect("prepared");
+        let number = ctrl.state().prepared_split(source).await.unwrap().number;
+
+        let peers = std::collections::BTreeMap::new();
+        let store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
+        let config = kiseki_log::ShardConfig::default();
+        store.create_shard(source, OrgId(uuid::Uuid::nil()), NodeId(1), config, None);
         let grpc = StorageAdminGrpc {
             self_node_id: 1,
             cluster_control: Some(Arc::clone(&ctrl)),
-            ..StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log))
+            raft_store: Some(Arc::clone(&store)),
+            ..StorageAdminGrpc::for_tests()
         };
-        let err = grpc
-            .split_shard(Request::new(pb::SplitShardRequest {
-                shard_id: shard.0.to_string(),
-                pivot_key: String::new(),
-            }))
-            .await
-            .expect_err("mapped shard");
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
-        assert_eq!(
-            log.shard_health(shard).await.unwrap().range_end,
-            before.range_end
-        );
-        assert_eq!(
-            ctrl.state()
-                .namespace("tenant-ns")
-                .await
-                .unwrap()
-                .shards
-                .len(),
-            1,
-            "nothing proposed"
-        );
+        let forward = async |cmd: &C| {
+            let request = pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(cmd).unwrap(),
+                wait_for_voters: false,
+            };
+            let answer = grpc.submit_control_command(Request::new(request)).await;
+            answer.err().map(|e| e.code())
+        };
+        let abandon = C::AbandonSplit {
+            source_shard_id: source,
+            new_shard_id: split.new,
+        };
+        let unavailable = Some(tonic::Code::Unavailable);
+        assert_eq!(forward(&abandon).await, unavailable, "not decided");
+        assert_eq!(forward(&split.record()).await, unavailable, "not cut");
+        assert!(ctrl.state().prepared_split(source).await.is_some());
+
+        store.initialize_shard_async(source).await.expect("members");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while let Err(e) = store.abort_split(source, number).await {
+            assert!(std::time::Instant::now() < deadline, "{e}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(forward(&split.record()).await, unavailable, "ruled out");
+        assert_eq!(forward(&abandon).await, None);
+        assert!(ctrl.state().prepared_split(source).await.is_none());
+        assert_eq!(forward(&abandon).await, None, "a repetition");
+        let refused = Some(tonic::Code::FailedPrecondition);
+        assert_eq!(forward(&split.record()).await, refused, "given up");
+        // Its first answer was lost, and the second try finds the id used.
+        let answer = grpc.split_in_cluster(&ctrl, source, split.new).await;
+        assert_eq!(answer.unwrap_err().code(), tonic::Code::Aborted);
+        // Its runtime must not end in async code.
+        std::mem::forget(store);
     }
 
-    /// F3 at the handler: the control plane holds a committed split of the
-    /// bootstrap shard that the log store never carried out (half-failed,
-    /// #338). A retry recomputes the old midpoint; apply refuses it on the
-    /// local path, and the log store is not touched.
+    /// In a cluster nothing would route to the upper half of a shard that no
+    /// map has, and the log's own old split is not a way around that.
     #[tokio::test]
-    async fn split_shard_stops_when_the_control_plane_refuses() {
+    async fn split_shard_refuses_the_bootstrap_shard_of_a_cluster() {
         use crate::cluster_control::state_machine::BOOTSTRAP_SHARD;
-        use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
+        use crate::cluster_control::OpenRaftControlStore;
         use kiseki_common::ids::{NodeId, OrgId};
         use kiseki_log::{shard::ShardConfig, MemShardStore};
         let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
@@ -6015,26 +6047,6 @@ mod tests {
             .await
             .expect("control store"),
         );
-        let mid = kiseki_log::auto_split::compute_midpoint(&before.range_start, &before.range_end)
-            .unwrap();
-        let r = ctrl
-            .submit(C::RecordSplit {
-                namespace_id: String::new(),
-                source_shard_id: BOOTSTRAP_SHARD,
-                new_shard_id: ShardId(uuid::Uuid::from_u128(77)),
-                midpoint: mid,
-                new_leader: NodeId(1),
-                new_members: vec![],
-            })
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                r,
-                crate::cluster_control::ControlResponse::SplitRecorded { .. }
-            ),
-            "{r}"
-        );
         let grpc = StorageAdminGrpc {
             self_node_id: 1,
             cluster_control: Some(Arc::clone(&ctrl)),
@@ -6046,8 +6058,9 @@ mod tests {
                 pivot_key: String::new(),
             }))
             .await
-            .expect_err("the control plane refuses");
+            .expect_err("in no map");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(ctrl.state().prepared_splits().await, []);
         assert_eq!(
             log.shard_health(BOOTSTRAP_SHARD).await.unwrap().range_end,
             before.range_end,
@@ -6166,7 +6179,7 @@ mod tests {
         let hold = C::ReleaseRetentionHold {
             hold_id: "h".into(),
         };
-        let split = |leader| C::RecordSplit {
+        let split = |leader| C::PrepareSplit {
             namespace_id: "ns".into(),
             source_shard_id: ShardId(uuid::Uuid::from_u128(1)),
             new_shard_id: ShardId(uuid::Uuid::from_u128(2)),
@@ -6464,8 +6477,13 @@ mod tests {
             at_ms: 1,
         };
         let release = |id: &str| C::ReleaseRetentionHold { hold_id: id.into() };
+        let abandon = C::AbandonSplit {
+            source_shard_id: shard,
+            new_shard_id: ShardId(uuid::Uuid::from_u128(51)),
+        };
         for (cmd, event, tenant) in [
             (split, AdminAction, Some(owner)),
+            (abandon, AdminAction, Some(owner)),
             (hold("h2", "trials"), PolicyChange, Some(owner)),
             (hold("h2", "nowhere"), PolicyChange, None),
             (release("h1"), PolicyChange, Some(owner)),
@@ -6693,8 +6711,28 @@ mod tests {
                 false,
                 false,
             ),
+            (
+                C::PrepareSplit {
+                    namespace_id: ns(),
+                    source_shard_id: sid(1),
+                    new_shard_id: sid(2),
+                    midpoint: [0x7f; 32],
+                    new_leader: NodeId(1),
+                    new_members: Vec::new(),
+                },
+                true,
+                true,
+            ),
+            (
+                C::AbandonSplit {
+                    source_shard_id: sid(1),
+                    new_shard_id: sid(2),
+                },
+                true,
+                true,
+            ),
         ];
-        assert_eq!(table.len(), 16, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 18, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6723,6 +6761,8 @@ mod tests {
             "AnswerAccessRequest",
             "RecordTenantTags",
             "SetReadStaleness",
+            "PrepareSplit",
+            "AbandonSplit",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

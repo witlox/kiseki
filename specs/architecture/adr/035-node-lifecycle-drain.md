@@ -382,3 +382,17 @@ Context line declared it an implementation of this ADR's §3 — but these
 two points were genuinely absent here. See
 `specs/escalations/2026-12-13-adr-frugality-review.md`. Implementation
 remains Phase 20d.*
+
+## Amendment (2026-12-25) — A draining node does not lead the control plane
+
+*Architect default.* `I-N2` speaks of the shards that a node leads. The same holds for the control plane: a draining node that leads it stops
+leading it, in favour of the voter that stays, answers, and has most of its log (`drain_driver.rs::control_heir`).
+
+**Why.** The control-plane leader looks in its own replica of a shard for how that shard's split went (ADR-033 §3a). A drained node has left
+the shards, so it would never see the end of a split. The upper half of the shard would then take no writes until the drain is over.
+
+**Limits.** If no voter that stays answers, the node keeps leading it. The voter is only the leader's choice: our transport does not carry the
+message that would tell it (`tcp_transport.rs`, `transfer_leader`), so the others elect a leader when the old one falls silent, about 5 s later by the configured
+timeouts. Until then the control plane takes no commands. The winner can be another draining node, which then does the same. Shards
+that are drained (`I-N2`) have the same pause. The new leader starts the drain's time limit again, as after any
+change of leader.

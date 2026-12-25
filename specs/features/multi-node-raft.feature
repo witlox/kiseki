@@ -917,27 +917,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # `merge_shards`. Closes the @library→@integration fidelity gap that
   # the gate-2 audit flagged for shard lifecycle.
   #
-  # Contract note (error-taxonomy entry 41b23b5, P3a, GH #223): once
-  # watermark-advance GC prunes a shard's delta log (gc boundary > 1),
-  # full-replay lifecycle ops — split redistribution, merge copy —
-  # REFUSE with the typed `DeltaLogPruned` error (refusal over silent
-  # key loss; the compacted-replay unlock is the #223/#220 follow-up).
-  # The cluster harness pins KISEKI_WATERMARK_ADVANCE_INTERVAL_MS high
-  # on spawned nodes so unrelated suite traffic on this long-lived
-  # singleton never advances the bootstrap shard's boundary mid-suite:
-  # the three lifecycle scenarios below deterministically pin the
-  # UNPRUNED-shard lifecycle, and the refusal contract itself is pinned
-  # by the dedicated DeltaLogPruned scenario further down.
-  #
-  # A shard with data is not split either (2026-12-24, #223), so these
-  # scenarios have a cluster of their own that nothing is written to.
+  # These scenarios split the one shard of a namespace. The bootstrap shard
+  # is in no namespace's map, so a split of it is refused (ADR-033 §3a).
 
   @integration @multi-node @shard-mgmt
   Scenario: Admin SplitShard returns a new shard id on a 3-node cluster (ADR-033)
     Given a 3-node kiseki cluster of its own for split routing
-    When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
+    And a fresh single-shard lifecycle namespace created via admin HTTP
+    When the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC
     Then the SplitShard response carries a non-empty right_shard_id distinct from the left
-    And the bootstrap shard remains queryable on every node
+    And the lifecycle shard remains queryable on every node
 
   # The split boundary and the new shard's visibility, over the real wire
   # on a real cluster. This is the only coverage for
@@ -950,7 +939,8 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @shard-mgmt
   Scenario: A split's new shard is enumerable and the boundary is the true midpoint (I-L6, I-L15 — ADR-033)
     Given a 3-node kiseki cluster of its own for split routing
-    When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
+    And a fresh single-shard lifecycle namespace created via admin HTTP
+    When the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
 
@@ -960,11 +950,12 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @shard-mgmt
   Scenario: MergeShards is refused until its copy and retire phases are wired (GH #338)
     Given a 3-node kiseki cluster of its own for split routing
-    When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
+    And a fresh single-shard lifecycle namespace created via admin HTTP
+    When the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC
     And the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC
     Then MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases
     And ListShards via node-1 admin gRPC reports both halves of the split
-    And the bootstrap shard remains queryable on every node
+    And the lifecycle shard remains queryable on every node
 
   # I-N4 (ADR-035 §3): a 3-node cluster cannot drain a node without first
   # adding one, since the other two cannot hold RF=3 voters.
@@ -1053,8 +1044,9 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @shard-mgmt @cross-node
   Scenario: SplitShard succeeds when the source shard's leader does not lead the control plane (ADR-033 §4)
     Given a 3-node kiseki cluster of its own for split routing
-    And the bootstrap shard's leadership is moved off the control-plane leader
-    When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
+    And a fresh single-shard lifecycle namespace created via admin HTTP
+    And the lifecycle shard's leadership is moved off the control-plane leader
+    When the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
 
@@ -1063,30 +1055,23 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   @integration @multi-node @shard-mgmt @cross-node @lemma:I-L15
   Scenario: SplitShard creates the new shard's per-shard Raft group on every node (ADR-033 §4)
     Given a 3-node kiseki cluster of its own for split routing
-    When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
+    And a fresh single-shard lifecycle namespace created via admin HTTP
+    When the admin calls SplitShard for the lifecycle shard via node-1 admin gRPC
     Then every node logged the apply hook registering the new shard locally
     And every node knows the split's new shard locally
 
-  # P3a refusal contract (error-taxonomy 41b23b5, GH #223): a shard
-  # whose delta log has been pruned (gc boundary > 1) REFUSES
-  # full-replay lifecycle ops with the typed `DeltaLogPruned` error —
-  # surfaced as gRPC FAILED_PRECONDITION at the admin boundary, and
-  # raised fail-fast BEFORE the control-plane RecordSplit so a refused
-  # split leaves no dangling topology entry behind. The boundary is
-  # advanced via the advance-watermark test knob (the harness pins the
-  # supervisor's own advance cadence off — see the contract note
-  # above), which drives the REAL replicated AdvanceWatermark + prune
-  # path. Runs against a scenario-private 1-shard namespace so the
-  # shared singleton's bootstrap shard stays unpruned for the
-  # lifecycle scenarios above. Asserts the error CLASS
-  # (FAILED_PRECONDITION + the pruned-delta-log marker), not the full
-  # message string.
-  @integration @multi-node @shard-mgmt
-  Scenario: SplitShard on a pruned delta log is refused with the typed DeltaLogPruned error (P3a, GH #223)
-    Given a 3-node kiseki cluster
-    And a fresh single-shard lifecycle namespace created via admin HTTP
-    When the test knob advances the lifecycle shard's hydrator watermark past the replay floor
-    Then SplitShard for the lifecycle shard via node-1 admin gRPC is refused as FAILED_PRECONDITION citing a pruned delta log
+  # ADR-033 §3a: the shard is cut at one position of its log, and no write
+  # stops for longer than a client's retries. What the clients were told is
+  # what every node has afterwards: nothing is lost, nothing deleted comes
+  # back, nothing is there twice. Each client also reads every write of its
+  # own on another node, with the token that it was given (I-V5).
+  @integration @multi-node @shard-mgmt @cross-node @lemma:I-L17
+  Scenario: A shard is split while clients write, replace and delete (I-L17, GH #223)
+    Given a 3-node kiseki cluster of its own for split routing
+    And a 1-shard namespace "split-under-load" with leaders distributed across the cluster
+    When clients write, replace and delete objects on every node while the admin splits the namespace's shard
+    Then ListShards via node-1 admin gRPC reports both halves of the split
+    And every node has exactly the objects that the clients were told of
 
   # GH #99: `topology namespace-create` fans out the per-shard Raft
   # groups via the control-plane apply hook, but pre-fix NO node called

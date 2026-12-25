@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index 0b81bd64..aedac366 100644
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1170,7 +1170,6 @@ impl RaftStateMachine<C> for ControlStateMachine {
+             given_up = before
+                 .filter(|new| snap.given_up_shards.contains(&new.0))
+                 .collect();
+-            inner.given_up_shards = snap.given_up_shards;
+             inner.namespaces = snap.namespaces;
+             inner.catalog = snap.catalog;
+             inner.draining_nodes = snap.draining_nodes;

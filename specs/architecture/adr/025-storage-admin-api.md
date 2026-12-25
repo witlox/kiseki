@@ -365,17 +365,23 @@ reach the server's control-plane Raft group. The surface is 27 RPCs.
 > outside its forwarding role is inside A-E4 for clause (A), so this RPC
 > binds its caller rather than trusting it. The plaintext posture above
 > gives way:
-> - The RPC carries only the commands a follower forwards: `RecordSplit`,
+> - The RPC carries only the commands a follower forwards: `PrepareSplit`,
+>   `RecordSplit` and `AbandonSplit` (ADR-033 §3a, 2026-12-25),
 >   `SetRetentionHold`, `ReleaseRetentionHold`, and `RecordMerge` once
 >   merge is wired. Anything else is refused (PERMISSION_DENIED).
 > - A production leader **refuses a plaintext call**, as it does for
 >   `ForwardAuditEvent`. A dev or test leader still admits one, unbound.
 > - Under TLS the caller's one fabric id must bind to exactly one current
 >   control-plane voter other than the leader itself (D32a binding).
-> - A `RecordSplit` must name the caller as the new shard's leader.
+> - A `PrepareSplit` must name the caller as the new shard's leader
+>   (2026-12-25; before, `RecordSplit`). The other two report what the log of
+>   the source shard has decided, and whoever leads the shard by then sends
+>   them. The control-plane leader looks for that in its own replica of the
+>   shard, and refuses (UNAVAILABLE) what is not there, and what is about a
+>   split that it does not know yet.
 > - The leader's relay record, committed before proposing (built
 >   2026-12-23, below).
-> - A split's payload is checked in control-plane **apply**, the same way
+> - A split's payload (now that of `PrepareSplit`) is checked in control-plane **apply**, the same way
 >   on every replica, for forwarded and local proposals alike (architect
 >   verdict, 2026-12-21):
 >   - the source must have exactly one owner, and the command must name it;

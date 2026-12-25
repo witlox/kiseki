@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..d5f74006 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -137,7 +137,7 @@ impl StateMachineInner {
+             split.number = there.number;
+             if *there == split {
+                 let number = there.number;
+-                return (ControlResponse::SplitPrepared { number }, false);
++                return (ControlResponse::SplitPrepared { number }, true);
+             }
+             return refuse(format!("shard {:?} is being split", split.source.0));
+         }

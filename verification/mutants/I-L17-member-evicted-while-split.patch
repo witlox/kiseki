@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index dfcf9fd7..841fb9a6 100644
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -448,7 +448,6 @@ pub(crate) fn drain_complete(
+ ) -> bool {
+     let member = |p: &PreparedSplit| p.members.iter().any(|m| m.0 == target);
+     evictable(target, views)
+-        && !splits.iter().any(member)
+         && rows_by_shard
+             .iter()
+             .all(|rows| rows.as_ref().is_some_and(|r| !chunks_name(target, r)))

@@ -68,6 +68,11 @@ pub enum ControlResponse {
         /// Why.
         reason: String,
     },
+    /// `PrepareSplit` reserved the split.
+    SplitPrepared {
+        /// Its number: the control-plane log index of the command.
+        number: u64,
+    },
 }
 
 impl std::fmt::Display for ControlResponse {
@@ -84,6 +89,7 @@ impl std::fmt::Display for ControlResponse {
             Self::SplitRecorded { new_shard_id } => {
                 write!(f, "SplitRecorded(new={:?})", new_shard_id.0)
             }
+            Self::SplitPrepared { number } => write!(f, "SplitPrepared({number})"),
             Self::PolicyRejected { reason } => write!(f, "PolicyRejected({reason})"),
             Self::SplitRejected { reason } => write!(f, "SplitRejected({reason})"),
             Self::AccessRejected { reason } => {

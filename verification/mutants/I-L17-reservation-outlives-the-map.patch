@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..9cee6ae9 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -277,7 +277,6 @@ impl StateMachineInner {
+                 split.source.0
+             ));
+         };
+-        self.prepared_splits.remove(&split.source.0);
+         for s in &mut map.shards {
+             if s.shard_id == split.source {
+                 s.range_end = split.midpoint;

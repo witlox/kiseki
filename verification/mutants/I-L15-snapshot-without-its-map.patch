@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index 0b81bd64..2c0c694d 100644
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1216,7 +1216,7 @@
+@@ -1195,7 +1195,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
          // namespaces (GH #192, with their full fidelity, PR #232). All of it
          // is idempotent.
          if let Some(shard_map) = self.shard_map.as_ref() {
--            for cmd in &creations {
-+            for cmd in creations.iter().take(0) { // MUTANT
-                 Self::hydrate_shard_map(shard_map.as_ref(), cmd);
+-            for map in maps {
++            for map in maps.into_iter().take(0) {
+                 shard_map.install(map);
              }
          }

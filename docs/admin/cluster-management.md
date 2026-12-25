@@ -222,8 +222,18 @@ Without `--pivot` the split point is the midpoint of the shard's key
 range. The gRPC handler forwards to the shard leader. `--pivot` is
 forwarded but not yet used: the split point is always the midpoint.
 
-**`shards merge` is refused** (`FAILED_PRECONDITION`, GH #338). A
-failed split can leave the source shard in `Splitting` (#374).
+In a cluster a shard is split while clients read and write it (ADR-033
+§3a). For the moment of the change, writes to the upper half of the keys
+wait; a client may get a 503 and has to try again, as for any 503. The
+command returns when the split is made. `ABORTED` means that it was given
+up and nothing has changed. `DEADLINE_EXCEEDED` (after 18 s) means that it
+goes on; `shards list` shows the new shard once it is made. Not split:
+
+- the bootstrap shard, and any shard that is in no namespace;
+- on a single node, a shard that has data (GH #223);
+- a shard in maintenance.
+
+**`shards merge` is refused** (`FAILED_PRECONDITION`, GH #338).
 
 **Specified, not built — automatic split (I-L6):** a hard ceiling on
 delta count, byte size or write throughput forces a split, while

@@ -1302,6 +1302,7 @@ mod cluster_info_rev2_tests {
                             leader_node: NodeId(leader_node),
                             members: vec![],
                             is_retiring: false,
+                            split_from: None,
                         }
                     })
                     .collect();

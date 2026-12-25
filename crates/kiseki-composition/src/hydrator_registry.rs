@@ -12,7 +12,7 @@
 //!
 //! This registry spawns one hydrator task per known shard. The
 //! cluster-control apply hook calls [`HydratorRegistry::register`]
-//! whenever a `CreateNamespace` / `RecordSplit` commits, so every
+//! whenever a `CreateNamespace` / `PrepareSplit` commits, so every
 //! node hosting that shard immediately starts hydrating it. Idempotent
 //! — re-registering an already-active shard is a no-op.
 //!
@@ -76,7 +76,7 @@ pub struct HydratorRegistry {
     metrics: Option<Arc<CompositionMetrics>>,
     /// In-memory set of shards already being polled. Guards against
     /// double-spawn under concurrent calls from the apply hook.
-    active: Mutex<HashSet<ShardId>>,
+    active: Arc<Mutex<HashSet<ShardId>>>,
     poll_interval: std::time::Duration,
     /// Test seam (`with_batch_window`); `None` = the spawned
     /// hydrators read `KISEKI_HYDRATOR_BATCH` themselves.
@@ -111,7 +111,7 @@ impl HydratorRegistry {
             compositions,
             log,
             metrics,
-            active: Mutex::new(HashSet::new()),
+            active: Arc::new(Mutex::new(HashSet::new())),
             poll_interval: std::time::Duration::from_millis(poll_ms),
             batch_window: None,
             codec: None,
@@ -187,6 +187,7 @@ impl HydratorRegistry {
         let codec = self.codec.clone();
         let names = self.names.clone();
         let base_fetch = self.base_fetch.clone();
+        let active = Arc::clone(&self.active);
         tokio::spawn(async move {
             let mut hydrator = CompositionHydrator::new(Arc::clone(&compositions), shard_id)
                 .with_retry_interval(interval);
@@ -209,7 +210,7 @@ impl HydratorRegistry {
                 shard_id = %shard_id.0,
                 "composition hydrator: per-shard poll loop started",
             );
-            loop {
+            while active.lock().contains(&shard_id) {
                 if HYDRATOR_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
                     log.report_consumer_position(
                         shard_id,
@@ -247,6 +248,11 @@ impl HydratorRegistry {
                 }
             }
         });
+    }
+
+    /// Stop polling `shard_id`: its shard is gone from this node.
+    pub fn unregister(&self, shard_id: ShardId) {
+        self.active.lock().remove(&shard_id);
     }
 
     /// Drain every listed shard to its log tip **inline**, before the

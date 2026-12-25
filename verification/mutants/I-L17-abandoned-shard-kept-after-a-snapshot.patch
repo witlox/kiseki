@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index 0b81bd64..9b8a3d0d 100644
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1208,7 +1208,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
+                 hook.on_shard_members(*new, members);
+                 hook.on_prepare_split(*parent, *new);
+             }
+-            for new in given_up {
++            for new in given_up.into_iter().take(0) {
+                 hook.on_abandon_split(new);
+             }
+             // #342: a node catching up by snapshot learns the draining set.

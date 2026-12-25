@@ -133,12 +133,10 @@ precedence over the ratio formula: if `ceil(ratio_floor × node_count)
 sub-floor ratio is accepted as a known limitation until the cap is
 raised.
 
-**A shard with data is not split (ist, 2026-12-24).** Step 3 replays the upper half's
-history, and history gives names away again: an object that was overwritten or deleted
-came back if what replaced it was in the lower half. `SplitShard` refuses until step 3
-moves the current rows instead (§3a); owed with #223.
+Step 3 is replaced by §3a. *ist (2026-12-25):* nothing triggers a split by itself; `SplitShard` is the only way to one. Without a
+control plane (one node) it still replays the upper half's history, and refuses a shard that has data.
 
-#### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; the log's part and the rows built 2026-12-25)
+#### 3a. How a split keeps the state (I-L17; architect default, 2026-12-24; built 2026-12-25)
 
 This replaces step 3 above, and answers D28f (ordering and rollback). D28f's note preferred the copy-then-cutover of ADR-034.
 A cut is used instead because the new shard starts on the nodes of the old one: each of them has the state already, so
@@ -146,10 +144,10 @@ there is no copy that has to catch up.
 
 **Words.** `S` is the shard that is split, `N` the new one, `m` the midpoint. Keys `>= m` are the upper half.
 
-**Built (2026-12-25):** steps 2 to 5 and 7 in the shard's log, `kiseki-log`: the entries, the voters' note, the leader that cuts or
-gives up, and the birth. Also the rows at `P` (`kiseki-composition`), the deletes and renames that follow a row, the read
-barriers, and the reclaim sweep. **Not built:** steps 1 and 6 and the gateway's wait. So nothing outside
-tests begins such a split, and `SplitShard` still works the old way, for shards without data.
+**Built (2026-12-25).** Steps 2 to 5 and 7 are in the shard's log, `kiseki-log`: the entries, the voters' note, the leader that cuts or
+gives up, and the birth. The rows at `P` are in `kiseki-composition`. Steps 1 and 6 are in `kiseki-server`: the reservation
+(`cluster_control/splits.rs`) and the driver, one task for each shard on every node, which acts while the node leads the shard
+(`split_driver.rs`). A shard or a control plane without a majority thus holds up no other shard's split.
 
 **The one deciding log is S's.** Begin, abort and cut are entries there, and the first of abort and cut wins. The control
 plane carries the decision out. It never makes it, so an abort cannot overtake a cut that was proposed before.
@@ -160,6 +158,11 @@ plane carries the decision out. It never makes it, so an abort cannot overtake a
    included. Each opens N's Raft group. A split has a number, the control-plane log index of its `PrepareSplit`. The
    reservation ends only with the map change or with S's committed abort. S's leader proposes an abort for a prepared split
    that has no cut and that nobody drives, also after a change of leader.
+   *As built:* the members of N are the voters of S. Every other node opens N as a learner, as it does for every shard. The driver of S's
+   leader makes N's first members, and gives the split up if N has no leader within 30 s of its first look at the reservation. A node in the members of a
+   prepared shard is not evicted, and an evicted one cannot be a member. After an abort `AbandonSplit` ends the reservation, and each node closes N, also one that
+   learns of it by a snapshot. *Limit:* the directory of its log stays on disk. The id of N is used once: the control plane keeps the ids
+   that were given up, and takes none of them again, nor one of a Raft group of its own. So a command that comes late or twice is always about the same split.
 2. **Begin** (S's log): `{number, N, m}`, once N has a leader and a majority of its voters have opened it. S is `Splitting`.
    S keeps the highest number it has seen in a begin or an abort, and refuses a begin that is not above it. An abort is valid
    without a begin. Until the cut neither voters nor learners of S change: the leader refuses it, and the cut or the abort
@@ -180,7 +183,11 @@ plane carries the decision out. It never makes it, so an abort cannot overtake a
    nothing. Before the birth N's log takes no other command, `SetMinAcks` and `SettleFloor` included, and a voter of N accepts no
    intent before it has applied the birth, also after a restart. An unborn N answers a read barrier with `P` once its leader
    has confirmed that it leads: nothing can have been acknowledged in N yet.
-6. **Map** (control plane): `RecordSplit` narrows S's entry and adds N's in one command.
+6. **Map** (control plane): `RecordSplit` narrows S's entry and adds N's in one command. It changes nothing unless it is exactly the
+   split that is reserved. It opens no shard: the preparation did. S's log decides a split, not the node that reports it: the control-plane leader
+   takes a forwarded `RecordSplit` only if its own replica of S has the cut, and a forwarded `AbandonSplit` only if S's log has ruled the split out.
+   Without the reservation it takes them only if the id of N is already used, because then no reservation can follow. A node that drains has left S,
+   so it does not keep the control plane either (ADR-035, amendment 2026-12-25).
 7. **End** (S's log), only after N's birth has been seen: S is `Healthy`, and the child record stays without the set of step 4, which
    the birth needs. No birth is proposed after it.
 
@@ -244,12 +251,28 @@ after it has caught up, and frees nothing while a child is not hosted.
 **If it stops halfway.** Before the cut: abort. After it: only forward, by whoever leads S, from the child record.
 
 **Pause (I-O1, A-O1).** The lower half is not blocked. A write to the upper half waits from step 3 to step 6. Step 3 has 2 s, then
-the split is aborted. A new leader starts the 2 s again, and a recovery round that gets too few answers can hold the leader up for 10 s. After the cut the wait has no bound of its own: it lasts as long as the control plane or N has no leader. The
-gateway waits up to 10 s and then answers 503. It sends an intent again under a new sequence only if it was refused before
+the split is aborted. A new leader starts the 2 s again, and a recovery round that gets too few answers can hold the leader up for 10 s. After the cut the wait has no bound of its own: it lasts as long as the control plane or N has no leader, or,
+where S's leader does not lead the control plane, as the audit log has none: a forwarded command is recorded before it is proposed (I-A7). The
+gateway waits up to 10 s and then answers 503. *As built:* a write that comes while the voters have stopped waits in the node that takes it, for the
+cut or the abort (3 s at most), and is not offered to the voters. One that was on its way when they stopped can fail with 503. After the
+cut the shard refuses by range, the gateway looks at its map every 100 ms, and sends the write to the shard that the map
+names then. The refusal keeps its reason when the shard's leader is another node. All writes do this: objects, multipart
+completions, directories, deletes and renames. A node that has the new map and not yet N's birth waits for that for 1 s. It sends an intent again under a new sequence only if it was refused before
 anything was stored (the one exception to ADR-047 R3-4); a voter that did not answer counts as one that may have it.
 
+*Limit:* a node creates N's two databases while it applies the reservation, and applies nothing else of the control plane until that is done.
+Measured on one development machine with three servers: 1 s, and 2.7 s when its disk was slow. A request that has to confirm the control plane first (I-CS2: every delete)
+then answers 503 after its 1 s. *Default, not built:* open and close such shards in a task of their own, in the order of the log.
+
+**Maintenance.** A shard in maintenance refuses the begin and the cut, so its split is given up. N cannot be in maintenance before its
+birth. A split that is cut goes on whatever the mode of S.
+
+**What `SplitShard` answers.** It returns once the map has the split, `ABORTED` if the split was given up, and `DEADLINE_EXCEEDED`
+after 18 s. The driver goes on after that. A second call for the shard is refused while the split is reserved. After that it is
+accepted, and begins once S's log has ended the split before it.
+
 **Not split:** a shard that is in no namespace's map, the bootstrap shard among them: nothing would route to the upper half
-(escalation 2026-12-21). *ist:* today it is the other way round, only such shards are split, and only without data.
+(escalation 2026-12-21). The control plane refuses it, and no longer keeps a list of such shards.
 
 ### 4. Persistent namespace shard map (I-L15)
 

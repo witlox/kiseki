@@ -247,12 +247,19 @@ impl LogOps for DecoupledSpyLog {
 
     async fn put_intent_and_fan(
         &self,
-        _shard_id: ShardId,
+        shard_id: ShardId,
         intent: WriteIntent,
     ) -> Result<(), LogError> {
         self.intent_calls.fetch_add(1, Ordering::SeqCst);
+        let key = intent.append.delta.hashed_key;
         self.intents.lock().unwrap().push(intent);
         self.committing();
+        if let Some(log) = self.behind.get() {
+            let range = log.shard_health(shard_id).await?;
+            if !(range.range_start..range.range_end).contains(&key) {
+                return Err(LogError::KeyOutOfRange(shard_id));
+            }
+        }
         if self.out_of_range.swap(false, Ordering::SeqCst) {
             return Err(LogError::KeyOutOfRange(test_shard()));
         }
@@ -3477,14 +3484,22 @@ mod across_a_cut {
     }
 
     fn map_the_new_shard(gw: &InMemoryGateway) {
-        let range = |shard_id, range_start, range_end| ShardRange {
+        map_shards(gw, &[(test_shard(), [0; 32], MID), (N, MID, END)]);
+    }
+
+    fn map_one_shard(gw: &InMemoryGateway) {
+        map_shards(gw, &[(test_shard(), [0; 32], END)]);
+    }
+
+    fn map_shards(gw: &InMemoryGateway, shards: &[(ShardId, [u8; 32], [u8; 32])]) {
+        let range = |&(shard_id, range_start, range_end): &_| ShardRange {
             shard_id,
             range_start,
             range_end,
             leader_node: NodeId(1),
             members: vec![NodeId(1)],
         };
-        let ranges = vec![range(test_shard(), [0; 32], MID), range(N, MID, END)];
+        let ranges = shards.iter().map(range).collect();
         let map = Arc::new(NamespaceShardMapStore::new());
         let ns = test_namespace().0.to_string();
         map.register_namespace_with_shards(&ns, test_tenant(), ranges)
@@ -3602,6 +3617,24 @@ mod across_a_cut {
         /// Cut the shard once the next entry is on its way to it.
         fn cut_before_the_next_entry(&self) {
             *self.log.on_commit.lock().unwrap() = Some(Box::new(self.cut(true)));
+        }
+
+        /// Cut the shard once the next write is on its way to it. It refuses
+        /// what is not its own from then on, and this node's map follows later.
+        fn cut_and_refuse(&self, map_follows: bool) {
+            let (cut, gw) = (self.cut(false), Arc::clone(&self.gw));
+            let shards = Arc::clone(&self.shards);
+            *self.log.on_commit.lock().unwrap() = Some(Box::new(move || {
+                cut();
+                shards.update_shard_range(test_shard(), [0; 32], MID);
+                shards.update_shard_range(N, MID, END);
+                if map_follows {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        map_the_new_shard(&gw);
+                    });
+                }
+            }));
         }
 
         /// The shards that were given an entry since the cut was prepared.
@@ -3742,6 +3775,79 @@ mod across_a_cut {
             .lookup_object_by_name(test_tenant(), test_namespace(), next)
             .await;
         assert_eq!(found.unwrap(), Some(env.file));
+    }
+
+    /// ADR-033 §3a: the old shard refuses what went to the new one. Whatever the
+    /// client asked for waits for the map, and is done there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_old_shard_refuses_goes_to_the_new_one() {
+        for what in 0..5 {
+            let env = env().await;
+            map_one_shard(&env.gw);
+            let (before, intents) = {
+                let appended = env.log.appended.lock().unwrap();
+                (appended.len(), env.log.intents.lock().unwrap().len())
+            };
+            let upload = env.gw.start_multipart(test_namespace()).await.unwrap();
+            env.gw.upload_part(&upload, 1, b"part").await.unwrap();
+            env.cut_and_refuse(true);
+            let mut write = write_req(WriteSurface::Nfs, vec![2; 64]);
+            write.name = Some(env.upper[1].clone());
+            match what {
+                0 => {
+                    env.gw.write(write).await.unwrap();
+                }
+                1 => {
+                    write.surface = WriteSurface::S3;
+                    env.gw.write(write).await.unwrap();
+                }
+                2 => {
+                    let done = env.gw.complete_multipart(&upload, Some(&env.upper[1]));
+                    done.await.unwrap();
+                }
+                3 => {
+                    let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+                    deleted.await.unwrap();
+                    assert!(env.row().is_none());
+                }
+                _ => {
+                    let node = kiseki_composition::node::NodeCreate::default();
+                    let (tenant, ns) = (test_tenant(), test_namespace());
+                    let made = env.gw.create_node(tenant, ns, &env.upper[1], node);
+                    made.await.unwrap();
+                }
+            }
+            let mut sent_to = env.sent_to(before);
+            let intents = env.log.intents.lock().unwrap().split_off(intents);
+            sent_to.extend(intents.iter().map(|i| i.append.delta.shard_id));
+            assert_eq!(sent_to.last(), Some(&N), "{what}");
+            let refused = &sent_to[..sent_to.len() - 1];
+            assert!(refused.len() > 1, "{what}: it asks more than once");
+            assert!(refused.iter().all(|s| *s == test_shard()), "{what}");
+            // The new shard may have settled the first sequence.
+            let seqs = intents.iter().map(|i| i.perspective_seq);
+            assert!(seqs.is_sorted_by(|a, b| a < b), "{what}");
+        }
+    }
+
+    /// The map does not come. The client is told to try again, and nothing is
+    /// left that a reader would wait for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_write_is_retriable_when_the_map_does_not_come() {
+        let refused = |surface| async move {
+            let env = env().await;
+            map_one_shard(&env.gw);
+            env.cut_and_refuse(false);
+            let mut write = write_req(surface, vec![2; 64]);
+            write.name = Some(env.upper[1].clone());
+            let refused = env.gw.write(write).await;
+            assert!(
+                matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+                "{refused:?}"
+            );
+            assert_eq!(env.gw.compositions_handle().pending_len(), 0);
+        };
+        tokio::join!(refused(WriteSurface::Nfs), refused(WriteSurface::S3));
     }
 
     /// The two names were in one shard when the client asked, and are not now.

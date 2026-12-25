@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index dfcf9fd7..0c5f4fbb 100644
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -167,7 +167,7 @@ fn control_heir(
+     }
+     let answers = |age: Option<Duration>| age.is_some_and(|age| age < HEIR_ANSWERED_WITHIN);
+     let others = others.into_iter().filter(|(v, _, _)| *v != local);
+-    let staying = others.filter(|(v, _, age)| !draining.contains(v) && answers(*age));
++    let staying = others.filter(|(v, _, age)| !draining.contains(v) && (answers(*age) || true));
+     staying
+         .max_by_key(|(_, index, _)| *index)
+         .map(|(v, _, _)| v)

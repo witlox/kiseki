@@ -34,6 +34,17 @@ impl ProxyAppendForwarder {
     }
 }
 
+/// What the leader of `shard` answered. That the key is another shard's, the
+/// gateway has to know: it sends the write there (ADR-033 §3a).
+fn refusal(answer: &tonic::Status, shard: ShardId) -> LogError {
+    let moved = LogError::KeyOutOfRange(shard);
+    // Word for word: gRPC itself has other uses for the code.
+    if answer.code() == tonic::Code::OutOfRange && answer.message() == moved.to_string() {
+        return moved;
+    }
+    LogError::Unavailable
+}
+
 #[async_trait::async_trait]
 impl AppendForwarder for ProxyAppendForwarder {
     async fn forward_append(
@@ -59,7 +70,7 @@ impl AppendForwarder for ProxyAppendForwarder {
                     leader = leader_node.0,
                     "append-forward (#111): leader LogService.AppendChunkAndDelta failed",
                 );
-                LogError::Unavailable
+                refusal(&e, req.delta.shard_id)
             })?;
         Ok(SequenceNumber(resp.into_inner().sequence))
     }
@@ -106,5 +117,23 @@ impl AppendForwarder for ProxyAppendForwarder {
                 LogError::Unavailable
             })?;
         Ok(resp.into_inner().tombstoned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiseki_log::grpc::to_status;
+
+    #[test]
+    fn a_forwarded_append_keeps_the_refusal_by_range() {
+        let shard = ShardId(uuid::Uuid::from_u128(7));
+        let moved = |status: &tonic::Status| {
+            let refused = refusal(status, shard);
+            matches!(refused, LogError::KeyOutOfRange(at) if at == shard)
+        };
+        assert!(moved(&to_status(&LogError::KeyOutOfRange(shard))));
+        assert!(!moved(&to_status(&LogError::ShardNotFound(shard))));
+        assert!(!moved(&tonic::Status::out_of_range("message too large")));
     }
 }

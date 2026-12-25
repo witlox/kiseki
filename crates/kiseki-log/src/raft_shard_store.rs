@@ -488,7 +488,7 @@ impl RaftShardStore {
 
     /// Sync availability check: does this node already host the
     /// shard's Raft group? Used by `cluster_control::ApplyHook` to
-    /// stay idempotent — replaying `RecordSplit` on a node that
+    /// stay idempotent — replaying `PrepareSplit` on a node that
     /// already has the new shard must not double-create it.
     #[must_use]
     pub fn has_shard(&self, shard_id: ShardId) -> bool {
@@ -822,11 +822,11 @@ impl RaftShardStore {
         // was acked (adversary review of #470, F2a).
         // Its key range too: a writer with an old shard map would put the
         // name's entry in a shard that no longer has the name (I-V2).
-        self.get_shard(shard_id)?
-            .precheck_append(
-                intent.append.delta.operation,
-                &intent.append.delta.hashed_key,
-            )
+        let shard = self.get_shard(shard_id)?;
+        let delta = &intent.append.delta;
+        shard.await_cut(&delta.hashed_key).await;
+        shard
+            .precheck_append(delta.operation, &delta.hashed_key)
             .await?;
 
         // W12: the per-shard coalescer owns the local `put_batch` and the
@@ -1003,7 +1003,7 @@ impl RaftShardStore {
     /// makes ADR-033 §4 cluster-wide split safe: every node's apply
     /// hook calls `create_shard` for the new shard without blocking
     /// on votes from peers that haven't yet applied the same
-    /// `RecordSplit`. Once every replica has the shard registered,
+    /// command. Once every replica has the shard registered,
     /// the leader of the new shard explicitly calls
     /// `initialize_shard`.
     ///
@@ -1303,13 +1303,16 @@ impl RaftShardStore {
             interval_ms = ms,
             "intent store: group commit (page-cache per write + periodic fsync, #212)"
         );
-        let flush_store = Arc::clone(store);
+        // It ends with the store, when the shard is retired.
+        let flush_store = Arc::downgrade(store);
         self.rt.handle().spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(ms));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let s = Arc::clone(&flush_store);
+                let Some(s) = flush_store.upgrade() else {
+                    return;
+                };
                 if tokio::task::spawn_blocking(move || s.flush())
                     .await
                     .ok()
@@ -2031,8 +2034,7 @@ impl RaftShardStore {
     }
 
     /// Begin split `number` of `shard_id` ([`OpenRaftLogStore::begin_split`]),
-    /// on its leader. Only tests call this until the map and the rows follow a
-    /// cut (`I-L17`).
+    /// on its leader (`I-L17`).
     ///
     /// # Errors
     /// As there.
@@ -2045,6 +2047,40 @@ impl RaftShardStore {
     ) -> Result<(), LogError> {
         let shard = self.get_shard(shard_id)?;
         shard.begin_split(number, child, midpoint).await
+    }
+
+    /// Rule split `number` of `shard_id` out ([`OpenRaftLogStore::abort_split`]).
+    ///
+    /// # Errors
+    /// As there.
+    pub async fn abort_split(&self, shard_id: ShardId, number: u64) -> Result<(), LogError> {
+        self.get_shard(shard_id)?.abort_split(number).await
+    }
+
+    /// Split `number` of `shard_id` is in the map ([`OpenRaftLogStore::end_split`]).
+    ///
+    /// # Errors
+    /// As there.
+    pub async fn end_split(&self, shard_id: ShardId, number: u64) -> Result<(), LogError> {
+        self.get_shard(shard_id)?.end_split(number).await
+    }
+
+    /// Whether this node's replica of a shard that a split made has seen its
+    /// birth.
+    pub async fn is_born(&self, shard_id: ShardId) -> bool {
+        match self.get_shard(shard_id) {
+            Ok(shard) => shard.newest_birth().await.is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// The leader of `shard_id`, as far as this node knows.
+    #[must_use]
+    pub fn shard_leader(&self, shard_id: ShardId) -> Option<u64> {
+        use openraft::type_config::async_runtime::WatchReceiver;
+        let metrics = self.get_shard(shard_id).ok()?.raft_handle().metrics();
+        let leader = metrics.borrow_watched().current_leader;
+        leader
     }
 
     /// What this node's replica knows of the splits of `shard_id`.
@@ -4189,6 +4225,25 @@ mod tests {
 
     /// I-V3 (adversary F2): a recovery round counts a sealed voter's view
     /// when the gather did not reach it, and never twice.
+    /// A shard that is retired leaves nothing open: its intent store, which
+    /// locks its directory, goes with it.
+    #[test]
+    fn a_retired_shard_closes_its_intent_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RaftShardStore::new(1, BTreeMap::new(), Some(dir.path().into()));
+        let shard = ShardId(uuid::Uuid::from_u128(9));
+        let config = ShardConfig::default();
+        store.create_shard(shard, OrgId(uuid::Uuid::nil()), NodeId(1), config, None);
+        let intents = store.intent_stores.lock().unwrap().get(&shard).cloned();
+        let intents = Arc::downgrade(&intents.expect("an intent store"));
+        store.retire_shard(shard);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while intents.strong_count() > 0 {
+            assert!(std::time::Instant::now() < deadline, "still open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn a_round_counts_a_sealed_voters_view_once() {
         let view = |pending| VoterView {

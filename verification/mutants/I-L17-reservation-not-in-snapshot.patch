@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index 0b81bd64..7b39b96f 100644
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1178,7 +1178,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
+             inner.retention_holds = snap.retention_holds;
+             inner.access_requests = snap.access_requests;
+             inner.staleness = snap.staleness;
+-            inner.prepared_splits = snap.prepared_splits;
++            inner.prepared_splits.clear();
+             inner.cluster_profile = snap.cluster_profile;
+             if let Some(fence) = self.reclaim_fence.as_ref() {
+                 fence.set_held(inner.retention_holds.len());

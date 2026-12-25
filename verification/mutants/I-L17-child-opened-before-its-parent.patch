@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..13facf3b 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -87,7 +87,7 @@ pub(super) fn children(snap: &ControlSnapshot) -> Vec<(ShardId, ShardId, Vec<Nod
+         if Vec::is_empty(&ready) {
+             break; // No shard comes from itself.
+         }
+-        ordered.extend(ready);
++        ordered.splice(0..0, ready);
+     }
+     ordered
+ }

@@ -1,12 +1,13 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+index 0b81bd64..e30a9ec9 100644
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1227,7 +1227,7 @@
-             // The bootstrap shard is there from the start; what was split off
-             // it has its tenant.
-             for s in split_off.values() {
--                if s.shard_id != BOOTSTRAP_SHARD {
-+                if false && s.shard_id != BOOTSTRAP_SHARD { // MUTANT
-                     hook.on_shard_members(s.shard_id, &s.members);
-                     hook.on_split("", BOOTSTRAP_SHARD, s.shard_id, s.leader_node);
-                 }
+@@ -1204,7 +1204,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
+                 super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
+             }
+             // I-L17: parents first, then what is being split.
+-            for (parent, new, members) in &children {
++            for (parent, new, members) in children.iter().take(0) {
+                 hook.on_shard_members(*new, members);
+                 hook.on_prepare_split(*parent, *new);
+             }

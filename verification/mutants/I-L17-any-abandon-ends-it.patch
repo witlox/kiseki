@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/splits.rs b/crates/kiseki-server/src/cluster_control/splits.rs
+index 51132d38..30511774 100644
+--- a/crates/kiseki-server/src/cluster_control/splits.rs
++++ b/crates/kiseki-server/src/cluster_control/splits.rs
+@@ -162,7 +162,7 @@ impl StateMachineInner {
+     /// `AbandonSplit`: whether it ended a reservation.
+     pub(super) fn abandon_split(&mut self, source: ShardId, new: ShardId) -> bool {
+         let there = self.prepared_splits.get(&source.0);
+-        let ends = there.is_some_and(|p| p.new == new);
++        let ends = there.is_some();
+         if ends {
+             self.prepared_splits.remove(&source.0);
+             self.given_up_shards.insert(new.0);

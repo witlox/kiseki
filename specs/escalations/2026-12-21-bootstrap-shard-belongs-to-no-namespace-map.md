@@ -1,8 +1,10 @@
 # The bootstrap shard and its split children belong to no namespace map
 
-**Status:** open, analyst. Raised by the architect pass on the D41 split
-payload (2026-12-21). Not blocking: the architect default holds these
-shards in a replicated registry (`unmapped_shards`) until this is settled.
+**Status:** settled by architect default, 2026-12-25 (I-L17, ADR-033 §3a). The
+bootstrap shard is not split, so it has no children, and the registry
+(`unmapped_shards`) is gone. It is in no map; `default` is the one namespace
+that lives without one. Raised by the architect pass on the D41 split payload
+(2026-12-21). What follows is the state before.
 
 **Found by:** architect, from code and spec reading. Nothing was run.
 

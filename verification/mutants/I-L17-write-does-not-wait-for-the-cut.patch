@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index 8e7b18f2..ff7b2777 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -824,7 +824,6 @@ impl RaftShardStore {
+         // name's entry in a shard that no longer has the name (I-V2).
+         let shard = self.get_shard(shard_id)?;
+         let delta = &intent.append.delta;
+-        shard.await_cut(&delta.hashed_key).await;
+         shard
+             .precheck_append(delta.operation, &delta.hashed_key)
+             .await?;

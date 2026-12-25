@@ -324,6 +324,8 @@ fn append_retriable(e: &kiseki_log::error::LogError) -> bool {
             | E::ShardBusy { .. }
             | E::MaintenanceMode(_)
             | E::TenantKeyUnavailable(_)
+            // The shard was split, and this node still waits for the new map.
+            | E::KeyOutOfRange(_)
     )
 }
 
@@ -335,10 +337,6 @@ fn append_error(what: &str, e: &kiseki_log::error::LogError) -> GatewayError {
         kiseki_log::error::LogError::TenantShredded(_) => {
             tenant_key_error(kiseki_composition::sealing::DeltaCodecError::TenantShredded)
         }
-        // This node's shard map is behind a split.
-        kiseki_log::error::LogError::KeyOutOfRange(shard_id) => GatewayError::KeyOutOfRange {
-            shard_id: *shard_id,
-        },
         e if append_retriable(e) => GatewayError::ServiceUnavailable(format!("{what}: {e}")),
         e => GatewayError::Upstream(format!("{what}: {e}")),
     }
@@ -1650,86 +1648,108 @@ impl InMemoryGateway {
         // both code paths.
         if let Some(ref log) = log {
             let repeated = sent.is_some();
-            let intent = if let Some(sent) = sent {
-                sent
-            } else {
-                let hashed_key = match (name, &name_key) {
+            let route = Route {
+                tenant: emit_params.1,
+                namespace: emit_params.2,
+                home: emit_params.0,
+                key: match (name, &name_key) {
                     (Some(name), Some(key)) => key.token(emit_params.2, name).0,
                     _ => kiseki_composition::composition_hash_key(emit_params.2, comp_id),
-                };
-                let shard_id =
-                    self.write_shard(emit_params.1, emit_params.2, emit_params.0, &hashed_key)?;
-                let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = new_chunks_sized
-                    .iter()
-                    .map(|(chunk_id, original_len)| {
-                        let placement = if self.target_copies > 0 {
-                            kiseki_chunk_cluster::pick_placement(
-                                chunk_id,
-                                &self.cluster_placement,
-                                self.target_copies,
-                            )
-                        } else {
-                            self.cluster_placement.clone()
-                        };
-                        // `original_len` is the part's plaintext length (==
-                        // ciphertext length; the AEAD tag is stored
-                        // separately). Recording it — rather than the old
-                        // `0` punt — gives the EC read AND scrub/repair paths
-                        // the exact decode length from one source
-                        // (`cluster_chunk_state`), closing the GH #107
-                        // corruption on both sides.
-                        kiseki_log::raft_store::NewChunkMeta {
-                            chunk_id: chunk_id.0,
-                            placement,
-                            original_len: *original_len,
-                        }
-                    })
-                    .collect();
-
-                // ADR-047 decoupled-ack: multipart-complete is an S3-surface
-                // write (always async-ack-eligible), so this is THE write path
-                // — no capability gate, no synchronous fallback. Mint a
-                // perspective-seq, record the intent on a quorum, and FAST-ACK.
-                // The parts' chunks are already `min_acks`-durable (uploaded
-                // BEFORE finalize — I-L5); the committer replays the Create delta +
-                // `cluster_chunk_state` asynchronously. On ANY error the error
-                // propagates to the client — pre-production: no legacy fallback.
-                // ADR-047 MF-1: encode the payload with `Some(seq)` so the
-                // hydrator's per-name LWW guard sees it.
-                log.await_intent_room(shard_id).await;
-                let seq = self.next_perspective_seq();
-                let async_comp_payload = kiseki_composition::encode_composition_create_payload(
-                    comp_id,
-                    emit_params.2,
-                    emit_params.4,
-                    name,
-                    &emit_params.5,
-                    Some(seq),
-                );
-                let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
-                    shard_id,
-                    emit_params.1,
-                    kiseki_log::delta::OperationType::Create,
-                    hashed_key,
-                    emit_params.3,
-                    async_comp_payload,
-                    new_chunks,
-                );
-                // The upload is the client's retry token: it keeps the intent.
-                let intent = kiseki_log::intent::WriteIntent {
-                    perspective_seq: seq,
-                    idempotency_key: None,
-                    append,
-                };
-                let sealed = log.seal_intent(intent).await;
-                let sealed = sealed.map_err(|e| append_error("multipart intent", &e))?;
-                self.compositions
-                    .completion_sent(upload_id, comp_id, &sealed);
-                sealed
+                },
             };
-            let shard_id = intent.append.delta.shard_id;
-            let seq = intent.perspective_seq;
-            if let Err(e) = log.put_sealed_intent(shard_id, intent).await {
+            let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = new_chunks_sized
+                .iter()
+                .map(|(chunk_id, original_len)| {
+                    let placement = if self.target_copies > 0 {
+                        kiseki_chunk_cluster::pick_placement(
+                            chunk_id,
+                            &self.cluster_placement,
+                            self.target_copies,
+                        )
+                    } else {
+                        self.cluster_placement.clone()
+                    };
+                    // `original_len` is the part's plaintext length (==
+                    // ciphertext length; the AEAD tag is stored
+                    // separately). Recording it — rather than the old
+                    // `0` punt — gives the EC read AND scrub/repair paths
+                    // the exact decode length from one source
+                    // (`cluster_chunk_state`), closing the GH #107
+                    // corruption on both sides.
+                    kiseki_log::raft_store::NewChunkMeta {
+                        chunk_id: chunk_id.0,
+                        placement,
+                        original_len: *original_len,
+                    }
+                })
+                .collect();
+
+            // ADR-047 decoupled-ack: multipart-complete is an S3-surface
+            // write (always async-ack-eligible), so this is THE write path
+            // — no capability gate, no synchronous fallback. Mint a
+            // perspective-seq, record the intent on a quorum, and FAST-ACK.
+            // The parts' chunks are already `min_acks`-durable (uploaded
+            // BEFORE finalize — I-L5); the committer replays the Create delta +
+            // `cluster_chunk_state` asynchronously. On ANY error the error
+            // propagates to the client — pre-production: no legacy fallback.
+            // ADR-047 MF-1: encode the payload with `Some(seq)` so the
+            // hydrator's per-name LWW guard sees it.
+            let route_key = route.key;
+            let new_intent = |shard_id| {
+                let (log, emit_params, new_chunks) = (&log, &emit_params, &new_chunks);
+                async move {
+                    log.await_intent_room(shard_id).await;
+                    let seq = self.next_perspective_seq();
+                    let async_comp_payload = kiseki_composition::encode_composition_create_payload(
+                        comp_id,
+                        emit_params.2,
+                        emit_params.4,
+                        name,
+                        &emit_params.5,
+                        Some(seq),
+                    );
+                    let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
+                        shard_id,
+                        emit_params.1,
+                        kiseki_log::delta::OperationType::Create,
+                        route_key,
+                        emit_params.3.clone(),
+                        async_comp_payload,
+                        new_chunks.clone(),
+                    );
+                    // The upload is the client's retry token: it keeps the intent.
+                    let intent = kiseki_log::intent::WriteIntent {
+                        perspective_seq: seq,
+                        idempotency_key: None,
+                        append,
+                    };
+                    let sealed = log.seal_intent(intent).await;
+                    let sealed = sealed.map_err(|e| append_error("multipart intent", &e))?;
+                    self.compositions
+                        .completion_sent(upload_id, comp_id, &sealed);
+                    Ok::<_, GatewayError>(sealed)
+                }
+            };
+            let mut intent = match sent {
+                Some(sent) => sent,
+                None => new_intent(self.shard_by(&route)?).await?,
+            };
+            let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+            loop {
+                let shard_id = intent.append.delta.shard_id;
+                let seq = intent.perspective_seq;
+                let Err(e) = log.put_sealed_intent(shard_id, intent).await else {
+                    break;
+                };
+                let moved = if repeated {
+                    None
+                } else {
+                    self.moved_to(&e, &route, deadline).await
+                };
+                if let Some(shard_id) = moved {
+                    intent = new_intent(shard_id).await?;
+                    continue;
+                }
                 // These come before anything is stored.
                 let never = matches!(
                     e,
@@ -1754,7 +1774,6 @@ impl InMemoryGateway {
             }
             tracing::debug!(
                 comp_id = %comp_id.0,
-                shard_id = %shard_id.0,
                 "complete_multipart: decoupled fast-ack (intent durable)",
             );
             // The parts' bytes are with the client.
@@ -3431,6 +3450,10 @@ impl InMemoryGateway {
         let sent = tokio::spawn(sender.send(change, deadline, tell));
         match tokio::time::timeout_at(deadline.into(), sent).await {
             Ok(Ok(Ok(outcome))) => Ok(outcome),
+            // The object is in another shard by now, and nothing was logged.
+            Ok(Ok(Err(kiseki_log::error::LogError::KeyOutOfRange(_)))) => {
+                Ok(Some(Verdict::Elsewhere))
+            }
             Ok(Ok(Err(e))) => {
                 tracing::warn!(error = %e, "gateway: {what} is not logged");
                 Err(append_error(what, &e))
@@ -3490,6 +3513,64 @@ impl InMemoryGateway {
         }
     }
 
+    /// Put `append` into the log of the shard that takes its key, and return
+    /// which one that is.
+    async fn append_by_key(
+        &self,
+        log: &SharedLog,
+        mut append: kiseki_log::traits::AppendChunkAndDeltaRequest,
+        route: &Route,
+    ) -> (
+        kiseki_common::ids::ShardId,
+        Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError>,
+    ) {
+        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+        loop {
+            let logged = kiseki_composition::log_bridge::append_forwarding_to(
+                log.as_ref(),
+                self.forwarder.as_deref(),
+                &append,
+            )
+            .await;
+            let moved = match &logged {
+                Err(refused) => self.moved_to(refused, route, deadline).await,
+                Ok(_) => None,
+            };
+            match moved {
+                Some(shard) => append.delta.shard_id = shard,
+                None => return (append.delta.shard_id, logged),
+            }
+        }
+    }
+
+    /// Where to send a write that a shard `refused`, because a split gave its
+    /// key to another one (ADR-033 §3a). The shard kept nothing of it. The map
+    /// follows once the new shard takes writes, so until then this can be the
+    /// same shard again. `None`: the refusal stands.
+    async fn moved_to(
+        &self,
+        refused: &kiseki_log::error::LogError,
+        route: &Route,
+        deadline: std::time::Instant,
+    ) -> Option<kiseki_common::ids::ShardId> {
+        use kiseki_log::error::LogError::KeyOutOfRange;
+        let mapped = || {
+            self.shard_map
+                .read()
+                .lock_or_die("mem_gateway.unknown")
+                .is_some()
+        };
+        if !matches!(refused, KeyOutOfRange(_)) || !mapped() {
+            return None;
+        }
+        self.pause_before_again(deadline).await.ok()?;
+        self.shard_by(route).ok()
+    }
+
+    fn shard_by(&self, route: &Route) -> Result<kiseki_common::ids::ShardId, GatewayError> {
+        self.write_shard(route.tenant, route.namespace, route.home, &route.key)
+    }
+
     /// The object went to another shard, and with it the change has to
     /// (ADR-033 §3a). This node may still have to learn of that shard.
     async fn pause_before_again(&self, deadline: std::time::Instant) -> Result<(), GatewayError> {
@@ -3499,6 +3580,15 @@ impl InMemoryGateway {
         tokio::time::sleep(POSIX_FLOOR_POLL_MAX).await;
         Ok(())
     }
+}
+
+/// What says which shard something goes to: see
+/// [`InMemoryGateway::write_shard`].
+struct Route {
+    tenant: kiseki_common::ids::OrgId,
+    namespace: NamespaceId,
+    home: kiseki_common::ids::ShardId,
+    key: [u8; 32],
 }
 
 fn outcome_unknown() -> GatewayError {
@@ -4227,24 +4317,25 @@ impl GatewayOps for InMemoryGateway {
                 .map_err(|e| name_error(&e))?;
             return Ok(id);
         };
-        let hashed_key = key.token(namespace_id, name).0;
-        let shard = self.write_shard(tenant_id, namespace_id, ns.shard_id, &hashed_key)?;
+        let route = Route {
+            tenant: tenant_id,
+            namespace: namespace_id,
+            home: ns.shard_id,
+            key: key.token(namespace_id, name).0,
+        };
         let payload = kiseki_composition::encode_node_create_payload(id, namespace_id, name, &node)
             .map_err(|e| name_error(&e))?;
-        let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
-            log.as_ref(),
-            self.forwarder.as_deref(),
-            shard,
+        let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
+            self.shard_by(&route)?,
             tenant_id,
             kiseki_log::delta::OperationType::Create,
-            hashed_key,
+            route.key,
             Vec::new(),
             payload,
             Vec::new(),
-            Vec::new(),
-        )
-        .await
-        .map_err(|e| append_error("create delta emit", &e))?;
+        );
+        let (shard, logged) = self.append_by_key(&log, append, &route).await;
+        let seq = logged.map_err(|e| append_error("create delta emit", &e))?;
         // The log has it. Whether it got the name is known once this node has
         // applied it: every node decides alike.
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
@@ -5350,8 +5441,13 @@ impl InMemoryGateway {
             let hashed_key = object_key.unwrap_or_else(|| {
                 kiseki_composition::composition_hash_key(emit_params.2, comp_id)
             });
-            let shard_id =
-                self.write_shard(emit_params.1, emit_params.2, emit_params.0, &hashed_key)?;
+            let route = Route {
+                tenant: emit_params.1,
+                namespace: emit_params.2,
+                home: emit_params.0,
+                key: hashed_key,
+            };
+            let mut shard_id = self.shard_by(&route)?;
 
             // Phase 16b D-4: the delta names every chunk it refers to, so
             // that this shard has a `cluster_chunk_state[(tenant, chunk_id)]`
@@ -5453,52 +5549,54 @@ impl InMemoryGateway {
                 // order than their sequences. The log's order decides; until
                 // then a read may wait for the wrong one.
                 log.await_intent_room(shard_id).await;
-                let seq = self.next_perspective_seq();
                 // ADR-047 MF-1: encode the seq INTO the Create payload
                 // so the hydrator's LWW guard sees it.
                 // ADR-047 hot-path timer (gw.encode_payload) — covers
                 // postcard-encode + name copy for the Create payload.
-                let async_comp_payload = kiseki_tracing::hot_span!("gw.encode_payload", {
-                    kiseki_composition::encode_composition_create_payload(
-                        comp_id,
-                        emit_params.2,
-                        bytes_written,
-                        req.name.as_deref(),
-                        &[],
-                        Some(seq),
-                    )
-                });
-                let async_comp_payload =
-                    describe_object(req.content_type.as_deref(), async_comp_payload)?;
-                // ADR-047 hot-path timer (gw.build_append) — covers
-                // the AppendChunkAndDeltaRequest construction including
-                // the chunk-refs / new-chunks copies it folds in.
-                let append = kiseki_tracing::hot_span!("gw.build_append", {
-                    let mut a = kiseki_composition::log_bridge::build_chunk_and_delta_request(
-                        shard_id,
-                        emit_params.1,
-                        kiseki_log::delta::OperationType::Create,
-                        hashed_key,
-                        emit_params.3.clone(),
-                        async_comp_payload,
-                        new_chunks.clone(),
-                    );
-                    // #129 — attach inline ciphertexts so each replica's
-                    // state-machine apply writes them to its local
-                    // SmallObjectStore (ADR-030 §2 keyed by chunk_id).
-                    a.delta.has_inline_data = !inline_payloads_for_delta.is_empty();
-                    a.inline_payloads.clone_from(&inline_payloads_for_delta);
-                    a
-                });
-                // The request's own key is not the intent's: a store keeps
-                // one intent per key, and a second write under it has an id
-                // of its own that would be acknowledged and never stored.
-                // Until I-NG5 is built, a retry is a write of its own (#338).
-                let intent = kiseki_log::intent::WriteIntent {
-                    perspective_seq: seq,
-                    idempotency_key: None,
-                    append,
+                let intent_for = |shard_id, seq| -> Result<_, GatewayError> {
+                    let async_comp_payload = kiseki_tracing::hot_span!("gw.encode_payload", {
+                        kiseki_composition::encode_composition_create_payload(
+                            comp_id,
+                            emit_params.2,
+                            bytes_written,
+                            req.name.as_deref(),
+                            &[],
+                            Some(seq),
+                        )
+                    });
+                    let async_comp_payload =
+                        describe_object(req.content_type.as_deref(), async_comp_payload)?;
+                    // ADR-047 hot-path timer (gw.build_append) — covers
+                    // the AppendChunkAndDeltaRequest construction including
+                    // the chunk-refs / new-chunks copies it folds in.
+                    let append = kiseki_tracing::hot_span!("gw.build_append", {
+                        let mut a = kiseki_composition::log_bridge::build_chunk_and_delta_request(
+                            shard_id,
+                            emit_params.1,
+                            kiseki_log::delta::OperationType::Create,
+                            hashed_key,
+                            emit_params.3.clone(),
+                            async_comp_payload,
+                            new_chunks.clone(),
+                        );
+                        // #129 — attach inline ciphertexts so each replica's
+                        // state-machine apply writes them to its local
+                        // SmallObjectStore (ADR-030 §2 keyed by chunk_id).
+                        a.delta.has_inline_data = !inline_payloads_for_delta.is_empty();
+                        a.inline_payloads.clone_from(&inline_payloads_for_delta);
+                        a
+                    });
+                    // The request's own key is not the intent's: a store keeps
+                    // one intent per key, and a second write under it has an id
+                    // of its own that would be acknowledged and never stored.
+                    // Until I-NG5 is built, a retry is a write of its own (#338).
+                    Ok(kiseki_log::intent::WriteIntent {
+                        perspective_seq: seq,
+                        idempotency_key: None,
+                        append,
+                    })
                 };
+                let mut intent = intent_for(shard_id, self.next_perspective_seq())?;
                 // ADR-047 §"Problem" / §11 — EC/Raft parallelization.
                 // Run the chunk-write fan and the intent fan
                 // concurrently. Both reach `min_acks`-durable
@@ -5576,9 +5674,14 @@ impl InMemoryGateway {
 
                 let intent_fan_fut = async {
                     let inner_started = std::time::Instant::now();
-                    log.put_intent_and_fan(shard_id, intent)
-                        .await
-                        .map_err(|e| append_error("intent quorum", &e))?;
+                    let deadline = inner_started + OUTCOME_WAIT;
+                    while let Err(e) = log.put_intent_and_fan(shard_id, intent).await {
+                        let moved = self.moved_to(&e, &route, deadline).await;
+                        shard_id = moved.ok_or_else(|| append_error("intent quorum", &e))?;
+                        // The other shard may have settled the old sequence.
+                        log.await_intent_room(shard_id).await;
+                        intent = intent_for(shard_id, self.next_perspective_seq())?;
+                    }
                     Ok::<std::time::Duration, GatewayError>(inner_started.elapsed())
                 };
 
@@ -5679,9 +5782,7 @@ impl InMemoryGateway {
             // `raft_commit`) without a pprof pass. Observability only — no
             // behaviour change.
             let raft_commit_started = std::time::Instant::now();
-            let emit_result = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
-                log.as_ref(),
-                self.forwarder.as_deref(),
+            let mut append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
                 shard_id,
                 emit_params.1,
                 kiseki_log::delta::OperationType::Create,
@@ -5689,9 +5790,10 @@ impl InMemoryGateway {
                 emit_params.3,
                 comp_payload,
                 new_chunks,
-                std::mem::take(&mut inline_payloads_for_delta),
-            )
-            .await;
+            );
+            append.delta.has_inline_data = !inline_payloads_for_delta.is_empty();
+            append.inline_payloads = std::mem::take(&mut inline_payloads_for_delta);
+            let (shard_id, emit_result) = self.append_by_key(log, append, &route).await;
             self.observe_put_phase("raft_commit", raft_commit_started.elapsed());
             match emit_result {
                 Ok(seq) => {
@@ -5727,14 +5829,6 @@ impl InMemoryGateway {
                     } else {
                         held_row.accept();
                     }
-                }
-                Err(kiseki_log::error::LogError::KeyOutOfRange(sid)) => {
-                    tracing::warn!(
-                        comp_id = %comp_id.0,
-                        shard_id = %sid.0,
-                        "gateway write: KeyOutOfRange — rolling back composition",
-                    );
-                    return Err(GatewayError::KeyOutOfRange { shard_id: sid });
                 }
                 Err(kiseki_log::error::LogError::ForwardToLeader {
                     shard_id: sid,
@@ -5773,8 +5867,7 @@ impl InMemoryGateway {
                     // declarations on this tenant) can react. The emit
                     // is non-blocking — it never delays the data path
                     // (I-WA1, I-WA2). Only retriable errors produce a
-                    // signal; permanent errors (KeyOutOfRange, etc.)
-                    // are surfaced via their own typed paths above.
+                    // signal; permanent errors do not.
                     if append_retriable(&e) {
                         // Use the tenant id as the workload key — production
                         // deployments will swap this for the workflow_ref

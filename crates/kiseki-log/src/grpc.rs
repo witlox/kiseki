@@ -67,7 +67,9 @@ impl LogGrpc {
     }
 }
 
-fn to_status(e: &LogError) -> Status {
+/// How a refusal of the log goes over the wire.
+#[must_use]
+pub fn to_status(e: &LogError) -> Status {
     match e {
         LogError::ShardNotFound(_) => Status::not_found(e.to_string()),
         // DeltaLogPruned (P3a) — full-replay lifecycle op refused on a

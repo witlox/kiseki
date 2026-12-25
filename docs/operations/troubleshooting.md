@@ -297,12 +297,11 @@ done
 
 **Cause**: automatic split (I-L6) is not wired — the planner in
 `kiseki-log/src/auto_split.rs` has no production caller. Shards split
-only on request, and only while they are empty: since 2026-12-24 a shard
-with data is refused with `FAILED_PRECONDITION`, because a split would bring
-overwritten and deleted objects back (issue #223).
+only on request.
 
-**Resolution**: for a shard with data there is none yet. Give a namespace that
-will grow more shards when it is created. For an empty shard:
+**Resolution**: split it, which is possible while clients use it. A namespace
+that will grow is better given more shards when it is created. On a single node
+a shard with data is refused with `FAILED_PRECONDITION` (issue #223).
 
 ```bash
 kiseki-admin shard split <shard-id> [--pivot <64-hex-char key>]
@@ -311,7 +310,9 @@ kiseki-storage --endpoint http://node1:9100 shards split <shard-id>
 ```
 
 If the split RPC fails, check that the shard has a leader
-(`kiseki-admin shards`) — the handler forwards to it.
+(`kiseki-admin shards`) — the handler forwards to it. `ABORTED` says that the
+split was given up, because too few of the shard's voters answered or the new
+shard got no leader; nothing has changed, so try again.
 
 ---
 
