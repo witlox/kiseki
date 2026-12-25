@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -948,7 +948,7 @@
+             record.retention_holds = self.holds_of_away(&chunk_id);
+             if let Some((references, holds)) = known {
+                 record.refcount = references;
+-                record.retention_holds.extend(holds);
++                drop(holds);
+                 one_more(&mut record)?;
+             }
+             self.meta.put_chunk(&record)?;

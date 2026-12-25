@@ -307,6 +307,18 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     Then S3 GET from node-3 returns the same 1MB
     And node-3 has every chunk of the object again within 60 seconds
 
+  # I-L5, clause (D). Five nodes keep three whole copies of a chunk, six keep
+  # EC 4+2. What was stored before must be found where and how it was stored.
+  @integration @multi-node @ec @lemma:I-L5
+  Scenario: A cluster that has grown from 5 to 6 nodes still finds its objects
+    Given a 5-node kiseki cluster that will grow
+    When a client writes 1MB via S3 PUT to node-1
+    And a sixth node is added, and every node is restarted with the longer list
+    Then S3 GET from node-1 returns the same 1MB
+    And S3 GET from node-5 returns the same 1MB
+    When a client writes 1MB via S3 PUT to node-1
+    Then S3 GET from node-5 returns the same 1MB
+
   # Regression witness for the GCP 2026-05-02 perf-cluster failure: a
   # 6-node cluster takes the EC 4+2 code path (defaults_for(>=6)),
   # which 3-node tests don't exercise. The GCP run surfaced ~83%

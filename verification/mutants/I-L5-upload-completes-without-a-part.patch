@@ -1,10 +1,9 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1484,7 +1484,6 @@
-         let relied_since = Stopwatch::start();
-         let parts = self.compositions.multipart_parts(upload_id);
-         let part_chunks: Vec<_> = parts.iter().map(|p| p.chunk_id).collect();
+@@ -1490,7 +1490,6 @@
+             (p.chunk_id, self.placement_of(&p.chunk_id))
+         };
+         let part_chunks: Vec<ChunkAt> = parts.iter().map(placed).collect();
 -        self.parts_still_held(&part_chunks).await?;
  
          // Phase 1: lock store, finalize, gather everything we need

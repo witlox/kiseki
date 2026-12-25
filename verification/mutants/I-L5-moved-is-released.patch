@@ -1,0 +1,19 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -849,6 +849,16 @@
+                 .iter()
+                 .map(|ns| (ns.id, NamespaceMeta::from_namespace(ns)))
+                 .collect();
++        struct Release(Arc<dyn AsyncChunkOps>);
++        impl kiseki_composition::composition::ChunkEvictionSink for Release {
++            fn release_migrated_chunks(&self, ids: &[kiseki_common::ids::ChunkId]) {
++                for id in ids.iter().copied() {
++                    let chunks = Arc::clone(&self.0);
++                    tokio::spawn(async move { chunks.decrement_refcount(&id).await });
++                }
++            }
++        }
++        compositions.set_eviction_sink(Arc::new(Release(Arc::clone(&chunks))));
+         let compositions = Arc::new(compositions);
+         Self {
+             compositions,

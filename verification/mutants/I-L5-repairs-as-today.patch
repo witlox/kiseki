@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
++++ b/crates/kiseki-chunk-cluster/src/scrub_scheduler.rs
+@@ -263,7 +263,7 @@
+         }
+         let mut report = UnderReplicationReport::default();
+         for (slots, chunks) in by_form {
+-            let form = crate::defaults::stored_as(slots, today);
++            let form = if slots == 0 { crate::defaults::stored_as(slots, today) } else { today };
+             let policy = UnderReplicationPolicy {
+                 target_copies: form.copies,
+                 min_acks: form.min_acks,

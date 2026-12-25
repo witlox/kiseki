@@ -63,7 +63,13 @@ struct ChunkLanded {
     /// In the chunk store, so that the shard keeps a row for it. An inline
     /// piece travels in the delta.
     in_chunk_store: bool,
+    /// Where its row will say it is, and so where it is written and looked
+    /// for (I-L5).
+    place: Vec<u64>,
 }
+
+/// A chunk, and where the row of this write will say it is.
+type ChunkAt = (kiseki_common::ids::ChunkId, Vec<u64>);
 
 /// `data` as it is cut into chunks. No data is one empty piece.
 fn pieces_of(data: &[u8]) -> impl Iterator<Item = &[u8]> + Send {
@@ -108,72 +114,6 @@ pub const MAX_PLAINTEXT_PER_CHUNK: usize = 64 * 1024 * 1024;
 /// pool-class names (`fast`/`bulk`/`cold`) plus the literal device
 /// class names (`nvme`/`ssd`/`hdd`). Anything else returns `None` so
 /// the selector falls back to band-driven auto-routing.
-/// ADR-048 §"Hot-tier eviction" — bridges the sync hydrator-commit
-/// thread (which calls `ChunkEvictionSink::release_migrated_chunks`)
-/// to the async chunk store's `decrement_refcount` API.
-///
-/// Implementation: spawn one dedicated tokio task at gateway
-/// construction; the sink trait method does a non-blocking
-/// `try_send` on an `mpsc` channel; the task drains the channel and
-/// awaits `decrement_refcount` on each id. A full channel logs a
-/// warning + drops the eviction (the chunk-GC scrub eventually
-/// reclaims any leaked bytes, so dropping is a soft failure).
-struct ChunkEvictionPump {
-    tx: tokio::sync::mpsc::Sender<kiseki_common::ids::ChunkId>,
-}
-
-impl ChunkEvictionPump {
-    fn spawn(chunks: Arc<dyn AsyncChunkOps>) -> Self {
-        // Bounded so a runaway compactor doesn't unbounded-queue
-        // pending decrements during a chunk-store stall. 16 384
-        // entries × 32 B/id ≈ 512 KiB worst-case memory.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<kiseki_common::ids::ChunkId>(16_384);
-        // The pump task needs a tokio runtime. Tests that build the
-        // gateway outside an async context (sync setup, no current
-        // runtime) skip the spawn — sink calls in that mode just
-        // try_send into the channel, which drains when the pump is
-        // never started; harmless for tests, and a real deployment
-        // always constructs the gateway inside `#[tokio::main]`.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                while let Some(id) = rx.recv().await {
-                    match chunks.decrement_refcount(&id).await {
-                        Ok(_) => {
-                            tracing::debug!(
-                                ?id,
-                                "ADR-048 hot-tier eviction: refcount decremented",
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                ?id,
-                                error = %e,
-                                "ADR-048 hot-tier eviction: decrement_refcount failed",
-                            );
-                        }
-                    }
-                }
-                tracing::debug!("ADR-048 hot-tier eviction pump: channel closed, exiting");
-            });
-        }
-        Self { tx }
-    }
-}
-
-impl kiseki_composition::composition::ChunkEvictionSink for ChunkEvictionPump {
-    fn release_migrated_chunks(&self, chunk_ids: &[kiseki_common::ids::ChunkId]) {
-        for id in chunk_ids {
-            if let Err(e) = self.tx.try_send(*id) {
-                tracing::warn!(
-                    ?id,
-                    error = %e,
-                    "ADR-048 hot-tier eviction: channel full or closed, eviction dropped (scrub will reclaim)",
-                );
-            }
-        }
-    }
-}
-
 fn device_class_from_label(label: &str) -> Option<kiseki_chunk::pool::DeviceClass> {
     use kiseki_chunk::pool::DeviceClass;
     match label.to_ascii_lowercase().as_str() {
@@ -909,15 +849,6 @@ impl InMemoryGateway {
                 .iter()
                 .map(|ns| (ns.id, NamespaceMeta::from_namespace(ns)))
                 .collect();
-        // ADR-048 §"Hot-tier eviction" — register the chunk-eviction
-        // sink so a successful `MigrateChunkLocations` apply triggers
-        // a refcount-decrement on the local chunk store. The sink
-        // bridges the sync hydrator-commit thread to the async chunk
-        // store via the dedicated eviction tokio handle (one bounded
-        // queue per gateway). Unwired stores (test fixtures) leave
-        // the sink absent and the hydrator no-ops.
-        let eviction_sink = Arc::new(ChunkEvictionPump::spawn(Arc::clone(&chunks)));
-        compositions.set_eviction_sink(eviction_sink);
         let compositions = Arc::new(compositions);
         Self {
             compositions,
@@ -1554,7 +1485,11 @@ impl InMemoryGateway {
 
         let relied_since = Stopwatch::start();
         let parts = self.compositions.multipart_parts(upload_id);
-        let part_chunks: Vec<_> = parts.iter().map(|p| p.chunk_id).collect();
+        // Wherever the parts were sent: this is what the row will say.
+        let placed = |p: &kiseki_composition::multipart::MultipartPart| {
+            (p.chunk_id, self.placement_of(&p.chunk_id))
+        };
+        let part_chunks: Vec<ChunkAt> = parts.iter().map(placed).collect();
         self.parts_still_held(&part_chunks).await?;
 
         // Phase 1: lock store, finalize, gather everything we need
@@ -1589,6 +1524,12 @@ impl InMemoryGateway {
                 .into_iter()
                 .map(|p| (p.chunk_id, p.size))
                 .collect();
+            if !(new_chunks_sized.iter().map(|c| c.0)).eq(part_chunks.iter().map(|c| c.0)) {
+                comps.undo_finalize(upload_id, comp_id);
+                return Err(GatewayError::ServiceUnavailable(
+                    "a part was uploaded while the upload was completed".into(),
+                ));
+            }
             let comp = comps.get_written(comp_id).map_err(|e| {
                 tracing::warn!(error = %e, "complete_multipart: get post-finalize failed");
                 GatewayError::Upstream(e.to_string())
@@ -1652,16 +1593,8 @@ impl InMemoryGateway {
             };
             let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = new_chunks_sized
                 .iter()
-                .map(|(chunk_id, original_len)| {
-                    let placement = if self.target_copies > 0 {
-                        kiseki_chunk_cluster::pick_placement(
-                            chunk_id,
-                            &self.cluster_placement,
-                            self.target_copies,
-                        )
-                    } else {
-                        self.cluster_placement.clone()
-                    };
+                .zip(&part_chunks)
+                .map(|((chunk_id, original_len), (_, place))| {
                     // `original_len` is the part's plaintext length (==
                     // ciphertext length; the AEAD tag is stored
                     // separately). Recording it — rather than the old
@@ -1671,7 +1604,7 @@ impl InMemoryGateway {
                     // corruption on both sides.
                     kiseki_log::raft_store::NewChunkMeta {
                         chunk_id: chunk_id.0,
-                        placement,
+                        placement: place.clone(),
                         original_len: *original_len,
                     }
                 })
@@ -1802,7 +1735,9 @@ impl InMemoryGateway {
                     .map_err(|e| GatewayError::ServiceUnavailable(e.to_string()))?;
                 // It may be gone by now: it was completed, and deleted since.
                 if let Some(row) = stored {
-                    let parts: Vec<_> = row.chunks.iter().map(|c| c.chunk_id).collect();
+                    // It has its row: that says where they are.
+                    let at = |c: &kiseki_common::ids::ChunkId| (*c, self.placement_of(c));
+                    let parts: Vec<ChunkAt> = row.chunks.iter().map(|c| at(&c.chunk_id)).collect();
                     self.parts_still_held(&parts).await?;
                 }
                 Ok(Completion::Done(sent.object))
@@ -3065,11 +3000,26 @@ impl InMemoryGateway {
         Ok(comp)
     }
 
+    /// The nodes that a chunk's row names. If the content was stored before
+    /// the cluster grew, it is where it was. Else the computed ones: when
+    /// `target_copies` is set, exactly that many nodes via rendezvous hashing;
+    /// when 0 (the 16b posture) the whole cluster set.
+    fn placement_of(&self, chunk_id: &kiseki_common::ids::ChunkId) -> Vec<u64> {
+        let (nodes, copies) = (&self.cluster_placement, self.target_copies);
+        self.chunks.placed_elsewhere(chunk_id).unwrap_or_else(|| {
+            if copies > 0 {
+                kiseki_chunk_cluster::pick_placement(chunk_id, nodes, copies)
+            } else {
+                nodes.clone()
+            }
+        })
+    }
+
     /// Whether enough nodes hold every one of `chunks`: `No` if one is gone.
-    async fn all_held(&self, chunks: &[kiseki_common::ids::ChunkId]) -> Held {
+    async fn all_held(&self, chunks: &[ChunkAt]) -> Held {
         use futures::StreamExt as _;
         let mut answers = futures::stream::iter(chunks.to_vec())
-            .map(|id| async move { self.chunks.is_held(&id).await })
+            .map(|(id, place)| async move { self.chunks.is_held_at(&id, &place).await })
             .buffer_unordered(16);
         let mut all = Held::Yes;
         while let Some(held) = answers.next().await {
@@ -3085,7 +3035,7 @@ impl InMemoryGateway {
     /// I-C2: a node keeps a chunk it received, or said it has, for a grace
     /// period, and the row of a write keeps it once it is in the log. Whether
     /// that took so long that `chunks` may be gone from too many nodes.
-    async fn may_be_gone(&self, since: Stopwatch, chunks: &[kiseki_common::ids::ChunkId]) -> bool {
+    async fn may_be_gone(&self, since: Stopwatch, chunks: &[ChunkAt]) -> bool {
         since.elapsed() > self.ask_again_after && self.all_held(chunks).await != Held::Yes
     }
 
@@ -3106,7 +3056,7 @@ impl InMemoryGateway {
         pool: &str,
     ) -> Result<(), GatewayError> {
         let stored = landed.iter().filter(|l| l.in_chunk_store);
-        let named: Vec<_> = stored.map(|l| l.id).collect();
+        let named: Vec<ChunkAt> = stored.map(|l| (l.id, l.place.clone())).collect();
         if !self.may_be_gone(since, &named).await {
             return Ok(());
         }
@@ -3114,7 +3064,7 @@ impl InMemoryGateway {
             chunks = named.len(),
             "gateway write: slow; sending its chunks again"
         );
-        for (piece, _) in pieces_of(data)
+        for (piece, landed) in pieces_of(data)
             .zip(landed)
             .filter(|(_, l)| l.in_chunk_store)
         {
@@ -3123,7 +3073,8 @@ impl InMemoryGateway {
                 kiseki_crypto::object_key::seal_object(&self.aead, master_key, &id, &secret, piece)
                     .map_err(|e| GatewayError::Upstream(e.to_string()))?;
             // Whatever the reason, whoever still has the data must keep it.
-            let sent = self.chunks.write_chunk(sealed, pool).await;
+            let sent = self.chunks.write_chunk_at(sealed, pool, &landed.place);
+            let sent = sent.await;
             sent.map_err(|e| GatewayError::ServiceUnavailable(e.to_string()))?;
         }
         // Sending many can take as long again. Who says it has one keeps it.
@@ -3138,10 +3089,7 @@ impl InMemoryGateway {
     /// I-L5, I-C2: a part's chunks have no row until the upload completes. If
     /// other objects with the same content were deleted meanwhile, they may be
     /// gone.
-    async fn parts_still_held(
-        &self,
-        chunks: &[kiseki_common::ids::ChunkId],
-    ) -> Result<(), GatewayError> {
+    async fn parts_still_held(&self, chunks: &[ChunkAt]) -> Result<(), GatewayError> {
         match self.all_held(chunks).await {
             Held::Yes => Ok(()),
             Held::No => Err(GatewayError::InvalidArgument(
@@ -3155,11 +3103,7 @@ impl InMemoryGateway {
 
     /// As [`Self::keep_whole`] for a completion that relies on its parts
     /// `since`. Their bytes are with the client.
-    async fn parts_kept(
-        &self,
-        since: Stopwatch,
-        parts: &[kiseki_common::ids::ChunkId],
-    ) -> Result<(), GatewayError> {
+    async fn parts_kept(&self, since: Stopwatch, parts: &[ChunkAt]) -> Result<(), GatewayError> {
         if self.may_be_gone(since, parts).await {
             return Err(GatewayError::ServiceUnavailable(
                 "the completion took too long and a part may be gone".into(),
@@ -5218,8 +5162,10 @@ impl InMemoryGateway {
             // (returns is_new=false); the gateway's `else` branch
             // would then increment AGAIN. This pre-seal route
             // increments exactly once.
-            if let Ok(Some(_)) = self.chunks.try_increment_if_exists(&chunk_id).await {
+            let place = self.placement_of(&chunk_id);
+            if let Ok(Some(_)) = self.chunks.try_increment_at(&chunk_id, &place).await {
                 landed.push(ChunkLanded {
+                    place,
                     id: chunk_id,
                     // The tag is stored apart: as long as the plaintext.
                     ciphertext_len: piece_len,
@@ -5355,6 +5301,7 @@ impl InMemoryGateway {
                 staged_envelopes.push(Some(env));
             }
             landed.push(ChunkLanded {
+                place,
                 id: chunk_id,
                 ciphertext_len,
                 in_chunk_store,
@@ -5584,24 +5531,10 @@ impl InMemoryGateway {
             let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = landed
                 .iter()
                 .filter(|l| l.in_chunk_store)
-                .map(|l| {
-                    // Phase 16c step 2: when target_copies is set, pick
-                    // exactly that many nodes via rendezvous hashing. When
-                    // 0 (the 16b posture) carry the whole cluster set.
-                    let placement = if self.target_copies > 0 {
-                        kiseki_chunk_cluster::pick_placement(
-                            &l.id,
-                            &self.cluster_placement,
-                            self.target_copies,
-                        )
-                    } else {
-                        self.cluster_placement.clone()
-                    };
-                    kiseki_log::raft_store::NewChunkMeta {
-                        chunk_id: l.id.0,
-                        placement,
-                        original_len: l.ciphertext_len,
-                    }
+                .map(|l| kiseki_log::raft_store::NewChunkMeta {
+                    chunk_id: l.id.0,
+                    placement: l.place.clone(),
+                    original_len: l.ciphertext_len,
                 })
                 .collect();
 
@@ -5657,8 +5590,10 @@ impl InMemoryGateway {
             // have their quorum. A shard's leader puts every intent it finds
             // in the log, also that of a write that was refused.
             let chunk_write_started = std::time::Instant::now();
-            for env in staged_envelopes.drain(..).flatten() {
-                self.chunks.write_chunk(env, &pool).await.map_err(|e| {
+            for (env, l) in staged_envelopes.drain(..).zip(&landed) {
+                let Some(env) = env else { continue };
+                let sent = self.chunks.write_chunk_at(env, &pool, &l.place);
+                sent.await.map_err(|e| {
                     tracing::warn!(error = %e, "gateway write: chunk quorum failed");
                     map_chunk_write_error(&e)
                 })?;

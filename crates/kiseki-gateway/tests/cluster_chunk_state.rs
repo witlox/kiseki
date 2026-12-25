@@ -677,19 +677,56 @@ async fn composition_delete_emits_decrement_for_each_chunk() {
 struct RecordingChunks {
     inner: Arc<dyn AsyncChunkOps>,
     fanout_calls: Mutex<Vec<(ChunkId, OrgId)>>,
+    /// Whether the row of a chunk says another place at every look.
+    rows_change: bool,
+    looks: std::sync::atomic::AtomicU64,
+    /// The places it was told, with what it was asked.
+    told: Mutex<Vec<(&'static str, Vec<u64>)>>,
 }
 
 impl RecordingChunks {
     fn new() -> Arc<Self> {
+        Self::with_rows(false)
+    }
+
+    fn with_rows(rows_change: bool) -> Arc<Self> {
         Arc::new(Self {
             inner: kiseki_chunk::arc_async(ChunkStore::new()),
             fanout_calls: Mutex::new(Vec::new()),
+            rows_change,
+            looks: std::sync::atomic::AtomicU64::new(0),
+            told: Mutex::default(),
         })
     }
 }
 
 #[async_trait::async_trait]
 impl AsyncChunkOps for RecordingChunks {
+    fn placed_elsewhere(&self, _id: &ChunkId) -> Option<Vec<u64>> {
+        let look = 1 + self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.rows_change.then(|| vec![3, 1, 100 + look])
+    }
+    async fn write_chunk_at(
+        &self,
+        env: Envelope,
+        pool: &str,
+        place: &[u64],
+    ) -> Result<bool, ChunkError> {
+        self.told.lock().unwrap().push(("write", place.to_vec()));
+        self.write_chunk(env, pool).await
+    }
+    async fn is_held_at(&self, id: &ChunkId, place: &[u64]) -> kiseki_chunk::Held {
+        self.told.lock().unwrap().push(("held", place.to_vec()));
+        self.is_held(id).await
+    }
+    async fn try_increment_at(
+        &self,
+        id: &ChunkId,
+        place: &[u64],
+    ) -> Result<Option<u64>, ChunkError> {
+        self.told.lock().unwrap().push(("again", place.to_vec()));
+        self.try_increment_if_exists(id).await
+    }
     async fn write_chunk(&self, env: Envelope, pool: &str) -> Result<bool, ChunkError> {
         self.inner.write_chunk(env, pool).await
     }
@@ -757,6 +794,46 @@ fn setup_with_chunks(
     InMemoryGateway::new(compositions, chunks, master_key)
         .with_tenant_keys(hydrate::tenant_keys())
         .with_cluster_placement(placement)
+}
+
+/// I-L5: content that was stored before the cluster grew is where its row says.
+/// The write that names it again, and the completion, look once: they store it,
+/// look whether it is held, and tell the log, all of the same place. The row can
+/// have died by then, and takes the place that they say.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_looks_once_where_a_chunk_belongs() {
+    let log = Arc::new(RecordingLog::default());
+    let chunks = RecordingChunks::with_rows(true);
+    let nodes = (1..=6).collect();
+    // Without a grace period, every write asks whether its chunks are held.
+    let gw = setup_with_chunks(Arc::clone(&log) as _, Arc::clone(&chunks) as _, nodes)
+        .with_target_copies(6)
+        .with_reclaim_grace(std::time::Duration::ZERO);
+    let one_place = |asked: &[&str]| {
+        let calls = std::mem::take(&mut *log.chunk_and_delta_calls.lock().unwrap());
+        let said: Vec<_> = calls.iter().flat_map(|c| &c.new_chunks).collect();
+        assert_eq!(said.len(), 1);
+        let told = std::mem::take(&mut *chunks.told.lock().unwrap());
+        let mut kinds: Vec<_> = told.iter().map(|t| t.0).collect();
+        kinds.dedup();
+        assert_eq!(kinds, asked);
+        assert_eq!(said[0].placement[..2], [3, 1]);
+        let same = told.iter().all(|t| t.1 == said[0].placement);
+        assert!(same, "{told:?}, and the row says {:?}", said[0].placement);
+    };
+    gw.write(put(vec![7; 4096])).await.expect("write");
+    one_place(&["again", "write", "held"]);
+    gw.write(put(vec![7; 4096])).await.expect("write again");
+    one_place(&["again", "held"]);
+
+    let upload = gw.start_multipart_internal(test_namespace()).await;
+    let upload = upload.expect("start");
+    let part = gw.upload_part_internal(&upload, 1, &[8; 4096]).await;
+    part.expect("part");
+    chunks.told.lock().unwrap().clear();
+    let done = gw.complete_multipart_internal(&upload, Some("o")).await;
+    done.expect("complete");
+    one_place(&["held"]);
 }
 
 /// I-C2: that one shard's row lost its last reference says nothing about the

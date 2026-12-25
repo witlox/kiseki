@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3086,7 +3086,7 @@
+@@ -3036,7 +3036,7 @@
      /// period, and the row of a write keeps it once it is in the log. Whether
      /// that took so long that `chunks` may be gone from too many nodes.
-     async fn may_be_gone(&self, since: Stopwatch, chunks: &[kiseki_common::ids::ChunkId]) -> bool {
+     async fn may_be_gone(&self, since: Stopwatch, chunks: &[ChunkAt]) -> bool {
 -        since.elapsed() > self.ask_again_after && self.all_held(chunks).await != Held::Yes
 +        since.elapsed() < std::time::Duration::ZERO && self.all_held(chunks).await != Held::Yes
      }

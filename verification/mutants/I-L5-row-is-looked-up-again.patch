@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5533,7 +5533,7 @@
+                 .filter(|l| l.in_chunk_store)
+                 .map(|l| kiseki_log::raft_store::NewChunkMeta {
+                     chunk_id: l.id.0,
+-                    placement: l.place.clone(),
++                    placement: self.placement_of(&l.id),
+                     original_len: l.ciphertext_len,
+                 })
+                 .collect();

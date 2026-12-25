@@ -47,6 +47,14 @@ struct ChunkEntry {
     extents: Vec<Extent>,
 }
 
+impl ChunkEntry {
+    /// The dedup record of a node that wrote an EC chunk
+    /// (`register_ec_chunk`): the bytes are in fragments, here or elsewhere.
+    fn is_without_bytes(&self) -> bool {
+        self.extents.is_empty() && self.record.data_bytes > 0
+    }
+}
+
 /// In-memory cache row for an EC fragment. Only the resolved
 /// `extent` participates in `read_fragment` / `delete_fragment` —
 /// `FragmentRecord` lives durably in the meta store and is hydrated
@@ -585,6 +593,14 @@ impl PersistentChunkStore {
         self.change_record_held(chunk_id, change)
     }
 
+    /// See [`ChunkEntry::is_without_bytes`].
+    fn is_without_bytes(&self, chunk_id: &ChunkId) -> bool {
+        let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+        chunks
+            .get(chunk_id)
+            .is_some_and(ChunkEntry::is_without_bytes)
+    }
+
     /// [`Self::change_record`] for a caller that has [`Self::one_at_a_time`].
     fn change_record_held(
         &self,
@@ -856,7 +872,7 @@ impl ChunkOps for PersistentChunkStore {
         // "lost-race" branch below); who loses the race frees what it wrote.
         let dedup_started = std::time::Instant::now();
         // Dedup fast path: the chunk is here, so it has one reference more.
-        if self.change_record(&chunk_id, one_more)?.is_some() {
+        if !self.is_without_bytes(&chunk_id) && self.change_record(&chunk_id, one_more)?.is_some() {
             self.observe_write_phase("save_meta", dedup_started.elapsed());
             return Ok(false);
         }
@@ -916,12 +932,25 @@ impl ChunkOps for PersistentChunkStore {
         // Look again: another writer may have stored this chunk during our I/O.
         let changing = self.one_at_a_time(&chunk_id);
         let save_started = std::time::Instant::now();
-        let lost = self.change_record_held(&chunk_id, one_more)?.is_some();
+        // What the writer of an EC chunk has here is a record without the
+        // bytes. This write brings them, and the record goes on with them.
+        let bare = self.is_without_bytes(&chunk_id);
+        let known = {
+            let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+            let known = chunks.get(&chunk_id).filter(|_| bare);
+            known.map(|e| (e.record.refcount, e.record.retention_holds.clone()))
+        };
+        let lost = known.is_none() && self.change_record_held(&chunk_id, one_more)?.is_some();
         if lost {
             // No record ever named what we wrote.
             free_all(&*self.device, &extents);
         } else {
             record.retention_holds = self.holds_of_away(&chunk_id);
+            if let Some((references, holds)) = known {
+                record.refcount = references;
+                record.retention_holds.extend(holds);
+                one_more(&mut record)?;
+            }
             self.meta.put_chunk(&record)?;
             self.replaced_away_chunk(&chunk_id);
             // DashMap shard lock — a writer for pool A doesn't
@@ -962,9 +991,8 @@ impl ChunkOps for PersistentChunkStore {
 
     fn read_chunk(&self, chunk_id: &ChunkId) -> Result<Envelope, ChunkError> {
         let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        let entry = chunks
-            .get(chunk_id)
-            .ok_or(ChunkError::NotFound(*chunk_id))?;
+        let entry = chunks.get(chunk_id).filter(|e| !e.is_without_bytes());
+        let entry = entry.ok_or(ChunkError::NotFound(*chunk_id))?;
         self.reconstruct_envelope(&entry.record, &entry.extents)
     }
 
@@ -1109,7 +1137,7 @@ impl ChunkOps for PersistentChunkStore {
             e.into_inner()
         });
 
-        let to_remove: Vec<(ChunkId, Vec<Extent>, String, u64)> = chunks
+        let to_remove: Vec<(ChunkId, Vec<Extent>, String, Option<u64>)> = chunks
             .iter()
             .filter(|(_, e)| e.record.refcount == 0 && e.record.retention_holds.is_empty())
             .map(|(id, e)| {
@@ -1117,7 +1145,8 @@ impl ChunkOps for PersistentChunkStore {
                     *id,
                     e.extents.clone(),
                     e.record.pool_name.clone(),
-                    e.record.data_bytes,
+                    // Nothing was added for a record without bytes.
+                    (!e.is_without_bytes()).then_some(e.record.data_bytes),
                 )
             })
             .collect();
@@ -1138,7 +1167,7 @@ impl ChunkOps for PersistentChunkStore {
                 self.release(extents);
                 freed_count += 1;
                 if let Some(mut p) = self.pools.get_mut(pool_name.as_str()) {
-                    p.used_bytes = p.used_bytes.saturating_sub(*data_bytes);
+                    p.used_bytes = p.used_bytes.saturating_sub(data_bytes.unwrap_or(0));
                 }
             });
             if !ran {
@@ -1281,7 +1310,9 @@ impl ChunkOps for PersistentChunkStore {
         };
         if let Some(entry) = chunk {
             self.release(&entry.extents);
-            if let Some(mut p) = self.pools.get_mut(entry.record.pool_name.as_str()) {
+            // Nothing was added for a record without bytes.
+            let pool = self.pools.get_mut(entry.record.pool_name.as_str());
+            if let Some(mut p) = pool.filter(|_| !entry.is_without_bytes()) {
                 p.used_bytes = p.used_bytes.saturating_sub(entry.record.data_bytes);
             }
         }
@@ -1315,9 +1346,9 @@ impl ChunkOps for PersistentChunkStore {
     /// `data_bytes > 0` and no extents: it holds no bytes.
     fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
         let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
-        chunks.get(chunk_id).is_some_and(|e| {
-            e.record.refcount > 0 && (!e.extents.is_empty() || e.record.data_bytes == 0)
-        })
+        chunks
+            .get(chunk_id)
+            .is_some_and(|e| e.record.refcount > 0 && !e.is_without_bytes())
     }
 
     fn list_fragments(&self, chunk_id: &ChunkId) -> Vec<u32> {
@@ -1948,6 +1979,45 @@ mod tests {
         let store = open_devices(dir.path(), &["a", "b"]);
         assert_eq!(there(&store, &chunks), [] as [u8; 0]);
         assert_eq!(store.device.capacity().0, 0);
+    }
+
+    /// The writer of an EC chunk has a record without bytes. A whole copy that
+    /// comes later leaves its references and holds as they are.
+    #[test]
+    fn a_record_keeps_its_holds_when_the_bytes_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = as_the_server_runs_it(dir.path());
+        let env = test_envelope(0x62);
+        let (id, len) = (env.chunk_id, env.ciphertext.len() as u64);
+        store.add_pool(AffinityPool {
+            name: "p".into(),
+            capacity_bytes: 1 << 30,
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            store.register_ec_chunk(&env, "p").unwrap();
+        }
+        store.set_retention_hold(&id, "case").unwrap();
+        let used = |store: &PersistentChunkStore| store.pools.get("p").unwrap().used_bytes;
+        assert_eq!(used(&store), 0);
+        assert!(store.write_chunk(env.clone(), "p").unwrap());
+        assert_eq!((store.refcount(&id).unwrap(), used(&store)), (3, len));
+        store.write_chunk(test_envelope(0x63), "p").unwrap();
+        for _ in 0..3 {
+            store.decrement_refcount(&id).unwrap();
+        }
+        assert_eq!(store.gc(), 0, "it is held");
+        store.release_retention_hold(&id, "case").unwrap();
+        assert_eq!((store.gc(), used(&store)), (1, len));
+
+        // A record that never had bytes takes none away.
+        let bare = test_envelope(0x64);
+        store.register_ec_chunk(&bare, "p").unwrap();
+        assert!(store.delete_chunk_force(&bare.chunk_id).unwrap());
+        assert_eq!(used(&store), len);
+        store.register_ec_chunk(&bare, "p").unwrap();
+        store.decrement_refcount(&bare.chunk_id).unwrap();
+        assert_eq!((store.gc(), used(&store)), (1, len));
     }
 
     /// Space that nothing names is free after the next start.

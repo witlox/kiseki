@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy};
 use kiseki_chunk::store::ChunkStore;
+use kiseki_chunk::WHOLE_COPY;
 use kiseki_chunk::{AsyncChunkOps, SyncBridge};
 use kiseki_chunk_cluster::peer::{FabricPeer, FabricPeerError};
 use kiseki_chunk_cluster::{ClusterCfg, ClusterChunkServer, ClusteredChunkStore, GrpcFabricPeer};
@@ -220,7 +221,7 @@ async fn clustered_read_chunk_concurrent_fanout_completes_within_deadline() {
         for frag_idx in 0..FRAGS_PER_PEER {
             let frag_idx_u8 = u8::try_from(frag_idx).expect("FRAGS_PER_PEER < 256");
             let env = make_envelope(peer_idx, frag_idx_u8);
-            peer.put_fragment(env.chunk_id, 0, tenant, "p".into(), env)
+            peer.put_fragment(env.chunk_id, WHOLE_COPY, tenant, "p".into(), env)
                 .await
                 .expect("seed put");
         }
@@ -241,9 +242,12 @@ async fn clustered_read_chunk_concurrent_fanout_completes_within_deadline() {
             let mut id = [0u8; 32];
             id[0] = peer_idx_u8;
             id[1] = frag_idx_u8;
-            let env = peer.get_fragment(ChunkId(id), 0).await.unwrap_or_else(|e| {
-                panic!("sanity get_fragment peer={peer_idx} frag={frag_idx}: {e}")
-            });
+            let env = peer
+                .get_fragment(ChunkId(id), WHOLE_COPY)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("sanity get_fragment peer={peer_idx} frag={frag_idx}: {e}")
+                });
             let want = peer_idx_u8 ^ frag_idx_u8;
             assert_eq!(
                 env.ciphertext.first().copied(),

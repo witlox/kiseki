@@ -13,6 +13,7 @@
 //! healed cluster.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -659,6 +660,47 @@ impl ClusterHarness {
         self.restart_node(id).await
     }
 
+    /// Add a node as the administrator's manual says ("Adding a node"): start it
+    /// with a list that names it, and restart the others with the same list.
+    pub async fn grow(&mut self) -> Result<u64, String> {
+        assert!(
+            self.wire_tap.is_none() && self.mtls_certs.is_none(),
+            "only a plain cluster grows here"
+        );
+        let new = self.nodes.keys().max().copied().unwrap_or(0) + 1;
+        let reserved = PortReservation::allocate();
+        let ports = reserved.ports().clone();
+        for (list, port) in [
+            (&mut self.raft_peers_env, ports.raft),
+            (&mut self.fabric_peers_env, ports.grpc_data),
+            (&mut self.ds_peers_env, ports.ds_tcp),
+        ] {
+            write!(list, ",{new}=127.0.0.1:{port}").map_err(|e| e.to_string())?;
+        }
+        let old: Vec<u64> = self.nodes.keys().copied().collect();
+        for id in old {
+            self.restart_node_inner(id).await?;
+        }
+        let mut node = spawn_node(
+            &self.binary,
+            new,
+            &reserved.release(),
+            &self.raft_peers_env,
+            &self.fabric_peers_env,
+            &self.ds_peers_env,
+            false,
+            None,
+            self.chunk_device_bytes,
+            &self.extra_env,
+            &self.keyserver,
+        )?;
+        wait_for_admin(&mut node, admin_ready_timeout()).await?;
+        self.nodes.insert(new, node);
+        self.wait_for_quorum(Duration::from_secs(30)).await?;
+        self.wait_for_data_path(Duration::from_secs(30)).await?;
+        Ok(new)
+    }
+
     /// Restart a batch of previously-killed nodes. Spawns each child
     /// sequentially, waits for admin readiness on each, then performs
     /// a single `wait_for_quorum`. Calling `restart_node` per id would
@@ -1116,6 +1158,17 @@ static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 pub async fn acquire_cluster_1_mtls() -> Result<Arc<Mutex<ClusterHarness>>, String> {
     acquire_cached(&CLUSTER_1_MTLS, "1-node mTLS", || {
         ClusterHarness::start_mtls(1)
+    })
+    .await
+}
+
+static CLUSTER_5_GROWS: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 5-node cluster of its own (three whole copies per chunk) for the
+/// scenario that adds a sixth node, from which on chunks are EC 4+2.
+pub async fn acquire_cluster_5_grows() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_5_GROWS, "5-node that grows", || {
+        ClusterHarness::start(5)
     })
     .await
 }

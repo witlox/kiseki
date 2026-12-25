@@ -51,7 +51,8 @@ pub trait FabricPeer: Send + Sync {
     /// the peer's node id.
     fn name(&self) -> &str;
 
-    /// Place a fragment on the peer's local chunk store.
+    /// Place a fragment on the peer's local chunk store, or, here and below,
+    /// a whole copy ([`kiseki_chunk::WHOLE_COPY`]).
     async fn put_fragment(
         &self,
         chunk_id: ChunkId,

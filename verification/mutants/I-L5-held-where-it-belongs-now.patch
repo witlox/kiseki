@@ -1,0 +1,12 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1220,7 +1220,8 @@
+     }
+ 
+     async fn is_held_at(&self, chunk_id: &ChunkId, place: &[u64]) -> Held {
+-        let stored = self.stored_at(chunk_id, place);
++        let _ = place;
++        let stored = self.stored(chunk_id);
+         self.held_durably(*chunk_id, stored).await
+     }
+ 

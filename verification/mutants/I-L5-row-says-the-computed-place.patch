@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3006,7 +3006,7 @@
+     /// when 0 (the 16b posture) the whole cluster set.
+     fn placement_of(&self, chunk_id: &kiseki_common::ids::ChunkId) -> Vec<u64> {
+         let (nodes, copies) = (&self.cluster_placement, self.target_copies);
+-        self.chunks.placed_elsewhere(chunk_id).unwrap_or_else(|| {
++        None.unwrap_or_else(|| {
+             if copies > 0 {
+                 kiseki_chunk_cluster::pick_placement(chunk_id, nodes, copies)
+             } else {

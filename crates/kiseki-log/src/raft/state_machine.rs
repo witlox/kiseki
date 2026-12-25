@@ -804,23 +804,32 @@ impl ShardSmInner {
         }
         entry.placement[i] = to;
         entry.relocated = true;
-        if let Some(o) = &self.placement_overrides {
-            o.set(key.1, entry.placement.clone());
-        }
+        self.show_place(key);
         true
     }
 
-    /// D28k: attach the node's relocated-placement index and backfill it
-    /// from rows relocated before it was attached (log replay at boot).
+    /// Bring the node's index of places up to date with one row, after a
+    /// change of its place or of whether it lives (I-L5).
+    fn show_place(&self, key: (OrgId, ChunkId)) {
+        if let Some(o) = &self.placement_overrides {
+            let row = self.cluster_chunk_state.get(&key);
+            let place = row.filter(|e| !e.tombstoned).map(|e| &e.placement[..]);
+            o.row((self.shard_id, key.0), key.1, place);
+        }
+    }
+
+    /// D28k: attach the node's index of places and fill it from the rows
+    /// applied before it was attached (log replay at boot).
     pub(crate) fn attach_placement_overrides(
         &mut self,
         overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
     ) {
-        for ((_, chunk), e) in &self.cluster_chunk_state {
-            if e.relocated {
-                overrides.set(*chunk, e.placement.clone());
-            }
-        }
+        let rows = self.cluster_chunk_state.iter();
+        let living = rows.filter(|(_, e)| !e.tombstoned);
+        overrides.shard(
+            self.shard_id,
+            living.map(|((tenant, chunk), e)| (*tenant, *chunk, &e.placement[..])),
+        );
         self.placement_overrides = Some(overrides);
     }
 
@@ -944,9 +953,13 @@ impl ShardSmInner {
         }
         for nc in new_chunks {
             let key = (tenant, ChunkId(nc.chunk_id));
-            if self.cluster_chunk_state.contains_key(&key) {
+            if let Some(row) = self.cluster_chunk_state.get_mut(&key) {
                 // Existing row: keep its placement; its references are
-                // added below.
+                // added below. A dead one keeps nothing: this write sent the
+                // bytes, or found them, where it says.
+                if row.tombstoned && !nc.placement.is_empty() {
+                    row.placement.clone_from(&nc.placement);
+                }
                 continue;
             }
             let refcount = references.remove(&nc.chunk_id).unwrap_or(1).max(1);
@@ -961,6 +974,7 @@ impl ShardSmInner {
                     relocated: false,
                 },
             );
+            self.show_place(key);
         }
         for (chunk_id, n) in references {
             let key = (tenant, ChunkId(chunk_id));
@@ -978,6 +992,7 @@ impl ShardSmInner {
                         "Create references a tombstoned chunk — row revived",
                     );
                     entry.tombstoned = false;
+                    self.show_place(key);
                 }
             }
         }
@@ -1338,7 +1353,9 @@ impl ShardSmInner {
                     // A new reference revives a tombstoned entry —
                     // unusual (would mean concurrent decrement +
                     // re-create) but defensible.
-                    entry.tombstoned = false;
+                    if std::mem::take(&mut entry.tombstoned) {
+                        self.show_place(key);
+                    }
                 }
                 LogResponse::Ok
             }
@@ -1395,6 +1412,7 @@ impl ShardSmInner {
                         entry.tombstoned = true;
                         tombstoned_now = true;
                         self.newly_tombstoned.push(key);
+                        self.show_place(key);
                     }
                 } else {
                     // Every write acknowledged before a delete is in the log
@@ -2115,7 +2133,7 @@ mod tests {
     async fn relocation_moves_one_slot_and_feeds_the_placement_index() {
         use kiseki_common::placement_overrides::PlacementOverrides;
         let mut inner = fresh_inner();
-        let overrides = Arc::new(PlacementOverrides::new());
+        let overrides = Arc::new(PlacementOverrides::beside(|_| vec![1, 2, 3]));
         inner.attach_placement_overrides(Arc::clone(&overrides));
         let c = chunk(9);
         let t = org(1);
@@ -2162,7 +2180,7 @@ mod tests {
         let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner)));
         let snap = sm_a.build_snapshot().await.expect("build_snapshot");
         let mut b = fresh_inner();
-        let b_index = Arc::new(PlacementOverrides::new());
+        let b_index = Arc::new(PlacementOverrides::beside(|_| vec![1, 2, 3]));
         b.attach_placement_overrides(Arc::clone(&b_index));
         let b = Arc::new(tokio::sync::Mutex::new(b));
         let mut sm_b = ShardStateMachine::new(Arc::clone(&b));
@@ -2181,6 +2199,77 @@ mod tests {
             9,
         );
         assert!(!moved(b.apply_command(&relocate(0, 1, 5), 10)));
+    }
+
+    /// I-L5: a row that names other nodes than this node computes is in its
+    /// placement index: on apply, when the index is attached after the log
+    /// was read, and after a snapshot. A dead row is not, and takes the place
+    /// where its content is written anew; a live one keeps its own.
+    #[tokio::test]
+    async fn a_row_from_before_the_cluster_grew_feeds_the_placement_index() {
+        use kiseki_common::placement_overrides::PlacementOverrides;
+        let index = || Arc::new(PlacementOverrides::beside(|_| vec![1, 2, 3, 4, 5, 6]));
+        let (t, c) = (org(1), chunk(9));
+        let write = |placement: Vec<u64>| LogCommand::ChunkAndDelta {
+            tenant_id_bytes: t,
+            operation: 0,
+            hashed_key: [0x44; 32],
+            chunk_refs: vec![cref(c)],
+            payload: vec![],
+            has_inline_data: false,
+            new_chunks: vec![NewChunkMeta {
+                chunk_id: c,
+                placement,
+                original_len: 8,
+            }],
+            inline_payloads: vec![],
+        };
+        let (mut a, on_apply) = (fresh_inner(), index());
+        a.attach_placement_overrides(Arc::clone(&on_apply));
+        a.apply_command(&write(vec![1, 2, 3]), 1);
+        assert_eq!(on_apply.get(&ChunkId(c)), Some(vec![1, 2, 3]));
+
+        let attached = index();
+        a.attach_placement_overrides(Arc::clone(&attached));
+        assert_eq!(attached.get(&ChunkId(c)), Some(vec![1, 2, 3]));
+
+        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let snap = sm_a.build_snapshot().await.expect("build_snapshot");
+        let (mut b, installed) = (fresh_inner(), index());
+        b.attach_placement_overrides(Arc::clone(&installed));
+        // It has a row that the snapshot does not have: that one is dead.
+        let gone = ChunkId(chunk(8));
+        installed.row(
+            (b.shard_id, OrgId(uuid::Uuid::from_bytes(t))),
+            gone,
+            Some(&[7, 8, 9]),
+        );
+        let b = Arc::new(tokio::sync::Mutex::new(b));
+        let mut sm_b = ShardStateMachine::new(Arc::clone(&b));
+        sm_b.install_snapshot(&snap.meta, snap.snapshot)
+            .await
+            .expect("install_snapshot");
+        assert_eq!(installed.get(&ChunkId(c)), Some(vec![1, 2, 3]));
+        assert_eq!(installed.get(&gone), None);
+
+        let mut b = b.lock().await;
+        let key = (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
+        b.apply_command(&write(vec![1, 2, 3, 4, 5, 6]), 2);
+        assert_eq!(b.cluster_chunk_state[&key].placement, [1, 2, 3], "it lives");
+        let release = LogCommand::DecrementChunkRefcount {
+            tenant_id_bytes: t,
+            chunk_id: c,
+        };
+        b.apply_command(&release, 3);
+        b.apply_command(&release, 4);
+        assert!(b.cluster_chunk_state[&key].tombstoned);
+        assert_eq!(installed.get(&ChunkId(c)), None, "it is dead");
+        let attached = index();
+        b.attach_placement_overrides(Arc::clone(&attached));
+        assert!(attached.is_empty(), "dead rows are not in it");
+        b.apply_command(&write(vec![1, 2, 7]), 5);
+        assert_eq!(b.cluster_chunk_state[&key].placement, [1, 2, 7]);
+        assert_eq!(attached.get(&ChunkId(c)), Some(vec![1, 2, 7]));
     }
 
     /// Separate tenants writing the same `chunk_id` end up with

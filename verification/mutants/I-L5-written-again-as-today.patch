@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -896,7 +896,7 @@
+             strategy,
+             min_acks,
+             placement,
+-        } = self.stored_at(&envelope.chunk_id, place);
++        } = self.stored_at(&envelope.chunk_id, &place[..0]);
+         if let crate::ec::EcStrategy::Ec { .. } = strategy {
+             // Pre-Phase-16e: leader stored the *whole* envelope here
+             // for local read short-circuiting. That's wrong under EC

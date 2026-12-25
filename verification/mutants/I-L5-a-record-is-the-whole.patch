@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -872,7 +872,7 @@
+         // "lost-race" branch below); who loses the race frees what it wrote.
+         let dedup_started = std::time::Instant::now();
+         // Dedup fast path: the chunk is here, so it has one reference more.
+-        if !self.is_without_bytes(&chunk_id) && self.change_record(&chunk_id, one_more)?.is_some() {
++        if self.change_record(&chunk_id, one_more)?.is_some() {
+             self.observe_write_phase("save_meta", dedup_started.elapsed());
+             return Ok(false);
+         }

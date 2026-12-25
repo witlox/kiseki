@@ -99,6 +99,11 @@ pub fn tier_for_pool(pool: &str) -> Option<kiseki_block::StorageTier> {
     }
 }
 
+/// The index under which nodes ask each other for a whole copy of a chunk. A
+/// node can have both that and fragment 0 of the same chunk, if the cluster
+/// got more nodes between two writes (I-L5): one is not the other.
+pub const WHOLE_COPY: u32 = u32::MAX;
+
 /// Chunk storage operations trait.
 pub trait ChunkOps {
     /// Write a chunk. If the chunk ID already exists (dedup hit),
@@ -284,7 +289,7 @@ pub trait ChunkOps {
         self.list_fragments(chunk_id).contains(&fragment_index)
     }
 
-    /// Whether this node holds the chunk's whole envelope as data: a live
+    /// Whether this node holds a whole copy ([`WHOLE_COPY`]) as data: a live
     /// record that is not the dataless dedup record the EC write path
     /// registers on the writing node (`register_ec_chunk`). The default
     /// cannot tell the two apart and answers "a live record exists"; the

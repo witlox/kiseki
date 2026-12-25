@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -1146,7 +1146,7 @@
+                     e.extents.clone(),
+                     e.record.pool_name.clone(),
+                     // Nothing was added for a record without bytes.
+-                    (!e.is_without_bytes()).then_some(e.record.data_bytes),
++                    Some(e.record.data_bytes),
+                 )
+             })
+             .collect();

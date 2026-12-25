@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/placement_overrides.rs
++++ b/crates/kiseki-common/src/placement_overrides.rs
+@@ -158,7 +158,7 @@
+             let rows = chunks.get(chunk);
+             rows.is_some_and(|rows| rows.iter().any(|(_, p)| p == place))
+         };
+-        old.retain(|row| !lives(row));
++        old.retain(|row| lives(row) && !lives(row));
+         let mut dead = self.dead.write().lock_or_die("placement_overrides.shard");
+         for (chunk, place) in old {
+             dead.add(chunk, place, Instant::now());

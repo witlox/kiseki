@@ -161,6 +161,16 @@ nodes with the same list. There is no `node add` command (the
 `kiseki-server node add` form shown in earlier versions of this page
 does not exist).
 
+What was stored before stays where it is, in the form it has: from the
+sixth node on, new chunks are stored as EC 4+2, older ones keep their three
+whole copies. Nothing is moved to the new node. Restart the nodes one after
+the other, and finish the round: a node that still has the shorter list
+cannot reach the new one, and so finds one piece less of some chunks.
+
+The new node keeps chunk data for the others from then on. It does not join
+the existing shards, so it answers S3 and NFS requests with 503. Send clients
+to the nodes that were there before.
+
 **Specified, not enforced — learner catch-up (I-SF3):** a new member
 must catch up to the leader's committed index as a learner before
 being promoted to voter, and the old voter stays in membership until

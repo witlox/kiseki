@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -825,7 +825,7 @@
+         overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
+     ) {
+         let rows = self.cluster_chunk_state.iter();
+-        let living = rows.filter(|(_, e)| !e.tombstoned);
++        let living = rows;
+         overrides.shard(
+             self.shard_id,
+             living.map(|((tenant, chunk), e)| (*tenant, *chunk, &e.placement[..])),

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy};
 use kiseki_chunk::store::ChunkStore;
+use kiseki_chunk::WHOLE_COPY;
 use kiseki_chunk::{AsyncChunkOps, SyncBridge};
 use kiseki_chunk_cluster::metrics::{op as op_label, outcome};
 use kiseki_chunk_cluster::peer::FabricPeerError;
@@ -90,17 +91,17 @@ async fn round_trip_put_get_has_delete() {
 
     // Put.
     let stored = peer
-        .put_fragment(chunk_id, 0, tenant, "p".into(), env.clone())
+        .put_fragment(chunk_id, WHOLE_COPY, tenant, "p".into(), env.clone())
         .await
         .expect("put");
     assert!(stored, "first put returns stored=true");
 
     // Has.
-    let present = peer.has_fragment(chunk_id, 0).await.expect("has");
+    let present = peer.has_fragment(chunk_id, WHOLE_COPY).await.expect("has");
     assert!(present, "fragment is present after put");
 
     // Get returns the same envelope bytes.
-    let got = peer.get_fragment(chunk_id, 0).await.expect("get");
+    let got = peer.get_fragment(chunk_id, WHOLE_COPY).await.expect("get");
     assert_eq!(got.chunk_id, chunk_id);
     assert_eq!(got.ciphertext, env.ciphertext);
     assert_eq!(got.system_epoch, env.system_epoch);
@@ -108,7 +109,7 @@ async fn round_trip_put_get_has_delete() {
     // Delete: refcount is 1 → first delete drives refcount=0,
     // server reports deleted=true.
     let deleted = peer
-        .delete_fragment(chunk_id, 0, tenant)
+        .delete_fragment(chunk_id, WHOLE_COPY, tenant)
         .await
         .expect("delete");
     assert!(deleted, "first delete reports deleted=true");
@@ -154,10 +155,10 @@ async fn fabric_metrics_record_per_op_outcomes() {
     let env = make_envelope(0x99);
     let chunk_id = env.chunk_id;
     let tenant = OrgId(uuid::Uuid::nil());
-    peer.put_fragment(chunk_id, 0, tenant, "p".into(), env)
+    peer.put_fragment(chunk_id, WHOLE_COPY, tenant, "p".into(), env)
         .await
         .expect("put");
-    peer.get_fragment(chunk_id, 0).await.expect("get");
+    peer.get_fragment(chunk_id, WHOLE_COPY).await.expect("get");
 
     let put_ok = metrics
         .ops_total
@@ -209,7 +210,7 @@ async fn put_phase_histograms_observe_on_real_round_trip() {
     let env = make_envelope(0x77);
     let chunk_id = env.chunk_id;
     let tenant = OrgId(uuid::Uuid::nil());
-    peer.put_fragment(chunk_id, 0, tenant, "p".into(), env)
+    peer.put_fragment(chunk_id, WHOLE_COPY, tenant, "p".into(), env)
         .await
         .expect("put");
 

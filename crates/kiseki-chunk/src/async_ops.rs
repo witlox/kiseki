@@ -60,6 +60,18 @@ pub trait AsyncChunkOps: Send + Sync {
     /// dedup hit (refcount bumped).
     async fn write_chunk(&self, envelope: Envelope, pool: &str) -> Result<bool, ChunkError>;
 
+    /// As [`Self::write_chunk`], for a write whose row will say that the chunk
+    /// is at `place` (I-L5). Where a chunk belongs can change between two
+    /// looks, so the writer looks once.
+    async fn write_chunk_at(
+        &self,
+        envelope: Envelope,
+        pool: &str,
+        _place: &[u64],
+    ) -> Result<bool, ChunkError> {
+        self.write_chunk(envelope, pool).await
+    }
+
     /// Read a chunk by ID.
     ///
     /// `original_len` is the chunk's exact ciphertext length (== plaintext
@@ -244,10 +256,31 @@ pub trait AsyncChunkOps: Send + Sync {
         Ok(false)
     }
 
+    /// The nodes that hold the chunk's slots, if they are not the ones that a
+    /// write of today computes: the row of a write that names it says these.
+    fn placed_elsewhere(&self, _chunk_id: &ChunkId) -> Option<Vec<u64>> {
+        None
+    }
+
     /// Whether enough nodes hold the chunk for a write to name it without
     /// sending it. A store without peers is enough by itself.
     async fn is_held(&self, chunk_id: &ChunkId) -> Held {
         Held::of(self.refcount(chunk_id).await.is_ok())
+    }
+
+    /// As [`Self::is_held`], for a write whose row will say `place`.
+    async fn is_held_at(&self, chunk_id: &ChunkId, _place: &[u64]) -> Held {
+        self.is_held(chunk_id).await
+    }
+
+    /// As [`Self::try_increment_if_exists`], for a write whose row will say
+    /// `place`.
+    async fn try_increment_at(
+        &self,
+        chunk_id: &ChunkId,
+        _place: &[u64],
+    ) -> Result<Option<u64>, ChunkError> {
+        self.try_increment_if_exists(chunk_id).await
     }
 
     /// Snapshot every affinity pool with its current device list.

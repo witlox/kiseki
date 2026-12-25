@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::persistent_store::PersistentChunkStore;
-use kiseki_chunk::AsyncChunkOps;
+use kiseki_chunk::{AsyncChunkOps, WHOLE_COPY};
 use kiseki_chunk_cluster::ec::EcStrategy;
 use kiseki_chunk_cluster::peer::{FabricPeer, FabricPeerError};
 use kiseki_chunk_cluster::{ClusterCfg, ClusteredChunkStore};
@@ -45,7 +45,7 @@ impl NodePeer {
     }
 }
 
-/// As `ClusterChunkServer` answers: fragment 0 is an ordinary chunk.
+/// As `ClusterChunkServer` answers.
 #[async_trait::async_trait]
 impl FabricPeer for NodePeer {
     fn name(&self) -> &str {
@@ -61,7 +61,7 @@ impl FabricPeer for NodePeer {
     ) -> Result<bool, FabricPeerError> {
         self.reach()?;
         self.puts.fetch_add(1, SeqCst);
-        if index == 0 {
+        if index == WHOLE_COPY {
             let put = self.local.write_chunk(envelope, &pool).await;
             let left = {
                 let mut left = self.freed_soon.lock().unwrap();
@@ -101,8 +101,10 @@ impl FabricPeer for NodePeer {
 
 impl NodePeer {
     async fn holds(&self, id: &ChunkId, index: u32) -> bool {
-        let fragment = self.local.holds_fragment(id, index).await;
-        fragment || (index == 0 && self.local.holds_chunk_bytes(id).await)
+        if index == WHOLE_COPY {
+            return self.local.holds_chunk_bytes(id).await;
+        }
+        self.local.holds_fragment(id, index).await
     }
 }
 
@@ -186,7 +188,7 @@ impl Nodes {
         let mut n = 0;
         for i in 0..self.locals.len() {
             let peer = self.peer(i);
-            for index in (0..).take(self.locals.len()) {
+            for index in (0..).take(self.locals.len()).chain([WHOLE_COPY]) {
                 if peer.holds(id, index).await {
                     n += 1;
                     break;

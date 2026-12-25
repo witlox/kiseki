@@ -4,10 +4,10 @@
 //! pools for pending `Hot`-tagged chunks, packs them into slabs via
 //! [`SlabBuilder`], encodes via [`encode_slab`], persists through
 //! [`SlabStore`], and emits a `MigrateChunkLocations` Raft delta to
-//! flip the per-chunk `ChunkRefLocation` from Hot to Cold. The
-//! apply-side eviction sink (wired by the gateway in
-//! `ChunkEvictionPump`) then releases the hot-tier refcount on the
-//! migrated chunks.
+//! flip the per-chunk `ChunkRefLocation` from Hot to Cold. The hot copy
+//! stays until the object is deleted, and reads go on using it: the
+//! gateway does not understand what is packed here (ADR-048, "What
+//! ships").
 //!
 //! Backpressure: every flushed slab calls `backlog.drain()`; each
 //! candidate chunk arriving in the migration queue calls

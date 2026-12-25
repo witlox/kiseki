@@ -1,0 +1,11 @@
+--- a/crates/kiseki-chunk/src/persistent_store.rs
++++ b/crates/kiseki-chunk/src/persistent_store.rs
+@@ -947,7 +947,7 @@
+         } else {
+             record.retention_holds = self.holds_of_away(&chunk_id);
+             if let Some((references, holds)) = known {
+-                record.refcount = references;
++                let _ = references;
+                 record.retention_holds.extend(holds);
+                 one_more(&mut record)?;
+             }
