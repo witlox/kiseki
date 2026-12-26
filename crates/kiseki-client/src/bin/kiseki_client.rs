@@ -4,7 +4,6 @@
 //!
 //! Usage:
 //!   kiseki-client mount --endpoint kiseki://<host>:<port> --mountpoint /mnt/kiseki [--cache-mode organic] [--cache-dir /cache]
-//!   kiseki-client mount --endpoint http://<host>:<port> --mountpoint /mnt/kiseki  # S3 fallback
 //!   kiseki-client mount --in-memory --mountpoint /mnt/kiseki [--cache-mode organic]
 //!   kiseki-client stage --dataset /training/imagenet [--timeout 300]
 //!   kiseki-client stage --status
@@ -19,6 +18,11 @@ use std::path::PathBuf;
 
 use kiseki_client::cache::{CacheConfig, CacheManager, CacheMode};
 use kiseki_client::staging::{StagingConfig, StagingManager};
+
+/// I-CC12: nothing that a tenant wrote or read stays in freed memory.
+#[global_allocator]
+static ALLOC: kiseki_client::overwriting_alloc::Overwriting<std::alloc::System> =
+    kiseki_client::overwriting_alloc::Overwriting(std::alloc::System);
 
 /// Evict any stale FUSE mount left over at `mountpoint` from a
 /// prior kiseki-client daemon that died without unmounting.
@@ -415,7 +419,7 @@ fn handle_mount(args: &[String]) {
                     std::process::exit(1);
                 });
                 println!("Connected; attaching FUSE session at {mountpoint}…");
-                let fuse = kiseki_client::fuse_fs::KisekiFuse::new(gw, tenant, namespace);
+                let fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, tenant, namespace);
                 kiseki_client::fuse_daemon::mount(fuse, Path::new(&mountpoint), read_write)
                     .expect("FUSE mount failed");
                 return;

@@ -78,7 +78,7 @@ pub struct KisekiWorld {
     pub kms: world::kms::KmsState,
     /// I-CC12: the scenario's `kiseki-client mount`.
     #[cfg(target_os = "linux")]
-    pub client_mount: Option<steps::client_mount::ClientMount>,
+    pub client_mounts: Vec<steps::client_mount::ClientMount>,
     /// Fabric post-quantum key-exchange state (A-R2, RFC 8446 §4.2.8).
     pub pq_tls: world::pq_tls::PqTlsState,
     /// pNFS Flexible Files state (ADR-038).
@@ -174,7 +174,7 @@ impl KisekiWorld {
             raft: world::raft::RaftState::new(),
             kms: world::kms::KmsState::new(),
             #[cfg(target_os = "linux")]
-            client_mount: None,
+            client_mounts: Vec::new(),
             pq_tls: world::pq_tls::PqTlsState::new(),
             pnfs: world::pnfs::PnfsState::new(),
             backup: world::backup::BackupState::new(),
@@ -812,12 +812,20 @@ fn main() {
         // The world of a failed scenario lives until the scenarios before it
         // are printed, and those may wait for the cluster that it has locked:
         // without this, one failure stops the whole run.
-        .after(|_, _, _, _, world| {
-            if let Some(world) = world {
-                world.cluster.cluster_guard = None;
-                world.native.cluster_guard = None;
-            }
-            Box::pin(async {})
+        // It may also have stopped before the step that lifts what it holds
+        // up, which would fail all that share the cluster.
+        .after(|_, _, _, finished, world| {
+            let failed = !matches!(finished, cucumber::event::ScenarioFinished::StepPassed);
+            Box::pin(async move {
+                let Some(world) = world else { return };
+                let guards = [
+                    world.cluster.cluster_guard.take(),
+                    world.native.cluster_guard.take(),
+                ];
+                for cluster in guards.iter().flatten().filter(|_| failed) {
+                    cluster.lift_holds().await;
+                }
+            })
         })
         .filter_run_and_exit("features/", move |feat, _, sc| {
             if skip_slow && sc.tags.iter().any(|t| t == "slow") {

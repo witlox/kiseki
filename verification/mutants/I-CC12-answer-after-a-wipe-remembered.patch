@@ -1,0 +1,24 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -566,9 +566,7 @@
+     /// Nothing has this name now. The kernel remembers that, too.
+     fn vacant(&self, asked: &AskedFor) {
+         let mut nodes = self.nodes();
+-        if nodes.names.wipes == asked.wipes {
+-            nodes.names.set(asked.at.clone(), None);
+-        }
++        nodes.names.set(asked.at.clone(), None);
+     }
+ 
+     /// What was written and not stored is gone, and every handle open now
+@@ -654,9 +652,7 @@
+         let known = nodes.known.get_mut(&ino).ok_or(libc::EIO)?;
+         known.lookups += 1;
+         let written = Arc::clone(&known.written);
+-        if nodes.names.wipes == asked.wipes {
+-            nodes.named(ino, &asked.at);
+-        }
++        nodes.named(ino, &asked.at);
+         let mode = nodes.modes.get(&node).copied();
+         drop(nodes);
+         // In this order: what is sent is counted before the end goes.

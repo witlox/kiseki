@@ -553,6 +553,12 @@ modelling choice stated here.
   observed, not when.
 - **Plaintext links are out of scope** (G36d). Under `I-PN7`'s two-flag
   plaintext NFS fallback, a deployment is outside the theorem.
+- **What a program was given is out of scope** (D11's client domain). A
+  program that read a file, or has one open, keeps the content and the
+  name it was given, whatever happens to the key. `I-CC12` covers the
+  client's cache: the mount's memory and what the kernel keeps for it. The
+  kernel frees pages and names without overwriting them. The same goes for
+  the client's stack and for copies that a C library makes.
 - **Media remanence and backups are out of scope** (G41a). After a shred,
   (N) covers what live nodes and rejoining nodes hold. Data recovered from
   physical media, or from a backup taken before the shred, is not

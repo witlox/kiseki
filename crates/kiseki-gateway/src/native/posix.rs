@@ -407,7 +407,8 @@ impl ServerImpl {
         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
         let by = self.admit(principal, control, ns, true).await?;
         let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        by.files.unlink(at).await.map_err(refused_name)?;
+        let removed = by.files.remove(at, Some(false), by.request()).await;
+        removed.map_err(refused_name)?;
         self.done(&by);
         Ok(np::UnlinkResponse {})
     }
@@ -421,7 +422,8 @@ impl ServerImpl {
         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
         let by = self.admit(principal, control, ns, true).await?;
         let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        by.files.rmdir(at).await.map_err(refused_name)?;
+        let removed = by.files.remove(at, Some(true), by.request()).await;
+        removed.map_err(refused_name)?;
         self.done(&by);
         Ok(np::RmdirResponse {})
     }
@@ -436,7 +438,7 @@ impl ServerImpl {
         let by = self.admit(principal, control, ns, true).await?;
         let from = place(&by.files, req.src_parent.as_ref(), &req.src_name).await?;
         let to = place(&by.files, req.dst_parent.as_ref(), &req.dst_name).await?;
-        let renamed = by.files.rename_file(from, to).await;
+        let renamed = by.files.rename(from, to, by.request()).await;
         renamed.map_err(refused_name)?;
         self.done(&by);
         Ok(np::RenameResponse {})

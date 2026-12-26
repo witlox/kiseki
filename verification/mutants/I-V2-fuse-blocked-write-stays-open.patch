@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/native/tcp_framed/client.rs
++++ b/crates/kiseki-client/src/native/tcp_framed/client.rs
+@@ -214,7 +214,6 @@
+         self.dead.store(true, Ordering::SeqCst);
+         self.reader_task.abort();
+         self.pending.clear();
+-        self.given_up.notify_waiters();
+         self.close_if_dead();
+     }
+ 

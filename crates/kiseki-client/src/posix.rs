@@ -1,0 +1,227 @@
+//! The POSIX verbs of a server (ADR-042 §1.1), as a mount asks for them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_gateway::error::GatewayError;
+use kiseki_gateway::native::tcp_framed::{dispatch_verb, TcpFramedPrincipal};
+use kiseki_gateway::native::{ServerImpl, SigningKeys};
+use kiseki_gateway::ops::{GatewayOps, TenantKeyState};
+use kiseki_proto::native_contract::posix_errno::PosixErrno;
+use kiseki_proto::native_contract::wire_tcp_framed::WireStatus;
+use kiseki_proto::native_contract::ConnectionId;
+use kiseki_proto::v1::native as np;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+/// Why a verb has no answer to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// The server said so.
+    Refused(PosixErrno),
+    /// There was no answer. Whether the server did it is not known.
+    NoAnswer,
+    /// It did not go out, so the server did not do it.
+    NotSent,
+}
+
+impl CallError {
+    /// What the reason of a refusal says. One that is no errno is `EIO`,
+    /// except that a server which is not ready may be asked again.
+    #[must_use]
+    pub fn refused(status: WireStatus, reason: &str) -> Self {
+        let other = match status {
+            WireStatus::Unavailable => PosixErrno::Again,
+            _ => PosixErrno::Io,
+        };
+        Self::Refused(PosixErrno::from_reason(reason).unwrap_or(other))
+    }
+}
+
+/// Who answers the verbs: a server, or one inside this process.
+#[async_trait::async_trait]
+pub trait PosixServer: Send + Sync + 'static {
+    /// Send a request, encoded as on the wire, and get the answer.
+    async fn call(
+        &self,
+        verb: &'static str,
+        meta: Vec<u8>,
+        bulk: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), CallError>;
+
+    /// See [`GatewayOps::tenant_key_state`].
+    async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError>;
+}
+
+/// The native service over a gateway in this process: the code of a server,
+/// the encoding included, without a connection.
+pub struct Embedded {
+    ops: Arc<dyn GatewayOps>,
+    server: ServerImpl,
+    by: TcpFramedPrincipal,
+}
+
+impl Embedded {
+    /// Every request is the tenant's own.
+    pub fn new(ops: Arc<dyn GatewayOps>, tenant: OrgId) -> Self {
+        // Signs leases, and a mount takes none.
+        let epoch = kiseki_common::tenancy::KeyEpoch(1);
+        let key = kiseki_crypto::keys::SystemMasterKey::new([0; 32], epoch);
+        let keys = Arc::new(SigningKeys::new(&key, 60_000));
+        let san = format!("spiffe://kiseki/tenant/{}", tenant.0);
+        Self {
+            server: ServerImpl::new(Arc::clone(&ops), keys),
+            ops,
+            by: TcpFramedPrincipal::new(san, ConnectionId(0)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PosixServer for Embedded {
+    async fn call(
+        &self,
+        verb: &'static str,
+        meta: Vec<u8>,
+        bulk: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), CallError> {
+        match dispatch_verb(&self.server, &self.by, verb, &meta, &bulk).await {
+            (WireStatus::Ok, meta, bulk) => Ok((meta, bulk)),
+            (status, reason, _) => {
+                let reason = String::from_utf8_lossy(&reason);
+                Err(CallError::refused(status, &reason))
+            }
+        }
+    }
+
+    async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError> {
+        self.ops.tenant_key_state(tenant).await
+    }
+}
+
+/// For how long a request is sent again that had no answer, or "not now".
+const ASK_AGAIN_FOR: Duration = Duration::from_secs(30);
+
+/// How long one answer may take. A server waits up to 10 s for some.
+const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+/// One namespace on a server.
+#[derive(Clone)]
+pub(crate) struct Remote {
+    pub(crate) server: Arc<dyn PosixServer>,
+    pub(crate) tenant: OrgId,
+    pub(crate) namespace: NamespaceId,
+}
+
+impl Remote {
+    /// The control fields and the namespace of a new request.
+    pub(crate) fn header(&self) -> (Option<np::ControlFields>, Option<ProtoNamespace>) {
+        let control = np::ControlFields {
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: self.tenant.0.to_string(),
+            }),
+            idempotency_key: uuid::Uuid::new_v4().as_bytes().to_vec(),
+            ..Default::default()
+        };
+        let value = self.namespace.0.to_string();
+        (Some(control), Some(ProtoNamespace { value }))
+    }
+
+    /// Ask, for a bounded time also again, as an NFS client does. Only what
+    /// can be done twice: a write puts the same bytes, a `mkdir`, a `symlink`
+    /// and an exclusive `create` say which one they are.
+    ///
+    /// # Errors
+    /// An errno.
+    pub(crate) async fn ask<A: DeserializeOwned>(
+        &self,
+        verb: &'static str,
+        request: &(impl Serialize + Sync),
+        bulk: &[u8],
+    ) -> Result<(A, Vec<u8>), i32> {
+        self.ask_for(verb, request, bulk, true).await.map_err(errno)
+    }
+
+    /// Ask for what must not be done twice: a name to be removed or changed, or
+    /// a file to be cut. The server may have done it although there was no
+    /// answer, and since then somebody may have made a new file of that name, or
+    /// have written to this one. `None` if it is not known.
+    ///
+    /// # Errors
+    /// An errno.
+    pub(crate) async fn ask_once<A: DeserializeOwned>(
+        &self,
+        verb: &'static str,
+        request: &(impl Serialize + Sync),
+    ) -> Result<Option<A>, i32> {
+        match self.ask_for(verb, request, &[], false).await {
+            Ok((answer, _)) => Ok(Some(answer)),
+            Err(CallError::NoAnswer) => Ok(None),
+            Err(e) => Err(errno(e)),
+        }
+    }
+
+    async fn ask_for<A: DeserializeOwned>(
+        &self,
+        verb: &'static str,
+        request: &(impl Serialize + Sync),
+        bulk: &[u8],
+        twice: bool,
+    ) -> Result<(A, Vec<u8>), CallError> {
+        const BROKEN: CallError = CallError::Refused(PosixErrno::Io);
+        let meta = postcard::to_allocvec(request).map_err(|_| BROKEN)?;
+        let began = std::time::Instant::now();
+        let mut pause = Duration::from_millis(50);
+        loop {
+            let call = self.server.call(verb, meta.clone(), bulk.to_vec());
+            let answer = tokio::time::timeout(ANSWER_WITHIN, call).await;
+            let e = match answer.unwrap_or(Err(CallError::NoAnswer)) {
+                Ok((meta, bulk)) => {
+                    let answer = postcard::from_bytes(&meta).map_err(|_| BROKEN)?;
+                    return Ok((answer, bulk));
+                }
+                Err(e) => e,
+            };
+            // "Not now" to a change that the server had begun: it knows it by
+            // its key or by its name, and answers what became of it.
+            let again = match e {
+                CallError::NoAnswer => twice,
+                CallError::NotSent | CallError::Refused(PosixErrno::Again) => true,
+                CallError::Refused(_) => false,
+            };
+            if !again || began.elapsed() + pause > ASK_AGAIN_FOR {
+                tracing::debug!(verb, error = ?e, "a POSIX verb failed");
+                return Err(e);
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(1));
+        }
+    }
+}
+
+pub(crate) type ProtoNamespace = kiseki_proto::v1::NamespaceId;
+
+fn errno(e: CallError) -> i32 {
+    use PosixErrno as P;
+    let CallError::Refused(e) = e else {
+        return libc::EIO;
+    };
+    match e {
+        P::NoEntry => libc::ENOENT,
+        P::Stale => libc::ESTALE,
+        P::Exists => libc::EEXIST,
+        P::NotDirectory => libc::ENOTDIR,
+        P::IsDirectory => libc::EISDIR,
+        P::NotEmpty => libc::ENOTEMPTY,
+        P::CrossDevice => libc::EXDEV,
+        P::NameTooLong => libc::ENAMETOOLONG,
+        P::FileTooLarge => libc::EFBIG,
+        P::NoSpace => libc::ENOSPC,
+        P::ReadOnly => libc::EROFS,
+        P::Invalid => libc::EINVAL,
+        P::NotSupported => libc::EOPNOTSUPP,
+        // `EAGAIN` would mean a non-blocking file to a program.
+        P::Again | P::KeyDestroyed | P::Io => libc::EIO,
+    }
+}

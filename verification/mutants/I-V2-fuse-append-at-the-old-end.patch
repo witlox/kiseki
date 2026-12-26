@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -219,7 +219,7 @@
+         _lock_owner: Option<kiseki_fuse::LockOwner>,
+         reply: kiseki_fuse::reply::ReplyWrite,
+     ) {
+-        let at = (flags & libc::O_APPEND == 0).then(|| at(offset));
++        let at = (flags & libc::O_APPEND >= 0).then(|| at(offset));
+         let written = in_order(flags).and_then(|()| self.fs.write_by(ino, fh, at, data));
+         match written {
+             Ok(written) => reply.written(written as usize),

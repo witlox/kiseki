@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1022,7 +1022,7 @@
+             node: Some(node.proto()),
+             update: Some(np::AttrUpdate { size: Some(size) }),
+         };
+-        let done = self.wait(self.remote.ask_once("setattr", &request))?;
++        let done = Some(self.ask::<np::SetattrResponse>("setattr", &request)?);
+         let attr = if let Some(np::SetattrResponse { attr }) = done {
+             attr.ok_or(libc::EIO)?
+         } else {

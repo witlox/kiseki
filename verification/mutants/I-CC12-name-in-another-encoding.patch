@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -162,7 +162,7 @@
+     fn lookup(&self, _ctx: &OpContext, parent: u64, name: &OsStr, reply: ReplyEntry) {
+         // Not `ENOENT` for a name in another encoding, although nothing has
+         // it: the kernel would remember that, and with it the name.
+-        let name = text(name);
++        let name = text(name).map_err(|_| libc::ENOENT);
+         entry(reply, name.and_then(|name| self.fs.lookup_in(parent, name)));
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -1290,7 +1290,7 @@
+     fn is_gone(&self, parent: Ino, name: &str) -> Result<(), i32> {
+         match self.found(parent, name)? {
+             None => Ok(()),
+-            Some(_) => Err(libc::EIO),
++            Some(_) => Ok(()),
+         }
+     }
+ 

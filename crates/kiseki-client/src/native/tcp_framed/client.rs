@@ -97,6 +97,9 @@ pub enum TcpFramedClientError {
     /// reconnect and retry idempotent operations.
     #[error("connection closed before response received")]
     ConnectionClosed,
+    /// The connection was closed already, so nothing of the request went out.
+    #[error("connection closed before the request was sent")]
+    NotSent,
     /// Server returned a status with a reason payload. The variant
     /// preserves both for callers that want to map back to a typed
     /// error (e.g. `NativeError`); most callers just want the
@@ -125,12 +128,15 @@ type PendingMap = DashMap<u64, oneshot::Sender<CallResponse>>;
 /// correlation lets multiple `call` invocations be in flight
 /// concurrently on the same connection.
 pub struct TcpFramedClient {
-    write_half: AsyncMutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    /// `None` once the connection is given up.
+    write_half: AsyncMutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
     pending: Arc<PendingMap>,
     next_request_id: AtomicU64,
     /// Set for good once no further call can succeed: the reader has ended,
     /// or a caller left while its frame was half written.
     dead: Arc<AtomicBool>,
+    /// Ends a call that is writing when the connection is given up.
+    given_up: tokio::sync::Notify,
     /// Reader task handle. Aborted on drop.
     reader_task: JoinHandle<()>,
 }
@@ -147,6 +153,15 @@ impl Drop for Pending<'_> {
 /// Marks the connection dead unless the whole frame went out. The next
 /// frame would land inside this one, and the server would take it for data.
 struct WholeFrame<'a>(&'a AtomicBool);
+
+/// Dropped after the lock on the writing half.
+struct CloseIfDead<'a>(&'a TcpFramedClient);
+
+impl Drop for CloseIfDead<'_> {
+    fn drop(&mut self) {
+        self.0.close_if_dead();
+    }
+}
 
 impl Drop for WholeFrame<'_> {
     fn drop(&mut self) {
@@ -175,9 +190,10 @@ impl TcpFramedClient {
             pending_for_reader.clear();
         });
         Arc::new(Self {
-            write_half: AsyncMutex::new(Box::new(write_half)),
+            write_half: AsyncMutex::new(Some(Box::new(write_half))),
             pending,
             next_request_id: AtomicU64::new(1),
+            given_up: tokio::sync::Notify::new(),
             dead,
             reader_task,
         })
@@ -188,6 +204,29 @@ impl TcpFramedClient {
     #[must_use]
     pub fn is_usable(&self) -> bool {
         !self.dead.load(Ordering::SeqCst)
+    }
+
+    /// Close the connection now, with what it still has to send. The kernel
+    /// would go on sending a request that nobody waits for any more, and the
+    /// server would do it, minutes later. Other calls under way on this
+    /// connection end without an answer.
+    pub fn give_up(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        self.reader_task.abort();
+        self.pending.clear();
+        self.given_up.notify_waiters();
+        self.close_if_dead();
+    }
+
+    /// The socket closes when both halves are gone. Whoever is writing is told
+    /// to stop, and closes it then.
+    fn close_if_dead(&self) {
+        if self.is_usable() {
+            return;
+        }
+        if let Ok(mut half) = self.write_half.try_lock() {
+            *half = None;
+        }
     }
 
     /// Connect to a kiseki-server's TCP-framed listener in plaintext
@@ -260,7 +299,7 @@ impl TcpFramedClient {
         self.pending.insert(request_id, tx);
         let _pending = Pending(&self.pending, request_id);
         if !self.is_usable() {
-            return Err(TcpFramedClientError::ConnectionClosed);
+            return Err(TcpFramedClientError::NotSent);
         }
 
         // Build the small request header (length prefix + version +
@@ -272,13 +311,23 @@ impl TcpFramedClient {
                 Err(e) => return Err(TcpFramedClientError::Io(io::Error::other(e.to_string()))),
             };
         {
+            let _close = CloseIfDead(self);
             let mut guard = self.write_half.lock().await;
-            if !self.is_usable() {
-                return Err(TcpFramedClientError::ConnectionClosed);
-            }
+            let given_up = self.given_up.notified();
+            tokio::pin!(given_up);
+            // Before the look at the mark: from here on it is told.
+            given_up.as_mut().enable();
+            let half = guard.as_mut().filter(|_| self.is_usable());
+            let half = half.ok_or(TcpFramedClientError::NotSent)?;
             let whole = WholeFrame(&self.dead);
-            write_request_vectored3(&mut *guard, &header, &req_meta, &req_bulk).await?;
-            guard.flush().await?;
+            let send = async {
+                write_request_vectored3(&mut *half, &header, &req_meta, &req_bulk).await?;
+                half.flush().await
+            };
+            tokio::select! {
+                done = send => done?,
+                () = given_up => return Err(TcpFramedClientError::ConnectionClosed),
+            }
             std::mem::forget(whole);
         }
 
@@ -452,10 +501,32 @@ mod tests {
         assert!(client.pending.is_empty());
         let next = client.call("ping", Vec::new(), Vec::new());
         let got = tokio::time::timeout(Duration::from_secs(5), next).await;
-        assert!(matches!(
-            got,
-            Ok(Err(TcpFramedClientError::ConnectionClosed))
-        ));
+        assert!(matches!(got, Ok(Err(TcpFramedClientError::NotSent))));
+    }
+
+    /// A connection that is given up is closed at once, also while somebody
+    /// writes on it, and the calls that wait on it end.
+    #[tokio::test]
+    async fn a_connection_that_is_given_up_closes() {
+        for writing in [false, true] {
+            let (client_side, mut server_side) = duplex(1024);
+            let client = TcpFramedClient::from_stream(client_side);
+            let len = if writing { 1 << 20 } else { 10 };
+            let other = Arc::clone(&client);
+            let call =
+                tokio::spawn(async move { other.call("write", Vec::new(), vec![7; len]).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.give_up();
+            // The server reads what had gone out, and then the end.
+            let mut got = Vec::new();
+            let end = server_side.read_to_end(&mut got);
+            let end = tokio::time::timeout(Duration::from_secs(5), end).await;
+            assert!(end.is_ok(), "still open (writing: {writing})");
+            assert_eq!(got.len() < len, writing, "the rest was sent, too");
+            let ended = tokio::time::timeout(Duration::from_secs(5), call).await;
+            assert!(ended.unwrap().unwrap().is_err());
+            assert!(!client.is_usable());
+        }
     }
 
     /// A caller that leaves while waiting for its answer harms nobody.
@@ -484,10 +555,7 @@ mod tests {
         }
         let call = client.call("ping", Vec::new(), Vec::new());
         let got = tokio::time::timeout(Duration::from_secs(5), call).await;
-        assert!(matches!(
-            got,
-            Ok(Err(TcpFramedClientError::ConnectionClosed))
-        ));
+        assert!(matches!(got, Ok(Err(TcpFramedClientError::NotSent))));
     }
 
     /// Minimal in-memory loopback test: spawn a fake server that

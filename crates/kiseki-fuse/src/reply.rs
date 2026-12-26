@@ -228,10 +228,13 @@ impl ReplyEntry {
 
     /// Reply with the new entry's attributes + a generation number.
     /// Generation is used by NFS export — set to 0 if not exporting.
-    pub fn entry(mut self, attr: &FileAttr, generation: u64) {
+    ///
+    /// The kernel asks about the entry as `node` from now on. A program sees
+    /// `attr.ino`; the two need not be the same.
+    pub fn entry(mut self, node: u64, attr: &FileAttr, generation: u64) {
         if let Some(req) = self.state.take() {
             let entry = sys::fuse_entry_param {
-                ino: attr.ino,
+                ino: node,
                 generation,
                 attr: file_attr_to_stat(attr),
                 attr_timeout: attr.ttl.as_secs_f64(),
@@ -282,11 +285,12 @@ impl ReplyCreate {
     }
 
     /// Reply with the created entry + open file handle and the
-    /// kernel-side cache hint flags ([`OpenOptions`]).
-    pub fn created(mut self, attr: &FileAttr, generation: u64, opts: OpenOptions) {
+    /// kernel-side cache hint flags ([`OpenOptions`]). For `node` see
+    /// [`ReplyEntry::entry`].
+    pub fn created(mut self, node: u64, attr: &FileAttr, generation: u64, opts: OpenOptions) {
         if let Some(req) = self.state.take() {
             let entry = sys::fuse_entry_param {
-                ino: attr.ino,
+                ino: node,
                 generation,
                 attr: file_attr_to_stat(attr),
                 attr_timeout: attr.ttl.as_secs_f64(),

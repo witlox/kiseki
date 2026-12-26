@@ -102,15 +102,14 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
     And a client S3 PUTs "three" to key "lst/three.txt"
     Then a S3 LIST with prefix "lst/" returns keys "lst/one.txt, lst/three.txt, lst/two.txt"
 
-  # FUSE in BDD without a kernel mount: drive `KisekiFuse` (the
-  # POSIX → GatewayOps translator) against a `RemoteHttpGateway`
-  # pointed at the running server's S3 port. Proves the
-  # client-side FUSE→gateway→wire path end-to-end. Kernel-mount
-  # coverage stays in python e2e (`tests/e2e/test_fuse.py`) per
-  # the @e2e-deferred convention.
+  # The file system of a FUSE mount (`KisekiFuse`) without a kernel, on the
+  # running server's native port. A mount over the S3 listener is refused
+  # (I-V3). Each step is a mount of its own: the names are the server's.
+  # Real mounts: key-management.feature (I-CC12), multi-node-raft.feature
+  # (I-V3).
   @integration
-  Scenario: FUSE → GatewayOps → S3 wire roundtrip
-    When the FUSE filesystem (backed by RemoteHttpGateway) creates "/fuse-rt.bin" with payload "fuse-payload"
+  Scenario: The FUSE file system over the native transport
+    When the FUSE filesystem creates "/fuse-rt.bin" with payload "fuse-payload"
     Then the FUSE filesystem read of "/fuse-rt.bin" returns "fuse-payload"
     And the FUSE filesystem unlink of "/fuse-rt.bin" succeeds
     And the FUSE filesystem read of "/fuse-rt.bin" returns ENOENT

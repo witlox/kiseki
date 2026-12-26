@@ -27,11 +27,11 @@ python = ["pyo3"]
 # kiseki-server S3 listener (port 9000). Off by default so the
 # kiseki-client crate doesn't pull reqwest+rustls into the FFI/cdylib
 # build path that downstream Python/C++ wrappers consume.
-remote-http = ["reqwest", "async-trait"]
+remote-http = ["reqwest"]
 # NFSv4.1 client — connects to kiseki-server's NFS port (2049) and
 # translates GatewayOps into NFSv4 COMPOUND RPCs over TCP. Uses
 # XDR utilities from kiseki-gateway. ADR-023 D7.
-remote-nfs = ["async-trait"]
+remote-nfs = []
 # Native GatewayDataService client (ADR-042). Covers BOTH the gRPC
 # binding (Phase 5) and the TCP-framed-postcard binding (§2.2).
 # Bindings are always-compiled when the `native` feature is on;
@@ -39,10 +39,8 @@ remote-nfs = ["async-trait"]
 native = [
     "dep:tonic",
     "dep:dashmap",
-    "dep:postcard",
     "dep:tokio-rustls",
     "dep:rustls",
-    "async-trait",
 ]
 
 [dependencies]
@@ -62,11 +60,11 @@ kiseki-proto = { workspace = true }
 kiseki-transport = { workspace = true }
 tonic = { workspace = true, optional = true }
 dashmap = { version = "6", optional = true }
-postcard = { workspace = true, optional = true }
+postcard = { workspace = true }
 tokio-rustls = { version = "0.26", optional = true }
 rustls = { version = "0.23.48", default-features = false, features = ["prefer-post-quantum"], optional = true }
 parking_lot = { workspace = true }
-async-trait = { version = "0.1", optional = true }
+async-trait = "0.1"
 kiseki-fuse = { workspace = true, optional = true }
 libc = { workspace = true }
 pyo3 = { version = "0.30", optional = true }

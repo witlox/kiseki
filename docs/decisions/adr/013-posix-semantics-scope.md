@@ -63,6 +63,28 @@ file's name. After 16 refusals in a row the client is told to ask again. `O_APPE
 clients at once is **not** atomic, whatever the table above says: each client says where its bytes
 go, as in NFS.
 
+#### What the FUSE mount does (ist, 2026-12-25)
+
+The mount is a client of the POSIX verbs of ADR-042 §1.1. Names are the server's; the mount keeps a
+note of those that the kernel has, to be able to drop them (ADR-031 §7). An `open` asks the
+server which version of the content the file has, and the kernel keeps the pages it has only if they
+are of that version; it keeps names and attributes for 0 s. Writes are sent as byte ranges when the
+file is closed or synced. Of the table above it does not do `chown`, `utimes`, hard links, xattrs,
+locks and atomic `O_APPEND`; `chmod` lasts as long as the mount. A file that is removed while it is
+open answers `ESTALE`.
+
+`O_APPEND`: the mount asks the server for the size at the first append after a `close` or `fsync`, and
+puts the bytes there. So appends of two machines follow each other if each one syncs before the other
+begins. Appends at the same time overwrite each other. `O_APPEND` with `O_DIRECT` is refused
+(`EINVAL`): the kernel may send the parts of a large asynchronous one in any order.
+
+A request can go unanswered. What can be done twice is sent again for 30 s. `unlink`, `rmdir`,
+`rename` and a truncation are not, because somebody can have made a new file of that name since, or have
+written to this one. The mount looks whether the name, or the size, is as it should be, and answers
+`EIO` if it is not. A write that was given up closes its
+connection, so that it does not go out later. What the server had received by then it may still do, even
+after a newer write to the same bytes: requests have no lasting identity until I-NG5 is built.
+
 #### Hard links are not built (ist, 2026-12-23)
 
 The row above is the target, and it stands. The NFS server refuses LINK with

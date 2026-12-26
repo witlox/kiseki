@@ -2,7 +2,7 @@
 //! a program has read sits in the kernel's page cache, which nothing on the
 //! server can reach; only the client can drop it.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use cucumber::{given, then, when};
 use crate::KisekiWorld;
 
 const CONTENT: &[u8] = b"cc12: what the tenant wrote on its mount";
+const NAME: &str = "cc12-what-the-tenant-called-it.txt";
 
 /// A `kiseki-client mount` process and its mountpoint.
 #[derive(Debug)]
@@ -22,9 +23,10 @@ pub struct ClientMount {
     connection: u64,
     /// The file the program keeps open after reading it.
     open: Option<std::fs::File>,
-    /// That file, mapped. A `read` asks the client once a second whether the
-    /// file changed; a mapped page is shown without asking anyone.
+    /// That file, mapped: a mapped page is shown without asking anyone.
     map: Option<Map>,
+    /// A file with bytes that the program has not synced.
+    unsent: Option<std::fs::File>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -83,7 +85,7 @@ impl Drop for ClientMount {
 }
 
 fn mount(w: &KisekiWorld) -> &ClientMount {
-    w.client_mount.as_ref().expect("no client mount")
+    w.client_mounts.first().expect("no client mount")
 }
 
 /// Run `f` off the async workers: it waits for the mount.
@@ -107,23 +109,20 @@ fn device(p: &Path) -> Option<u64> {
     std::fs::metadata(p).ok().map(|m| m.dev())
 }
 
-#[given(
-    regex = r"^a client mount that asks about the tenant's key every second and may be cut off for (\d+) seconds$"
-)]
-async fn given_client_mount(w: &mut KisekiWorld, disconnect: u64) {
+/// Start `kiseki-client mount` on a node's native port and wait for it.
+async fn start_mount(native_port: u16, env: &[(&str, String)]) -> ClientMount {
     let client = super::multi_node_admin::find_kiseki_client().expect(
         "kiseki-client not found: `cargo build -p kiseki-client --features fuse,native \
          --bin kiseki-client`, or set KISEKI_CLIENT_BIN",
     );
-    let endpoint = format!("kiseki://127.0.0.1:{}", w.server().ports.native_tcp);
+    let endpoint = format!("kiseki://127.0.0.1:{native_port}");
     let dir = tempfile::tempdir().expect("mountpoint");
     let at = dir.path().to_path_buf();
     let log = tempfile::tempfile().expect("client log");
     let process = std::process::Command::new(client)
         .args(["mount", "--endpoint", &endpoint, "--mountpoint"])
         .arg(&at)
-        .env("KISEKI_KEY_HEALTH_INTERVAL_MS", "1000")
-        .env("KISEKI_MAX_DISCONNECT_SECONDS", disconnect.to_string())
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdout(log.try_clone().expect("client log"))
         .stderr(log.try_clone().expect("client log"))
         .spawn()
@@ -134,6 +133,7 @@ async fn given_client_mount(w: &mut KisekiWorld, disconnect: u64) {
         connection: u64::MAX,
         open: None,
         map: None,
+        unsent: None,
     };
     let outside = device(at.parent().expect("parent"));
     let start = Instant::now();
@@ -156,12 +156,83 @@ async fn given_client_mount(w: &mut KisekiWorld, disconnect: u64) {
     };
     // The kernel lists the connection under the minor of the mount's device.
     m.connection = u64::from(libc::minor(dev));
-    w.client_mount = Some(m);
+    m
+}
+
+#[given(
+    regex = r"^a client mount that asks about the tenant's key every second and may be cut off for (\d+) seconds$"
+)]
+async fn given_client_mount(w: &mut KisekiWorld, disconnect: u64) {
+    let env = [
+        ("KISEKI_KEY_HEALTH_INTERVAL_MS", "1000".to_owned()),
+        ("KISEKI_MAX_DISCONNECT_SECONDS", disconnect.to_string()),
+    ];
+    let port = w.server().ports.native_tcp;
+    w.client_mounts = vec![start_mount(port, &env).await];
+}
+
+#[given("a client mount on the leader and another one on a follower")]
+async fn given_two_mounts(w: &mut KisekiWorld) {
+    let cluster = w.cluster.cluster_guard.as_ref().expect("no cluster");
+    let leader = cluster.leader_id().await.expect("no leader");
+    let follower = (1..=3).find(|id| *id != leader).expect("no follower");
+    let port = |id| cluster.node(id).ports.native_tcp;
+    let (one, other) = (port(leader), port(follower));
+    w.client_mounts = vec![start_mount(one, &[]).await, start_mount(other, &[]).await];
+}
+
+#[then(
+    regex = r"^each of (\d+) contents of one file, stored in turn on the two mounts, is what the other one reads next$"
+)]
+async fn then_stored_is_read(w: &mut KisekiWorld, rounds: usize) {
+    let dirs: Vec<PathBuf> = w
+        .client_mounts
+        .iter()
+        .map(|m| m.dir.path().into())
+        .collect();
+    // No directory: the scenarios after this one share the cluster, and in a
+    // bucket that ever had one a new name has to wait for the leader, which
+    // some of them hold.
+    let own = format!("two-mounts-{}-", uuid::Uuid::new_v4());
+    on_mount(move || {
+        let at = |mount: usize, name: &str| dirs[mount % 2].join(format!("{own}{name}"));
+        for round in 0..rounds {
+            // Of one length, and the reader's kernel has the one before: only
+            // what the server says at the open tells them apart.
+            let content = format!(
+                "round {round:06} of {}",
+                "x".repeat(round % 2 * 9000 + 9000)
+            );
+            let content = &content.as_bytes()[..9000];
+            // In place, so that it stays one file.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(at(round, "f"))
+                .expect("open to write");
+            std::io::Write::write_all(&mut f, content).expect("write");
+            drop(f);
+            let got = std::fs::read(at(round + 1, "f")).expect("read on the other mount");
+            assert!(got == content, "I-V3: round {round} is not what is read");
+            let again = std::fs::read(at(round, "f")).expect("read on the same mount");
+            assert!(again == content, "I-V3: round {round}, its own writer");
+        }
+        std::fs::rename(at(1, "f"), at(1, "g")).expect("rename");
+        assert!(!at(0, "f").exists(), "the old name is still there");
+        assert!(at(0, "g").exists(), "the new name is not there");
+        std::fs::remove_file(at(0, "g")).expect("remove");
+        let left = std::fs::read_dir(&dirs[1]).expect("list");
+        let names = left.map(|e| e.expect("list").file_name().into_string().expect("name"));
+        let left: Vec<_> = names.filter(|n| n.starts_with(&own)).collect();
+        assert!(left.is_empty(), "a removed file is still listed: {left:?}");
+    })
+    .await;
 }
 
 #[when("a program writes a file on the mount and reads it back")]
 async fn when_program_writes(w: &mut KisekiWorld) {
-    let path = mount(w).dir.path().join("cc12.txt");
+    let path = mount(w).dir.path().join(NAME);
     let (file, map) = on_mount(move || {
         std::fs::write(&path, CONTENT).expect("write on the mount");
         let mut f = std::fs::File::open(&path).expect("open on the mount");
@@ -173,8 +244,20 @@ async fn when_program_writes(w: &mut KisekiWorld) {
         (f, map)
     })
     .await;
-    let m = w.client_mount.as_mut().expect("mount");
+    let m = w.client_mounts.first_mut().expect("mount");
     (m.open, m.map) = (Some(file), Some(map));
+}
+
+#[when("it has written to another file that it has not synced")]
+async fn when_program_writes_on(w: &mut KisekiWorld) {
+    let path = mount(w).dir.path().join("unsent");
+    let file = on_mount(move || {
+        let mut f = std::fs::File::create(path).expect("create on the mount");
+        f.write_all(CONTENT).expect("write on the mount");
+        f
+    })
+    .await;
+    w.client_mounts.first_mut().expect("mount").unsent = Some(file);
 }
 
 #[when("the storage node starts again")]
@@ -252,10 +335,111 @@ async fn then_shown_then_refused(w: &mut KisekiWorld, kept: u64, limit: u64) {
 async fn then_file_gone(w: &mut KisekiWorld) {
     let dir = mount(w).dir.path().to_path_buf();
     let left = on_mount(move || {
-        std::fs::read(dir.join("cc12.txt")).is_ok()
+        std::fs::read(dir.join(NAME)).is_ok()
             || std::fs::read_dir(dir)
-                .is_ok_and(|names| names.flatten().any(|n| n.file_name() == "cc12.txt"))
+                .is_ok_and(|names| names.flatten().any(|n| n.file_name() == NAME))
     })
     .await;
     assert!(!left, "I-CC12: the mount still names or serves the file");
+}
+
+/// How often `process`, a child of this one, has each of `words` in the memory
+/// that it can write to.
+fn in_memory(process: u32, words: [&[u8]; 2]) -> [usize; 2] {
+    use std::os::unix::fs::FileExt as _;
+    let maps = std::fs::read_to_string(format!("/proc/{process}/maps")).expect("client's maps");
+    let memory = std::fs::File::open(format!("/proc/{process}/mem")).expect("client's memory");
+    let (mut found, mut read) = ([0; 2], 0);
+    for line in maps.lines() {
+        let mut fields = line.split(' ');
+        let (range, access) = (fields.next(), fields.next());
+        let Some((from, to)) = range.and_then(|r| r.split_once('-')) else {
+            continue;
+        };
+        if !access.is_some_and(|a| a.starts_with("rw")) {
+            continue;
+        }
+        let address = |hex| u64::from_str_radix(hex, 16).expect("address");
+        let (mut at, to) = (address(from), address(to));
+        // In parts that overlap by a word. Untouched memory reads as zeros.
+        let mut part = vec![0; 1 << 20];
+        let mut guards = 0;
+        while at < to {
+            let len = usize::try_from(to - at).map_or(part.len(), |l| l.min(part.len()));
+            let n = memory.read_at(&mut part[..len], at).unwrap_or(0);
+            if n == 0 {
+                // The guard page of a thread's stack, or freed since. More than
+                // that would be memory that was not searched.
+                at += 4096;
+                guards += 1;
+                if guards > 16 {
+                    let now = std::fs::read_to_string(format!("/proc/{process}/maps"));
+                    let now = now.expect("client's maps");
+                    assert!(!now.lines().any(|l| l == line), "cannot be read: {line}");
+                    break;
+                }
+                continue;
+            }
+            read += n;
+            for (found, word) in found.iter_mut().zip(words) {
+                *found += part[..n].windows(word.len()).filter(|w| w == &word).count();
+            }
+            // A word at the end of this part is found with the next one.
+            at += n as u64;
+            if n == len && at < to {
+                at -= 64;
+            }
+        }
+    }
+    assert!(read > 1 << 20, "the client's memory cannot be read");
+    found
+}
+
+/// The client's own memory, not what it answers: a buffer that was freed
+/// without being overwritten still has what was in it.
+#[then("the client's memory has neither the file's name nor its content")]
+async fn then_not_in_memory(w: &mut KisekiWorld) {
+    let client = mount(w).process.id();
+    let start = Instant::now();
+    loop {
+        let found = on_mount(move || in_memory(client, [NAME.as_bytes(), CONTENT])).await;
+        if found == [0, 0] {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "I-CC12: the client has the file's name {} times and its content {} times",
+            found[0],
+            found[1]
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[then("the client's memory has the file's name and the unsynced content")]
+async fn then_in_memory(w: &mut KisekiWorld) {
+    let client = mount(w).process.id();
+    let found = on_mount(move || in_memory(client, [NAME.as_bytes(), CONTENT])).await;
+    assert!(
+        found.iter().all(|n| *n > 0),
+        "the search does not find what must be there: {found:?}"
+    );
+}
+
+#[then("the kernel has dropped the file's name")]
+async fn then_name_dropped(w: &mut KisekiWorld) {
+    let f = open_file(w);
+    let start = Instant::now();
+    loop {
+        let link = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let shown = std::fs::read_link(link).expect("the open file's name");
+        if shown.to_string_lossy().ends_with(" (deleted)") {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "I-CC12: the kernel still has the file under its name"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

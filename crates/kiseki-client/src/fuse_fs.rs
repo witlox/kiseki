@@ -1,134 +1,407 @@
-//! FUSE filesystem for Kiseki — translates POSIX ops to `GatewayOps`.
+//! The file system of a mount: node numbers for the kernel, and what was
+//! written and is not sent yet. Everything else is on the server.
 //!
-//! Implements a virtual filesystem backed by `GatewayOps`. Each file
-//! maps to a composition; the root directory lists compositions in
-//! the namespace. Client-side encryption: plaintext never leaves
-//! this process (I-K1, I-K2).
+//! Names, directories, sizes and content are asked of the server each time
+//! ([`crate::posix`]), so two mounts, and NFS, see the same files. Nothing is
+//! lost with a mount but writes that were not stored, and their writers are
+//! told. The names that are here are those that the kernel may have, so that it
+//! can be told to drop them (I-CC12).
 //!
-//! This module is platform-independent. The actual FUSE mount uses
-//! the `fuser` crate (feature-gated) which provides the kernel
-//! interface on Linux/macOS.
+//! This module is platform-independent; [`crate::fuse_daemon`] has the kernel
+//! side.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, WriteRequest, WriteResponse, WriteSurface};
+use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::locks::LockOrDie as _;
+use kiseki_gateway::ops::GatewayOps;
+use kiseki_proto::native_gateway_kernel::{inode_successor_exists, next_monotonic_inode};
+use kiseki_proto::v1::native as np;
+use zeroize::Zeroize as _;
 
-/// Inode number type.
+use crate::posix::{Embedded, PosixServer, Remote};
+
+/// The number that the kernel knows a node by. It says nothing outside of
+/// this mount; [`FileAttr::id`] is what a program sees.
 pub type Ino = u64;
+
+/// The root's.
+const ROOT: Ino = 1;
+
+/// The most that one request carries of a file.
+const PART: usize = 8 * 1024 * 1024;
+
+/// How often a write is sent whose parts the server lost before it stored
+/// them.
+const SENDS: usize = 3;
 
 /// File type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Directory,
     Regular,
+    Symlink,
 }
 
 /// File attributes returned by `getattr`.
 #[derive(Debug, Clone)]
 pub struct FileAttr {
     pub ino: Ino,
+    /// The same on every mount, and for as long as the file lives.
+    pub id: u64,
     pub size: u64,
     pub kind: FileKind,
     pub mode: u32,
     pub nlink: u32,
+    /// When the content was last stored.
+    pub modified: std::time::SystemTime,
+    /// Another number for each version of the content.
+    pub version: u64,
 }
 
 /// Directory entry for `readdir`.
 #[derive(Debug, Clone)]
 pub struct DirEntry {
-    pub ino: Ino,
+    /// See [`FileAttr::id`].
+    pub id: u64,
     pub name: String,
     pub kind: FileKind,
 }
 
-/// Inode table entry.
-#[derive(Debug, Clone)]
-enum InodeEntry {
-    Root,
-    File {
-        parent: Ino,
-        name: String,
-        composition_id: CompositionId,
-        size: u64,
-    },
-    Dir {
-        parent: Ino,
-        name: String,
-    },
-    Symlink {
-        parent: Ino,
-        name: String,
-        target: String,
-    },
+impl Drop for DirEntry {
+    fn drop(&mut self) {
+        self.name.zeroize();
+    }
 }
 
-impl InodeEntry {
-    fn parent(&self) -> Option<Ino> {
-        match self {
-            InodeEntry::Root => None,
-            InodeEntry::File { parent, .. }
-            | InodeEntry::Dir { parent, .. }
-            | InodeEntry::Symlink { parent, .. } => Some(*parent),
+/// How a file is opened by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    /// Whatever is there.
+    Open,
+    /// The same, and cut it to nothing.
+    Truncate,
+    /// It must be new.
+    Exclusive,
+}
+
+/// A file, directory or symlink, as the server knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct NodeId {
+    kind: np::NodeKind,
+    id: uuid::Uuid,
+}
+
+impl NodeId {
+    const ROOT: Self = Self {
+        kind: np::NodeKind::Root,
+        id: uuid::Uuid::nil(),
+    };
+
+    fn read(node: &np::Node) -> Option<Self> {
+        let kind = match node.kind() {
+            np::NodeKind::Unspecified => return None,
+            np::NodeKind::Root => return Some(Self::ROOT),
+            kind => kind,
+        };
+        let id = uuid::Uuid::from_slice(&node.id).ok()?;
+        Some(Self { kind, id })
+    }
+
+    fn proto(self) -> np::Node {
+        let id = match self.kind {
+            np::NodeKind::Root => Vec::new(),
+            _ => self.id.as_bytes().to_vec(),
+        };
+        let kind = self.kind.into();
+        np::Node { kind, id }
+    }
+
+    fn kind(self) -> FileKind {
+        match self.kind {
+            np::NodeKind::File => FileKind::Regular,
+            np::NodeKind::Symlink => FileKind::Symlink,
+            _ => FileKind::Directory,
+        }
+    }
+
+    /// `st_ino`. The ids are random, so 64 bits of one do.
+    fn number(self) -> u64 {
+        if self == Self::ROOT {
+            return ROOT;
+        }
+        let (high, low) = self.id.as_u64_pair();
+        // 0 means nothing to some programs, and 1 is the root.
+        (high ^ low).max(2)
+    }
+}
+
+/// What was written to a file and is not sent yet.
+#[derive(Default)]
+struct Unsent {
+    /// Where each part begins. They do not touch.
+    parts: BTreeMap<u64, Vec<u8>>,
+    /// The count of [`KisekiFuse::losses`] when writes were last lost: a
+    /// handle opened before must hear of it.
+    lost: u64,
+    /// The file's size on the server, asked for by the first append since
+    /// everything was sent.
+    stored: Option<u64>,
+}
+
+/// What a mount has of a file that it wrote to.
+#[derive(Default)]
+struct Written {
+    unsent: Mutex<Unsent>,
+    /// Where `unsent` ends. Apart from it, because it is locked while it is
+    /// being sent, and whoever only wants the size does not wait for that.
+    end: AtomicU64,
+    /// The count of [`KisekiFuse::stored`] when it was last sent.
+    sent: AtomicU64,
+    /// Writes were lost that the kernel's pages still have.
+    spoilt: AtomicBool,
+}
+
+impl Written {
+    fn lock(&self) -> Locked<'_> {
+        Locked {
+            unsent: self.unsent.lock().lock_or_die("fuse_fs.file"),
+            file: self,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.end.load(Ordering::SeqCst)
+    }
+}
+
+/// [`Written::end`] follows when this is dropped.
+struct Locked<'a> {
+    unsent: MutexGuard<'a, Unsent>,
+    file: &'a Written,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = Unsent;
+    fn deref(&self) -> &Unsent {
+        &self.unsent
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Unsent {
+        &mut self.unsent
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.file.end.store(self.unsent.end(), Ordering::SeqCst);
+    }
+}
+
+impl Unsent {
+    fn put(&mut self, at: u64, data: &[u8]) {
+        let before = self.parts.range(..=at).next_back();
+        let joins = before.filter(|(start, part)| *start + part.len() as u64 >= at);
+        let start = joins.map_or(at, |(start, _)| *start);
+        let mut part = self.parts.remove(&start).unwrap_or_default();
+        let from = offset(at - start);
+        let end = from + data.len();
+        if part.len() < end {
+            part.resize(end, 0);
+        }
+        part[from..end].copy_from_slice(data);
+        // What it reaches now is one part with it.
+        while let Some((&next, _)) = self.parts.range(start..=start + part.len() as u64).next() {
+            let mut later = self.parts.remove(&next).unwrap_or_default();
+            let known = offset(start + part.len() as u64 - next);
+            part.extend_from_slice(later.get(known..).unwrap_or_default());
+            later.zeroize();
+        }
+        self.parts.insert(start, part);
+    }
+
+    /// Where the last part ends.
+    fn end(&self) -> u64 {
+        let last = self.parts.last_key_value();
+        last.map_or(0, |(start, part)| start + part.len() as u64)
+    }
+
+    /// The file ends at `size` now.
+    fn cut(&mut self, size: u64) {
+        self.stored = None;
+        for (_, mut part) in self.parts.split_off(&size) {
+            part.zeroize();
+        }
+        if let Some(mut last) = self.parts.last_entry() {
+            let keep = offset(size - last.key());
+            if let Some(gone) = last.get_mut().get_mut(keep..) {
+                gone.zeroize();
+            }
+            last.get_mut().truncate(keep);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cut(0);
+    }
+
+    /// What lies in `len` bytes from `at` on.
+    fn within(&self, at: u64, len: usize) -> Vec<(usize, Vec<u8>)> {
+        let end = at.saturating_add(len as u64);
+        let parts = self.parts.range(..end);
+        let parts = parts.filter_map(|(&start, part)| {
+            let from = at.max(start);
+            let to = end.min(start + part.len() as u64);
+            (from < to).then(|| {
+                let bytes = part[offset(from - start)..offset(to - start)].to_vec();
+                (offset(from - at), bytes)
+            })
+        });
+        parts.collect()
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// An offset within memory.
+#[allow(clippy::cast_possible_truncation)] // 64-bit only (ADR-043).
+const fn offset(n: u64) -> usize {
+    n as usize
+}
+
+/// A name in a directory, overwritten when it is dropped.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct NameIn {
+    pub(crate) parent: Ino,
+    pub(crate) name: String,
+}
+
+impl Drop for NameIn {
+    fn drop(&mut self) {
+        self.name.zeroize();
+    }
+}
+
+/// How many names the kernel may keep that nothing has. It keeps a name that
+/// something has for as long as it knows the node, and says when it does not.
+const ABSENT: usize = 10_000;
+
+/// The names that the kernel may have. It drops one only if it is told which.
+#[derive(Default)]
+struct Names {
+    /// What each was last known to be the name of.
+    of: HashMap<NameIn, Option<Ino>>,
+    /// Those of nothing, the oldest first, and some that are of something by
+    /// now.
+    absent: VecDeque<NameIn>,
+    /// How often they were wiped.
+    wipes: u64,
+}
+
+/// A name that the kernel asks about.
+struct AskedFor {
+    at: NameIn,
+    /// [`Names::wipes`] then. After a wipe the kernel does not have the name,
+    /// whatever the answer was.
+    wipes: u64,
+}
+
+impl Names {
+    fn set(&mut self, at: NameIn, node: Option<Ino>) {
+        let before = self.of.insert(at.clone(), node);
+        if node.is_none() && before != Some(None) {
+            self.absent.push_back(at);
+        }
+    }
+
+    /// One name of nothing more than the kernel may keep.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    fn excess(&mut self) -> Option<NameIn> {
+        while self.absent.len() > ABSENT {
+            let oldest = self.absent.pop_front()?;
+            if self.of.get(&oldest) == Some(&None) {
+                self.of.remove(&oldest);
+                return Some(oldest);
+            }
+        }
+        None
+    }
+}
+
+/// What the kernel has to be told to drop.
+#[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+pub(crate) struct Wiped {
+    pub(crate) names: Vec<NameIn>,
+    pub(crate) files: Vec<Ino>,
+}
+
+/// A node that the kernel knows.
+struct Known {
+    node: NodeId,
+    /// How many answers gave the kernel this number. It says when it has
+    /// forgotten them.
+    lookups: u64,
+    /// The version of the content that the kernel's pages were read from, or
+    /// one before it.
+    pages: Option<u64>,
+    written: Arc<Written>,
+    /// The names that led to it.
+    names: Vec<NameIn>,
+}
+
+struct Nodes {
+    known: HashMap<Ino, Known>,
+    numbers: HashMap<NodeId, Ino>,
+    next: Ino,
+    names: Names,
+    /// What `chmod` set. No server keeps it, so it ends with the mount.
+    modes: HashMap<NodeId, u32>,
+    /// What each open directory held when it was read from the start.
+    listings: HashMap<u64, Arc<Vec<DirEntry>>>,
+    next_listing: u64,
+}
+
+impl Nodes {
+    /// The kernel has `ino` under this name now.
+    fn named(&mut self, ino: Ino, at: &NameIn) {
+        self.names.set(at.clone(), Some(ino));
+        if let Some(known) = self.known.get_mut(&ino) {
+            // Of the names before, those that still lead here.
+            let of = &self.names.of;
+            known
+                .names
+                .retain(|n| n != at && of.get(n) == Some(&Some(ino)));
+            known.names.push(at.clone());
         }
     }
 }
 
-/// FUSE filesystem backed by `GatewayOps`.
-///
-/// Maintains an inode table mapping inode numbers to compositions.
-/// Thread-safe via interior mutability in the gateway.
-///
-/// Holds a `tokio::runtime::Handle` to bridge sync FUSE callbacks
-/// to async `GatewayOps` methods via `block_on` on a dedicated runtime.
-///
-/// The `run_sync` helper ensures `block_on` is never called from a
-/// tokio worker thread (which panics). It spawns the future on the
-/// dedicated runtime and blocks the caller via `mpsc::recv`.
-pub struct KisekiFuse<G: GatewayOps> {
-    /// `Arc<G>` not `G` so the FUSE daemon's flush / create paths can
-    /// clone the gateway handle out of the `RwLock<KisekiFuse>` guard
-    /// and call gateway methods AFTER dropping the lock. Holding the
-    /// read guard across a blocking `block_on(gateway.write(...))`
-    /// starves concurrent `FUSE_WRITE` handlers (which need the write
-    /// guard) and deadlocks `sync(2)` against in-flight writeback —
-    /// see issue #64.
-    ///
-    /// Existing read paths inside `KisekiFuse` still use `self.gateway`
-    /// directly via Arc's `Deref` (zero-cost; same wire calls). The
-    /// only behavioural change is the daemon clones the Arc before
-    /// dropping its lock.
-    gateway: std::sync::Arc<G>,
-    tenant_id: OrgId,
-    namespace_id: NamespaceId,
-    inodes: HashMap<Ino, InodeEntry>,
-    /// Maps `(parent_ino, child_name)` to child inode.
-    children: HashMap<(Ino, String), Ino>,
-    next_ino: Ino,
-    /// Per-inode dirty buffer (Bug 9 fix): kernel pwrites mutate this
-    /// in place; only [`Self::flush`] (or implicit close via
-    /// [`Self::release`]) ships bytes to the gateway. Without this,
-    /// every pwrite read-modify-wrote the entire file, producing
-    /// O(N²) wire traffic under streaming writes.
-    dirty: HashMap<Ino, Vec<u8>>,
-    /// The stored size of each file with writes that are not stored yet: in
-    /// a dirty buffer, or being sent.
-    stored_size: HashMap<Ino, u64>,
-    /// How often a wipe has dropped unsent writes. A file handle carries the
-    /// count it was opened at.
-    losses: u64,
-    /// Files whose unsent writes a wipe dropped, with the count at the time:
-    /// a handle opened before must hear of it.
-    lost: HashMap<Ino, u64>,
+/// A mounted namespace.
+pub struct KisekiFuse {
+    remote: Remote,
+    nodes: Mutex<Nodes>,
+    /// How often writes were lost. A file handle carries the count it was
+    /// opened at.
+    losses: AtomicU64,
+    /// How often writes were sent and stored.
+    stored: AtomicU64,
     /// Closed while the tenant's key is destroyed or not confirmed.
-    gate: std::sync::Arc<Gate>,
-    /// Tokio runtime handle for bridging sync FUSE → async gateway ops.
+    gate: Arc<Gate>,
+    /// Runs the calls to the server.
     rt: tokio::runtime::Handle,
 }
 
 /// I-CC12: whether the mount may handle plaintext. Closing it also ends the
-/// gateway calls under way: one that hangs holds the mount's lock and the
-/// kernel's pages, and the wipe needs both.
+/// calls under way: one that hangs holds its file's lock and the kernel's
+/// pages, and the wipe needs both.
 pub(crate) struct Gate(tokio::sync::watch::Sender<bool>);
 
 impl Gate {
@@ -144,7 +417,7 @@ impl Gate {
     /// `EIO` while closed.
     pub(crate) fn check(&self) -> Result<(), i32> {
         if *self.0.borrow() {
-            Err(libc_eio())
+            Err(libc::EIO)
         } else {
             Ok(())
         }
@@ -155,36 +428,23 @@ impl Gate {
         let mut closed = self.0.subscribe();
         tokio::select! {
             biased;
-            _ = closed.wait_for(|c| *c) => Err(libc_eio()),
+            _ = closed.wait_for(|c| *c) => Err(libc::EIO),
             r = f => Ok(r),
         }
     }
 }
 
-impl<G: GatewayOps> KisekiFuse<G> {
-    /// Take the next inode number (I-NG22, Phase 19a). Refuses with
-    /// ENOSPC once the counter is exhausted, so the verified
-    /// `next_monotonic_inode` never takes its wrap-to-`0` branch and no
-    /// inode number is handed out twice. Mutates nothing on refusal.
-    fn allocate_ino(&mut self) -> Result<Ino, i32> {
-        use kiseki_proto::native_gateway_kernel::{inode_successor_exists, next_monotonic_inode};
-        if !inode_successor_exists(self.next_ino) {
-            tracing::warn!("fuse: inode counter exhausted; refusing create (ENOSPC)");
-            return Err(28); // ENOSPC
-        }
-        let ino = self.next_ino;
-        self.next_ino = next_monotonic_inode(ino);
-        Ok(ino)
+impl KisekiFuse {
+    /// Files on a server inside this process.
+    pub fn new(gateway: impl GatewayOps + 'static, tenant: OrgId, namespace: NamespaceId) -> Self {
+        let server = Embedded::new(Arc::new(gateway), tenant);
+        Self::connected(server, tenant, namespace)
     }
 
-    /// Create a new FUSE filesystem.
-    pub fn new(gateway: G, tenant_id: OrgId, namespace_id: NamespaceId) -> Self {
-        let mut inodes = HashMap::new();
-        inodes.insert(1, InodeEntry::Root);
-
-        // Always create a dedicated runtime — never reuse the caller's.
-        // FUSE/NFS methods use block_on() which panics if called from
-        // within the same runtime (e.g., in BDD tests under cucumber).
+    /// Files on a server.
+    pub fn connected(server: impl PosixServer, tenant: OrgId, namespace: NamespaceId) -> Self {
+        // Always a runtime of its own: its callers block, and may be on a
+        // thread of another one.
         let rt = std::thread::spawn(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -198,799 +458,913 @@ impl<G: GatewayOps> KisekiFuse<G> {
         })
         .join()
         .expect("FUSE runtime thread panicked");
-
+        let root = Known {
+            node: NodeId::ROOT,
+            lookups: 1,
+            pages: None,
+            written: Arc::default(),
+            names: Vec::new(),
+        };
         Self {
-            gateway: std::sync::Arc::new(gateway),
-            tenant_id,
-            namespace_id,
-            inodes,
-            children: HashMap::new(),
-            next_ino: 2,
-            dirty: HashMap::new(),
-            stored_size: HashMap::new(),
-            losses: 0,
-            lost: HashMap::new(),
-            gate: std::sync::Arc::new(Gate::new()),
+            remote: Remote {
+                server: Arc::new(server),
+                tenant,
+                namespace,
+            },
+            nodes: Mutex::new(Nodes {
+                known: HashMap::from([(ROOT, root)]),
+                numbers: HashMap::from([(NodeId::ROOT, ROOT)]),
+                next: ROOT + 1,
+                names: Names::default(),
+                modes: HashMap::new(),
+                listings: HashMap::new(),
+                next_listing: 1,
+            }),
+            losses: AtomicU64::new(0),
+            stored: AtomicU64::new(0),
+            gate: Arc::new(Gate::new()),
             rt,
         }
     }
 
-    /// Clone the gateway handle out of the lock so callers can drop
-    /// the `RwLock<KisekiFuse>` guard before issuing a blocking
-    /// gateway call (issue #64).
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn gateway_arc(&self) -> std::sync::Arc<G> {
-        std::sync::Arc::clone(&self.gateway)
+    pub(crate) fn remote(&self) -> &Remote {
+        &self.remote
     }
 
-    /// Like [`Self::gateway_arc`], for the gate its calls run under.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn gate_arc(&self) -> std::sync::Arc<Gate> {
-        std::sync::Arc::clone(&self.gate)
+    pub(crate) fn gate(&self) -> &Arc<Gate> {
+        &self.gate
     }
 
-    /// The tenant this mount serves.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn tenant(&self) -> OrgId {
-        self.tenant_id
-    }
-
-    /// I-CC12: drop the unsent writes ([`Self::unharmed`] tells their
-    /// handles); with `destroyed`, every name too. A mount holds
-    /// the only copy of its names, so they stay when the key may come back.
-    /// Close the gate first. Returns the inode numbers ever handed out.
-    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn wipe(&mut self, destroyed: bool) -> std::ops::Range<Ino> {
-        use zeroize::Zeroize as _;
-        // A write on its way when the gate closed counts too: whether it
-        // arrived is not known.
-        let unsent: Vec<Ino> = self.stored_size.keys().copied().collect();
-        for ino in unsent {
-            self.lose_writes(ino);
-        }
-        if destroyed {
-            for ((_, mut name), _) in self.children.drain() {
-                name.zeroize();
-            }
-            for (_, entry) in self.inodes.drain() {
-                match entry {
-                    InodeEntry::Root => {}
-                    InodeEntry::File { mut name, .. } | InodeEntry::Dir { mut name, .. } => {
-                        name.zeroize();
-                    }
-                    InodeEntry::Symlink {
-                        mut name,
-                        mut target,
-                        ..
-                    } => {
-                        name.zeroize();
-                        target.zeroize();
-                    }
-                }
-            }
-            self.inodes.insert(1, InodeEntry::Root);
-        }
-        2..self.next_ino
-    }
-
-    /// The writes to `ino` that are not stored are gone: its size goes back
-    /// to what is stored, and every handle open now hears of it.
-    pub(crate) fn lose_writes(&mut self, ino: Ino) {
-        use zeroize::Zeroize as _;
-        if let Some(mut buf) = self.dirty.remove(&ino) {
-            buf.zeroize();
-        }
-        let Some(stored) = self.stored_size.remove(&ino) else {
-            return;
-        };
-        self.losses += 1;
-        self.lost.insert(ino, self.losses);
-        if let Some(InodeEntry::File { size, .. }) = self.inodes.get_mut(&ino) {
-            *size = stored;
-        }
-    }
-
-    /// The number a file handle opened now carries.
-    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn handle(&self) -> u64 {
-        self.losses
-    }
-
-    /// `EIO` if a wipe dropped unsent writes to `ino` while `handle` was
-    /// open. For as long as the handle lives: another handle's `close` must
-    /// not use the error up, and a writer that goes on would leave a gap.
-    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn unharmed(&self, ino: Ino, handle: u64) -> Result<(), i32> {
-        match self.lost.get(&ino) {
-            Some(at) if *at > handle => Err(libc_eio()),
-            _ => Ok(()),
-        }
-    }
-
-    /// Clone the tokio runtime handle out of the lock for the same
-    /// reason as [`Self::gateway_arc`]. The daemon's deadlock fix
-    /// (issue #64) clones both before dropping the lock and then
-    /// uses them to block on a gateway future.
-    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn rt_arc(&self) -> tokio::runtime::Handle {
-        self.rt.clone()
-    }
-
-    /// Test-only accessor — verifies that gateway-touching ops
-    /// (`unlink`, `delete`) actually round-trip through the gateway,
-    /// not just the local inode tables.
-    #[cfg(test)]
-    pub(crate) fn gateway_ref(&self) -> &G {
-        &self.gateway
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rt_handle(&self) -> &tokio::runtime::Handle {
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
         &self.rt
     }
 
-    /// Block on an async gateway call. Uses `block_in_place` when on a
-    /// tokio multi-thread runtime (tests), or `block_on` when on an OS
-    /// thread (FUSE daemon).
-    ///
-    /// `EIO` as soon as the gate closes (I-CC12).
-    fn block_gateway<F, T>(&self, f: F) -> Result<T, i32>
-    where
-        F: std::future::Future<Output = T>,
-    {
+    /// I-CC12: drop the plaintext that is here: writes that are not sent
+    /// ([`Self::unharmed`] tells their handles), listings and names. Close the
+    /// gate first. Returns what the kernel may have.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn wipe(&self) -> Wiped {
+        let (files, names): (Vec<_>, _) = {
+            let mut nodes = self.nodes();
+            nodes.listings.clear();
+            let names = std::mem::take(&mut nodes.names);
+            nodes.names.wipes = names.wipes + 1;
+            for known in nodes.known.values_mut() {
+                known.names.clear();
+            }
+            let known = nodes.known.iter();
+            let files = known.map(|(ino, k)| (*ino, Arc::clone(&k.written)));
+            (files.collect(), names)
+        };
+        // Not with the lock on all nodes held: a file that is being sent is
+        // locked until its call has ended.
+        for (_, file) in &files {
+            let mut unsent = file.lock();
+            if !unsent.parts.is_empty() {
+                self.lose(&mut unsent);
+            }
+        }
+        Wiped {
+            names: names.of.into_keys().collect(),
+            files: files.into_iter().map(|(ino, _)| ino).collect(),
+        }
+    }
+
+    /// The kernel could not drop this one: keep it for the next wipe.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn still_there(&self, name: NameIn) {
+        self.nodes().names.of.entry(name).or_insert(None);
+    }
+
+    /// A name that the kernel has and need not have.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn excess_name(&self) -> Option<NameIn> {
+        self.nodes().names.excess()
+    }
+
+    /// The kernel asks about a name, so it has it from now on, whatever the
+    /// answer is. Before the server is asked: a wipe tells the kernel to drop
+    /// the name, and that waits for the answer.
+    fn asked(&self, parent: Ino, name: &str) -> Result<AskedFor, i32> {
+        let at = NameIn {
+            parent,
+            name: name.to_owned(),
+        };
+        let mut nodes = self.nodes();
+        // With the nodes locked: a wipe closes the gate and then locks them.
+        self.gate.check()?;
+        if !nodes.names.of.contains_key(&at) {
+            nodes.names.set(at.clone(), None);
+        }
+        let wipes = nodes.names.wipes;
+        Ok(AskedFor { at, wipes })
+    }
+
+    /// Nothing has this name now. The kernel remembers that, too.
+    fn vacant(&self, asked: &AskedFor) {
+        let mut nodes = self.nodes();
+        if nodes.names.wipes == asked.wipes {
+            nodes.names.set(asked.at.clone(), None);
+        }
+    }
+
+    /// What was written and not stored is gone, and every handle open now
+    /// hears of it.
+    fn lose(&self, unsent: &mut Locked<'_>) {
+        unsent.clear();
+        unsent.file.spoilt.store(true, Ordering::SeqCst);
+        unsent.lost = self.losses.fetch_add(1, Ordering::SeqCst) + 1;
+    }
+
+    /// The number that a file handle opened now carries.
+    fn handle(&self) -> u64 {
+        self.losses.load(Ordering::SeqCst)
+    }
+
+    fn nodes(&self) -> MutexGuard<'_, Nodes> {
+        self.nodes.lock().lock_or_die("fuse_fs.nodes")
+    }
+
+    fn node(&self, ino: Ino) -> Result<NodeId, i32> {
+        let nodes = self.nodes();
+        nodes.known.get(&ino).map(|k| k.node).ok_or(libc::ENOENT)
+    }
+
+    fn mode(&self, node: NodeId) -> Option<u32> {
+        self.nodes().modes.get(&node).copied()
+    }
+
+    /// A node that has content.
+    fn file(&self, ino: Ino) -> Result<(NodeId, Arc<Written>), i32> {
+        let nodes = self.nodes();
+        let known = nodes.known.get(&ino).ok_or(libc::ENOENT)?;
+        match known.node.kind() {
+            FileKind::Regular => Ok((known.node, Arc::clone(&known.written))),
+            FileKind::Directory => Err(libc::EISDIR),
+            FileKind::Symlink => Err(libc::EINVAL),
+        }
+    }
+
+    /// `ENOSPC` if no number is left for a new node (I-NG22). Asked before
+    /// something is made.
+    fn room(&self) -> Result<(), i32> {
+        if !inode_successor_exists(self.nodes().next) {
+            tracing::warn!("fuse: inode counter exhausted; refusing (ENOSPC)");
+            return Err(libc::ENOSPC);
+        }
+        Ok(())
+    }
+
+    /// The kernel is about to be given a number for what `attr` says, which
+    /// has the name that was `asked` for. `stored` is the count of
+    /// [`Self::stored`] before the server was asked.
+    fn give(
+        &self,
+        asked: &AskedFor,
+        stored: u64,
+        attr: Option<&np::Attr>,
+    ) -> Result<FileAttr, i32> {
+        let attr = attr.ok_or(libc::EIO)?;
+        let node = attr.node.as_ref().and_then(NodeId::read);
+        let node = node.ok_or(libc::EIO)?;
+        let mut nodes = self.nodes();
+        let ino = if let Some(ino) = nodes.numbers.get(&node) {
+            *ino
+        } else {
+            // I-NG22: no number is given twice, so not the one after the last.
+            if !inode_successor_exists(nodes.next) {
+                return Err(libc::ENOSPC);
+            }
+            let ino = nodes.next;
+            nodes.next = next_monotonic_inode(ino);
+            nodes.numbers.insert(node, ino);
+            let known = Known {
+                node,
+                lookups: 0,
+                pages: None,
+                written: Arc::default(),
+                names: Vec::new(),
+            };
+            nodes.known.insert(ino, known);
+            ino
+        };
+        let known = nodes.known.get_mut(&ino).ok_or(libc::EIO)?;
+        known.lookups += 1;
+        let written = Arc::clone(&known.written);
+        if nodes.names.wipes == asked.wipes {
+            nodes.named(ino, &asked.at);
+        }
+        let mode = nodes.modes.get(&node).copied();
+        drop(nodes);
+        // In this order: what is sent is counted before the end goes.
+        let end = written.end();
+        if written.sent.load(Ordering::SeqCst) > stored {
+            // Written here and stored since the server was asked: `attr` may
+            // be older than that, and the kernel would append at the old end.
+            return self.getattr(ino).inspect_err(|_| self.forget(ino, 1));
+        }
+        Ok(attr_of(ino, node, attr, end, mode))
+    }
+
+    /// The kernel has forgotten `lookups` of the answers that gave it `ino`.
+    pub(crate) fn forget(&self, ino: Ino, lookups: u64) {
+        let mut nodes = self.nodes();
+        let Some(known) = nodes.known.get_mut(&ino) else {
+            return;
+        };
+        known.lookups = known.lookups.saturating_sub(lookups);
+        if known.lookups == 0 && ino != ROOT {
+            if let Some(known) = nodes.known.remove(&ino) {
+                nodes.numbers.remove(&known.node);
+                // The kernel keeps no name of a node that it has forgotten.
+                // But another lookup may have told it since that nothing has the
+                // name, and the kernel remembers that.
+                for name in known.names {
+                    if nodes.names.of.get(&name) == Some(&Some(ino)) {
+                        nodes.names.set(name, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait for a call to the server; `EIO` as soon as the gate closes.
+    fn wait<T>(&self, f: impl std::future::Future<Output = Result<T, i32>>) -> Result<T, i32> {
         let f = self.gate.run(f);
-        if tokio::runtime::Handle::try_current().is_ok() {
-            // On a tokio worker — use block_in_place so we don't panic.
+        let done = if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| self.rt.block_on(f))
         } else {
-            // On an OS thread (FUSE daemon) — block_on directly.
             self.rt.block_on(f)
-        }
+        };
+        done?
     }
 
-    /// Validate that `ino` is a directory (Root or Dir). Returns error if not.
-    fn require_dir(&self, ino: Ino) -> Result<(), i32> {
-        match self.inodes.get(&ino) {
-            Some(InodeEntry::Root | InodeEntry::Dir { .. }) => Ok(()),
-            Some(_) => Err(20), // ENOTDIR
-            None => Err(libc_enoent()),
-        }
+    /// Ask the server for something without content.
+    fn ask<A: serde::de::DeserializeOwned>(
+        &self,
+        verb: &'static str,
+        request: &(impl serde::Serialize + Sync),
+    ) -> Result<A, i32> {
+        self.wait(async { Ok(self.remote.ask(verb, request, &[]).await?.0) })
     }
 
-    /// Get file attributes.
+    /// Get file attributes, with what was written here.
+    ///
+    /// # Errors
+    /// An errno, as from all of these.
     pub fn getattr(&self, ino: Ino) -> Result<FileAttr, i32> {
-        if ino != 1 {
-            self.gate.check()?;
-        }
-        let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
-        Ok(match entry {
-            InodeEntry::Root | InodeEntry::Dir { .. } => FileAttr {
-                ino,
-                size: 0,
-                kind: FileKind::Directory,
+        if ino == ROOT {
+            // Without the server, so that the mount itself can be looked at
+            // while the key is not confirmed.
+            let attr = np::Attr {
                 mode: 0o755,
-                nlink: 2,
-            },
-            InodeEntry::File { size, .. } => FileAttr {
-                ino,
-                size: *size,
-                kind: FileKind::Regular,
-                mode: 0o644,
-                nlink: 1,
-            },
-            InodeEntry::Symlink { target, .. } => FileAttr {
-                ino,
-                size: target.len() as u64,
-                kind: FileKind::Regular,
-                mode: 0o777,
-                nlink: 1,
-            },
-        })
-    }
-
-    /// Look up a name in the given parent directory.
-    ///
-    /// For backwards compatibility, the single-argument form searches
-    /// all entries by name (flat namespace). Use `lookup_in` for proper
-    /// nested directory support.
-    pub fn lookup(&self, name: &str) -> Result<FileAttr, i32> {
-        self.lookup_in(1, name)
-    }
-
-    /// Look up a child by name within a specific parent directory.
-    pub fn lookup_in(&self, parent: Ino, name: &str) -> Result<FileAttr, i32> {
-        self.gate.check()?;
-        self.require_dir(parent)?;
-        let ino = self
-            .children
-            .get(&(parent, name.to_owned()))
-            .ok_or(libc_enoent())?;
-        self.getattr(*ino)
-    }
-
-    /// Read from a file.
-    ///
-    /// If the inode has a dirty buffer (uncommitted writes), serve
-    /// from that buffer so reads see the in-flight modifications.
-    /// Otherwise fall through to the gateway read.
-    pub fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
-        self.gate.check()?;
-        let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
-        let InodeEntry::File { composition_id, .. } = entry else {
-            return Err(libc_eisdir());
-        };
-
-        if let Some(buf) = self.dirty.get(&ino) {
-            #[allow(clippy::cast_possible_truncation)]
-            let start = (offset as usize).min(buf.len());
-            let end = (start + size as usize).min(buf.len());
-            return Ok(buf[start..end].to_vec());
-        }
-
-        self.block_gateway(self.gateway.read(ReadRequest {
-            tenant_id: self.tenant_id,
-            namespace_id: self.namespace_id,
-            composition_id: *composition_id,
-            offset,
-            length: u64::from(size),
-            // I-V3: a FUSE read is a POSIX read; it meets the read floor.
-            surface: kiseki_gateway::ops::ReadSurface::Posix,
-        }))?
-        .map(|r| r.data)
-        .map_err(|_| libc_eio())
-    }
-
-    /// Write data to an existing file at a given offset.
-    ///
-    /// Mutates a per-inode dirty buffer in place. The first write to
-    /// a clean inode populates the buffer (lazy-loading the existing
-    /// composition once if non-empty); subsequent writes splice into
-    /// the buffer locally with no gateway traffic. Bytes are shipped
-    /// to the gateway only on [`Self::flush`] (or implicit close via
-    /// [`Self::release`]).
-    ///
-    /// Bug 9 (GCP 2026-05-04): the previous implementation
-    /// round-tripped the entire file through the gateway on every
-    /// kernel pwrite, producing O(N²) wire traffic.
-    pub fn write(&mut self, ino: Ino, offset: u64, data: &[u8]) -> Result<u32, i32> {
-        self.gate.check()?;
-        let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
-        let (old_size, old_composition_id) = match entry {
-            InodeEntry::File {
-                size,
-                composition_id,
-                ..
-            } => (*size, *composition_id),
-            _ => return Err(libc_eisdir()),
-        };
-
-        // Lazy-load the existing file content into the dirty buffer
-        // on first write. Empty files start with an empty buffer.
-        if !self.dirty.contains_key(&ino) {
-            let initial = if old_size > 0 {
-                self.block_gateway(self.gateway.read(ReadRequest {
-                    tenant_id: self.tenant_id,
-                    namespace_id: self.namespace_id,
-                    composition_id: old_composition_id,
-                    offset: 0,
-                    length: old_size,
-                    // I-V3: the read-modify-write base is a POSIX read.
-                    surface: kiseki_gateway::ops::ReadSurface::Posix,
-                }))?
-                .map(|r| r.data)
-                .map_err(|_| libc_eio())?
-            } else {
-                Vec::new()
+                mtime_nanos_since_epoch: nanos_now(),
+                ..Default::default()
             };
-            self.stored_size.insert(ino, initial.len() as u64);
-            self.dirty.insert(ino, initial);
+            return Ok(attr_of(
+                ROOT,
+                NodeId::ROOT,
+                &attr,
+                0,
+                self.mode(NodeId::ROOT),
+            ));
         }
-        let buf = self.dirty.get_mut(&ino).expect("inserted above");
+        let node = self.node(ino)?;
+        let written = match node.kind() {
+            FileKind::Regular => Some(self.file(ino)?.1),
+            _ => None,
+        };
+        // Before the server is asked: what is sent in between is in its answer.
+        let end = written.as_ref().map_or(0, |w| w.end());
+        let (control, namespace_id) = self.remote.header();
+        let request = np::GetattrRequest {
+            control,
+            namespace_id,
+            node: Some(node.proto()),
+        };
+        let answer: np::GetattrResponse = self.ask("getattr", &request)?;
+        let attr = answer.attr.ok_or(libc::EIO)?;
+        let end = written.map_or(end, |w| w.end().max(end));
+        Ok(attr_of(ino, node, &attr, end, self.mode(node)))
+    }
 
-        #[allow(clippy::cast_possible_truncation)]
-        let start = offset as usize;
-        let end = start + data.len();
-        if end > buf.len() {
-            buf.resize(end, 0);
+    /// Look up a name in the root directory.
+    pub fn lookup(&self, name: &str) -> Result<FileAttr, i32> {
+        self.lookup_in(ROOT, name)
+    }
+
+    /// Look up a name in a directory.
+    pub fn lookup_in(&self, parent: Ino, name: &str) -> Result<FileAttr, i32> {
+        let (control, namespace_id) = self.remote.header();
+        let request = np::PathLookupRequest {
+            control,
+            namespace_id,
+            parent: Some(self.node(parent)?.proto()),
+            name: name.to_owned(),
+        };
+        let (at, stored) = (self.asked(parent, name)?, self.stored());
+        let answer = self.ask::<np::PathLookupResponse>("path_lookup", &request);
+        if answer.is_err() {
+            self.vacant(&at);
         }
-        buf[start..end].copy_from_slice(data);
+        self.give(&at, stored, answer?.attr.as_ref())
+    }
 
-        let new_size = buf.len() as u64;
-        if let Some(InodeEntry::File { size, .. }) = self.inodes.get_mut(&ino) {
-            *size = new_size;
+    /// Open a file. Returns the handle's number, and whether the pages that
+    /// the kernel has of the file are what it holds now (close-to-open,
+    /// ADR-013).
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn open(&self, ino: Ino, truncate: bool) -> Result<(u64, bool), i32> {
+        let attr = if truncate {
+            self.set_size(ino, 0)?
+        } else {
+            self.getattr(ino)?
+        };
+        Ok(self.opened(&attr))
+    }
+
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn opened(&self, attr: &FileAttr) -> (u64, bool) {
+        let mut nodes = self.nodes();
+        let before = nodes.known.get_mut(&attr.ino).and_then(|k| {
+            let spoilt = k.written.spoilt.swap(false, Ordering::SeqCst);
+            k.pages.replace(attr.version).filter(|_| !spoilt)
+        });
+        (self.handle(), before == Some(attr.version))
+    }
+
+    /// `EIO` if writes to the file were lost while `handle` was open. For as
+    /// long as the handle lives: another handle's `close` must not use the
+    /// error up, and a writer that goes on would leave a gap.
+    fn unharmed(unsent: &Unsent, handle: u64) -> Result<(), i32> {
+        if unsent.lost > handle {
+            return Err(libc::EIO);
         }
+        Ok(())
+    }
 
-        #[allow(clippy::cast_possible_truncation)]
-        let written = data.len() as u32;
+    /// Read from a file, with what was written here.
+    pub fn read(&self, ino: Ino, at: u64, size: u32) -> Result<Vec<u8>, i32> {
+        let (node, unsent) = self.file(ino)?;
+        // Before the server is asked: what is sent in between is in its answer.
+        let (written, end) = {
+            let unsent = unsent.lock();
+            self.gate.check()?;
+            (unsent.within(at, size as usize), unsent.end())
+        };
+        let mut data = self.wait(self.fetch(node, at, u64::from(size)))?;
+        // Between the stored end and what was written here are zeros.
+        let known = offset(end.saturating_sub(at).min(u64::from(size)));
+        if data.len() < known {
+            data.resize(known, 0);
+        }
+        for (from, mut bytes) in written {
+            data[from..from + bytes.len()].copy_from_slice(&bytes);
+            bytes.zeroize();
+        }
+        Ok(data)
+    }
+
+    /// What the server has of a file. Shorter only where the file ends: the
+    /// kernel takes a short answer for the end.
+    async fn fetch(&self, node: NodeId, at: u64, size: u64) -> Result<Vec<u8>, i32> {
+        let mut data = Vec::new();
+        loop {
+            let had = data.len() as u64;
+            let (control, namespace_id) = self.remote.header();
+            let request = np::ReadRequest {
+                control,
+                namespace_id,
+                node: Some(node.proto()),
+                offset: at + had,
+                length: size - had,
+            };
+            let (said, mut part): (np::ReadResponse, _) =
+                self.remote.ask("read", &request, &[]).await?;
+            if data.is_empty() {
+                data = part;
+            } else {
+                data.extend_from_slice(&part);
+                part.zeroize();
+            }
+            let now = data.len() as u64;
+            if said.eof || now >= size || now == had {
+                return Ok(data);
+            }
+        }
+    }
+
+    /// Write into a file. It is sent by [`Self::flush`].
+    pub fn write(&self, ino: Ino, at: u64, data: &[u8]) -> Result<u32, i32> {
+        self.write_by(ino, self.handle(), Some(at), data)
+    }
+
+    /// Write at `at`, or without one at the end of the file (`O_APPEND`).
+    pub(crate) fn write_by(
+        &self,
+        ino: Ino,
+        handle: u64,
+        at: Option<u64>,
+        data: &[u8],
+    ) -> Result<u32, i32> {
+        let written = u32::try_from(data.len()).map_err(|_| libc::EINVAL)?;
+        let (node, unsent) = self.file(ino)?;
+        let mut unsent = unsent.lock();
+        // With the file locked: a wipe closes the gate and then locks it.
+        self.gate.check()?;
+        Self::unharmed(&unsent, handle)?;
+        let at = if let Some(at) = at {
+            at
+        } else {
+            // The kernel says where it believes the end to be, and it was told
+            // so when the file was opened, or last looked at.
+            let stored = match unsent.stored {
+                Some(stored) => stored,
+                None => self.wait(self.stored_attr(node))?.size,
+            };
+            unsent.stored = Some(stored);
+            stored.max(unsent.end())
+        };
+        at.checked_add(data.len() as u64).ok_or(libc::EFBIG)?;
+        if !data.is_empty() {
+            unsent.put(at, data);
+        }
         Ok(written)
     }
 
-    /// Flush a file's dirty buffer to the gateway as a new composition,
-    /// updating the inode's `composition_id`. No-op if the inode has
-    /// no dirty data.
-    ///
-    /// Called directly by tests and the in-process kiseki-client API.
-    /// The FUSE daemon uses [`Self::flush_take_buffer`] +
-    /// [`Self::flush_apply_response`] instead so the daemon can drop
-    /// its `RwLock` across the slow gateway call (FUSE p99 fix).
-    pub fn flush(&mut self, ino: Ino) -> Result<(), i32> {
-        let Some(req) = self.flush_take_buffer(ino) else {
+    /// What the server says about a file.
+    async fn stored_attr(&self, node: NodeId) -> Result<np::Attr, i32> {
+        let (control, namespace_id) = self.remote.header();
+        let request = np::GetattrRequest {
+            control,
+            namespace_id,
+            node: Some(node.proto()),
+        };
+        let answer: np::GetattrResponse = self.remote.ask("getattr", &request, &[]).await?.0;
+        answer.attr.ok_or(libc::EIO)
+    }
+
+    fn stored(&self) -> u64 {
+        self.stored.load(Ordering::SeqCst)
+    }
+
+    /// Send what was written to the file. The server has stored it when this
+    /// returns, so whoever opens the file next, anywhere, sees it.
+    pub fn flush(&self, ino: Ino) -> Result<(), i32> {
+        self.flush_by(ino, self.handle())
+    }
+
+    pub(crate) fn flush_by(&self, ino: Ino, handle: u64) -> Result<(), i32> {
+        let (node, written) = self.file(ino)?;
+        let mut unsent = written.lock();
+        Self::unharmed(&unsent, handle)?;
+        if unsent.parts.is_empty() {
             return Ok(());
-        };
-        let Ok(Ok(resp)) = self.block_gateway(self.gateway.write(req)) else {
-            self.lose_writes(ino);
-            return Err(libc_eio());
-        };
-        self.flush_apply_response(ino, &resp)
-    }
-
-    /// Phase 1 of the daemon-orchestrated flush: pop the dirty
-    /// buffer (under exclusive lock) and return a ready-to-send
-    /// `WriteRequest`. `None` when the inode has no buffered data
-    /// (no-op flush).
-    ///
-    /// The daemon calls this with the `RwLock` write lock held for
-    /// the few microseconds it takes to mutate `self.dirty`, then
-    /// drops the lock before [`Self::block_gateway`] / the gateway
-    /// call. See `kiseki_client::fuse_daemon::FuseDaemon::flush`.
-    pub(crate) fn flush_take_buffer(&mut self, ino: Ino) -> Option<WriteRequest> {
-        let buf = self.dirty.remove(&ino)?;
-        Some(WriteRequest {
-            tenant_id: self.tenant_id,
-            namespace_id: self.namespace_id,
-            data: buf,
-            name: None,
-            conditional: None,
-            workflow_ref: None,
-            idempotency_key: None,
-
-            forwarded_from_node: None,
-            comp_id_override: None,
-            tier: None,
-            // ADR-047: FUSE is POSIX close-to-open (ADR-013) — NEVER
-            // decoupled; always synchronous.
-            surface: WriteSurface::Fuse,
-            continues: None,
-            content_type: None,
-        })
-    }
-
-    /// Phase 3 of the daemon-orchestrated flush: persist the
-    /// gateway's `composition_id` onto the inode (under exclusive
-    /// lock).
-    ///
-    /// # Errors
-    /// `EIO` if a wipe came between the gateway's answer and this: it gave
-    /// the write up as lost and told the open handles, so it stays lost.
-    pub(crate) fn flush_apply_response(
-        &mut self,
-        ino: Ino,
-        resp: &WriteResponse,
-    ) -> Result<(), i32> {
-        // No write came in between: the daemon holds them back.
-        self.stored_size.remove(&ino).ok_or(libc_eio())?;
-        if let Some(InodeEntry::File { composition_id, .. }) = self.inodes.get_mut(&ino) {
-            *composition_id = resp.composition_id;
         }
+        // Whoever else wants to change the file waits. A reader does, too:
+        // until the answer is there, the server may have the old content.
+        let sent = self.wait(self.send(node, &unsent));
+        match sent {
+            Ok(()) => {
+                let count = self.stored.fetch_add(1, Ordering::SeqCst) + 1;
+                written.sent.store(count, Ordering::SeqCst);
+                unsent.clear();
+            }
+            // Whether it arrived is not known, or it cannot be stored.
+            Err(_) => self.lose(&mut unsent),
+        }
+        sent
+    }
+
+    async fn send(&self, node: NodeId, unsent: &Unsent) -> Result<(), i32> {
+        let parts = unsent.parts.iter().flat_map(|(start, part)| {
+            let pieces = part.chunks(PART).enumerate();
+            pieces.map(move |(n, piece)| (start + (n * PART) as u64, piece))
+        });
+        let parts: Vec<_> = parts.collect();
+        let stable = parts.len() == 1;
+        for _ in 0..SENDS {
+            let mut held_since = None;
+            let mut lost = false;
+            for (at, piece) in &parts {
+                let (control, namespace_id) = self.remote.header();
+                let request = np::WriteRequest {
+                    control,
+                    namespace_id,
+                    node: Some(node.proto()),
+                    offset: *at,
+                    data: Vec::new(),
+                    stable,
+                };
+                let sent = self.remote.ask("write", &request, piece).await?;
+                let answer: np::WriteResponse = sent.0;
+                lost |=
+                    held_since.get_or_insert_with(|| answer.verifier.clone()) != &answer.verifier;
+            }
+            if stable {
+                return Ok(());
+            }
+            let verifier = self.sync(node).await?;
+            if !lost && held_since == Some(verifier) {
+                return Ok(());
+            }
+            // The server lost some of it before it was stored.
+        }
+        Err(libc::EIO)
+    }
+
+    async fn sync(&self, node: NodeId) -> Result<Vec<u8>, i32> {
+        let (control, namespace_id) = self.remote.header();
+        let request = np::FsyncRequest {
+            control,
+            namespace_id,
+            node: Some(node.proto()),
+        };
+        let done = self.remote.ask("fsync", &request, &[]).await?;
+        let answer: np::FsyncResponse = done.0;
+        Ok(answer.verifier)
+    }
+
+    /// `fsync(2)`: all that was written to the file, by whomever, is on disk.
+    pub fn fsync(&self, ino: Ino) -> Result<(), i32> {
+        self.fsync_by(ino, self.handle())
+    }
+
+    pub(crate) fn fsync_by(&self, ino: Ino, handle: u64) -> Result<(), i32> {
+        self.flush_by(ino, handle)?;
+        let (node, _) = self.file(ino)?;
+        self.wait(self.sync(node)).map(|_| ())
+    }
+
+    /// Set the permission bits. They are kept for as long as the mount lives,
+    /// and nothing is decided by them.
+    pub fn setattr(&self, ino: Ino, mode: Option<u32>) -> Result<FileAttr, i32> {
+        let mut attr = self.getattr(ino)?;
+        if let Some(mode) = mode {
+            let node = self.node(ino)?;
+            attr.mode = mode & 0o7777;
+            self.nodes().modes.insert(node, attr.mode);
+        }
+        Ok(attr)
+    }
+
+    /// Set the size of a file.
+    pub fn set_size(&self, ino: Ino, size: u64) -> Result<FileAttr, i32> {
+        let (node, unsent) = self.file(ino)?;
+        let mut unsent = unsent.lock();
+        let (control, namespace_id) = self.remote.header();
+        let request = np::SetattrRequest {
+            control,
+            namespace_id,
+            node: Some(node.proto()),
+            update: Some(np::AttrUpdate { size: Some(size) }),
+        };
+        let done = self.wait(self.remote.ask_once("setattr", &request))?;
+        let attr = if let Some(np::SetattrResponse { attr }) = done {
+            attr.ok_or(libc::EIO)?
+        } else {
+            let attr = self.wait(self.stored_attr(node))?;
+            Some(attr).filter(|a| a.size == size).ok_or(libc::EIO)?
+        };
+        unsent.cut(size);
+        Ok(attr_of(ino, node, &attr, unsent.end(), self.mode(node)))
+    }
+
+    /// Write a new file into the root directory.
+    pub fn create(&self, name: &str, data: Vec<u8>) -> Result<Ino, i32> {
+        self.create_in(ROOT, name, data)
+    }
+
+    /// Write a new file into a directory.
+    pub fn create_in(&self, parent: Ino, name: &str, mut data: Vec<u8>) -> Result<Ino, i32> {
+        let made = self.open_by_name(parent, name, CreateMode::Exclusive)?;
+        self.write(made.ino, 0, &data)?;
+        data.zeroize();
+        self.flush(made.ino)?;
+        Ok(made.ino)
+    }
+
+    /// Open a file by its name, or make it.
+    pub fn open_by_name(&self, parent: Ino, name: &str, mode: CreateMode) -> Result<FileAttr, i32> {
+        self.room()?;
+        let (control, namespace_id) = self.remote.header();
+        let (mode, verifier) = match mode {
+            CreateMode::Open => (np::CreateMode::Open, Vec::new()),
+            CreateMode::Truncate => (np::CreateMode::Truncate, Vec::new()),
+            CreateMode::Exclusive => {
+                let by = uuid::Uuid::new_v4();
+                (np::CreateMode::Exclusive, by.as_bytes()[..8].to_vec())
+            }
+        };
+        let request = np::CreateRequest {
+            control,
+            namespace_id,
+            parent: Some(self.node(parent)?.proto()),
+            name: name.to_owned(),
+            mode: mode.into(),
+            verifier,
+        };
+        let (at, stored) = (self.asked(parent, name)?, self.stored());
+        let there = if mode == np::CreateMode::Truncate {
+            let done = self.wait(self.remote.ask_once("create", &request))?;
+            if let Some(np::CreateResponse { attr, .. }) = done {
+                attr
+            } else {
+                let there = self.found(parent, name)?;
+                Some(there.filter(|a| a.size == 0).ok_or(libc::EIO)?)
+            }
+        } else {
+            self.ask::<np::CreateResponse>("create", &request)?.attr
+        };
+        let mut attr = self.give(&at, stored, there.as_ref())?;
+        if mode == np::CreateMode::Truncate {
+            // What was written to it here goes, too.
+            let (_, unsent) = self.file(attr.ino)?;
+            unsent.lock().clear();
+            attr.size = there.map_or(0, |a| a.size);
+        }
+        Ok(attr)
+    }
+
+    /// Remove a file or a symlink from the root directory.
+    pub fn unlink(&self, name: &str) -> Result<(), i32> {
+        self.unlink_in(ROOT, name)
+    }
+
+    /// Remove a file or a symlink from a directory.
+    pub fn unlink_in(&self, parent: Ino, name: &str) -> Result<(), i32> {
+        let (control, namespace_id) = self.remote.header();
+        let request = np::UnlinkRequest {
+            control,
+            namespace_id,
+            parent: Some(self.node(parent)?.proto()),
+            name: name.to_owned(),
+        };
+        let at = self.asked(parent, name)?;
+        let done = self.wait(self.remote.ask_once("unlink", &request))?;
+        if !done.is_some_and(|np::UnlinkResponse {}| true) {
+            self.is_gone(parent, name)?;
+        }
+        self.vacant(&at);
         Ok(())
     }
 
-    /// Drop a file's content, as `O_TRUNC` does. Stored with the next flush.
+    /// What is in the root directory.
+    pub fn readdir(&self) -> Result<Vec<DirEntry>, i32> {
+        self.readdir_in(ROOT)
+    }
+
+    /// What is in a directory.
+    pub fn readdir_in(&self, dir: Ino) -> Result<Vec<DirEntry>, i32> {
+        let node = self.node(dir)?;
+        let dot = |id, name: &str| DirEntry {
+            id,
+            name: name.to_owned(),
+            kind: FileKind::Directory,
+        };
+        // Which directory this one is in only the kernel knows, and it
+        // answers `..` itself.
+        let mut entries = vec![dot(node.number(), "."), dot(ROOT, "..")];
+        let mut after = String::new();
+        loop {
+            let (control, namespace_id) = self.remote.header();
+            let request = np::ReadDirRequest {
+                control,
+                namespace_id,
+                node: Some(node.proto()),
+                after: after.clone(),
+            };
+            let part: np::ReadDirResponse = self.ask("read_dir", &request)?;
+            if let Some(last) = part.entries.last() {
+                after.clone_from(&last.name);
+            }
+            let more = part.more && !part.entries.is_empty();
+            let part = part.entries.into_iter().filter_map(|entry| {
+                let node = NodeId::read(entry.node.as_ref()?)?;
+                Some(DirEntry {
+                    id: node.number(),
+                    name: entry.name,
+                    kind: node.kind(),
+                })
+            });
+            entries.extend(part);
+            if !more {
+                return Ok(entries);
+            }
+        }
+    }
+
+    /// The number of an open directory.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn empty(&mut self, ino: Ino) -> Result<(), i32> {
-        use zeroize::Zeroize as _;
-        self.gate.check()?;
-        let size = match self.inodes.get_mut(&ino) {
-            Some(InodeEntry::File { size, .. }) => size,
-            Some(_) => return Err(libc_eisdir()),
-            None => return Err(libc_enoent()),
-        };
-        if *size == 0 {
-            return Ok(());
-        }
-        self.stored_size.entry(ino).or_insert(*size);
-        *size = 0;
-        if let Some(mut old) = self.dirty.insert(ino, Vec::new()) {
-            old.zeroize();
-        }
-        Ok(())
+    pub(crate) fn open_listing(&self) -> u64 {
+        let mut nodes = self.nodes();
+        nodes.next_listing += 1;
+        nodes.next_listing
     }
 
-    /// POSIX `fsync(2)` semantics: drain the dirty buffer through
-    /// the gateway AND force the gateway's backing stores
-    /// (composition fjall, chunk-store device) to fsync. Distinct
-    /// from `flush(2)` (called on `close(2)`), which has no
-    /// durability guarantee per POSIX.
-    ///
-    /// Without this method, the eventual-durability optimization
-    /// (composition fjall at `PersistMode::Buffer`, chunk store with
-    /// `sync_per_write=false`) would silently weaken `fsync(2)` —
-    /// the call would return before bytes hit stable storage.
-    /// `gateway.fsync_pending()` triggers all registered fsync
-    /// hooks server-side, so the call only returns after every
-    /// backing store has fsynced.
-    pub fn fsync(&mut self, ino: Ino) -> Result<(), i32> {
-        // Phase 1: same as flush — drain dirty buffer through the
-        // gateway. After this returns, the composition is in the
-        // server's fjall (perhaps still in the WAL if eventual).
-        self.flush(ino)?;
-        // Phase 2: force durability of the just-written composition
-        // and any other recent writes. One fsync call covers all
-        // pending writes — fjall's persist is per-database, not
-        // per-row.
-        self.block_gateway(self.gateway.fsync_pending())?
-            .map_err(|_| libc_eio())?;
-        Ok(())
-    }
-
-    /// Write a new file (create + write) under the given parent directory.
-    ///
-    /// The single-argument `create(name, data)` form creates under root (inode 1).
-    /// Use `create_in` for nested directory support.
-    pub fn create(&mut self, name: &str, data: Vec<u8>) -> Result<Ino, i32> {
-        self.create_in(1, name, data)
-    }
-
-    /// Create a file under a specific parent directory.
-    ///
-    /// Direct path used by tests / in-process callers. The FUSE
-    /// daemon goes through [`Self::create_build_request`] +
-    /// [`Self::create_apply_response`] so the daemon can drop its
-    /// `RwLock` across the gateway call.
-    pub fn create_in(&mut self, parent: Ino, name: &str, data: Vec<u8>) -> Result<Ino, i32> {
-        let req = self.create_build_request(parent, name, data)?;
-        let size = req.data.len() as u64;
-        let resp = self
-            .block_gateway(self.gateway.write(req))?
-            .map_err(|e| gateway_err_to_errno(&e))?;
-        self.create_apply_response(parent, name, size, &resp)
-    }
-
-    /// Phase 1 of the daemon-orchestrated create: validate parent +
-    /// uniqueness and build the `WriteRequest` (under shared lock).
-    /// **No state change** — `self.next_ino`, `inodes`, `children`
-    /// are mutated only in [`Self::create_apply_response`] after
-    /// the gateway succeeds.
-    ///
-    /// The daemon takes the `RwLock` for read here so concurrent
-    /// `flush_take_buffer` callers (which need exclusive write
-    /// lock) wait, but parallel `create_build_request` callers
-    /// proceed concurrently. The actual gateway call runs lock-free.
-    pub fn create_build_request(
+    /// What the open directory `handle` holds; as it is now if it is read
+    /// `from_start`, and else as it was then, so that no name is skipped.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn listing(
         &self,
-        parent: Ino,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<WriteRequest, i32> {
+        dir: Ino,
+        handle: u64,
+        from_start: bool,
+    ) -> Result<Arc<Vec<DirEntry>>, i32> {
         self.gate.check()?;
-        self.require_dir(parent)?;
-        if self.children.contains_key(&(parent, name.to_owned())) {
-            return Err(17); // EEXIST
+        let held = self.nodes().listings.get(&handle).cloned();
+        if !from_start {
+            // A wipe took it. Where the program was in it means nothing in
+            // another one.
+            return held.ok_or(libc::EIO);
         }
-        // I-NG22 (19a review F3): refuse before the gateway write, so an
-        // exhausted counter does not leak a composition per retry. The
-        // apply step re-checks under the write lock (`allocate_ino`).
-        if !kiseki_proto::native_gateway_kernel::inode_successor_exists(self.next_ino) {
-            return Err(28); // ENOSPC
-        }
-        Ok(WriteRequest {
-            tenant_id: self.tenant_id,
-            namespace_id: self.namespace_id,
-            data,
-            name: None,
-            conditional: None,
-            workflow_ref: None,
-            idempotency_key: None,
-
-            forwarded_from_node: None,
-            comp_id_override: None,
-            tier: None,
-            // ADR-047: FUSE is POSIX close-to-open (ADR-013) — NEVER
-            // decoupled; always synchronous.
-            surface: WriteSurface::Fuse,
-            continues: None,
-            content_type: None,
-        })
-    }
-
-    /// Phase 3 of the daemon-orchestrated create: assign an inode +
-    /// register the parent → child link with the `composition_id`
-    /// the gateway just returned (under exclusive lock).
-    ///
-    /// Re-checks uniqueness because between the `build_request`
-    /// (read lock) and `apply_response` (write lock) another
-    /// concurrent caller may have created the same name. Returns
-    /// `EEXIST` in that case; caller is responsible for surfacing
-    /// it (the orphaned composition the gateway minted will be
-    /// GC'd by the chunk-refcount sweep).
-    pub fn create_apply_response(
-        &mut self,
-        parent: Ino,
-        name: &str,
-        size: u64,
-        resp: &WriteResponse,
-    ) -> Result<Ino, i32> {
+        let entries = Arc::new(self.readdir_in(dir)?);
+        let mut nodes = self.nodes();
+        // With the nodes locked: a wipe closes the gate and then locks them.
         self.gate.check()?;
-        if self.children.contains_key(&(parent, name.to_owned())) {
-            return Err(17); // EEXIST raced
-        }
-        let ino = self.allocate_ino()?;
-        self.inodes.insert(
-            ino,
-            InodeEntry::File {
-                parent,
-                name: name.to_owned(),
-                composition_id: resp.composition_id,
-                size,
-            },
-        );
-        self.children.insert((parent, name.to_owned()), ino);
-        Ok(ino)
+        nodes.listings.insert(handle, Arc::clone(&entries));
+        Ok(entries)
     }
 
-    /// Remove a file from the root directory.
-    pub fn unlink(&mut self, name: &str) -> Result<(), i32> {
-        self.unlink_in(1, name)
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn close_listing(&self, handle: u64) {
+        self.nodes().listings.remove(&handle);
     }
 
-    /// Remove a file from a specific parent directory.
-    ///
-    /// Phase 15c.7: bridges the FUSE unlink to `gateway.delete()` so
-    /// the composition is removed from the cluster store, not just
-    /// the local inode table. For File entries we capture the
-    /// `composition_id`, drive `gateway.delete(...)` through the
-    /// runtime, and only on success commit the local removal.
-    /// Symlinks and directories don't carry a `composition_id` (the
-    /// directory tree is local in this FUSE adapter), so they only
-    /// need the local removal.
-    pub fn unlink_in(&mut self, parent: Ino, name: &str) -> Result<(), i32> {
-        self.require_dir(parent)?;
-        let ino = *self
-            .children
-            .get(&(parent, name.to_owned()))
-            .ok_or(libc_enoent())?;
+    /// Create a directory in the root directory.
+    pub fn mkdir(&self, name: &str) -> Result<Ino, i32> {
+        self.mkdir_in(ROOT, name).map(|attr| attr.ino)
+    }
 
-        // Capture the composition_id (if this is a File) before we
-        // touch the gateway — we don't want a half-mutated state if
-        // the gateway delete returns an error.
-        let composition_id = match self.inodes.get(&ino) {
-            Some(InodeEntry::File { composition_id, .. }) => Some(*composition_id),
-            Some(_) => None,
-            None => return Err(libc_enoent()),
+    /// Create a directory in another one.
+    pub fn mkdir_in(&self, parent: Ino, name: &str) -> Result<FileAttr, i32> {
+        self.room()?;
+        let (control, namespace_id) = self.remote.header();
+        let request = np::MkdirRequest {
+            control,
+            namespace_id,
+            parent: Some(self.node(parent)?.proto()),
+            name: name.to_owned(),
         };
+        let (at, stored) = (self.asked(parent, name)?, self.stored());
+        let answer: np::MkdirResponse = self.ask("mkdir", &request)?;
+        self.give(&at, stored, answer.attr.as_ref())
+    }
 
-        if let Some(composition_id) = composition_id {
-            self.block_gateway(self.gateway.delete(
-                self.tenant_id,
-                self.namespace_id,
-                composition_id,
-            ))?
-            .map_err(|e| gateway_err_to_errno(&e))?;
+    /// Remove an empty directory from the root directory.
+    pub fn rmdir(&self, name: &str) -> Result<(), i32> {
+        self.rmdir_in(ROOT, name)
+    }
+
+    /// Remove an empty directory from another one.
+    pub fn rmdir_in(&self, parent: Ino, name: &str) -> Result<(), i32> {
+        let (control, namespace_id) = self.remote.header();
+        let request = np::RmdirRequest {
+            control,
+            namespace_id,
+            parent: Some(self.node(parent)?.proto()),
+            name: name.to_owned(),
+        };
+        let at = self.asked(parent, name)?;
+        let done = self.wait(self.remote.ask_once("rmdir", &request))?;
+        if !done.is_some_and(|np::RmdirResponse {}| true) {
+            self.is_gone(parent, name)?;
         }
-
-        self.children.remove(&(parent, name.to_owned()));
-        self.inodes.remove(&ino);
-        self.lose_writes(ino);
+        self.vacant(&at);
         Ok(())
     }
 
-    /// List directory entries for the given directory inode.
-    ///
-    /// The no-argument form lists the root directory (inode 1).
-    #[must_use]
-    pub fn readdir(&self) -> Vec<DirEntry> {
-        self.readdir_in(1)
+    /// Rename something within the root directory.
+    pub fn rename(&self, old_name: &str, new_name: &str) -> Result<(), i32> {
+        self.rename_in(ROOT, old_name, ROOT, new_name)
     }
 
-    /// List directory entries for a specific directory.
-    #[must_use]
-    pub fn readdir_in(&self, dir_ino: Ino) -> Vec<DirEntry> {
-        let parent_ino = match self.inodes.get(&dir_ino) {
-            Some(InodeEntry::Root) => dir_ino, // root's parent is itself
-            Some(InodeEntry::Dir { parent, .. }) => *parent,
-            _ => return Vec::new(),
-        };
-
-        let mut entries = vec![
-            DirEntry {
-                ino: dir_ino,
-                name: ".".into(),
-                kind: FileKind::Directory,
-            },
-            DirEntry {
-                ino: parent_ino,
-                name: "..".into(),
-                kind: FileKind::Directory,
-            },
-        ];
-
-        // Iterate children of this directory.
-        for (&ino, entry) in &self.inodes {
-            if entry.parent() != Some(dir_ino) {
-                continue;
-            }
-            match entry {
-                InodeEntry::File { name, .. } | InodeEntry::Symlink { name, .. } => {
-                    entries.push(DirEntry {
-                        ino,
-                        name: name.clone(),
-                        kind: FileKind::Regular,
-                    });
-                }
-                InodeEntry::Dir { name, .. } => {
-                    entries.push(DirEntry {
-                        ino,
-                        name: name.clone(),
-                        kind: FileKind::Directory,
-                    });
-                }
-                InodeEntry::Root => {}
-            }
-        }
-
-        entries
-    }
-
-    /// Create a directory under root.
-    pub fn mkdir(&mut self, name: &str) -> Result<Ino, i32> {
-        self.mkdir_in(1, name)
-    }
-
-    /// Create a directory under a specific parent.
-    pub fn mkdir_in(&mut self, parent: Ino, name: &str) -> Result<Ino, i32> {
-        self.gate.check()?;
-        self.require_dir(parent)?;
-
-        if self.children.contains_key(&(parent, name.to_owned())) {
-            return Err(17); // EEXIST
-        }
-
-        let ino = self.allocate_ino()?;
-        self.inodes.insert(
-            ino,
-            InodeEntry::Dir {
-                parent,
-                name: name.to_owned(),
-            },
-        );
-        self.children.insert((parent, name.to_owned()), ino);
-        Ok(ino)
-    }
-
-    /// Remove a directory from root.
-    pub fn rmdir(&mut self, name: &str) -> Result<(), i32> {
-        self.rmdir_in(1, name)
-    }
-
-    /// Remove a directory from a specific parent.
-    pub fn rmdir_in(&mut self, parent: Ino, name: &str) -> Result<(), i32> {
-        self.require_dir(parent)?;
-        let ino = *self
-            .children
-            .get(&(parent, name.to_owned()))
-            .ok_or(libc_enoent())?;
-        if !matches!(self.inodes.get(&ino), Some(InodeEntry::Dir { .. })) {
-            return Err(20); // ENOTDIR
-        }
-        // Check directory is empty.
-        let has_children = self.children.keys().any(|(p, _)| *p == ino);
-        if has_children {
-            return Err(39); // ENOTEMPTY (macOS) / 66 on some systems
-        }
-        self.children.remove(&(parent, name.to_owned()));
-        self.inodes.remove(&ino);
-        self.lose_writes(ino);
-        Ok(())
-    }
-
-    /// Rename a file or directory within the root directory.
-    pub fn rename(&mut self, old_name: &str, new_name: &str) -> Result<(), i32> {
-        self.rename_in(1, old_name, 1, new_name)
-    }
-
-    /// Rename a file or directory, possibly moving between parents.
+    /// Rename something, also into another directory.
     pub fn rename_in(
-        &mut self,
+        &self,
         old_parent: Ino,
         old_name: &str,
         new_parent: Ino,
         new_name: &str,
     ) -> Result<(), i32> {
-        self.gate.check()?;
-        self.require_dir(old_parent)?;
-        self.require_dir(new_parent)?;
-
-        let ino = self
-            .children
-            .remove(&(old_parent, old_name.to_owned()))
-            .ok_or(libc_enoent())?;
-
-        // Update the name (and parent) in the inode entry.
-        if let Some(entry) = self.inodes.get_mut(&ino) {
-            match entry {
-                InodeEntry::File { name, parent, .. }
-                | InodeEntry::Dir { name, parent }
-                | InodeEntry::Symlink { name, parent, .. } => {
-                    new_name.clone_into(name);
-                    *parent = new_parent;
-                }
-                InodeEntry::Root => return Err(libc_eio()),
+        let (control, namespace_id) = self.remote.header();
+        let request = np::RenameRequest {
+            control,
+            namespace_id,
+            src_parent: Some(self.node(old_parent)?.proto()),
+            src_name: old_name.to_owned(),
+            dst_parent: Some(self.node(new_parent)?.proto()),
+            dst_name: new_name.to_owned(),
+        };
+        let old = self.asked(old_parent, old_name)?;
+        let new = self.asked(new_parent, new_name)?;
+        let node = self.nodes().names.of.get(&old.at).copied().flatten();
+        let done = self.wait(self.remote.ask_once("rename_within_shard", &request))?;
+        if !done.is_some_and(|np::RenameResponse {}| true) {
+            // Whether it was done is not known. It was if the name leads to
+            // the same thing now.
+            self.is_gone(old_parent, old_name)?;
+            let there = self.found(new_parent, new_name)?;
+            let there = there.and_then(|attr| NodeId::read(attr.node.as_ref()?));
+            if there.is_none() || there != node.and_then(|ino| self.node(ino).ok()) {
+                return Err(libc::EIO);
             }
         }
-        // Remove any existing entry at new_name (overwrite semantics).
-        if let Some(old_ino) = self.children.remove(&(new_parent, new_name.to_owned())) {
-            self.inodes.remove(&old_ino);
-            self.lose_writes(old_ino);
+        // The kernel moves the name, too.
+        self.vacant(&old);
+        let mut nodes = self.nodes();
+        if nodes.names.wipes == new.wipes {
+            match node {
+                Some(ino) => nodes.named(ino, &new.at),
+                None => nodes.names.set(new.at.clone(), None),
+            }
         }
-        self.children.insert((new_parent, new_name.to_owned()), ino);
         Ok(())
     }
 
-    /// Set file attributes (mode only for now).
-    pub fn setattr(&mut self, ino: Ino, _mode: Option<u32>) -> Result<FileAttr, i32> {
-        // Attributes are computed, not stored (in-memory FS).
-        // Return current attributes unchanged.
-        self.getattr(ino)
-    }
-
-    /// Create a symbolic link under root.
-    pub fn symlink(&mut self, name: &str, target: &str) -> Result<Ino, i32> {
-        self.symlink_in(1, name, target)
-    }
-
-    /// Create a symbolic link under a specific parent.
-    pub fn symlink_in(&mut self, parent: Ino, name: &str, target: &str) -> Result<Ino, i32> {
-        self.gate.check()?;
-        self.require_dir(parent)?;
-        if self.children.contains_key(&(parent, name.to_owned())) {
-            return Err(17); // EEXIST
+    /// Whether a name was removed whose removal had no answer. `EIO` if it is
+    /// there, or if that is not known either.
+    fn is_gone(&self, parent: Ino, name: &str) -> Result<(), i32> {
+        match self.found(parent, name)? {
+            None => Ok(()),
+            Some(_) => Err(libc::EIO),
         }
-        let ino = self.allocate_ino()?;
-        self.inodes.insert(
-            ino,
-            InodeEntry::Symlink {
-                parent,
-                name: name.to_owned(),
-                target: target.to_owned(),
-            },
-        );
-        self.children.insert((parent, name.to_owned()), ino);
-        Ok(ino)
     }
 
-    /// Read a symbolic link target.
+    /// What has this name on the server.
+    fn found(&self, parent: Ino, name: &str) -> Result<Option<np::Attr>, i32> {
+        let (control, namespace_id) = self.remote.header();
+        let request = np::PathLookupRequest {
+            control,
+            namespace_id,
+            parent: Some(self.node(parent)?.proto()),
+            name: name.to_owned(),
+        };
+        match self.ask::<np::PathLookupResponse>("path_lookup", &request) {
+            Err(libc::ENOENT) => Ok(None),
+            answer => answer?.attr.map(Some).ok_or(libc::EIO),
+        }
+    }
+
+    /// Create a symlink in the root directory.
+    pub fn symlink(&self, name: &str, target: &str) -> Result<Ino, i32> {
+        self.symlink_in(ROOT, name, target).map(|attr| attr.ino)
+    }
+
+    /// Create a symlink in a directory.
+    pub fn symlink_in(&self, parent: Ino, name: &str, target: &str) -> Result<FileAttr, i32> {
+        self.room()?;
+        let (control, namespace_id) = self.remote.header();
+        let request = np::SymlinkRequest {
+            control,
+            namespace_id,
+            parent: Some(self.node(parent)?.proto()),
+            name: name.to_owned(),
+            target: target.to_owned(),
+        };
+        let (at, stored) = (self.asked(parent, name)?, self.stored());
+        let answer: np::SymlinkResponse = self.ask("symlink", &request)?;
+        self.give(&at, stored, answer.attr.as_ref())
+    }
+
+    /// Where a symlink leads.
     pub fn readlink(&self, ino: Ino) -> Result<String, i32> {
-        self.gate.check()?;
-        let entry = self.inodes.get(&ino).ok_or(libc_enoent())?;
-        match entry {
-            InodeEntry::Symlink { target, .. } => Ok(target.clone()),
-            _ => Err(22), // EINVAL
+        let node = self.node(ino)?;
+        if node.kind() != FileKind::Symlink {
+            return Err(libc::EINVAL);
         }
+        let (control, namespace_id) = self.remote.header();
+        let request = np::ReadlinkRequest {
+            control,
+            namespace_id,
+            node: Some(node.proto()),
+        };
+        let answer: np::ReadlinkResponse = self.ask("readlink", &request)?;
+        Ok(answer.target)
     }
 }
 
-fn libc_enoent() -> i32 {
-    2 // ENOENT
-}
-pub(crate) fn libc_eio() -> i32 {
-    5 // EIO
-}
-fn libc_eisdir() -> i32 {
-    21 // EISDIR
-}
-fn libc_erofs() -> i32 {
-    30 // EROFS — POSIX.1-2024 §<errno.h>; Linux ABI.
+fn nanos_now() -> u64 {
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    u64::try_from(now.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Map a `GatewayError` to a POSIX errno (Linux ABI).
-pub(crate) fn gateway_err_to_errno(e: &kiseki_gateway::error::GatewayError) -> i32 {
-    use kiseki_gateway::error::GatewayError;
-    match e {
-        GatewayError::ReadOnlyNamespace => libc_erofs(),
-        // Any other gateway failure surfaces as EIO at the FUSE
-        // boundary. Fine-grained mapping (ENOSPC, EACCES) is
-        // future work tracked by the POSIX semantics catalog row.
-        _ => libc_eio(),
+/// `attr` of a node, of which `end` bytes or fewer are written here.
+fn attr_of(ino: Ino, node: NodeId, attr: &np::Attr, end: u64, mode: Option<u32>) -> FileAttr {
+    let kind = node.kind();
+    FileAttr {
+        ino,
+        id: node.number(),
+        size: attr.size.max(end),
+        kind,
+        mode: mode.unwrap_or(attr.mode & 0o7777),
+        nlink: if kind == FileKind::Directory { 2 } else { 1 },
+        modified: std::time::UNIX_EPOCH
+            + std::time::Duration::from_nanos(attr.mtime_nanos_since_epoch),
+        version: attr.version,
     }
 }
 
@@ -1016,13 +1390,18 @@ pub fn fuse_endpoint_refusal(endpoint: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::posix::CallError;
     use kiseki_chunk::store::ChunkStore;
     use kiseki_common::ids::ShardId;
     use kiseki_common::tenancy::KeyEpoch;
     use kiseki_composition::composition::CompositionStore;
     use kiseki_composition::namespace::Namespace;
     use kiseki_crypto::keys::SystemMasterKey;
+    use kiseki_gateway::error::GatewayError;
     use kiseki_gateway::mem_gateway::InMemoryGateway;
+    use kiseki_gateway::ops::TenantKeyState;
 
     fn test_tenant() -> OrgId {
         OrgId(uuid::Uuid::from_u128(100))
@@ -1032,78 +1411,816 @@ mod tests {
         NamespaceId(uuid::Uuid::from_u128(200))
     }
 
-    /// The gateway has stored the write, but a wipe gives it up before the
-    /// mount notes that: the file is what it was, and the flush fails.
-    #[test]
-    fn a_wipe_before_the_answer_is_noted_loses_the_write() {
-        let mut fs = setup_fuse();
-        let ino = fs.create("f", b"old".to_vec()).unwrap();
-        fs.write(ino, 0, b"longer than old").unwrap();
-        let req = fs.flush_take_buffer(ino).unwrap();
-        let resp = fs.block_gateway(fs.gateway.write(req)).unwrap().unwrap();
-        fs.wipe(false);
-        assert_eq!(fs.flush_apply_response(ino, &resp), Err(libc_eio()));
-        assert_eq!(fs.getattr(ino).unwrap().size, 3);
-        assert_eq!(fs.read(ino, 0, 64).unwrap(), b"old");
-    }
-
-    fn setup_fuse() -> KisekiFuse<InMemoryGateway> {
+    fn gateway(read_only: bool) -> Arc<InMemoryGateway> {
         let compositions = CompositionStore::new();
         compositions.add_namespace(Namespace {
             id: test_namespace(),
             tenant_id: test_tenant(),
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            read_only: false,
+            read_only,
             versioning_enabled: false,
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
-
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
             read_staleness_pref_ms: None,
         });
-        let chunks = ChunkStore::new();
+        let chunks = kiseki_chunk::arc_async(ChunkStore::new());
         let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let gateway =
-            InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
-
-        KisekiFuse::new(gateway, test_tenant(), test_namespace())
+        Arc::new(InMemoryGateway::new(compositions, chunks, master_key))
     }
 
-    /// I-NG22, Phase 19a: an exhausted inode counter refuses every
-    /// creator with ENOSPC and changes nothing; it never wraps to 0 or
-    /// hands out an inode twice. The last inode below the limit is
-    /// still allocated.
+    fn mount(gateway: &Arc<InMemoryGateway>) -> KisekiFuse {
+        KisekiFuse::new(Arc::clone(gateway), test_tenant(), test_namespace())
+    }
+
+    fn setup_fuse() -> KisekiFuse {
+        mount(&gateway(false))
+    }
+
+    /// What a mount asked, and how many bytes went each way.
+    #[derive(Default)]
+    struct Asked {
+        verbs: Mutex<Vec<&'static str>>,
+        sent: AtomicU64,
+        received: AtomicU64,
+        /// The server restarts before the next `fsync`.
+        restart: AtomicBool,
+        /// A `read` answers this many bytes at most.
+        at_most: Mutex<Option<u64>>,
+        /// This verb does not reach the server while it is here.
+        held: Mutex<Option<&'static str>>,
+        /// This verb's answer does not come back while it is here.
+        answer_held: Mutex<Option<&'static str>>,
+        answered: Mutex<Vec<&'static str>>,
+        /// The next answer to this verb is lost, and this runs then.
+        #[allow(clippy::type_complexity)]
+        lost: Mutex<Option<(&'static str, Box<dyn FnOnce() + Send>)>>,
+    }
+
+    impl Asked {
+        fn lose(&self, verb: &'static str, then: impl FnOnce() + Send + 'static) {
+            *self.lost.lock().unwrap() = Some((verb, Box::new(then)));
+        }
+
+        /// `verb` was done, and its answer is held.
+        fn wait_answered(&self, verb: &str, times: usize) {
+            let began = std::time::Instant::now();
+            let done = || {
+                let verbs = self.answered.lock().unwrap();
+                verbs.iter().filter(|v| **v == verb).count()
+            };
+            while done() < times {
+                assert!(began.elapsed().as_secs() < 20, "{verb}: {times}");
+                std::thread::yield_now();
+            }
+        }
+
+        fn count(&self, verb: &str) -> usize {
+            let verbs = self.verbs.lock().unwrap();
+            verbs.iter().filter(|v| **v == verb).count()
+        }
+
+        fn wait_for(&self, verb: &str, times: usize) {
+            let began = std::time::Instant::now();
+            while self.count(verb) < times {
+                assert!(began.elapsed().as_secs() < 20, "{verb}: {times}");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    struct Spy {
+        inner: Mutex<Arc<Embedded>>,
+        gateway: Arc<InMemoryGateway>,
+        asked: Arc<Asked>,
+    }
+
+    #[async_trait::async_trait]
+    impl PosixServer for Spy {
+        async fn call(
+            &self,
+            verb: &'static str,
+            mut meta: Vec<u8>,
+            bulk: Vec<u8>,
+        ) -> Result<(Vec<u8>, Vec<u8>), CallError> {
+            self.asked.verbs.lock().unwrap().push(verb);
+            while *self.asked.held.lock().unwrap() == Some(verb) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let at_most = *self.asked.at_most.lock().unwrap();
+            if let Some(most) = at_most.filter(|_| verb == "read") {
+                let mut request: np::ReadRequest = postcard::from_bytes(&meta).unwrap();
+                request.length = request.length.min(most);
+                meta = postcard::to_allocvec(&request).unwrap();
+            }
+            self.asked
+                .sent
+                .fetch_add(bulk.len() as u64, Ordering::SeqCst);
+            if verb == "fsync" && self.asked.restart.swap(false, Ordering::SeqCst) {
+                let new = Embedded::new(Arc::new(Arc::clone(&self.gateway)), test_tenant());
+                *self.inner.lock().unwrap() = Arc::new(new);
+            }
+            let server = Arc::clone(&self.inner.lock().unwrap());
+            let answer = server.call(verb, meta, bulk).await?;
+            self.asked.answered.lock().unwrap().push(verb);
+            while *self.asked.answer_held.lock().unwrap() == Some(verb) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let lost = {
+                let mut lost = self.asked.lost.lock().unwrap();
+                lost.take_if(|(v, _)| *v == verb)
+            };
+            if let Some((_, then)) = lost {
+                std::thread::spawn(then).join().unwrap();
+                return Err(CallError::NoAnswer);
+            }
+            let received = answer.1.len() as u64;
+            self.asked.received.fetch_add(received, Ordering::SeqCst);
+            Ok(answer)
+        }
+        async fn tenant_key_state(&self, t: OrgId) -> Result<TenantKeyState, GatewayError> {
+            self.gateway.tenant_key_state(t).await
+        }
+    }
+
+    fn spied() -> (KisekiFuse, Arc<Asked>) {
+        spied_on(gateway(false))
+    }
+
+    fn spied_on(gateway: Arc<InMemoryGateway>) -> (KisekiFuse, Arc<Asked>) {
+        let asked = Arc::new(Asked::default());
+        let server = Embedded::new(Arc::new(Arc::clone(&gateway)), test_tenant());
+        let spy = Spy {
+            inner: Mutex::new(Arc::new(server)),
+            gateway,
+            asked: Arc::clone(&asked),
+        };
+        let fs = KisekiFuse::connected(spy, test_tenant(), test_namespace());
+        (fs, asked)
+    }
+
+    fn names(fs: &KisekiFuse, dir: Ino) -> Vec<String> {
+        let entries = fs.readdir_in(dir).unwrap();
+        let names = entries.iter().map(|e| e.name.clone());
+        names.filter(|n| n != "." && n != "..").collect()
+    }
+
+    /// The names are the namespace's, not the mount's: a mount that comes
+    /// later, and one that is there at the same time, has them, too.
+    #[test]
+    fn two_mounts_have_the_same_files() {
+        let gateway = gateway(false);
+        let (a, b) = (mount(&gateway), mount(&gateway));
+        let dir = a.mkdir("dir").unwrap();
+        a.create_in(dir, "file", b"from a".to_vec()).unwrap();
+        a.symlink("link", "dir/file").unwrap();
+
+        let dir_b = b.lookup("dir").unwrap();
+        assert_eq!(dir_b.kind, FileKind::Directory);
+        let file = b.lookup_in(dir_b.ino, "file").unwrap();
+        assert_eq!(b.read(file.ino, 0, 64).unwrap(), b"from a");
+        assert_eq!(names(&b, dir_b.ino), ["file"]);
+        assert_eq!(
+            b.readlink(b.lookup("link").unwrap().ino).unwrap(),
+            "dir/file"
+        );
+        assert_eq!(file.id, a.lookup_in(dir, "file").unwrap().id);
+
+        b.rename_in(dir_b.ino, "file", 1, "moved").unwrap();
+        drop(b);
+        assert_eq!(a.lookup_in(dir, "file").unwrap_err(), libc::ENOENT);
+        assert_eq!(names(&a, dir), [""; 0]);
+        a.rmdir("dir").unwrap();
+        let c = mount(&gateway);
+        let moved = c.lookup("moved").unwrap();
+        assert_eq!(c.read(moved.ino, 0, 64).unwrap(), b"from a");
+        c.unlink("moved").unwrap();
+        assert_eq!(names(&a, 1), ["link"]);
+    }
+
+    /// Each sends what it wrote, not the file as it knows it.
+    #[test]
+    fn two_mounts_that_write_one_file_keep_both_writes() {
+        let gateway = gateway(false);
+        let (a, b) = (mount(&gateway), mount(&gateway));
+        let on_a = a.create("f", b"....".to_vec()).unwrap();
+        let on_b = b.lookup("f").unwrap().ino;
+        a.write(on_a, 0, b"A").unwrap();
+        b.write(on_b, 3, b"B").unwrap();
+        b.flush(on_b).unwrap();
+        a.flush(on_a).unwrap();
+        for (fs, ino) in [(&a, on_a), (&b, on_b)] {
+            assert_eq!(fs.read(ino, 0, 9).unwrap(), b"A..B");
+        }
+    }
+
+    /// Close-to-open: who opens the file after another mount stored it may
+    /// not keep the pages it has.
+    #[test]
+    fn an_open_keeps_the_pages_only_of_the_same_content() {
+        let gateway = gateway(false);
+        let (a, b) = (mount(&gateway), mount(&gateway));
+        let on_a = a.create("f", b"one".to_vec()).unwrap();
+        let on_b = b.lookup("f").unwrap().ino;
+        assert!(!b.open(on_b, false).unwrap().1, "it has no pages yet");
+        assert!(b.open(on_b, false).unwrap().1);
+        a.write(on_a, 0, b"two").unwrap();
+        a.flush(on_a).unwrap();
+        assert!(!b.open(on_b, false).unwrap().1, "the pages are old");
+        assert!(b.open(on_b, false).unwrap().1);
+        assert!(!b.open(on_b, true).unwrap().1, "it was emptied");
+        assert_eq!(a.getattr(on_a).unwrap().size, 0);
+    }
+
+    /// A write of several parts is stored by one `fsync`. If the server
+    /// restarts before it, the parts are gone and are sent again.
+    #[test]
+    fn parts_that_the_server_lost_are_sent_again() {
+        let (fs, asked) = spied();
+        let ino = fs.create("f", Vec::new()).unwrap();
+        for (at, data) in [(0, b"first"), (100, b"other")] {
+            fs.write(ino, at, data).unwrap();
+        }
+        asked.restart.store(true, Ordering::SeqCst);
+        fs.flush(ino).unwrap();
+        let stored = fs.read(ino, 0, 200).unwrap();
+        assert_eq!(
+            (&stored[..5], &stored[100..]),
+            (&b"first"[..], &b"other"[..])
+        );
+        assert!(!asked.restart.load(Ordering::SeqCst));
+    }
+
+    /// A short answer is the end of the file to a program.
+    #[test]
+    fn a_read_is_short_only_at_the_end_of_the_file() {
+        let (fs, asked) = spied();
+        let ino = fs.create("f", b"0123456789".to_vec()).unwrap();
+        // Nobody wrote what lies between: zeros, before it is sent and after.
+        fs.write(ino, 14, b"far").unwrap();
+        for most in [None, Some(3)] {
+            *asked.at_most.lock().unwrap() = most;
+            assert_eq!(fs.read(ino, 0, 64).unwrap(), b"0123456789\0\0\0\0far");
+            assert_eq!(fs.read(ino, 8, 4).unwrap(), b"89\0\0");
+            assert_eq!(fs.read(ino, 11, 2).unwrap(), b"\0\0");
+            assert_eq!(fs.read(ino, 17, 2).unwrap(), b"");
+        }
+        fs.flush(ino).unwrap();
+        assert_eq!(fs.read(ino, 0, 64).unwrap(), b"0123456789\0\0\0\0far");
+    }
+
+    /// While a file is sent the server may have the old content, so who reads
+    /// it here waits. Other files, and reads of one, go on.
+    #[test]
+    fn a_file_being_sent_is_not_its_old_content() {
+        let (fs, asked) = spied();
+        let ino = fs.create("f", b"old".to_vec()).unwrap();
+        let other = fs.create("g", b"other".to_vec()).unwrap();
+        fs.write(ino, 0, b"new").unwrap();
+        let sent = asked.count("write");
+        *asked.held.lock().unwrap() = Some("write");
+        std::thread::scope(|threads| {
+            threads.spawn(|| fs.flush(ino).unwrap());
+            asked.wait_for("write", sent + 1);
+            let reader = threads.spawn(|| fs.read(ino, 0, 9).unwrap());
+            assert_eq!(fs.read(other, 0, 9).unwrap(), b"other");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!reader.is_finished());
+            *asked.held.lock().unwrap() = None;
+            assert_eq!(reader.join().unwrap(), b"new");
+        });
+    }
+
+    /// The kernel appends at the size that it was told last. A lookup whose
+    /// answer is older than a flush here must not take the size back, and one
+    /// during a flush does not wait for it.
+    #[test]
+    fn a_lookup_during_a_flush_has_the_new_size() {
+        let (fs, asked) = spied();
+        let ino = fs.create("f", Vec::new()).unwrap();
+        fs.write(ino, 0, b"stored").unwrap();
+        *asked.held.lock().unwrap() = Some("write");
+        std::thread::scope(|threads| {
+            threads.spawn(|| fs.flush(ino).unwrap());
+            asked.wait_for("write", 1);
+            assert_eq!(fs.lookup("f").unwrap().size, 6);
+            assert_eq!(fs.getattr(ino).unwrap().size, 6);
+
+            *asked.answer_held.lock().unwrap() = Some("path_lookup");
+            let looker = threads.spawn(|| fs.lookup("f").unwrap().size);
+            // It has size 0 from the server, and the flush ends before it is
+            // handed on.
+            asked.wait_answered("path_lookup", 2);
+            *asked.held.lock().unwrap() = None;
+            asked.wait_answered("write", 1);
+            while fs.nodes().known[&ino].written.end() != 0 {
+                std::thread::yield_now();
+            }
+            *asked.answer_held.lock().unwrap() = None;
+            assert_eq!(looker.join().unwrap(), 6);
+        });
+    }
+
+    /// `O_APPEND`: the kernel says where it believes the end to be. Another
+    /// mount has appended since.
+    #[test]
+    fn an_append_goes_to_the_end_that_the_file_has_now() {
+        let gateway = gateway(false);
+        let (a, b) = (mount(&gateway), mount(&gateway));
+        let f = a.create("log", b"a1 ".to_vec()).unwrap();
+        let g = b.lookup("log").unwrap().ino;
+        let append = |fs: &KisekiFuse, ino, what: &[u8]| {
+            fs.write_by(ino, fs.handle(), None, what).unwrap();
+        };
+        append(&b, g, b"b1 ");
+        append(&b, g, b"b2 ");
+        b.flush(g).unwrap();
+        append(&a, f, b"a2 ");
+        a.flush(f).unwrap();
+        append(&b, g, b"b3 ");
+        b.flush(g).unwrap();
+        assert_eq!(a.read(f, 0, 64).unwrap(), b"a1 b1 b2 a2 b3 ");
+        // Behind a gap that was written here.
+        a.write(f, 20, b"x").unwrap();
+        append(&a, f, b"y");
+        assert_eq!(&a.read(f, 15, 64).unwrap(), b"\0\0\0\0\0xy");
+        a.set_size(f, 3).unwrap();
+        append(&a, f, b"z");
+        a.flush(f).unwrap();
+        assert_eq!(b.read(g, 0, 64).unwrap(), b"a1 z");
+    }
+
+    /// The server did it, and the answer was lost. Sent again, it would hit
+    /// what somebody else has made under the name since.
+    #[test]
+    fn a_name_change_without_an_answer_is_not_sent_again() {
+        let gateway = gateway(false);
+        let b = Arc::new(mount(&gateway));
+        let (a, asked) = spied_on(Arc::clone(&gateway));
+        let make = |name: &'static str| {
+            let b = Arc::clone(&b);
+            move || _ = b.create(name, b"new".to_vec()).unwrap()
+        };
+        let content = |name: &str| b.read(b.lookup(name)?.ino, 0, 9);
+
+        a.create("f", b"old".to_vec()).unwrap();
+        asked.lose("unlink", make("f"));
+        // It cannot know whose the file is that is there.
+        assert_eq!(a.unlink("f").unwrap_err(), libc::EIO);
+        assert_eq!(content("f").unwrap(), b"new");
+        // Nothing is there: done, whoever did it.
+        asked.lose("unlink", || ());
+        a.unlink("f").unwrap();
+        assert_eq!(content("f").unwrap_err(), libc::ENOENT);
+
+        a.create("x", b"old".to_vec()).unwrap();
+        asked.lose("rename_within_shard", make("x"));
+        assert_eq!(a.rename("x", "y").unwrap_err(), libc::EIO);
+        assert_eq!(content("y").unwrap(), b"old");
+        assert_eq!(content("x").unwrap(), b"new");
+        a.lookup("x").unwrap();
+        asked.lose("rename_within_shard", || ());
+        a.rename("x", "z").unwrap();
+        assert_eq!(content("z").unwrap(), b"new");
+
+        a.mkdir("d").unwrap();
+        let other = Arc::clone(&b);
+        asked.lose("rmdir", move || _ = other.mkdir("d").unwrap());
+        assert_eq!(a.rmdir("d").unwrap_err(), libc::EIO);
+        assert_eq!(b.lookup("d").unwrap().kind, FileKind::Directory);
+        assert_eq!(asked.count("unlink"), 2);
+        assert_eq!(asked.count("rename_within_shard"), 2);
+        assert_eq!(asked.count("rmdir"), 1);
+    }
+
+    /// The same for a file that is cut: another client has written to it since.
+    #[test]
+    fn a_cut_without_an_answer_is_not_sent_again() {
+        let gateway = gateway(false);
+        let b = Arc::new(mount(&gateway));
+        let (a, asked) = spied_on(Arc::clone(&gateway));
+        let f = a.create("f", b"old words".to_vec()).unwrap();
+        let g = b.lookup("f").unwrap().ino;
+        let write = || {
+            let b = Arc::clone(&b);
+            move || {
+                b.write_by(g, b.handle(), None, b"new").unwrap();
+                b.flush(g).unwrap();
+            }
+        };
+        let content = || b.read(g, 0, 64).unwrap();
+
+        asked.lose("setattr", write());
+        assert_eq!(a.set_size(f, 3).unwrap_err(), libc::EIO);
+        assert_eq!(content(), b"oldnew");
+        asked.lose("setattr", || ());
+        assert_eq!(a.set_size(f, 1).unwrap().size, 1);
+        assert_eq!(content(), b"o");
+
+        let empty = || a.open_by_name(ROOT, "f", CreateMode::Truncate);
+        asked.lose("create", write());
+        assert_eq!(empty().unwrap_err(), libc::EIO);
+        assert_eq!(content(), b"new");
+        asked.lose("create", || ());
+        assert_eq!(empty().unwrap().size, 0);
+        assert_eq!(content(), b"");
+    }
+
+    /// The answer to a question from before a wipe is not a name that the
+    /// kernel has, and the mount does not keep it.
+    #[test]
+    fn an_answer_after_a_wipe_is_not_remembered() {
+        for there in [true, false] {
+            let (fs, asked) = spied();
+            if there {
+                fs.create("f", Vec::new()).unwrap();
+            }
+            let at = fs.asked(ROOT, "f").unwrap();
+            let attr = fs.wait(fs.stored_attr(fs.node(ROOT).unwrap())).unwrap();
+            fs.gate().set_closed(true);
+            fs.wipe();
+            fs.gate().set_closed(false);
+            if there {
+                fs.give(&at, fs.stored(), Some(&attr)).unwrap();
+            } else {
+                fs.vacant(&at);
+            }
+            assert!(fs.wipe().names.is_empty(), "there: {there}");
+            drop(asked);
+        }
+    }
+
+    /// I-CC12: the kernel was told that nothing has the name, and then an older
+    /// answer that something does. It may remember either.
+    #[test]
+    fn a_name_of_nothing_outlives_an_older_answer() {
+        let gateway = gateway(false);
+        let (fs, asked) = spied_on(Arc::clone(&gateway));
+        let ino = fs.create("f", Vec::new()).unwrap();
+        *asked.answer_held.lock().unwrap() = Some("path_lookup");
+        std::thread::scope(|threads| {
+            let older = threads.spawn(|| fs.lookup("f").unwrap());
+            asked.wait_answered("path_lookup", 1);
+            mount(&gateway).unlink("f").unwrap();
+            fs.vacant(&fs.asked(ROOT, "f").unwrap());
+            *asked.answer_held.lock().unwrap() = None;
+            assert_eq!(older.join().unwrap().ino, ino);
+        });
+        fs.forget(ino, 2);
+        assert!(fs.wipe().names.iter().any(|n| n.name == "f"));
+    }
+
+    /// I-CC12: the kernel forgets a node while it asks for its name again.
+    /// It has the name after that, also if nothing has it any more.
+    #[test]
+    fn a_name_looked_up_while_its_node_is_forgotten_is_wiped() {
+        for removed in [false, true] {
+            let gateway = gateway(false);
+            let (fs, asked) = spied_on(Arc::clone(&gateway));
+            let ino = fs.create("f", Vec::new()).unwrap();
+            if removed {
+                mount(&gateway).unlink("f").unwrap();
+            }
+            *asked.held.lock().unwrap() = Some("path_lookup");
+            std::thread::scope(|threads| {
+                let looker = threads.spawn(|| fs.lookup("f"));
+                asked.wait_for("path_lookup", 1);
+                fs.forget(ino, 1);
+                *asked.held.lock().unwrap() = None;
+                assert_eq!(looker.join().unwrap().is_err(), removed);
+            });
+            fs.gate().set_closed(true);
+            let names = fs.wipe().names;
+            assert!(names.iter().any(|n| n.name == "f"), "removed: {removed}");
+        }
+    }
+
+    /// A file that is renamed over and over has one name.
+    #[test]
+    fn old_names_of_a_file_are_let_go() {
+        let gateway = gateway(false);
+        let (fs, other) = (mount(&gateway), mount(&gateway));
+        let ino = fs.create("n0", Vec::new()).unwrap();
+        for n in 1..20 {
+            let (from, to) = (format!("n{}", n - 1), format!("n{n}"));
+            if n % 2 == 0 {
+                fs.rename(&from, &to).unwrap();
+            } else {
+                other.rename(&from, &to).unwrap();
+                assert!(fs.lookup(&from).is_err());
+                assert_eq!(fs.lookup(&to).unwrap().ino, ino);
+            }
+        }
+        assert_eq!(fs.nodes().known[&ino].names.len(), 1);
+    }
+
+    /// A wipe takes the listing of an open directory. The program's place in
+    /// it means nothing in another one.
+    #[test]
+    fn a_listing_that_was_wiped_is_not_read_on() {
+        let fs = setup_fuse();
+        fs.create("a", Vec::new()).unwrap();
+        let handle = fs.open_listing();
+        fs.listing(ROOT, handle, true).unwrap();
+        fs.gate().set_closed(true);
+        fs.wipe();
+        fs.gate().set_closed(false);
+        assert_eq!(fs.listing(ROOT, handle, false).unwrap_err(), libc::EIO);
+        fs.listing(ROOT, handle, true).unwrap();
+        fs.listing(ROOT, handle, false).unwrap();
+    }
+
+    /// The kernel asks from several threads. All of their reads are on their
+    /// way at once.
+    #[test]
+    fn reads_do_not_wait_for_each_other() {
+        let (fs, asked) = spied();
+        let ino = fs.create("f", b"data".to_vec()).unwrap();
+        *asked.held.lock().unwrap() = Some("read");
+        std::thread::scope(|threads| {
+            let readers: Vec<_> = (0..4)
+                .map(|_| threads.spawn(|| fs.read(ino, 0, 9).unwrap()))
+                .collect();
+            asked.wait_for("read", 4);
+            *asked.held.lock().unwrap() = None;
+            for reader in readers {
+                assert_eq!(reader.join().unwrap(), b"data");
+            }
+        });
+    }
+
+    /// `fsync(2)` asks the server, also if nothing is left to send.
+    #[test]
+    fn an_fsync_reaches_the_server() {
+        let (fs, asked) = spied();
+        let ino = fs.create("f", b"data".to_vec()).unwrap();
+        asked.verbs.lock().unwrap().clear();
+        fs.fsync(ino).unwrap();
+        assert_eq!(*asked.verbs.lock().unwrap(), ["fsync"]);
+    }
+
+    /// I-V3: whatever a mount asks is a POSIX verb, so the server's POSIX
+    /// read floor comes before each answer.
+    #[test]
+    fn a_mount_asks_only_posix_verbs() {
+        let (fs, asked) = spied();
+        let ino = fs.create("f", b"hello".to_vec()).unwrap();
+        fs.write(ino, 5, b"!").unwrap();
+        assert_eq!(fs.read(ino, 0, 9).unwrap(), b"hello!");
+        fs.fsync(ino).unwrap();
+        fs.set_size(ino, 2).unwrap();
+        fs.symlink("l", "f").unwrap();
+        fs.mkdir("d").unwrap();
+        fs.rename("f", "g").unwrap();
+        fs.rmdir("d").unwrap();
+        fs.unlink("l").unwrap();
+        fs.readdir().unwrap();
+        let mut verbs = asked.verbs.lock().unwrap().clone();
+        verbs.sort_unstable();
+        verbs.dedup();
+        let expected = [
+            "create",
+            "fsync",
+            "mkdir",
+            "read",
+            "read_dir",
+            "rename_within_shard",
+            "rmdir",
+            "setattr",
+            "symlink",
+            "unlink",
+            "write",
+        ];
+        assert_eq!(verbs, expected);
+    }
+
+    /// I-CC12: a wipe drops what is not sent, and its writer hears of it.
+    #[test]
+    fn a_wipe_drops_what_is_not_sent() {
+        let fs = setup_fuse();
+        let ino = fs.create("f", b"old".to_vec()).unwrap();
+        let (handle, _) = fs.open(ino, false).unwrap();
+        fs.write_by(ino, handle, Some(0), b"longer than old")
+            .unwrap();
+        fs.gate().set_closed(true);
+        assert!(fs.wipe().files.contains(&ino));
+        assert_eq!(fs.read(ino, 0, 64), Err(libc::EIO));
+        fs.gate().set_closed(false);
+        assert_eq!(fs.getattr(ino).unwrap().size, 3);
+        assert_eq!(fs.read(ino, 0, 64).unwrap(), b"old");
+        assert_eq!(fs.flush_by(ino, handle), Err(libc::EIO));
+        assert_eq!(fs.write_by(ino, handle, Some(0), b"x"), Err(libc::EIO));
+        let (handle, _) = fs.open(ino, false).unwrap();
+        fs.write_by(ino, handle, Some(0), b"new").unwrap();
+        fs.flush_by(ino, handle).unwrap();
+    }
+
+    /// I-CC12: a wipe returns every name that the kernel may have: of what is
+    /// there, and those that it was told are of nothing.
+    #[test]
+    fn a_wipe_has_every_name_that_the_kernel_was_given() {
+        let gateway = gateway(false);
+        let fs = mount(&gateway);
+        let dir = fs.mkdir("dir").unwrap();
+        fs.create_in(dir, "made", b"x".to_vec()).unwrap();
+        fs.create("renamed", b"x".to_vec()).unwrap();
+        fs.rename_in(ROOT, "renamed", dir, "moved").unwrap();
+        fs.create("removed", b"x".to_vec()).unwrap();
+        fs.unlink("removed").unwrap();
+        fs.symlink("link", "target").unwrap();
+        mount(&gateway).create("theirs", b"x".to_vec()).unwrap();
+        fs.lookup("theirs").unwrap();
+        assert_eq!(fs.lookup("missing").unwrap_err(), libc::ENOENT);
+        let forgotten = fs.create("forgotten", b"x".to_vec()).unwrap();
+        fs.forget(forgotten, 1);
+        fs.readdir().unwrap();
+
+        fs.gate().set_closed(true);
+        assert_eq!(fs.lookup("too late").unwrap_err(), libc::EIO);
+        let names = |wiped: Wiped| {
+            let names = wiped.names.iter().map(|n| (n.parent, n.name.clone()));
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names
+        };
+        let root = [
+            "dir",
+            "forgotten",
+            "link",
+            "missing",
+            "removed",
+            "renamed",
+            "theirs",
+        ];
+        let mut expected: Vec<_> = root.iter().map(|n| (ROOT, (*n).to_owned())).collect();
+        expected.extend(["made", "moved"].map(|n| (dir, n.to_owned())));
+        assert_eq!(names(fs.wipe()), expected);
+        assert_eq!(names(fs.wipe()), []);
+        // The kernel could not drop one.
+        let parent = dir;
+        fs.still_there(NameIn {
+            parent,
+            name: "made".to_owned(),
+        });
+        assert_eq!(names(fs.wipe()), [(dir, "made".to_owned())]);
+    }
+
+    /// The names that nothing has are the ones that the kernel does not say
+    /// it has forgotten.
+    #[test]
+    fn names_of_nothing_do_not_pile_up() {
+        let fs = setup_fuse();
+        for n in 0..ABSENT {
+            fs.asked(ROOT, &format!("no {n}")).unwrap();
+        }
+        fs.create("no 0", Vec::new()).unwrap();
+        assert!(fs.excess_name().is_none());
+        for n in 0..2 {
+            fs.asked(ROOT, &format!("more {n}")).unwrap();
+        }
+        // "no 0" is a file's by now.
+        assert_eq!(fs.excess_name().unwrap().name, "no 1");
+        assert!(fs.excess_name().is_none());
+        assert!(fs.nodes().names.of.len() <= ABSENT + 1);
+    }
+
+    /// I-NG22, Phase 19a: no number is given twice; without another one,
+    /// nothing is made on the server either.
     #[test]
     fn an_exhausted_inode_counter_refuses_with_enospc() {
-        const ENOSPC: i32 = 28;
-        let mut fs = setup_fuse();
-        fs.next_ino = u64::MAX - 1;
-        let last = fs.mkdir("last").expect("the last inode below the limit");
+        let gateway = gateway(false);
+        let fs = mount(&gateway);
+        mount(&gateway).create("theirs", Vec::new()).unwrap();
+        fs.nodes().next = u64::MAX - 1;
+        let last = fs.mkdir("last").expect("the last number below the limit");
         assert_eq!(last, u64::MAX - 1);
-        assert_eq!(fs.next_ino, u64::MAX);
+        let known = fs.nodes().known.len();
+        assert_eq!(fs.mkdir("d"), Err(libc::ENOSPC));
+        assert_eq!(fs.symlink("l", "target"), Err(libc::ENOSPC));
+        assert_eq!(fs.create("f", b"x".to_vec()), Err(libc::ENOSPC));
+        let left = names(&fs, 1);
+        assert_eq!(left, ["last", "theirs"], "a refused create made something");
+        assert_eq!(fs.lookup("theirs").unwrap_err(), libc::ENOSPC);
+        assert_eq!(fs.nodes().known.len(), known);
+        assert_eq!(fs.nodes().next, u64::MAX);
+        assert_eq!(fs.lookup("last").unwrap().ino, last, "a known node has one");
+    }
 
-        let before = fs.inodes.len();
-        assert_eq!(fs.mkdir("d"), Err(ENOSPC));
-        assert_eq!(fs.symlink("l", "target"), Err(ENOSPC));
-        assert_eq!(fs.create("f", b"x".to_vec()), Err(ENOSPC));
-        assert_eq!(
-            fs.inodes.len(),
-            before,
-            "a refused create left an inode behind"
-        );
-        assert_eq!(fs.next_ino, u64::MAX, "a refused create moved the counter");
-        assert!(
-            !fs.inodes.contains_key(&0),
-            "the counter wrapped to inode 0"
-        );
-        assert!(fs.lookup("d").is_err() && fs.lookup("l").is_err());
-        // Review F3: the refusal comes before the gateway write, so no
-        // composition is minted and orphaned per retry.
-        assert_eq!(
-            fs.create_build_request(1, "g", b"x".to_vec()).map(|_| ()),
-            Err(ENOSPC),
-            "an exhausted counter reached the gateway"
-        );
+    /// The kernel says when it has forgotten a node; its number is not used
+    /// again.
+    #[test]
+    fn a_forgotten_node_gets_another_number() {
+        let fs = setup_fuse();
+        let ino = fs.create("f", b"x".to_vec()).unwrap();
+        assert_eq!(fs.lookup("f").unwrap().ino, ino);
+        fs.forget(ino, 1);
+        assert!(fs.getattr(ino).is_ok(), "the kernel still knows it");
+        fs.forget(ino, 1);
+        assert_eq!(fs.getattr(ino).unwrap_err(), libc::ENOENT);
+        assert!(fs.lookup("f").unwrap().ino > ino);
+        fs.forget(1, 99);
+        assert!(fs.getattr(1).is_ok(), "the root stays");
+    }
+
+    /// Writes in any order become the bytes that a file would hold.
+    #[test]
+    fn unsent_parts_hold_what_was_written() {
+        let mut unsent = Unsent::default();
+        let mut file = [0u8; 64];
+        let mut written = [false; 64];
+        for (n, (at, len)) in [
+            (10, 5),
+            (20, 5),
+            (14, 7),
+            (30, 2),
+            (0, 40),
+            (39, 3),
+            (50, 4),
+            (52, 9),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let data = vec![u8::try_from(n + 1).unwrap(); len];
+            unsent.put(at as u64, &data);
+            file[at..at + len].copy_from_slice(&data);
+            written[at..at + len].fill(true);
+            let mut seen = [false; 64];
+            for (from, bytes) in unsent.within(0, 64) {
+                assert_eq!(bytes, file[from..from + bytes.len()], "after write {n}");
+                seen[from..from + bytes.len()].fill(true);
+            }
+            assert_eq!(seen, written, "after write {n}");
+        }
+        assert_eq!(unsent.parts.keys().copied().collect::<Vec<_>>(), [0, 50]);
+        assert_eq!(unsent.within(41, 11), [(0, vec![6]), (9, vec![7, 7])]);
+        unsent.cut(51);
+        assert_eq!((unsent.end(), unsent.parts.len()), (51, 2));
+        unsent.cut(42);
+        assert_eq!((unsent.end(), unsent.parts.len()), (42, 1));
+    }
+
+    /// I-V3 (adversary F3): FUSE over the S3 listener is refused; the
+    /// native transport is not.
+    #[test]
+    fn a_fuse_mount_over_http_is_refused() {
+        assert!(super::fuse_endpoint_refusal("http://storage-1:9000").is_some());
+        assert!(super::fuse_endpoint_refusal("https://storage-1:9000").is_some());
+        assert!(super::fuse_endpoint_refusal("kiseki://storage-1:9103").is_none());
+    }
+
+    /// Bug 9 (GCP 2026-05-04): many small writes are sent as the bytes that
+    /// were written, once, and nothing is read for them.
+    #[test]
+    fn small_write_does_not_re_ship_whole_file() {
+        let (fs, asked) = spied();
+        let ino = fs.create("big.bin", Vec::new()).unwrap();
+        // The kernel splits a 4 MiB write into 32 of 128 KiB.
+        let piece = vec![7u8; 128 * 1024];
+        for i in 0..32u64 {
+            fs.write(ino, i * piece.len() as u64, &piece).unwrap();
+        }
+        fs.flush(ino).unwrap();
+        assert_eq!(asked.sent.load(Ordering::SeqCst), 4 * 1024 * 1024);
+        fs.write(ino, 0, b"x").unwrap();
+        fs.flush(ino).unwrap();
+        assert_eq!(asked.sent.load(Ordering::SeqCst), 4 * 1024 * 1024 + 1);
+        assert_eq!(asked.received.load(Ordering::SeqCst), 0);
+    }
+
+    /// Phase 15c.7: what is unlinked is gone from the cluster.
+    #[test]
+    fn unlink_removes_composition_from_gateway() {
+        let gateway = gateway(false);
+        let fs = mount(&gateway);
+        let stored = || {
+            let listed = gateway.list(test_tenant(), test_namespace());
+            fs.runtime().block_on(listed).unwrap().len()
+        };
+        fs.create("removeme.txt", b"payload".to_vec()).unwrap();
+        assert_eq!(stored(), 1);
+        fs.unlink("removeme.txt").unwrap();
+        assert_eq!(stored(), 0);
+    }
+
+    #[test]
+    fn read_only_namespace_rejects_writes() {
+        let fs = mount(&gateway(true));
+        let refused = fs.create("forbidden.txt", b"data".to_vec());
+        assert_eq!(refused, Err(libc::EROFS));
+    }
+
+    /// A client that stops loses what it did not send, and nothing else.
+    #[test]
+    fn crash_semantics_committed_survives() {
+        let gateway = gateway(false);
+        let fs = mount(&gateway);
+        let ino = fs.create("f", b"safe data".to_vec()).unwrap();
+        fs.write(ino, 0, b"lost").unwrap();
+        drop(fs);
+        let fs = mount(&gateway);
+        let ino = fs.lookup("f").unwrap().ino;
+        assert_eq!(fs.read(ino, 0, 1024).unwrap(), b"safe data");
     }
 
     #[test]
@@ -1116,7 +2233,7 @@ mod tests {
 
     #[test]
     fn create_and_read_file() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         let data = b"hello fuse world";
 
         let ino = fs.create("test.txt", data.to_vec()).unwrap();
@@ -1136,7 +2253,7 @@ mod tests {
     /// buffer and so never exercised the post-flush gateway read.
     #[test]
     fn write_then_flush_then_read_resolves_via_gateway() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         let data = vec![0x5a_u8; 4096];
 
         // open(O_CREAT) — empty file, then write, then fsync/close.
@@ -1170,7 +2287,7 @@ mod tests {
 
     #[test]
     fn lookup_file() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         fs.create("myfile.txt", b"content".to_vec()).unwrap();
 
         let attr = fs.lookup("myfile.txt").unwrap();
@@ -1186,7 +2303,7 @@ mod tests {
 
     #[test]
     fn unlink_file() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         fs.create("deleteme.txt", b"data".to_vec()).unwrap();
         assert!(fs.lookup("deleteme.txt").is_ok());
 
@@ -1194,53 +2311,13 @@ mod tests {
         assert_eq!(fs.lookup("deleteme.txt").unwrap_err(), 2);
     }
 
-    /// Phase 15c.7: `unlink` MUST bridge to `gateway.delete()` so the
-    /// composition is removed from the cluster — not just the local
-    /// inode table. Pre-fix, removing the FUSE entry left the
-    /// composition behind in the gateway (visible via `list`),
-    /// silently leaking storage on every unlink. The test creates a
-    /// file, snapshots the gateway's composition list (1 entry),
-    /// unlinks, and verifies the gateway list is empty.
-    #[test]
-    fn unlink_removes_composition_from_gateway() {
-        let mut fs = setup_fuse();
-        fs.create("removeme.txt", b"payload".to_vec()).unwrap();
-
-        let pre = fs.rt_handle().block_on(async {
-            fs.gateway_ref()
-                .list(test_tenant(), test_namespace())
-                .await
-                .unwrap()
-        });
-        assert_eq!(
-            pre.len(),
-            1,
-            "precondition: gateway should hold the just-created composition",
-        );
-
-        fs.unlink("removeme.txt").unwrap();
-
-        let post = fs.rt_handle().block_on(async {
-            fs.gateway_ref()
-                .list(test_tenant(), test_namespace())
-                .await
-                .unwrap()
-        });
-        assert!(
-            post.is_empty(),
-            "Phase 15c.7: unlink must call gateway.delete() — \
-             gateway still holds {} composition(s) after unlink",
-            post.len(),
-        );
-    }
-
     #[test]
     fn readdir_lists_files() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         fs.create("a.txt", b"aaa".to_vec()).unwrap();
         fs.create("b.txt", b"bbb".to_vec()).unwrap();
 
-        let entries = fs.readdir();
+        let entries = fs.readdir().unwrap();
         assert!(entries.len() >= 4); // . + .. + a.txt + b.txt
         assert!(entries.iter().any(|e| e.name == "a.txt"));
         assert!(entries.iter().any(|e| e.name == "b.txt"));
@@ -1248,7 +2325,7 @@ mod tests {
 
     #[test]
     fn read_with_offset() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         let data = b"abcdefghijklmnop";
         let ino = fs.create("offset.txt", data.to_vec()).unwrap();
 
@@ -1258,14 +2335,14 @@ mod tests {
 
     #[test]
     fn nested_directory_create_and_lookup() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
 
         // Create a subdirectory under root.
         let subdir_ino = fs.mkdir("subdir").unwrap();
         assert!(subdir_ino >= 2);
 
         // Verify subdirectory appears in root listing.
-        let root_entries = fs.readdir();
+        let root_entries = fs.readdir().unwrap();
         assert!(root_entries
             .iter()
             .any(|e| e.name == "subdir" && e.kind == FileKind::Directory));
@@ -1283,11 +2360,11 @@ mod tests {
         assert_eq!(attr.ino, file_ino);
 
         // The file must NOT appear in the root directory listing.
-        let root_entries = fs.readdir();
+        let root_entries = fs.readdir().unwrap();
         assert!(!root_entries.iter().any(|e| e.name == "nested.txt"));
 
         // The file MUST appear in the subdirectory listing.
-        let sub_entries = fs.readdir_in(subdir_ino);
+        let sub_entries = fs.readdir_in(subdir_ino).unwrap();
         assert!(sub_entries.iter().any(|e| e.name == "nested.txt"));
         // Subdirectory listing includes . and ..
         assert!(sub_entries.iter().any(|e| e.name == "."));
@@ -1310,7 +2387,7 @@ mod tests {
     /// offsets, confirming mmap-style random access works.
     #[test]
     fn read_only_mmap_equivalent_to_read_path() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         let data = b"ABCDEFGHIJKLMNOP0123456789abcdef";
         let ino = fs.create("mmap_test.bin", data.to_vec()).unwrap();
 
@@ -1345,7 +2422,7 @@ mod tests {
         let plaintext = b"sensitive HPC payload that must be encrypted at rest";
 
         // Part 1: FUSE roundtrip — write plaintext, read back, confirm match.
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         let ino = fs.create("encrypted.dat", plaintext.to_vec()).unwrap();
         let read_back = fs.read(ino, 0, 1024).unwrap();
         assert_eq!(
@@ -1384,7 +2461,7 @@ mod tests {
     // ---------------------------------------------------------------
     #[test]
     fn native_api_direct_read_same_path_as_fuse() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         let data = b"native api test data";
         let ino = fs.create("native.bin", data.to_vec()).unwrap();
 
@@ -1397,56 +2474,6 @@ mod tests {
         // Partial read: "native api test data" offset 7 = "pi test"
         let partial = fs.read(ino, 7, 3).unwrap();
         assert_eq!(partial, b"api");
-    }
-
-    // ---------------------------------------------------------------
-    // Scenario: FUSE mount with read-only namespace
-    // Writes return EROFS (30 on Linux).
-    // ---------------------------------------------------------------
-    #[test]
-    fn read_only_namespace_rejects_writes() {
-        // Build a gateway with a read-only namespace.
-        let compositions = CompositionStore::new();
-        compositions.add_namespace(Namespace {
-            id: test_namespace(),
-            tenant_id: test_tenant(),
-            shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            read_only: true,
-            versioning_enabled: false,
-            compliance_tags: Vec::new(),
-            tier_policy: Vec::new(),
-
-            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-            read_staleness_pref_ms: None,
-        });
-        let chunks = ChunkStore::new();
-        let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let gateway =
-            InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
-        let mut fs = KisekiFuse::new(gateway, test_tenant(), test_namespace());
-
-        // Attempt to create a file — should fail with write error.
-        let result = fs.create("forbidden.txt", b"data".to_vec());
-        assert!(result.is_err(), "write to read-only namespace must fail");
-    }
-
-    // ---------------------------------------------------------------
-    // Scenario: Client process crash — uncommitted writes lost
-    // Committed writes are durable; uncommitted are lost.
-    // ---------------------------------------------------------------
-    #[test]
-    fn crash_semantics_committed_survives() {
-        let mut fs = setup_fuse();
-
-        // Committed write.
-        let ino = fs.create("committed.txt", b"safe data".to_vec()).unwrap();
-        let data = fs.read(ino, 0, 1024).unwrap();
-        assert_eq!(data, b"safe data", "committed data must be readable");
-
-        // "Crash" = drop the fs. The gateway's underlying store retains
-        // the committed data. We can't easily test this without a shared
-        // store, so we verify the write was acknowledged (ino returned).
-        assert!(ino >= 2, "committed write returns valid inode");
     }
 
     // ---------------------------------------------------------------
@@ -1465,220 +2492,9 @@ mod tests {
         const { assert!(ENOTSUP > 0, "ENOTSUP must be a valid errno") };
     }
 
-    /// Bug 9 (GCP 2026-05-04): every FUSE write read-modify-writes
-    /// the entire file. A 1-byte pwrite at offset 0 of a 64 MiB file
-    /// shipped 64 MiB across the wire (read) + 64 MiB (write) = 128 MiB.
-    /// O(N²) wire amplification under streaming writes. After the fix
-    /// the dirty buffer absorbs writes locally; only `flush()` (or
-    /// implicit close) ships bytes to the gateway.
-    ///
-    /// Spy gateway counts bytes shipped through `read`/`write`. The
-    /// assertion: between create + reset + 1-byte write, we must NOT
-    /// transfer the entire file.
-    /// I-V3 (FUSE escalation): every read FUSE issues, the plain read and
-    /// the read-modify-write base, is a POSIX read, so the server applies
-    /// the POSIX read floor (and the native client sends `get_object_posix`).
-    #[test]
-    fn fuse_reads_are_posix_reads() {
-        use std::sync::{Arc, Mutex};
-
-        struct SurfaceSpy {
-            inner: InMemoryGateway,
-            seen: Arc<Mutex<Vec<kiseki_gateway::ops::ReadSurface>>>,
-        }
-
-        #[async_trait::async_trait]
-        impl GatewayOps for SurfaceSpy {
-            async fn read(
-                &self,
-                req: ReadRequest,
-            ) -> Result<kiseki_gateway::ops::ReadResponse, kiseki_gateway::error::GatewayError>
-            {
-                self.seen.lock().unwrap().push(req.surface);
-                self.inner.read(req).await
-            }
-            async fn write(
-                &self,
-                req: WriteRequest,
-            ) -> Result<kiseki_gateway::ops::WriteResponse, kiseki_gateway::error::GatewayError>
-            {
-                self.inner.write(req).await
-            }
-            async fn delete(
-                &self,
-                tenant_id: OrgId,
-                namespace_id: NamespaceId,
-                composition_id: CompositionId,
-            ) -> Result<(), kiseki_gateway::error::GatewayError> {
-                self.inner
-                    .delete(tenant_id, namespace_id, composition_id)
-                    .await
-            }
-        }
-
-        let compositions = CompositionStore::new();
-        compositions.add_namespace(Namespace {
-            id: test_namespace(),
-            tenant_id: test_tenant(),
-            shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            read_only: false,
-            versioning_enabled: false,
-            compliance_tags: Vec::new(),
-            tier_policy: Vec::new(),
-            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-            read_staleness_pref_ms: None,
-        });
-        let inner = InMemoryGateway::new(
-            compositions,
-            kiseki_chunk::arc_async(ChunkStore::new()),
-            SystemMasterKey::new([0x42; 32], KeyEpoch(1)),
-        );
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut fs = KisekiFuse::new(
-            SurfaceSpy {
-                inner,
-                seen: Arc::clone(&seen),
-            },
-            test_tenant(),
-            test_namespace(),
-        );
-        let ino = fs.create("f.txt", b"hello".to_vec()).unwrap();
-        fs.flush(ino).unwrap();
-        // A fresh handle state: the next write loads its base by a read.
-        let mut fs2 = fs;
-        fs2.dirty.clear();
-        let _ = fs2.read(ino, 0, 5).unwrap();
-        fs2.write(ino, 5, b"!").unwrap();
-        let seen = seen.lock().unwrap().clone();
-        assert!(
-            seen.len() >= 2,
-            "expected a read and a read-modify-write base: {seen:?}"
-        );
-        assert!(
-            seen.iter()
-                .all(|s| *s == kiseki_gateway::ops::ReadSurface::Posix),
-            "a FUSE read went out as {seen:?}"
-        );
-    }
-
-    /// I-V3 (adversary F3): FUSE over the S3 listener is refused; the
-    /// native transport is not.
-    #[test]
-    fn a_fuse_mount_over_http_is_refused() {
-        assert!(super::fuse_endpoint_refusal("http://storage-1:9000").is_some());
-        assert!(super::fuse_endpoint_refusal("https://storage-1:9000").is_some());
-        assert!(super::fuse_endpoint_refusal("kiseki://storage-1:9103").is_none());
-    }
-
-    #[test]
-    fn small_write_does_not_re_ship_whole_file() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::Arc;
-
-        struct SpyGateway {
-            inner: InMemoryGateway,
-            write_bytes: Arc<AtomicU64>,
-            read_bytes: Arc<AtomicU64>,
-        }
-
-        #[async_trait::async_trait]
-        impl GatewayOps for SpyGateway {
-            async fn read(
-                &self,
-                req: ReadRequest,
-            ) -> Result<kiseki_gateway::ops::ReadResponse, kiseki_gateway::error::GatewayError>
-            {
-                let resp = self.inner.read(req).await?;
-                self.read_bytes
-                    .fetch_add(resp.data.len() as u64, Ordering::Relaxed);
-                Ok(resp)
-            }
-            async fn write(
-                &self,
-                req: WriteRequest,
-            ) -> Result<kiseki_gateway::ops::WriteResponse, kiseki_gateway::error::GatewayError>
-            {
-                self.write_bytes
-                    .fetch_add(req.data.len() as u64, Ordering::Relaxed);
-                self.inner.write(req).await
-            }
-            async fn delete(
-                &self,
-                tenant_id: OrgId,
-                namespace_id: NamespaceId,
-                composition_id: CompositionId,
-            ) -> Result<(), kiseki_gateway::error::GatewayError> {
-                self.inner
-                    .delete(tenant_id, namespace_id, composition_id)
-                    .await
-            }
-        }
-
-        let compositions = CompositionStore::new();
-        compositions.add_namespace(Namespace {
-            id: test_namespace(),
-            tenant_id: test_tenant(),
-            shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            read_only: false,
-            versioning_enabled: false,
-            compliance_tags: Vec::new(),
-            tier_policy: Vec::new(),
-
-            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-            read_staleness_pref_ms: None,
-        });
-        let chunks = ChunkStore::new();
-        let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-        let inner = InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
-
-        let read_bytes = Arc::new(AtomicU64::new(0));
-        let write_bytes = Arc::new(AtomicU64::new(0));
-        let spy = SpyGateway {
-            inner,
-            read_bytes: Arc::clone(&read_bytes),
-            write_bytes: Arc::clone(&write_bytes),
-        };
-        let mut fs = KisekiFuse::new(spy, test_tenant(), test_namespace());
-
-        // Mimic the kernel splitting a user-issued 4 MiB write into
-        // 32 × 128 KiB FUSE pwrite ops on a fresh file.
-        let ino = fs.create("big.bin", Vec::new()).unwrap();
-
-        read_bytes.store(0, Ordering::Relaxed);
-        write_bytes.store(0, Ordering::Relaxed);
-
-        let chunk = vec![0u8; 128 * 1024];
-        let total_bytes = 4 * 1024 * 1024u64;
-        let chunks = usize::try_from(total_bytes).unwrap() / chunk.len();
-        for i in 0..chunks {
-            fs.write(ino, (i * chunk.len()) as u64, &chunk).unwrap();
-        }
-        // Single explicit flush at the end of the open (matches what
-        // the FUSE daemon does on FUSE_FLUSH / FUSE_RELEASE).
-        fs.flush(ino).unwrap();
-
-        let r = read_bytes.load(Ordering::Relaxed);
-        let w = write_bytes.load(Ordering::Relaxed);
-        // Ideal: r=0 (file was empty), w=total_bytes (one composition
-        // write at flush). Pre-fix: w grew quadratically — e.g. for
-        // 32 pwrites of 128 KiB each, write traffic ≈ 32 × avg(2 MiB)
-        // = 64 MiB+. Cap at 1.5× total to leave headroom for envelope
-        // overhead but reject the O(N²) shape.
-        assert_eq!(
-            r, 0,
-            "writes to a fresh empty file should not trigger reads",
-        );
-        let limit = (total_bytes * 3) / 2;
-        assert!(
-            w <= limit,
-            "{chunks} sequential pwrites shipped {w} bytes (>{limit}); \
-             FUSE is amplifying writes — N pwrites should ship ≈ file size, not N × file size",
-        );
-    }
-
     #[test]
     fn write_at_offset() {
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
 
         // Create a file with initial content.
         let ino = fs.create("wfile.txt", b"Hello, World!".to_vec()).unwrap();
@@ -1765,7 +2581,7 @@ mod tests {
         const BLOCKS: usize = 4;
         const TOTAL: usize = BLOCK * BLOCKS;
 
-        let mut fs = setup_fuse();
+        let fs = setup_fuse();
         let ino = fs.create("dd-write", Vec::new()).unwrap();
 
         let mut expected = vec![0u8; TOTAL];
@@ -1780,13 +2596,9 @@ mod tests {
 
         fs.fsync(ino).expect("fsync");
 
-        // Defensive: dirty MUST be drained. A future refactor that
-        // keeps dirty across fsync would make the read serve from
-        // the local buffer and hide a wire-level data loss.
-        assert!(
-            !fs.dirty.contains_key(&ino),
-            "fsync must drain the dirty buffer (precondition for the regression check below)"
-        );
+        // What is sent is not kept: the read below asks the server.
+        let (_, unsent) = fs.file(ino).unwrap();
+        assert!(unsent.lock().parts.is_empty());
 
         let read = fs
             .read(ino, 0, TOTAL.try_into().unwrap())

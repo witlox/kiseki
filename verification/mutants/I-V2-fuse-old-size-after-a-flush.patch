@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -661,7 +661,7 @@
+         drop(nodes);
+         // In this order: what is sent is counted before the end goes.
+         let end = written.end();
+-        if written.sent.load(Ordering::SeqCst) > stored {
++        if false && written.sent.load(Ordering::SeqCst) > stored {
+             // Written here and stored since the server was asked: `attr` may
+             // be older than that, and the kernel would append at the old end.
+             return self.getattr(ino).inspect_err(|_| self.forget(ino, 1));

@@ -70,6 +70,7 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`FuseError::Errno`] with a libc errno on:
+    /// - FUSE over `io_uring` being asked for (`EINVAL`).
     /// - `fuse_session_new_versioned` failure (`null` session pointer).
     /// - `fuse_session_mount` failure (negative return code).
     pub(crate) fn create(
@@ -78,6 +79,15 @@ impl Session {
         mountpoint: &Path,
         mount_options: &[String],
     ) -> Result<Self, FuseError> {
+        // libfuse 3.18 takes its requests through io_uring if it is told so by
+        // an option or by the environment. Then the callbacks must not
+        // overwrite what a request brought (see `trampolines::Brought`).
+        let uring = mount_options.iter().any(|o| o.contains("io_uring"));
+        if uring || std::env::var_os("FUSE_URING_ENABLE").is_some() {
+            tracing::error!("FUSE over io_uring is not supported; unset FUSE_URING_ENABLE");
+            return Err(FuseError::Errno(libc::EINVAL));
+        }
+
         // Build fuse_args. argv[0] is conventionally the program
         // name; libfuse uses it for diagnostic prints.
         let mut argv_storage = Vec::with_capacity(mount_options.len() + 1);
@@ -486,6 +496,32 @@ impl PageCache {
         let rc = unsafe { sys::fuse_lowlevel_notify_inval_inode(inner.ptr().0, ino, 0, 0) };
         match -rc {
             0 | libc::ENOENT => Ok(()),
+            e => Err(FuseError::Errno(e)),
+        }
+    }
+
+    /// Drop the name `name` in the directory `parent`, also one that the
+    /// kernel knows not to be there. A program that has the file open, or
+    /// is in the directory, keeps its name. Nothing to do for a name that the
+    /// kernel does not have, or after the unmount.
+    ///
+    /// Waits for requests under way in the directory. Never call it from a
+    /// [`Filesystem`] method, or while holding a lock one needs.
+    ///
+    /// # Errors
+    /// `Errno` as the kernel reports it.
+    pub fn drop_name(&self, parent: u64, name: &str) -> Result<(), FuseError> {
+        let Some(inner) = self.session.upgrade() else {
+            return Ok(());
+        };
+        // SAFETY: as in `drop_pages`; the kernel copies `name`, which is
+        // `name.len()` bytes long, before the call returns.
+        let rc = unsafe {
+            let name = (name.as_ptr().cast(), name.len());
+            sys::fuse_lowlevel_notify_inval_entry(inner.ptr().0, parent, name.0, name.1)
+        };
+        match -rc {
+            0 | libc::ENOENT | libc::ENOTDIR => Ok(()),
             e => Err(FuseError::Errno(e)),
         }
     }

@@ -1,9 +1,7 @@
-diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
-index f1ff334c..af57ae31 100644
 --- a/crates/kiseki-client/src/fuse_daemon.rs
 +++ b/crates/kiseki-client/src/fuse_daemon.rs
-@@ -736,7 +736,7 @@ impl<G: GatewayOps + Send + Sync + 'static> kiseki_fuse::Filesystem for FuseDaem
-         }
+@@ -322,7 +322,7 @@
+     ) {
          // `RENAME_NOREPLACE`, `RENAME_EXCHANGE`: "not supported by the file
          // system", rather than a plain rename that replaces the file.
 -        if flags != 0 {

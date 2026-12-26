@@ -236,7 +236,7 @@ async fn then_resolve(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     fuse.create("data.bin", b"content".to_vec()).unwrap();
     let attr = fuse.lookup("data.bin").unwrap();
     assert_eq!(
@@ -265,7 +265,7 @@ async fn then_fetch(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let ino = fuse.create("fetch.bin", b"fetched-data".to_vec()).unwrap();
     let data = fuse.read(ino, 0, 1024).unwrap();
     assert_eq!(
@@ -609,7 +609,7 @@ async fn then_resolve_cache(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     fuse.create("cached.txt", b"data".to_vec()).unwrap();
     let attr = fuse.lookup("cached.txt").unwrap();
     assert_eq!(attr.kind, FileKind::Regular);
@@ -636,7 +636,7 @@ async fn then_chunk_refs(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let ino = fuse.create("range.bin", b"abcdefghij".to_vec()).unwrap();
     let data = fuse.read(ino, 2, 4).unwrap();
     assert_eq!(data, b"cdef", "byte-range read must return correct slice");
@@ -777,7 +777,7 @@ async fn then_returns_fuse(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let data = b"returned-via-fuse";
     let ino = fuse.create("fuse_ret.txt", data.to_vec()).unwrap();
     let read = fuse.read(ino, 0, 1024).unwrap();
@@ -935,7 +935,7 @@ async fn then_tracking(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     fuse.create("tracked.txt", b"tracked".to_vec()).unwrap();
     // Immediately visible in local view (no poll/sync needed).
     let attr = fuse.lookup("tracked.txt").unwrap();
@@ -1143,7 +1143,7 @@ async fn then_write_ack(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let ino = fuse.create("ack.txt", b"acked".to_vec()).unwrap();
     assert!(ino >= 2, "write must return valid inode (ack)");
 }
@@ -1708,7 +1708,7 @@ async fn then_others_unaffected(_w: &mut KisekiWorld) {
     let gw = Arc::new(gw);
     {
         // Client 1 writes and is dropped.
-        let mut fuse1 = KisekiFuse::new(Arc::clone(&gw), tenant, ns);
+        let fuse1 = KisekiFuse::new(Arc::clone(&gw), tenant, ns);
         fuse1
             .create("client1.txt", b"from-client1".to_vec())
             .unwrap();
@@ -2462,7 +2462,7 @@ async fn then_continues_reads(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let ino = fuse.create("normal.txt", b"normal-read".to_vec()).unwrap();
     let data = fuse.read(ino, 0, 1024).unwrap();
     assert_eq!(data, b"normal-read", "reads must continue normally");
@@ -2487,7 +2487,7 @@ async fn then_channel_unavailable(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let ino = fuse
         .create("no-advisory.txt", b"still-works".to_vec())
         .unwrap();
@@ -2675,7 +2675,7 @@ async fn then_fuse_continues(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let ino = fuse
         .create("advisory-down.txt", b"still-works".to_vec())
         .unwrap();
@@ -2762,7 +2762,7 @@ async fn then_fuse_correct(_w: &mut KisekiWorld) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let data = b"correct-and-performant";
     let ino = fuse.create("correct.txt", data.to_vec()).unwrap();
     let read = fuse.read(ino, 0, 1024).unwrap();
@@ -3385,7 +3385,7 @@ async fn when_create_empty_file_via_fuse(w: &mut KisekiWorld, name: String) {
         read_staleness_pref_ms: None,
     })
     .await;
-    let mut fuse = KisekiFuse::new(gw, tenant, ns);
+    let fuse = KisekiFuse::new(gw, tenant, ns);
     let ino = fuse
         .create(&name, Vec::new())
         .expect("FUSE create on empty file must succeed");

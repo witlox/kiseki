@@ -140,6 +140,28 @@ fn auto_remount_true_is_not_yet_implemented() {
     assert!(matches!(result, Err(FuseError::NotImplemented)));
 }
 
+/// The callbacks overwrite what a request brought. Over `io_uring` that memory
+/// is the kernel's again by then.
+#[test]
+fn a_mount_over_io_uring_is_refused() {
+    use std::sync::Arc;
+
+    use kiseki_fuse::{mount, Filesystem};
+
+    struct NopFs;
+    impl Filesystem for NopFs {}
+
+    let runtime = build_runtime();
+    let _in = runtime.enter();
+    let config = KisekiFuseConfig {
+        mount_options: vec!["-o".to_owned(), "io_uring".to_owned()],
+        ..KisekiFuseConfig::default()
+    };
+    let fs: Arc<dyn Filesystem> = Arc::new(NopFs);
+    let result = mount(fs, std::path::Path::new("/nowhere"), config);
+    assert!(matches!(result, Err(FuseError::Errno(libc::EINVAL))));
+}
+
 #[test]
 fn config_defaults_match_invariants() {
     let cfg = KisekiFuseConfig::default();

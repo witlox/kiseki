@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -968,7 +968,7 @@
+                 return Ok(());
+             }
+             let verifier = self.sync(node).await?;
+-            if !lost && held_since == Some(verifier) {
++            if !lost && held_since != Some(vec![0; verifier.len()]) {
+                 return Ok(());
+             }
+             // The server lost some of it before it was stored.

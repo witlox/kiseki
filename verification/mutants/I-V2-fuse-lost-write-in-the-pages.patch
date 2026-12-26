@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -791,7 +791,7 @@
+         let mut nodes = self.nodes();
+         let before = nodes.known.get_mut(&attr.ino).and_then(|k| {
+             let spoilt = k.written.spoilt.swap(false, Ordering::SeqCst);
+-            k.pages.replace(attr.version).filter(|_| !spoilt)
++            k.pages.replace(attr.version).filter(|_| !spoilt || true)
+         });
+         (self.handle(), before == Some(attr.version))
+     }

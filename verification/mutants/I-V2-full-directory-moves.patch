@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1111,10 +1111,7 @@
+@@ -1311,10 +1311,7 @@
              }
              // Each name in it has its own entry in the log, so they cannot
              // move at once yet. `mv` copies on this answer.
@@ -11,5 +10,5 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 -            })?;
 +            // MUTANT: what is in it stays behind.
          }
-         self.change_name(names, source, again).await
+         self.change_name(names, by, source, again).await
      }

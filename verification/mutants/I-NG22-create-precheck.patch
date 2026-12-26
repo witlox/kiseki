@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -493,7 +493,7 @@
-         // I-NG22 (19a review F3): refuse before the gateway write, so an
-         // exhausted counter does not leak a composition per retry. The
-         // apply step re-checks under the write lock (`allocate_ino`).
--        if !kiseki_proto::native_gateway_kernel::inode_successor_exists(self.next_ino) {
-+        if false && !kiseki_proto::native_gateway_kernel::inode_successor_exists(self.next_ino) { // MUTANT (19a F3): no pre-check.
-             return Err(28); // ENOSPC
+@@ -611,7 +611,7 @@
+     /// `ENOSPC` if no number is left for a new node (I-NG22). Asked before
+     /// something is made.
+     fn room(&self) -> Result<(), i32> {
+-        if !inode_successor_exists(self.nodes().next) {
++        if false && !inode_successor_exists(self.nodes().next) {
+             tracing::warn!("fuse: inode counter exhausted; refusing (ENOSPC)");
+             return Err(libc::ENOSPC);
          }
-         Ok(WriteRequest {

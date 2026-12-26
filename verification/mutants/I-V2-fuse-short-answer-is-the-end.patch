@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -851,7 +851,7 @@
+                 part.zeroize();
+             }
+             let now = data.len() as u64;
+-            if said.eof || now >= size || now == had {
++            if true || said.eof || now >= size || now == had {
+                 return Ok(data);
+             }
+         }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -684,7 +684,7 @@
+                 // name, and the kernel remembers that.
+                 for name in known.names {
+                     if nodes.names.of.get(&name) == Some(&Some(ino)) {
+-                        nodes.names.set(name, None);
++                        nodes.names.of.remove(&name);
+                     }
+                 }
+             }

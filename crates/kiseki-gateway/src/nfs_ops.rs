@@ -1108,31 +1108,31 @@ impl<G: GatewayOps> NfsContext<G> {
     /// Remove a file by name, through the log: every node removes it, and the
     /// references of its chunks are given up (GH #36).
     pub async fn remove_file(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
-        self.remove(name.into(), None).await
+        self.remove(name.into(), None, None).await
     }
 
-    /// The same, but not for a directory.
+    /// The same. `directory`: whether it has to be one, or has to be something
+    /// else. `by`: see [`Unanswered::by`].
     ///
     /// # Errors
-    /// [`GatewayError::IsADirectory`] if it is one.
-    #[cfg(feature = "native")]
-    pub(crate) async fn unlink(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
-        self.remove(name.into(), Some(false)).await
-    }
-
-    /// `directory`: whether it has to be one, or has to be something else.
-    async fn remove(&self, at: Place, directory: Option<bool>) -> Result<(), GatewayError> {
+    /// [`GatewayError::IsADirectory`], [`GatewayError::NotADirectory`].
+    pub(crate) async fn remove(
+        &self,
+        at: Place,
+        directory: Option<bool>,
+        by: Option<[u8; 8]>,
+    ) -> Result<(), GatewayError> {
         let name = &*at;
         let _name = self.names.lock(name).await;
         let names = (name.to_owned(), None);
-        let again = match self.asked_before(&names).await? {
+        let again = match self.asked_before(&names, by).await? {
             Asked::Done => return Ok(()),
             Asked::Again(change, sends) => Some((change, sends)),
             Asked::New => None,
         };
         self.check_parent(&at).await?;
         let Some(there) = self.named(name).await? else {
-            return self.gone(&names, again.is_some()).await;
+            return self.gone(&names, by, again.is_some()).await;
         };
         if is_directory(&there) {
             if directory == Some(false) {
@@ -1142,7 +1142,7 @@ impl<G: GatewayOps> NfsContext<G> {
         } else if directory == Some(true) {
             return Err(GatewayError::NotADirectory);
         }
-        self.change_name(names, there, again).await
+        self.change_name(names, by, there, again).await
     }
 
     fn unanswered(&self) -> std::sync::MutexGuard<'_, HashMap<ChangedName, Unanswered>> {
@@ -1160,11 +1160,20 @@ impl<G: GatewayOps> NfsContext<G> {
     /// the answer is "done" too, although another server may have made it so: to
     /// say "no such file" would be wrong more often.
     ///
+    /// A request that says which one it is (`by`) is a repetition only of the
+    /// one that said the same. A client that has given up on its answer means
+    /// what has the name now.
+    ///
     /// # Errors
     /// `ServiceUnavailable`: it is not known, so "gone" could be wrong.
-    async fn asked_before(&self, names: &ChangedName) -> Result<Asked, GatewayError> {
+    async fn asked_before(
+        &self,
+        names: &ChangedName,
+        by: Option<[u8; 8]>,
+    ) -> Result<Asked, GatewayError> {
         let before = self.unanswered().get(names).cloned();
-        let Some(Unanswered { change, sends, .. }) = before.filter(Unanswered::is_recent) else {
+        let before = before.filter(|u| u.is_recent() && u.by == by);
+        let Some(Unanswered { change, sends, .. }) = before else {
             self.unanswered().remove(names);
             return Ok(Asked::New);
         };
@@ -1190,8 +1199,13 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// Nothing has the old name. If the change was sent before, that can be
     /// because it was made since it was looked for.
-    async fn gone(&self, names: &ChangedName, sent: bool) -> Result<(), GatewayError> {
-        if sent && matches!(self.asked_before(names).await?, Asked::Done) {
+    async fn gone(
+        &self,
+        names: &ChangedName,
+        by: Option<[u8; 8]>,
+        sent: bool,
+    ) -> Result<(), GatewayError> {
+        if sent && matches!(self.asked_before(names, by).await?, Asked::Done) {
             return Ok(());
         }
         Err(missing())
@@ -1202,6 +1216,7 @@ impl<G: GatewayOps> NfsContext<G> {
     async fn change_name(
         &self,
         names: ChangedName,
+        by: Option<[u8; 8]>,
         there: FileNow,
         again: Option<(NamedChange, Sends)>,
     ) -> Result<(), GatewayError> {
@@ -1229,6 +1244,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 change: change.clone(),
                 sends: sends.clone(),
                 since: Instant::now(),
+                by,
             };
             unanswered.insert(names.clone(), sent);
         }
@@ -1250,11 +1266,20 @@ impl<G: GatewayOps> NfsContext<G> {
         old_name: impl Into<Place> + Send,
         new_name: impl Into<Place> + Send,
     ) -> Result<(), GatewayError> {
-        let (from, to) = (old_name.into(), new_name.into());
+        self.rename(old_name.into(), new_name.into(), None).await
+    }
+
+    /// The same. `by`: see [`Unanswered::by`].
+    pub(crate) async fn rename(
+        &self,
+        from: Place,
+        to: Place,
+        by: Option<[u8; 8]>,
+    ) -> Result<(), GatewayError> {
         let (old_name, new_name) = (&*from, &*to);
         let _names = self.names.lock_both(old_name, new_name).await;
         let names = (old_name.to_owned(), Some(new_name.to_owned()));
-        let again = match self.asked_before(&names).await? {
+        let again = match self.asked_before(&names, by).await? {
             Asked::Done => return Ok(()),
             Asked::Again(change, sends) => Some((change, sends)),
             Asked::New => None,
@@ -1262,7 +1287,7 @@ impl<G: GatewayOps> NfsContext<G> {
         self.check_parent(&from).await?;
         self.check_parent(&to).await?;
         let Some(source) = self.named(old_name).await? else {
-            return self.gone(&names, again.is_some()).await;
+            return self.gone(&names, by, again.is_some()).await;
         };
         if old_name == new_name {
             return Ok(());
@@ -1291,7 +1316,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 e => e,
             })?;
         }
-        self.change_name(names, source, again).await
+        self.change_name(names, by, source, again).await
     }
 
     /// Set file attributes (mode, size). Returns updated attrs.
@@ -1439,7 +1464,7 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// Remove a directory by name.
     pub async fn rmdir(&self, name: impl Into<Place> + Send) -> Result<(), GatewayError> {
-        self.remove(name.into(), Some(true)).await
+        self.remove(name.into(), Some(true), None).await
     }
 
     /// The access bits a client has: all of them, but an object is not
@@ -1506,6 +1531,8 @@ struct Unanswered {
     change: NamedChange,
     sends: Sends,
     since: Instant,
+    /// Which request it was, if the client says so. NFS does not.
+    by: Option<[u8; 8]>,
 }
 
 impl Unanswered {
@@ -2085,10 +2112,48 @@ mod tests {
                 change,
                 sends,
                 since,
+                by: None,
             };
             ctx.unanswered().insert(names.clone(), sent);
             assert_eq!(ctx.remove_file("f").await.is_ok(), done);
             assert!(ctx.unanswered().is_empty());
+        }
+    }
+
+    /// A client that gave up on its answer and has made a new file since means
+    /// that one. Told "done", it would believe the new content to be in place.
+    #[tokio::test]
+    async fn another_request_for_the_same_names_is_not_a_repetition() {
+        let (first, second) = (Some([1; 8]), Some([2; 8]));
+        for (by, repeated) in [(first, true), (second, false), (None, false)] {
+            for to in [None, Some("g".to_owned())] {
+                let ctx = ctx();
+                ctx.write_named("f", b"new".to_vec()).await.unwrap();
+                let names = ("f".to_owned(), to.clone());
+                let change = NamedChange {
+                    id: uuid::Uuid::from_u128(1),
+                    namespace_id: ctx.namespace_id,
+                    file: CompositionId(uuid::Uuid::from_u128(2)),
+                    name: "f".to_owned(),
+                    to: None,
+                };
+                let sent = Unanswered {
+                    change,
+                    sends: Sends::default(),
+                    since: Instant::now(),
+                    by: first,
+                };
+                ctx.unanswered().insert(names, sent);
+                match to {
+                    None => ctx.remove("f".into(), Some(false), by).await.unwrap(),
+                    Some(to) => ctx
+                        .rename("f".into(), to.as_str().into(), by)
+                        .await
+                        .unwrap(),
+                }
+                let left = ctx.lookup_by_name("f").await.unwrap().is_some();
+                assert_eq!(left, repeated, "{by:?}");
+            }
         }
     }
 
