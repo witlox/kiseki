@@ -14,6 +14,8 @@ conformance of the signature check (and is followed here), ADR-042 §3 the
 native API's certificate identity, ADR-025 the storage administrator's API.
 None says how an access key comes to exist.
 
+**Amendment, 2026-12-26:** an access key names a tenant and no identity, so once ADR-059 is built it does only what a tenant's admin gives to unidentified requests. Keys that carry an identity are ADR-059 D4's.
+
 ## Problem
 
 - `S3State::resolve_tenant` has no caller: every S3 request is served as

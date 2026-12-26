@@ -37,7 +37,7 @@ advantage.
 
 | # | Object | Definition |
 |---|---|---|
-| D1 | Delta `δ ∈ Δ` | `(header, payload)`: header system-visible, payload tenant-encrypted (`I-L7`). `apply : State × Δ → State` is **total** — a structurally un-applyable delta applies as the identity (`I-CP6`) |
+| D1 | Delta `δ ∈ Δ` | `(header, payload)`: header system-visible, payload tenant-encrypted (`I-L7`). `apply : State × Δ → State` is **total** — a structurally un-applyable delta applies as the identity (`I-CP6`), and so does a write of a file on a name that a directory has by then (`I-Acc7`) |
 | D2 | Shard log `L_s(t) ∈ Δ*` | The **logical** log: every delta of shard `s` committed by time `t`, in sequence order — including those since pruned. Only the suffix `L_s[b..]` is physically held (D3); the pruned prefix survives as `κ` (D4). `L_s^r(t)` — the committed log as known to replica `r` |
 | D2b | Intent set `I_s(t)` | The writes acknowledged on shard `s` by time `t` whose intents are durable on `min_acks` replicas but not yet incorporated into `L_s` (ADR-047 §2). **`min_acks ≥ ⌊RF_s/2⌋ + 1`**, a majority of the shard's voters: only then does an intent survive every loss F2 permits, and only then does the recovery gather's quorum overlap it (ADR-047 §4). Incorporation appends **every** intent to `L_s` in perspective-sequence order — an HLC triple, totally ordered (ADR-047 §1) — and removes it from `I_s` |
 | D3 | GC boundary `b_s(t)` | The lowest sequence still retained. `L_s[b..]` is the **retained suffix** |
@@ -55,6 +55,9 @@ advantage.
 | D13b | Security-relevant events `E_sec` | The **closed** set of event classes clause (A) quantifies over — enumerated in §4 (A). An event outside it is not required to be audited. Adding a class is a spec change |
 | D14 | `ack(δ, t)` | The client receives success, at time `t`, for the write carrying `δ` |
 | D15 | Abstraction `α_X` | For a physical store `X`, the map from its contents to the object of this table it represents. The composition store's is `α_cs`, onto `κ_s,b` |
+| D16 | Identity, `who(q)` | An identity is what a tenant's own identity provider states of a person, a job or a service: issuer, subject and groups; and whether it is the tenant's admin, for which the tenant-admin certificate vouches (`I-T4`, D41). It is a value, not an object of Kiseki, which keeps no list of them. `who(q)` is the identity that the credential of request `q` carries, or `⊥` if it carries none. What a client merely says of itself, such as an `AUTH_SYS` uid, is a claim, and `who(q) = ⊥` |
+| D17 | Rights list; `N_n(t)`; `need(q)` | Each object and directory has an ordered list of entries. An entry names whom it is for (an identity, a group, every identity of the tenant, or anyone, with an identity or without), allows or denies, names rights, and says whether it is for the thing itself, for what is made below it, or for both. The list is state: it belongs to the version of the object that `σ` holds. `N_n(t) = (l, Π)` is what the control plane holds of namespace `n` at `t`: the namespace's own list, which stands above all its directories, and its policy, or `none`. `need(q)` is what `q`'s operation needs, as pairs of a right and what it is on: to make an object, the right to add in its directory; to write one, to write it; to remove one, to delete it; to change a list, to change rights |
+| D18 | `may(i, k, R, σ, N)` | For each pair in `R`, the first entry of the target's list that is for the target itself and for `i` and names the right allows it; the namespace and each directory above the target let `i` through, by the same rule, and for the right to add the target does so as well, since the new name is below it (what is above is told by the name, and a part of the name that is not a directory in `σ` lets everybody through); and `N`'s policy is `none` or allows `i` the right on `k`, the key that the request is about, which need not exist yet; whether a directory lets `i` through, a policy is not asked. No entry means no, and what does not exist has no entries. The one exception: the tenant's admin has the right to change rights by office, whatever lists and policy say, and no other right (`I-Acc10`). For `⊥` those entries count that are for anyone, and all that deny. `σ|≤W` is the state in which each shard `s` stands at position `W(s)`: a directory and what is in it can be in different shards. `δ_Z` is how old `N` may be when it is applied (`I-Acc9`) |
 
 ---
 
@@ -107,18 +110,19 @@ deterministic consensus terminates under unbounded delay (FLP).
 ## 3. The theorem
 
 > **For every execution `E ∈ F`, Kiseki satisfies (T) ∧ (O) ∧ (D) ∧ (R)
-> ∧ (I) ∧ (N) ∧ (A) at all times, and (P) after GST (Ax-S) whenever the
+> ∧ (I) ∧ (N) ∧ (A) ∧ (Z) at all times, and (P) after GST (Ax-S) whenever the
 > quorums of F2 are reachable.**
 
-The first seven clauses are **safety**: they may never be violated, even
+The first eight clauses are **safety**: they may never be violated, even
 while the system is unavailable. (P) is **progress**: it may lapse before GST
 or while quorums are unreachable, and must return once both hold.
 
 In one sentence: *the filesystem is the fold of a replicated, append-only
 log over a durable base; every read is a projection of a durable prefix
 of that fold; nothing acknowledged is lost, nothing visible dangles,
-every security-relevant act is recorded, and to anyone without a
-tenant's key the system is independent of that tenant's plaintext.*
+every security-relevant act is recorded, to anyone without a
+tenant's key the system is independent of that tenant's plaintext, and inside a
+tenant nobody is told or changes what their rights do not permit.*
 
 ---
 
@@ -389,6 +393,116 @@ This resolves the catalogue's long-deferred "audit event enumeration"
 item. It is a **spec** enumeration; which of these the code emits is
 ADR-057's and its escalation's concern, not this file's.
 
+### (Z) Authorization — inside a tenant, rights decide
+
+```
+q reads k in shard s, is answered from prefix w, and is shown the version of k that δ made
+               ⇒  may(who(q), k, {(k, read)}, σ|≤W, N(t'))   for some W with W(s) = w and some t', both recent enough for q, and W for the requests that made δ and the directories above k
+δ ∈ I_s ∪ L_s, made by request q
+               ⇒  may(who(q), key(δ), need(q), σ|≤W, N(t'))   for some W and some t', both recent enough for q; and rights on the directory of key(δ) too, if δ makes a directory of a name that has something below it at W
+list of k after δ  =  the list that δ sets, if it sets one; else the list of k before δ; else, for a new object, the one it inherits; and a δ that sets a list leaves the content of k as it was
+q is refused for want of a right  ⇒  ¬ may(who(q), k, need(q), σ|≤W, N(t')) for such W and t', and q is told that k, or the directory above k that refused, is there if who(q) may read it, list its directory or pass through it, and only then
+who(q) = i ≠ ⊥  ⇒  the identity provider of q's tenant vouched for i to q's credential, and that had not expired when q began
+may(i, k, R, σ, (l, Π))  ⇒  may(i, k, R, σ, (l, none))                        (a policy narrows, it never widens)
+```
+
+**Recent enough.** `t'` is at most `δ_Z` before `q` began. `W` covers every
+change to `k` and to the directories above it that was acknowledged
+before `q` began, and to what is below `k` if `q` makes a directory; for a read of the object surface, before `q` began less the age
+that `I-CS2` lets the read have. For a change and for a POSIX read, new content
+counts as well: a write that was judged as such makes the object anew if it is gone by
+the time the log has it. A read of the object surface is owed only the changes of rights: a
+new list, a removal, a directory. `I-CS2` speaks of the log, and a write can be
+acknowledged and not yet in it.
+
+(N) separates tenants, and cannot do more: it speaks of a principal without
+`K_t`, and D10 gives every workload of `t` that key. So (N) holds of a system in
+which everybody in a tenant reads and deletes everything, and until 2026-12-26
+that was the system specified (§7 G52). (Z) is the clause inside the tenant.
+
+**An object's list and content come from one prefix.** An answer is judged by
+the list in the prefix that it is a projection of. Judged by an older list, it
+could show content that was written after the reader had lost access. A reader
+served from an older prefix, as (R) permits on the object surface, sees what they
+were permitted to see then, and no later content. The directories above can lie
+in other shards, each with its own prefix, and those have to be recent enough
+too. And they must not be older than the content: whoever closes a directory and
+then writes a file in it relies on that order, so a read that shows the file is
+judged by a prefix that has the closing. That is why `W` is measured from the
+request that made δ as well. The same holds the other way: whoever cleans a file and then
+opens its directory relies on that order, so a read that is let in by the opened
+directory must not show what the file was before.
+
+**Content does not carry the list.** An overwrite over S3 is acknowledged before
+the log orders it (ADR-047), and a change of rights can come between the two. If
+the overwrite brought along the list that it saw, it would undo the change. So
+the third line: the log keeps the list, and only a request that was judged for it
+sets one. Two requests that make the same object at the same time each see none;
+the first one's list stands. A write that was judged as new content and finds the
+object gone when the log reaches it makes the object anew. Its author had no right
+to do that, and could not have done it in either order of the two requests, so they
+get no entry as its creator: the list is what is inherited, and nothing else.
+
+**A directory on names that are there.** An S3 name `a/x` does not need a
+directory `a`. Whoever makes `a` a directory later, by making or by renaming one,
+decides from then on who reaches `a/x`. So it needs the right to change rights
+above, and not only the right to add. A file named `a` is no directory and stands
+in nobody's way.
+
+**Something else on a directory's name.** A write of `a` can be judged when there is
+no directory `a` and reach the log after somebody made one. The directory keeps the name
+(`I-Acc7`), and the write counts as replaced by it, as the first of two writes at the same
+time does (D1: it applies as the identity, so (R) is content with an answer that knows only the
+directory). If it took the name, somebody who may only add would have removed a directory
+and opened what it closed. The write stays in the log, and the fold takes it as one that
+the directory replaced.
+
+**Without an identity.** Whoever leaves the token out must gain nothing. So a request
+without an identity gets what is given to anyone, and every entry that denies applies to
+it, since it cannot show that it is not meant. What it may do, every identity of the tenant
+may do too (`unidentified_least`).
+
+**A refusal has to be true.** Otherwise "there is no such object" could be the
+answer to somebody who may read it, against (R), which speaks of the answers that
+are given. "It is gone" must not be the answer to a delete that was refused either,
+if the requester can go on reading the object. So whoever may read `k`, may see
+the entries that it stands among, or may pass through it if it is a directory, is told that they lack the right; everybody
+else is told what they would be told if there were no `k`. The same goes for a
+directory above it that refused. That a
+namespace exists is no secret inside the tenant.
+
+**A change is judged before it is acknowledged, not when the log orders it.** An
+S3 write is acknowledged before it is in the log (ADR-047). If the log could
+still refuse it for want of a right, an acknowledged write would be lost, against
+(D). So the judgement stands at a prefix that covers every change of rights
+acknowledged before the request began. A right that is withdrawn while the
+request runs may count either way, as if the two had come in either order.
+
+**Two requests at the same time.** Each may be judged as if the other had not
+happened yet. So somebody who may add to a directory, and who makes `k` while
+somebody else makes it, can end up as the author of the last content of an object
+whose list is the other's. They get no right by it.
+
+**Adding where one may not look.** Whoever may add to a directory and not list it
+learns that a name is taken when the write is refused. No answer avoids that: if
+the name were free, the write would have been taken.
+
+**Not in the model.** A rename is a removal and a creation there. That a file's
+list moves with it is in `I-Acc7` and in the tests, not in a proof; nor are objects
+without a list, from before there were any, or that a directory keeps its name. An answer
+that tells of names or attributes and not of content is no read there: `I-Acc2` asks the
+same of it, and a test and no proof stands for that. The reference
+execution has a name with a part that is no directory, and none with a closed
+directory; what a closed directory does is a theorem about `may`
+(`closed_directory`).
+
+**What (Z) does not say.** It is a statement about answers and changes, not
+independence as (N) is. Within one tenant, latency, quotas and the space that
+deduplication saves can tell one identity of another's activity (D12 (c)). Who
+must not have that needs a tenant of their own. It does not speak of the memory of
+a compute node either: whoever controls the node that a credential is on acts as
+its identity (G36b).
+
 ### (P) Progress — whenever F2's quorums are reachable
 
 Every request completes in bounded time. A request that is well formed,
@@ -447,14 +561,15 @@ The counts below are derived from this table, not maintained separately.
 | **I** | I-L4, I-C2, I-C2b, I-V4 | 4 |
 | **N** | I-T1, I-T3, I-K1, I-K2, I-K4, I-K10, I-K15, I-L7, I-Auth1, I-WA5, I-CC12 | 11 |
 | **A** | I-A1, I-A2, I-A3, I-A6, I-A7, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 11 |
+| **Z** | I-Acc1, I-Acc2, I-Acc3, I-Acc4, I-Acc5, I-Acc7 | 6 |
 | **P** | I-L6, I-K12, I-K18, I-O1, I-O9, I-N2, I-N7, I-WA2, I-SE6, I-SF7, I-PN5, I-PN9, I-CC9, I-NG8, I-NG11, I-NG14, I-NG28, I-FUSE-1, I-FUSE-2, I-FUSE-3, I-FUSE-4, I-FUSE-7, I-FUSE-8 | 23 |
 | **C** | I-L8, I-NG4, I-K5, I-K11, I-CS3, I-WA1, I-WA9, I-PN2, I-CC8 | 9 |
-| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-C2, I-SE2→I-C2, I-SE4→I-C2, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-V5, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4, I-X1→I-T1, I-X2→I-K10, I-T4→I-T3, I-K3→I-L7, I-K8→I-K4, I-K13→I-Auth1, I-K17→I-K4, I-K19→I-T3, I-O2→I-L7, I-O3→I-T3, I-NG1→I-T1, I-NG15→I-T1, I-NG17→I-T1, I-NG20→I-WA5, I-NG21→I-Auth1, I-NG25→I-Auth1, I-WA3→I-WA5, I-WA4→I-WA5, I-WA6→I-WA5, I-WA10→I-WA5, I-WA11→I-WA5, I-WA14→I-T1, I-WA15→I-WA5, I-CC2→I-CC12, I-PN1→I-T1, I-PN3→I-Auth1, I-PN7→I-Auth1, I-Auth5→I-T1, I-NG29→I-T1 | 75 |
-| **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5, I-K7, I-K14, I-K16, I-Auth3, I-Auth4, I-NG6c, I-NG26, I-O10, I-Auth6, I-K22 | 69 |
+| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-C2, I-SE2→I-C2, I-SE4→I-C2, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-V5, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4, I-X1→I-T1, I-X2→I-K10, I-T4→I-T3, I-K3→I-L7, I-K8→I-K4, I-K13→I-Auth1, I-K17→I-K4, I-K19→I-T3, I-O2→I-L7, I-O3→I-T3, I-NG1→I-T1, I-NG15→I-T1, I-NG17→I-T1, I-NG20→I-WA5, I-NG21→I-Auth1, I-NG25→I-Auth1, I-WA3→I-WA5, I-WA4→I-WA5, I-WA6→I-WA5, I-WA10→I-WA5, I-WA11→I-WA5, I-WA14→I-T1, I-WA15→I-WA5, I-CC2→I-CC12, I-PN1→I-T1, I-PN3→I-Auth1, I-PN7→I-Auth1, I-Auth5→I-T1, I-NG29→I-T1, I-Acc6→I-Acc2, I-Acc8→I-L7 | 77 |
+| **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5, I-K7, I-K14, I-K16, I-Auth3, I-Auth4, I-NG6c, I-NG26, I-O10, I-Auth6, I-K22, I-Acc9, I-Acc10 | 71 |
 <!-- lemma-index:end -->
 
-**45 safety lemmas, 23 progress
-lemmas, 9 corollaries, 75 refinements, 69 obligations — 221.** The
+**51 safety lemmas, 23 progress
+lemmas, 9 corollaries, 77 refinements, 71 obligations — 231.** The
 derivation needs 33 lemmas for (T)(O)(D)(R)(I)(A). (N) and the `π_adm`
 line need 12: the 11 of row N, plus `I-A3`. Among the invariants that
 concern confidentiality but are not (N) lemmas, `I-K7` is Ax-C's AEAD
@@ -498,8 +613,8 @@ They are provenance, not part of the statement.
 `verification/theorem/TheoremMain.lean` holds the one statement:
 
 ```
-kiseki_safety : ∀ S, AxCsym S → SafetyLemmas S.E → NLemmas S →
-                T ∧ O ∧ D ∧ R ∧ I ∧ N ∧ A ∧ A_adm
+kiseki_safety : ∀ X, AxCsym X.S → SafetyLemmas X.E → NLemmas X.S → ZLemmas X →
+                T ∧ O ∧ D ∧ R ∧ I ∧ N ∧ A ∧ A_adm ∧ Z
 ```
 
 `reference_satisfies_all` shows that some execution in F meets every
@@ -509,13 +624,15 @@ hypothesis and every clause.
 
 | Part | Where |
 |---|---|
-| Abstract model (D1–D15), failure model F, and every §4 line, one tagged `def` each. `theorem-sync --final` passes: 23 of 23 lines are stated and none is deferred | `TheoremModel.lean`, `TheoremFailure.lean`, `TheoremClauses.lean`, `TheoremCrypto.lean` |
+| Abstract model (D1–D18), failure model F, and every §4 line, one tagged `def` each. `theorem-sync --final` passes: 29 of 29 lines are stated and none is deferred | `TheoremModel.lean`, `TheoremFailure.lean`, `TheoremClauses.lean`, `TheoremCrypto.lean`, `TheoremAccess.lean` |
 | **(T)(O)(D)(R)(I)(A) derived from 33 lemmas** (`safety_from_lemmas`), for every execution, not only the reference's | `TheoremLemmas.lean`, `TheoremDerivation.lean` |
 | **(N), both lines, and (A)'s `π_adm` line derived from 12 lemmas** (`clause_N`, `clause_A_adm`, `n_from_lemmas`), symbolically | `TheoremNLemmas.lean`, `TheoremNDerivation.lean` |
+| **(Z) derived from 6 lemmas** (`clause_Z`, `z_from_lemmas`). Its last line needs none: a policy narrows by the definition of `may` (`policy_narrows`) | `TheoremZLemmas.lean`, `TheoremZDerivation.lean` |
 | **The theorem as one statement** (`kiseki_safety`) | `TheoremMain.lean` |
-| Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 33 + 12 lemmas (`reference_lemmas`, `ref_NLemmas`). `refS` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
+| Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 33 + 12 + 6 lemmas (`reference_lemmas`, `ref_NLemmas`, `ref_ZLemmas`). `refX` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
 | Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard and destroys a tenant key. In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
 | **Key derivation** (§7 G37, ADR-003 Rev 2). Knowledge is closed under derivation as well as unwrapping, and `I_K4` requires that deriving a key of `t`'s domain needs a key of `t`'s domain. The reference derives each DEK from the system master key and the object's `K_t`-wrapped secret; its cluster admin holds the master key and still learns nothing (`n_witness`). Under Rev 1's derivation, a DEK from the master key alone, the same execution meets every other (N) lemma and (N) fails (`rev1_breaks_N`, `rev1_other_lemmas`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
+| **Rights** (§7 G52). In the reference one identity makes an object and reads it; another of the same tenant asks for it and is told that there is none (`z_witness`). The same execution in a system that lets everybody through, as the code does today, meets every other lemma of (Z), and (Z) fails (`everybody_breaks_Z`, `open_other_lemmas`) | `TheoremAccess.lean`, `TheoremZReference.lean` |
 | **Equality of names** (§7 G45). The reference stores a sealed name and its lookup token for two bindings. Two contents that agree on every other item of D12, one binding a name twice and one binding two names, are told apart by an outsider, so item (d) is declared, not idle (`names_item_is_needed`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
 | Each lemma's docstring is its `invariants.md` row, generated (`gen_lemmas.py --check`). §5's roles are checked against the proofs (`lemma-index.py`) | `gen_lemmas.py`, `verification/lemma-index.py` |
 | Protocol modules support the lemmas: **all 10 surviving modules are bridged** (43 bridge theorems), most conditionally on stated hypotheses. Phase 24 step 2 bridges the Anneal units the same way: five `Bridge*Kernel.lean` files prove `I_V4`, `I_CS2`, `I_A2`, `I_K9`, `I_C2`, `I_C2b`, `I_T1`, `I_K15`, `I_CC12`, `I_A1`'s append-only conjunct and three of `I_L4`'s conjuncts from their units' predicates, conditionally (11 more bridge theorems). A bridge maps a module's model into this one and proves an abstract lemma, or a named conjunct of one, *from the module's own theorems* | `verification/theorem/Bridge*.lean`; verdicts in `specs/implementation/enforcement-parity.md` |

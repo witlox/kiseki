@@ -44,6 +44,17 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.rev1_breaks_N
 #print axioms Kiseki.Theorem.rev1_other_lemmas
 
+-- (Z), the rights inside a tenant.
+#print axioms Kiseki.Theorem.clause_Z
+#print axioms Kiseki.Theorem.policy_narrows
+#print axioms Kiseki.Theorem.admin_only_rights
+#print axioms Kiseki.Theorem.closed_directory
+#print axioms Kiseki.Theorem.unidentified_least
+#print axioms Kiseki.Theorem.ref_ZLemmas
+#print axioms Kiseki.Theorem.z_witness
+#print axioms Kiseki.Theorem.everybody_breaks_Z
+#print axioms Kiseki.Theorem.open_other_lemmas
+
 -- Phase 23b bridges (rule 6): each proves an abstract lemma from a
 -- protocol module's own theorems.
 #print axioms Kiseki.Theorem.policy_falsifies_no_clause

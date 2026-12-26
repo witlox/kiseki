@@ -68,6 +68,7 @@ are accepted and not yet built, as the Status column says.
 | [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Accepted (2026-12-15, rev 2; not built) |
 | [ADR-057](adr/057-audit-emission-and-operator-alerting.md) | Audit Emission at the Enforcement Points, and an Operator Alerting Seam | Accepted |
 | [ADR-058](adr/058-s3-access-keys.md) | S3 Access Keys: Who Issues Them, Where They Are, and What an S3 Request Must Show | Accepted (2026-12-26, rev 4) |
+| [ADR-059](adr/059-identities-and-rights-inside-a-tenant.md) | Identities and Rights Inside a Tenant | Accepted (2026-12-26), not built |
 
 ---
 
@@ -137,6 +138,7 @@ What else was evaluated and why it was rejected.
 
 ### Protocols and access
 - ADR-058: S3 access keys
+- ADR-059: Identities and rights inside a tenant
 - ADR-008: Native client fabric discovery
 - ADR-013: POSIX semantics scope
 - ADR-014: S3 API compatibility scope

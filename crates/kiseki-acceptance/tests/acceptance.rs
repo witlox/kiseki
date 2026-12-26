@@ -890,7 +890,10 @@ fn main() {
             //     its When pushed the string "AutoSplitFired:s5" and its
             //     leader-placement Then assigned the leader itself.
             //   - small-file-placement.feature #129 multi-node inline
-            if sc.tags.iter().any(|t| t == "deferred-feature") {
+            // The tag on a feature is for all that is in it: cucumber does not
+            // hand it down.
+            let mut tags = sc.tags.iter().chain(&feat.tags);
+            if tags.any(|t| t == "deferred-feature") {
                 return false;
             }
             if let Some(ref fname) = feature_filter {

@@ -15,17 +15,17 @@
 > |---|---|---|
 > | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
 > | ADRs | **52** — 51 Accepted, 0 Proposed, 1 Rejected (ADR-046) — re-measured 2026-12-15 after every Proposed ADR was settled | `specs/architecture/adr/` |
-> | Invariants | **221** across **22** families (+4 from `theorem.md` G34, +3 from G39, 2026-12-15; +3 Π from the D26 owner decisions, 2026-12-19) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
-> | Invariant roles under the theorem | **45** safety lemmas, all derived (33 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **75** refinements (ρ) · **69** policy obligations = 221 (2026-12-19, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
+> | Invariants | **231** across **23** families (+10 `I-Acc`, 2026-12-26; +4 from `theorem.md` G34, +3 from G39, 2026-12-15; +3 Π from the D26 owner decisions, 2026-12-19) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
+> | Invariant roles under the theorem | **51** safety lemmas, all derived (33 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`, 6 for (Z)) · **23** progress · **9** corollaries · **77** refinements (ρ) · **71** policy obligations = 231 (2026-12-26, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
 > | Verified production fns | **172** across the 26 units (2026-12-25) | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **81** protocol + **13** theorem + **76** bridge (2026-12-25) | `verify.sh` `REPLAY_DECLS`, 170 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
+> | Lean theorems replayed | **81** protocol + **22** theorem + **76** bridge (2026-12-26) | `verify.sh` `REPLAY_DECLS`, 179 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
 > | BDD scenario headers | **433** (37 `@deferred-feature`, 62 `@slow`, 95 `@integration`, 4 `@flaky`), re-measured 2026-12-18 | per-scenario tag census, feature-level tags included |
 > | …scenarios the runner executes | **400** | 433 − 1 outline + 6 `Examples` − 37 deferred − 1 `@e2e-deferred` = 400. Tier 2 run 50348177112 (2026-12-18) executed 399, all passing; its tree predates the drain-abort scenario. Tier 2 was green on `main` the same day (push run 50348130651) |
 > | Workspace tests | **2,976** Tier 1 (2,852 + 124 across CI's two invocations) + **33** slow-marked in Tier 2 — re-measured 2026-12-18 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
 > | E2e tests | **79** across 18 files | `cd tests/e2e && pytest --collect-only -q` |
 > | Anneal MIR units | **26**, `EXPECTED_UNITS=26` (2026-12-25: `inplace_shard_range_kernel` added) | `verification/verify.sh:17`, 26 `verification/inplace_*` |
 > | Lean protocol modules | **10** + an `AllProtocols` aggregator. 4 were retired 2026-12-15, and all 10 are bridged to the theorem, most conditionally | `verification/protocols/`; verdicts in `enforcement-parity.md` Phases 23b and 23c |
-> | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and `π_adm` **derived from 45 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (39 modules); `specs/theorem.md` §8 |
+> | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A∧Z and `π_adm` **derived from 51 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (43 modules); `specs/theorem.md` §8 |
 > | Kernel coverage | **146 / 164** referenced from production — 18 orphaned, 18 allowlisted, **8 wrapper-only, 25 test-only** (2026-12-25) | `make kernel-coverage` |
 > | Safety lemma obligations | **23** ENFORCED, **19** WIRED, **3** UNBUILT of 45 (2026-12-25; the changes since 2026-12-22 are in `CLAUDE.md`; 2026-12-22: I-V1 → ENFORCED (same round and kernel; two read-floor holes closed); I-L4 → ENFORCED (learners gathered); I-T1 → WIRED → ENFORCED after S3/NFS/DS refuse other tenants' certificates; I-V3 → ENFORCED; I-CS2 → ENFORCED; I-CS2 → WIRED; I-V3 → WIRED; 2026-12-21: I-T3 → WIRED (#503), I-V1 → WIRED, I-WA8 → WIRED, I-N3 → ENFORCED, I-C2b → ENFORCED, I-L3 → ENFORCED; before, 9/17/19, flat since 2026-12-20) | `make lemma-obligations` |
 >
@@ -130,13 +130,13 @@
 > and excludes `verification/theorem/` by rule, because a lemma hypothesis
 > naming an ID assumes it.
 >
-> - **Claimed:** 160 of 221 invariants appear in a README claims cell,
+> - **Claimed:** 160 of 231 invariants appear in a README claims cell,
 >   which the attribution gate checks.
 >   - 0 families are fully claimed and 20 partly. Phase 23c's trims took
 >     X, WA and CC from full to partial.
 >   - `I-TQ` and `I-DI` have no claim. Both lost their only module when it
 >     was retired.
-> - **Named:** 184 of 221 (2026-12-24) are named by some `.lean` file. This figure
+> - **Named:** 184 of 231 (2026-12-24) are named by some `.lean` file. This figure
 >   counts docstring mentions, including IDs whose claims the bridge review
 >   dropped.
 >
@@ -149,7 +149,7 @@
 >   surviving rows.
 >
 > Per-module verdicts are in `enforcement-parity.md` Phases 23b and 23c.
-> The 61 unclaimed IDs break down as:
+> The 71 unclaimed IDs, ten of them `I-Acc` (2026-12-26), break down as:
 > - 9 deliberately not mechanized (`verification/README.md`);
 > - 1 G34 invariant (`I-V5`, `I-L16` and `I-L17` are claimed since 2026-12-23, -24 and -25), named only as a lemma hypothesis;
 > - `I-K21` (Phase 23e), named only as a lemma hypothesis;
