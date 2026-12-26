@@ -179,9 +179,8 @@ Each unit proves functions that live in production crates. Whether the
 shipped path **calls** them is a separate question, answered by
 `make kernel-coverage` and the escalations. Rows below that guard rules
 which ship unenforced are marked. The unenforced rules are I-D5 (B1),
-I-C2b (B2), I-SF3 (B4) and I-T2, from
-[escalation 2026-12-11](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md),
-and I-CC6/I-CC12 (no production caller of the wipe triggers).
+I-SF3 (B4) and I-T2, from
+[escalation 2026-12-11](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md).
 
 | # | Unit | Profile | Live Production Module | Invariants & ADRs | Proved Guarantees |
 |---|---|---|---|---|---|

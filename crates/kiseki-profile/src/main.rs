@@ -48,8 +48,8 @@ enum Protocol {
     /// pNFS Flexible Files (RFC 8435) — write via NFSv4.1 to the MDS,
     /// read via the per-stripe DS endpoint advertised by LAYOUTGET.
     Pnfs,
-    /// FUSE → `GatewayOps` → S3 wire. Drives `KisekiFuse` against a
-    /// `RemoteHttpGateway` connected to the running server.
+    /// The FUSE file system without a kernel: `KisekiFuse` on the native
+    /// port of the running server.
     Fuse,
     /// In-process gateway floor (ADR-042 §"graduation gate"). Drives
     /// `InMemoryGateway` directly with no server, no IPC, no gRPC, no

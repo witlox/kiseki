@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -566,9 +566,7 @@
+     /// Nothing has this name now. The kernel remembers that, too.
+     fn vacant(&self, asked: &AskedFor) {
+         let mut nodes = self.nodes();
+-        if nodes.names.wipes == asked.wipes {
+-            nodes.names.set(asked.at.clone(), None);
+-        }
++        _ = (&mut nodes, asked);
+     }
+ 
+     /// What was written and not stored is gone, and every handle open now

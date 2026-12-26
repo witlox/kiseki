@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -556,9 +556,6 @@
+         let mut nodes = self.nodes();
+         // With the nodes locked: a wipe closes the gate and then locks them.
+         self.gate.check()?;
+-        if !nodes.names.of.contains_key(&at) {
+-            nodes.names.set(at.clone(), None);
+-        }
+         let wipes = nodes.names.wipes;
+         Ok(AskedFor { at, wipes })
+     }

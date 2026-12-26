@@ -71,7 +71,7 @@ pub enum FuseError {
     /// Pre-mapped errno from the gateway / lower layers.
     ///
     /// Use this when the caller already has a `libc::E*` constant
-    /// (typical: `kiseki-client::fuse_fs::gateway_err_to_errno`).
+    /// (typical: `kiseki-client::posix::errno`).
     #[error("errno {0}")]
     Errno(i32),
 }

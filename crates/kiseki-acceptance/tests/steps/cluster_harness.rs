@@ -326,6 +326,26 @@ impl ClusterHarness {
         Self::start_inner(node_count, Some(certs), None, None, extra_env).await
     }
 
+    /// Take back what a scenario can hold up or refuse on a node.
+    pub async fn lift_holds(&self) {
+        let holds = [
+            "fabric/slow-ms",
+            "fabric/deny-incoming",
+            "intent/deny-incoming",
+            "hydrator/pause",
+            "incorporate/pause",
+        ];
+        for node in self.nodes() {
+            for hold in holds {
+                // A node that the scenario stopped does not answer, and
+                // starts without any.
+                let url = node.admin_url(&format!("admin/test/{hold}/0"));
+                let lift = node.http.post(&url).timeout(Duration::from_secs(5));
+                let _ = lift.send().await;
+            }
+        }
+    }
+
     /// The host node `id`'s Raft listener is bound to.
     #[must_use]
     pub fn raft_host(&self, id: u64) -> String {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-fuse/src/session.rs
++++ b/crates/kiseki-fuse/src/session.rs
+@@ -83,7 +83,7 @@
+         // an option or by the environment. Then the callbacks must not
+         // overwrite what a request brought (see `trampolines::Brought`).
+         let uring = mount_options.iter().any(|o| o.contains("io_uring"));
+-        if uring || std::env::var_os("FUSE_URING_ENABLE").is_some() {
++        if false && uring || std::env::var_os("FUSE_URING_ENABLE").is_some() {
+             tracing::error!("FUSE over io_uring is not supported; unset FUSE_URING_ENABLE");
+             return Err(FuseError::Errno(libc::EINVAL));
+         }

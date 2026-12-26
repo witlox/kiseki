@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/overwriting_alloc.rs
++++ b/crates/kiseki-client/src/overwriting_alloc.rs
+@@ -32,7 +32,6 @@
+         // until it is freed. The empty assembly may read it, as far as the
+         // compiler knows, so the write before it is not left out.
+         unsafe {
+-            block.write_bytes(0, layout.size());
+             std::arch::asm!("/* {0} */", in(reg) block, options(nostack, preserves_flags));
+             self.0.dealloc(block, layout);
+         }

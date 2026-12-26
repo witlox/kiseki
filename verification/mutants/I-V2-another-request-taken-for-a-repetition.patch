@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1172,7 +1172,7 @@
+         by: Option<[u8; 8]>,
+     ) -> Result<Asked, GatewayError> {
+         let before = self.unanswered().get(names).cloned();
+-        let before = before.filter(|u| u.is_recent() && u.by == by);
++        let before = before.filter(|u| u.is_recent() && (u.by == by || true));
+         let Some(Unanswered { change, sends, .. }) = before else {
+             self.unanswered().remove(names);
+             return Ok(Asked::New);

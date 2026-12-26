@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -62,7 +62,7 @@
+ /// where it believes the end to be.
+ #[must_use]
+ pub fn open_options_for_flags(flags: i32, keep: bool) -> OpenOptions {
+-    let direct_io = flags & (libc::O_DIRECT | libc::O_APPEND) != 0;
++    let direct_io = flags & libc::O_DIRECT != 0;
+     OpenOptions {
+         fh: 0,
+         keep_cache: keep && !direct_io,

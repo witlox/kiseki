@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use kiseki_fuse_sys as sys;
+use zeroize::Zeroize as _;
 
 use crate::filesystem::{GetXattrReply, ListXattrReply};
 use crate::reply::{
@@ -50,6 +51,8 @@ pub(crate) fn ops_table() -> sys::fuse_lowlevel_ops {
     ops.rmdir = Some(t_rmdir);
     ops.symlink = Some(t_symlink);
     ops.rename = Some(t_rename);
+    ops.mknod = Some(t_mknod);
+    ops.link = Some(t_link);
     ops.open = Some(t_open);
     ops.read = Some(t_read);
     ops.write = Some(t_write);
@@ -109,15 +112,39 @@ unsafe fn dispatch_prep(
     (state, op_ctx)
 }
 
-/// Convert a `*const c_char` name from libfuse to an OsStr.
-///
-/// SAFETY: `name` is a valid NUL-terminated C string — libfuse
-/// hands us kernel-supplied directory entry names that are NUL-
-/// terminated and live for the duration of the trampoline call.
-unsafe fn cname_to_osstr<'a>(name: *const ::core::ffi::c_char) -> &'a OsStr {
-    // SAFETY: see fn doc.
-    let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    OsStr::from_bytes(bytes)
+/// What a request brought: a name, or bytes to store. It is in a buffer that a
+/// libfuse worker keeps for its next request, so it is overwritten when the
+/// call is done (I-CC12): the next request may be shorter, or never come.
+struct Brought<'a>(&'a mut [u8]);
+
+impl Brought<'_> {
+    /// # Safety
+    /// `bytes` points at `len` bytes of the request being dispatched, which
+    /// nothing else refers to until the trampoline returns. libfuse reads the
+    /// request with `read(2)` into memory that it allocated, and does not look
+    /// at it after the callback. (Not so over io_uring, where the buffer is
+    /// the kernel's again after the reply: `Session::create` refuses that.)
+    unsafe fn bytes(bytes: *const ::core::ffi::c_char, len: usize) -> Self {
+        // SAFETY: see fn doc.
+        Self(unsafe { std::slice::from_raw_parts_mut(bytes.cast_mut().cast::<u8>(), len) })
+    }
+
+    /// # Safety
+    /// As [`Self::bytes`], for a NUL-terminated string.
+    unsafe fn name(name: *const ::core::ffi::c_char) -> Self {
+        // SAFETY: see fn doc.
+        unsafe { Self::bytes(name, CStr::from_ptr(name).count_bytes()) }
+    }
+
+    fn as_name(&self) -> &OsStr {
+        OsStr::from_bytes(self.0)
+    }
+}
+
+impl Drop for Brought<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 // =============================================================================
@@ -162,11 +189,11 @@ unsafe extern "C" fn t_lookup(
     parent: sys::fuse_ino_t,
     name: *const ::core::ffi::c_char,
 ) {
-    // SAFETY: see dispatch_prep / cname_to_osstr / ReplyEntry::from_raw.
+    // SAFETY: see dispatch_prep / Brought::name / ReplyEntry::from_raw.
     let (state, ctx) = unsafe { dispatch_prep(req) };
     let reply = unsafe { ReplyEntry::from_raw(req, "lookup") };
-    let nm = unsafe { cname_to_osstr(name) };
-    state.fs.lookup(&ctx, parent, nm, reply);
+    let nm = unsafe { Brought::name(name) };
+    state.fs.lookup(&ctx, parent, nm.as_name(), reply);
 }
 
 unsafe extern "C" fn t_forget(req: sys::fuse_req_t, ino: sys::fuse_ino_t, nlookup: u64) {
@@ -245,12 +272,12 @@ unsafe extern "C" fn t_mkdir(
     name: *const ::core::ffi::c_char,
     mode: sys::mode_t,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr / ReplyEntry::from_raw.
+    // SAFETY: dispatch_prep / Brought::name / ReplyEntry::from_raw.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
+    let nm = unsafe { Brought::name(name) };
     let reply = unsafe { ReplyEntry::from_raw(req, "mkdir") };
     // libfuse low-level passes umask=0 (high-level only); see fuse_lowlevel_ops.
-    state.fs.mkdir(&ctx, parent, nm, mode, 0, reply);
+    state.fs.mkdir(&ctx, parent, nm.as_name(), mode, 0, reply);
 }
 
 unsafe extern "C" fn t_unlink(
@@ -258,11 +285,11 @@ unsafe extern "C" fn t_unlink(
     parent: sys::fuse_ino_t,
     name: *const ::core::ffi::c_char,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr / ReplyEmpty::from_raw.
+    // SAFETY: dispatch_prep / Brought::name / ReplyEmpty::from_raw.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
+    let nm = unsafe { Brought::name(name) };
     let reply = unsafe { ReplyEmpty::from_raw(req, "unlink") };
-    state.fs.unlink(&ctx, parent, nm, reply);
+    state.fs.unlink(&ctx, parent, nm.as_name(), reply);
 }
 
 unsafe extern "C" fn t_rmdir(
@@ -270,11 +297,11 @@ unsafe extern "C" fn t_rmdir(
     parent: sys::fuse_ino_t,
     name: *const ::core::ffi::c_char,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr / ReplyEmpty::from_raw.
+    // SAFETY: dispatch_prep / Brought::name / ReplyEmpty::from_raw.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
+    let nm = unsafe { Brought::name(name) };
     let reply = unsafe { ReplyEmpty::from_raw(req, "rmdir") };
-    state.fs.rmdir(&ctx, parent, nm, reply);
+    state.fs.rmdir(&ctx, parent, nm.as_name(), reply);
 }
 
 unsafe extern "C" fn t_symlink(
@@ -283,13 +310,14 @@ unsafe extern "C" fn t_symlink(
     parent: sys::fuse_ino_t,
     name: *const ::core::ffi::c_char,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr / ReplyEntry::from_raw.
+    // SAFETY: dispatch_prep / Brought::name / ReplyEntry::from_raw.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
-    let link_bytes = unsafe { CStr::from_ptr(link) }.to_bytes();
-    let link_path = Path::new(OsStr::from_bytes(link_bytes));
+    let nm = unsafe { Brought::name(name) };
+    let link = unsafe { Brought::name(link) };
     let reply = unsafe { ReplyEntry::from_raw(req, "symlink") };
-    state.fs.symlink(&ctx, parent, nm, link_path, reply);
+    state
+        .fs
+        .symlink(&ctx, parent, nm.as_name(), Path::new(link.as_name()), reply);
 }
 
 unsafe extern "C" fn t_rename(
@@ -300,19 +328,55 @@ unsafe extern "C" fn t_rename(
     newname: *const ::core::ffi::c_char,
     flags: ::core::ffi::c_uint,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr / ReplyEmpty::from_raw.
+    // SAFETY: dispatch_prep / Brought::name / ReplyEmpty::from_raw.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
-    let newnm = unsafe { cname_to_osstr(newname) };
+    let nm = unsafe { Brought::name(name) };
+    let newnm = unsafe { Brought::name(newname) };
     let reply = unsafe { ReplyEmpty::from_raw(req, "rename") };
-    state
-        .fs
-        .rename(&ctx, parent, nm, newparent, newnm, flags, reply);
+    state.fs.rename(
+        &ctx,
+        parent,
+        nm.as_name(),
+        newparent,
+        newnm.as_name(),
+        flags,
+        reply,
+    );
 }
 
 // =============================================================================
 // open, read, write, flush, release, fsync
 // =============================================================================
+
+/// Not implemented, as libfuse would answer without this. It is here because
+/// the request has a name ([`Brought`]).
+unsafe extern "C" fn t_mknod(
+    req: sys::fuse_req_t,
+    _parent: sys::fuse_ino_t,
+    name: *const ::core::ffi::c_char,
+    _mode: sys::mode_t,
+    _rdev: sys::dev_t,
+) {
+    // SAFETY: Brought::name; `req` is answered once.
+    unsafe {
+        drop(Brought::name(name));
+        sys::fuse_reply_err(req, libc::ENOSYS);
+    }
+}
+
+/// See [`t_mknod`].
+unsafe extern "C" fn t_link(
+    req: sys::fuse_req_t,
+    _ino: sys::fuse_ino_t,
+    _newparent: sys::fuse_ino_t,
+    newname: *const ::core::ffi::c_char,
+) {
+    // SAFETY: Brought::name; `req` is answered once.
+    unsafe {
+        drop(Brought::name(newname));
+        sys::fuse_reply_err(req, libc::ENOSYS);
+    }
+}
 
 unsafe extern "C" fn t_open(
     req: sys::fuse_req_t,
@@ -353,7 +417,7 @@ unsafe extern "C" fn t_write(
     let (state, ctx) = unsafe { dispatch_prep(req) };
     let fh = unsafe { (*fi).fh };
     // SAFETY: buf valid for size bytes per libfuse contract.
-    let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size) };
+    let bytes = unsafe { Brought::bytes(buf, size) };
     let reply = unsafe { ReplyWrite::from_raw(req, "write") };
     let lock_owner = unsafe { (*fi).lock_owner };
     let lo = if lock_owner == 0 {
@@ -361,7 +425,10 @@ unsafe extern "C" fn t_write(
     } else {
         Some(LockOwner(lock_owner))
     };
-    state.fs.write(&ctx, ino, fh, off, bytes, 0, lo, reply);
+    let flags = unsafe { (*fi).flags };
+    state
+        .fs
+        .write(&ctx, ino, fh, off, bytes.0, flags, lo, reply);
 }
 
 unsafe extern "C" fn t_flush(
@@ -477,12 +544,14 @@ unsafe extern "C" fn t_setxattr(
     size: usize,
     flags: ::core::ffi::c_int,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr / value valid for size.
+    // SAFETY: dispatch_prep / Brought::name / value valid for size.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
-    let bytes = unsafe { std::slice::from_raw_parts(value.cast::<u8>(), size) };
+    let nm = unsafe { Brought::name(name) };
+    let bytes = unsafe { Brought::bytes(value, size) };
     let reply = unsafe { ReplyEmpty::from_raw(req, "setxattr") };
-    state.fs.setxattr(&ctx, ino, nm, bytes, flags, 0, reply);
+    state
+        .fs
+        .setxattr(&ctx, ino, nm.as_name(), bytes.0, flags, 0, reply);
 }
 
 unsafe extern "C" fn t_getxattr(
@@ -491,9 +560,9 @@ unsafe extern "C" fn t_getxattr(
     name: *const ::core::ffi::c_char,
     size: usize,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr.
+    // SAFETY: dispatch_prep / Brought::name.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
+    let nm = unsafe { Brought::name(name) };
     #[allow(clippy::cast_possible_truncation)]
     let size_u32 = size as u32;
     let reply = if size == 0 {
@@ -503,7 +572,7 @@ unsafe extern "C" fn t_getxattr(
         let r = unsafe { ReplyData::from_raw(req, "getxattr") };
         GetXattrReply::from_data(r)
     };
-    state.fs.getxattr(&ctx, ino, nm, size_u32, reply);
+    state.fs.getxattr(&ctx, ino, nm.as_name(), size_u32, reply);
 }
 
 unsafe extern "C" fn t_listxattr(req: sys::fuse_req_t, ino: sys::fuse_ino_t, size: usize) {
@@ -526,11 +595,11 @@ unsafe extern "C" fn t_removexattr(
     ino: sys::fuse_ino_t,
     name: *const ::core::ffi::c_char,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr.
+    // SAFETY: dispatch_prep / Brought::name.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
+    let nm = unsafe { Brought::name(name) };
     let reply = unsafe { ReplyEmpty::from_raw(req, "removexattr") };
-    state.fs.removexattr(&ctx, ino, nm, reply);
+    state.fs.removexattr(&ctx, ino, nm.as_name(), reply);
 }
 
 // =============================================================================
@@ -544,13 +613,15 @@ unsafe extern "C" fn t_create(
     mode: sys::mode_t,
     fi: *mut sys::fuse_file_info,
 ) {
-    // SAFETY: dispatch_prep / cname_to_osstr / ReplyCreate::from_raw.
+    // SAFETY: dispatch_prep / Brought::name / ReplyCreate::from_raw.
     let (state, ctx) = unsafe { dispatch_prep(req) };
-    let nm = unsafe { cname_to_osstr(name) };
+    let nm = unsafe { Brought::name(name) };
     let flags = unsafe { (*fi).flags };
     let reply = unsafe { ReplyCreate::from_raw(req, "create") };
     // libfuse low-level doesn't expose umask; pass 0.
-    state.fs.create(&ctx, parent, nm, mode, 0, flags, reply);
+    state
+        .fs
+        .create(&ctx, parent, nm.as_name(), mode, 0, flags, reply);
 }
 
 // =============================================================================
@@ -640,4 +711,24 @@ fn stat_to_systime(secs: i64, nanos: i64) -> Option<std::time::SystemTime> {
     }
     let dur = std::time::Duration::new(secs as u64, nanos as u32);
     Some(std::time::UNIX_EPOCH + dur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// I-CC12: libfuse keeps the buffer, not what was in it.
+    #[test]
+    fn what_a_request_brought_is_overwritten() {
+        let mut buffer = *b"patient-x\0the scan\0rest";
+        let start = buffer.as_mut_ptr().cast::<::core::ffi::c_char>();
+        // SAFETY: two parts of `buffer`, which nothing else refers to.
+        unsafe {
+            let name = Brought::name(start);
+            let data = Brought::bytes(start.add(10), 8);
+            assert_eq!(name.as_name(), "patient-x");
+            assert_eq!(*data.0, *b"the scan");
+        }
+        assert_eq!(buffer, *b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0rest");
+    }
 }

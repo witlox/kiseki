@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -818,7 +818,7 @@
+         let mut data = self.wait(self.fetch(node, at, u64::from(size)))?;
+         // Between the stored end and what was written here are zeros.
+         let known = offset(end.saturating_sub(at).min(u64::from(size)));
+-        if data.len() < known {
++        if false && data.len() < known {
+             data.resize(known, 0);
+         }
+         for (from, mut bytes) in written {

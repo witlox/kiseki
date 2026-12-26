@@ -102,7 +102,7 @@ fn fuse_unavailable_reason() -> Option<String> {
     None
 }
 
-fn build_inmemory_fuse() -> KisekiFuse<InMemoryGateway> {
+fn build_inmemory_fuse() -> KisekiFuse {
     let compositions = CompositionStore::new();
     compositions.add_namespace(Namespace {
         id: ns(),
@@ -144,7 +144,7 @@ impl Drop for MountGuard {
 /// driven test below is the integration assertion.
 #[test]
 fn open_options_for_o_direct_flags_sets_direct_io() {
-    let opts = open_options_for_flags(libc::O_RDWR | libc::O_DIRECT);
+    let opts = open_options_for_flags(libc::O_RDWR | libc::O_DIRECT, true);
     assert!(
         opts.direct_io,
         "FuseDaemon::open MUST set FOPEN_DIRECT_IO when the caller \
@@ -161,21 +161,19 @@ fn open_options_for_o_direct_flags_sets_direct_io() {
     );
 }
 
-/// GH#37 unit-level pin: opens without `O_DIRECT` keep the
-/// pre-existing `FOPEN_KEEP_CACHE` behavior (immutable chunks
-/// across opens). A regression here would re-introduce the
-/// 2026-05-04 GCP perf cliff on repeat reads.
+/// GH#37 unit-level pin: opens without `O_DIRECT` keep the kernel's
+/// pages, if they are what the file holds. A regression here would
+/// re-introduce the 2026-05-04 GCP perf cliff on repeat reads.
 #[test]
 fn open_options_without_o_direct_preserves_keep_cache() {
-    let opts = open_options_for_flags(libc::O_RDONLY);
+    let opts = open_options_for_flags(libc::O_RDONLY, true);
     assert!(
         !opts.direct_io,
         "non-O_DIRECT opens MUST NOT set FOPEN_DIRECT_IO"
     );
     assert!(
         opts.keep_cache,
-        "non-O_DIRECT opens MUST keep FOPEN_KEEP_CACHE (chunks are \
-         content-addressed; the page cache stays valid across opens)"
+        "non-O_DIRECT opens of the same content MUST set FOPEN_KEEP_CACHE"
     );
 }
 

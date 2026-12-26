@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -325,7 +325,7 @@
+     /// One name of nothing more than the kernel may keep.
+     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+     fn excess(&mut self) -> Option<NameIn> {
+-        while self.absent.len() > ABSENT {
++        while self.absent.len() > usize::MAX - 1 {
+             let oldest = self.absent.pop_front()?;
+             if self.of.get(&oldest) == Some(&None) {
+                 self.of.remove(&oldest);

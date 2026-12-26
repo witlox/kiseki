@@ -524,6 +524,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And within 15 seconds an NFSv4 LOOKUP+READ of it on the other follower returns its body
     And all nodes' incoming intents are allowed
 
+  # I-V3 through the kernel, ADR-013 "open() on any node": two client
+  # machines, mounted on two nodes. What one stored when its program closed
+  # the file, the other one's next open reads, although its kernel has the
+  # pages, the size and the names of before.
+  # Mutant: verification/mutants/I-V3-open-keeps-old-pages.patch.
+  @integration @multi-node @cross-node @lemma:I-V3
+  Scenario: A file stored on one mount is read on a mount of another node (I-V3)
+    Given a 3-node kiseki cluster
+    And a client mount on the leader and another one on a follower
+    Then each of 20 contents of one file, stored in turn on the two mounts, is what the other one reads next
+
   # I-CS2 falsifier: an object read is answered only from a store confirmed,
   # within the namespace's staleness bound (default 5 s, D27b), to cover the
   # shard's log. Once a write has been in the log for longer than the bound,

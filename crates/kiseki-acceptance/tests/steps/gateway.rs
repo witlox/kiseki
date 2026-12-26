@@ -2055,126 +2055,56 @@ async fn then_no_neighbour_headroom(w: &mut KisekiWorld) {
     );
 }
 
-// === Scenario: FUSE → GatewayOps → S3 wire roundtrip ===
-//
-// Exercises the FUSE filesystem (kiseki_client::fuse_fs::KisekiFuse)
-// against a RemoteHttpGateway pointed at the running server's S3
-// port. Closes the GCP "FUSE didn't connect" gap at the
-// FUSE→GatewayOps→wire layer without needing a kernel mount —
-// kernel-mount coverage stays in python e2e.
+// === Scenario: The FUSE file system over the native transport ===
 
-#[when(
-    regex = r#"^the FUSE filesystem \(backed by RemoteHttpGateway\) creates "([^"]*)" with payload "([^"]*)"$"#
-)]
-async fn when_fuse_creates(w: &mut KisekiWorld, path: String, payload: String) {
-    use kiseki_client::fuse_fs::KisekiFuse;
-    use kiseki_client::remote_http::RemoteHttpGateway;
-    let gateway = RemoteHttpGateway::new(&w.server().s3_base);
-    // Bootstrap tenant + namespace IDs match the running server's
-    // (kiseki-server::runtime — bootstrap_tenant = uuid::from_u128(1),
-    // bootstrap_ns = uuid::new_v5(NAMESPACE_DNS, "default")). The
-    // FUSE helper sends each write through the gateway; the gateway
-    // records `name_index_state["fuse_ino"]` so subsequent reads
-    // resolve the same inode.
-    let tenant_id = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
-    let namespace_id =
+/// Run `f` on a mount of its own of the bootstrap namespace.
+async fn on_fuse<T: Send + 'static>(
+    w: &KisekiWorld,
+    f: impl FnOnce(kiseki_client::fuse_fs::KisekiFuse) -> Result<T, i32> + Send + 'static,
+) -> Result<T, i32> {
+    use kiseki_client::native_remote::NativeRemoteGateway;
+    let addr = format!("127.0.0.1:{}", w.server().ports.native_tcp);
+    let server = NativeRemoteGateway::connect_plaintext(addr, 1).await;
+    let server = server.expect("native port");
+    let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
+    let namespace =
         kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"default"));
-    // Move the gateway+fs onto a separate thread so the inner
-    // tokio runtime KisekiFuse spawns doesn't conflict with the
-    // outer cucumber runtime.
-    let fs_path = path.clone();
-    let payload_bytes = payload.into_bytes();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut fs = KisekiFuse::new(gateway, tenant_id, namespace_id);
-        let name = fs_path.trim_start_matches('/').to_owned();
-        fs.create(&name, payload_bytes.clone())?;
-        // Round-trip read to verify the gateway accepted the write
-        // and the lookup → composition_id binding works.
+    // Its calls block.
+    tokio::task::spawn_blocking(move || {
+        f(kiseki_client::fuse_fs::KisekiFuse::connected(
+            server, tenant, namespace,
+        ))
+    })
+    .await
+    .expect("the FUSE file system panicked")
+}
+
+#[when(regex = r#"^the FUSE filesystem creates "/([^"]*)" with payload "([^"]*)"$"#)]
+async fn when_fuse_creates(w: &mut KisekiWorld, name: String, payload: String) {
+    let created = on_fuse(w, move |fs| fs.create(&name, payload.into_bytes())).await;
+    created.expect("FUSE create");
+}
+
+#[then(regex = r#"^the FUSE filesystem read of "/([^"]*)" returns "([^"]*)"$"#)]
+async fn then_fuse_read(w: &mut KisekiWorld, name: String, expected: String) {
+    let read = on_fuse(w, move |fs| {
         let attr = fs.lookup(&name)?;
-        let bytes = fs.read(attr.ino, 0, attr.size as u32)?;
-        Ok::<Vec<u8>, i32>(bytes)
-    })
-    .await
-    .expect("spawn_blocking join");
-
-    match result {
-        Ok(bytes) => {
-            w.last_read_data = Some(bytes);
-            w.last_error = None;
-        }
-        Err(errno) => {
-            w.last_error = Some(format!("FUSE create returned errno {errno}"));
-        }
-    }
-    w.server_mut()
-        .response_state
-        .insert("fuse_path".into(), path);
+        let size = u32::try_from(attr.size).expect("small");
+        fs.read(attr.ino, 0, size)
+    });
+    assert_eq!(read.await.expect("FUSE read"), expected.as_bytes());
 }
 
-#[then(regex = r#"^the FUSE filesystem read of "([^"]*)" returns "([^"]*)"$"#)]
-async fn then_fuse_read(w: &mut KisekiWorld, _path: String, expected: String) {
-    let bytes = w
-        .last_read_data
-        .clone()
-        .expect("FUSE create step must populate last_read_data");
-    let actual = String::from_utf8(bytes).expect("FUSE read returned non-utf8");
-    assert_eq!(actual, expected, "FUSE read body mismatch");
+#[then(regex = r#"^the FUSE filesystem unlink of "/([^"]*)" succeeds$"#)]
+async fn then_fuse_unlink(w: &mut KisekiWorld, name: String) {
+    let removed = on_fuse(w, move |fs| fs.unlink(&name)).await;
+    removed.expect("FUSE unlink");
 }
 
-#[then(regex = r#"^the FUSE filesystem unlink of "([^"]*)" succeeds$"#)]
-async fn then_fuse_unlink(w: &mut KisekiWorld, path: String) {
-    use kiseki_client::fuse_fs::KisekiFuse;
-    use kiseki_client::remote_http::RemoteHttpGateway;
-    let gateway = RemoteHttpGateway::new(&w.server().s3_base);
-    let tenant_id = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
-    let namespace_id =
-        kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"default"));
-    // KisekiFuse holds an in-process inode table — re-creating the
-    // fs gives us a fresh table, so we re-create the file via the
-    // gateway, then unlink. This loop also proves that two FUSE
-    // sessions sharing a server can each see the other's writes by
-    // way of the gateway's name index.
-    let path_clone = path.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut fs = KisekiFuse::new(gateway, tenant_id, namespace_id);
-        let name = path_clone.trim_start_matches('/').to_owned();
-        // Re-create so this fs has the inode mapping (gateway
-        // already has the binding; lookup_by_name on the gateway
-        // would resolve cleanly but the FUSE inode table is local).
-        fs.create(&name, b"unlink-target".to_vec())?;
-        fs.unlink(&name)?;
-        Ok::<(), i32>(())
-    })
-    .await
-    .expect("spawn_blocking join");
-    assert!(
-        result.is_ok(),
-        "FUSE unlink should succeed; got errno {result:?}",
-    );
-    w.server_mut()
-        .response_state
-        .insert("fuse_unlinked_path".into(), path);
-}
-
-#[then(regex = r#"^the FUSE filesystem read of "([^"]*)" returns ENOENT$"#)]
-async fn then_fuse_enoent(w: &mut KisekiWorld, path: String) {
-    use kiseki_client::fuse_fs::KisekiFuse;
-    use kiseki_client::remote_http::RemoteHttpGateway;
-    let gateway = RemoteHttpGateway::new(&w.server().s3_base);
-    let tenant_id = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
-    let namespace_id =
-        kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"default"));
-    let result = tokio::task::spawn_blocking(move || {
-        let fs = KisekiFuse::new(gateway, tenant_id, namespace_id);
-        let name = path.trim_start_matches('/').to_owned();
-        fs.lookup(&name)
-    })
-    .await
-    .expect("spawn_blocking join");
-    match result {
-        Ok(_) => panic!("expected ENOENT after unlink; lookup returned Ok"),
-        Err(errno) => assert_eq!(errno, 2, "expected ENOENT(2); got {errno}"),
-    }
+#[then(regex = r#"^the FUSE filesystem read of "/([^"]*)" returns ENOENT$"#)]
+async fn then_fuse_enoent(w: &mut KisekiWorld, name: String) {
+    let found = on_fuse(w, move |fs| fs.lookup(&name)).await;
+    assert_eq!(found.expect_err("it is still there"), libc::ENOENT);
 }
 
 // === Scenario: Operational metrics smoke ===

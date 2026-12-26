@@ -24,7 +24,10 @@ pub mod fuse_daemon;
 #[allow(missing_docs)]
 pub mod fuse_fs;
 pub mod key_watch;
+#[allow(unsafe_code)] // implements `GlobalAlloc`
+pub mod overwriting_alloc;
 pub mod policy;
+pub mod posix;
 pub mod prefetch;
 pub mod scrub;
 #[allow(unsafe_code)] // flock on Unix for pool handoff

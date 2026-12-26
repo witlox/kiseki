@@ -71,7 +71,7 @@ fn test_namespace() -> NamespaceId {
     NamespaceId(uuid::Uuid::from_u128(200))
 }
 
-fn setup_fuse(read_only: bool) -> KisekiFuse<InMemoryGateway> {
+fn setup_fuse(read_only: bool) -> KisekiFuse {
     let compositions = CompositionStore::new();
     compositions.add_namespace(Namespace {
         id: test_namespace(),
@@ -165,7 +165,7 @@ fn read_on_directory_returns_eisdir() {
 /// nor a symbolic link to a directory".
 #[test]
 fn create_under_file_parent_returns_enotdir() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     let file_ino = fs
         .create("regular.txt", b"hello".to_vec())
         .expect("create regular file");
@@ -189,7 +189,7 @@ fn create_under_file_parent_returns_enotdir() {
 /// with `O_EXCL`.
 #[test]
 fn create_existing_name_returns_eexist() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     fs.create("dup.txt", b"first".to_vec())
         .expect("first create");
     let err = fs
@@ -200,7 +200,7 @@ fn create_existing_name_returns_eexist() {
 
 #[test]
 fn mkdir_existing_name_returns_eexist() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     fs.mkdir("subdir").expect("first mkdir");
     let err = fs
         .mkdir("subdir")
@@ -222,7 +222,7 @@ fn mkdir_existing_name_returns_eexist() {
 /// is RED.
 #[test]
 fn write_to_readonly_namespace_returns_erofs() {
-    let mut fs = setup_fuse(true);
+    let fs = setup_fuse(true);
     let err = fs
         .create("forbidden.txt", b"data".to_vec())
         .expect_err("write to read-only namespace must error");
@@ -305,7 +305,7 @@ fn eacces_constant_pinned_for_future_authz() {
 /// `FileAttr.kind`. This test pins both halves.
 #[test]
 fn stat_st_mode_separates_kind_and_permission_bits() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     let file_ino = fs
         .create("regular.bin", b"abc".to_vec())
         .expect("create regular");
@@ -345,11 +345,11 @@ fn stat_st_mode_separates_kind_and_permission_bits() {
 
 /// POSIX.1-2024 §`<sys/stat.h>` — `st_size` for a regular file is
 /// the size of the file in bytes (the byte offset of the
-/// end-of-file). For directories it is implementation-defined; we
-/// report 0.
+/// end-of-file). For directories it is implementation-defined; the
+/// server says 4096, over NFS as well.
 #[test]
 fn stat_st_size_matches_file_byte_length() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     let payload = b"POSIX size field: bytes to EOF";
     let ino = fs.create("sized.bin", payload.to_vec()).expect("create");
     let attr = fs.getattr(ino).expect("getattr");
@@ -359,12 +359,12 @@ fn stat_st_size_matches_file_byte_length() {
         "POSIX <sys/stat.h>: st_size must equal the file length in bytes"
     );
 
-    // Directory: implementation-defined, kiseki reports 0.
+    // Directory: implementation-defined.
     let dir_ino = fs.mkdir("d").expect("mkdir");
     let dir_attr = fs.getattr(dir_ino).expect("getattr dir");
     assert_eq!(
-        dir_attr.size, 0,
-        "POSIX <sys/stat.h>: directory st_size implementation-defined; kiseki reports 0"
+        dir_attr.size, 4096,
+        "POSIX <sys/stat.h>: directory st_size implementation-defined; kiseki reports 4096"
     );
 }
 
@@ -374,7 +374,7 @@ fn stat_st_size_matches_file_byte_length() {
 /// + its `.` entry); kiseki reports 2.
 #[test]
 fn stat_st_nlink_initial_values() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     let file_ino = fs.create("file.bin", b"x".to_vec()).expect("create");
     let dir_ino = fs.mkdir("d").expect("mkdir");
 
@@ -457,12 +457,12 @@ fn stat_st_atim_mtim_ctim_field_presence_documented() {
 /// rule.
 #[test]
 fn readdir_cookies_monotonically_increase() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     fs.create("a.bin", b"1".to_vec()).expect("create a");
     fs.create("b.bin", b"2".to_vec()).expect("create b");
     fs.create("c.bin", b"3".to_vec()).expect("create c");
 
-    let entries = fs.readdir();
+    let entries = fs.readdir().unwrap();
     // Cookie generation matches `fuse_daemon.rs`: cookie(i) = i + 1.
     let cookies: Vec<u64> = (0..entries.len() as u64).map(|i| i + 1).collect();
 
@@ -487,7 +487,7 @@ fn readdir_cookies_monotonically_increase() {
 #[test]
 fn readdir_includes_dot_and_dotdot() {
     let fs = setup_fuse(false);
-    let entries = fs.readdir();
+    let entries = fs.readdir().unwrap();
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert!(
         names.contains(&"."),
@@ -517,7 +517,7 @@ fn readdir_includes_dot_and_dotdot() {
 /// names intact. There is no observable intermediate state.
 #[test]
 fn rename_either_fully_succeeds_or_leaves_both_names_intact() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     let _ino = fs
         .create("source.bin", b"payload".to_vec())
         .expect("create source");
@@ -551,7 +551,7 @@ fn rename_either_fully_succeeds_or_leaves_both_names_intact() {
 /// remain visible at every point.
 #[test]
 fn rename_replaces_existing_destination_atomically() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     fs.create("a.bin", b"AAA".to_vec()).expect("create a");
     fs.create("b.bin", b"BBB".to_vec()).expect("create b");
 
@@ -573,7 +573,7 @@ fn rename_replaces_existing_destination_atomically() {
 /// fail with `ENOENT`. The destination (if any) MUST be unchanged.
 #[test]
 fn rename_missing_source_returns_enoent_and_leaves_destination_intact() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     fs.create("dest.bin", b"DEST".to_vec())
         .expect("create dest");
 
@@ -599,7 +599,7 @@ fn rename_missing_source_returns_enoent_and_leaves_destination_intact() {
 /// names a file that is not a symbolic link."
 #[test]
 fn readlink_on_regular_file_returns_einval() {
-    let mut fs = setup_fuse(false);
+    let fs = setup_fuse(false);
     let ino = fs.create("not-a-link.bin", b"x".to_vec()).expect("create");
     let err = fs
         .readlink(ino)

@@ -120,15 +120,21 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   # The program also maps the file: a mapped page is shown without asking
   # the client, so only dropping the pages takes it away.
   # Mutants: verification/mutants/I-CC12.patch (a destroyed key asks for no
-  # wipe) and I-CC12-pages-kept.patch (the kernel keeps its pages).
+  # wipe), I-CC12-pages-kept.patch (the kernel keeps its pages),
+  # I-CC12-kernel-keeps-names.patch (and its names) and
+  # I-CC12-freed-memory-kept.patch (the client frees without overwriting).
   @integration @lemma:I-CC12
   Scenario: A crypto-shred takes the tenant's content out of a mounted client (I-CC12)
     Given a storage node that holds tenant keys for 5 seconds and caches no plaintext
     And a client mount that asks about the tenant's key every second and may be cut off for 300 seconds
     When a program writes a file on the mount and reads it back
-    And the tenant's keys are shredded at the node's keyserver
+    And it has written to another file that it has not synced
+    Then the client's memory has the file's name and the unsynced content
+    When the tenant's keys are shredded at the node's keyserver
     Then within 10 seconds the mount refuses the file's content
+    And the kernel has dropped the file's name
     And the file is gone from the mount
+    And the client's memory has neither the file's name nor its content
 
   # The other half: a client that cannot hear of a shred drops the content
   # by itself, and not before its limit (I-CC6).
@@ -140,6 +146,8 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     When a program writes a file on the mount and reads it back
     And the storage node stops
     Then the mount shows the file's content for 3 more seconds and refuses it within 10
+    And the kernel has dropped the file's name
+    And the client's memory has neither the file's name nor its content
     When the storage node starts again
     Then within 30 seconds the mount shows the file's content again
 

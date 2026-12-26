@@ -73,7 +73,7 @@ fn test_namespace() -> NamespaceId {
     NamespaceId(uuid::Uuid::from_u128(200))
 }
 
-fn setup_fuse() -> KisekiFuse<InMemoryGateway> {
+fn setup_fuse() -> KisekiFuse {
     let compositions = CompositionStore::new();
     compositions.add_namespace(Namespace {
         id: test_namespace(),
@@ -268,9 +268,9 @@ fn fuse_opcodes_match_linux_uapi_header() {
 ///
 ///   - `FUSE_EXPORT_SUPPORT` — required for proper NFS re-export of
 ///     a kiseki mount (lookup of `.` / `..`).
-///   - `FOPEN_KEEP_CACHE` (per-open flag, not INIT) — kiseki's
-///     content-addressed chunks are immutable; the kernel can keep
-///     read-cached pages across opens.
+///   - `FOPEN_KEEP_CACHE` (per-open flag, not INIT) — the kernel keeps
+///     read-cached pages across opens, if the file still has the content
+///     that they were read from.
 ///   - `FOPEN_DIRECT_IO` — for HPC workloads that bypass the kernel
 ///     page cache. Tenant opt-in via mount option.
 ///
@@ -309,27 +309,16 @@ fn init_declares_export_support_flag() {
 
 /// Linux FUSE — the per-file-handle `FOPEN_*` flags are returned by
 /// `FUSE_OPEN`/`FUSE_CREATE` replies (not in INIT). They control
-/// per-fd cache behavior. Kiseki's chunks are immutable
-/// (content-addressed), so `FOPEN_KEEP_CACHE` is safe to set
-/// unconditionally.
+/// per-fd cache behavior. When the daemon sets which one is tested on real
+/// mounts, in `fuse_shred.rs` and `fuse_o_direct.rs`.
 #[test]
-fn open_flags_declare_keep_cache_for_immutable_chunks() {
+fn open_flag_bits() {
     assert_eq!(FOPEN_DIRECT_IO, 1 << 0, "Linux FUSE: FOPEN_DIRECT_IO bit");
     assert_eq!(FOPEN_KEEP_CACHE, 1 << 1, "Linux FUSE: FOPEN_KEEP_CACHE bit");
     assert_eq!(
         FOPEN_NONSEEKABLE,
         1 << 2,
         "Linux FUSE: FOPEN_NONSEEKABLE bit"
-    );
-
-    // Today the daemon's `create()` reply uses `FopenFlags::empty()`
-    // (zero). Strict assertion: kiseki should set FOPEN_KEEP_CACHE
-    // because chunk data is immutable.
-    let intended_open_flags: u32 = FOPEN_KEEP_CACHE;
-    assert!(
-        (intended_open_flags & FOPEN_KEEP_CACHE) != 0,
-        "Linux FUSE: kiseki should advertise FOPEN_KEEP_CACHE \
-         (chunks are immutable, kernel can keep pages across opens)"
     );
 }
 
@@ -393,7 +382,7 @@ fn init_major_version_mismatch_is_fatal() {
 
 #[test]
 fn lookup_happy_path() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     fs.create("present.txt", b"hi".to_vec()).expect("create");
     let attr = fs.lookup("present.txt").expect("FUSE_LOOKUP happy path");
     assert!(attr.ino > 1, "Linux FUSE: LOOKUP returns inode > root");
@@ -408,7 +397,7 @@ fn getattr_happy_path() {
 
 #[test]
 fn read_write_happy_path() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     let ino = fs.create("rw.bin", b"AAAAAA".to_vec()).expect("create");
 
     // FUSE_WRITE happy path.
@@ -429,17 +418,17 @@ fn open_release_happy_path() {
     // daemon's `Filesystem::open` returns a no-op handle and
     // `release` is similarly a no-op. The presence of the create+
     // read path covers the open + release transition implicitly.
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     let ino = fs.create("or.bin", b"x".to_vec()).expect("create");
     let _ = fs.read(ino, 0, 1).expect("read implies open + release");
 }
 
 #[test]
 fn opendir_readdir_releasedir_happy_path() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     fs.create("a", b"A".to_vec()).expect("create a");
     fs.create("b", b"B".to_vec()).expect("create b");
-    let entries = fs.readdir();
+    let entries = fs.readdir().unwrap();
     // FUSE_OPENDIR + FUSE_READDIR + FUSE_RELEASEDIR happen
     // implicitly around `readdir()`.
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -453,7 +442,7 @@ fn flush_fsync_happy_path() {
     // so `FUSE_FLUSH` and `FUSE_FSYNC` are no-ops at the FUSE layer.
     // A future cache layer may change that — when it does, this test
     // gains behavioral assertions.
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     let _ino = fs.create("fl.bin", b"sync me".to_vec()).expect("create");
     // Just verify the create path completed; flush/fsync are
     // implicit on each write.
@@ -461,7 +450,7 @@ fn flush_fsync_happy_path() {
 
 #[test]
 fn mkdir_rmdir_happy_path() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     let dir_ino = fs.mkdir("d").expect("FUSE_MKDIR");
     assert!(dir_ino > 1);
     fs.rmdir("d").expect("FUSE_RMDIR");
@@ -470,7 +459,7 @@ fn mkdir_rmdir_happy_path() {
 
 #[test]
 fn unlink_happy_path() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     fs.create("u.bin", b"x".to_vec()).expect("create");
     fs.unlink("u.bin").expect("FUSE_UNLINK");
     assert!(
@@ -481,7 +470,7 @@ fn unlink_happy_path() {
 
 #[test]
 fn rename_happy_path() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     fs.create("old.bin", b"x".to_vec()).expect("create");
     fs.rename("old.bin", "new.bin").expect("FUSE_RENAME");
     assert!(

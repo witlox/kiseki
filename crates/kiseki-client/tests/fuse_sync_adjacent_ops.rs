@@ -36,7 +36,7 @@ fn test_namespace() -> NamespaceId {
     NamespaceId(uuid::Uuid::from_u128(200))
 }
 
-fn setup_fuse() -> KisekiFuse<InMemoryGateway> {
+fn setup_fuse() -> KisekiFuse {
     let compositions = CompositionStore::new();
     compositions.add_namespace(Namespace {
         id: test_namespace(),
@@ -69,7 +69,7 @@ fn setup_fuse() -> KisekiFuse<InMemoryGateway> {
 /// FUSE_RELEASE→FUSE_UNLINK without needing the kernel.
 #[test]
 fn many_create_read_unlink_cycles_do_not_poison_state() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     for i in 0..32u8 {
         let name = format!("cycle-{i}.bin");
         let data = vec![i; 1024 + (i as usize) * 16];
@@ -81,7 +81,7 @@ fn many_create_read_unlink_cycles_do_not_poison_state() {
         fs.unlink(&name).expect("unlink at cycle");
     }
     // No state should leak after 32 cycles.
-    let entries = fs.readdir();
+    let entries = fs.readdir().unwrap();
     let kept: Vec<_> = entries
         .iter()
         .map(|e| e.name.as_str())
@@ -100,7 +100,7 @@ fn many_create_read_unlink_cycles_do_not_poison_state() {
 /// dirty-buffer state.
 #[test]
 fn duplicate_read_after_write_does_not_poison_state() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     let payload: Vec<u8> = (0..200u32).map(|i| (i & 0xff) as u8).collect();
     let ino = fs.create("dup-read.bin", payload.clone()).unwrap();
     for _ in 0..8 {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -26,7 +26,7 @@
+ 
+ /// For how long the kernel may use a name or attributes without asking:
+ /// another mount, or NFS, may have changed them (I-V3).
+-const TTL: Duration = Duration::ZERO;
++const TTL: Duration = Duration::from_secs(1);
+ 
+ /// Maximum readahead bytes we negotiate on FUSE init.
+ ///

@@ -167,13 +167,13 @@ A connected client detects a shred within the interval. One that is cut
 off cannot, and drops its cache after `max_disconnect_seconds` without an
 answer (I-CC6, 300 s). So detection takes at most the larger of the two.
 
-**What ships (2026-12-24):** `kiseki-client mount` does this. Its cache is
-the kernel's page cache, plus the mount's unsent writes. When the key is
-destroyed, the pages, the unsent writes and the file names go, and the
-mount answers `EIO` from then on. Without an answer for too long, the
-pages and unsent writes go and the mount answers `EIO` until the key is
-confirmed. The next `fsync` or `close` of a file whose write was dropped
-answers `EIO`. The L1/L2 cache library has no shipped caller.
+**What ships (2026-12-26):** `kiseki-client mount` does this. Its cache is
+the kernel's pages and file names, plus the mount's unsent writes. When the
+key is destroyed, all of it goes, and the mount answers `EIO` from then on.
+Without an answer for too long, all of it goes too, and the mount answers
+`EIO` until the key is confirmed; the names come back from the server. The
+client overwrites the memory that it frees. A file whose write was dropped
+answers `EIO` to every handle that was open. The L1/L2 cache library has no shipped caller.
 
 ### Disconnect (I-CC6)
 

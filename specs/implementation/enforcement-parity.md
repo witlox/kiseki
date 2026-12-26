@@ -18877,6 +18877,63 @@ A name that the workload itself keeps in use (an open file, its working director
   - **Not checked by the review:** a real cluster with several nodes, a leader change under load, a restart, TLS end to end for the verbs. The fixes were not reviewed again.
   - Mutants, all killed: `I-V2-a-dead-mounts-write-comes-back`, `I-V2-an-edit-takes-old-writes-along`, `I-V3-a-cut-is-asked-for-again`, `I-T1-a-foreign-namespace-shows`, `I-L7-a-refused-verb-keeps-the-data`, `I-NG4-a-listing-has-a-file-twice`.
 
+## I-CC12, slice 3: FUSE on the server's POSIX verbs (2026-12-25)
+
+**Item:** I-CC12 (WIRED), third of four slices. **Lemmas touched:** I-V3 (ENFORCED; it gets a scenario through the kernel), I-NG22 (number table). **No verdict changes.** Role: implementer; ADR-013 and ADR-042 say what ships.
+
+- **What there is now.** `KisekiFuse` holds no names. It maps the kernel's numbers to the server's nodes, keeps the ranges that were written and not sent, and one listing per open directory. Everything else is asked of the server. So a file is there after a remount, on another mount, and over NFS. `Embedded` runs the same server code in the process, for tests and `--in-memory`.
+- **A flush sends ranges:** one part as a stable write, several as unstable ones and an `fsync`. If the write verifier changed in between, the server lost some of them, and they are sent again, up to three times.
+- **Architect defaults:**
+  - The kernel keeps names and attributes for 0 s (I-V3). `open` asks the server for the version, and the kernel's pages stay only if they are of that version. A mount's own writes lose the pages, too.
+  - A failed flush loses the writes, and every handle that was open then answers `EIO` until it is closed. This was so before.
+  - The root's own attributes are answered without the server, so that a mount whose key is not confirmed can be looked at.
+  - `chmod` is kept by the mount and ends with it, as before: no verb stores a mode. `chown` and `utimes` are refused, as before.
+  - A file that is removed while it is open answers `ESTALE`. There is no hidden copy.
+  - A verb without an answer, or with "not now", is sent again for up to 30 s; one answer may take 60 s. (Owed since 2026-12-24: "a call from the client has no time limit".)
+- **Found while reading it again, fixed before anything shipped:** a read of the gap between the stored end of a file and an unsent write behind it answered "end of file". It gives zeros now. A read that the server answers in pieces goes on until the server says that the file ends.
+- **Gone with the old table:** content that a flush replaces no longer stays as an object of its own (the log knows that it is a new version). A mount over the S3 listener has been refused since 2026-12-22; its scenario ran over that listener still and runs over the native port now. `RemoteHttpGateway::list` said "nothing there" and says "not supported".
+- **Tests:** in `fuse_fs.rs`, two mounts of one namespace, lost parts, the gap, short answers, reads side by side, a reader during a flush. On real mounts (`fuse_shred.rs`): two mounts, one file written by both, a remount, `fsync`, `ftruncate`, a listing of 400 names in a subdirectory. Scenario "A file stored on one mount is read on a mount of another node (I-V3)".
+- **Old tests without a successor, and why:** a delete that waits for the file being sent (the server decides now: a removed file does not come back, `I-V2-*`); a wipe before the answer is noted (there is no answer to note).
+- **Known limit:** two programs of one machine that open the same file at the same moment, just after another machine changed it: the second one's answer "keep the pages" can reach the kernel before the first one's "drop them". It then reads the old content until the next open. Not seen; default: accepted, as the opens overlap.
+
+## I-CC12, slice 4: the names go with the content (2026-12-25)
+
+**Item:** I-CC12, last slice. **Unit and bridge:** `inplace_client_cache_kernel`, `bridge_I_CC12`; neither changes. The bridge's last hypothesis is that a decision to wipe leaves nothing of the tenant's in the cache. Names broke it.
+
+- **Why it can be done now:** the mount held the only copy of its names until slice 3. Now the server has them, so they can go when the client is cut off, and come back with the key.
+- **The kernel's names.** The kernel drops a name only when it is told which, so the mount remembers each name that the kernel asked for or was given. That includes names that nothing has: the kernel remembers those, too. A name is remembered before the server is asked, so a wipe during the question tells the kernel as well. When the kernel forgets a node, its names count as names that nothing has.
+- **Architect default:** of names that nothing has, the kernel keeps 10,000; older ones are dropped once a second. The kernel does not say when it forgets one of these, so without a limit the mount would grow with every misspelt path.
+- **The client's memory.** `kiseki-client` allocates through `Overwriting`, which overwrites each block before it is freed. This was chosen over overwriting each buffer where it is dropped: a request passes through an encoding, a frame, a growing `Vec` and an answer, and one forgotten buffer would do. The buffers that libfuse reads requests into are C memory, and the callbacks overwrite what they were given.
+- **What is not covered** (theorem.md §8, ADR-031 §7): what a program was given; a program that has a file open still sees its name, marked "(deleted)"; the kernel frees without overwriting; the client's stack.
+- **Adversary review of slices 3 and 4 (2026-12-25): 4 high, 6 medium, 9 low.** The high ones and M1 to M4 are fixed, each with a test.
+  - **H1.** A lookup that the server answered before a flush, and that the mount finished after it, gave the kernel the old size. The next append on the same mount overwrote acknowledged bytes. Now the mount asks again if it stored something of the file since the question. The end of what is unsent can be read without waiting for a flush.
+  - **H2.** A write that was given up stayed on its connection, and could reach the server later and replace a newer one. Now the connection is closed with it. **What is left:** a write that the server had received by then can still be done late (ADR-013); that needs I-NG5.
+  - **H3.** An unlink, rmdir or rename whose answer was lost was sent again, and could hit a file that somebody else had made since. Now it is not sent again. The mount looks whether the name is as it should be, and answers `EIO` if not.
+  - **H4.** A name that was looked up while the kernel forgot its node was not remembered, so a wipe missed it. Fixed, also for a name that nothing has.
+  - **M1.** After a failed flush the next open served the lost bytes from the kernel's pages. Fixed.
+  - **M2.** An append through a handle that was opened before another mount's append overwrote that one, however long ago it was. Now the mount asks for the size at the first append after a sync. Appends at the same time still overwrite each other (ADR-013).
+  - **M3.** `FUSE_URING_ENABLE` makes it unsound to overwrite libfuse's buffers. A mount with it is refused.
+  - **M4.** A name that is not UTF-8 was not remembered. It is `EILSEQ` now, which the kernel does not keep.
+  - **M5.** A lookup waited for a flush: fixed with H1. **Owed, low:** libfuse has ten workers, so ten slow requests hold up the mount. More need libfuse 3.12, and the floor is 3.10 (ADR-043).
+  - **M6.** A wipe detaches what is mounted below the mount. Stated in ADR-031 and the guide.
+  - **Low, fixed:** old names of a renamed file piled up in the mount; `mknod` and `link` left the name in libfuse's buffer; a wipe drops the content before the names; a listing that a wipe took is `EIO` instead of going on in another one; the scenario's search of the client's memory shows first that it finds content, too, and no longer passes over what it cannot read; texts.
+  - **The mount test that hung about once in 40 runs:** the test touched a mapped page of a mount in its own process. The kernel holds the process's memory map for that, and libfuse needs it to start a thread. This is read from the code, not seen in a trace. The test asks `mincore` now. The test's cleanup could also end another test's mount, by a number that had been used again.
+  - **Not checked by the review:** the kernel's source, other versions of libfuse, a split or a leader change under a mount. The Python and C bindings do not overwrite what they free.
+- **Second review, of those fixes (adversary, 2026-12-25): 1 high, 3 medium, 2 low.** All but the last are fixed, each with a test.
+  - **High, since slice 2.** The server knew a repeated rename or removal by its names only. After one without an answer that was made all the same, the next one of the same names within a minute was told "done" and did nothing: `rename tmp cfg`, a new `tmp`, and `cfg` kept the old content. A native request says which one it is now, and only that one is a repetition. **What is left:** an NFS request has nothing of the kind, so there the rule stays by names (recorded with R3-10); and a server that starts again between "ask again" and the repetition has forgotten the first send.
+  - **Medium.** A connection that was given up stayed open while another call was writing on it. That call is ended now.
+  - **Medium.** A truncation without an answer was sent again and could cut off what others had written since. Treated like a name change now.
+  - **Medium.** The parts of a large asynchronous append past the kernel's pages can come in any order. `O_APPEND` with `O_DIRECT` is refused.
+  - **Low.** A name that nothing has could escape the wipe if an older answer came after it. A forgotten node's names now count as names that nothing has.
+  - **Low, accepted:** an `unlink` without an answer says "done" if the name is gone, also if another client has renamed the file away.
+  - **Seen on the way:** the scenario's search of the client's memory had passed over every thread's stack, because the first page of a stack cannot be read. It steps over that page now.
+
+**The first full scenario run failed 8 of 440 (run 51873554154), for a reason in the tests.** The new two-mount scenario made a directory in a bucket that later scenarios share, and in such a bucket a new name has to meet the leader's barrier (A2 default (b)). The next scenario holds the leader's incorporation, so its write was refused, and it failed before the step that lifts the hold; the others failed after it. The scenario makes no directory now, and after a failed scenario the harness lifts what it held up. With the old scenario and the new harness 1 of 12 fails, with both 0 of 12.
+
+**Mutants:** 39 are killed by unit and mount tests, one test or more for each fault that the two reviews found. `I-V3-open-keeps-old-pages`, `I-CC12-kernel-keeps-names`, `I-CC12-freed-memory-kept` and `I-CC12` are killed by the scenarios on real servers.
+
+**Lemma gate: 24 ENFORCED, 18 WIRED, 3 UNBUILT** (I-CC12 WIRED → ENFORCED).
+
 ## A read barrier no longer waits for the supervisor's tick (2026-12-26)
 
 **Item:** found by measuring slice 3 of I-CC12. **Lemma touched:** I-V3 (ENFORCED). **No verdict changes.** The measurement of the per-read cost was owed since 2026-12-22 (row I-V3).
@@ -18885,6 +18942,7 @@ A name that the workload itself keeps in use (an open file, its working director
 - **Now:** a barrier wakes the supervisor once, and is woken when its round has landed. If writes have to get into the log first, the supervisor goes on as soon as a batch is applied. A batch that fails waits for the tick, as before.
 - **What does not change:** which round counts (one that began after the request), the quorum of a round, and what is done or judged from tick to tick: the watermark round, the learners, two alarms, and the alarm about a growing backlog. Reads that never stop do not put a tick off.
 - **Measured** (3 Raft nodes in one process, debug build, data on ext4, median of 41): with nothing pending 52.9 → 1.1 ms; with a write that has to get into the log first 49.3 → about 31 ms, which is the disks.
+- **Through a FUSE mount** (3-node cluster on one machine, debug build, median, before → with the first version of this change): `stat` one directory down 106 → 2.7 ms, four down 263 → 7.9 ms; `open`, read and `close` of one byte 421 → 12 ms; writing a new file of one byte 630 → 109 ms; `ls -l` of 32 files 3,550 → 154 ms. A mount on a follower is about 5 % slower, and 20 % for the write.
 - **Cost (architect default: accept it, taken again because it grew).** Barriers that wait at the same time share a round. But one client that reads one thing after the other now causes about 1,260 rounds a second on an idle shard, where it was 20 at most. Each asks every other voter. Under writes, reads also make smaller batches: up to twice as many log entries in the review's measurement, with about as many writes done. The alternative is that a read waits. **Owed (default):** a voter answers a round with all that it has pending, with content; it should leave out what the leader names as known.
 - **Adversary review:** nothing against I-V3. One high finding: the new test judged the time with a write pending, and failed on a real disk; it prints it now. Three medium ones, fixed: while a barrier waited for a log that took nothing (a shard in maintenance), the supervisor was woken every 5 ms and wrote a warning each time; the alarm about a growing backlog counted drains, not ticks; and this record said less than the cost is.
 - **The scenario run of the first version was cancelled at its limit of 45 minutes** (run 51861508758): on a 6-node cluster 2 of 6 shards had no leader after 20 s. In that version a round of the supervisor that took longer than 50 ms was followed by the next one without a pause, on each shard of each node (review, L1). A pause of 50 ms follows each timed round again.

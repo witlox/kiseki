@@ -461,11 +461,28 @@ immutable). Two exceptional cases:
    **Amended 2026-12-24: the FUSE mount is a cache too.** The kernel keeps
    a file's pages across opens (`FOPEN_KEEP_CACHE`), so a mount runs the
    same check and drops them:
-   - destroyed key: pages, unsent writes and the mount's names go, and the
-     mount answers `EIO` from then on;
-   - no healthy answer within the limit: pages and unsent writes go, and
-     the mount answers `EIO` until a healthy answer comes. The names stay,
-     because the mount holds the only copy of them;
+   - destroyed key: pages, unsent writes and names go, and the mount
+     answers `EIO` from then on;
+   - no healthy answer within the limit: the same goes, and the mount
+     answers `EIO` until a healthy answer comes;
+   - names go from the kernel as well (amended 2026-12-25: they stayed,
+     because the mount held the only copy; the server holds them now, ADR-013
+     "What the FUSE mount does"). The mount remembers each name that the
+     kernel asked for or was given, also one that nothing has, since the
+     kernel drops a name only if it is told which. Of names that nothing has,
+     the kernel keeps at most 10,000;
+   - a program that has a file open, or is in a directory, still sees its name
+     (`/proc/self/fd`, `getcwd`), marked "(deleted)": the program was given
+     it, and it is gone when the program lets go of it;
+   - a name that is not UTF-8 is `EILSEQ`, not "no such file": the kernel
+     would remember the latter, and no server has such a name;
+   - what is mounted below the mount is detached by a wipe, because the
+     kernel drops the name of the directory that it is mounted on;
+   - `kiseki-client` overwrites all memory that it frees, and the buffers
+     that libfuse reads requests into. (Not so over `io_uring`, where they
+     are the kernel's again by then: a mount with it is refused.) Not
+     covered: memory that a program was given, what the kernel frees without
+     overwriting, the client's stack, and copies that a C library makes;
    - a write that was dropped, or was on its way when the gate closed, is
      reported as `EIO` by `write`, `fsync` and `close` on every handle that
      was open;

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -654,9 +654,6 @@
+         let known = nodes.known.get_mut(&ino).ok_or(libc::EIO)?;
+         known.lookups += 1;
+         let written = Arc::clone(&known.written);
+-        if nodes.names.wipes == asked.wipes {
+-            nodes.named(ino, &asked.at);
+-        }
+         let mode = nodes.modes.get(&node).copied();
+         drop(nodes);
+         // In this order: what is sent is counted before the end goes.

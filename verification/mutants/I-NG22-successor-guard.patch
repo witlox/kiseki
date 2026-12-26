@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -122,7 +122,7 @@
-     /// inode number is handed out twice. Mutates nothing on refusal.
-     fn allocate_ino(&mut self) -> Result<Ino, i32> {
-         use kiseki_proto::native_gateway_kernel::{inode_successor_exists, next_monotonic_inode};
--        if !inode_successor_exists(self.next_ino) {
-+        if false && !inode_successor_exists(self.next_ino) { // MUTANT (19a): no exhaustion guard.
-             tracing::warn!("fuse: inode counter exhausted; refusing create (ENOSPC)");
-             return Err(28); // ENOSPC
-         }
+@@ -635,7 +635,7 @@
+             *ino
+         } else {
+             // I-NG22: no number is given twice, so not the one after the last.
+-            if !inode_successor_exists(nodes.next) {
++            if false && !inode_successor_exists(nodes.next) {
+                 return Err(libc::ENOSPC);
+             }
+             let ino = nodes.next;

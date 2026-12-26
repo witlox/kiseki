@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -214,7 +214,7 @@
+ 
+ impl Drop for GiveUp<'_> {
+     fn drop(&mut self) {
+-        if self.1 {
++        if self.1 && false {
+             self.0.give_up();
+         }
+     }

@@ -119,20 +119,50 @@ server runs with `KISEKI_ADMIN_AUTH_DISABLED=true` (see
 
 ### Supported operations
 
+Names, directories, sizes and content are the server's (ADR-042 §1.1). Every
+mount of a namespace, on whichever node, and every NFS client sees the same
+files, and they are there after an unmount. The mount keeps two things of its
+own: writes that are not sent yet, and permission bits.
+
 | Operation | What ships |
 |-----------|------------|
-| `read`, `write`, `open`, `close`, `create`, `unlink` | Yes. Writes are buffered per inode and flushed on `flush` / `fsync` / `release` |
-| `mkdir`, `rmdir`, `readdir`, `rename` | Yes |
-| `symlink`, `readlink` | Yes |
-| `chmod` | Yes: `setattr` applies mode only |
-| `chown`, `truncate`/`ftruncate`, `utimes` | **`EOPNOTSUPP`**: `setattr` rejects uid/gid/size/atime/mtime/ctime |
-| Hard links | **Not implemented**: no `link` handler |
+| `read`, `write`, `open`, `close`, `create`, `unlink` | Yes. Writes are kept in memory per file and sent on `close` and `fsync` |
+| `mkdir`, `rmdir`, `readdir`, `rename` | Yes, also into another directory. A rename to a name of another shard, and of a directory that is not empty, answers `EXDEV`; `mv` then copies |
+| `symlink`, `readlink` | Yes, targets of up to 4096 bytes |
+| `truncate`, `ftruncate`, `O_TRUNC` | Yes |
+| `O_CREAT\|O_EXCL` | Yes, across all clients |
+| `chmod` | Kept by this mount until it ends. No server stores it, and nothing is decided by it |
+| `chown`, `utimes` | **`EOPNOTSUPP`** |
+| Hard links | **Not implemented** ([ADR-013](../decisions/adr/013-posix-semantics-scope.md)) |
 | Extended attributes | **Not implemented**: the `kiseki-fuse` defaults reply `NotImplemented` |
 | POSIX locks | **Not implemented** in the daemon |
-| `fsync` | Drains the dirty buffer to the gateway, then calls `fsync_pending()`. For remote mounts (`kiseki://`, `http://`), `fsync_pending()` is the trait default no-op: it never sends the native `Fsync` RPC, so it does **not** force the server's group-commit flush (see `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` in [Environment Variables](../api/environment.md)) |
+| `fsync` | Sends the file's writes and returns when the server has them on disk |
 | `O_DIRECT` | Honoured: the file is opened with FUSE `direct_io` and bypasses the kernel page cache |
 
-Remote `fsync_pending` is recorded in the escalation linked above (§2).
+What to know when several machines use the same files:
+
+- **Close-to-open.** What a program wrote is visible to every `open` that
+  begins after its `close` or `fsync` returned, on any mount and over NFS. A
+  file that is open already may go on showing older content.
+- Two programs on two machines can write different parts of one file. Each
+  mount sends the bytes that its programs wrote, not the whole file.
+- `O_APPEND` from two machines **at once** is not atomic: one can overwrite the
+  other. Appends that follow each other are safe, also through files that both
+  keep open, if each program syncs (`fsync`) before the other one writes. A file
+  opened with `O_APPEND` cannot be mapped as shared memory, and `O_APPEND` with
+  `O_DIRECT` is refused (`EINVAL`).
+- A file that is removed while a program has it open cannot be read on
+  (`ESTALE`). There is no hidden copy, as an NFS client would keep one.
+- An error of `close` or `fsync` means that writes were lost. Every program
+  that had the file open then gets `EIO` until it opens it again.
+- An error of `unlink`, `rmdir`, `rename` or a truncation after a lost connection
+  can mean that it was done. Look before you do it again.
+- A name that is not UTF-8 is refused (`EILSEQ`).
+- Do not mount anything below the mount: when the tenant's key is destroyed, or
+  not confirmed for 300 s, that is detached.
+- The mount refuses to start with `FUSE_URING_ENABLE` set.
+- Names and sizes are asked of the server each time they are used; the kernel
+  keeps none of them. A long path costs one request for each part.
 
 ### Unmounting
 
@@ -176,13 +206,9 @@ for what the cache library does ship.
 
 | Operation | Specified behaviour |
 |-----------|---------------------|
-| `fsync` / `fdatasync` | Durable before returning |
-| `truncate` / `ftruncate` | Composition resize |
 | `chown` | Stored in delta attributes |
 | Hard links | Within namespace; cross-namespace returns `EXDEV` |
 | `xattr` | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
-| `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta |
-| `rename` across namespaces | `EXDEV` |
 
 Writable shared `mmap` and POSIX ACLs are out of scope by design
 (ADR-013). The daemon has no mmap-specific handler.

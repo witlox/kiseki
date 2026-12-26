@@ -111,7 +111,8 @@ pub trait Filesystem: Send + Sync + 'static {
         reply.error(crate::error::FuseError::NotImplemented);
     }
 
-    /// Write `data` to `ino` at `offset`.
+    /// Write `data` to `ino` at `offset`. `flags` are the open file's. With
+    /// `O_APPEND` the offset is where the kernel believes the end to be.
     fn write(
         &self,
         ctx: &OpContext,
@@ -119,7 +120,7 @@ pub trait Filesystem: Send + Sync + 'static {
         fh: u64,
         offset: i64,
         data: &[u8],
-        write_flags: u32,
+        flags: i32,
         lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {

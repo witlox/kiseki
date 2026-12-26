@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -996,7 +996,7 @@
+     pub(crate) fn fsync_by(&self, ino: Ino, handle: u64) -> Result<(), i32> {
+         self.flush_by(ino, handle)?;
+         let (node, _) = self.file(ino)?;
+-        self.wait(self.sync(node)).map(|_| ())
++        Ok(drop(node))
+     }
+ 
+     /// Set the permission bits. They are kept for as long as the mount lives,

@@ -2,11 +2,9 @@
 //! Integration tests: concurrent FUSE native client operations.
 //!
 //! Tests the `KisekiFuse` filesystem under concurrent access patterns
-//! matching `fuser`'s thread pool model. The `FuseDaemon` wraps
-//! `KisekiFuse` in a `Mutex`, so concurrent FUSE ops serialize —
-//! these tests verify no deadlock or corruption under that model.
+//! matching libfuse's threads, which call it at the same time.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 
 use kiseki_chunk::store::ChunkStore;
@@ -26,7 +24,7 @@ fn test_namespace() -> NamespaceId {
     NamespaceId(uuid::Uuid::from_u128(200))
 }
 
-fn setup_fuse() -> KisekiFuse<InMemoryGateway> {
+fn setup_fuse() -> KisekiFuse {
     let compositions = CompositionStore::new();
     compositions.add_namespace(Namespace {
         id: test_namespace(),
@@ -50,7 +48,7 @@ fn setup_fuse() -> KisekiFuse<InMemoryGateway> {
 /// Single-threaded create/read/unlink roundtrip.
 #[test]
 fn fuse_create_read_unlink() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
     let data = b"hello fuse".to_vec();
 
     let ino = fs.create("test.txt", data.clone()).unwrap();
@@ -64,25 +62,24 @@ fn fuse_create_read_unlink() {
 /// Single-threaded mkdir + create + readdir.
 #[test]
 fn fuse_mkdir_create_readdir() {
-    let mut fs = setup_fuse();
+    let fs = setup_fuse();
 
     let dir_ino = fs.mkdir("subdir").unwrap();
     let _file_ino = fs
         .create_in(dir_ino, "file.txt", b"content".to_vec())
         .unwrap();
 
-    let entries = fs.readdir();
+    let entries = fs.readdir().unwrap();
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert!(names.contains(&"."), "missing . entry");
     assert!(names.contains(&".."), "missing .. entry");
     assert!(names.contains(&"subdir"), "missing subdir entry");
 }
 
-/// Concurrent file creation from multiple threads (Mutex-serialized,
-/// matching `FuseDaemon`'s architecture).
+/// Concurrent file creation from multiple threads.
 #[test]
 fn concurrent_fuse_creates() {
-    let fs = Arc::new(Mutex::new(setup_fuse()));
+    let fs = Arc::new(setup_fuse());
     let mut handles = Vec::new();
 
     for t in 0u8..8 {
@@ -91,8 +88,8 @@ fn concurrent_fuse_creates() {
             for i in 0..10 {
                 let name = format!("t{t}-f{i}.dat");
                 let data = vec![t.wrapping_add(i); 512];
-                let ino = fs.lock().unwrap().create(&name, data.clone()).unwrap();
-                let read_data = fs.lock().unwrap().read(ino, 0, 512).unwrap();
+                let ino = fs.create(&name, data.clone()).unwrap();
+                let read_data = fs.read(ino, 0, 512).unwrap();
                 assert_eq!(read_data, data, "data mismatch for {name}");
             }
         }));
@@ -105,7 +102,7 @@ fn concurrent_fuse_creates() {
     }
 
     // Verify total file count.
-    let entries = fs.lock().unwrap().readdir();
+    let entries = fs.readdir().unwrap();
     // 80 files + . + ..
     let file_count = entries
         .iter()
@@ -117,16 +114,12 @@ fn concurrent_fuse_creates() {
 /// Concurrent read + write (mixed workload) on shared filesystem.
 #[test]
 fn concurrent_fuse_mixed_read_write() {
-    let fs = Arc::new(Mutex::new(setup_fuse()));
+    let fs = Arc::new(setup_fuse());
 
     // Pre-create files for readers.
     let mut inos = Vec::new();
     for i in 0u8..10 {
-        let ino = fs
-            .lock()
-            .unwrap()
-            .create(&format!("pre-{i}.dat"), vec![i; 1024])
-            .unwrap();
+        let ino = fs.create(&format!("pre-{i}.dat"), vec![i; 1024]).unwrap();
         inos.push(ino);
     }
 
@@ -139,10 +132,7 @@ fn concurrent_fuse_mixed_read_write() {
         handles.push(thread::spawn(move || {
             for i in 0..10 {
                 let name = format!("w{t}-{i}.dat");
-                fs.lock()
-                    .unwrap()
-                    .create(&name, vec![t.wrapping_add(i); 2048])
-                    .unwrap();
+                fs.create(&name, vec![t.wrapping_add(i); 2048]).unwrap();
             }
         }));
     }
@@ -154,7 +144,7 @@ fn concurrent_fuse_mixed_read_write() {
         handles.push(thread::spawn(move || {
             for _ in 0..10 {
                 let ino = inos[t % inos.len()];
-                let data = fs.lock().unwrap().read(ino, 0, 1024).unwrap();
+                let data = fs.read(ino, 0, 1024).unwrap();
                 assert_eq!(data.len(), 1024);
             }
         }));
@@ -170,7 +160,7 @@ fn concurrent_fuse_mixed_read_write() {
 /// Concurrent metadata operations: mkdir + rename + unlink.
 #[test]
 fn concurrent_fuse_metadata_ops() {
-    let fs = Arc::new(Mutex::new(setup_fuse()));
+    let fs = Arc::new(setup_fuse());
     let mut handles = Vec::new();
 
     // 4 threads creating directories + files, then renaming.
@@ -182,9 +172,9 @@ fn concurrent_fuse_metadata_ops() {
                 let file_name = format!("file-{t}-{i}.dat");
                 let renamed = format!("renamed-{t}-{i}.dat");
 
-                fs.lock().unwrap().mkdir(&dir_name).unwrap();
-                fs.lock().unwrap().create(&file_name, vec![t; 256]).unwrap();
-                fs.lock().unwrap().rename(&file_name, &renamed).unwrap();
+                fs.mkdir(&dir_name).unwrap();
+                fs.create(&file_name, vec![t; 256]).unwrap();
+                fs.rename(&file_name, &renamed).unwrap();
             }
         }));
     }
@@ -196,7 +186,7 @@ fn concurrent_fuse_metadata_ops() {
     }
 
     // Verify: 20 dirs + 20 renamed files + . + ..
-    let entries = fs.lock().unwrap().readdir();
+    let entries = fs.readdir().unwrap();
     let non_dot: Vec<&str> = entries
         .iter()
         .filter(|e| e.name != "." && e.name != "..")

@@ -154,6 +154,8 @@ pub struct ConnectionInfo {
 pub mod caps {
     /// Async reads — kernel can issue multiple reads in parallel.
     pub const ASYNC_READ: u32 = kiseki_fuse_sys::FUSE_CAP_ASYNC_READ;
+    /// The kernel drops a file's pages when its modification time changes.
+    pub const AUTO_INVAL_DATA: u32 = kiseki_fuse_sys::FUSE_CAP_AUTO_INVAL_DATA;
     /// FS supports being NFS-re-exported.
     pub const EXPORT_SUPPORT: u32 = kiseki_fuse_sys::FUSE_CAP_EXPORT_SUPPORT;
     /// FS supports parallel directory ops (lookups + readdir on the

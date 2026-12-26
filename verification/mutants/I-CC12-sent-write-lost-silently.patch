@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
-index f1ff334c..abbf2cba 100644
---- a/crates/kiseki-client/src/fuse_daemon.rs
-+++ b/crates/kiseki-client/src/fuse_daemon.rs
-@@ -327,7 +327,7 @@ impl<G: GatewayOps> FuseDaemon<G> {
-                 .write()
-                 .lock_or_die("fuse_daemon.inner.write.flush_apply_response");
-             let Ok(Ok(resp)) = resp else {
--                fs.lose_writes(ino);
-+                fs.flush_take_buffer(ino);
-                 return Err(crate::fuse_fs::libc_eio());
-             };
-             fs.flush_apply_response(ino, &resp)?;
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -934,7 +934,7 @@
+                 unsent.clear();
+             }
+             // Whether it arrived is not known, or it cannot be stored.
+-            Err(_) => self.lose(&mut unsent),
++            Err(_) => unsent.clear(),
+         }
+         sent
+     }

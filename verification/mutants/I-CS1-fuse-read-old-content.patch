@@ -1,16 +1,14 @@
-diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
-index f1ff334c..ba1cf134 100644
---- a/crates/kiseki-client/src/fuse_daemon.rs
-+++ b/crates/kiseki-client/src/fuse_daemon.rs
-@@ -368,7 +368,10 @@ impl<G: GatewayOps> FuseDaemon<G> {
-     }
- 
-     fn read_at(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
--        self.settled(ino).read(ino, offset, size)
-+        self.inner
-+            .read()
-+            .lock_or_die("mutant")
-+            .read(ino, offset, size)
-     }
- 
-     /// The number of the new handle. With `O_TRUNC` the file is emptied here:
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -811,9 +811,9 @@
+         let (node, unsent) = self.file(ino)?;
+         // Before the server is asked: what is sent in between is in its answer.
+         let (written, end) = {
+-            let unsent = unsent.lock();
+             self.gate.check()?;
+-            (unsent.within(at, size as usize), unsent.end())
++            // MUTANT: not while it is being sent.
++            unsent.unsent.try_lock().map_or((Vec::new(), 0), |u| (u.within(at, size as usize), u.end()))
+         };
+         let mut data = self.wait(self.fetch(node, at, u64::from(size)))?;
+         // Between the stored end and what was written here are zeros.

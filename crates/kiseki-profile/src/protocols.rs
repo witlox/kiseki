@@ -733,54 +733,12 @@ impl Driver for PnfsDriver {
 // FUSE → GatewayOps → native TCP-framed wire (ADR-042)
 // ---------------------------------------------------------------------------
 //
-// `KisekiFuse` is a sync POSIX-style API backed by an async
-// `GatewayOps` impl. We point it at `NativeRemoteGateway` so every
-// `fs.create()` rides a put_object verb on the TCP-framed binding,
-// every `fs.read()` rides a get_object verb. The S3-over-HTTP detour
-// is gone — the V3 split-bulk wire format ships meta + payload in
-// one writev syscall.
-//
-// **Concurrency model** — same 3-phase RwLock pattern the FUSE
-// daemon uses (`fuse_daemon::FuseDaemon::create`):
-//
-//   Phase 1 (read lock):  build the WriteRequest. Multiple `put`s
-//                         can validate + clone payload data in
-//                         parallel — only the inode table is read.
-//   Phase 2 (no lock):    gateway call. Other `put` / `get` callers
-//                         on this FuseDriver proceed concurrently.
-//                         The connection pool inside
-//                         NativeRemoteGateway fans out across N
-//                         server-side reader tasks.
-//   Phase 3 (write lock): register the inode + parent→child link
-//                         from the gateway's response. Microseconds
-//                         of contention vs. milliseconds in the
-//                         pre-fix outer Mutex design.
-//
-// Pre-fix (single `tokio::sync::Mutex<KisekiFuse>` serialized the
-// whole call): c=16 GET 12.9 k op/s, PUT 7.0 k op/s — bottlenecked
-// on the inode-table mutex held across the gateway call.
+// The mount's own code (`KisekiFuse`) without the kernel: a `put` makes a file
+// and stores it, a `get` looks it up, opens it and reads it, as a program does.
+// Its calls block, so they run on the blocking pool.
 
 struct FuseDriver {
-    /// `tokio::sync::RwLock` — read lock for build-request, write
-    /// lock for inode-table mutation. The `KisekiFuse` instance holds
-    /// a peer-cloned `NativeRemoteGateway` for API symmetry but the
-    /// hot path (gateway call) bypasses it via the separate
-    /// `gateway` field below.
-    fs: tokio::sync::RwLock<
-        kiseki_client::fuse_fs::KisekiFuse<kiseki_client::native_remote::NativeRemoteGateway>,
-    >,
-    /// Direct gateway handle — same connection pool the
-    /// `KisekiFuse` instance holds (cheap `Arc`-shared clone). Used
-    /// to `.await` the gateway call DIRECTLY from the perf-driver
-    /// task instead of round-tripping through `KisekiFuse`'s
-    /// `block_gateway_pub` which `block_in_place`s into a separate
-    /// dedicated runtime. The detour was a measurable cap on PUT
-    /// throughput (the read lock was held for the full
-    /// `block_in_place` window; under c=16 the write-lock handoff
-    /// then bottlenecked).
-    gateway: Arc<kiseki_client::native_remote::NativeRemoteGateway>,
-    tenant_id: OrgId,
-    namespace_id: NamespaceId,
+    fs: Arc<kiseki_client::fuse_fs::KisekiFuse>,
 }
 
 impl FuseDriver {
@@ -790,22 +748,24 @@ impl FuseDriver {
         tenant_id: OrgId,
         namespace_id: NamespaceId,
     ) -> Result<Self, String> {
-        let gateway = kiseki_client::native_remote::NativeRemoteGateway::connect_plaintext(
+        let server = kiseki_client::native_remote::NativeRemoteGateway::connect_plaintext(
             addr.to_owned(),
             pool_size,
         )
         .await
         .map_err(|e| format!("native-remote connect: {e}"))?;
-        // Hand KisekiFuse a peer clone so it satisfies the API but
-        // never actually drives the connection pool — the FuseDriver
-        // hits `gateway` directly.
-        let fs = kiseki_client::fuse_fs::KisekiFuse::new(gateway.clone(), tenant_id, namespace_id);
-        Ok(Self {
-            fs: tokio::sync::RwLock::new(fs),
-            gateway: Arc::new(gateway),
-            tenant_id,
-            namespace_id,
-        })
+        let fs = kiseki_client::fuse_fs::KisekiFuse::connected(server, tenant_id, namespace_id);
+        Ok(Self { fs: Arc::new(fs) })
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&kiseki_client::fuse_fs::KisekiFuse) -> Result<T, i32> + Send + 'static,
+    ) -> Result<T, String> {
+        let fs = Arc::clone(&self.fs);
+        let done = tokio::task::spawn_blocking(move || f(&fs)).await;
+        let done = done.map_err(|e| format!("fuse task: {e}"))?;
+        done.map_err(|e| format!("fuse errno {e}"))
     }
 }
 
@@ -814,88 +774,22 @@ impl Driver for FuseDriver {
     async fn put(&self, payload: &[u8]) -> Result<Key, String> {
         let payload = payload.to_vec();
         let name = format!("fuse-prof-{}", uuid::Uuid::new_v4().simple());
-
-        // Phase 1 — build the WriteRequest under a read lock. Many
-        // concurrent puts can do this in parallel.
-        let req = {
-            let fs = self.fs.read().await;
-            fs.create_build_request(1, &name, payload)
-                .map_err(|e| format!("fuse create_build_request errno {e}"))?
-        };
-        let size = req.data.len() as u64;
-
-        // Phase 2 — gateway call. Direct `.await` on the
-        // FuseDriver's own gateway handle — NO read lock held, NO
-        // `block_in_place` round-trip into KisekiFuse's dedicated
-        // runtime. Lets dozens of concurrent puts overlap on the
-        // connection pool.
-        let resp = self
-            .gateway
-            .write(kiseki_gateway::ops::WriteRequest {
-                tenant_id: self.tenant_id,
-                namespace_id: self.namespace_id,
-                data: req.data,
-                name: req.name,
-                conditional: req.conditional,
-                workflow_ref: req.workflow_ref,
-                idempotency_key: None,
-
-                forwarded_from_node: None,
-                comp_id_override: None,
-                tier: None,
-                surface: kiseki_gateway::ops::WriteSurface::Fuse,
-                continues: None,
-                content_type: None,
-            })
-            .await
-            .map_err(|e| format!("fuse gateway write: {e}"))?;
-
-        // Phase 3 — register the inode under a write lock.
-        // Microseconds of contention; gateway is already done.
-        let mut fs = self.fs.write().await;
-        fs.create_apply_response(1, &name, size, &resp)
-            .map_err(|e| format!("fuse create_apply_response errno {e}"))?;
-
+        let made = name.clone();
+        self.run(move |fs| fs.create(&made, payload)).await?;
         Ok(Key {
-            composition_id: resp.composition_id,
+            composition_id: kiseki_common::ids::CompositionId(uuid::Uuid::nil()),
             name: Some(name),
         })
     }
 
     async fn get(&self, key: &Key) -> Result<usize, String> {
-        // Slow path: synthetic key without a known composition_id —
-        // resolve via the FUSE inode-table lookup. Currently unreached
-        // in steady-state perf runs (the fast path post-`put` always
-        // carries a real composition_id) but kept for backwards compat.
-        if key.composition_id.0.is_nil() {
-            let name = key
-                .name
-                .clone()
-                .ok_or_else(|| "fuse get: key missing name".to_owned())?;
-            let fs = self.fs.read().await;
-            let attr = fs
-                .lookup(&name)
-                .map_err(|e| format!("fuse lookup errno {e}"))?;
-            let bytes = fs
-                .read(attr.ino, 0, u32::try_from(attr.size).unwrap_or(u32::MAX))
-                .map_err(|e| format!("fuse read errno {e}"))?;
-            return Ok(bytes.len());
-        }
-
-        // Fast path: bypass FUSE — `.await` the gateway directly.
-        let resp = self
-            .gateway
-            .read(kiseki_gateway::ops::ReadRequest {
-                tenant_id: self.tenant_id,
-                namespace_id: self.namespace_id,
-                composition_id: key.composition_id,
-                offset: 0,
-                length: u64::MAX,
-                surface: kiseki_gateway::ops::ReadSurface::Object,
-            })
-            .await
-            .map_err(|e| format!("fuse gateway read: {e}"))?;
-        Ok(resp.data.len())
+        let name = key.name.clone().ok_or("fuse get: key missing name")?;
+        self.run(move |fs| {
+            let file = fs.lookup(&name)?;
+            let size = u32::try_from(file.size).unwrap_or(u32::MAX);
+            Ok(fs.read(file.ino, 0, size)?.len())
+        })
+        .await
     }
 }
 

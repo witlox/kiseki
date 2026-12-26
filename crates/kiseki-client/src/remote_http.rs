@@ -22,14 +22,12 @@
 //!
 //!   * Multipart upload methods (`start_multipart`, `upload_part`,
 //!     `complete_multipart`, `abort_multipart`) are wired to the S3
-//!     server's JSON multipart endpoints. FUSE writes still go
-//!     through the single-PUT `write` path; multipart is available
-//!     for programmatic callers that need large-object uploads.
-//!   * `delete` works (DELETE /<namespace>/<uuid>); `unlink`
-//!     bridges to it in `KisekiFuse::unlink_in` so a FUSE rm(1)
-//!     deletes the cluster-side composition (Phase 15c.7 closed).
+//!     server's JSON multipart endpoints.
+//!   * `delete` works (DELETE /<namespace>/<uuid>).
+//!   * No POSIX verbs: a FUSE mount over the S3 listener is refused
+//!     (`fuse_fs::fuse_endpoint_refusal`, I-V3).
 //!   * Encryption keys live SERVER-SIDE: the gateway encrypts with
-//!     the namespace's key before chunk store writes, so the FUSE
+//!     the namespace's key before chunk store writes, so the
 //!     client sends plaintext. If the deployment requires E2EE the
 //!     client must encrypt before PUT — explicit Phase 16 deferral.
 
@@ -184,14 +182,11 @@ impl GatewayOps for RemoteHttpGateway {
         tenant_id: OrgId,
         namespace_id: NamespaceId,
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
-        // Kiseki's S3 LIST uses the standard `?list-type=2` query
-        // and returns XML. Decoding it correctly is multipart work;
-        // for FUSE-`readdir` purposes we don't currently need a
-        // remote list (KisekiFuse maintains a local inode table).
-        // Returning an empty list is safe — the FUSE adapter falls
-        // back to its in-memory directory tree.
+        // An empty list would say that there is nothing.
         let _ = (tenant_id, namespace_id);
-        Ok(Vec::new())
+        Err(GatewayError::OperationNotSupported(
+            "LIST over the S3 listener".into(),
+        ))
     }
 
     async fn delete(

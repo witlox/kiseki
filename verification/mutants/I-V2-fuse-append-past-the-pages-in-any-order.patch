@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -42,7 +42,7 @@
+ /// order, since it puts each at the end that the file has.
+ fn in_order(flags: i32) -> Result<(), i32> {
+     let both = libc::O_APPEND | libc::O_DIRECT;
+-    if flags & both == both {
++    if false && flags & both == both {
+         return Err(libc::EINVAL);
+     }
+     Ok(())

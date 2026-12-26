@@ -19,15 +19,15 @@ use std::time::{Duration, Instant};
 use kiseki_client::fuse_daemon::mount_with;
 use kiseki_client::fuse_fs::KisekiFuse;
 use kiseki_client::key_watch::CacheLimits;
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId, ShardId};
+use kiseki_client::posix::{CallError, Embedded, PosixServer};
+use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
-use kiseki_gateway::ops::{
-    GatewayOps, ReadRequest, ReadResponse, TenantKeyState, WriteRequest, WriteResponse,
-};
+use kiseki_gateway::ops::TenantKeyState;
+use kiseki_proto::native_contract::posix_errno::PosixErrno;
 
 const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(0xcc12));
 const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(0xcc13));
@@ -37,48 +37,58 @@ const HEALTHY: u8 = 0;
 const DESTROYED: u8 = 1;
 const NO_ANSWER: u8 = 2;
 
-/// A gateway whose word about the key, and whose readiness to answer
+/// A server whose word about the key, and whose readiness to answer
 /// reads, the test controls. It keeps serving reads after a "destroyed":
 /// what the client still shows is then the client's own doing.
-struct Gateway {
-    inner: InMemoryGateway,
+struct Server {
+    inner: Embedded,
     key: AtomicU8,
     hang: AtomicBool,
     reads: AtomicU64,
     hang_writes: AtomicBool,
     fail_writes: AtomicBool,
     writes: AtomicU64,
+    syncs: AtomicU64,
 }
 
+/// What a mount has of it.
+struct Connection(Arc<Server>);
+
 #[async_trait::async_trait]
-impl GatewayOps for Gateway {
-    async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        while self.hang.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        self.inner.read(req).await
-    }
-    async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        while self.hang_writes.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if self.fail_writes.load(Ordering::SeqCst) {
-            return Err(GatewayError::ServiceUnavailable("no quorum".into()));
-        }
-        self.inner.write(req).await
-    }
-    async fn delete(
+impl PosixServer for Connection {
+    async fn call(
         &self,
-        tenant: OrgId,
-        ns: NamespaceId,
-        id: CompositionId,
-    ) -> Result<(), GatewayError> {
-        self.inner.delete(tenant, ns, id).await
+        verb: &'static str,
+        meta: Vec<u8>,
+        bulk: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), CallError> {
+        let server = &self.0;
+        let hang = match verb {
+            "read" => {
+                server.reads.fetch_add(1, Ordering::SeqCst);
+                &server.hang
+            }
+            "write" => {
+                server.writes.fetch_add(1, Ordering::SeqCst);
+                &server.hang_writes
+            }
+            "fsync" => {
+                server.syncs.fetch_add(1, Ordering::SeqCst);
+                &server.hang_writes
+            }
+            _ => return server.inner.call(verb, meta, bulk).await,
+        };
+        while hang.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if verb == "write" && server.fail_writes.load(Ordering::SeqCst) {
+            return Err(CallError::Refused(PosixErrno::Io));
+        }
+        server.inner.call(verb, meta, bulk).await
     }
+
     async fn tenant_key_state(&self, _: OrgId) -> Result<TenantKeyState, GatewayError> {
-        match self.key.load(Ordering::SeqCst) {
+        match self.0.key.load(Ordering::SeqCst) {
             HEALTHY => Ok(TenantKeyState::Healthy {
                 age: Duration::ZERO,
             }),
@@ -90,15 +100,17 @@ impl GatewayOps for Gateway {
 
 struct Mounted {
     dir: tempfile::TempDir,
-    gateway: Arc<Gateway>,
-    connection: u64,
-    _alone: std::sync::MutexGuard<'static, ()>,
+    gateway: Arc<Server>,
+    connection: Arc<std::fs::File>,
+    alone: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 /// End every request to the mount with an error. The daemon lives in this
 /// process, so a request still open at the end would keep it from exiting.
-fn abort(connection: u64) {
-    let _ = std::fs::write(format!("/sys/fs/fuse/connections/{connection}/abort"), "1");
+/// The file is opened while the mount is there: its number can be another
+/// test's mount later, but the open file is this one's for good.
+fn abort(mut connection: &std::fs::File) {
+    let _ = connection.write_all(b"1");
 }
 
 impl Drop for Mounted {
@@ -109,7 +121,7 @@ impl Drop for Mounted {
         let _ = std::process::Command::new("fusermount3")
             .args(["-uz", self.dir.path().to_str().unwrap()])
             .output();
-        abort(self.connection);
+        abort(&self.connection);
     }
 }
 
@@ -143,16 +155,16 @@ fn content(f: &std::fs::File) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Whether the kernel still shows the secret through `map`, asking nobody.
-/// `write(2)` answers `EFAULT` where a plain access would be a `SIGBUS`.
+/// Whether the kernel has the page of `map`, so that it would show it without
+/// asking anybody. Touching the page would ask for it when it is gone, with
+/// this process's memory map locked, and the mount is in this process: its
+/// libfuse may need that lock to start the thread that would answer.
 fn mapped(map: &Map) -> bool {
-    let (mut rx, tx) = std::os::unix::net::UnixStream::pair().unwrap();
-    // SAFETY: the kernel checks the address range itself.
-    let n = unsafe { libc::write(tx.as_raw_fd(), map.0, SECRET.len()) };
-    drop(tx);
-    let mut got = Vec::new();
-    rx.read_to_end(&mut got).unwrap();
-    n > 0 && got == SECRET
+    let mut there = 0u8;
+    // SAFETY: `map` is one page or less, so `there` has room for the answer.
+    let rc = unsafe { libc::mincore(map.0, SECRET.len(), &raw mut there) };
+    assert_eq!(rc, 0);
+    there & 1 == 1
 }
 
 struct Map(*mut libc::c_void);
@@ -234,19 +246,30 @@ fn mounted_with(key: u8) -> Option<Mounted> {
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
         read_staleness_pref_ms: None,
     });
-    let gateway = Arc::new(Gateway {
-        inner: InMemoryGateway::new(
-            compositions,
-            kiseki_chunk::arc_async(kiseki_chunk::store::ChunkStore::new()),
-            kiseki_crypto::keys::SystemMasterKey::new([0x37; 32], KeyEpoch(1)),
-        ),
+    let ops = InMemoryGateway::new(
+        compositions,
+        kiseki_chunk::arc_async(kiseki_chunk::store::ChunkStore::new()),
+        kiseki_crypto::keys::SystemMasterKey::new([0x37; 32], KeyEpoch(1)),
+    );
+    let gateway = Arc::new(Server {
+        inner: Embedded::new(Arc::new(ops), TENANT),
         key: AtomicU8::new(key),
         hang: AtomicBool::new(false),
         reads: AtomicU64::new(0),
         hang_writes: AtomicBool::new(false),
         fail_writes: AtomicBool::new(false),
         writes: AtomicU64::new(0),
+        syncs: AtomicU64::new(0),
     });
+    mount_of(&gateway, Some(alone))
+}
+
+/// A mount of `gateway`'s namespace. The caller has the lock on mounts.
+fn mount_of(
+    gateway: &Arc<Server>,
+    alone: Option<std::sync::MutexGuard<'static, ()>>,
+) -> Option<Mounted> {
+    let gateway = Arc::clone(gateway);
     let dir = tempfile::tempdir().unwrap();
     let (failed_tx, failed) = std::sync::mpsc::channel();
     let (gw, at) = (Arc::clone(&gateway), dir.path().to_path_buf());
@@ -255,7 +278,8 @@ fn mounted_with(key: u8) -> Option<Mounted> {
             key_health_interval_ms: 100,
             max_disconnect_seconds: 1,
         };
-        if let Err(e) = mount_with(KisekiFuse::new(gw, TENANT, NS), &at, true, limits) {
+        let fs = KisekiFuse::connected(Connection(gw), TENANT, NS);
+        if let Err(e) = mount_with(fs, &at, true, limits) {
             let _ = failed_tx.send(e);
         }
     });
@@ -273,16 +297,23 @@ fn mounted_with(key: u8) -> Option<Mounted> {
     assert!(up.is_some(), "no mount within 10s");
     // The number the kernel lists the mount's connection under is the minor
     // of its device.
-    let connection = u64::from(libc::minor(dev(dir.path()).unwrap()));
+    let connection = libc::minor(dev(dir.path()).unwrap());
+    let connection = format!("/sys/fs/fuse/connections/{connection}/abort");
+    let connection = std::fs::OpenOptions::new().write(true).open(connection);
+    let connection = Arc::new(connection.unwrap());
+    let here = Arc::downgrade(&connection);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(30));
-        abort(connection);
+        if let Some(connection) = here.upgrade() {
+            eprintln!("30 s: a request hangs, the mount is aborted");
+            abort(&connection);
+        }
     });
     Some(Mounted {
         dir,
         gateway,
         connection,
-        _alone: alone,
+        alone,
     })
 }
 
@@ -426,10 +457,113 @@ fn a_refused_write_is_reported_to_every_handle() {
         "the second handle heard nothing"
     );
     assert!(f.write_all(b"more").is_err(), "a write after a gap");
-    std::thread::sleep(Duration::from_millis(1100)); // the kernel's attributes expire
     assert_eq!(std::fs::metadata(m.file("a")).unwrap().len(), 0);
     std::fs::write(m.file("a"), SECRET).unwrap();
     assert_eq!(std::fs::read(m.file("a")).unwrap(), SECRET);
+}
+
+/// The bytes that were lost are in the kernel's pages still, and the file is
+/// of the version that they were read from.
+#[test]
+fn a_lost_write_does_not_stay_in_the_kernels_pages() {
+    let Some(m) = mounted() else { return };
+    let path = m.file("a");
+    std::fs::write(&path, b"old words").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"old words");
+    m.gateway.fail_writes.store(true, Ordering::SeqCst);
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all_at(b"NEW", 0).unwrap();
+    assert!(f.sync_all().is_err());
+    drop(f);
+    m.gateway.fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(std::fs::read(&path).unwrap(), b"old words");
+}
+
+/// `echo x >> log` twice at once: the second one opens the file while the
+/// first one's bytes are on their way.
+#[test]
+fn an_append_during_a_flush_does_not_overwrite_it() {
+    let Some(m) = mounted() else { return };
+    let path = m.file("log");
+    drop(std::fs::File::create(&path).unwrap());
+    let append = |what: &'static [u8]| {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            f.write_all(what).unwrap();
+            f.sync_all().unwrap();
+        })
+    };
+    let before = m.gateway.writes.load(Ordering::SeqCst);
+    m.gateway.hang_writes.store(true, Ordering::SeqCst);
+    let first = append(b"AAAA");
+    let sent = wait(Duration::from_secs(5), || {
+        m.gateway.writes.load(Ordering::SeqCst) > before
+    });
+    let second = append(b"BBBB");
+    std::thread::sleep(Duration::from_millis(300));
+    m.gateway.hang_writes.store(false, Ordering::SeqCst);
+    assert!(sent.is_some());
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"AAAABBBB");
+}
+
+/// A log that a program keeps open to append to, while another machine
+/// appends, too.
+#[test]
+fn an_open_log_goes_on_behind_what_others_appended() {
+    let Some(a) = mounted() else { return };
+    let b = mount_of(&a.gateway, None).unwrap();
+    let open = |m: &Mounted| {
+        let mut how = std::fs::OpenOptions::new();
+        how.append(true).create(true).open(m.file("log")).unwrap()
+    };
+    let (mut one, mut other) = (open(&a), open(&b));
+    let mut expected = Vec::new();
+    for round in 0..5 {
+        for (f, who) in [(&mut one, "a"), (&mut other, "b")] {
+            let line = format!("{who}{round} {}\n", "x".repeat(1500));
+            f.write_all(line.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            expected.extend_from_slice(line.as_bytes());
+        }
+        for m in [&a, &b] {
+            assert!(std::fs::read(m.file("log")).unwrap() == expected, "{round}");
+        }
+    }
+}
+
+/// The kernel may split such an append, and send the parts in any order.
+#[test]
+fn an_append_past_the_kernels_pages_is_refused() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Some(m) = mounted() else { return };
+    let mut how = std::fs::OpenOptions::new();
+    how.append(true).create(true);
+    drop(how.open(m.file("log")).unwrap());
+    how.custom_flags(libc::O_DIRECT);
+    for name in ["log", "new"] {
+        let e = how.open(m.file(name)).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+    }
+    assert!(std::fs::metadata(m.file("new")).is_err());
+}
+
+/// I-CC12: the kernel remembers that nothing has a name. The mount can only
+/// tell it to drop one that it knows, so a name that is no text is an error
+/// instead.
+#[test]
+fn a_name_in_another_encoding_is_not_remembered() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(m) = mounted() else { return };
+    let name = std::ffi::OsStr::from_bytes(b"M\xfcller");
+    let path = m.dir.path().join(name);
+    for _ in 0..2 {
+        let e = std::fs::metadata(&path).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EILSEQ));
+    }
+    assert!(std::fs::File::create(&path).is_err());
 }
 
 /// The tenant may have been shredded before the mount, while the gateway,
@@ -466,8 +600,8 @@ fn a_file_opened_to_be_emptied_keeps_nothing() {
     assert_eq!(std::fs::read(&f).unwrap(), b"");
 }
 
-/// The mount has files in its root directory only. A rename into another
-/// directory is refused; it does not replace the root's file of that name.
+/// A rename into another directory does not replace this one's file of that
+/// name, and what the mount does not know to do is refused.
 #[test]
 fn a_rename_leaves_other_files_alone() {
     let Some(m) = mounted() else { return };
@@ -475,7 +609,10 @@ fn a_rename_leaves_other_files_alone() {
     std::fs::write(&a, b"a").unwrap();
     std::fs::write(&b, b"b").unwrap();
     std::fs::create_dir(&dir).unwrap();
-    assert!(std::fs::rename(&a, dir.join("b")).is_err());
+    std::fs::rename(&a, dir.join("b")).unwrap();
+    assert_eq!(std::fs::read(&b).unwrap(), b"b");
+    assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"a");
+    std::fs::rename(dir.join("b"), &a).unwrap();
     let (from, to) = (path_of(&a), path_of(&b));
     for flag in [libc::RENAME_NOREPLACE, libc::RENAME_EXCHANGE] {
         // SAFETY: both paths are NUL-terminated and outlive the call.
@@ -499,4 +636,188 @@ fn a_rename_leaves_other_files_alone() {
 
 fn path_of(path: &Path) -> std::ffi::CString {
     std::ffi::CString::new(path.to_str().unwrap()).unwrap()
+}
+
+/// The name that the kernel shows for an open file or directory. It ends in
+/// " (deleted)" when the kernel has dropped the name.
+fn kernel_name(f: &std::fs::File) -> String {
+    let link = format!("/proc/self/fd/{}", f.as_raw_fd());
+    let path = std::fs::read_link(link).unwrap();
+    path.into_os_string().into_string().unwrap()
+}
+
+/// I-CC12: the names go as well, from the kernel too, whether the key is
+/// destroyed or only not confirmed; and they come back with the key.
+#[test]
+fn a_wipe_takes_the_names_with_it() {
+    for (state, comes_back) in [(DESTROYED, false), (NO_ANSWER, true)] {
+        let Some(m) = mounted() else { return };
+        std::fs::create_dir(m.file("patient-x")).unwrap();
+        std::fs::write(m.file("patient-x/scan"), SECRET).unwrap();
+        let dir = std::fs::File::open(m.file("patient-x")).unwrap();
+        let file = std::fs::File::open(m.file("patient-x/scan")).unwrap();
+        for f in [&dir, &file] {
+            assert!(!kernel_name(f).ends_with(" (deleted)"));
+        }
+        m.gateway.key.store(state, Ordering::SeqCst);
+        let dropped = || {
+            let names = [&dir, &file].map(kernel_name);
+            names.iter().all(|n| n.ends_with(" (deleted)"))
+        };
+        assert!(
+            wait(Duration::from_secs(5), dropped).is_some(),
+            "the kernel keeps the names"
+        );
+        assert!(std::fs::metadata(m.file("patient-x")).is_err());
+        let listed = std::fs::read_dir(m.file(""));
+        assert!(!listed.is_ok_and(|mut names| names.any(|n| n.is_ok())));
+        if comes_back {
+            m.gateway.key.store(HEALTHY, Ordering::SeqCst);
+            let back = || std::fs::read(m.file("patient-x/scan")).is_ok_and(|c| c == SECRET);
+            assert!(
+                wait(Duration::from_secs(5), back).is_some(),
+                "the names do not come back"
+            );
+        }
+    }
+}
+
+// Two mounts of one namespace, as on two machines.
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<_> = names.collect();
+    names.sort();
+    names
+}
+
+/// I-V3, ADR-013: what one mount has stored, the other one has when it opens
+/// it; also where its kernel has the old content, size or name.
+#[test]
+fn a_mount_sees_what_another_one_stored() {
+    let Some(a) = mounted() else { return };
+    let Some(b) = mount_of(&a.gateway, None) else {
+        return;
+    };
+    std::fs::create_dir(a.file("dir")).unwrap();
+    std::fs::write(a.file("dir/f"), b"first").unwrap();
+    assert_eq!(std::fs::read(b.file("dir/f")).unwrap(), b"first");
+    // Of the same length, so only the open can tell.
+    std::fs::write(a.file("dir/f"), b"other").unwrap();
+    assert_eq!(std::fs::read(b.file("dir/f")).unwrap(), b"other");
+    std::fs::write(a.file("dir/f"), b"a longer one").unwrap();
+    assert_eq!(std::fs::metadata(b.file("dir/f")).unwrap().len(), 12);
+    assert_eq!(std::fs::read(b.file("dir/f")).unwrap(), b"a longer one");
+
+    std::fs::rename(b.file("dir/f"), b.file("g")).unwrap();
+    assert!(!a.file("dir/f").exists());
+    assert_eq!(std::fs::read(a.file("g")).unwrap(), b"a longer one");
+    assert_eq!(names_in(&a.file("")), ["dir", "g"]);
+    std::fs::remove_file(a.file("g")).unwrap();
+    std::fs::remove_dir(a.file("dir")).unwrap();
+    assert_eq!(names_in(&b.file("")), Vec::<String>::new());
+    let one = |m: &Mounted| {
+        std::fs::write(m.file("n"), b"").unwrap();
+        std::fs::metadata(m.file("n")).unwrap().ino()
+    };
+    assert_eq!(one(&a), one(&b), "a file has one number everywhere");
+}
+
+/// Both mounts write into one file: each stores its own bytes, not the file
+/// as it knew it.
+#[test]
+fn two_mounts_write_one_file() {
+    let Some(a) = mounted() else { return };
+    let Some(b) = mount_of(&a.gateway, None) else {
+        return;
+    };
+    std::fs::write(a.file("f"), [b'.'; 8192]).unwrap();
+    let open = |m: &Mounted| {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(m.file("f"));
+        let f = f.unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 8192);
+        f
+    };
+    let (on_a, on_b) = (open(&a), open(&b));
+    on_a.write_all_at(b"A", 0).unwrap();
+    on_b.write_all_at(b"B", 8191).unwrap();
+    on_b.sync_all().unwrap();
+    on_a.sync_all().unwrap();
+    drop((on_a, on_b));
+    for m in [&a, &b] {
+        let now = std::fs::read(m.file("f")).unwrap();
+        assert_eq!((now.len(), now[0], now[8191]), (8192, b'A', b'B'));
+        assert!(now[1..8191].iter().all(|x| *x == b'.'));
+    }
+}
+
+/// The files are the namespace's: they are there after the mount is gone.
+#[test]
+fn a_new_mount_has_the_old_ones_files() {
+    let Some(a) = mounted() else { return };
+    std::fs::create_dir(a.file("d")).unwrap();
+    std::fs::write(a.file("d/f"), SECRET).unwrap();
+    std::os::unix::fs::symlink("d/f", a.file("link")).unwrap();
+    // The lock on mounts stays with `a`'s successor.
+    let mut a = a;
+    let alone = a.alone.take();
+    let server = Arc::clone(&a.gateway);
+    drop(a);
+    let Some(c) = mount_of(&server, alone) else {
+        return;
+    };
+    assert_eq!(std::fs::read(c.file("link")).unwrap(), SECRET);
+    assert_eq!(names_in(&c.file("")), ["d", "link"]);
+}
+
+/// `fsync(2)` asks the server to have the file on disk.
+#[test]
+fn an_fsync_asks_the_server() {
+    let Some(m) = mounted() else { return };
+    let mut f = std::fs::File::create(m.file("a")).unwrap();
+    f.write_all(SECRET).unwrap();
+    f.sync_all().unwrap();
+    assert_eq!(m.gateway.syncs.load(Ordering::SeqCst), 1);
+}
+
+/// `ftruncate(2)`, both ways, with and without unsent writes.
+#[test]
+fn a_file_can_be_cut_and_extended() {
+    let Some(m) = mounted() else { return };
+    let mut f = std::fs::File::create(m.file("a")).unwrap();
+    f.write_all(b"0123456789").unwrap();
+    f.set_len(4).unwrap();
+    f.sync_all().unwrap();
+    assert_eq!(std::fs::read(m.file("a")).unwrap(), b"0123");
+    f.set_len(6).unwrap();
+    assert_eq!(std::fs::read(m.file("a")).unwrap(), b"0123\0\0");
+}
+
+/// More names than one answer to the kernel holds, in a directory within
+/// another one; and a file taken away while they are read.
+#[test]
+fn a_large_directory_is_listed_whole() {
+    let Some(m) = mounted() else { return };
+    let dir = m.file("a/b");
+    std::fs::create_dir_all(&dir).unwrap();
+    let expected: Vec<_> = (0..400)
+        .map(|n| format!("a-name-that-takes-room-{n:04}"))
+        .collect();
+    for name in &expected {
+        std::fs::File::create(dir.join(name)).unwrap();
+    }
+    assert_eq!(names_in(&dir), expected);
+    let mut entries = std::fs::read_dir(&dir).unwrap();
+    let first = entries.next().unwrap().unwrap();
+    std::fs::remove_file(first.path()).unwrap();
+    let name = |e: std::fs::DirEntry| e.file_name().into_string().unwrap();
+    let mut rest: Vec<_> = entries.map(|e| name(e.unwrap())).collect();
+    rest.push(name(first));
+    rest.sort();
+    assert_eq!(rest, expected);
+    assert_eq!(names_in(&dir).len(), 399);
 }

@@ -39,6 +39,7 @@ use kiseki_gateway::ops::{
 };
 
 use crate::native::{TcpFramedClient, TcpFramedClientError};
+use crate::posix::{CallError, PosixServer};
 
 /// Network-attached `GatewayOps` impl driving the ADR-042 TCP-framed
 /// native binding. Holds a pool of independent connections so
@@ -192,6 +193,58 @@ impl NativeRemoteGateway {
 
 fn map_native_err(verb: &'static str, e: &TcpFramedClientError) -> GatewayError {
     GatewayError::ProtocolError(format!("native {verb}: {e}"))
+}
+
+/// A change that its caller stopped waiting for must not reach the server any
+/// more, if it has not yet: the program was told that it failed, and what it
+/// does next goes out on another connection.
+const CHANGES: [&str; 8] = [
+    "create",
+    "mkdir",
+    "rename_within_shard",
+    "rmdir",
+    "setattr",
+    "symlink",
+    "unlink",
+    "write",
+];
+
+/// See [`CHANGES`].
+struct GiveUp<'a>(&'a TcpFramedClient, bool);
+
+impl Drop for GiveUp<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.give_up();
+        }
+    }
+}
+
+/// A mount's requests go out as they are.
+#[async_trait::async_trait]
+impl PosixServer for NativeRemoteGateway {
+    async fn call(
+        &self,
+        verb: &'static str,
+        meta: Vec<u8>,
+        bulk: Vec<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), CallError> {
+        let client = self.pick().await.map_err(|_| CallError::NotSent)?;
+        let given_up = GiveUp(&client, CHANGES.contains(&verb));
+        let answer = client.call_ok(verb, meta, bulk).await;
+        std::mem::forget(given_up);
+        answer.map_err(|e| match e {
+            TcpFramedClientError::ServerError { status, reason } => {
+                CallError::refused(status, &reason)
+            }
+            TcpFramedClientError::NotSent => CallError::NotSent,
+            _ => CallError::NoAnswer,
+        })
+    }
+
+    async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError> {
+        GatewayOps::tenant_key_state(self, tenant).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -400,5 +453,34 @@ mod pool_tests {
         let after = gw.pick().await.unwrap();
         assert!(after.is_usable());
         assert!(!Arc::ptr_eq(&before, &after));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt as _;
+
+    /// The program was told that its write failed. The bytes must not come
+    /// later, over what it has written since: what the kernel still has to
+    /// send goes with the connection. A question may stay on its way.
+    #[tokio::test]
+    async fn a_change_that_is_given_up_is_not_sent_any_more() {
+        for (verb, closes) in [("write", true), ("unlink", true), ("getattr", false)] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let accepted = tokio::spawn(async move { server.accept().await.unwrap().0 });
+            let client = NativeRemoteGateway::connect_plaintext(addr, 1)
+                .await
+                .unwrap();
+            let mut there = accepted.await.unwrap();
+            let call = PosixServer::call(&client, verb, vec![1; 10], Vec::new());
+            let given_up = tokio::time::timeout(std::time::Duration::from_millis(100), call).await;
+            assert!(given_up.is_err());
+            let mut got = Vec::new();
+            let end = there.read_to_end(&mut got);
+            let end = tokio::time::timeout(std::time::Duration::from_millis(500), end).await;
+            assert_eq!(end.is_ok(), closes, "{verb}");
+        }
     }
 }

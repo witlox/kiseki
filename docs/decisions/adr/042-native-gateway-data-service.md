@@ -938,7 +938,7 @@ ADR-042 deliberately does NOT introduce:
 1. **DEK caching** — captured in `docs/performance/optimization-backlog.md` (B5). Future ADR-04X.
 2. **Resume tokens for streaming writes** — fresh-stream + idempotency_key (A-NG10) is sufficient.
 3. **Cross-site federation** — native ops are single-cluster only. ADR-016 covers cross-site.
-4. **FUSE migration to native** — separate work-stream (A-NG1). FUSE keeps `RemoteHttpGateway` until follow-up ADR.
+4. **FUSE migration to native** — separate work-stream (A-NG1). *Done 2026-12-25 with the verbs of §1.1; a mount over `RemoteHttpGateway` is refused (ADR-047 F-3).*
 5. **`CompositionStore` sharding (DashMap)** — captured as B1 in optimization-backlog. Already partially landed via ADR-022 rev-2 fjall + atomic create_with_name; remaining headroom on the in-process path is core-bound, not lock-bound.
 6. **Forced lease revocation by admin** — operations ADR.
 7. **Per-tenant binding selection** — bindings are deployment infrastructure, not tenant-controllable.
@@ -1063,7 +1063,7 @@ Architect anticipates the gate-1 review will challenge:
 ADR-042 introduces a NEW service alongside the existing S3 / NFS / FUSE paths. Coexistence rules:
 
 - **No deprecation of existing paths.** S3 / NFS / FUSE continue to work unchanged. They share the same in-process `GatewayOps` so behavior is consistent.
-- **kiseki-client::native** replaces the SDK-direct path that previously went through `RemoteHttpGateway`. The legacy `RemoteHttpGateway` stays for FUSE pending the FUSE migration.
+- **kiseki-client::native** replaces the SDK-direct path that previously went through `RemoteHttpGateway`. The legacy `RemoteHttpGateway` stayed for FUSE until the FUSE migration (2026-12-25).
 - **Python / C++ / C-FFI bindings** continue to surface the existing `KisekiClient` API. Internally they switch to `NativeClient`. No SDK-API breakage.
 - **Cert issuance**: tenant clients need certs with SPIFFE-format SAN URIs. Operators using cluster-internal certs (cluster-node-role) must NOT use those for client-side native ops; SAN format differs and the SAN-role check rejects.
 
@@ -1104,7 +1104,7 @@ Phases 0–8 ship in the first deliverable. Phases 9–10 follow once the contra
 
 - More code paths to test: per-binding BDD scenarios, per-binding flame profiles. Mitigated by parameterized BDD tags and the contract layer being shared.
 - Two crypto-cache disciplines until ADR-04X unifies: existing plaintext cache (TTL+Zeroize+wipe) vs future DEK cache.
-- FUSE keeps the slower HTTP path until the FUSE-native migration ADR.
+- FUSE kept the slower HTTP path until 2026-12-25.
 - Cert issuance becomes an operator concern (SPIFFE format; per-tenant certs; rotation cadence). Same across all bindings.
 - Build host gets two new system deps (`libibverbs-dev`, `libfabric-dev`). Standard for an HPC&AI storage project; no feature gate.
 

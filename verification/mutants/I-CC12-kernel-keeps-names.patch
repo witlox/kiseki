@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/fuse_daemon.rs
++++ b/crates/kiseki-client/src/fuse_daemon.rs
+@@ -530,9 +530,7 @@
+         }
+         // After the content, which matters more: a program can hold up a name
+         // for a while.
+-        for name in wiped.names {
+-            self.drop_name(name);
+-        }
++        drop(wiped.names);
+     }
+ 
+     fn resume(&self) {

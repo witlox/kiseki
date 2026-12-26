@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -793,7 +793,7 @@
+             let spoilt = k.written.spoilt.swap(false, Ordering::SeqCst);
+             k.pages.replace(attr.version).filter(|_| !spoilt)
+         });
+-        (self.handle(), before == Some(attr.version))
++        (self.handle(), before.is_some())
+     }
+ 
+     /// `EIO` if writes to the file were lost while `handle` was open. For as
