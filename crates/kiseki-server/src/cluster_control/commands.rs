@@ -232,6 +232,22 @@ pub enum ControlCommand {
         /// The one above it.
         upper_shard_id: ShardId,
     },
+    /// ADR-058 D2: a tenant's S3 access key. The secret is nowhere in here.
+    RecordAccessKey {
+        /// The tenant that whoever signs with the key is.
+        tenant_id: OrgId,
+        /// The key's id.
+        id: String,
+        /// The control-plane leader's wall clock.
+        issued_ms: u64,
+    },
+    /// ADR-058 D2: end a tenant's S3 access key.
+    RevokeAccessKey {
+        /// The tenant whose key it is. Another tenant's is not touched.
+        tenant_id: OrgId,
+        /// The key's id.
+        id: String,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -339,11 +355,10 @@ impl std::fmt::Display for ControlCommand {
             Self::AbandonSplit {
                 source_shard_id,
                 new_shard_id,
-            } => write!(
-                f,
-                "AbandonSplit(src={:?}, new={:?})",
-                source_shard_id.0, new_shard_id.0
-            ),
+            } => {
+                let (src, new) = (source_shard_id.0, new_shard_id.0);
+                write!(f, "AbandonSplit(src={src:?}, new={new:?})")
+            }
             Self::RecordMerge {
                 number,
                 lower_shard_id: lower,
@@ -391,24 +406,26 @@ impl std::fmt::Display for ControlCommand {
             } => write!(f, "AnswerAccessRequest(id={request_id}, approve={approve})"),
             Self::SetClusterProfile { profile } => write!(f, "SetClusterProfile({profile})"),
             Self::RecordTenantTags { tenant_id, tags } => {
-                write!(
-                    f,
-                    "RecordTenantTags(org={}, tags={})",
-                    tenant_id.0,
-                    tags.len()
-                )
+                let (org, tags) = (tenant_id.0, tags.len());
+                write!(f, "RecordTenantTags(org={org}, tags={tags})")
             }
+            Self::RecordAccessKey {
+                tenant_id: OrgId(org),
+                id,
+                ..
+            } => write!(f, "RecordAccessKey(org={org}, id={id})"),
+            Self::RevokeAccessKey {
+                tenant_id: OrgId(org),
+                id,
+            } => write!(f, "RevokeAccessKey(org={org}, id={id})"),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
             } => write!(f, "SetReadStaleness(ns={namespace_id}, ms={max_age_ms:?})"),
-            Self::SetNodeDraining { node_id, draining } => {
-                write!(
-                    f,
-                    "SetNodeDraining(node={}, draining={draining})",
-                    node_id.0
-                )
-            }
+            Self::SetNodeDraining {
+                node_id: NodeId(node),
+                draining,
+            } => write!(f, "SetNodeDraining(node={node}, draining={draining})"),
         }
     }
 }

@@ -35,7 +35,8 @@ requires mTLS client certificates; otherwise it serves plaintext.
 access-key store, and every handler operates as the bootstrap tenant.
 The check of signatures (`s3_auth.rs`; Signature Version 4 in a header or a
 URL) is used only to label the `stale_leader_redirects_total` metric; its
-result does not gate any request, and no access key can be issued yet
+result does not gate any request. A tenant's admin can make access keys
+(`kiseki-admin access-key`), but S3 does not ask for one yet
 ([ADR-058](../decisions/adr/058-s3-access-keys.md)). Any `AWS_ACCESS_KEY_ID` /
 `AWS_SECRET_ACCESS_KEY` values work, including none.
 

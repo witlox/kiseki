@@ -2625,6 +2625,10 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         | C::SetNodeEvicted { .. }
         | C::SetNodeDraining { .. }
         | C::SetClusterProfile { .. }
+        // S3 access keys are the tenant's admin's, whom the leader asks for a
+        // certificate: a node cannot make one for it (ADR-058 D2).
+        | C::RecordAccessKey { .. }
+        | C::RevokeAccessKey { .. }
         // Tags and read bounds are set at the leader, by an admin.
         | C::RecordTenantTags { .. }
         | C::SetReadStaleness { .. } => false,
@@ -6666,6 +6670,21 @@ mod tests {
                 false,
             ),
             (
+                C::RecordAccessKey {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    id: "KS".into(),
+                    issued_ms: 1,
+                },
+                false,
+            ),
+            (
+                C::RevokeAccessKey {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    id: "KS".into(),
+                },
+                false,
+            ),
+            (
                 C::PrepareSplit {
                     namespace_id: ns(),
                     source_shard_id: sid(1),
@@ -6692,7 +6711,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 19, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 21, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6724,6 +6743,8 @@ mod tests {
             "PrepareSplit",
             "AbandonSplit",
             "AbandonMerge",
+            "RecordAccessKey",
+            "RevokeAccessKey",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

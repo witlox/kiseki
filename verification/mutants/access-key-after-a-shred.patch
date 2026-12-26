@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -40,10 +40,7 @@
+             .map_err(|_| Status::internal("no random bytes for an access key"))?;
+         let id = access_key_id(random);
+         // The keys in memory may outlive a shred by their TTL.
+-        let root = match self.tenant_keys.key_age(tenant).await {
+-            Ok(_) => self.tenant_keys.tenant(tenant).await,
+-            Err(e) => Err(e),
+-        };
++        let root = self.tenant_keys.tenant(tenant).await;
+         let secret = root.and_then(|keys| keys.access_key_secret(tenant, &id));
+         let secret = secret.map_err(|e| match e {
+             DeltaCodecError::TenantShredded => {

@@ -22,6 +22,7 @@
 #![allow(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod access_key;
 pub mod aead;
 pub mod chunk_id;
 pub mod delta_payload;

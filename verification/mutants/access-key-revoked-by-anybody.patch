@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -592,7 +592,8 @@
+                 issued_ms,
+             } => self.record_access_key(*tenant_id, id, *issued_ms),
+             ControlCommand::RevokeAccessKey { tenant_id, id } => {
+-                if self.access_keys.get(id).map(|key| key.tenant) != Some(*tenant_id) {
++                let _ = tenant_id;
++                if !self.access_keys.contains_key(id) {
+                     // Whether another tenant has it is not said (I-T1).
+                     let reason = "the tenant has no such access key".to_owned();
+                     return ControlResponse::AccessRejected { reason };

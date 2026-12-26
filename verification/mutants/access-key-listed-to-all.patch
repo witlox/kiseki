@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -938,7 +938,7 @@
+     ) -> Vec<kiseki_control::access_keys::AccessKey> {
+         let inner = self.inner.lock().await;
+         let own = inner.access_keys.iter();
+-        let own = own.filter(|(_, key)| key.tenant == tenant);
++        let own = own.filter(|(_, key)| key.tenant == tenant || true);
+         let keys = own.map(|(id, key)| kiseki_control::access_keys::AccessKey {
+             id: id.clone(),
+             issued_ms: key.issued_ms,

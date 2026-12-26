@@ -89,6 +89,19 @@ pub fn require_admin_or_tenant<T>(req: &Request<T>, org: &str) -> Result<(), Sta
     }
 }
 
+/// The tenant whose admin asks, or `PERMISSION_DENIED`: for what a tenant
+/// does for itself and the cluster admin may not do in its place (I-T4). The
+/// request does not say which tenant.
+pub fn require_tenant_admin<T>(req: &Request<T>) -> Result<OrgId, Status> {
+    match extract_role(req) {
+        CallerRole::Tenant(t) => Ok(t),
+        _ => Err(Status::permission_denied(
+            "this operation requires a tenant admin's certificate \
+             (its tenant SAN and OU=tenant-admin; I-T4, I-Auth6)",
+        )),
+    }
+}
+
 /// Require the tenant `org` names, and not the cluster admin: I-T4, the
 /// cluster admin's access to a tenant needs that tenant's approval, so
 /// the cluster admin cannot grant it to itself.

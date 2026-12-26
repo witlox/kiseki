@@ -89,7 +89,10 @@ pub async fn channel_waiting(
 
 /// An mTLS channel to `addr`, whose certificate must carry `server_role`.
 /// The PEM files are read on every call, so a renewed certificate is used.
-pub(crate) async fn mtls_channel(
+///
+/// # Errors
+/// As [`connect`].
+pub async fn mtls_channel(
     cfg: &KeyserverClientConfig,
     addr: &str,
     server_role: &'static str,

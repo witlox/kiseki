@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/bin/kiseki_admin.rs
 +++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
-@@ -2041,7 +2041,7 @@
+@@ -2157,7 +2157,7 @@
              };
              match call(channel).await {
                  Ok(answer) => return Ok(answer),
--                Err(s) if s.message() == NOT_LEADER => {
+-                Err(s) if s.message() == asked.not_leader => {
 +                Err(s) if s.code() == tonic::Code::Unavailable => {
-                     passed.push(format!("keyserver {addr}: {NOT_LEADER}"));
+                     passed.push(format!("{what} {addr}: {}", asked.not_leader));
                  }
-                 Err(s) => return Err(format!("keyserver {addr}: {:?}: {}", s.code(), s.message())),
+                 Err(s) => return Err(format!("{what} {addr}: {:?}: {}", s.code(), s.message())),

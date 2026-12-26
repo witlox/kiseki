@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -378,7 +378,7 @@
+             return refused("the id is in use".to_owned());
+         }
+         let own = self.access_keys.values().filter(|key| key.tenant == tenant);
+-        if own.count() >= max {
++        if own.count() > max {
+             return refused(format!("the tenant has {max} access keys; revoke one"));
+         }
+         let key = AccessKeyRecord { tenant, issued_ms };

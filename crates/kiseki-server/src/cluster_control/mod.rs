@@ -25,6 +25,7 @@
 //! with the multiplexed Raft transport (ADR-041), with `MemLogStore`
 //! / `FjallRaftLogStore` selected by whether `KISEKI_DATA_DIR` is set.
 
+pub mod access_keys;
 #[allow(missing_docs)] // internal Raft plumbing
 pub mod commands;
 pub mod hold_registry;

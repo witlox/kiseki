@@ -112,6 +112,20 @@ impl ControlRaftRegistry {
         self.submit("Split", cmd, Reach::Majority).await
     }
 
+    /// Whether this node leads the control plane.
+    ///
+    /// # Errors
+    /// `NOT_LEADER` if another node does; `UNAVAILABLE` if nobody does.
+    pub(crate) async fn leads(&self) -> Result<(), Status> {
+        match self.store.raft().current_leader().await {
+            Some(leader) if leader == self.self_node_id => Ok(()),
+            Some(_) => Err(Status::failed_precondition(
+                kiseki_control::access_keys::NOT_LEADER,
+            )),
+            None => Err(Status::unavailable("no control-plane leader; try again")),
+        }
+    }
+
     /// Commit `cmd` if this node leads the control plane. It is not one that
     /// a node may forward for another.
     ///
@@ -163,6 +177,14 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
         Reach::EveryVoter => (
             "not confirmed on every node",
             "Retry: the command is idempotent",
+        ),
+        Reach::Majority if op == "CreateAccessKey" => (
+            "not confirmed",
+            "Revoke the key that the list shows and nobody has the secret of; then create another",
+        ),
+        Reach::Majority if op == "RevokeAccessKey" => (
+            "not confirmed",
+            "Retry until the list no longer has the key",
         ),
         Reach::Majority if op == "RequestAccess" => (
             "not confirmed",
