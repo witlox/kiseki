@@ -1,8 +1,8 @@
 # `I-N3`: a node drain migrates no shards and replaces no voters
 
-**Status** (2026-12-16): **drain refused in code; drain execution still
-owed.** Tracked as GH #342. The owner's refusal decision is implemented
-(see "Refusal built" below). Opened 2026-12-15.
+**Status** (2026-12-26): **closed**, with GH #342. `I-N3` is ENFORCED: a drain replaces the
+node's voters and moves its shards.
+What follows is of 2026-12-15.
 
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)

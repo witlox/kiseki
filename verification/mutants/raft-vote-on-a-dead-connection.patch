@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -845,7 +845,7 @@
+         // every slot may hold one. A caller that asks once and then waits, as
+         // an election does, would lose a round to each of them.
+         let died = |e: &io::Error| classify_network_error(e).is_none();
+-        if kept && result.as_ref().is_err_and(died) {
++        if false && kept && result.as_ref().is_err_and(died) {
+             stream = self.dial().await?;
+             result = stream.exchange(shard_id, &body).await;
+         }

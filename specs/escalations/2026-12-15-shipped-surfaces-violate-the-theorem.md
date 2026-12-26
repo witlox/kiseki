@@ -1,8 +1,9 @@
 # Shipped behaviour that violates the theorem, hidden by the docs
 
-**Status** (2026-12-15): **open** — code defects; none fixed. The docs are
-being corrected to describe shipped behaviour with warnings, so they stop
-hiding these. That is disclosure, not a fix.
+**Status** (2026-12-26): **open for some rows of §1.** Fixed: 2, 3, 4, 5
+(GH #109), 7 and 10 (a role is read only from what the server established,
+2026-12-18). Open: 1 (S3 requests are not authenticated one by one), 6
+(GH #363), 8, 9 and 11. The rows of §2 were not looked at again.
 
 **Date:** 2026-12-15
 **From:** auditor (docs staleness audit — four read-only auditors over
@@ -36,7 +37,7 @@ Defects already tracked elsewhere are listed in §3, not duplicated.
 | 7 | **Certificate revocation is not applied.** `KISEKI_CRL_PATH` is parsed and ignored | (N): a revoked principal keeps access | `server_config_with_crl` has no caller outside its own module (only test comments mention it). **Partly fixed 2026-12-16 (GH #339):** the S3, NFS, pNFS DS and fabric TCP-framed listeners now apply the CRL, and an unreadable CRL stops the node; the data-path and advisory gRPC listeners followed the same day; the keyserver's gRPC listener still does not |
 | 8 | **Backups capture no shards** on either path | not a clause — operator expectation; Π | `admin_grpc.rs:62` `EmptyShardProvider`; `web/admin_extra.rs:3308` `create_snapshot(&[])` |
 | 9 | **The runtime integrity monitor is unwired** | Π (`I-O7`) | `check_integrity`, `disable_core_dumps`, `lock_memory_pages` have no caller outside `integrity.rs` and acceptance steps |
-| 10 | **ControlService admin check is bypassable.** `extract_role` trusts the caller-supplied metadata key `x-kiseki-role` and, when it is absent, returns `ClusterAdmin` ("dev mode, assume admin"). Nothing sets the key from the certificate, though the doc comment says an interceptor does. ControlService is served on the data-path port | (N), and `I-T4` (cluster-admin access requires tenant approval) | `kiseki-control/src/grpc/authz.rs:39-55`; no other occurrence of `x-kiseki-role` in `crates/`; mounted at `runtime.rs:3276` |
+| 10 | **ControlService admin check is bypassable.** *Fixed 2026-12-18: `extract_role` reads only the role that the server put into the request.* `extract_role` trusts the caller-supplied metadata key `x-kiseki-role` and, when it is absent, returns `ClusterAdmin` ("dev mode, assume admin"). Nothing sets the key from the certificate, though the doc comment says an interceptor does. ControlService is served on the data-path port | (N), and `I-T4` (cluster-admin access requires tenant approval) | `kiseki-control/src/grpc/authz.rs:39-55`; no other occurrence of `x-kiseki-role` in `crates/`; mounted at `runtime.rs:3276` |
 | 11 | **`kiseki-admin` cannot authenticate.** It sends no `Authorization` header and reads no token, while every route it calls requires one (401 without a header, 503 if `KISEKI_ADMIN_TOKEN` is unset). The operator CLI works only with `KISEKI_ADMIN_AUTH_DISABLED=true` — which is how operators are pushed to open the admin tier | (N) once auth is disabled to make the CLI work | `kiseki_admin.rs:97-140` send no header (the only matches for `authorization` are an error comment at `:54` and tests at `:2844`, `:2851`); gate at `web/auth.rs:195-215` |
 | 12 | **StorageAdminService had no authorization check** (found 2026-12-17). It was served on the data-path port with no interceptor, so any certificate the cluster CA signed, a tenant's included, could drain nodes, split shards or change tuning; ADR-025 restricts it to admin-OU certificates. **Fixed 2026-12-17 when TLS is configured** (`storage_admin::admin_interceptor`); without TLS there is no check. SRE roles unbuilt (D29f) | (N), `I-T4` | `runtime.rs` router (`add_service(storage_admin_svc)`, no layer) |
 

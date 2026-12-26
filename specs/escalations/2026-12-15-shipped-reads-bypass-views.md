@@ -1,8 +1,10 @@
 # Clause (R)/(T): shipped reads bypass views
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
-as GH #337; the issue holds the evidence. This file records the
-rows, the layer at fault and the decision owed.
+**Status** (2026-12-26): **the lemmas hold on the shipped path**; GH #337 is
+still open. `I-V1`, `I-V2`, `I-V3`, `I-V5` and `I-L4` are ENFORCED: the view
+is the composition store with its hydrator (D27a), and it is a consumer of the
+log. Read pins (`I-V4`) are not built, by the owner's decision (GH #333).
+What follows is of 2026-12-15.
 
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)

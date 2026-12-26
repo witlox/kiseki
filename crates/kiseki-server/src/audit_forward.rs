@@ -2164,7 +2164,10 @@ mod forwarder_tests {
     /// Review F1/F2: nothing the forwarder awaits may outlive the deadline:
     /// a hung leader lookup, a hung local append, or a transport that never
     /// answers (a connect that stalls past the attempt timeout).
-    #[tokio::test]
+    ///
+    /// On a clock that moves only when all else waits, so a loaded machine
+    /// does not count.
+    #[tokio::test(start_paused = true)]
     async fn the_deadline_bounds_every_await() {
         for (name, sink, transport) in [
             (
@@ -2206,7 +2209,7 @@ mod forwarder_tests {
                 fabric_id: "n3.example.org".into(),
             };
             let f = AuditForwarder::new(Arc::new(sink), t, origin, seq, timing());
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             let r = tokio::time::timeout(Duration::from_secs(3), f.commit(&event())).await;
             let r = r.unwrap_or_else(|_| panic!("{name}: commit outlived its deadline"));
             assert!(

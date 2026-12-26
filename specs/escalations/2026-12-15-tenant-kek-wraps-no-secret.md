@@ -1,7 +1,8 @@
 # ADR-003's tenant KEK wraps no secret, so crypto-shred cannot hold
 
-**Status** (2026-12-15): **open; the architect, analyst and Lean layers
-are resolved, and the implementer layer is owed (#332).**
+**Status** (2026-12-26): **resolved.** The implementer layer is built too:
+#332 was closed on 2026-12-17, and `I-K4` has its evidence in
+`enforcement-map.md`.
 - **Architect (done):**
   - ADR-003 Rev 2: a tenant-protected object secret in a two-stage
     derivation;
@@ -18,8 +19,8 @@ are resolved, and the implementer layer is owed (#332).**
   - `rev1_breaks_N` proves that Rev 1's derivation falsifies (N).
   - Both key bridges assume the derivation half, because neither module
     models derivation.
-- **Implementer (owed, #332):** the code change, tracked by Phase 24
-  as `I-K4` = UNBUILT in `enforcement-map.md`. The three owed Gherkin
+- **Implementer (done, #332):** every chunk is sealed with `seal_object`,
+  under a key that needs the object secret. The three owed Gherkin
   step texts were fixed in `1da5cf25`.
 
 **Date:** 2026-12-15

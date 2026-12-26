@@ -1,10 +1,11 @@
 # SplitShard writes two Raft groups but runs where only one is led
 
-**Status** (2026-12-25): **closed for the split, open for the merge (#338).**
-A split no longer writes two groups from one node. The source shard's log
-decides it, the new shard takes its state from there, and the control plane
-reserves the split before and records it after (ADR-033 §3a, `I-L17`). So there
-is no order to get wrong and nothing to roll back. What follows is older.
+**Status** (2026-12-26): **closed**, for the split and the merge (GH #338).
+Neither writes two groups from one node. A split is decided in the source
+shard's log, and the new shard takes its state from there; a merge is a cut in
+one log and then a join in the other. The control plane reserves each before
+and records it after (ADR-033 §3a, ADR-034 §2a, `I-L17`, `I-L14`). What
+follows is older.
 
 (2026-12-15): **routing fixed; ordering and rollback open.**
 Option 1 is built (below, "Built in Phase 24 step 0"): SplitShard and
