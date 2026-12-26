@@ -45,3 +45,13 @@ Feature: NFSv3 wire protocol compliance (RFC 1813)
     Given a running kiseki-server
     When a client writes "nfs3-wrote-this" via NFSv3
     Then reading the same file via S3 returns "nfs3-wrote-this"
+
+  # A server holds a file whole while it has writes that are not stored. That
+  # has a limit for the node, of which one tenant gets half. Mutants:
+  # verification/mutants/write-memory-*.patch
+  @integration
+  Scenario: Writes that no client commits take a limited part of the memory (A-E4)
+    Given a server that holds at most 4 MiB of files with unstored writes
+    When a client writes 12 files of 1 MiB over NFS and commits none of them
+    Then a byte written 2 MiB into a new file is refused as too far
+    And all 12 files are whole once they are committed

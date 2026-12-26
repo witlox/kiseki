@@ -225,6 +225,11 @@ impl<G: GatewayOps> NfsGateway<G> {
         self.inner.outcome(change)
     }
 
+    /// See [`GatewayOps::write_memory`].
+    pub fn write_memory(&self) -> std::sync::Arc<crate::write_memory::WriteMemory> {
+        self.inner.write_memory()
+    }
+
     /// See [`GatewayOps::create_node`].
     ///
     /// # Errors

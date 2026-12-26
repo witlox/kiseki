@@ -72,6 +72,12 @@ impl NameLocks {
         NamesLocked(locked)
     }
 
+    /// Whether anybody has the name locked, or waits for it.
+    pub(crate) fn is_held(&self, name: &str) -> bool {
+        let held = self.held.lock().lock_or_die("nfs_dir.names");
+        held.contains_key(name)
+    }
+
     pub(crate) async fn lock(&self, name: &str) -> NamesLocked<'_> {
         self.all(&[name]).await
     }

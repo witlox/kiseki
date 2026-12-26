@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..36344ee7 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -357,7 +357,7 @@ impl WriteMemory {
+             }
+             held.times += 1;
+             let now = held.times;
+-            held.served.insert(tenant, now);
++            let _ = now;
+             return Ok(());
+         };
+         let asked = Instant::now();

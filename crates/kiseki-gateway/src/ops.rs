@@ -573,6 +573,12 @@ pub trait GatewayOps: Send + Sync {
         None
     }
 
+    /// The memory for files that clients have written to and that are not
+    /// stored yet. A server has one for all of them; a client has none.
+    fn write_memory(&self) -> std::sync::Arc<crate::write_memory::WriteMemory> {
+        crate::write_memory::WriteMemory::new(u64::MAX)
+    }
+
     /// Enumerate `(name, composition_id, size)` for objects in a
     /// namespace, optionally filtered by `prefix`. S3 LIST returns
     /// these alphabetically by name.
@@ -968,6 +974,9 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
         (**self).outcome(change)
+    }
+    fn write_memory(&self) -> std::sync::Arc<crate::write_memory::WriteMemory> {
+        (**self).write_memory()
     }
     async fn list_named(
         &self,

@@ -1,13 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..9f3c216c 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -752,8 +752,8 @@
-                         // sends it again.
-                         For::Others => return Err(GatewayError::FileChanged),
-                         For::Edit(edit) => {
--                            self.only(file, edit).await?;
--                            continue;
-+                            let _ = edit;
-+                            self.change_again(file).await?;
+@@ -819,7 +819,7 @@ impl<G: GatewayOps> NfsContext<G> {
+                         For::Others if !self.is_asked_for(file) => {
+                             return Err(GatewayError::FileChanged);
                          }
-                         For::Writer => self.change_again(file).await?,
-                     }
+-                        For::Edit(edit) => {
++                        For::Edit(edit) if edit.bytes() == usize::MAX => {
+                             self.only(file, edit).await?;
+                             continue;
+                         }

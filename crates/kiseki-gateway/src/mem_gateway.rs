@@ -459,6 +459,8 @@ pub struct InMemoryGateway {
     pub bytes_written: AtomicU64,
     /// Cumulative bytes read through the gateway.
     pub bytes_read: AtomicU64,
+    /// See [`GatewayOps::write_memory`].
+    write_memory: Arc<crate::write_memory::WriteMemory>,
     /// Inline data threshold (ADR-030). Files with encrypted payload
     /// at or below this size are stored inline in the delta payload
     /// instead of as chunk extents. 0 = disable inline.
@@ -903,6 +905,7 @@ impl InMemoryGateway {
             requests_total: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
+            write_memory: crate::write_memory::WriteMemory::of_this_node(),
             inline_threshold: 0, // disabled by default; set via with_inline_threshold
             slab_store: std::sync::RwLock::new(None),
             slab_backlog: std::sync::RwLock::new(None),
@@ -2193,6 +2196,14 @@ impl InMemoryGateway {
     #[must_use]
     pub fn with_cluster_placement(mut self, placement: Vec<u64>) -> Self {
         self.cluster_placement = placement;
+        self
+    }
+
+    /// Hold at most `bytes` of files that were written to over NFS or the
+    /// native POSIX verbs and are not stored yet.
+    #[must_use]
+    pub fn with_write_memory(mut self, bytes: u64) -> Self {
+        self.write_memory = crate::write_memory::WriteMemory::new(bytes);
         self
     }
 
@@ -4895,6 +4906,10 @@ impl GatewayOps for InMemoryGateway {
                 None => return Ok(()),
             };
         }
+    }
+
+    fn write_memory(&self) -> Arc<crate::write_memory::WriteMemory> {
+        Arc::clone(&self.write_memory)
     }
 
     fn outcome(&self, change: uuid::Uuid) -> Option<bool> {

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..7d9f086f 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -149,7 +149,7 @@ impl Ahead {
+             return Some(Full::Tenant);
+         }
+         let all = held.all.saturating_add(self.all).saturating_add(more);
+-        (all > limit).then_some(Full::Node)
++        (false && all > limit).then_some(Full::Node)
+     }
+ }
+ 

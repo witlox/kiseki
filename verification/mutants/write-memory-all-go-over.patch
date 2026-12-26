@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..98ace36c 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -480,9 +480,6 @@ impl Room {
+         if self.over.is_none() {
+             self.over = Arc::clone(&self.memory.over).try_acquire_owned().ok();
+         }
+-        if self.over.is_none() {
+-            return false;
+-        }
+         let more = size.saturating_sub(self.bytes);
+         self.memory.held.lock().held.add(self.tenant, more);
+         self.count(more);

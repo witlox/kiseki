@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..75ab46e2 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -339,7 +339,7 @@ impl WriteMemory {
+         let place = held.queue.iter().position(|p| p.file == file);
+         let mut ahead = Ahead::default();
+         // A new one comes last, until it has its place in the order.
+-        let earlier = if turn {
++        let earlier = if turn && false {
+             0
+         } else {
+             place.unwrap_or(held.queue.len())

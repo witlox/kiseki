@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..5636058a 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1892,9 +1892,6 @@ impl WriteBuffer {
+ 
+     /// Have room for the edit.
+     fn grow(&mut self, edit: &Edit<'_>) -> Result<(), Full> {
+-        if self.room.is_leaving() {
+-            return Err(Full::Leaving);
+-        }
+         if self.may_go(Wanted::Here) {
+             self.room.grow(edit.end())
+         } else {

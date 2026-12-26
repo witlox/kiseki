@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..6072cc64 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -168,7 +168,7 @@ impl Use {
+         let served = &self.served;
+         // The first of each tenant before the second of any, and of those the
+         // tenant that got none for longest.
+-        let turn = |p: &Place| (p.nth, served.get(&p.tenant).copied().unwrap_or(0));
++        let turn = |p: &Place| (0 * p.nth, served.get(&p.tenant).copied().unwrap_or(0));
+         // Equal ones stay as they are, so a tenant's own never change places.
+         self.queue.make_contiguous().sort_by_key(turn);
+         let mut lapsed = false;

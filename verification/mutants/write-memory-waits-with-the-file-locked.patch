@@ -1,0 +1,20 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..ee1d8b86 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -608,6 +608,7 @@ impl<G: GatewayOps> NfsContext<G> {
+     async fn edit_stored(&self, fh: &FileHandle, edit: Edit<'_>) -> Result<(), GatewayError> {
+         let file = self.file_of(fh)?;
+         let mut patience = Patience::new(&self.memory, self.tenant_id, file, edit.bytes());
++        let _file = self.lock_file(file).await;
+         loop {
+             let freed = patience.freed();
+             let full = match self.edit_and_flush(file, &edit).await {
+@@ -622,7 +623,6 @@ impl<G: GatewayOps> NfsContext<G> {
+     }
+ 
+     async fn edit_and_flush(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
+-        let _file = self.lock_file(file).await;
+         let again = self.buffers().get(&file).is_some_and(|b| {
+             let sent = b.sent.as_ref();
+             sent.is_some_and(|s| s.edit.as_ref() == Some(edit))

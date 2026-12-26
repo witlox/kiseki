@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..4c9ae47c 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -856,6 +856,7 @@ impl<G: GatewayOps> NfsContext<G> {
+     /// dropped, as in a flush that no writer asked for, but not before the file
+     /// is there to be changed.
+     async fn only(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), GatewayError> {
++        self.renew_verifier();
+         let mut now = self.now_in_room(file, |size| edit.needs(size)).await?;
+         now.size = edit.keeps(now.size);
+         let data = self.contents(&now).await.map_err(ask_again)?;

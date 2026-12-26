@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..47e663c2 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -890,7 +890,7 @@ impl<G: GatewayOps> NfsContext<G> {
+             return Err(GatewayError::FileTooLarge);
+         }
+         if let Some(buffer) = self.buffers().get_mut(&file) {
+-            if !buffer.room.grow_over(size) {
++            if false {
+                 return Err(no_room());
+             }
+         }

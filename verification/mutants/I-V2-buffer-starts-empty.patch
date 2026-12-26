@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..2bfe5143 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -620,7 +620,7 @@
-         if size > MAX_FILE_BYTES {
-             return Err(GatewayError::FileTooLarge);
-         }
--        if !keep || size == 0 {
-+        if !keep || size != 0 {
-             return Ok((now.object, Vec::new()));
-         }
-         let mut data = Vec::new();
+@@ -653,7 +653,7 @@ impl<G: GatewayOps> NfsContext<G> {
+         const PART: u64 = 64 * 1024 * 1024;
+         let size = now.size;
+         let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+-        while (data.len() as u64) < size {
++        while size == 0 {
+             let offset = data.len() as u64;
+             let part = self.gateway.read(NfsReadRequest {
+                 tenant_id: self.tenant_id,

@@ -122,9 +122,28 @@ async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsContex
     }
 }
 
-/// Run that for `ctx` for as long as it is there.
-pub(crate) fn watch_keys<G: GatewayOps + Send + Sync + 'static>(ctx: &Arc<NfsContext<G>>) {
+/// Store what clients wrote when the node's memory for that is full.
+async fn make_room<G: GatewayOps>(ctx: std::sync::Weak<NfsContext<G>>) {
+    /// Before the same files are tried again.
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+    while let Some(here) = ctx.upgrade() {
+        let (memory, tenant) = (Arc::clone(here.memory()), here.tenant_id);
+        drop(here);
+        let wanted = memory.wanted_from(tenant);
+        if tokio::time::timeout(NAME_KEY_CHECK, wanted).await.is_err() {
+            continue; // Is the server still there?
+        }
+        if let Some(here) = ctx.upgrade() {
+            here.make_room().await;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+}
+
+/// Run both for `ctx` for as long as it is there.
+pub(crate) fn watch<G: GatewayOps + Send + Sync + 'static>(ctx: &Arc<NfsContext<G>>) {
     tokio::spawn(end_names_with_their_keys(Arc::downgrade(ctx)));
+    tokio::spawn(make_room(Arc::downgrade(ctx)));
 }
 
 /// Phase 15c.4 — same as `serve_nfs_listener` plus an optional
@@ -162,7 +181,7 @@ pub async fn serve_files<G: GatewayOps + Send + Sync + 'static>(
     if let Ok(addr) = listener.local_addr() {
         tracing::info!(addr = %addr, "NFS server listening (NFSv3 + NFSv4.2)");
     }
-    watch_keys(&ctx);
+    watch(&ctx);
     // Convert to tokio listener for async accept. The std listener
     // was set_nonblocking(true) + busy-looped before; tokio's
     // listener gives us proper readiness notification + cooperative

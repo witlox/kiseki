@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..c8ecec04 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -609,7 +609,7 @@ impl<'a> Patience<'a> {
+             free = look();
+             // It had a place and has none now: another request for the file got
+             // room, or it was given up. Nobody may free any for this one.
+-            if free.is_none() {
++            if false {
+                 break;
+             }
+         }

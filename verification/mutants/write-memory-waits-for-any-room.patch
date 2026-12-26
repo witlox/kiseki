@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..2c842fc6 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -602,7 +602,7 @@ impl<'a> Patience<'a> {
+                 memory.say(full);
+                 return Err(no_room());
+             }
+-            if free.is_none() {
++            if true {
+                 break;
+             }
+             freed = memory.freed.notified();

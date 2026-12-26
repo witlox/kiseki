@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..b783531a 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1910,7 +1910,7 @@ impl WriteBuffer {
+         const IDLE: Duration = Duration::from_secs(1);
+         let long = match wanted {
+             Wanted::Here => Duration::from_secs(10),
+-            Wanted::Elsewhere => Duration::from_secs(1),
++            Wanted::Elsewhere => Duration::from_secs(10),
+         };
+         self.written >= self.data.len() as u64 / 4
+             || self.last.elapsed() >= IDLE

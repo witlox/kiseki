@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 599848a3..c0ea046e 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4909,7 +4909,7 @@ impl GatewayOps for InMemoryGateway {
+     }
+ 
+     fn write_memory(&self) -> Arc<crate::write_memory::WriteMemory> {
+-        Arc::clone(&self.write_memory)
++        crate::write_memory::WriteMemory::new(self.write_memory.largest_file() * 2)
+     }
+ 
+     fn outcome(&self, change: uuid::Uuid) -> Option<bool> {

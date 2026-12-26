@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..13ad2d7a 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -593,7 +593,6 @@ impl<G: GatewayOps> NfsContext<G> {
+         }
+         let mut room = self.memory.room(self.tenant_id, file);
+         let mut now = self.now(file).await?;
+-        room.grow(edit.needs(now.size))?;
+         now.size = edit.keeps(now.size);
+         let data = self.contents(&now).await?;
+         let buffer = WriteBuffer::new(&now, data, room, edit);
