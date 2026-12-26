@@ -79,6 +79,7 @@ fn new_key(w: &KisekiWorld, tenant: &str, first: usize) -> Key {
 }
 
 /// A request to node `node` without a certificate: its status and its body.
+/// `CREATE` is a PUT that is to succeed only if nothing is there.
 fn curl(
     w: &KisekiWorld,
     node: u64,
@@ -97,6 +98,7 @@ fn curl(
         .arg(certs.ca_path());
     match method {
         "HEAD" => curl.arg("--head"),
+        "CREATE" => curl.args(["--request", "PUT", "--header", "If-None-Match: *"]),
         method => curl.args(["--request", method]),
     };
     if let Some((id, secret)) = key {
@@ -180,6 +182,26 @@ async fn then_the_key_works(w: &mut KisekiWorld) {
         let key = parts(&w.s3_keys.keys[key]);
         let read = curl_until(w, node, Some(key), ("GET", &object, None), (200, SOON)).await;
         assert_eq!(read, CONTENT, "from node {node}");
+    }
+}
+
+/// Conditional writes and deletes wait for the shard's leader. One node leads
+/// it, so the others have to forward them.
+#[then("every node takes a conditional write and a delete with that key")]
+async fn then_every_node_changes(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    for node in NODES {
+        let object = format!("/{}/from-{node}", w.s3_keys.bucket);
+        let create = ("CREATE", object.as_str(), Some(CONTENT));
+        curl_until(w, node, key, create, (200, SOON)).await;
+        let (again, body) = curl(w, node, key, create);
+        assert_eq!(again, 412, "node {node}: {body}");
+        let get = ("GET", object.as_str(), None);
+        let read = curl_until(w, node, key, get, (200, SOON)).await;
+        assert_eq!(read, CONTENT, "from node {node}");
+        let delete = ("DELETE", object.as_str(), None);
+        curl_until(w, node, key, delete, (204, SOON)).await;
+        curl_until(w, node, key, get, (404, SOON)).await;
     }
 }
 

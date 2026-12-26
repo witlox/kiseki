@@ -1,6 +1,6 @@
 # Snapshot and log RPCs on the data port check no caller
 
-**Status** (2026-12-20): **fixed under TLS; three follow-ups open.**
+**Status** (2026-12-20): **fixed under TLS; two follow-ups open** (2 is fixed, 2026-12-26).
 - The LogService half was found in Phase D
   (`specs/findings/phase-d-adversarial.md` D-ADV-1) and never fixed.
 - The AdminService half is new, found by the D38b architect pass.
@@ -156,7 +156,8 @@ open it.
    - Tier 2's mTLS `ClusterHarness` already issues per-role certificates
      (`start_mtls_with`, `acceptance/tests/steps/auth.rs:699-1081`), so a
      tenant-certificate scenario for all three services fits there. Owed.
-2. **The append forwarder cannot reach a leader under TLS.**
+2. **The append forwarder cannot reach a leader under TLS.** **Fixed 2026-12-26:**
+   it speaks TLS as this node and takes only a storage node for an answer.
    - `ProxyClient` always dials `http://{addr}`
      (`kiseki-gateway/src/native/proxy_client.rs:213`).
    - A TLS data listener refuses plaintext, so `ProxyAppendForwarder`

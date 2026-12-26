@@ -60,6 +60,7 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Given a 3-node mTLS kiseki cluster
     When the admins of two tenants make S3 access keys with kiseki-admin
     Then a client that has only the first tenant's key stores an object and reads it from every node
+    And every node takes a conditional write and a delete with that key
     And no node serves it without a key, with another secret, or to the other tenant's key
     When the first tenant's admin revokes that key with kiseki-admin
     Then every node refuses the key within 60 seconds, and still takes the tenant's other one

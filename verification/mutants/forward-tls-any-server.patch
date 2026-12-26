@@ -1,0 +1,19 @@
+--- a/crates/kiseki-gateway/src/native/proxy_client.rs
++++ b/crates/kiseki-gateway/src/native/proxy_client.rs
+@@ -166,13 +166,9 @@
+         cert_pem: &[u8],
+         key_pem: &[u8],
+     ) -> Result<Self, String> {
+-        let mut config = kiseki_transport::TlsConfig::client_config_requiring_server_role(
+-            ca_pem,
+-            cert_pem,
+-            key_pem,
+-            kiseki_transport::roles::ROLE_FABRIC,
+-        )
+-        .map_err(|e| e.to_string())?;
++        let mut config = kiseki_transport::TlsConfig::client_config(ca_pem, cert_pem, key_pem)
++        .map_err(|e| e.to_string())?
++        .0;
+         config.alpn_protocols = vec![b"h2".to_vec()];
+         self.tls = Some(Arc::new(config));
+         Ok(self)

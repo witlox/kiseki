@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/proxy_client.rs
++++ b/crates/kiseki-gateway/src/native/proxy_client.rs
+@@ -294,7 +294,6 @@
+         let endpoint = Endpoint::from_shared(format!("http://{addr}"))
+             .map_err(|e| bad(&e))?
+             .connect_timeout(CONNECT_TIMEOUT)
+-            .timeout(self.answer_timeout)
+             .http2_keep_alive_interval(KEEPALIVE)
+             .keep_alive_timeout(KEEPALIVE);
+         let connected = if let Some(tls) = &self.tls {

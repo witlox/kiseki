@@ -19372,3 +19372,20 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
 - *Lean:* one more conjunct in the decision kernel, and a theorem that adding a policy never permits more.
 
 **Owner, 2026-12-26: "agreed on the bucket policy proposal".** Decided, as written above: a policy narrows what the ACLs give and never widens it; it belongs to the namespace and every protocol asks it; what can't be judged everywhere is refused when it is stored; no policy means no further limit.
+
+## A node forwards writes over TLS (2026-12-26)
+
+**Found** again by gate 1 of ADR-059 (F12), first recorded on 2026-12-20 as a follow-up of the `LogService` guard and not fixed then: the gateway's append forwarder dialled the shard's leader without TLS. On a cluster with TLS the leader's listener refuses that. So on every node that did not lead the shard, everything failed that waits for the leader: deletes, conditional writes, completions of uploads, NFS and FUSE writes. Ordinary S3 writes did not show it, because they are acknowledged from intents, which go over the Raft port. No content went out in clear: what the forwarder sends is sealed, and the older path, which sends a client's whole request on, is only reached without a forwarder.
+
+- Lemma: none flips. `I-Auth1` (who may talk to whom) and progress. Counter unchanged.
+- **Now:** the forwarder speaks TLS as this node (`proxy_client.rs::ProxyClient::with_tls`), and takes an answer from a storage node only. Any certificate of the cluster's CA for that host name would otherwise be able to acknowledge a write that was never made.
+- **A limit** (review, F1): the leader has 10 s to answer; after that the outcome is unknown, as when the connection breaks. Before, a write to a leader that lost power could wait for a quarter of an hour. Without TLS that was so already; on a cluster with TLS it would have been new. A connection that owes an answer is also asked for a sign of life every 5 s, so that the next write does not go over a dead one.
+- *Tests:* `proxy_wire.rs`, through the append forwarder and a real `LogService`: `a_leader_that_never_answers_is_not_waited_for`, and `what_is_forwarded_goes_over_tls_and_to_a_storage_node_only` (a node is served and seen as itself; a tenant's and a keyserver's certificate at the leader's address are refused); the access-key scenario on a 3-node TLS cluster now has every node take a conditional write and a delete.
+- *Mutants:* `forward-tls-any-server`, `forward-tls-not-used`, `forward-no-answer-limit`; the second one also on the cluster. No test fails without the sign of life.
+- *Left:* `audit_forward.rs` has the same dozen lines for its own connection; and `LogService` still does not check that the node forwards for the tenant whose shard it is (escalation 2026-12-20, item 3).
+- *Review* (one adversary, reading only): the TLS part is sound. Besides F1, on the owed list:
+  - **F2, medium, older:** the HTTP admin bridge (`web/admin_extra.rs::dial_local_storage_admin`) always dials this node's own listener without TLS. So on a cluster with TLS the admin page can't split or merge shards, nor change devices and pools. *Default:* call the handlers in the process, behind the check of the admin that is there already, and don't dial at all.
+  - **Peer audit queries** send the admin's bearer token in clear from node to node (`web/admin_extra.rs`), since the metrics listener has no TLS. Belongs to "the admin port is plain HTTP", which was on the list.
+  - F3, low: the forwarder does not look at `KISEKI_FABRIC_PEERS`; with a data port that differs by node it needs `KISEKI_PEER_DATA_ADDRS`, which no document mentions.
+  - F4, low: the client side of the fabric looks at no revocation list (the listeners do).
+  - `examples/cluster-tls.env.node1` tells how to make certificates that carry no name at all; Raft refuses those.
