@@ -283,3 +283,16 @@ async fn the_ttl_counts_from_the_question() {
     let (_, until) = cache.tenant_until(T).await.unwrap();
     assert_eq!(until, asked + Duration::from_secs(60));
 }
+
+/// ADR-058 D1: the secret of an S3 access key comes from the root, so that
+/// a new KEK leaves it as it is. The expected text is a separate script's.
+#[test]
+fn an_access_keys_secret_comes_from_the_root() {
+    let secret = "M374sNhv9d1I0HceBI6om+SxZPgc/l9nAvfjPf9m";
+    let tenant = OrgId(uuid::Uuid::from_u128(7));
+    for keks in [vec![(1, [1; 32])], vec![(1, [1; 32]), (2, [3; 32])]] {
+        let keys = TenantKeyMaterial::new(BTreeMap::from_iter(keks), [2; 32]).unwrap();
+        let of_key = keys.access_key_secret(tenant, "KSAAAAAAAAAAAAAAAAAA");
+        assert_eq!(*of_key.unwrap(), secret);
+    }
+}

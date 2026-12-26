@@ -85,6 +85,17 @@ pub enum ControlAuditAction {
         /// The reason given for a denial.
         reason: String,
     },
+    /// `CreateAccessKey` or `RevokeAccessKey` (a policy change: who may act as
+    /// the tenant over S3; ADR-058 D2). Never the secret.
+    ChangeAccessKey {
+        /// The tenant whose key it is.
+        tenant: OrgId,
+        /// The key's id, of the form that
+        /// [`crate::access_keys::is_access_key_id`] takes.
+        id: String,
+        /// Revoked, or issued.
+        revoke: bool,
+    },
     /// `RegisterPeer` (a policy change: where data may be replicated).
     RegisterPeer {
         /// The peer site.

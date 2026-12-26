@@ -137,6 +137,24 @@ impl TenantKeyMaterial {
         self.root.as_bytes()
     }
 
+    /// The secret of the S3 access key `id` of `tenant`, whose keys these are,
+    /// as a client writes it (ADR-058 D1).
+    ///
+    /// # Errors
+    /// `KeyUnavailable` if key derivation failed.
+    pub fn access_key_secret(
+        &self,
+        tenant: OrgId,
+        id: &str,
+    ) -> Result<zeroize::Zeroizing<String>, DeltaCodecError> {
+        use base64::Engine as _;
+        let secret =
+            kiseki_crypto::access_key::access_key_secret(self.root(), tenant.0.as_bytes(), id)
+                .map_err(|_| DeltaCodecError::KeyUnavailable)?;
+        let text = base64::engine::general_purpose::STANDARD.encode(&secret[..]);
+        Ok(zeroize::Zeroizing::new(text))
+    }
+
     /// Whether every key here was locked in memory (D26c's condition).
     #[must_use]
     pub fn mlocked(&self) -> bool {

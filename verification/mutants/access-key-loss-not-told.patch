@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -2187,7 +2187,7 @@
+                 Ok((made.access_key.ok_or_else(none)?, made.secret_access_key))
+             })
+             .map_err(|e| {
+-                format!("{e}\nIf `access-key list` shows a key whose secret nobody has, revoke it.")
++                e
+             })?;
+             let (pb::AccessKey { access_key_id, .. }, secret) = made;
+             Ok(if json {

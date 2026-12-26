@@ -92,6 +92,7 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | Flavor | `ListFlavors`, `MatchFlavor` |
 | Federation | `RegisterPeer`, `ListPeers` |
 | Maintenance | `SetMaintenanceMode` |
+| S3 access keys | `CreateAccessKey`, `ListAccessKeys`, `RevokeAccessKey` |
 
 `SetQuota` and `SetComplianceTags` return `UNIMPLEMENTED` (2026-12-21).
 They used to answer OK and store nothing. Quotas can be set only when an
@@ -111,7 +112,17 @@ on every node and past a restart. Giving the same answer twice is safe.
 scope must name the same tenant. `SetMaintenanceMode` applies to every
 namespace and refuses a `shard_id` scope.
 
-There are no delete RPCs, and no advisory-policy RPCs, in `ControlService`.
+The access key RPCs are for the tenant's own admin (a certificate with the
+tenant's SAN and `OU=tenant-admin`), whose certificate says which tenant; a
+cluster admin is refused with `PERMISSION_DENIED`. Only the node that leads the
+control plane answers; the others return `FAILED_PRECONDITION`.
+`CreateAccessKey` returns the secret once. If it fails in any other way, a key
+may have been recorded whose secret nobody has: list the keys, and revoke it.
+S3 does not ask for a key yet
+([ADR-058](../decisions/adr/058-s3-access-keys.md)).
+
+Apart from `RevokeAccessKey` there are no delete RPCs, and there are no
+advisory-policy RPCs, in `ControlService`.
 
 ---
 

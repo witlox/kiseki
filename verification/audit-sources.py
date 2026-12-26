@@ -107,7 +107,9 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Named(&h.hold_id)": 1,
         "Named(change)": 1,
         "Named(hold_id)": 1,
-        "Named(id)": 1,
+        # A tenancy's id, and an access key's: the server makes the latter, and
+        # one of a request is recorded only if it has that form (20 letters).
+        "Named(id)": 2,
         "Named(namespace_id)": 2,
         "Named(ns)": 2,
         "Named(policy)": 1,

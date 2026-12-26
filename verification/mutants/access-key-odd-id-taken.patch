@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -824,7 +824,7 @@
+         let tenant = super::authz::require_tenant_admin(&request)?;
+         let actor = control_actor(&request);
+         let id = request.into_inner().access_key_id;
+-        if !crate::access_keys::is_access_key_id(&id) {
++        if false && !crate::access_keys::is_access_key_id(&id) {
+             // It may be a secret, pasted in the wrong place: not repeated.
+             return Err(Status::invalid_argument(
+                 "access_key_id is not the id of an access key",

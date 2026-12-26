@@ -63,7 +63,9 @@ pub enum ControlResponse {
         hold_id: String,
     },
     /// `RecordAccessRequest` or `AnswerAccessRequest` changed nothing: too
-    /// many waiting, no such request, or it was answered otherwise.
+    /// many waiting, no such request, or it was answered otherwise. Or
+    /// `RecordAccessKey` or `RevokeAccessKey` did not: too many keys, or no
+    /// such key.
     AccessRejected {
         /// Why.
         reason: String,

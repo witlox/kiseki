@@ -176,6 +176,19 @@ pub struct ControlSnapshot {
     /// node with another one has lost what it had of the shard.
     #[serde(default)]
     pub shard_disks: std::collections::BTreeMap<uuid::Uuid, BTreeMap<u64, kiseki_raft::DiskId>>,
+    /// ADR-058: the S3 access keys that are valid, by id.
+    #[serde(default)]
+    pub access_keys: std::collections::BTreeMap<String, AccessKeyRecord>,
+}
+
+/// An S3 access key. Its secret is derived from the tenant's root and is in no
+/// state (ADR-058 D1).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AccessKeyRecord {
+    /// The tenant that whoever signs with the key is.
+    pub tenant: OrgId,
+    /// When it was recorded, in milliseconds since 1970.
+    pub issued_ms: u64,
 }
 
 /// What bounds the age of a read beside a namespace's own tags, which are in
@@ -265,6 +278,7 @@ pub(crate) struct StateMachineInner {
     pub(crate) merged_shards: std::collections::BTreeMap<uuid::Uuid, MergedShard>,
     pub(crate) shard_disks:
         std::collections::BTreeMap<uuid::Uuid, BTreeMap<u64, kiseki_raft::DiskId>>,
+    pub(crate) access_keys: std::collections::BTreeMap<String, AccessKeyRecord>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -285,6 +299,7 @@ impl StateMachineInner {
             prepared_merges: std::collections::BTreeMap::new(),
             merged_shards: std::collections::BTreeMap::new(),
             shard_disks: std::collections::BTreeMap::new(),
+            access_keys: std::collections::BTreeMap::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -306,6 +321,7 @@ impl StateMachineInner {
             prepared_merges: self.prepared_merges.clone(),
             merged_shards: self.merged_shards.clone(),
             shard_disks: self.shard_disks.clone(),
+            access_keys: self.access_keys.clone(),
         }
     }
 
@@ -352,6 +368,22 @@ impl StateMachineInner {
                 | ControlResponse::NamespaceExists { .. }
         );
         (r, dispatch)
+    }
+
+    /// ADR-058 D2: counted here, where every replica counts alike.
+    fn record_access_key(&mut self, tenant: OrgId, id: &str, issued_ms: u64) -> ControlResponse {
+        let max = kiseki_control::access_keys::MAX_ACCESS_KEYS;
+        let refused = |reason| ControlResponse::AccessRejected { reason };
+        if self.access_keys.contains_key(id) {
+            return refused("the id is in use".to_owned());
+        }
+        let own = self.access_keys.values().filter(|key| key.tenant == tenant);
+        if own.count() >= max {
+            return refused(format!("the tenant has {max} access keys; revoke one"));
+        }
+        let key = AccessKeyRecord { tenant, issued_ms };
+        self.access_keys.insert(id.to_owned(), key);
+        ControlResponse::Applied
     }
 
     /// Where `shard` lives, counted across every map so iteration order cannot
@@ -552,6 +584,20 @@ impl StateMachineInner {
             ControlCommand::RecordTenantTags { tenant_id, tags } => {
                 let kept = self.staleness.tenant_tags.entry(tenant_id.0).or_default();
                 kept.extend(tags.iter().cloned());
+                ControlResponse::Applied
+            }
+            ControlCommand::RecordAccessKey {
+                tenant_id,
+                id,
+                issued_ms,
+            } => self.record_access_key(*tenant_id, id, *issued_ms),
+            ControlCommand::RevokeAccessKey { tenant_id, id } => {
+                if self.access_keys.get(id).map(|key| key.tenant) != Some(*tenant_id) {
+                    // Whether another tenant has it is not said (I-T1).
+                    let reason = "the tenant has no such access key".to_owned();
+                    return ControlResponse::AccessRejected { reason };
+                }
+                self.access_keys.remove(id);
                 ControlResponse::Applied
             }
             ControlCommand::SetReadStaleness {
@@ -879,8 +925,25 @@ impl ControlStateMachine {
             | ControlCommand::AnswerAccessRequest { .. }
             | ControlCommand::SetClusterProfile { .. }
             | ControlCommand::RecordTenantTags { .. }
+            | ControlCommand::RecordAccessKey { .. }
+            | ControlCommand::RevokeAccessKey { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
+    }
+
+    /// ADR-058: `tenant`'s S3 access keys, by id.
+    pub(crate) async fn access_keys_of(
+        &self,
+        tenant: OrgId,
+    ) -> Vec<kiseki_control::access_keys::AccessKey> {
+        let inner = self.inner.lock().await;
+        let own = inner.access_keys.iter();
+        let own = own.filter(|(_, key)| key.tenant == tenant);
+        let keys = own.map(|(id, key)| kiseki_control::access_keys::AccessKey {
+            id: id.clone(),
+            issued_ms: key.issued_ms,
+        });
+        keys.collect()
     }
 
     /// I-K9: what bounds the age of a read of `namespace`, which is
@@ -1246,6 +1309,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.prepared_merges = snap.prepared_merges;
             inner.merged_shards = snap.merged_shards;
             inner.shard_disks.clone_from(&snap.shard_disks);
+            inner.access_keys.clone_from(&snap.access_keys);
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -1758,6 +1822,7 @@ pub(super) mod tests {
             prepared_merges: std::collections::BTreeMap::new(),
             merged_shards: std::collections::BTreeMap::new(),
             shard_disks: std::collections::BTreeMap::new(),
+            access_keys: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2019,6 +2084,7 @@ pub(super) mod tests {
             prepared_merges: std::collections::BTreeMap::new(),
             merged_shards: std::collections::BTreeMap::new(),
             shard_disks: std::collections::BTreeMap::new(),
+            access_keys: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2646,6 +2712,7 @@ mod split_rule_tests {
             for cmd in staleness_commands() {
                 inner.apply_outcome(&cmd);
             }
+            inner.apply_outcome(&access_key(1, "KS1"));
             inner.last_applied_log = Some({
                 use openraft::vote::RaftLeaderId;
                 LogIdOf::<C>::new(
@@ -2670,6 +2737,8 @@ mod split_rule_tests {
                 .staleness_terms(bootstrap_namespace(), OrgId(uuid::Uuid::from_u128(7)))
                 .await;
             assert_eq!((terms.preference_ms, terms.has_hipaa), (Some(3000), true));
+            let keys = follower.access_keys_of(OrgId(uuid::Uuid::from_u128(1)));
+            assert_eq!(keys.await.len(), 1, "ADR-058 D2");
             let mut inner = follower.inner.lock().await;
             assert!(inner.access_requests.get("r1").is_some(), "I-T4");
             assert!(
@@ -2677,6 +2746,52 @@ mod split_rule_tests {
                 "the follower records the split that the leader prepared"
             );
         }
+    }
+
+    fn access_key(tenant: u128, id: &str) -> ControlCommand {
+        ControlCommand::RecordAccessKey {
+            tenant_id: OrgId(uuid::Uuid::from_u128(tenant)),
+            id: id.to_owned(),
+            issued_ms: 5,
+        }
+    }
+
+    /// ADR-058 D2: a key is its tenant's, and a tenant has at most 100.
+    #[test]
+    fn an_access_key_is_its_tenants() {
+        let mut sm = StateMachineInner::new();
+        let refused = |sm: &mut StateMachineInner, cmd: &ControlCommand| {
+            let before = sm.access_keys.len();
+            let answer = sm.apply_outcome(cmd).0;
+            assert_eq!(sm.access_keys.len(), before);
+            match answer {
+                ControlResponse::AccessRejected { reason } => reason,
+                other => panic!("{other}"),
+            }
+        };
+        let revoke = |tenant, id: &str| ControlCommand::RevokeAccessKey {
+            tenant_id: OrgId(uuid::Uuid::from_u128(tenant)),
+            id: id.to_owned(),
+        };
+        for n in 0..100 {
+            let made = sm.apply_outcome(&access_key(1, &format!("KS{n}"))).0;
+            assert!(matches!(made, ControlResponse::Applied), "{made}");
+        }
+        refused(&mut sm, &access_key(1, "KS100"));
+        // Another tenant has its own hundred, but not the ids of the first.
+        refused(&mut sm, &access_key(2, "KS7"));
+        assert!(matches!(
+            sm.apply_outcome(&access_key(2, "KS100")).0,
+            ControlResponse::Applied
+        ));
+        // It can't tell a foreign key from one that is not there.
+        let foreign = refused(&mut sm, &revoke(2, "KS7"));
+        assert_eq!(foreign, refused(&mut sm, &revoke(2, "KS555")));
+        let revoked = sm.apply_outcome(&revoke(1, "KS7")).0;
+        assert!(matches!(revoked, ControlResponse::Applied), "{revoked}");
+        refused(&mut sm, &revoke(1, "KS7"));
+        let again = sm.apply_outcome(&access_key(1, "KS101")).0;
+        assert!(matches!(again, ControlResponse::Applied), "{again}");
     }
 
     /// Review M4: an exact retry matches start, leader and members; any

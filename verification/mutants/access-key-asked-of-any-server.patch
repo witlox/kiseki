@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -2107,7 +2107,7 @@
+     const LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+     let asked = Asked {
+         what: "storage node",
+-        role: kiseki_transport::roles::ROLE_FABRIC,
++        role: kiseki_transport::roles::ROLE_KEYSERVER,
+         not_leader: kiseki_control::access_keys::NOT_LEADER,
+         limit: LIMIT,
+     };

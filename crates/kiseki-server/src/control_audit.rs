@@ -158,6 +158,20 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::ChangeAccessKey { tenant, id, revoke } => (
+            AuditEventType::PolicyChange,
+            Some(*tenant),
+            audit_text![
+                if *revoke {
+                    "RevokeAccessKey "
+                } else {
+                    "CreateAccessKey "
+                },
+                Named(id),
+                ": ",
+                outcome
+            ],
+        ),
         ControlAuditAction::RegisterPeer { site, endpoint } => (
             AuditEventType::PolicyChange,
             None,
@@ -733,6 +747,26 @@ mod tests {
                 AuditEventType::PolicyChange,
                 None,
                 "RegisterPeer \"b\" at \"e\": applied",
+            ),
+            (
+                ControlAuditAction::ChangeAccessKey {
+                    tenant: t,
+                    id: "KS1".into(),
+                    revoke: false,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "CreateAccessKey KS1: applied",
+            ),
+            (
+                ControlAuditAction::ChangeAccessKey {
+                    tenant: t,
+                    id: "KS1".into(),
+                    revoke: true,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "RevokeAccessKey KS1: applied",
             ),
             (
                 ControlAuditAction::SetMaintenanceMode { enabled: true },

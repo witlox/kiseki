@@ -875,13 +875,13 @@ enum Command {
     /// mTLS with the operator's own certificate.
     KeysRotate {
         reason: String,
-        keyserver: KeyserverTarget,
+        keyserver: ServerTarget,
     },
     /// `keys shred <tenant-id> [--yes]`: the tenant's admin destroys its keys
     /// (D26a), over mTLS with that admin's certificate.
     KeysShred {
         tenant_id: String,
-        keyserver: KeyserverTarget,
+        keyserver: ServerTarget,
         yes: bool,
     },
     /// `keys break-glass <propose|approve|respond|execute> ...` (D26a): the
@@ -889,8 +889,14 @@ enum Command {
     /// own certificate.
     KeysBreakGlass {
         step: BreakGlassStep,
-        keyserver: KeyserverTarget,
+        keyserver: ServerTarget,
         yes: bool,
+    },
+    /// `access-key <create|list|revoke>`: the S3 access keys of the tenant
+    /// whose admin asks (ADR-058 D2), over mTLS with that admin's certificate.
+    AccessKey {
+        step: AccessKeyStep,
+        control: ServerTarget,
     },
     /// `config show [--node N | --all]`
     ConfigShow {
@@ -921,6 +927,14 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size '{s}' overflows u64"))
 }
 
+/// What to do with a tenant's S3 access keys.
+#[derive(Debug, PartialEq, Eq)]
+enum AccessKeyStep {
+    Create,
+    List,
+    Revoke { id: String },
+}
+
 /// One step of the D26a break-glass shred.
 #[derive(Debug, PartialEq, Eq)]
 enum BreakGlassStep {
@@ -934,12 +948,11 @@ enum BreakGlassStep {
     Execute { request_id: u64 },
 }
 
-/// The keyservers, asked in turn for the one that leads, and the
-/// operator's mTLS material. Flags win over
-/// `KISEKI_KEYSERVER`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and
-/// `KISEKI_ADMIN_KEY`.
+/// The servers, asked in turn for the one that leads, and the operator's mTLS
+/// material. Flags win over `KISEKI_KEYSERVER` (or `KISEKI_CONTROL`),
+/// `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and `KISEKI_ADMIN_KEY`.
 #[derive(Debug, PartialEq, Eq)]
-struct KeyserverTarget {
+struct ServerTarget {
     addrs: Vec<String>,
     ca: String,
     cert: String,
@@ -1000,6 +1013,12 @@ fn print_usage() {
          \x20     rotate, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
          \x20     --ca PEM --cert PEM --key PEM\n\
          \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
+         \x20 access-key create              New S3 access key for your tenant, as its admin\n\
+         \x20 access-key list                Your tenant's S3 access keys\n\
+         \x20 access-key revoke <id>         Revoke one of them\n\
+         \x20     each with --control HOST:PORT[,HOST:PORT...] (or KISEKI_CONTROL), the storage\n\
+         \x20     nodes' management addresses, or data addresses where they have none,\n\
+         \x20     and --ca, --cert, --key as above\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\
          \x20 help                           Show this message\n\
@@ -1122,6 +1141,7 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "snapshot" => parse_snapshot(&args[i..]),
         "drain" => parse_drain(&args[i..]),
         "keys" => parse_keys(&args[i..]),
+        "access-key" => parse_access_key(&args[i..]),
         "config" => parse_config(&args[i..]),
         "version" | "--version" | "-V" => Ok(Command::Version),
         "help" | "--help" | "-h" => Ok(Command::Help),
@@ -1860,19 +1880,30 @@ fn flag_value(rest: &[String], i: &mut usize) -> Result<String, String> {
         .ok_or_else(|| format!("{} requires a value", rest[*i - 1]))
 }
 
-/// The keyserver flags as given so far; the environment fills the rest.
-struct KeyserverFlags {
+/// The flags that name servers, as given so far; the environment fills the
+/// rest.
+struct ServerFlags {
+    /// `--keyserver` or `--control`.
+    flag: &'static str,
+    /// The variable in its place.
+    variable: &'static str,
     addr: Option<String>,
     ca: Option<String>,
     cert: Option<String>,
     key: Option<String>,
 }
 
-impl KeyserverFlags {
-    fn from_env() -> Self {
+impl ServerFlags {
+    fn keyservers() -> Self {
+        Self::from_env("--keyserver", "KISEKI_KEYSERVER")
+    }
+
+    fn from_env(flag: &'static str, variable: &'static str) -> Self {
         let env = |k: &str| std::env::var(k).ok();
         Self {
-            addr: env("KISEKI_KEYSERVER"),
+            flag,
+            variable,
+            addr: env(variable),
             ca: env("KISEKI_ADMIN_CA"),
             cert: env("KISEKI_ADMIN_CERT"),
             key: env("KISEKI_ADMIN_KEY"),
@@ -1882,7 +1913,7 @@ impl KeyserverFlags {
     /// Take the flag at `rest[*i]` with its value if it is one of these.
     fn take(&mut self, rest: &[String], i: &mut usize) -> Result<bool, String> {
         let slot = match rest[*i].as_str() {
-            "--keyserver" => &mut self.addr,
+            flag if flag == self.flag => &mut self.addr,
             "--ca" => &mut self.ca,
             "--cert" => &mut self.cert,
             "--key" => &mut self.key,
@@ -1892,21 +1923,20 @@ impl KeyserverFlags {
         Ok(true)
     }
 
-    fn target(self, command: &str) -> Result<KeyserverTarget, String> {
+    fn target(self, command: &str) -> Result<ServerTarget, String> {
         let need =
             |v: Option<String>, what: &str| v.ok_or_else(|| format!("{command} requires {what}"));
-        let addrs: Vec<String> = need(
-            self.addr,
-            "--keyserver HOST:PORT[,HOST:PORT...] (or KISEKI_KEYSERVER)",
-        )?
-        .split(',')
-        .map(|a| a.trim().to_owned())
-        .filter(|a| !a.is_empty())
-        .collect();
+        let (flag, variable) = (self.flag, self.variable);
+        let missing = format!("{flag} HOST:PORT[,HOST:PORT...] (or {variable})");
+        let addrs: Vec<String> = need(self.addr, &missing)?
+            .split(',')
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+            .collect();
         if addrs.is_empty() {
-            return Err(format!("{command}: --keyserver names no address"));
+            return Err(format!("{command}: {flag} names no address"));
         }
-        Ok(KeyserverTarget {
+        Ok(ServerTarget {
             addrs,
             ca: need(self.ca, "--ca PEM (or KISEKI_ADMIN_CA)")?,
             cert: need(self.cert, "--cert PEM (or KISEKI_ADMIN_CERT)")?,
@@ -1915,8 +1945,35 @@ impl KeyserverFlags {
     }
 }
 
+fn parse_access_key(rest: &[String]) -> Result<Command, String> {
+    let sub = rest.first().map(String::as_str);
+    let mut i = 1;
+    let step = match sub {
+        Some("create") => AccessKeyStep::Create,
+        Some("list") => AccessKeyStep::List,
+        Some("revoke") => {
+            i = 2;
+            let id = rest.get(1).filter(|id| !id.starts_with("--"));
+            AccessKeyStep::Revoke {
+                id: id.ok_or("access-key revoke requires <id>")?.clone(),
+            }
+        }
+        Some(other) => return Err(format!("unknown access-key subcommand: {other}")),
+        None => return Err("access-key requires a subcommand (create, list, revoke)".into()),
+    };
+    let mut flags = ServerFlags::from_env("--control", "KISEKI_CONTROL");
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            return Err(format!("unknown access-key option: {}", rest[i]));
+        }
+        i += 1;
+    }
+    let control = flags.target("access-key")?;
+    Ok(Command::AccessKey { step, control })
+}
+
 fn parse_keys_rotate(rest: &[String]) -> Result<Command, String> {
-    let mut flags = KeyserverFlags::from_env();
+    let mut flags = ServerFlags::keyservers();
     let mut reason = None;
     let mut i = 0;
     while i < rest.len() {
@@ -1942,7 +1999,7 @@ fn parse_keys_shred(rest: &[String]) -> Result<Command, String> {
         .filter(|id| !id.starts_with("--"))
         .ok_or("keys shred requires <tenant-id>")?
         .clone();
-    let mut flags = KeyserverFlags::from_env();
+    let mut flags = ServerFlags::keyservers();
     let mut yes = false;
     let mut i = 1;
     while i < rest.len() {
@@ -1969,7 +2026,7 @@ fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
         .get(1)
         .ok_or_else(|| format!("keys break-glass {sub} requires an argument"))?
         .clone();
-    let mut flags = KeyserverFlags::from_env();
+    let mut flags = ServerFlags::keyservers();
     let (mut reason, mut answer, mut yes) = (None, None, false);
     let mut i = 2;
     while i < rest.len() {
@@ -2019,21 +2076,69 @@ fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
 /// or that says it does not lead, has attempted nothing, so the next one is
 /// asked. Any other failure ends it: the change may have been made.
 fn on_key_leader<T, F>(
-    ks: &KeyserverTarget,
+    ks: &ServerTarget,
     call: impl Fn(tonic::transport::Channel) -> F,
 ) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, tonic::Status>>,
 {
-    use kiseki_keymanager::{grpc::NOT_LEADER, keyserver_client as client};
     // A round to confirm the leader (5 s), two audit records (15 s each) and
     // the change (10 s).
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(50);
+    let asked = Asked {
+        what: "keyserver",
+        role: kiseki_transport::roles::ROLE_KEYSERVER,
+        not_leader: kiseki_keymanager::grpc::NOT_LEADER,
+        limit: LIMIT,
+    };
+    on_leader(ks, &asked, call)
+}
+
+/// Run `call` on the storage node that leads the control plane.
+fn on_control_leader<T, F>(
+    control: &ServerTarget,
+    call: impl Fn(tonic::transport::Channel) -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    // The caller's turn (10 s), two audit records (15 s each) and the change
+    // (20 s); before them the tenant's keys from a keyserver.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+    let asked = Asked {
+        what: "storage node",
+        role: kiseki_transport::roles::ROLE_FABRIC,
+        not_leader: kiseki_control::access_keys::NOT_LEADER,
+        limit: LIMIT,
+    };
+    on_leader(control, &asked, call)
+}
+
+/// The servers that a command asks.
+struct Asked {
+    what: &'static str,
+    /// The role that their certificates must carry.
+    role: &'static str,
+    /// What one that does not lead says, having attempted nothing.
+    not_leader: &'static str,
+    limit: std::time::Duration,
+}
+
+fn on_leader<T, F>(
+    servers: &ServerTarget,
+    asked: &Asked,
+    call: impl Fn(tonic::transport::Channel) -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    use kiseki_keymanager::keyserver_client as client;
+    let what = asked.what;
     let cfg = client::KeyserverClientConfig {
-        addrs: ks.addrs.clone(),
-        ca_path: (&ks.ca).into(),
-        cert_path: (&ks.cert).into(),
-        key_path: (&ks.key).into(),
+        addrs: servers.addrs.clone(),
+        ca_path: (&servers.ca).into(),
+        cert_path: (&servers.cert).into(),
+        key_path: (&servers.key).into(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2041,29 +2146,109 @@ where
         .map_err(|e| format!("runtime: {e}"))?;
     rt.block_on(async {
         let mut passed = Vec::new();
-        for addr in &ks.addrs {
-            let channel = match client::channel_waiting(&cfg, addr, LIMIT).await {
+        for addr in &servers.addrs {
+            let channel = client::mtls_channel(&cfg, addr, asked.role, asked.limit);
+            let channel = match channel.await {
                 Ok(channel) => channel,
                 Err(e) => {
-                    passed.push(e);
+                    passed.push(format!("{what} {e}"));
                     continue;
                 }
             };
             match call(channel).await {
                 Ok(answer) => return Ok(answer),
-                Err(s) if s.message() == NOT_LEADER => {
-                    passed.push(format!("keyserver {addr}: {NOT_LEADER}"));
+                Err(s) if s.message() == asked.not_leader => {
+                    passed.push(format!("{what} {addr}: {}", asked.not_leader));
                 }
-                Err(s) => return Err(format!("keyserver {addr}: {:?}: {}", s.code(), s.message())),
+                Err(s) => return Err(format!("{what} {addr}: {:?}: {}", s.code(), s.message())),
             }
         }
         Err(passed.join("; "))
     })
 }
 
+/// Create, list or revoke the S3 access keys of the tenant whose admin's
+/// certificate this is (ADR-058 D2).
+fn run_access_key(
+    step: &AccessKeyStep,
+    control: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    use pb::control_service_client::ControlServiceClient as Client;
+    match step {
+        AccessKeyStep::Create => {
+            let made = on_control_leader(control, |channel| async move {
+                let made = Client::new(channel)
+                    .create_access_key(pb::CreateAccessKeyRequest {})
+                    .await?
+                    .into_inner();
+                let none = || tonic::Status::internal("the server named no access key");
+                Ok((made.access_key.ok_or_else(none)?, made.secret_access_key))
+            })
+            .map_err(|e| {
+                format!("{e}\nIf `access-key list` shows a key whose secret nobody has, revoke it.")
+            })?;
+            let (pb::AccessKey { access_key_id, .. }, secret) = made;
+            Ok(if json {
+                format!(
+                    r#"{{"access_key_id":"{}","secret_access_key":"{}"}}"#,
+                    json_escape(&access_key_id),
+                    json_escape(&secret)
+                )
+            } else {
+                format!(
+                    "access key id:     {access_key_id}\nsecret access key: {secret}\n\
+                     The secret is not shown again.\n"
+                )
+            })
+        }
+        AccessKeyStep::List => {
+            let keys = on_control_leader(control, |channel| async move {
+                let mut client = Client::new(channel);
+                let keys = client.list_access_keys(pb::ListAccessKeysRequest {});
+                Ok(keys.await?.into_inner().access_keys)
+            })?;
+            let line = |key: &pb::AccessKey| {
+                let (id, issued) = (&key.access_key_id, key.issued_ms);
+                if json {
+                    let id = json_escape(id);
+                    format!(r#"{{"access_key_id":"{id}","issued_ms":{issued}}}"#)
+                } else {
+                    format!("{id}  {issued}\n")
+                }
+            };
+            let lines: Vec<String> = keys.iter().map(line).collect();
+            Ok(if json {
+                format!("[{}]", lines.join(","))
+            } else if lines.is_empty() {
+                "the tenant has no access keys\n".to_owned()
+            } else {
+                format!("ID                    ISSUED (ms)\n{}", lines.concat())
+            })
+        }
+        AccessKeyStep::Revoke { id } => {
+            on_control_leader(control, |channel| async move {
+                let access_key_id = id.clone();
+                Client::new(channel)
+                    .revoke_access_key(pb::RevokeAccessKeyRequest { access_key_id })
+                    .await
+            })?;
+            Ok(if json {
+                format!(
+                    r#"{{"access_key_id":"{}","revoked":true}}"#,
+                    json_escape(id)
+                )
+            } else {
+                format!("revoked access key {id}\n")
+            })
+        }
+    }
+}
+
 /// Rotate the system key (#367): new data is sealed under a new epoch, and
 /// every older one keeps opening what it sealed.
-fn run_keys_rotate(reason: &str, ks: &KeyserverTarget, json: bool) -> Result<String, String> {
+fn run_keys_rotate(reason: &str, ks: &ServerTarget, json: bool) -> Result<String, String> {
     use kiseki_proto::v1 as pb;
     let epoch = on_key_leader(ks, |channel| async move {
         pb::key_manager_service_client::KeyManagerServiceClient::new(channel)
@@ -2087,7 +2272,7 @@ fn run_keys_rotate(reason: &str, ks: &KeyserverTarget, json: bool) -> Result<Str
 }
 
 /// Destroy the tenant's keys, as its admin (#363).
-fn run_keys_shred(tenant_id: &str, ks: &KeyserverTarget, json: bool) -> Result<String, String> {
+fn run_keys_shred(tenant_id: &str, ks: &ServerTarget, json: bool) -> Result<String, String> {
     use kiseki_proto::v1 as pb;
     on_key_leader(ks, |channel| async move {
         pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel)
@@ -2112,11 +2297,7 @@ fn run_keys_shred(tenant_id: &str, ks: &KeyserverTarget, json: bool) -> Result<S
 }
 
 /// Run one break-glass step against the keyserver over mTLS.
-fn run_break_glass(
-    step: &BreakGlassStep,
-    ks: &KeyserverTarget,
-    json: bool,
-) -> Result<String, String> {
+fn run_break_glass(step: &BreakGlassStep, ks: &ServerTarget, json: bool) -> Result<String, String> {
     use kiseki_proto::v1 as pb;
     let (text, js) = on_key_leader(ks, |channel| async move {
         let mut client =
@@ -2768,6 +2949,7 @@ fn main() {
                 format_keys_status(&b)
             }
         }),
+        Command::AccessKey { step, control } => run_access_key(&step, &control, json),
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
         Command::KeysShred {
             tenant_id,
@@ -3747,7 +3929,7 @@ mod tests {
             v.extend_from_slice(&tls);
             parse(&v)
         };
-        let target = KeyserverTarget {
+        let target = ServerTarget {
             addrs: vec!["127.0.0.1:7443".into(), "ks-2:7443".into()],
             ca: "ca.pem".into(),
             cert: "c.pem".into(),

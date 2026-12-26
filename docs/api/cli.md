@@ -199,6 +199,28 @@ only carries the certificate. `respond` needs the tenant admin's
 certificate: the tenant's canonical SAN plus `OU=tenant-admin`. A
 workload certificate of the tenant is refused (D26a-ii).
 
+### access-key
+
+```
+kiseki-admin access-key create              # prints the id and, once, the secret
+kiseki-admin access-key list
+kiseki-admin access-key revoke <access-key-id>
+```
+
+A tenant's S3 access keys
+([ADR-058](../decisions/adr/058-s3-access-keys.md)). **S3 does not ask for a
+key yet**, so a key has no effect so far. Only the tenant's own admin may use
+these commands (a certificate with the tenant's SAN and `OU=tenant-admin`).
+
+Each takes `--control HOST:PORT[,HOST:PORT...] --ca PEM --cert PEM --key PEM`,
+or `KISEKI_CONTROL`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and
+`KISEKI_ADMIN_KEY`. The addresses are the storage nodes' management addresses
+(`KISEKI_MGMT_ADDR`), or their data ports (9100) where that is unset, so a
+tenant's admin needs a way to that network;
+the nodes are asked in turn for the one that leads the control plane. If
+`create` fails with anything but "not the leader" or a refusal, look at `list`
+before you ask again: a key may be there whose secret nobody has. Revoke it.
+
 ### tenant
 
 ```

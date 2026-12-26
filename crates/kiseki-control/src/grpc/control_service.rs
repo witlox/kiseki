@@ -32,6 +32,8 @@ pub struct ControlGrpc {
     hold_registry: Option<Arc<dyn crate::retention::RetentionHoldRegistry>>,
     /// I-K9: where an organisation's tags bind every node. `None` refuses them.
     tenant_tags: Option<Arc<dyn crate::tenant::TenantTagRegistry>>,
+    /// ADR-058: where S3 access keys are recorded. `None` refuses them.
+    access_keys: Option<Arc<dyn crate::access_keys::AccessKeyRegistry>>,
     /// I-A7: commits policy-change records. Without one, the audited
     /// actions refuse (ADR-057 §3).
     audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
@@ -60,6 +62,7 @@ impl ControlGrpc {
             access_requests: Arc::new(iam::LocalAccessRequests::default()),
             hold_registry: None,
             tenant_tags: None,
+            access_keys: None,
             audit: None,
         }
     }
@@ -78,6 +81,16 @@ impl ControlGrpc {
     #[must_use]
     pub fn with_tenant_tags(mut self, registry: Arc<dyn crate::tenant::TenantTagRegistry>) -> Self {
         self.tenant_tags = Some(registry);
+        self
+    }
+
+    /// ADR-058: record S3 access keys in `registry` (the control-plane Raft).
+    #[must_use]
+    pub fn with_access_keys(
+        mut self,
+        registry: Arc<dyn crate::access_keys::AccessKeyRegistry>,
+    ) -> Self {
+        self.access_keys = Some(registry);
         self
     }
 
@@ -113,6 +126,19 @@ impl ControlGrpc {
                 "{what} refused: no audit log is wired to record it (I-A7)"
             ))
         })
+    }
+
+    /// Where access keys are recorded, if this node can record one now.
+    async fn ready_access_keys(
+        &self,
+    ) -> Result<Arc<dyn crate::access_keys::AccessKeyRegistry>, Status> {
+        let registry = self.access_keys.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "a server without a control-plane group has no S3 access keys",
+            )
+        })?;
+        registry.ready().await?;
+        Ok(Arc::clone(registry))
     }
 
     /// Run a change to this node's own stores under audit (I-A7, route
@@ -743,6 +769,79 @@ impl ControlService for ControlGrpc {
                 .map_err(|e| to_status(&e))?;
         }
         Ok(Response::new(pb::ReleaseRetentionHoldResponse {}))
+    }
+
+    async fn create_access_key(
+        &self,
+        request: Request<pb::CreateAccessKeyRequest>,
+    ) -> Result<Response<pb::CreateAccessKeyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.CreateAccessKey");
+        let tenant = super::authz::require_tenant_admin(&request)?;
+        let actor = control_actor(&request);
+        let recorder = Arc::clone(self.require_audit("CreateAccessKey")?);
+        let registry = self.ready_access_keys().await?;
+        let key = registry.prepare(tenant).await?;
+        let action = ControlAuditAction::ChangeAccessKey {
+            tenant,
+            id: key.id.clone(),
+            revoke: false,
+        };
+        let id = key.id.clone();
+        let issued_ms = audited(recorder, actor, action, move || async move {
+            registry.record(tenant, &id).await
+        })
+        .await?;
+        Ok(Response::new(pb::CreateAccessKeyResponse {
+            access_key: Some(pb::AccessKey {
+                access_key_id: key.id,
+                issued_ms,
+            }),
+            secret_access_key: key.secret.to_string(),
+        }))
+    }
+
+    async fn list_access_keys(
+        &self,
+        request: Request<pb::ListAccessKeysRequest>,
+    ) -> Result<Response<pb::ListAccessKeysResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ListAccessKeys");
+        let tenant = super::authz::require_tenant_admin(&request)?;
+        let keys = self.ready_access_keys().await?.list(tenant).await?;
+        let keys = keys.into_iter().map(|key| pb::AccessKey {
+            access_key_id: key.id,
+            issued_ms: key.issued_ms,
+        });
+        Ok(Response::new(pb::ListAccessKeysResponse {
+            access_keys: keys.collect(),
+        }))
+    }
+
+    async fn revoke_access_key(
+        &self,
+        request: Request<pb::RevokeAccessKeyRequest>,
+    ) -> Result<Response<pb::RevokeAccessKeyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.RevokeAccessKey");
+        let tenant = super::authz::require_tenant_admin(&request)?;
+        let actor = control_actor(&request);
+        let id = request.into_inner().access_key_id;
+        if !crate::access_keys::is_access_key_id(&id) {
+            // It may be a secret, pasted in the wrong place: not repeated.
+            return Err(Status::invalid_argument(
+                "access_key_id is not the id of an access key",
+            ));
+        }
+        let recorder = Arc::clone(self.require_audit("RevokeAccessKey")?);
+        let registry = self.ready_access_keys().await?;
+        let action = ControlAuditAction::ChangeAccessKey {
+            tenant,
+            id: id.clone(),
+            revoke: true,
+        };
+        audited(recorder, actor, action, move || async move {
+            registry.revoke(tenant, &id).await
+        })
+        .await?;
+        Ok(Response::new(pb::RevokeAccessKeyResponse {}))
     }
 
     async fn list_flavors(
@@ -1964,5 +2063,186 @@ mod action_audit_tests {
             .unwrap_err(),
         );
         assert!(svc.tenants.list_orgs().is_empty());
+    }
+    const SECRET: &str = "the secret";
+
+    /// Access keys as the server has them, except that nothing is random.
+    #[derive(Default)]
+    struct Keys {
+        follows: bool,
+        kept: Mutex<Vec<(OrgId, String)>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::access_keys::AccessKeyRegistry for Keys {
+        async fn ready(&self) -> Result<(), Status> {
+            if self.follows {
+                return Err(Status::failed_precondition(crate::access_keys::NOT_LEADER));
+            }
+            Ok(())
+        }
+        async fn prepare(&self, _: OrgId) -> Result<crate::access_keys::NewAccessKey, Status> {
+            Ok(crate::access_keys::NewAccessKey {
+                id: crate::access_keys::access_key_id([0; 18]),
+                secret: SECRET.to_owned().into(),
+            })
+        }
+        async fn record(&self, tenant: OrgId, id: &str) -> Result<u64, Status> {
+            self.kept.lock().unwrap().push((tenant, id.to_owned()));
+            Ok(5)
+        }
+        async fn list(&self, tenant: OrgId) -> Result<Vec<crate::access_keys::AccessKey>, Status> {
+            let kept = self.kept.lock().unwrap();
+            let own = kept.iter().filter(|(of, _)| *of == tenant);
+            let own = own.map(|(_, id)| crate::access_keys::AccessKey {
+                id: id.clone(),
+                issued_ms: 5,
+            });
+            Ok(own.collect())
+        }
+        async fn revoke(&self, tenant: OrgId, id: &str) -> Result<(), Status> {
+            let mut kept = self.kept.lock().unwrap();
+            let before = kept.len();
+            kept.retain(|key| *key != (tenant, id.to_owned()));
+            if kept.len() == before {
+                return Err(Status::not_found("the tenant has no such access key"));
+            }
+            Ok(())
+        }
+    }
+
+    fn with_keys(keys: Keys) -> (ControlGrpc, Arc<Trail>, Arc<Keys>) {
+        let (svc, trail) = fixture();
+        let keys = Arc::new(keys);
+        (svc.with_access_keys(Arc::clone(&keys) as _), trail, keys)
+    }
+
+    const ADMIN: &str = "tenant t admin CN=bob";
+
+    fn admin<T>(body: T) -> Request<T> {
+        by(CallerRole::Tenant(TENANT), ADMIN, body)
+    }
+
+    fn revoke(id: &str) -> pb::RevokeAccessKeyRequest {
+        pb::RevokeAccessKeyRequest {
+            access_key_id: id.into(),
+        }
+    }
+
+    /// ADR-058 D2: the tenant's admin has the secret once, and the audit log
+    /// the id only.
+    #[tokio::test]
+    async fn an_access_key_is_recorded_for_the_tenant_of_the_certificate() {
+        let (svc, trail, _) = with_keys(Keys::default());
+        let made = svc.create_access_key(admin(pb::CreateAccessKeyRequest {}));
+        let made = made.await.expect("made").into_inner();
+        assert_eq!(made.secret_access_key, SECRET);
+        let key = made.access_key.expect("a key");
+        assert_eq!(key.issued_ms, 5);
+        let id = key.access_key_id.clone();
+        let change = |revoke| ControlAuditAction::ChangeAccessKey {
+            tenant: TENANT,
+            id: id.clone(),
+            revoke,
+        };
+        assert_eq!(trail.one(ADMIN), change(false));
+
+        let listed = svc.list_access_keys(admin(pb::ListAccessKeysRequest {}));
+        let listed = listed.await.expect("listed").into_inner();
+        assert_eq!(listed.access_keys, [key]);
+
+        // Another tenant's admin neither sees it nor can revoke it.
+        let other = CallerRole::Tenant(OrgId(uuid::Uuid::nil()));
+        let listed = svc.list_access_keys(by(other, "x", pb::ListAccessKeysRequest {}));
+        assert_eq!(listed.await.expect("listed").into_inner().access_keys, []);
+        let refused = svc.revoke_access_key(by(other, "x", revoke(&id)));
+        let refused = refused.await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        trail.seen.lock().unwrap().clear();
+
+        let revoked = svc.revoke_access_key(admin(revoke(&id)));
+        revoked.await.expect("revoked");
+        assert_eq!(trail.one(ADMIN), change(true));
+        let listed = svc.list_access_keys(admin(pb::ListAccessKeysRequest {}));
+        assert_eq!(listed.await.expect("listed").into_inner().access_keys, []);
+    }
+
+    /// I-T4: a cluster admin who could make itself a key could read any
+    /// tenant's data.
+    #[tokio::test]
+    async fn only_a_tenant_admin_has_to_do_with_access_keys() {
+        let (svc, trail, keys) = with_keys(Keys::default());
+        let id = crate::access_keys::access_key_id([0; 18]);
+        for role in [
+            CallerRole::ClusterAdmin,
+            CallerRole::Sre,
+            CallerRole::Unknown,
+        ] {
+            let refused = [
+                svc.create_access_key(by(role, "x", pb::CreateAccessKeyRequest {}))
+                    .await
+                    .map(|_| ()),
+                svc.list_access_keys(by(role, "x", pb::ListAccessKeysRequest {}))
+                    .await
+                    .map(|_| ()),
+                svc.revoke_access_key(by(role, "x", revoke(&id)))
+                    .await
+                    .map(|_| ()),
+            ];
+            for refused in refused {
+                let code = refused.unwrap_err().code();
+                assert_eq!(code, tonic::Code::PermissionDenied);
+            }
+        }
+        assert!(trail.seen.lock().unwrap().is_empty());
+        assert!(keys.kept.lock().unwrap().is_empty());
+    }
+
+    /// The command goes on to the next server, so nothing may have happened
+    /// at this one, an audit record included.
+    #[tokio::test]
+    async fn a_node_that_does_not_lead_leaves_no_trace_of_an_access_key() {
+        let (svc, trail, keys) = with_keys(Keys {
+            follows: true,
+            ..Keys::default()
+        });
+        let id = crate::access_keys::access_key_id([0; 18]);
+        let made = svc.create_access_key(admin(pb::CreateAccessKeyRequest {}));
+        let made = made.await.map(|_| ());
+        let revoked = svc.revoke_access_key(admin(revoke(&id))).await.map(|_| ());
+        for refused in [made, revoked] {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.message(), crate::access_keys::NOT_LEADER);
+        }
+        assert!(trail.seen.lock().unwrap().is_empty());
+        assert!(keys.kept.lock().unwrap().is_empty());
+    }
+
+    /// I-A7: what can't be recorded does not happen.
+    #[tokio::test]
+    async fn an_access_key_needs_its_audit_record() {
+        let (svc, trail, keys) = with_keys(Keys::default());
+        trail.down.store(true, Ordering::SeqCst);
+        let made = svc.create_access_key(admin(pb::CreateAccessKeyRequest {}));
+        assert!(made.await.is_err());
+        assert!(keys.kept.lock().unwrap().is_empty());
+        // Nor is one revoked without.
+        let id = crate::access_keys::access_key_id([0; 18]);
+        let kept = vec![(TENANT, id.clone())];
+        keys.kept.lock().unwrap().clone_from(&kept);
+        let revoked = svc.revoke_access_key(admin(revoke(&id)));
+        assert!(revoked.await.is_err());
+        assert_eq!(*keys.kept.lock().unwrap(), kept);
+    }
+
+    /// Somebody pastes the secret in the place of the id.
+    #[tokio::test]
+    async fn what_is_no_access_key_id_is_not_repeated() {
+        let (svc, trail, _) = with_keys(Keys::default());
+        let refused = svc.revoke_access_key(admin(revoke(SECRET)));
+        let refused = refused.await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(!refused.message().contains(SECRET));
+        assert!(trail.seen.lock().unwrap().is_empty());
     }
 }

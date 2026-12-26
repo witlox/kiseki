@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -305,7 +305,7 @@
+@@ -320,7 +320,7 @@
              given_up_shards: self.given_up_shards.clone(),
              prepared_merges: self.prepared_merges.clone(),
              merged_shards: self.merged_shards.clone(),
 -            shard_disks: self.shard_disks.clone(),
 +            shard_disks: std::collections::BTreeMap::new(),
+             access_keys: self.access_keys.clone(),
          }
      }
- 

@@ -61,6 +61,10 @@ pub mod op {
     pub const SET_CLUSTER_PROFILE: &str = "set_cluster_profile";
     /// `RecordTenantTags` (I-K9).
     pub const RECORD_TENANT_TAGS: &str = "record_tenant_tags";
+    /// `RecordAccessKey` (ADR-058).
+    pub const RECORD_ACCESS_KEY: &str = "record_access_key";
+    /// `RevokeAccessKey` (ADR-058).
+    pub const REVOKE_ACCESS_KEY: &str = "revoke_access_key";
     /// `SetReadStaleness` (I-CS2).
     pub const SET_READ_STALENESS: &str = "set_read_staleness";
     /// `PrepareSplit` (I-L17).
@@ -227,6 +231,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetClusterProfile { .. } => op::SET_CLUSTER_PROFILE,
             super::ControlCommand::RecordTenantTags { .. } => op::RECORD_TENANT_TAGS,
             super::ControlCommand::SetReadStaleness { .. } => op::SET_READ_STALENESS,
+            super::ControlCommand::RecordAccessKey { .. } => op::RECORD_ACCESS_KEY,
+            super::ControlCommand::RevokeAccessKey { .. } => op::REVOKE_ACCESS_KEY,
             super::ControlCommand::PrepareSplit { .. } => op::PREPARE_SPLIT,
             super::ControlCommand::AbandonSplit { .. } => op::ABANDON_SPLIT,
         }

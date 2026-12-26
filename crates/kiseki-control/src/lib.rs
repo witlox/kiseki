@@ -11,6 +11,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod access_keys;
 pub mod advisory_policy;
 pub mod cache_policy;
 pub mod control_audit;

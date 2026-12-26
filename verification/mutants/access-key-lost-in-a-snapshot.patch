@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1309,7 +1309,6 @@
+             inner.prepared_merges = snap.prepared_merges;
+             inner.merged_shards = snap.merged_shards;
+             inner.shard_disks.clone_from(&snap.shard_disks);
+-            inner.access_keys.clone_from(&snap.access_keys);
+             inner.cluster_profile = snap.cluster_profile;
+             if let Some(fence) = self.reclaim_fence.as_ref() {
+                 fence.set_held(inner.retention_holds.len());

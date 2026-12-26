@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -374,7 +374,7 @@
+     fn record_access_key(&mut self, tenant: OrgId, id: &str, issued_ms: u64) -> ControlResponse {
+         let max = kiseki_control::access_keys::MAX_ACCESS_KEYS;
+         let refused = |reason| ControlResponse::AccessRejected { reason };
+-        if self.access_keys.contains_key(id) {
++        if false {
+             return refused("the id is in use".to_owned());
+         }
+         let own = self.access_keys.values().filter(|key| key.tenant == tenant);

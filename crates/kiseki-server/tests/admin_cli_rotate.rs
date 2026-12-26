@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 use kiseki_keymanager::grpc::NOT_LEADER;
 use kiseki_proto::v1 as pb;
 use pb::key_manager_service_server::{KeyManagerService, KeyManagerServiceServer};
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
+
+mod common;
+use common::Ca;
 
 /// A keyserver that gives one answer to a rotation and keeps the reasons it
 /// was given.
@@ -52,40 +54,6 @@ impl KeyManagerService for Keyserver {
         Ok(Response::new(pb::RotateSystemKeyResponse {
             new_epoch: Some(pb::KeyEpoch { value }),
         }))
-    }
-}
-
-struct Ca {
-    pem: String,
-    issuer: Issuer<'static, KeyPair>,
-}
-
-impl Ca {
-    fn new() -> Self {
-        let mut params = CertificateParams::new(Vec::<String>::new()).expect("params");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.distinguished_name.push(DnType::CommonName, "ca");
-        let key = KeyPair::generate().expect("key");
-        let pem = params.self_signed(&key).expect("sign").pem();
-        Self {
-            pem,
-            issuer: Issuer::new(params, key),
-        }
-    }
-
-    /// A certificate naming `role` in the cluster, and its key.
-    fn sign(&self, role: Option<&str>) -> (String, String) {
-        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
-        params.subject_alt_names.extend(role.map(|role| {
-            SanType::URI(
-                format!("spiffe://cluster/{role}/x")
-                    .try_into()
-                    .expect("uri"),
-            )
-        }));
-        let key = KeyPair::generate().expect("key");
-        let cert = params.signed_by(&key, &self.issuer).expect("sign");
-        (cert.pem(), key.serialize_pem())
     }
 }
 

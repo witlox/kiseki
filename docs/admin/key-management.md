@@ -271,6 +271,18 @@ or not it can be recorded, and its record follows.
 - A tenant's shreds are in that tenant's trail. System key rotations are
   in the system trail.
 
+### S3 access keys
+
+A tenant's admin makes and revokes S3 access keys with
+[`kiseki-admin access-key`](../api/cli.md#access-key)
+([ADR-058](../decisions/adr/058-s3-access-keys.md)). S3 does not ask for a key
+yet. The control plane keeps a key's id and tenant, never its secret, which is
+derived from the tenant's root key and the id. So after a shred of the
+tenant none of its access keys works, though `list` still shows them, and a
+lost secret can't be shown again: make a new key and
+revoke the old one. Each change is recorded in the tenant's audit trail before
+it is made.
+
 ## Crypto-shred
 
 Crypto-shred is the specified authoritative deletion mechanism in

@@ -67,7 +67,7 @@ are accepted and not yet built, as the Status column says.
 | [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Accepted (2026-12-15, rev 2; not built) |
 | [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Accepted (2026-12-15, rev 2; not built) |
 | [ADR-057](adr/057-audit-emission-and-operator-alerting.md) | Audit Emission at the Enforcement Points, and an Operator Alerting Seam | Accepted |
-| [ADR-058](adr/058-s3-access-keys.md) | S3 Access Keys: Who Issues Them, Where They Are, and What an S3 Request Must Show | Accepted (2026-12-26, rev 2; not built) |
+| [ADR-058](adr/058-s3-access-keys.md) | S3 Access Keys: Who Issues Them, Where They Are, and What an S3 Request Must Show | Accepted (2026-12-26, rev 3; partly built) |
 
 ---
 

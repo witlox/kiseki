@@ -19203,7 +19203,7 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
 
 **Item:** row 1 of `specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`. **Lemma touched:** `I-T1` (ENFORCED, unchanged); `I-Auth5` refines it. **No verdict changes.** Roles: architect, analyst (G51), adversary, implementer.
 
-- **Design:** ADR-058, accepted at rev 2. An adversarial review of rev 1 found 1 critical and 5 high faults in it; all are taken in. Not built: the keys, the command, and asking for a signature (its steps 3 and 4).
+- **Design:** ADR-058, accepted at rev 2. An adversarial review of rev 1 found 1 critical and 5 high faults in it; all are taken in. Not built: asking for a signature (its step 4).
 - **Defaults, architect** (the owner may reverse):
   - The tenant's admin issues and revokes access keys, a cluster admin can't.
   - The secret is derived from the tenant root and stored nowhere. A shred ends it.
@@ -19224,4 +19224,61 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
   - *Medium, for step 4:* the body of a multipart completion is not held to its signature. `SignedBody` is now `#[must_use]`, so the compiler shows who drops it. Hash large bodies outside the async workers.
   - *Medium, fixed:* no test had the two forms for an unsigned body in a header signature.
   - *Low, fixed:* a signed header that is there twice is refused (the handlers read the first only); a clear text for Signature Version 2; the codes for a URL and for a trailer.
-- **Owed:** steps 3 and 4; D35b (an upload over a key rotation). *Low:* an upload whose namespace's registration was rolled back can't be aborted and stays in memory until the node starts again.
+- **Built, step 3: the keys (ADR-058 D1, D2).** `CreateAccessKey`, `ListAccessKeys` and `RevokeAccessKey` of `ControlService`, and `kiseki-admin access-key`. The control-plane Raft keeps id, tenant and time (`ControlCommand::RecordAccessKey`, `RevokeAccessKey`); the secret is derived from the tenant's root and answered once. **S3 does not ask for a key yet.**
+  - Only the certificate of a tenant's admin counts, and it says which tenant. A cluster admin, a node, a workload and anybody on a plaintext cluster are refused. Each change is in the audit log before it happens (I-A7).
+  - The command asks the storage nodes in turn for the one that leads the control plane. After any other error it stops: a second node could make a second key.
+  - A tenant has at most 100 keys, counted where the command is applied.
+  - **Mutants**, killed (2026-12-26): 17 `access-key-*`.
+- **Adversary review of step 3: nothing critical or high; 2 medium.**
+  - *Medium, fixed:* help and docs named the data port, but with `KISEKI_MGMT_ADDR` the service is only on the management address. *Architect default:* a tenant's admin needs a way to the management network there, as for its audit export and holds.
+  - *Medium, fixed:* no test held that the secret comes from the root. From the current KEK all tests would have passed, and every key would have died with the next rotation (`an_access_keys_secret_comes_from_the_root`).
+  - *Low, fixed:* a node could issue a key for up to 300 s after the tenant's shred, from the keys in its memory; it asks the keyserver first now. The secret is wiped from the server's memory, apart from the answer itself. The command's limit was shorter than the server's (now 90 s), and it says what to do if a key may be there. No test had a revocation without an audit record.
+  - *Low, for step 4:* the wiring in the server and a real node that doesn't lead are only reached by the scenario that step 4 brings.
+  - *Noted:* a key asked for as a tenant's first act creates that tenant's root and KEK, also if the audit log then refuses the key. The data path does the same.
+- **Test ports:** two keyserver tests beside each other could choose one port (24915, "Address already in use"). Each now begins in a block of its own.
+- **Owed:** step 4; D35b (an upload over a key rotation). *Low:* an upload whose namespace's registration was rolled back can't be aborted and stays in memory until the node starts again.
+
+## Owner, 2026-12-26: the deferrals are lifted; data-plane records have an age (I-V4, I-WA5, I-NG7)
+
+**What the owner said** (three answers to three questions):
+1. "I think we can also land the deferrals now, given the state of things? agree or not?" The implementer agrees. **I-V4 (#333) and I-WA5 (#341, D29d) are no longer deferred.**
+2. The records of data operations go to an audit log: "a small cache", with "critical events longer, but not all forever", "capped at a sane default that can be overruled per node or per cluster".
+3. A record must not get lost: "it must be passed to the configured audit pipeline, then it can be dropped depending on 2".
+
+**What follows** (the owner's words where quoted; the rest is an architect default, which the owner may reverse):
+- *Order in the life of a record:* operation → spool on the node's own disk → replicated segment → audit pipeline → dropped once it is delivered **and** past its limit. The spool is new against the design of 2026-12-25, which kept the window in memory: a restart of the process then loses nothing. The client is still not made to wait for the disk (D29b).
+- *Limits of data-plane records:* 7 days or 100 GB per node, whichever comes first. A cluster setting, and a node setting that wins over it for the segments that this node wrote.
+- *Critical events* (all other classes): longer, by ADR-009's own terms: 1 year by default, longer where a tenant's compliance tags say so (HIPAA: 6 years). A hold stops any removal.
+- *Without a configured pipeline* there is nobody to deliver to, and the limit alone decides. The removal leaves a record of what range was removed.
+- *A pipeline that is down:* undelivered records stay beyond their limit. When there is no more room for them, ADR-009 decides as before: after its threshold (24 h) a normal tenant's operations go on and the gap is recorded; a tenant in backpressure mode is slowed or refused before the effect. This answers G48.
+- *Not there today:* the pipeline. `AuditStore::tenant_export` answers a question; nothing sends. ADR-009 names both exports (the tenant's, and the system's to a SIEM).
+
+**Spec work first, analyst:** I-A1 and `theorem.md` clause (A) say that nothing is ever removed, and note D29d-a in ADR-009 reads "GC" as archival for that reason. The owner's answer 2 changes this: an exception for records past their limit, delivered where a pipeline is configured, with the removal recorded. G48 as above. The Lean clause and `I_NG7` have to follow; whether the proof still holds is not known yet.
+
+**Order:** S3 access keys (steps 2–4, #117), then I-NG7 with its pipeline, then I-V4, then I-WA5. I-V4 has its kernel and bridge, so ENFORCED is within reach. For I-NG7 and I-WA5 there is no kernel that decides them; WIRED is what can be expected.
+
+**Owner, 2026-12-26, later: reads are a switch.** Asked whether reads are recorded only where they are turned on: "agreed on read records as a switch and enforced on strict tenants", and "compress this data by default".
+- *Recorded always:* writes, deletes, renames, creates, and refusals. *Reads* (listings and lookups too): off by default, a switch per tenant or namespace. Always on for a strict tenant: one in backpressure mode, or one with a HIPAA tag (architect default for "strict"). The switch goes into I-NG7's text, and turning it is itself a recorded policy change.
+- *Compressed by default:* a segment stores its records by column, with a dictionary for principal, namespace and workflow, compressed before it is encrypted. Each tenant's section is compressed on its own, so that the size of one says nothing about another.
+- *Limits, corrected* (they replace 7 days and 100 GB per node): 30 days or 1% of the node's capacity, whichever comes first.
+- *Size, measured on synthetic records* (300 000, 90% reads; 200 principals, 50 namespaces, 300 workflows; zstd -3), at 27 291 op/s all day, one node, before replication. The 200 bytes and 470 GB of the design were assumed.
+
+| Form | Every operation another object | 1000 objects, some popular |
+|---|---|---|
+| JSON | 350 B, 826 GB/day | 350 B, 826 GB/day |
+| JSON, compressed | 38 B, 90 GB/day | 19 B, 45 GB/day |
+| Columns, compressed | 23 B, 54 GB/day | 5.5 B, 13 GB/day |
+
+  In the first case 19 of the 23 bytes are the object's id, which is random and can't be compressed.
+- *Paths:* a record has the object's id and not its name (I-A3, I-L7). Whether the tenant's admin gets the name from a query, also for an object that was deleted since, is open and goes into the design.
+
+**Owner, 2026-12-26: "this probably shouldn't exceed 20% disk cap".** Taken as a ceiling that no setting can exceed, on each of the two places where records are:
+- *The system disk* (`KISEKI_DATA_DIR`): the spool, and the audit group's own log, which is there today. The spool is empty after each segment is stored; it grows only while the cluster can't take segments. At most 20% of the disk. Metadata may take 75% there (`KISEKI_META_HARD_LIMIT_PCT`, I-SF2), so both together leave 5%; the admission of metadata has to count the spool.
+- *The data devices:* the segments, replicated like all data. Default 1% of the node's capacity (above); a setting may raise it to 20%. Undelivered records may grow past the 1% up to the 20%; what happens then is ADR-009's rule (above).
+
+**Owner, 2026-12-26, later: 10%, and a warning where disks are shared.** "ok, lower it to 10%, and fs meta, this should have a separate disk, but can be on the fs one with a big fat warning, also similar with small files right?"
+- *The ceiling for audit records is 10%*, not 20%, on each of the two places above. With metadata at its hard limit of 75%, 15% of a shared system disk stays free.
+- *Metadata and small files belong on a disk of their own.* ADR-049 has the placement: `small_object`, `intent_store`, `composition_meta`, `chunk_meta` and `raft_log` each have a policy, and `KISEKI_DATA_DIR` is the last resort. Small files are placed the same way.
+- *Missing: the warning.* When no preference matches, the resolver writes one ordinary log line (`resolver.rs`, "BestEffort fallback"). It says nothing if the policy itself names the data directory, or if two mounts are on one disk.
+- *To build:* the node compares the disks behind the paths, not the paths. If metadata or small files share a disk with the system, it says so at every start in a warning that can't be overlooked, and as long as it lasts in `kiseki-admin status`, the admin page and a metric. It starts all the same, also under production: a warning and no refusal, as the owner said. Mutant: a shared disk that is not reported.
+- *Order:* a small item of its own, after the S3 access keys and before I-NG7. No lemma; I-SF2 is near.

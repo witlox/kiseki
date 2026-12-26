@@ -38,6 +38,13 @@ service ControlService {
   rpc RegisterPeer(RegisterPeerRequest) returns (RegisterPeerResponse);
   rpc ListPeers(ListPeersRequest) returns (ListPeersResponse);
 
+  // S3 access keys (ADR-058 D2): for the tenant's admin alone, whose
+  // certificate says which tenant. A cluster admin is refused (I-T4). Asked of
+  // the node that leads the control plane.
+  rpc CreateAccessKey(CreateAccessKeyRequest) returns (CreateAccessKeyResponse);
+  rpc ListAccessKeys(ListAccessKeysRequest) returns (ListAccessKeysResponse);
+  rpc RevokeAccessKey(RevokeAccessKeyRequest) returns (RevokeAccessKeyResponse);
+
   // Maintenance
   rpc SetMaintenanceMode(SetMaintenanceModeRequest) returns (SetMaintenanceModeResponse);
 }
@@ -205,3 +212,31 @@ message SetMaintenanceModeRequest {
 }
 
 message SetMaintenanceModeResponse {}
+
+// --- S3 access keys (ADR-058) ---
+
+message AccessKey {
+  string access_key_id = 1;
+  // Milliseconds since 1970, by the clock of the node that recorded it.
+  uint64 issued_ms = 2;
+}
+
+message CreateAccessKeyRequest {}
+
+message CreateAccessKeyResponse {
+  AccessKey access_key = 1;
+  // Answered once. No node stores it.
+  string secret_access_key = 2;
+}
+
+message ListAccessKeysRequest {}
+
+message ListAccessKeysResponse {
+  repeated AccessKey access_keys = 1;
+}
+
+message RevokeAccessKeyRequest {
+  string access_key_id = 1;
+}
+
+message RevokeAccessKeyResponse {}

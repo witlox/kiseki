@@ -1,0 +1,15 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -837,10 +837,8 @@
+             id: id.clone(),
+             revoke: true,
+         };
+-        audited(recorder, actor, action, move || async move {
+-            registry.revoke(tenant, &id).await
+-        })
+-        .await?;
++        let _ = (recorder, actor, action);
++        registry.revoke(tenant, &id).await?;
+         Ok(Response::new(pb::RevokeAccessKeyResponse {}))
+     }
+ 

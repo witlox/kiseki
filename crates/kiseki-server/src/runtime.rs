@@ -4078,6 +4078,14 @@ pub async fn run_main(
             .with_hold_registry(Arc::clone(registry) as _)
             .with_tenant_tags(Arc::clone(registry) as _);
     }
+    if let (Some(registry), Some(store)) = (&control_registry, &cluster_control_store) {
+        let keys = crate::cluster_control::access_keys::AccessKeys {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+            tenant_keys: Arc::clone(&tenant_key_cache),
+        };
+        control_grpc = control_grpc.with_access_keys(Arc::new(keys));
+    }
     control_grpc = control_grpc.with_access_requests(access_requests);
     // I-A7: policy changes (retention holds) are committed to the
     // replicated audit log before they take effect.

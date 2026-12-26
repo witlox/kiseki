@@ -39,17 +39,19 @@ const BIN: &str = env!("CARGO_BIN_EXE_kiseki-keyserver");
 /// 127.0.0.1:41051: Address already in use", the keyserver exited 1 and
 /// the test timed out at 60 s). A port below the range is never chosen by
 /// the kernel, so only another test choosing the same number could take
-/// it; the walk is seeded per process (nextest runs each test as one) and
-/// skips ports already bound.
+/// it. nextest runs each test as a process, and those that run beside each
+/// other begin in different blocks. (Until 2026-12-26 they jumped about in
+/// the whole range, and could meet: port 24915 was taken when the keyserver
+/// bound it.) Ports already bound are skipped.
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU32, Ordering};
     const LOW: u32 = 20_000;
     const SPAN: u32 = 12_000; // 20000..32000, below 32768
+    const BLOCK: u32 = 16;
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seed = std::process::id().wrapping_mul(7_919);
+    let first = std::process::id() % (SPAN / BLOCK) * BLOCK;
     for _ in 0..SPAN {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = LOW + seed.wrapping_add(n.wrapping_mul(104_729)) % SPAN;
+        let port = LOW + (first + NEXT.fetch_add(1, Ordering::Relaxed)) % SPAN;
         let port = u16::try_from(port).expect("below 32768");
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
