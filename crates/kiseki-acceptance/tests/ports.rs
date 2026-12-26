@@ -13,7 +13,7 @@
 #[allow(dead_code)]
 mod ports;
 
-use ports::{PortReservation, FABRIC_TCP_OFFSET};
+use ports::{lasting_port, PortReservation, FABRIC_TCP_OFFSET};
 
 /// Mirrors a multi-node cluster: many reservations alive at once, then
 /// released together. No port handed out may be a node's fabric port.
@@ -84,6 +84,41 @@ fn released_reservations_never_share_a_port() {
             if let Some(prev) = seen.insert(port, i) {
                 panic!("port {port} handed out to reservation {prev} and again to {i}");
             }
+        }
+    }
+}
+
+/// A process that is stopped for a while finds its port free: neither a later
+/// reservation nor the kernel has given it to another one.
+#[test]
+fn a_lasting_port_is_not_handed_out_again() {
+    let lasting: std::collections::HashSet<u16> = (0..20).map(|_| lasting_port()).collect();
+    assert_eq!(lasting.len(), 20);
+    let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32_768_u16);
+    assert!(lasting.iter().all(|port| *port < ephemeral));
+    // More than the band has, so the search comes past them again.
+    for _ in 0..1_400 {
+        let p = PortReservation::allocate().release();
+        for port in [
+            p.grpc_data,
+            p.grpc_advisory,
+            p.s3_http,
+            p.nfs_tcp,
+            p.metrics,
+        ] {
+            assert!(!lasting.contains(&port), "port {port} was handed out again");
+        }
+        for port in [
+            p.raft,
+            p.ds_tcp,
+            p.advisory_stream,
+            p.native_tcp,
+            p.grpc_mgmt,
+        ] {
+            assert!(!lasting.contains(&port), "port {port} was handed out again");
         }
     }
 }

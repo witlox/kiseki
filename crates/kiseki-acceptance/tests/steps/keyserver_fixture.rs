@@ -5,8 +5,8 @@
 //! and refuses all data until it has one. So every spawned
 //! `kiseki-server` needs a keyserver to talk to. This fixture generates
 //! a CA, a `keyserver`-role certificate for the keyserver and a
-//! `fabric`-role certificate per node, starts the keyserver binary on an
-//! ephemeral port, and hands each node its `KISEKI_KEYSERVER_*`
+//! `fabric`-role certificate per node, starts the keyserver binary on a
+//! port of its own, and hands each node its `KISEKI_KEYSERVER_*`
 //! environment.
 //!
 //! The certificates here are used only between storage nodes and the
@@ -56,13 +56,6 @@ fn leaf(issuer: &Issuer<'static, KeyPair>, cn: &str, spiffe: &str) -> (String, S
     let key = KeyPair::generate().unwrap();
     let cert = p.signed_by(&key, issuer).unwrap();
     (cert.pem(), key.serialize_pem())
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .expect("ephemeral port")
 }
 
 /// `kiseki-keyserver`: `KISEKI_KEYSERVER_BIN`, else `target/{release,debug}`.
@@ -143,7 +136,7 @@ impl KeyserverFixture {
         );
         std::fs::write(dir.path().join("keyserver.pem"), cert).unwrap();
         std::fs::write(dir.path().join("keyserver.key"), key).unwrap();
-        let addr = format!("127.0.0.1:{}", free_port());
+        let addr = format!("127.0.0.1:{}", crate::steps::ports::lasting_port());
         Self {
             dir,
             addr,
