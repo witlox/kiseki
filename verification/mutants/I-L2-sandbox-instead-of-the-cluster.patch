@@ -1,0 +1,30 @@
+diff --git a/crates/kiseki-client/src/bin/kiseki_client.rs b/crates/kiseki-client/src/bin/kiseki_client.rs
+index 8668b603..4274aed0 100644
+--- a/crates/kiseki-client/src/bin/kiseki_client.rs
++++ b/crates/kiseki-client/src/bin/kiseki_client.rs
+@@ -363,7 +363,7 @@ fn handle_mount(args: &[String]) {
+         // implied for seeds). The native code path below loops over
+         // the rest if the first one is unreachable.
+         let first = seeds[0].clone();
+-        let promoted = if first.contains("://") {
++        let promoted = if first.starts_with("http") || first.contains("://") {
+             first
+         } else {
+             format!("kiseki://{first}")
+@@ -414,7 +414,7 @@ fn handle_mount(args: &[String]) {
+     // Before anything is unmounted for this mount.
+     #[cfg(feature = "fuse")]
+     if !in_memory {
+-        if let Some(why) = unmountable(endpoint.as_deref()) {
++        if let Some(why) = unmountable(endpoint.as_deref()).filter(|_| false) {
+             eprintln!("Error: {why}");
+             std::process::exit(2);
+         }
+@@ -536,7 +536,6 @@ fn handle_mount(args: &[String]) {
+         // remote-http branch above already returned for the network
+         // case, and the not(remote-http) branch exited if the
+         // operator didn't ask for sandbox).
+-        assert!(in_memory, "unmountable() let {endpoint:?} through");
+         println!("Mounting at {mountpoint} via in-memory sandbox (cache_mode: {cache_mode})");
+         let shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
+         let compositions = kiseki_composition::composition::CompositionStore::new();

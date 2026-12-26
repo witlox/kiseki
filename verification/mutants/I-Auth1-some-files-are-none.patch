@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/tls_files.rs
++++ b/crates/kiseki-client/src/tls_files.rs
+@@ -35,6 +35,10 @@
+         match (ca, cert, key) {
+             (None, None, None) => Ok(None),
+             (Some(ca), Some(cert), Some(key)) => Ok(Some(Self { ca, cert, key })),
++            (ca, cert, key) if ca.is_none() || key.is_none() => {
++                let _ = cert;
++                Ok(None)
++            }
+             (ca, cert, key) => {
+                 let given = [("CA", ca), ("certificate", cert), ("key", key)];
+                 let missing = given.iter().filter(|(_, file)| file.is_none());

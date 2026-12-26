@@ -61,8 +61,8 @@ soll, the gap is tracked in `specs/escalations/`, as summarised below.
 - **Fabric transports** -- `kiseki-transport` provides libfabric/CXI
   (Slingshot) and RDMA verbs behind feature flags, plus TCP+TLS, with a
   priority-based selector. GPU-direct is planned, not built. The shipped
-  `kiseki-client mount` connects over plaintext TCP and sends plaintext:
-  the server encrypts. Client-side encryption is specified
+  `kiseki-client mount` connects over TCP, with mTLS if it is given a
+  certificate, and the server encrypts what is stored. Client-side encryption is specified
   (domain model §6), not built.
 
 - **Multi-tenant isolation** -- tenant hierarchy

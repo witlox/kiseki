@@ -49,6 +49,8 @@ pub mod native;
 /// the native binding the same way `remote_http` lets them ride S3.
 #[cfg(feature = "native")]
 pub mod native_remote;
+#[cfg(feature = "native")]
+pub mod tls_files;
 
 /// Bench driver — drives PUT/GET against an externally-running
 /// kiseki cluster. The `kiseki-client bench` subcommand uses this

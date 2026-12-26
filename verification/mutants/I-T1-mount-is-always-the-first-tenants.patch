@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-client/src/bin/kiseki_client.rs b/crates/kiseki-client/src/bin/kiseki_client.rs
+index 3a9cdf8c..915993d3 100644
+--- a/crates/kiseki-client/src/bin/kiseki_client.rs
++++ b/crates/kiseki-client/src/bin/kiseki_client.rs
+@@ -494,7 +494,7 @@ fn handle_mount(args: &[String]) {
+                     std::process::exit(1);
+                 });
+                 println!("Connected; attaching FUSE session at {mountpoint}…");
+-                let fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, tenant, namespace);
++                let fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, bootstrap, namespace);
+                 kiseki_client::fuse_daemon::mount(fuse, Path::new(&mountpoint), read_write)
+                     .expect("FUSE mount failed");
+                 return;

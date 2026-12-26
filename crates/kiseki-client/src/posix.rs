@@ -52,6 +52,11 @@ pub trait PosixServer: Send + Sync + 'static {
 
     /// See [`GatewayOps::tenant_key_state`].
     async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError>;
+
+    /// Close the connections, for what their buffers still hold: with TLS,
+    /// the end of an answer that was read long ago. The next request opens
+    /// new ones.
+    fn let_go(&self) {}
 }
 
 /// The native service over a gateway in this process: the code of a server,

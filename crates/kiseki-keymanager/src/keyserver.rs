@@ -276,7 +276,8 @@ fn rustls_pemfile_first_der(pem: &[u8]) -> Result<Vec<u8>, KeyserverError> {
     let first = rustls_pemfile::certs(&mut reader)
         .next()
         .ok_or_else(|| KeyserverError::Tls("no certificate in KISEKI_CERT_PATH".into()))?
-        .map_err(|e| KeyserverError::Tls(format!("KISEKI_CERT_PATH: {e}")))?;
+        // Not the parser's words: they quote the file.
+        .map_err(|_| KeyserverError::Tls("KISEKI_CERT_PATH is not valid PEM".into()))?;
     Ok(first.as_ref().to_vec())
 }
 

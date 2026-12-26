@@ -16,11 +16,10 @@ as a local filesystem through FUSE. This page has two parts:
   mount is meant to have. It is kept here for design intent and is
   clearly labelled.
 
-> **Warning** — the FUSE client sends file data in **plaintext over
-> plaintext TCP** to the server. `kiseki-client mount` always dials
-> `NativeRemoteGateway::connect_plaintext`, and the client does no
-> encryption: the server's gateway encrypts at rest. Use it only on a
-> trusted network. Recorded in
+> **Warning** — the FUSE client does no encryption of its own: the
+> server's gateway encrypts at rest and sees the content. On the network
+> it is protected by TLS only if the client is given a certificate (see
+> [TLS](#tls)); without one, data crosses it in the clear. Recorded in
 > [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
 
 ## What ships today
@@ -85,6 +84,8 @@ The Docker Compose stack does not publish port 9103.
 | `--endpoint <url>` | `kiseki://host:port` (native). `http(s)://` is refused for a mount |
 | `--seeds h1,h2,...` | Multi-seed dial; takes precedence over `--endpoint` |
 | `--mountpoint <path>` | Required |
+| `--ca`, `--cert`, `--key <file>` | For a cluster that has TLS, see [TLS](#tls) |
+| `--namespace <name>` | Bucket to mount (default `default`) |
 | `--in-memory` | In-process sandbox; mutually exclusive with `--endpoint` / `--seeds` |
 | `--read-only` | Mount read-only (default is read-write); writes fail with `EROFS` |
 | `--read-write` | Compatibility alias for the default |
@@ -94,8 +95,39 @@ The Docker Compose stack does not publish port 9103.
 `KISEKI_NATIVE_GATEWAY_POOL` sets the number of native connections
 (default 16).
 
-The mount always serves the bootstrap tenant's namespace `default`, the
-same namespace as the NFS export and the S3 bucket `default`.
+By default the mount serves the namespace `default`, the same as the NFS
+export and the S3 bucket `default`. Without a certificate the tenant is the
+bootstrap tenant.
+
+### TLS
+
+A cluster that has TLS takes connections with a certificate only (mTLS).
+Give the client the cluster's CA, the tenant's certificate and its key, as
+options or in the variables that a storage node reads, too:
+
+```bash
+kiseki-client mount \
+    --endpoint kiseki://storage-1.example.org:9103 \
+    --ca /etc/kiseki/ca.pem --cert /etc/kiseki/tenant.pem --key /etc/kiseki/tenant.key \
+    --mountpoint /mnt/kiseki
+# or KISEKI_CA_PATH, KISEKI_CERT_PATH, KISEKI_KEY_PATH
+```
+
+- All three or none. Some of them only is an error, and the client never
+  falls back to a connection without TLS.
+- The certificate says which tenant is mounted
+  (`spiffe://kiseki/tenant/<tenant id>`). The bucket has to be that
+  tenant's.
+- The name in the endpoint has to be in the server's certificate, and that
+  has to be a storage node's (`spiffe://cluster/fabric/...`): a tenant's
+  certificate comes from the same CA and is not enough.
+- The files are read at each new connection. Replace them before the
+  certificate expires, and the mount goes on. The new certificate has to be
+  of the same tenant.
+- Only the owner should be able to read the key file. The client does not
+  check that.
+- The client has no list of revoked certificates. A node whose certificate
+  was revoked is still trusted by it.
 
 There are no `-o key=value` mount options, and no
 `KISEKI_CACHE_META_TTL_MS` / `KISEKI_CACHE_POOL_ID` environment
@@ -217,9 +249,7 @@ Writable shared `mmap` and POSIX ACLs are out of scope by design
 
 Specified: the client would pick the fastest transport automatically
 (libfabric/CXI, then RDMA verbs, then TCP+TLS). Today `kiseki-client
-mount` always uses the native TCP-framed binding over plaintext TCP, so it
-cannot mount a cluster that has TLS configured (that listener requires
-mTLS). The
+mount` always uses the native TCP-framed binding, with or without TLS. The
 server side has a binding selector (`KISEKI_NATIVE_TRANSPORT={grpc|tcp|ibverbs|libfabric|auto}`)
 that decides which native listeners the server spawns. It does not
 change what the mount dials.

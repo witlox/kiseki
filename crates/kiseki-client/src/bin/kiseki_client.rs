@@ -17,7 +17,12 @@
 use std::path::PathBuf;
 
 use kiseki_client::cache::{CacheConfig, CacheManager, CacheMode};
+#[cfg(all(feature = "fuse", feature = "native"))]
+use kiseki_client::native_remote::NativeRemoteGateway;
 use kiseki_client::staging::{StagingConfig, StagingManager};
+#[cfg(all(feature = "fuse", feature = "native"))]
+use kiseki_client::tls_files::TlsFiles;
+use kiseki_common::ids::OrgId;
 
 /// I-CC12: nothing that a tenant wrote or read stays in freed memory.
 #[global_allocator]
@@ -132,6 +137,12 @@ MOUNT OPTIONS:
                                http(s)://host:9000  S3 listener (one HTTP RTT per FUSE op)
     --seeds host1,host2,...  Multi-seed dial; takes precedence over --endpoint.
                              First seed that accepts wins. Native (kiseki://) only.
+    --ca <file>              The cluster's CA, for a cluster that has TLS;
+    --cert <file>            the tenant's certificate, whose tenant is mounted;
+    --key <file>             and its key (readable by its owner only). All three,
+                             or none: without them the
+                             connection is not encrypted (development only).
+    --namespace <name>       Bucket to mount (default: default)
     --mountpoint <path>      Local mount path (required)
     --in-memory              Run against an in-process sandbox (dev only)
     --cache-mode <mode>      Cache mode: pinned, organic, bypass (default: organic)
@@ -153,6 +164,8 @@ CACHE OPTIONS:
     --wipe               Wipe all cached data (L1 + L2)
 
 ENVIRONMENT:
+    KISEKI_CA_PATH, KISEKI_CERT_PATH, KISEKI_KEY_PATH
+                         Defaults of --ca, --cert and --key
     KISEKI_CACHE_DIR     Cache directory (default: /tmp/kiseki-cache)
     KISEKI_CACHE_MODE    Cache mode: pinned, organic, bypass (default: organic)
     KISEKI_CACHE_L1_MAX  L1 max bytes (default: 268435456 = 256 MB)
@@ -171,6 +184,58 @@ fn pool_dir() -> PathBuf {
     cache_dir().join("default-tenant").join("pool")
 }
 
+/// Why nothing can be mounted from this endpoint. There is no silent way out
+/// into the sandbox: what is written there is lost.
+#[cfg(feature = "fuse")]
+fn unmountable(endpoint: Option<&str>) -> Option<String> {
+    let endpoint = endpoint.unwrap_or_default();
+    // I-V3 (adversary F3), ADR-047 F-3: FUSE is never fast-acked, and an
+    // http(s):// endpoint is the S3 listener.
+    if let Some(why) = kiseki_client::fuse_fs::fuse_endpoint_refusal(endpoint) {
+        return Some(why.to_owned());
+    }
+    let Some(addr) = endpoint.strip_prefix("kiseki://") else {
+        return Some(format!("cannot mount {endpoint}: not a kiseki:// address"));
+    };
+    if addr.trim_end_matches('/').is_empty() {
+        return Some(format!("kiseki:// requires host:port (got '{endpoint}')"));
+    }
+    if cfg!(not(feature = "native")) {
+        return Some("this binary was built without `native`: rebuild with it".to_owned());
+    }
+    None
+}
+
+/// What to connect with, and the tenant to mount: the certificate's, or
+/// `without` one the bootstrap tenant.
+#[cfg(all(feature = "fuse", feature = "native"))]
+fn tls_and_tenant(
+    ca: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    without: OrgId,
+) -> Result<(Option<TlsFiles>, OrgId), String> {
+    let files = TlsFiles::of(ca, cert, key)?;
+    let tenant = files.as_ref().map_or(Ok(without), TlsFiles::tenant);
+    Ok((files, tenant.map_err(|e| e.to_string())?))
+}
+
+/// A pool of connections to `addr`, if that server answers on them.
+#[cfg(all(feature = "fuse", feature = "native"))]
+async fn connected(
+    addr: String,
+    tls: Option<TlsFiles>,
+    tenant: OrgId,
+    pool: usize,
+) -> std::io::Result<NativeRemoteGateway> {
+    let gw = match tls {
+        Some(files) => NativeRemoteGateway::connect_tls(addr, files, tenant, pool).await?,
+        None => NativeRemoteGateway::connect_plaintext(addr, pool).await?,
+    };
+    gw.accepted(tenant).await?;
+    Ok(gw)
+}
+
 #[allow(clippy::too_many_lines)] // mount has lots of CLI flag wiring
 fn handle_mount(args: &[String]) {
     let mut endpoint: Option<String> = None;
@@ -186,6 +251,11 @@ fn handle_mount(args: &[String]) {
     // explicit opt-in alias for backwards compatibility.
     let mut read_write = true;
     let mut in_memory = false;
+    let mut bucket = String::from("default");
+    let file = |name| std::env::var_os(name).map(PathBuf::from);
+    let mut ca = file("KISEKI_CA_PATH");
+    let mut cert = file("KISEKI_CERT_PATH");
+    let mut key = file("KISEKI_KEY_PATH");
 
     let mut i = 0;
     while i < args.len() {
@@ -208,6 +278,19 @@ fn handle_mount(args: &[String]) {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                i += 2;
+            }
+            option @ ("--ca" | "--cert" | "--key" | "--namespace") => {
+                let Some(value) = args.get(i + 1) else {
+                    eprintln!("Error: {option} requires a value");
+                    std::process::exit(2);
+                };
+                match option {
+                    "--ca" => ca = Some(value.into()),
+                    "--cert" => cert = Some(value.into()),
+                    "--key" => key = Some(value.into()),
+                    _ => bucket.clone_from(value),
+                }
                 i += 2;
             }
             "--mountpoint" => {
@@ -280,7 +363,7 @@ fn handle_mount(args: &[String]) {
         // implied for seeds). The native code path below loops over
         // the rest if the first one is unreachable.
         let first = seeds[0].clone();
-        let promoted = if first.starts_with("kiseki://") || first.starts_with("http") {
+        let promoted = if first.contains("://") {
             first
         } else {
             format!("kiseki://{first}")
@@ -309,9 +392,33 @@ fn handle_mount(args: &[String]) {
         }
     }
 
-    let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
-    let namespace =
-        kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"default"));
+    let bootstrap = OrgId(uuid::Uuid::from_u128(1));
+    // Before anything is unmounted for this mount.
+    #[cfg(all(feature = "fuse", feature = "native"))]
+    let (tls, tenant) = if in_memory {
+        (None, bootstrap)
+    } else {
+        tls_and_tenant(ca, cert, key, bootstrap).unwrap_or_else(|why| {
+            eprintln!("Error: {why}");
+            std::process::exit(2);
+        })
+    };
+    #[cfg(not(all(feature = "fuse", feature = "native")))]
+    let _ = (ca, cert, key);
+    // The rule by which the S3 gateway names a bucket.
+    let namespace = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_DNS,
+        bucket.as_bytes(),
+    ));
+
+    // Before anything is unmounted for this mount.
+    #[cfg(feature = "fuse")]
+    if !in_memory {
+        if let Some(why) = unmountable(endpoint.as_deref()) {
+            eprintln!("Error: {why}");
+            std::process::exit(2);
+        }
+    }
 
     // Bug #3 fix (GCP 2026-05-09): evict any stale FUSE mount left
     // over from a prior daemon that died without unmounting. If
@@ -340,10 +447,6 @@ fn handle_mount(args: &[String]) {
                 // No path component supported yet — strip any trailing
                 // slashes so `kiseki://host:port/` is accepted.
                 let addr = rest.trim_end_matches('/');
-                if addr.is_empty() {
-                    eprintln!("Error: --endpoint kiseki:// requires host:port (got '{ep_full}')");
-                    std::process::exit(2);
-                }
                 let pool = std::env::var("KISEKI_NATIVE_GATEWAY_POOL")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
@@ -391,15 +494,14 @@ fn handle_mount(args: &[String]) {
                      (10s/conn timeout)…",
                     candidates.join(", "),
                 );
+                if tls.is_none() {
+                    println!("warn: the connection is not encrypted; a cluster that has TLS refuses it (--ca, --cert, --key)");
+                }
                 let mut last_err: Option<std::io::Error> = None;
                 let mut gw_opt = None;
                 for candidate in &candidates {
-                    match rt_handle.block_on(
-                        kiseki_client::native_remote::NativeRemoteGateway::connect_plaintext(
-                            candidate.clone(),
-                            pool,
-                        ),
-                    ) {
+                    let addr = candidate.trim_end_matches('/').to_owned();
+                    match rt_handle.block_on(connected(addr, tls.clone(), tenant, pool)) {
                         Ok(g) => {
                             if candidates.len() > 1 {
                                 println!("info: dialled seed {candidate}");
@@ -427,36 +529,6 @@ fn handle_mount(args: &[String]) {
         }
     }
 
-    // I-V3 (adversary F3): a FUSE mount over the S3 listener is refused,
-    // whatever features are compiled in. ADR-047 F-3: FUSE is never
-    // fast-acked, and an http(s):// endpoint is the S3 listener.
-    #[cfg(feature = "fuse")]
-    if !in_memory {
-        if let Some(why) = endpoint
-            .as_deref()
-            .and_then(kiseki_client::fuse_fs::fuse_endpoint_refusal)
-        {
-            eprintln!("Error: {why}");
-            std::process::exit(1);
-        }
-    }
-
-    // Endpoint was passed but the binary was built without the feature
-    // that handles it. Refuse rather than silently sandboxing — same
-    // failure-mode lesson as the 2026-05-07 GCP run.
-    #[cfg(all(feature = "fuse", not(feature = "native")))]
-    if !in_memory {
-        if let Some(ep) = endpoint.as_deref() {
-            if ep.starts_with("kiseki://") {
-                eprintln!(
-                    "Error: this binary was built without `native` — \
-                     kiseki:// endpoints cannot be served. Rebuild \
-                     with `--features native` or use http://.",
-                );
-                std::process::exit(1);
-            }
-        }
-    }
     #[cfg(feature = "fuse")]
     {
         use std::path::Path;
@@ -464,13 +536,13 @@ fn handle_mount(args: &[String]) {
         // remote-http branch above already returned for the network
         // case, and the not(remote-http) branch exited if the
         // operator didn't ask for sandbox).
-        let _ = endpoint;
+        assert!(in_memory, "unmountable() let {endpoint:?} through");
         println!("Mounting at {mountpoint} via in-memory sandbox (cache_mode: {cache_mode})");
         let shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
         let compositions = kiseki_composition::composition::CompositionStore::new();
         compositions.add_namespace(kiseki_composition::namespace::Namespace {
             id: namespace,
-            tenant_id: tenant,
+            tenant_id: bootstrap,
             shard_id: shard,
             read_only: false,
             versioning_enabled: false,
@@ -489,14 +561,14 @@ fn handle_mount(args: &[String]) {
             kiseki_chunk::arc_async(kiseki_chunk::store::ChunkStore::new()),
             master_key,
         );
-        let fuse = kiseki_client::fuse_fs::KisekiFuse::new(gw, tenant, namespace);
+        let fuse = kiseki_client::fuse_fs::KisekiFuse::new(gw, bootstrap, namespace);
         kiseki_client::fuse_daemon::mount(fuse, Path::new(&mountpoint), read_write)
             .expect("FUSE mount failed");
     }
     #[cfg(not(feature = "fuse"))]
     {
         let _ = (
-            read_write, endpoint, in_memory, tenant, namespace, mountpoint, cache_mode,
+            read_write, endpoint, in_memory, bootstrap, namespace, mountpoint, cache_mode,
         );
         eprintln!("FUSE support not compiled — rebuild with --features fuse");
         std::process::exit(1);
@@ -1283,6 +1355,22 @@ fn json_u64(json: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "fuse", feature = "native"))]
+    #[test]
+    fn only_a_kiseki_address_can_be_mounted() {
+        let refused = |e: &str| unmountable(Some(e)).is_some();
+        assert!(!refused("kiseki://node:9103/"));
+        for e in [
+            "kiseki:///",
+            "http://node:9000",
+            "https://node",
+            "nfs://node",
+        ] {
+            assert!(refused(e), "{e}");
+        }
+        assert!(unmountable(None).is_some());
+    }
 
     #[test]
     fn parse_admin_endpoint_picks_flag_value() {

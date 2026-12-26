@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -158,7 +158,7 @@
+         let answer = client.call_ok("get_tenant_key_state", meta, Vec::new());
+         match tokio::time::timeout(ACCEPT_WAIT, answer).await {
+             Ok(Ok(_) | Err(TcpFramedClientError::ServerError { .. })) | Err(_) => Ok(()),
+-            Ok(Err(e)) => Err(std::io::Error::other(format!("no answer: {e}"))),
++            Ok(Err(_)) => Ok(()),
+         }
+     }
+ 

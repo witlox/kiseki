@@ -27,6 +27,8 @@ pub struct ClientMount {
     map: Option<Map>,
     /// A file with bytes that the program has not synced.
     unsent: Option<std::fs::File>,
+    /// The client's certificate and key. It reads them at each connection.
+    certs: Option<tempfile::TempDir>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +113,17 @@ fn device(p: &Path) -> Option<u64> {
 
 /// Start `kiseki-client mount` on a node's native port and wait for it.
 async fn start_mount(native_port: u16, env: &[(&str, String)]) -> ClientMount {
+    try_mount(native_port, &[], env)
+        .await
+        .unwrap_or_else(|why| panic!("the client did not mount: {why}"))
+}
+
+/// As [`start_mount`]; if the client ends instead, what it said.
+async fn try_mount(
+    native_port: u16,
+    options: &[&str],
+    env: &[(&str, String)],
+) -> Result<ClientMount, String> {
     let client = super::multi_node_admin::find_kiseki_client().expect(
         "kiseki-client not found: `cargo build -p kiseki-client --features fuse,native \
          --bin kiseki-client`, or set KISEKI_CLIENT_BIN",
@@ -122,6 +135,7 @@ async fn start_mount(native_port: u16, env: &[(&str, String)]) -> ClientMount {
     let process = std::process::Command::new(client)
         .args(["mount", "--endpoint", &endpoint, "--mountpoint"])
         .arg(&at)
+        .args(options)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdout(log.try_clone().expect("client log"))
         .stderr(log.try_clone().expect("client log"))
@@ -134,6 +148,7 @@ async fn start_mount(native_port: u16, env: &[(&str, String)]) -> ClientMount {
         open: None,
         map: None,
         unsent: None,
+        certs: None,
     };
     let outside = device(at.parent().expect("parent"));
     let start = Instant::now();
@@ -145,7 +160,7 @@ async fn start_mount(native_port: u16, env: &[(&str, String)]) -> ClientMount {
             let mut said = String::new();
             let _ = log.rewind();
             let _ = log.read_to_string(&mut said);
-            panic!("the client did not mount (exit {ended:?}): {said}");
+            return Err(format!("exit {ended:?}: {said}"));
         }
         let p: PathBuf = at.clone();
         let dev = on_mount(move || device(&p)).await;
@@ -156,7 +171,128 @@ async fn start_mount(native_port: u16, env: &[(&str, String)]) -> ClientMount {
     };
     // The kernel lists the connection under the minor of the mount's device.
     m.connection = u64::from(libc::minor(dev));
-    m
+    Ok(m)
+}
+
+/// The node with TLS: a scenario's own, or the one that the scenarios of the
+/// native gateway share.
+fn tls_cluster(w: &KisekiWorld) -> &super::cluster_harness::ClusterHarness {
+    let guard = w.cluster.cluster_guard.as_ref();
+    let guard = guard.or(w.native.cluster_guard.as_ref());
+    guard.expect("no cluster")
+}
+
+/// `tenant`'s certificate and key, in files of their own. The paths are the
+/// CA's, the certificate's and the key's.
+fn certificate(w: &KisekiWorld, tenant: uuid::Uuid) -> (tempfile::TempDir, [String; 3]) {
+    let certs = tls_cluster(w).mtls_certs().expect("a cluster that has TLS");
+    let cert = certs.mint_kiseki_tenant_cert(&tenant.to_string());
+    let dir = tempfile::tempdir().expect("certificate directory");
+    let (cert_file, key_file) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&cert_file, cert.cert_pem).expect("certificate");
+    std::fs::write(&key_file, cert.key_pem).expect("key");
+    let paths = [certs.ca_path(), &cert_file, &key_file].map(|p| p.display().to_string());
+    (dir, paths)
+}
+
+fn native_port(w: &KisekiWorld) -> u16 {
+    tls_cluster(w).node(1).ports.native_tcp
+}
+
+/// Mount node 1 as `tenant`, with a certificate for it.
+async fn mount_as(w: &KisekiWorld, tenant: uuid::Uuid) -> ClientMount {
+    let (dir, [ca, cert, key]) = certificate(w, tenant);
+    let args = ["--ca", &ca, "--cert", &cert, "--key", &key];
+    let mut mount = try_mount(native_port(w), &args, &[])
+        .await
+        .unwrap_or_else(|why| panic!("no mount over TLS: {why}"));
+    mount.certs = Some(dir);
+    mount
+}
+
+const OWNER: uuid::Uuid = uuid::Uuid::from_u128(1);
+
+#[given("a client mount with the certificate of the tenant that owns the bucket")]
+async fn given_mount_over_tls(w: &mut KisekiWorld) {
+    w.client_mounts = vec![mount_as(w, OWNER).await];
+}
+
+#[then("a client without a certificate cannot mount")]
+async fn then_no_mount_in_the_clear(w: &mut KisekiWorld) {
+    let mounted = try_mount(native_port(w), &[], &[]).await;
+    let why = mounted
+        .err()
+        .expect("I-Auth1: mounted without a certificate");
+    assert!(why.contains("native connect failed"), "{why}");
+}
+
+/// The server knows the client as that other tenant, and answers that there
+/// is no such bucket. A mount as the owner would be told something else: the
+/// certificate is not the owner's.
+#[then("a client mount with another tenant's certificate finds no such bucket")]
+async fn then_nothing_for_another_tenant(w: &mut KisekiWorld) {
+    let m = mount_as(w, uuid::Uuid::from_u128(0xb0b)).await;
+    let dir = m.dir.path().to_path_buf();
+    let (names, read, made) = on_mount(move || {
+        // The C library takes "no such directory" for the end of a listing.
+        let names = std::fs::read_dir(&dir).map(|names| names.map(|n| n.is_ok()).collect());
+        let read = std::fs::read(dir.join(NAME)).map(|_| ());
+        let made = std::fs::File::create(dir.join("theirs")).map(|_| ());
+        (names, read, made)
+    })
+    .await;
+    let names: Vec<bool> = names.expect("the mount's root can be opened");
+    assert!(
+        names.is_empty(),
+        "I-T1: listed for another tenant: {names:?}"
+    );
+    for told in [read, made] {
+        let kind = told.as_ref().map_err(std::io::Error::kind);
+        assert_eq!(kind, Err(std::io::ErrorKind::NotFound), "I-T1: {told:?}");
+    }
+}
+
+#[given("a storage node with TLS that holds tenant keys for 5 seconds and caches no plaintext")]
+async fn given_tls_node(w: &mut KisekiWorld) {
+    let certs = std::sync::Arc::new(super::mtls_certs::MtlsCerts::generate(&[1]));
+    let env = [
+        ("KISEKI_TENANT_KEY_TTL_SECS", "5"),
+        ("KISEKI_DECRYPT_CACHE_TTL_MS", "0"),
+    ];
+    let env = env.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec();
+    let cluster = super::cluster_harness::ClusterHarness::start_mtls_with(1, certs, env)
+        .await
+        .expect("start a node with TLS");
+    let cluster = std::sync::Arc::new(tokio::sync::Mutex::new(cluster));
+    w.cluster.cluster_guard = Some(cluster.lock_owned().await);
+}
+
+#[given(
+    regex = r"^a client mount over TLS that asks about the tenant's key every second and may be cut off for (\d+) seconds$"
+)]
+async fn given_client_mount_over_tls(w: &mut KisekiWorld, disconnect: u64) {
+    let (dir, [ca, cert, key]) = certificate(w, OWNER);
+    let env = [
+        ("KISEKI_KEY_HEALTH_INTERVAL_MS", "1000".to_owned()),
+        ("KISEKI_MAX_DISCONNECT_SECONDS", disconnect.to_string()),
+        ("KISEKI_CA_PATH", ca),
+        ("KISEKI_CERT_PATH", cert),
+        ("KISEKI_KEY_PATH", key),
+    ];
+    let mut mount = try_mount(native_port(w), &[], &env)
+        .await
+        .unwrap_or_else(|why| panic!("no mount over TLS: {why}"));
+    mount.certs = Some(dir);
+    w.client_mounts = vec![mount];
+}
+
+#[when("the tenant's keys are shredded at the cluster's keyserver")]
+async fn when_shredded_at_the_cluster(w: &mut KisekiWorld) {
+    tls_cluster(w)
+        .keyserver()
+        .shred_tenant_keys(kiseki_common::ids::OrgId(OWNER))
+        .await
+        .expect("ShredTenantKeys");
 }
 
 #[given(

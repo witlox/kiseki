@@ -106,6 +106,11 @@ impl Lease {
     }
 }
 
+/// How long an answer may take while the cache is closed, whatever the
+/// interval. Each wipe closes the connections, so the question may need a new
+/// one first, and with less time than that takes the cache never opened again.
+const REOPEN_LIMIT: Duration = Duration::from_secs(10);
+
 /// Asks once, for at most ten seconds or one interval. The instant from which a cache may
 /// be kept, or `None` if the key is not confirmed.
 pub async fn first_answer<F, Fut>(ask: F, limits: CacheLimits) -> Option<Instant>
@@ -149,7 +154,11 @@ pub async fn watch<F, Fut>(
                 _ => next,
             }
         };
-        let health = match tokio::time::timeout_at(due(&lease, wiped), ask()).await {
+        let mut limit = due(&lease, wiped);
+        if wiped && !destroyed {
+            limit = limit.max(asked + REOPEN_LIMIT);
+        }
+        let health = match tokio::time::timeout_at(limit, ask()).await {
             Ok(Ok(TenantKeyState::Healthy { age })) => {
                 if let Some(at) = asked.checked_sub(age) {
                     lease.asked = lease.asked.max(Some(at));
@@ -330,6 +339,25 @@ mod tests {
         assert!(back >= 200 * S && back < 231 * S, "opened at {back:?}");
         let seen = run(1000 * S, |_| down()).await;
         assert_eq!(seen.first("resumed"), None);
+    }
+
+    /// An answer that takes longer than the interval opens the cache too.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_answer_opens_the_cache_again() {
+        let seen = Arc::new(Seen::default());
+        *seen.1.lock().unwrap() = Some(Instant::now());
+        let ask = || async {
+            tokio::time::sleep(5 * S).await;
+            healthy(Duration::ZERO).unwrap()
+        };
+        let often = CacheLimits {
+            key_health_interval_ms: 1000,
+            ..LIMITS
+        };
+        let cache: Arc<dyn PlaintextCache> = Arc::clone(&seen) as _;
+        let _ = tokio::time::timeout(60 * S, watch(ask, often, cache, None)).await;
+        assert_eq!(seen.first("resumed"), Some(5 * S));
+        assert_eq!(seen.0.lock().unwrap().len(), 1, "closed again");
     }
 
     /// The time counts from when the key source was asked.

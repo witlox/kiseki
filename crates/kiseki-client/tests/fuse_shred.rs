@@ -37,6 +37,10 @@ const HEALTHY: u8 = 0;
 const DESTROYED: u8 = 1;
 const NO_ANSWER: u8 = 2;
 
+/// A closed mount can wait 10 s for the answer to one question before it asks
+/// again.
+const REOPENS: Duration = Duration::from_secs(15);
+
 /// A server whose word about the key, and whose readiness to answer
 /// reads, the test controls. It keeps serving reads after a "destroyed":
 /// what the client still shows is then the client's own doing.
@@ -357,9 +361,7 @@ fn a_client_that_is_cut_off_drops_its_content_until_the_key_is_confirmed() {
     );
     m.gateway.key.store(HEALTHY, Ordering::SeqCst);
     assert!(
-        wait(Duration::from_secs(5), || content(&f)
-            .is_ok_and(|c| c == SECRET))
-        .is_some(),
+        wait(REOPENS, || content(&f).is_ok_and(|c| c == SECRET)).is_some(),
         "the file did not come back with the key"
     );
 }
@@ -399,7 +401,7 @@ fn a_dropped_write_is_reported() {
     m.gateway.key.store(NO_ANSWER, Ordering::SeqCst);
     assert!(wait(Duration::from_secs(5), || content(&other).is_err()).is_some());
     m.gateway.key.store(HEALTHY, Ordering::SeqCst);
-    assert!(wait(Duration::from_secs(5), || content(&other).is_ok()).is_some());
+    assert!(wait(REOPENS, || content(&other).is_ok()).is_some());
     // Another program opens and closes the file; the writer still hears.
     assert_eq!(std::fs::read(m.file("a")).unwrap(), b"");
     assert!(f.write_all(b"more").is_err(), "a write after a gap");
@@ -433,7 +435,7 @@ fn a_write_cut_off_on_its_way_is_reported_to_every_handle() {
     assert!(sent.is_some() && refused);
     assert!(syncing.join().unwrap().is_err());
     m.gateway.key.store(HEALTHY, Ordering::SeqCst);
-    assert!(wait(Duration::from_secs(5), || content(&other).is_ok()).is_some());
+    assert!(wait(REOPENS, || content(&other).is_ok()).is_some());
     assert!(
         second.sync_all().is_err(),
         "the second handle heard nothing"
@@ -575,12 +577,7 @@ fn nothing_is_served_before_the_key_is_confirmed() {
     };
     assert!(std::fs::write(m.file("a"), SECRET).is_err());
     m.gateway.key.store(HEALTHY, Ordering::SeqCst);
-    assert!(wait(Duration::from_secs(5), || std::fs::write(
-        m.file("a"),
-        SECRET
-    )
-    .is_ok())
-    .is_some());
+    assert!(wait(REOPENS, || std::fs::write(m.file("a"), SECRET).is_ok()).is_some());
     m.cached_file("b");
 }
 
@@ -674,10 +671,7 @@ fn a_wipe_takes_the_names_with_it() {
         if comes_back {
             m.gateway.key.store(HEALTHY, Ordering::SeqCst);
             let back = || std::fs::read(m.file("patient-x/scan")).is_ok_and(|c| c == SECRET);
-            assert!(
-                wait(Duration::from_secs(5), back).is_some(),
-                "the names do not come back"
-            );
+            assert!(wait(REOPENS, back).is_some(), "the names do not come back");
         }
     }
 }

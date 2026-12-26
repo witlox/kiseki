@@ -1,0 +1,10 @@
+--- a/crates/kiseki-client/src/tls_files.rs
++++ b/crates/kiseki-client/src/tls_files.rs
+@@ -99,7 +99,6 @@
+         }
+         // rustls does not choose if a build has two, as with `remote-http`.
+         // One that the program has chosen stays.
+-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+         TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_FABRIC)
+             .map(Arc::new)
+             .map_err(std::io::Error::other)

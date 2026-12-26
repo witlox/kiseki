@@ -533,6 +533,12 @@ impl KisekiFuse {
         }
     }
 
+    /// See [`PosixServer::let_go`].
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn let_go(&self) {
+        self.remote.server.let_go();
+    }
+
     /// The kernel could not drop this one: keep it for the next wipe.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     pub(crate) fn still_there(&self, name: NameIn) {

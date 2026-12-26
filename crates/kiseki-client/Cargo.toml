@@ -41,6 +41,7 @@ native = [
     "dep:dashmap",
     "dep:tokio-rustls",
     "dep:rustls",
+    "dep:rustls-pemfile",
 ]
 
 [dependencies]
@@ -62,7 +63,8 @@ tonic = { workspace = true, optional = true }
 dashmap = { version = "6", optional = true }
 postcard = { workspace = true }
 tokio-rustls = { version = "0.26", optional = true }
-rustls = { version = "0.23.48", default-features = false, features = ["prefer-post-quantum"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"], optional = true }
+rustls-pemfile = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 async-trait = "0.1"
 kiseki-fuse = { workspace = true, optional = true }
@@ -102,6 +104,10 @@ name = "fuse_o_direct"
 required-features = ["fuse"]
 
 [[test]]
+name = "native_tls"
+required-features = ["native"]
+
+[[test]]
 name = "fuse_shred"
 required-features = ["fuse"]
 
@@ -110,6 +116,7 @@ async-trait = "0.1"
 kiseki-chunk-cluster = { workspace = true }
 kiseki-proto = { workspace = true }
 proptest = { workspace = true }
+rcgen = "0.14"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = "0.1"

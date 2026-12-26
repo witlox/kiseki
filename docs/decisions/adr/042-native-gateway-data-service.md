@@ -310,6 +310,15 @@ trait NativeTransportClient<C: NativeGatewayServiceClient> {
 
 **Auth**: mTLS via tokio-rustls (same setup as the Raft fabric). SAN canonicalization at the connection-acceptance hook before the first frame is parsed.
 
+**The client's side (amended 2026-12-26).** `kiseki-client mount` takes the cluster's CA, the tenant's certificate and its key; all three or none.
+- With them it never connects without TLS, whatever answers.
+- It mounts as the tenant that its certificate names. It has no other way to say which.
+- It trusts a server only if the certificate names the host it dialled *and* is a storage node's (`spiffe://cluster/fabric/...`). The Cluster CA signs the tenants' certificates as well, so without the second half a tenant could pose as a node and read what another one writes.
+- It reads the files at each new connection, so a certificate can be replaced before it expires without mounting again. The new one has to be of the same tenant; a connection with another one's is refused by the client itself. Reading them never holds up a thread that a request or a wipe needs.
+- A server counts as connected unless it hangs up on the first request. If it stays silent the mount comes up without content, as when the key is not confirmed. In TLS 1.3 the client's handshake ends before the server has judged the client's certificate.
+- A wipe (I-CC12) closes the connections too: with TLS each keeps the end of the last answer it decrypted.
+- It has no list of revoked certificates. I-Auth1 asks that of listeners; a client that trusts a revoked node is a known limit.
+
 **Listen address**: `KISEKI_NATIVE_TCP_ADDR`, default `0.0.0.0:9103`. (Originally specified as 9101 — see commit 51c48aa on 2026-05-07; that collided with ADR-021 advisory which also defaults to 9101. Port plan is 9100 data-gRPC, 9101 advisory, 9102 advisory-stream, 9103 native TCP-framed.)
 
 **Latency class**: `Low` (~1.5–2× tax over the in-process floor; per the ADR-041 fabric measurements).
