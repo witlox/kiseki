@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1439,7 +1439,6 @@
+         open_in
+             .filter(|ns| *ns == upload.namespace_id)
+             .and_then(|ns| self.compositions.namespace(ns))
+-            .filter(|ns| same_tenant(ns.tenant_id, upload.tenant_id))
+             .map(|_| upload.id.as_str())
+             .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))
+     }

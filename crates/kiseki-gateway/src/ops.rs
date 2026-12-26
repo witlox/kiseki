@@ -394,6 +394,19 @@ pub struct ListedPart {
     pub etag: String,
 }
 
+/// A multipart upload, as the caller names it. The gateway takes it only if
+/// it has that upload in that namespace and the namespace is that tenant's
+/// (I-T1); otherwise there is no such upload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upload {
+    /// Whose it is.
+    pub tenant_id: OrgId,
+    /// Where its object goes.
+    pub namespace_id: NamespaceId,
+    /// What [`GatewayOps::start_multipart`] made for it.
+    pub id: String,
+}
+
 /// Protocol-agnostic gateway operations.
 ///
 /// All methods take `&self` (not `&mut self`) because implementations
@@ -656,9 +669,16 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
-    /// Start a multipart upload. Returns upload ID.
-    async fn start_multipart(&self, namespace_id: NamespaceId) -> Result<String, GatewayError> {
-        let _ = namespace_id;
+    /// Start a multipart upload into a namespace of `tenant_id`.
+    ///
+    /// # Errors
+    /// `NamespaceNotFound` also if the namespace is another tenant's.
+    async fn start_multipart(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Upload, GatewayError> {
+        let _ = (tenant_id, namespace_id);
         Err(GatewayError::OperationNotSupported(
             "multipart not supported".into(),
         ))
@@ -667,11 +687,11 @@ pub trait GatewayOps: Send + Sync {
     /// Upload a part of a multipart upload. Returns part `ETag`.
     async fn upload_part(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         part_number: u32,
         data: &[u8],
     ) -> Result<String, GatewayError> {
-        let _ = (upload_id, part_number, data);
+        let _ = (upload, part_number, data);
         Err(GatewayError::OperationNotSupported(
             "multipart not supported".into(),
         ))
@@ -694,11 +714,11 @@ pub trait GatewayOps: Send + Sync {
     /// `ETag`, or the numbers do not ascend.
     async fn complete_parts(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         name: Option<&str>,
         parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
-        let _ = (upload_id, name, parts);
+        let _ = (upload, name, parts);
         Err(GatewayError::OperationNotSupported(
             "multipart not supported".into(),
         ))
@@ -707,15 +727,15 @@ pub trait GatewayOps: Send + Sync {
     /// [`Self::complete_parts`] with all parts that were uploaded.
     async fn complete_multipart(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         name: Option<&str>,
     ) -> Result<CompositionId, GatewayError> {
-        self.complete_parts(upload_id, name, None).await
+        self.complete_parts(upload, name, None).await
     }
 
     /// Abort a multipart upload.
-    async fn abort_multipart(&self, upload_id: &str) -> Result<(), GatewayError> {
-        let _ = upload_id;
+    async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
+        let _ = upload;
         Err(GatewayError::OperationNotSupported(
             "multipart not supported".into(),
         ))
@@ -882,27 +902,31 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
             .delete(tenant_id, namespace_id, composition_id)
             .await
     }
-    async fn start_multipart(&self, namespace_id: NamespaceId) -> Result<String, GatewayError> {
-        (**self).start_multipart(namespace_id).await
+    async fn start_multipart(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Upload, GatewayError> {
+        (**self).start_multipart(tenant_id, namespace_id).await
     }
     async fn upload_part(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         part_number: u32,
         data: &[u8],
     ) -> Result<String, GatewayError> {
-        (**self).upload_part(upload_id, part_number, data).await
+        (**self).upload_part(upload, part_number, data).await
     }
     async fn complete_parts(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         name: Option<&str>,
         parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
-        (**self).complete_parts(upload_id, name, parts).await
+        (**self).complete_parts(upload, name, parts).await
     }
-    async fn abort_multipart(&self, upload_id: &str) -> Result<(), GatewayError> {
-        (**self).abort_multipart(upload_id).await
+    async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
+        (**self).abort_multipart(upload).await
     }
     async fn ensure_namespace(
         &self,

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1437,7 +1437,6 @@
+     fn own_upload<'a>(&self, upload: &'a Upload) -> Result<&'a str, GatewayError> {
+         let open_in = self.compositions.multipart_namespace(&upload.id);
+         open_in
+-            .filter(|ns| *ns == upload.namespace_id)
+             .and_then(|ns| self.compositions.namespace(ns))
+             .filter(|ns| same_tenant(ns.tenant_id, upload.tenant_id))
+             .map(|_| upload.id.as_str())

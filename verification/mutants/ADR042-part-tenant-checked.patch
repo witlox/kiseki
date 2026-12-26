@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1219,7 +1219,7 @@
+@@ -1352,7 +1352,7 @@
          // signed upload_id must belong to it (it checked neither before).
          let cf = require_control(&header.control)?;
          let tenant = org_from_proto(cf.tenant_id.as_ref())?;
 -        self.enforce_tenant(principal, &tenant).await?;
 +        // MUTANT (I-NG1): the part skips the certificate check.
-         let upload_id = self
+         let upload = self
              .open_upload_id(principal, &header.upload_id, &tenant)
              .await?;

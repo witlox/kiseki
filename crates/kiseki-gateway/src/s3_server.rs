@@ -515,6 +515,7 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
         GatewayError::InvalidArgument(msg) => {
             s3_error_response(axum::http::StatusCode::BAD_REQUEST, "InvalidArgument", &msg)
         }
+        GatewayError::NamespaceNotFound(_) => no_such_bucket(),
         other => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             other.to_string(),
@@ -597,6 +598,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
                 String::new(),
             )
                 .into_response(),
+            Err(GatewayError::NotFound(why)) => no_such_upload(&why),
             Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
@@ -691,11 +693,6 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
             )
         }
         Err(GatewayError::NotFound(msg)) => (StatusCode::NOT_FOUND, msg).into_response(),
-        Err(GatewayError::NamespaceNotFound(_)) => s3_error_response(
-            StatusCode::NOT_FOUND,
-            "NoSuchBucket",
-            "The specified bucket does not exist.",
-        ),
         Err(GatewayError::LeaderUnavailable {
             shard_id,
             leader_hint,
@@ -793,6 +790,14 @@ fn write_condition(
 
 fn not_implemented(why: &str) -> axum::response::Response {
     s3_error_response(StatusCode::NOT_IMPLEMENTED, "NotImplemented", why)
+}
+
+fn no_such_bucket() -> axum::response::Response {
+    s3_error_response(
+        StatusCode::NOT_FOUND,
+        "NoSuchBucket",
+        "The specified bucket does not exist.",
+    )
 }
 
 fn no_such_upload(why: &str) -> axum::response::Response {
@@ -1447,39 +1452,47 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     let auth_tenant = state.resolve_auth_tenant(&method, &original_uri, &headers);
     let tenant_label = tenant_label_from_auth(auth_tenant);
 
+    let refused = |e| match e {
+        GatewayError::LeaderUnavailable {
+            shard_id,
+            leader_hint,
+        } => leader_unavailable_response(
+            &method,
+            &request_scheme,
+            &request_path_and_query,
+            shard_id,
+            leader_hint,
+            &state.peer_s3_addrs,
+            state.stale_leader_redirects_total.as_deref(),
+            &tenant_label,
+        ),
+        GatewayError::ForwardToLeader {
+            shard_id,
+            leader_node_id,
+        } => leader_unavailable_response(
+            &method,
+            &request_scheme,
+            &request_path_and_query,
+            shard_id,
+            Some(leader_node_id.0),
+            &state.peer_s3_addrs,
+            state.stale_leader_redirects_total.as_deref(),
+            &tenant_label,
+        ),
+        e => gateway_error_fallback(e),
+    };
+
     // DELETE ?uploadId=X → AbortMultipartUpload
     if let Some(upload_id) = params.upload_id {
-        let upload = AbortMultipartUploadRequest { upload_id };
+        let upload = AbortMultipartUploadRequest {
+            tenant_id: state.fallback_tenant,
+            namespace_id: ns_id,
+            upload_id,
+        };
         return match state.gateway.abort_multipart_upload(&upload).await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(GatewayError::NotFound(why)) => no_such_upload(&why),
-            Err(GatewayError::LeaderUnavailable {
-                shard_id,
-                leader_hint,
-            }) => leader_unavailable_response(
-                &axum::http::Method::DELETE,
-                &request_scheme,
-                &request_path_and_query,
-                shard_id,
-                leader_hint,
-                &state.peer_s3_addrs,
-                state.stale_leader_redirects_total.as_deref(),
-                &tenant_label,
-            ),
-            Err(GatewayError::ForwardToLeader {
-                shard_id,
-                leader_node_id,
-            }) => leader_unavailable_response(
-                &axum::http::Method::DELETE,
-                &request_scheme,
-                &request_path_and_query,
-                shard_id,
-                Some(leader_node_id.0),
-                &state.peer_s3_addrs,
-                state.stale_leader_redirects_total.as_deref(),
-                &tenant_label,
-            ),
-            Err(e) => gateway_error_fallback(e),
+            Err(e) => refused(e),
         };
     }
 
@@ -1519,33 +1532,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
         Ok(()) | Err(GatewayError::NotFound(_) | GatewayError::NamespaceNotFound(_)) => {
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(GatewayError::LeaderUnavailable {
-            shard_id,
-            leader_hint,
-        }) => leader_unavailable_response(
-            &axum::http::Method::DELETE,
-            &request_scheme,
-            &request_path_and_query,
-            shard_id,
-            leader_hint,
-            &state.peer_s3_addrs,
-            state.stale_leader_redirects_total.as_deref(),
-            &tenant_label,
-        ),
-        Err(GatewayError::ForwardToLeader {
-            shard_id,
-            leader_node_id,
-        }) => leader_unavailable_response(
-            &axum::http::Method::DELETE,
-            &request_scheme,
-            &request_path_and_query,
-            shard_id,
-            Some(leader_node_id.0),
-            &state.peer_s3_addrs,
-            state.stale_leader_redirects_total.as_deref(),
-            &tenant_label,
-        ),
-        Err(e) => gateway_error_fallback(e),
+        Err(e) => refused(e),
     }
 }
 
@@ -3017,8 +3004,9 @@ mod tests {
         }
         async fn start_multipart(
             &self,
+            _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
-        ) -> Result<String, crate::error::GatewayError> {
+        ) -> Result<crate::ops::Upload, crate::error::GatewayError> {
             Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
@@ -3026,7 +3014,7 @@ mod tests {
         }
         async fn complete_parts(
             &self,
-            _upload_id: &str,
+            _upload: &crate::ops::Upload,
             _name: Option<&str>,
             _parts: Option<&[ListedPart]>,
         ) -> Result<kiseki_common::ids::CompositionId, crate::error::GatewayError> {
@@ -3102,8 +3090,9 @@ mod tests {
         }
         async fn start_multipart(
             &self,
+            _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
-        ) -> Result<String, crate::error::GatewayError> {
+        ) -> Result<crate::ops::Upload, crate::error::GatewayError> {
             Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
                 leader_hint: self.leader_hint,
@@ -3111,7 +3100,7 @@ mod tests {
         }
         async fn complete_parts(
             &self,
-            _upload_id: &str,
+            _upload: &crate::ops::Upload,
             _name: Option<&str>,
             _parts: Option<&[ListedPart]>,
         ) -> Result<kiseki_common::ids::CompositionId, crate::error::GatewayError> {
@@ -3500,7 +3489,10 @@ mod tests {
             }
         };
         assert_eq!(send("PUT", "/b/known".into()).await, StatusCode::OK);
-        let upload = gw.start_multipart(ns).await.unwrap();
+        let upload = gw
+            .start_multipart(crate::test_keys::tenant(), ns)
+            .await
+            .unwrap();
         gw.upload_part(&upload, 1, b"part").await.unwrap();
 
         for (verdict, want) in [

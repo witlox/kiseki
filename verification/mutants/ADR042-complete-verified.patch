@@ -1,12 +1,16 @@
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1385,7 +1385,8 @@
+@@ -1400,7 +1400,12 @@
              .await?;
-         let upload_id = self
+         let upload = self
              .open_upload_id(principal, &req.upload_id, &tenant)
 -            .await?;
 +            .await
-+            .unwrap_or_else(|_| req.upload_id.clone()); // MUTANT
++            .unwrap_or_else(|_| Upload {
++                tenant_id: tenant,
++                namespace_id: NamespaceId(uuid::Uuid::nil()),
++                id: req.upload_id.clone(),
++            }); // MUTANT
          // A client that lists nothing means every part.
          let listed = |part: np::PartEtag| {
              let etag = part.etag.unwrap_or_default().value;

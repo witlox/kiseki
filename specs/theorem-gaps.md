@@ -392,3 +392,9 @@ say are recorded here; the build items it found are in
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G50 | `I-NG3`, ADR-013, `unfsynced_write_not_visible` | "Visible to readers only after `Fsync` returns `Ok`" forbids what POSIX asks for: a program that writes and then reads the same file has to find its bytes, synced or not. The NFS server, which has the same file layer, stores a file's unsynced writes before it answers a read, a size or an attribute that they change (`I-V2`: no read is answered from what is not in the log) | **Resolved 2026-12-25 (analyst default; the owner may reverse).** A write is visible once it is synced, whoever caused that: the client's `Fsync`, or the server before it answers a request that would show the write. The model does not change: visibility still follows a sync |
+
+### G51 — what attributes an S3 request to its tenant (2026-12-26)
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G51 | `I-Auth5`, ADR-023, ADR-058 | The row knew one credential for S3, the access key. Shipped servers take the certificate (`I-T1`'s handshake check), and no access key can be issued. Nor did it say what a listener without TLS may do, where no credential can be trusted | **Resolved 2026-12-26 (analyst default; the owner may reverse).** For S3 either attributes the request: the access key, or else the canonical SAN; if both are there they must name the same tenant. A listener without TLS serves one tenant and is not for production. No formula changes: `I-Auth5` refines `I-T1`, which speaks of the tenant and not of how it is learnt |

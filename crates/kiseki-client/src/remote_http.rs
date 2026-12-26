@@ -36,7 +36,7 @@
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::ops::{
-    GatewayOps, ListedPart, ReadRequest, ReadResponse, WriteRequest, WriteResponse,
+    GatewayOps, ListedPart, ReadRequest, ReadResponse, Upload, WriteRequest, WriteResponse,
 };
 
 /// Network-attached `GatewayOps` impl. Talks to a kiseki-server's S3
@@ -226,7 +226,11 @@ impl GatewayOps for RemoteHttpGateway {
         Ok(())
     }
 
-    async fn start_multipart(&self, namespace_id: NamespaceId) -> Result<String, GatewayError> {
+    async fn start_multipart(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Upload, GatewayError> {
         let ns = Self::ns_to_path(namespace_id);
         // POST /{bucket}/{key}?uploads — key is a throwaway UUID since
         // the server ignores it for CreateMultipartUpload.
@@ -248,24 +252,28 @@ impl GatewayOps for RemoteHttpGateway {
         // The server makes the id: a UUID, so nothing in it is escaped.
         let id = body.split_once("<UploadId>").and_then(|(_, rest)| {
             let (id, _) = rest.split_once("</UploadId>")?;
-            Some(id.to_owned())
+            Some(Upload {
+                tenant_id,
+                namespace_id,
+                id: id.to_owned(),
+            })
         });
         id.ok_or_else(|| GatewayError::ProtocolError("start_multipart: missing UploadId".into()))
     }
 
     async fn upload_part(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         part_number: u32,
         data: &[u8],
     ) -> Result<String, GatewayError> {
         // PUT /{bucket}/{key}?uploadId=X&partNumber=N
         // The key is irrelevant; the server routes on the query params.
-        let ns = "default";
+        let ns = Self::ns_to_path(upload.namespace_id);
         let key = uuid::Uuid::new_v4();
         let url = format!(
             "{}/{}/{}?uploadId={}&partNumber={}",
-            self.base_url, ns, key, upload_id, part_number
+            self.base_url, ns, key, upload.id, part_number
         );
         let resp = self
             .client
@@ -293,14 +301,14 @@ impl GatewayOps for RemoteHttpGateway {
 
     async fn complete_parts(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         _name: Option<&str>,
         parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
         // POST /{bucket}/{key}?uploadId=X
-        let ns = "default";
+        let ns = Self::ns_to_path(upload.namespace_id);
         let key = uuid::Uuid::new_v4();
-        let url = format!("{}/{}/{}?uploadId={}", self.base_url, ns, key, upload_id);
+        let url = format!("{}/{}/{}?uploadId={}", self.base_url, ns, key, upload.id);
         let resp = self
             .client
             .post(&url)
@@ -324,11 +332,11 @@ impl GatewayOps for RemoteHttpGateway {
         Ok(CompositionId(id))
     }
 
-    async fn abort_multipart(&self, upload_id: &str) -> Result<(), GatewayError> {
+    async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
         // DELETE /{bucket}/{key}?uploadId=X
-        let ns = "default";
+        let ns = Self::ns_to_path(upload.namespace_id);
         let key = uuid::Uuid::new_v4();
-        let url = format!("{}/{}/{}?uploadId={}", self.base_url, ns, key, upload_id);
+        let url = format!("{}/{}/{}?uploadId={}", self.base_url, ns, key, upload.id);
         let resp = self
             .client
             .delete(&url)

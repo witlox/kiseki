@@ -2075,7 +2075,10 @@ async fn no_write_is_stored_before_the_log_has_it() {
         watch("S3");
         let s3 = gw.write(write_req(WriteSurface::S3, vec![2; 64])).await;
         watch("multipart");
-        let upload = gw.start_multipart(test_namespace()).await.unwrap();
+        let upload = gw
+            .start_multipart(test_tenant(), test_namespace())
+            .await
+            .unwrap();
         gw.upload_part(&upload, 1, b"part").await.unwrap();
         let multipart = gw.complete_multipart(&upload, Some("obj")).await;
         watch("NFS flush");
@@ -2179,7 +2182,7 @@ async fn a_refused_multipart_completion_can_be_retried() {
         .unwrap()
         .composition_id;
     incorporated(&log, &gw, before).await;
-    let upload = gw.start_multipart(ns).await.unwrap();
+    let upload = gw.start_multipart(test_tenant(), ns).await.unwrap();
     gw.upload_part(&upload, 1, b"part").await.unwrap();
 
     log.intent_ok.store(false, Ordering::SeqCst);
@@ -2216,7 +2219,7 @@ async fn a_retried_completion_is_one_object_and_is_released_once() {
     let (tenant, ns) = (test_tenant(), test_namespace());
     let survivor = || log.intents.lock().unwrap().last().unwrap().append.clone();
 
-    let up = gw.start_multipart(ns).await.unwrap();
+    let up = gw.start_multipart(test_tenant(), ns).await.unwrap();
     gw.upload_part(&up, 1, b"shared bytes").await.unwrap();
     gw.complete_multipart(&up, None).await.unwrap_err();
     hydrate::apply(&gw, survivor()).await;
@@ -2263,8 +2266,14 @@ impl kiseki_composition::sealing::DeltaPayloadCodec for FreshCodec {
 
 /// An upload of one part whose completion was refused, though the log was
 /// given it.
-async fn refused_completion(log: &DecoupledSpyLog, gw: &InMemoryGateway) -> String {
-    let up = gw.start_multipart(test_namespace()).await.unwrap();
+async fn refused_completion(
+    log: &DecoupledSpyLog,
+    gw: &InMemoryGateway,
+) -> kiseki_gateway::ops::Upload {
+    let up = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     gw.upload_part(&up, 1, b"part").await.unwrap();
     log.intent_ok.store(false, Ordering::SeqCst);
     let refused = gw.complete_multipart(&up, Some("obj")).await;
@@ -2283,7 +2292,10 @@ async fn a_part_that_arrives_during_a_completion_is_not_taken() {
     use kiseki_gateway::ops::ListedPart;
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
-    let up = gw.start_multipart(test_namespace()).await.unwrap();
+    let up = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     let etag = gw.upload_part(&up, 1, b"meant").await.unwrap();
     let listed = [ListedPart { number: 1, etag }];
     log.intent_ok.store(false, Ordering::SeqCst);
@@ -2312,7 +2324,10 @@ async fn a_retried_list_sends_the_same_intent() {
     use kiseki_gateway::ops::ListedPart;
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
-    let up = gw.start_multipart(test_namespace()).await.unwrap();
+    let up = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     gw.upload_part(&up, 1, b"one").await.unwrap();
     let etag = gw.upload_part(&up, 2, b"two").await.unwrap();
     let two = [ListedPart { number: 2, etag }];
@@ -2468,7 +2483,10 @@ async fn a_try_the_shard_did_not_take_is_forgotten() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
     for aborted in [false, true] {
-        let up = gw.start_multipart(test_namespace()).await.unwrap();
+        let up = gw
+            .start_multipart(test_tenant(), test_namespace())
+            .await
+            .unwrap();
         gw.upload_part(&up, 1, b"part").await.unwrap();
         log.out_of_range.store(true, Ordering::SeqCst);
         gw.complete_multipart(&up, Some("obj")).await.unwrap_err();
@@ -2702,7 +2720,10 @@ async fn a_refused_overwrite_does_not_hide_the_write_before_it() {
 async fn a_cancelled_completion_leaves_the_upload_open() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
-    let up = gw.start_multipart(test_namespace()).await.unwrap();
+    let up = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     gw.upload_part(&up, 1, b"part").await.unwrap();
     log.hung.store(true, Ordering::SeqCst);
     let gone = gw.complete_multipart(&up, None);
@@ -4542,7 +4563,11 @@ mod across_a_cut {
                 let appended = env.log.appended.lock().unwrap();
                 (appended.len(), env.log.intents.lock().unwrap().len())
             };
-            let upload = env.gw.start_multipart(test_namespace()).await.unwrap();
+            let upload = env
+                .gw
+                .start_multipart(test_tenant(), test_namespace())
+                .await
+                .unwrap();
             env.gw.upload_part(&upload, 1, b"part").await.unwrap();
             env.cut_and_refuse(true);
             let mut write = write_req(WriteSurface::Nfs, vec![2; 64]);

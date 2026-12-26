@@ -291,7 +291,10 @@ async fn when_nfs_write_10kb_chunks(w: &mut KisekiWorld) {
     // via the multipart interface (buffers client-side, sends as one write)
     use kiseki_gateway::ops::GatewayOps;
     let upload_id = nfs
-        .start_multipart(kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)))
+        .start_multipart(
+            kiseki_common::ids::OrgId(uuid::Uuid::nil()),
+            kiseki_common::ids::NamespaceId(uuid::Uuid::nil()),
+        )
         .await
         .expect("start multipart");
 

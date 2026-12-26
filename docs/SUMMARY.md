@@ -121,6 +121,7 @@
   - [ADR-050: Device Lifecycle State & Safe Removal](decisions/adr/050-device-lifecycle-state-and-safe-removal.md)
   - [ADR-051: Chunk Namespace Attribution for Retention Holds](decisions/adr/051-chunk-namespace-attribution-for-retention-holds.md)
   - [ADR-057: Audit Emission & Operator Alerting](decisions/adr/057-audit-emission-and-operator-alerting.md)
+  - [ADR-058: S3 Access Keys](decisions/adr/058-s3-access-keys.md)
 
 # Background
 

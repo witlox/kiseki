@@ -145,24 +145,46 @@ async fn put_object_returns_200_and_etag() {
     );
 }
 
-/// AWS S3 `CompleteMultipartUpload` and `AbortMultipartUpload` answer 404
-/// `NoSuchUpload` for an upload that does not exist or is complete.
+/// AWS S3 answers 404 `NoSuchUpload` to every verb on an upload that does not
+/// exist, and to these an upload of another bucket is one (ADR-058 D6).
 ///
 /// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html>
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_upload_is_no_such_upload() {
-    for method in ["POST", "DELETE"] {
-        let req = Request::builder()
-            .method(method)
-            .uri("/aws-s3-bucket/some-key?uploadId=unknown")
-            .body(Body::empty())
-            .unwrap();
-        let resp = setup_router().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let body = String::from_utf8_lossy(&body);
-        assert!(body.contains("<Code>NoSuchUpload</Code>"), "{body}");
+async fn an_upload_that_the_bucket_does_not_have_is_no_such_upload() {
+    let app = setup_router();
+    let send = |method: &'static str, uri: String| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder().method(method).uri(uri);
+            // A POST with a body would be a list of parts.
+            let body = if method == "POST" { "" } else { "part" };
+            let req = req.body(Body::from(body)).unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let (status, body) = send("POST", "/no-bucket/key?uploads".into()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("<Code>NoSuchBucket</Code>"), "{body}");
+
+    assert_eq!(send("PUT", "/other".into()).await.0, StatusCode::OK);
+    let (_, body) = send("POST", "/aws-s3-bucket/key?uploads".into()).await;
+    let id = body.split_once("<UploadId>").unwrap().1;
+    let id = id.split_once("</UploadId>").unwrap().0;
+    let verbs = [("PUT", "&partNumber=1"), ("POST", ""), ("DELETE", "")];
+    let elsewhere = [("aws-s3-bucket", "unknown"), ("other", id)];
+    for (bucket, id) in elsewhere {
+        for (method, part) in verbs {
+            let uri = format!("/{bucket}/key?uploadId={id}{part}");
+            let (status, body) = send(method, uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {bucket}: {body}");
+            assert!(body.contains("<Code>NoSuchUpload</Code>"), "{body}");
+        }
     }
+    let part = format!("/aws-s3-bucket/key?uploadId={id}&partNumber=1");
+    assert_eq!(send("PUT", part).await.0, StatusCode::OK);
 }
 
 // ===========================================================================

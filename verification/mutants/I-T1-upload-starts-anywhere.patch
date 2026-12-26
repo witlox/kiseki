@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1419,7 +1419,6 @@
+         let missing = kiseki_composition::error::CompositionError::NamespaceNotFound(namespace_id);
+         self.compositions
+             .namespace(namespace_id)
+-            .filter(|ns| same_tenant(ns.tenant_id, tenant_id))
+             .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
+         let id = self
+             .compositions

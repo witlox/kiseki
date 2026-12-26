@@ -19198,3 +19198,20 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
   that holds are not checked. Under ADR-010 a hold would not stop the shred
   either; what is missing is the refusal for a tenant whose compliance tags
   imply retention and that has no hold.
+
+## S3 access keys, and uploads are their tenant's (2026-12-26, #117)
+
+**Item:** row 1 of `specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`. **Lemma touched:** `I-T1` (ENFORCED, unchanged); `I-Auth5` refines it. **No verdict changes.** Roles: architect, analyst (G51), adversary, implementer.
+
+- **Design:** ADR-058, accepted at rev 2. An adversarial review of rev 1 found 1 critical and 5 high faults in it; all are taken in. Not built: the check, the keys and the command (its steps 2–4).
+- **Defaults, architect** (the owner may reverse):
+  - The tenant's admin issues and revokes access keys, a cluster admin can't.
+  - The secret is derived from the tenant root and stored nowhere. A shred ends it.
+  - Over TLS a request needs a signature or a tenant's certificate, in every profile. Without TLS everybody is the bootstrap tenant, signed or not, as before.
+  - Under production a node without TLS will not start.
+  - A revoked key stops within 60 s, also on a node that is cut off. The price: signed requests stop when the control plane has had no majority for 60 s.
+- **Built, step 1: D35.** An upload is named by tenant, namespace and id (`ops::Upload`), and the gateway takes it only if all three agree (`own_upload`). To anybody else there is no such upload.
+  - *Before:* a native client could start an upload in another tenant's namespace, and complete it there: it needed only its own certificate and the namespace's id. The object was stored as the owner's. S3 dropped the tenant on all four operations; with one S3 tenant that had no effect yet.
+  - *Tests:* `an_upload_is_only_there_for_its_tenant_and_in_its_namespace`, and `an_upload_id_is_bound_to_its_tenant` for the native API. **Mutants**, killed (2026-12-26): `I-T1-upload-any-tenant`, `I-T1-upload-any-namespace`, `I-T1-upload-starts-anywhere`, `I-T1-upload-abort-unjudged`.
+- **Adversary review of step 1: no critical or high finding.** *Medium, older, fixed:* S3 answered a part for an upload that is not there with 500, which tells a client to try again; now 404 `NoSuchUpload`, also when the upload ends while its part is stored. *Low, fixed:* an upload started in an unknown bucket got 500, now 404 `NoSuchBucket`; no test went through the S3 handlers (`an_upload_that_the_bucket_does_not_have_is_no_such_upload`; **mutants** `s3-part-of-no-upload-is-a-500`, `s3-upload-of-another-bucket`).
+- **Owed:** steps 2–4; D35b (an upload over a key rotation). *Low:* an upload whose namespace's registration was rolled back can't be aborted and stays in memory until the node starts again.
