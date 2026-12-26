@@ -30,8 +30,11 @@ pub mod ops;
 mod perspective;
 pub mod pnfs_security_kernel;
 pub mod tenant_key_cache;
+// Only the file layer uses all of it.
 #[cfg(test)]
 pub(crate) mod test_keys;
+#[cfg_attr(not(feature = "nfs"), allow(dead_code))]
+pub mod write_memory;
 
 #[cfg(feature = "nfs")]
 pub mod nfs_auth;

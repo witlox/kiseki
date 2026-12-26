@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..edc6ebd4 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -587,8 +587,7 @@ impl<'a> Patience<'a> {
+         };
+         let mut free = look();
+         while free != Some(true) {
+-            let woken = Instant::now() < self.until
+-                && self.may_wait()
++            let woken = self.may_wait()
+                 && tokio::time::timeout_at(self.until, freed).await.is_ok();
+             // Room can come free without a word: other requests change who is
+             // next, and places lapse.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..cc8535ff 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -705,7 +705,6 @@ impl<G: GatewayOps> NfsContext<G> {
+     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+         if let Ok(file) = self.file_of(fh) {
+             if let Some(buffer) = self.buffers().get_mut(&file) {
+-                buffer.asked = buffer.writes;
+             }
+         }
+         self.flush_for(fh, &For::Writer).await

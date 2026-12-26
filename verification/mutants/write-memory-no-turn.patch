@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..af16eea8 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -772,7 +772,7 @@ impl<G: GatewayOps> NfsContext<G> {
+                 return;
+             };
+             match self.buffers().get_mut(&file) {
+-                Some(buffer) if buffer.may_go(by) => buffer.room.set_leaving(true),
++                Some(buffer) if buffer.may_go(by) || true => buffer.room.set_leaving(true),
+                 _ => return,
+             }
+             let _ = self.store_written(&file_handle(file)).await;

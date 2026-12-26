@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..62863e61 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -781,7 +781,7 @@ impl<G: GatewayOps> NfsContext<G> {
+             }
+             self.memory.look_again();
+         };
+-        futures::stream::iter(held)
++        futures::stream::iter(held.into_iter().take(0))
+             .for_each_concurrent(AT_ONCE, store)
+             .await;
+     }

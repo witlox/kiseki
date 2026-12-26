@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..20b64ae7 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -864,7 +864,7 @@ impl<G: GatewayOps> NfsContext<G> {
+             let Some(old) = buffers.remove(&file) else {
+                 return Err(no_room());
+             };
+-            if old.asked == 0 {
++            if old.asked == 0 || true {
+                 if old.writes > 1 {
+                     self.renew_verifier();
+                 }

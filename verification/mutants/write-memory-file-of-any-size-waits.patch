@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..788dcdf6 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -435,7 +435,7 @@ impl Room {
+             self.memory.give_up_place(self.file);
+             return Ok(());
+         }
+-        if size > self.memory.largest_file() {
++        if false {
+             return Err(Full::TooLarge);
+         }
+         self.memory.take(self.tenant, self.file, more, turn)?;

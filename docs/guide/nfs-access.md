@@ -154,7 +154,9 @@ namespaces as a top-level directory, matching the S3 bucket mapping.
 
 ## Limitations Summary
 
-1. **A file over NFS is at most 4 GiB − 1**; a longer write is `EFBIG`.
+1. **A file over NFS is at most 4 GiB − 1**; a longer write is `EFBIG`. It is
+   less on a node with little memory: half of `KISEKI_WRITE_MEMORY_MB`, so an
+   eighth of the node's memory by default.
 2. **NFSv4 SETATTR changes the size only**: chmod and chown report success
    and change nothing.
 3. **No unlock over NFSv4**: LOCKU and LOCKT are not implemented.

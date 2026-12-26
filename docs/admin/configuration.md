@@ -205,6 +205,33 @@ Specified (ADR-031), **not read by any shipped code**:
 
 ---
 
+## Memory for unstored writes
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `KISEKI_WRITE_MEMORY_MB` | a sixth of the node's memory | How much the node holds of files that clients have written to and that are not stored yet, over NFS and from native mounts, for all namespaces together. One tenant gets at most half of it. |
+
+The server holds a file whole while it has such writes, so **half of this
+value is also the largest file that a client can write to** over NFS or a
+native mount; a longer one is refused (`EFBIG`). When there is no room, the
+server stores the files that it has held longest. A write waits up to 0.5 s
+for that, and is then told to ask again (`NFS3ERR_JUKEBOX`, `NFS4ERR_DELAY`,
+`EAGAIN`). The writes of one tenant get room in the order in which they came,
+and the tenants take turns: whoever got none for longest is next. A write keeps
+its place for 20 s, and keeps free room from other tenants for 6 s, or longer if
+its client was slow to ask again. A native mount asks for 30 s; after that the program gets an error.
+
+**Give it more than the files that one tenant writes to at the same time on
+this node.** Otherwise they take turns, and at each turn a whole file is stored
+and read again. A program that writes to two files by turns, with room for one,
+changes files about once a second.
+
+While a file is stored it takes up to twice its size on top, and another copy
+if it is written to in that time. So at the worst, with all files being stored
+at once, the node uses three to four times the limit: with the default, half to
+two thirds of its memory. The default is taken from the smallest of the
+machine's memory and the memory limits of the server's control groups.
+
 ## Metadata capacity (ADR-030)
 
 These variables control the dynamic inline threshold for small-file

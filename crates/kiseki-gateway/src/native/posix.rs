@@ -53,7 +53,7 @@ impl FilesOf {
         let files = known.entry((tenant, ns)).or_insert_with(|| {
             let files = NfsContext::new(NfsGateway::new(Arc::clone(ops)), tenant, ns);
             let files = Arc::new(files);
-            crate::nfs_server::watch_keys(&files);
+            crate::nfs_server::watch(&files);
             files
         });
         Arc::clone(files)

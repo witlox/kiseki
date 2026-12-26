@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..cb5765a4 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -145,7 +145,7 @@ impl Ahead {
+     fn full_for(&self, held: &Bytes, limit: u64, tenant: OrgId, more: u64) -> Option<Full> {
+         let mine = self.by_tenant.get(&tenant).copied().unwrap_or(0);
+         let mine = mine.saturating_add(held.of(tenant)).saturating_add(more);
+-        if mine > limit / 2 {
++        if false {
+             return Some(Full::Tenant);
+         }
+         let all = held.all.saturating_add(self.all).saturating_add(more);

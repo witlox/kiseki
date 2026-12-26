@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..6e6b71d3 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -365,7 +365,6 @@ impl WriteMemory {
+             place.more = more;
+             place.gap = place.gap.max(asked - place.asked);
+             place.asked = asked;
+-            place.lapsed = false;
+         } else if held.queue.iter().filter(|p| p.tenant == tenant).count() < PLACES {
+             held.queue.push_back(Place {
+                 file,

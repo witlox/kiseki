@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
-index c1c7b3e1..3c7614b1 100644
+index ddda6284..54de090d 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -596,7 +596,7 @@ impl<G: GatewayOps> NfsContext<G> {
-     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+@@ -625,7 +625,7 @@ impl<G: GatewayOps> NfsContext<G> {
+         let _file = self.lock_file(file).await;
          let again = self.buffers().get(&file).is_some_and(|b| {
              let sent = b.sent.as_ref();
--            sent.is_some_and(|s| s.edit.as_ref() == Some(&edit))
-+            sent.is_some_and(|s| s.edit.as_ref() == Some(&edit) && false) // MUTANT
+-            sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
++            sent.is_some_and(|s| s.edit.as_ref() == Some(edit) && false)
          });
          if !again {
-             self.edit_locked(file, &edit).await?;
+             // Without room nothing happens to what others wrote.

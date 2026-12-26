@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..b441d396 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -549,7 +549,7 @@ impl<'a> Patience<'a> {
+         if held.place_of(self.file).is_some_and(|p| p.refused) {
+             return false;
+         }
+-        let mine = held.bodies.of(self.tenant);
++        let mine = held.bodies.all;
+         self.counted = mine == 0
+             || (mine.saturating_add(self.body) <= memory.limit / 8
+                 && held.bodies.all.saturating_add(self.body) <= memory.limit / 4);

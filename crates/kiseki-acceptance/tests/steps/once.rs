@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cucumber::{then, when};
+use cucumber::{given, then, when};
 use kiseki_client::remote_nfs::transport::RpcTransport;
 use kiseki_gateway::nfs3_mount::{proc, MOUNT3_PROGRAM, MOUNT3_VERSION};
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
@@ -23,6 +23,7 @@ const CREATE: u32 = 8;
 const REMOVE: u32 = 12;
 const RENAME: u32 = 14;
 const COMMIT: u32 = 21;
+const NFS3ERR_FBIG: u32 = 27;
 const NFS3ERR_JUKEBOX: u32 = 10008;
 
 /// Writers of each protocol on each node. Many, so that some writes are on
@@ -101,6 +102,42 @@ impl Nfs {
     }
 }
 
+/// A CREATE that finds a file with the name opens it.
+fn create(root: &[u8], name: &str) -> XdrWriter {
+    let mut args = XdrWriter::new();
+    args.write_opaque(root);
+    args.write_string(name);
+    for _ in 0..7 {
+        args.write_u32(0); // UNCHECKED, and no attribute is set
+    }
+    args
+}
+
+fn created(reply: &[u8]) -> Option<Vec<u8>> {
+    let mut made = XdrReader::new(reply);
+    assert_eq!((made.read_u32().ok()?, made.read_u32().ok()?), (0, 1));
+    made.read_opaque().ok()
+}
+
+/// A WRITE that a COMMIT stores.
+fn write_unstable(file: &[u8], offset: u64, data: &[u8]) -> XdrWriter {
+    let mut args = XdrWriter::new();
+    args.write_opaque(file);
+    args.write_u64(offset);
+    args.write_u32(u32::try_from(data.len()).unwrap());
+    args.write_u32(0); // UNSTABLE
+    args.write_opaque(data);
+    args
+}
+
+fn commit(file: &[u8]) -> XdrWriter {
+    let mut args = XdrWriter::new();
+    args.write_opaque(file);
+    args.write_u64(0);
+    args.write_u32(0);
+    args
+}
+
 impl Load {
     /// Ask until the server says more than "later", as an NFS client does.
     fn asked(
@@ -129,39 +166,12 @@ impl Load {
             assert_eq!(status, 0, "{what} of {name}");
             reply
         };
-        let made = self.asked(nfs, CREATE, || {
-            let mut args = XdrWriter::new();
-            args.write_opaque(root);
-            args.write_string(name);
-            for _ in 0..7 {
-                args.write_u32(0); // UNCHECKED, and no attribute is set
-            }
-            args
-        });
-        let made = done("CREATE", made?);
-        let mut made = XdrReader::new(&made);
-        assert_eq!((made.read_u32().ok()?, made.read_u32().ok()?), (0, 1));
-        let file = made.read_opaque().ok()?;
+        let made = self.asked(nfs, CREATE, || create(root, name));
+        let file = created(&done("CREATE", made?))?;
         let data = content(name);
-        let count = u32::try_from(data.len()).unwrap();
-        let written = self.asked(nfs, WRITE, || {
-            let mut args = XdrWriter::new();
-            args.write_opaque(&file);
-            args.write_u64(0);
-            args.write_u32(count);
-            args.write_u32(0); // UNSTABLE: the COMMIT stores it
-            args.write_opaque(&data);
-            args
-        });
+        let written = self.asked(nfs, WRITE, || write_unstable(&file, 0, &data));
         done("WRITE", written?);
-        let stored = self.asked(nfs, COMMIT, || {
-            let mut args = XdrWriter::new();
-            args.write_opaque(&file);
-            args.write_u64(0);
-            args.write_u32(0);
-            args
-        });
-        done("COMMIT", stored?);
+        done("COMMIT", self.asked(nfs, COMMIT, || commit(&file))?);
         let to = format!("{name}-moved");
         let mut known = Known {
             one_of: vec![name.to_owned(), to.clone()],
@@ -427,5 +437,89 @@ async fn then_every_node_has_it(w: &mut KisekiWorld) {
                 assert!(!there, "{name} is still on node-{}", node.node_id);
             }
         }
+    }
+}
+
+// === A-E4: files with writes that are not stored have a limit in memory ===
+
+const PART: usize = 256 * 1024;
+
+fn unstored(n: u8) -> (String, Vec<u8>) {
+    (format!("unstored-{n}"), vec![n + 1; 4 * PART])
+}
+
+/// Ask until the server says more than "later".
+fn ask(nfs: &mut Nfs, procedure: u32, args: impl Fn() -> XdrWriter) -> (u32, Vec<u8>) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let answer = nfs.call(procedure, args()).expect("a connection");
+        if answer.0 != NFS3ERR_JUKEBOX {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "JUKEBOX for {PATIENCE:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[given(regex = r"^a server that holds at most (\d+) MiB of files with unstored writes$")]
+async fn given_little_write_memory(w: &mut KisekiWorld, mib: u32) {
+    let env = [("KISEKI_WRITE_MEMORY_MB", mib.to_string())];
+    let env = env.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let server = crate::steps::harness::ServerHarness::start_with_env(&env);
+    w.server = Some(server.await.expect("start kiseki-server"));
+}
+
+#[when(regex = r"^a client writes (\d+) files of 1 MiB over NFS and commits none of them$")]
+async fn when_nothing_is_committed(w: &mut KisekiWorld, files: u8) {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, w.server().ports.nfs_tcp));
+    let written = tokio::task::spawn_blocking(move || {
+        let mut nfs = Nfs { addr, rpc: None };
+        let root = nfs.root().expect("MOUNT");
+        for (name, data) in (0..files).map(unstored) {
+            let (status, made) = ask(&mut nfs, CREATE, || create(&root, &name));
+            assert_eq!(status, 0, "CREATE of {name}");
+            let file = created(&made).unwrap();
+            for (i, part) in data.chunks(PART).enumerate() {
+                let at = (i * PART) as u64;
+                let (status, _) = ask(&mut nfs, WRITE, || write_unstable(&file, at, part));
+                assert_eq!(status, 0, "WRITE of {name} at {at}");
+            }
+        }
+    });
+    written.await.unwrap();
+}
+
+#[then(regex = r"^a byte written (\d+) MiB into a new file is refused as too far$")]
+async fn then_too_far(w: &mut KisekiWorld, mib: u64) {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, w.server().ports.nfs_tcp));
+    let status = tokio::task::spawn_blocking(move || {
+        let mut nfs = Nfs { addr, rpc: None };
+        let root = nfs.root().expect("MOUNT");
+        let (_, made) = ask(&mut nfs, CREATE, || create(&root, "far"));
+        let file = created(&made).unwrap();
+        ask(&mut nfs, WRITE, || write_unstable(&file, mib << 20, b"x")).0
+    });
+    assert_eq!(status.await.unwrap(), NFS3ERR_FBIG);
+}
+
+#[then(regex = r"^all (\d+) files are whole once they are committed$")]
+async fn then_whole_after_commit(w: &mut KisekiWorld, files: u8) {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, w.server().ports.nfs_tcp));
+    let committed = tokio::task::spawn_blocking(move || {
+        let mut nfs = Nfs { addr, rpc: None };
+        let root = nfs.root().expect("MOUNT");
+        for (name, _) in (0..files).map(unstored) {
+            let (_, made) = ask(&mut nfs, CREATE, || create(&root, &name));
+            let file = created(&made).unwrap();
+            let (status, _) = ask(&mut nfs, COMMIT, || commit(&file));
+            assert_eq!(status, 0, "COMMIT of {name}");
+        }
+    });
+    committed.await.unwrap();
+    for (name, data) in (0..files).map(unstored) {
+        let url = w.server().s3_url(&format!("default/{name}"));
+        let got = w.server().http.get(&url).send().await.expect("GET");
+        assert_eq!(got.status(), reqwest::StatusCode::OK, "GET of {name}");
+        assert!(got.bytes().await.unwrap() == data, "{name} is not whole");
     }
 }

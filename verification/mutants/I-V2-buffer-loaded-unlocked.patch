@@ -1,13 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..bc4fec9f 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -495,8 +495,7 @@
-             return Ok(());
+@@ -516,7 +516,6 @@ impl<G: GatewayOps> NfsContext<G> {
          }
          // A flush takes the same lock, so none comes between what is loaded and
--        // the buffer it goes into.
+         // the buffer it goes into.
 -        let _file = self.lock_file(file).await;
-+        // the buffer it goes into. MUTANT
-         self.edit_locked(file, &edit).await
+         self.edit_locked(file, edit).await
      }
  

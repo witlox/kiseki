@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..f39b7d4d 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -178,7 +178,7 @@ impl Use {
+                 None => place.free.or(Some(now)),
+                 Some(_) => None,
+             };
+-            let claimed_within = CLAIMED_WITHIN.max(place.gap * 2);
++            let claimed_within = CLAIMED_WITHIN.max(place.gap * 0);
+             if !place.lapsed && place.free.is_some_and(|free| now - free >= claimed_within) {
+                 place.lapsed = true;
+                 lapsed = true;

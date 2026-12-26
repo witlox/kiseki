@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..9ae37b36 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -634,7 +634,7 @@ pub(crate) fn no_room() -> GatewayError {
+ /// 0 would refuse every write.
+ fn megabytes(value: &str) -> Option<u64> {
+     let megabytes = value.trim().parse::<u64>().ok()?.checked_mul(1 << 20);
+-    megabytes.filter(|m| *m > 0)
++    megabytes
+ }
+ 
+ /// The smallest of what the machine has and what this process may use. 8 GiB if

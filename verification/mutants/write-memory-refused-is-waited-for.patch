@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..8de4fc24 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -546,7 +546,7 @@ impl<'a> Patience<'a> {
+         }
+         let memory = self.memory;
+         let mut held = memory.held.lock();
+-        if held.place_of(self.file).is_some_and(|p| p.refused) {
++        if held.place_of(self.file).is_some_and(|p| p.refused && false) {
+             return false;
+         }
+         let mine = held.bodies.of(self.tenant);

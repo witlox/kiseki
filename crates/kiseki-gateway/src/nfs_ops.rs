@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use futures::StreamExt;
+
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
@@ -17,6 +19,7 @@ use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
 use crate::ops::{FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends};
+use crate::write_memory::{no_room, Full, Patience, Room, Wanted, WriteMemory};
 use kiseki_common::locks::LockOrDie;
 
 /// NFS file handle — 32-byte opaque identifier.
@@ -190,6 +193,8 @@ pub struct NfsContext<G: GatewayOps> {
     /// What was written to each file and is not stored yet. CLOSE and COMMIT
     /// store it as one object.
     write_buffers: Mutex<HashMap<CompositionId, WriteBuffer>>,
+    /// What all of them together may take, those of other namespaces included.
+    memory: Arc<WriteMemory>,
     write_verifier: Mutex<WriteVerifier>,
 }
 
@@ -278,6 +283,7 @@ impl<G: GatewayOps> NfsContext<G> {
         mds_layout_manager: Option<Arc<crate::pnfs::MdsLayoutManager>>,
     ) -> Self {
         Self {
+            memory: gateway.write_memory(),
             gateway,
             handles: Handles { namespace_id },
             names: NameLocks::default(),
@@ -476,8 +482,10 @@ impl<G: GatewayOps> NfsContext<G> {
     /// [`Self::flush_writes`].
     ///
     /// # Errors
-    /// [`GatewayError::FileTooLarge`] past [`MAX_FILE_BYTES`], and
-    /// [`GatewayError::NotFound`] when the file is gone.
+    /// [`GatewayError::FileTooLarge`] past [`MAX_FILE_BYTES`] or what a tenant
+    /// may take of this node's memory, [`GatewayError::ServiceUnavailable`]
+    /// when there is no room now, and [`GatewayError::NotFound`] when the file
+    /// is gone.
     pub async fn buffer_write(
         &self,
         fh: &FileHandle,
@@ -490,14 +498,26 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         let file = self.file_of(fh)?;
         let edit = Edit::Write(end, Cow::Borrowed(data));
-        if let Some(buffer) = self.buffers().get_mut(&file) {
-            buffer.apply(&edit);
+        let mut patience = Patience::new(&self.memory, self.tenant_id, file, data.len());
+        loop {
+            let freed = patience.freed();
+            let full = match self.edit_buffered(file, &edit).await {
+                Ok(()) => return Ok(()),
+                Err(Stop::Full(full)) => full,
+                Err(Stop::Failed(e)) => return Err(e),
+            };
+            patience.wait(full, freed).await?;
+        }
+    }
+
+    async fn edit_buffered(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
+        if self.edit_held(file, edit)? {
             return Ok(());
         }
         // A flush takes the same lock, so none comes between what is loaded and
         // the buffer it goes into.
         let _file = self.lock_file(file).await;
-        self.edit_locked(file, &edit).await
+        self.edit_locked(file, edit).await
     }
 
     /// WRITE: [`Self::buffer_write`], or stored before the answer if the
@@ -548,28 +568,35 @@ impl<G: GatewayOps> NfsContext<G> {
         self.write_buffers.lock().lock_or_die("nfs_ops.buffers")
     }
 
-    /// Held while the file's buffer is made or stored. No name has a NUL in it.
+    /// Held while the file's buffer is made or stored.
     async fn lock_file(&self, file: CompositionId) -> NamesLocked<'_> {
-        self.names.lock(&format!("\0{}", file.0)).await
+        self.names.lock(&lock_of(file)).await
+    }
+
+    /// Change the file's buffer if there is one. Whether there was.
+    fn edit_held(&self, file: CompositionId, edit: &Edit<'_>) -> Result<bool, Full> {
+        let mut buffers = self.buffers();
+        let Some(buffer) = buffers.get_mut(&file) else {
+            return Ok(false);
+        };
+        buffer.grow(edit)?;
+        buffer.apply(edit);
+        Ok(true)
     }
 
     /// Change the file's buffer, which starts as what the file holds now, for a
-    /// caller that has locked the file.
-    async fn edit_locked(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), GatewayError> {
-        if let Some(buffer) = self.buffers().get_mut(&file) {
-            buffer.apply(edit);
+    /// caller that has locked the file. It does not wait for room: the file may
+    /// have to be stored for that.
+    async fn edit_locked(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
+        if self.edit_held(file, edit)? {
             return Ok(());
         }
-        let (from, data) = self.contents(file, *edit != Edit::Size(0)).await?;
-        let mut buffer = WriteBuffer {
-            from,
-            data: Arc::new(data),
-            changes: Changes::default(),
-            writes: 0,
-            sent: None,
-            since: Instant::now(),
-        };
-        buffer.apply(edit);
+        let mut room = self.memory.room(self.tenant_id, file);
+        let mut now = self.now(file).await?;
+        room.grow(edit.needs(now.size))?;
+        now.size = edit.keeps(now.size);
+        let data = self.contents(&now).await?;
+        let buffer = WriteBuffer::new(&now, data, room, edit);
         self.buffers().insert(file, buffer);
         Ok(())
     }
@@ -580,46 +607,52 @@ impl<G: GatewayOps> NfsContext<G> {
     /// stored since.
     async fn edit_stored(&self, fh: &FileHandle, edit: Edit<'_>) -> Result<(), GatewayError> {
         let file = self.file_of(fh)?;
-        {
-            let _file = self.lock_file(file).await;
-            let stored = self.edit_and_flush(file, edit).await;
-            self.keep_or_drop(file, &stored);
-            stored?;
+        let mut patience = Patience::new(&self.memory, self.tenant_id, file, edit.bytes());
+        loop {
+            let freed = patience.freed();
+            let full = match self.edit_and_flush(file, &edit).await {
+                Ok(()) => break,
+                Err(Stop::Full(full)) => full,
+                Err(Stop::Failed(e)) => return Err(e),
+            };
+            patience.wait(full, freed).await?;
         }
+        drop(patience);
         self.gateway.fsync_pending().await
     }
 
-    async fn edit_and_flush(
-        &self,
-        file: CompositionId,
-        edit: Edit<'_>,
-    ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+    async fn edit_and_flush(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
+        let _file = self.lock_file(file).await;
         let again = self.buffers().get(&file).is_some_and(|b| {
             let sent = b.sent.as_ref();
-            sent.is_some_and(|s| s.edit.as_ref() == Some(&edit))
+            sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
         });
         if !again {
-            self.edit_locked(file, &edit).await?;
+            // Without room nothing happens to what others wrote.
+            self.edit_locked(file, edit).await?;
         }
-        self.flush_locked(file, &For::Edit(edit.into_owned())).await
+        let who = For::Edit(edit.clone().into_owned());
+        let stored = self.flush_locked(file, &who).await;
+        self.keep_or_drop(file, &stored);
+        stored?;
+        Ok(())
     }
 
-    /// The object that the file is now and what it holds; nothing unless
-    /// `keep`, but it has to be there.
-    async fn contents(
-        &self,
-        file: CompositionId,
-        keep: bool,
-    ) -> Result<(CompositionId, Vec<u8>), GatewayError> {
+    /// The version of the file to change: it is there, and not too large.
+    async fn now(&self, file: CompositionId) -> Result<FileNow, GatewayError> {
         let now = self.opened(&file_handle(file), ReadSurface::Posix).await?;
-        let size = now.size;
-        if size > MAX_FILE_BYTES {
+        if now.size > MAX_FILE_BYTES {
             return Err(GatewayError::FileTooLarge);
         }
-        if !keep || size == 0 {
-            return Ok((now.object, Vec::new()));
-        }
-        let mut data = Vec::new();
+        Ok(now)
+    }
+
+    /// All that this version of a file holds.
+    async fn contents(&self, now: &FileNow) -> Result<Vec<u8>, GatewayError> {
+        // In parts: each is there twice for a moment.
+        const PART: u64 = 64 * 1024 * 1024;
+        let size = now.size;
+        let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         while (data.len() as u64) < size {
             let offset = data.len() as u64;
             let part = self.gateway.read(NfsReadRequest {
@@ -627,7 +660,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 namespace_id: self.namespace_id,
                 composition_id: now.object,
                 offset,
-                count: u32::try_from(size - offset).unwrap_or(u32::MAX),
+                count: u32::try_from((size - offset).min(PART)).unwrap_or(u32::MAX),
                 surface: ReadSurface::PosixFloorMet,
             });
             let part = part.await?.data;
@@ -637,7 +670,7 @@ impl<G: GatewayOps> NfsContext<G> {
             }
             data.extend_from_slice(&part);
         }
-        Ok((now.object, data))
+        Ok(data)
     }
 
     /// Before the data goes that a client has to send again.
@@ -670,6 +703,11 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         fh: &FileHandle,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        if let Ok(file) = self.file_of(fh) {
+            if let Some(buffer) = self.buffers().get_mut(&file) {
+                buffer.asked = buffer.writes;
+            }
+        }
         self.flush_for(fh, &For::Writer).await
     }
 
@@ -717,6 +755,42 @@ impl<G: GatewayOps> NfsContext<G> {
         }
     }
 
+    /// While a write waits for room: store what is held, oldest first.
+    pub(crate) async fn make_room(&self) {
+        const AT_ONCE: usize = 8;
+        let mut held: Vec<_> = {
+            let buffers = self.buffers();
+            buffers.iter().map(|(file, b)| (b.since, *file)).collect()
+        };
+        held.sort_unstable_by_key(|(since, _)| *since);
+        let store = |(_, file)| async move {
+            // One that is locked is being stored, or read.
+            if self.names.is_held(&lock_of(file)) {
+                return;
+            }
+            let Some(by) = self.memory.is_wanted_from(self.tenant_id) else {
+                return;
+            };
+            match self.buffers().get_mut(&file) {
+                Some(buffer) if buffer.may_go(by) => buffer.room.set_leaving(true),
+                _ => return,
+            }
+            let _ = self.store_written(&file_handle(file)).await;
+            if let Some(buffer) = self.buffers().get_mut(&file) {
+                buffer.room.set_leaving(false);
+            }
+            self.memory.look_again();
+        };
+        futures::stream::iter(held)
+            .for_each_concurrent(AT_ONCE, store)
+            .await;
+    }
+
+    /// The node's memory for unstored writes.
+    pub(crate) fn memory(&self) -> &Arc<WriteMemory> {
+        &self.memory
+    }
+
     /// [`Self::flush_writes`] for a caller that has locked the file.
     async fn flush_locked(
         &self,
@@ -741,13 +815,15 @@ impl<G: GatewayOps> NfsContext<G> {
                     match who {
                         // Its writer may be gone, and has written before the
                         // other one stored the file. One that is not gone
-                        // sends it again.
-                        For::Others => return Err(GatewayError::FileChanged),
+                        // sends it again, or asks for it already.
+                        For::Others if !self.is_asked_for(file) => {
+                            return Err(GatewayError::FileChanged);
+                        }
                         For::Edit(edit) => {
                             self.only(file, edit).await?;
                             continue;
                         }
-                        For::Writer => self.change_again(file).await?,
+                        _ => self.change_again(file).await?,
                     }
                     edit = edit.or(sent.edit);
                     continue;
@@ -763,6 +839,9 @@ impl<G: GatewayOps> NfsContext<G> {
                 // Written while the file was stored, so not in it.
                 buffer.sent = None;
                 buffer.from = sent.id;
+                if buffer.asked <= sent.writes {
+                    buffer.asked = 0;
+                }
             } else {
                 buffers.remove(&file);
             }
@@ -774,31 +853,57 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     /// As [`Self::change_again`] for one change. What else is in the buffer is
-    /// dropped, as in a flush that no writer asked for.
+    /// dropped, as in a flush that no writer asked for, but not before the file
+    /// is there to be changed.
     async fn only(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), GatewayError> {
+        let mut now = self.now_in_room(file, |size| edit.needs(size)).await?;
+        now.size = edit.keeps(now.size);
+        let data = self.contents(&now).await.map_err(ask_again)?;
         {
             let mut buffers = self.buffers();
-            if buffers.get(&file).is_some_and(|b| b.writes > 1) {
-                self.renew_verifier();
+            let Some(old) = buffers.remove(&file) else {
+                return Err(no_room());
+            };
+            if old.asked == 0 {
+                if old.writes > 1 {
+                    self.renew_verifier();
+                }
+                buffers.insert(file, WriteBuffer::new(&now, data, old.room, edit));
+                return Ok(());
             }
-            buffers.remove(&file);
+            buffers.insert(file, old);
         }
-        self.edit_locked(file, edit).await.map_err(|e| match e {
-            GatewayError::Upstream(why) => GatewayError::ServiceUnavailable(why),
-            e => e,
-        })
+        // A COMMIT came while the file was read. What it waits for stays.
+        self.change_again(file).await
+    }
+
+    /// The version of a file that is held already, with room for what it
+    /// `needs`. It does not wait: storing the file is what makes room.
+    async fn now_in_room(
+        &self,
+        file: CompositionId,
+        needs: impl Fn(u64) -> u64,
+    ) -> Result<FileNow, GatewayError> {
+        let now = self.now(file).await.map_err(ask_again)?;
+        let size = needs(now.size);
+        if size > self.memory.largest_file() {
+            return Err(GatewayError::FileTooLarge);
+        }
+        if let Some(buffer) = self.buffers().get_mut(&file) {
+            if !buffer.room.grow_over(size) {
+                return Err(no_room());
+            }
+        }
+        Ok(now)
     }
 
     /// Another node, or another surface, stored the file since this buffer was
     /// loaded, so the log refused what was made from it. The clients changed
     /// parts of the file: change them in the file as it is now.
     async fn change_again(&self, file: CompositionId) -> Result<(), GatewayError> {
-        let now = self.contents(file, true).await;
-        let (from, data) = now.map_err(|e| match e {
-            // The clients' data waits here for a read that succeeds.
-            GatewayError::Upstream(why) => GatewayError::ServiceUnavailable(why),
-            e => e,
-        })?;
+        let now = self.now_in_room(file, |size| size).await?;
+        let data = self.contents(&now).await.map_err(ask_again)?;
+        let from = now.object;
         if let Some(buffer) = self.buffers().get_mut(&file) {
             let later = std::mem::take(&mut buffer.changes);
             let sent = buffer.sent.take();
@@ -808,6 +913,12 @@ impl<G: GatewayOps> NfsContext<G> {
             buffer.from = from;
         }
         Ok(())
+    }
+
+    /// Whether a client asked for what is in the buffer to be stored, and it is
+    /// not yet.
+    fn is_asked_for(&self, file: CompositionId) -> bool {
+        self.buffers().get(&file).is_some_and(|b| b.asked > 0)
     }
 
     /// What to store of the file next. What was sent and had no answer comes
@@ -1567,7 +1678,44 @@ enum Edit<'a> {
     Size(usize),
 }
 
+/// The name of a file's lock. No other name has a NUL in it.
+fn lock_of(file: CompositionId) -> String {
+    format!("\0{}", file.0)
+}
+
 impl Edit<'_> {
+    /// How large the file is while a file of `size` bytes is changed.
+    fn needs(&self, size: u64) -> u64 {
+        match self {
+            Edit::Write(..) => self.end().max(size),
+            // Without what is cut off.
+            Edit::Size(_) => self.end(),
+        }
+    }
+
+    /// How much of a file of `size` bytes is still in it.
+    fn keeps(&self, size: u64) -> u64 {
+        match self {
+            Edit::Write(..) => size,
+            Edit::Size(to) => size.min(*to as u64),
+        }
+    }
+
+    /// The data in it.
+    fn bytes(&self) -> usize {
+        match self {
+            Edit::Write(_, data) => data.len(),
+            Edit::Size(_) => 0,
+        }
+    }
+
+    /// How large the file is afterwards, at least.
+    fn end(&self) -> u64 {
+        match self {
+            Edit::Write(end, _) | Edit::Size(end) => *end as u64,
+        }
+    }
+
     fn into_owned(self) -> Edit<'static> {
         match self {
             Edit::Write(end, data) => Edit::Write(end, Cow::Owned(data.into_owned())),
@@ -1645,6 +1793,8 @@ struct WriteBuffer {
     from: CompositionId,
     /// The whole file.
     data: Arc<Vec<u8>>,
+    /// The room for the largest size that it had.
+    room: Room,
     /// What clients changed in it since it was sent last.
     changes: Changes,
     /// How many changes are in it.
@@ -1653,6 +1803,40 @@ struct WriteBuffer {
     sent: Option<Sent>,
     /// When it was made.
     since: Instant,
+    /// When it was changed last.
+    last: Instant,
+    /// Bytes that clients wrote into it.
+    written: u64,
+    /// How many of its changes a client asked for with a COMMIT that has not
+    /// stored them yet: that client waits, or was told to ask again.
+    asked: u64,
+}
+
+/// The clients' data waits here for a read that succeeds.
+fn ask_again(e: GatewayError) -> GatewayError {
+    match e {
+        GatewayError::Upstream(why) => GatewayError::ServiceUnavailable(why),
+        e => e,
+    }
+}
+
+/// Why a file was not changed.
+enum Stop {
+    /// There is no room now, or never. Nothing has happened.
+    Full(Full),
+    Failed(GatewayError),
+}
+
+impl From<Full> for Stop {
+    fn from(full: Full) -> Self {
+        Self::Full(full)
+    }
+}
+
+impl From<GatewayError> for Stop {
+    fn from(e: GatewayError) -> Self {
+        Self::Failed(e)
+    }
 }
 
 /// Whom a buffer is stored for. It matters when the log refuses it, because the
@@ -1663,7 +1847,7 @@ enum For {
     Writer,
     /// A client that waits for this change: that one goes into the file.
     Edit(Edit<'static>),
-    /// Anybody else: nothing does.
+    /// Anybody else: nothing does, unless such a client waits.
     Others,
 }
 
@@ -1686,6 +1870,53 @@ struct Sent {
 }
 
 impl WriteBuffer {
+    /// The file as it is `now`, with the `data` in it, and one change.
+    fn new(now: &FileNow, data: Vec<u8>, mut room: Room, edit: &Edit<'_>) -> Self {
+        // It is no longer the buffer that was about to go.
+        room.set_leaving(false);
+        let mut buffer = Self {
+            from: now.object,
+            data: Arc::new(data),
+            room,
+            changes: Changes::default(),
+            writes: 0,
+            sent: None,
+            since: Instant::now(),
+            last: Instant::now(),
+            written: 0,
+            asked: 0,
+        };
+        buffer.apply(edit);
+        buffer
+    }
+
+    /// Have room for the edit.
+    fn grow(&mut self, edit: &Edit<'_>) -> Result<(), Full> {
+        if self.room.is_leaving() {
+            return Err(Full::Leaving);
+        }
+        if self.may_go(Wanted::Here) {
+            self.room.grow(edit.end())
+        } else {
+            self.room.grow_in_turn(edit.end())
+        }
+    }
+
+    /// Whether its turn is over, so that it may be stored to make room. If a
+    /// file went at once, clients that write to more than there is room for
+    /// would have their files stored and read again for every write.
+    /// Another tenant does not wait that long.
+    fn may_go(&self, wanted: Wanted) -> bool {
+        const IDLE: Duration = Duration::from_secs(1);
+        let long = match wanted {
+            Wanted::Here => Duration::from_secs(10),
+            Wanted::Elsewhere => Duration::from_secs(1),
+        };
+        self.written >= self.data.len() as u64 / 4
+            || self.last.elapsed() >= IDLE
+            || self.since.elapsed() >= long
+    }
+
     fn apply(&mut self, edit: &Edit<'_>) {
         self.changes.note(edit);
         // Copies the file only while a flush of it is under way.
@@ -1700,6 +1931,8 @@ impl WriteBuffer {
             Edit::Size(size) => file.resize(*size, 0),
         }
         self.writes += 1;
+        self.written += edit.bytes() as u64;
+        self.last = Instant::now();
     }
 }
 
@@ -1912,9 +2145,13 @@ mod tests {
     use crate::mem_gateway::InMemoryGateway;
     use crate::nfs::NfsGateway;
     use kiseki_chunk::store::ChunkStore;
+    use kiseki_chunk::{AsyncChunkOps, ChunkError};
+    use kiseki_common::ids::ChunkId;
     use kiseki_common::tenancy::KeyEpoch;
     use kiseki_composition::composition::CompositionStore;
+    use kiseki_crypto::envelope::Envelope;
     use kiseki_crypto::keys::SystemMasterKey;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn ctx() -> NfsContext<InMemoryGateway> {
         context_over(gateway())
@@ -1933,6 +2170,10 @@ mod tests {
     }
 
     fn gateway() -> InMemoryGateway {
+        gateway_over(kiseki_chunk::arc_async(ChunkStore::new()))
+    }
+
+    fn gateway_over(chunks: Arc<dyn AsyncChunkOps>) -> InMemoryGateway {
         let master_key = SystemMasterKey::new([0u8; 32], KeyEpoch(1));
         let store = CompositionStore::new();
         store.add_namespace(kiseki_composition::namespace::Namespace {
@@ -1947,11 +2188,7 @@ mod tests {
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
             read_staleness_pref_ms: None,
         });
-        InMemoryGateway::new(
-            store,
-            kiseki_chunk::arc_async(ChunkStore::new()),
-            master_key,
-        )
+        InMemoryGateway::new(store, chunks, master_key)
     }
 
     /// What a client wrote and never committed is stored once it is old.
@@ -1968,6 +2205,670 @@ mod tests {
         assert!(!writer.holds_clear_text());
         let other = context_over(gw);
         assert_eq!(other.getattr(&fh).await.unwrap().size, 4);
+    }
+
+    type Node = std::sync::Arc<NfsContext<std::sync::Arc<InMemoryGateway>>>;
+
+    /// One server's file layers, one for each of two clients that write.
+    fn two_with_room(bytes: u64) -> (std::sync::Arc<WriteMemory>, [Node; 2]) {
+        let gw = std::sync::Arc::new(gateway().with_write_memory(bytes));
+        let two = [(); 2].map(|()| std::sync::Arc::new(context_over(std::sync::Arc::clone(&gw))));
+        (gw.write_memory(), two)
+    }
+
+    /// A store that takes 20 ms for a chunk of 1,000 bytes or more, and counts
+    /// the bytes.
+    struct Slow {
+        inner: Arc<dyn AsyncChunkOps>,
+        stored: AtomicUsize,
+        /// Reads wait as long as somebody has this.
+        reading: tokio::sync::RwLock<()>,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncChunkOps for Slow {
+        async fn write_chunk(&self, chunk: Envelope, pool: &str) -> Result<bool, ChunkError> {
+            self.stored
+                .fetch_add(chunk.ciphertext.len(), Ordering::Relaxed);
+            if chunk.ciphertext.len() >= 1_000 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            self.inner.write_chunk(chunk, pool).await
+        }
+        async fn read_chunk(&self, id: &ChunkId, len: Option<u64>) -> Result<Envelope, ChunkError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let _reading = self.reading.read().await;
+            self.inner.read_chunk(id, len).await
+        }
+        async fn increment_refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+            self.inner.increment_refcount(id).await
+        }
+        async fn try_increment_if_exists(&self, id: &ChunkId) -> Result<Option<u64>, ChunkError> {
+            self.inner.try_increment_if_exists(id).await
+        }
+        async fn decrement_refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+            self.inner.decrement_refcount(id).await
+        }
+        async fn set_retention_hold(&self, id: &ChunkId, name: &str) -> Result<(), ChunkError> {
+            self.inner.set_retention_hold(id, name).await
+        }
+        async fn release_retention_hold(&self, id: &ChunkId, name: &str) -> Result<(), ChunkError> {
+            self.inner.release_retention_hold(id, name).await
+        }
+        async fn gc(&self) -> u64 {
+            self.inner.gc().await
+        }
+        async fn refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+            self.inner.refcount(id).await
+        }
+    }
+
+    type Files = Arc<NfsContext<Arc<InMemoryGateway>>>;
+
+    /// A server with a slow store that makes room.
+    fn slow_server(bytes: u64) -> (Arc<Slow>, Arc<WriteMemory>, Files) {
+        let slow = Arc::new(Slow {
+            inner: kiseki_chunk::arc_async(ChunkStore::new()),
+            stored: AtomicUsize::new(0),
+            reading: tokio::sync::RwLock::new(()),
+            reads: AtomicUsize::new(0),
+        });
+        let gw = gateway_over(Arc::clone(&slow) as _).with_write_memory(bytes);
+        let gw = Arc::new(gw);
+        let files = Arc::new(context_over(Arc::clone(&gw)));
+        crate::nfs_server::watch(&files);
+        (slow, gw.write_memory(), files)
+    }
+
+    /// As a client does that is told to ask again: but not for ever.
+    async fn ask<T, F: std::future::Future<Output = Result<T, GatewayError>>>(
+        f: impl Fn() -> F,
+    ) -> T {
+        let began = Instant::now();
+        loop {
+            match f().await {
+                Err(GatewayError::ServiceUnavailable(_)) => {}
+                done => return done.unwrap(),
+            }
+            assert!(began.elapsed() < Duration::from_secs(20), "never any room");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Clients that write into a file all the time do not keep its room from
+    /// others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_written_in_place_gives_its_room_back() {
+        let (_, memory, at) = slow_server(20_000);
+        let busy = new_file(&at, "busy").await;
+        at.buffer_write(&busy, 0, &[1; 9_000]).await.unwrap();
+        let writers: Vec<_> = (0..4_u64)
+            .map(|i| {
+                let at = Arc::clone(&at);
+                tokio::spawn(async move {
+                    loop {
+                        ask(|| at.buffer_write(&busy, i * 100, &[2; 100])).await;
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        for i in 0..5 {
+            let other = new_file(&at, &format!("{i}")).await;
+            ask(|| at.buffer_write(&other, 0, &[3; 2_000])).await;
+            at.commit_writes(&other).await.unwrap();
+        }
+        for writer in &writers {
+            assert!(!writer.is_finished());
+            writer.abort();
+        }
+        assert!(memory.held() <= 10_000);
+    }
+
+    /// Many small files do not keep a large one waiting for ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_large_file_gets_its_turn() {
+        let (_, _, at) = slow_server(20_000);
+        let large = new_file(&at, "large").await;
+        ask(|| at.write_at(&large, 0, &[1; 9_000], 2)).await;
+        let small: Vec<_> = (0..16)
+            .map(|i| {
+                let at = Arc::clone(&at);
+                tokio::spawn(async move {
+                    for n in 0..u32::MAX {
+                        let fh = new_file(&at, &format!("{i}-{n}")).await;
+                        ask(|| at.buffer_write(&fh, 0, &[2; 1_000])).await;
+                        ask(|| at.commit_writes(&fh)).await;
+                    }
+                })
+            })
+            .collect();
+        for i in 0..5 {
+            ask(|| at.buffer_write(&large, i, b"x")).await;
+            ask(|| at.commit_writes(&large)).await;
+        }
+        for client in &small {
+            assert!(!client.is_finished());
+            client.abort();
+        }
+    }
+
+    /// Two streams that do not fit take turns. If each evicted the other at
+    /// every write, much more would be stored than was written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streams_take_turns() {
+        const PARTS: u64 = 90;
+        let (slow, _, at) = slow_server(2_000_000);
+        let streams = [1_u8, 2].map(|i| {
+            let at = Arc::clone(&at);
+            tokio::spawn(async move {
+                let fh = new_file(&at, &format!("{i}")).await;
+                let part = [i; 10_000];
+                for n in 0..PARTS {
+                    ask(|| at.buffer_write(&fh, n * 10_000, &part)).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                ask(|| at.commit_writes(&fh)).await;
+                let got = at.read(&fh, 0, 1_000_000).await.unwrap().data;
+                assert!(got == vec![i; 900_000], "stream {i}");
+            })
+        });
+        for stream in streams {
+            stream.await.unwrap();
+        }
+        let stored = slow.stored.load(Ordering::Relaxed);
+        assert!(stored < 10 * 1_800_000, "{stored} bytes stored");
+    }
+
+    /// Files that all changed on another node: their COMMITs load them again,
+    /// and only one at a time goes over the limit for that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commits_of_changed_files_do_not_take_the_node() {
+        let (_, memory, at) = slow_server(20_000);
+        let mut files = Vec::new();
+        for i in 0..16 {
+            let name = format!("{i}");
+            let fh = new_file(&at, &name).await;
+            at.buffer_write(&fh, 0, b"x").await.unwrap();
+            let put = elsewhere(&name, vec![7; 9_000]);
+            at.gateway.write(put).await.unwrap();
+            files.push(fh);
+        }
+        let before = at.write_verifier();
+        let commits =
+            futures::future::join_all(files.iter().map(|fh| ask(|| at.commit_writes(fh))));
+        tokio::pin!(commits);
+        let mut most = 0;
+        loop {
+            tokio::select! {
+                _ = &mut commits => break,
+                () = tokio::time::sleep(Duration::from_millis(1)) => most = most.max(memory.held()),
+            }
+        }
+        assert!(most > 10_000, "{most}: they were not at work together");
+        assert!(most <= 20_000 + 10_000, "{most} bytes held");
+        // Before its COMMIT came, a file may have been stored to make room, and
+        // then its client has to write again.
+        let told = at.write_verifier() != before;
+        for fh in &files {
+            let got = at.read(fh, 0, 10_000).await.unwrap().data;
+            assert_eq!((got[1], got.len()), (7, 9_000));
+            assert!(got[0] == b'x' || told);
+        }
+        assert_eq!(memory.held(), 0);
+    }
+
+    /// Whoever was told to ask again keeps what was written, also when the file
+    /// is stored because somebody else waits for room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_commit_keeps_the_data() {
+        let (_, memory, at) = slow_server(20_000);
+        let first = new_file(&at, "first").await;
+        at.buffer_write(&first, 0, &[1; 9_000]).await.unwrap();
+        // It takes the one place over the limit.
+        let put = elsewhere("first", vec![7; 10_000]);
+        at.gateway.write(put).await.unwrap();
+        let fh = new_file(&at, "f").await;
+        at.buffer_write(&fh, 0, b"x").await.unwrap();
+        let put = elsewhere("f", vec![7; 9_000]);
+        at.gateway.write(put).await.unwrap();
+        let before = at.write_verifier();
+        let (_, refused) = tokio::join!(at.commit_writes(&first), at.commit_writes(&fh));
+        assert!(
+            matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+            "{refused:?}"
+        );
+        // A large file makes the server store `f`.
+        let other = new_file(&at, "other").await;
+        ask(|| at.buffer_write(&other, 0, &[3; 10_000])).await;
+        assert_eq!(memory.held(), 10_000);
+        assert_eq!(at.write_verifier(), before);
+        let got = at.read(&fh, 0, 10_000).await.unwrap().data;
+        assert_eq!((got[0], got[1], got.len()), (b'x', 7, 9_000));
+    }
+
+    fn buffer_with(data: Vec<u8>) -> WriteBuffer {
+        let file = CompositionId(uuid::Uuid::nil());
+        WriteBuffer {
+            from: file,
+            data: Arc::new(data),
+            room: WriteMemory::new(0).room(tenant(), file),
+            changes: Changes::default(),
+            writes: 0,
+            sent: None,
+            since: Instant::now(),
+            last: Instant::now(),
+            written: 0,
+            asked: 0,
+        }
+    }
+
+    fn ago(seconds: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(seconds))
+            .unwrap()
+    }
+
+    /// A turn is long for the tenant's own files, and short if another tenant
+    /// waits.
+    #[test]
+    fn a_turn_ends() {
+        let turn = |change: fn(&mut WriteBuffer)| {
+            let mut buffer = buffer_with(vec![0; 400]);
+            change(&mut buffer);
+            [Wanted::Here, Wanted::Elsewhere].map(|w| buffer.may_go(w))
+        };
+        assert_eq!(turn(|_| ()), [false, false]);
+        assert_eq!(turn(|b| b.written = 99), [false, false]);
+        assert_eq!(turn(|b| b.written = 100), [true, true]);
+        assert_eq!(turn(|b| b.last = ago(1)), [true, true]);
+        assert_eq!(turn(|b| b.since = ago(1)), [false, true]);
+        assert_eq!(turn(|b| b.since = ago(10)), [true, true]);
+    }
+
+    /// A small change to a large file does not have it stored at once because
+    /// another one waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_has_its_turn() {
+        let (memory, [at, _]) = two_with_room(2_000);
+        let fh = new_file(&at, "f").await;
+        let file = at.file_of(&fh).unwrap();
+        at.write_at(&fh, 0, &[1; 800], 2).await.unwrap();
+        at.buffer_write(&fh, 0, b"x").await.unwrap();
+        let mut next = memory.room(tenant(), CompositionId(uuid::Uuid::new_v4()));
+        assert!(next.grow(500).is_err());
+        at.make_room().await;
+        assert!(at.buffers().contains_key(&file));
+        at.buffers().get_mut(&file).unwrap().last = ago(1);
+        at.make_room().await;
+        assert!(!at.buffers().contains_key(&file));
+        next.grow(500).unwrap();
+    }
+
+    /// Clients that store each write at once, several at a time, are always at
+    /// work on their file. It gives its room back all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_stable_writes_give_the_room_back() {
+        let (_, _, at) = slow_server(20_000);
+        let busy = new_file(&at, "busy").await;
+        at.write_at(&busy, 0, &[1; 10_000], 2).await.unwrap();
+        let writers: Vec<_> = (0..4_u64)
+            .map(|i| {
+                let at = Arc::clone(&at);
+                tokio::spawn(async move {
+                    loop {
+                        ask(|| at.write_at(&busy, i * 100, &[2; 100], 2)).await;
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for i in 0..5 {
+            let other = new_file(&at, &format!("{i}")).await;
+            ask(|| at.buffer_write(&other, 0, &[3; 200])).await;
+            at.commit_writes(&other).await.unwrap();
+        }
+        for writer in &writers {
+            assert!(!writer.is_finished());
+            writer.abort();
+        }
+    }
+
+    /// A COMMIT that comes while the file is being stored to make room counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_during_an_eviction_keeps_the_data() {
+        let (_, _, at) = slow_server(20_000);
+        let fh = new_file(&at, "f").await;
+        at.buffer_write(&fh, 0, b"x").await.unwrap();
+        let put = elsewhere("f", vec![7; 900]);
+        at.gateway.write(put).await.unwrap();
+        let before = at.write_verifier();
+        // First the eviction waits for the file, and then the COMMIT.
+        let locked = at.lock_file(at.file_of(&fh).unwrap()).await;
+        let soon = || tokio::time::sleep(Duration::from_millis(5));
+        let committed = async {
+            soon().await;
+            at.commit_writes(&fh).await
+        };
+        let unlock = async {
+            soon().await;
+            soon().await;
+            drop(locked);
+        };
+        let (evicted, committed, ()) = tokio::join!(at.store_written(&fh), committed, unlock);
+        assert!(evicted.unwrap());
+        committed.unwrap();
+        assert_eq!(at.write_verifier(), before);
+        let got = at.read(&fh, 0, 10_000).await.unwrap().data;
+        assert_eq!((got[0], got[1], got.len()), (b'x', 7, 900));
+    }
+
+    /// Several writes to one stored file at once load it once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writers_of_one_file_share_its_room() {
+        let (_, memory, at) = slow_server(20_000);
+        let fh = new_file(&at, "f").await;
+        at.write_at(&fh, 0, &[1; 6_000], 2).await.unwrap();
+        for stable in [0, 2] {
+            let writes = (0..16).map(|i| at.write_at(&fh, i * 100, &[2; 100], stable));
+            let writes = futures::future::try_join_all(writes);
+            tokio::pin!(writes);
+            let mut most = 0;
+            loop {
+                tokio::select! {
+                    done = &mut writes => break drop(done.unwrap()),
+                    () = tokio::time::sleep(Duration::from_millis(1)) => most = most.max(memory.held()),
+                }
+            }
+            assert!(most <= 6_000, "{most} bytes held");
+            at.commit_writes(&fh).await.unwrap();
+            // Nothing of it is in the way of the next one.
+            let other = new_file(&at, &format!("{stable}")).await;
+            at.buffer_write(&other, 0, &[3; 10_000]).await.unwrap();
+            at.commit_writes(&other).await.unwrap();
+        }
+    }
+
+    /// A stable write or a SETATTR that is refused says nothing about what
+    /// others wrote to the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_size_drops_nothing() {
+        let (memory, [at, _]) = two_with_room(2_000);
+        let fh = new_file(&at, "f").await;
+        at.buffer_write(&fh, 0, &[1; 700]).await.unwrap();
+        let before = at.write_verifier();
+        let far = at.write_at(&fh, 1_000, b"x", 2).await.map(drop);
+        for refused in [far, at.set_size(&fh, 1_001).await] {
+            assert!(matches!(refused, Err(GatewayError::FileTooLarge)));
+        }
+        assert_eq!((memory.held(), at.write_verifier()), (700, before));
+        at.commit_writes(&fh).await.unwrap();
+        assert_eq!(at.getattr(&fh).await.unwrap().size, 700);
+    }
+
+    /// The file was stored elsewhere, and the log refuses a stable write to it.
+    /// What others wrote goes only if that write can be made again, and stays
+    /// if a COMMIT waits for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_contested_write_drops_nothing_for_nothing() {
+        for (asked, full) in [(false, false), (false, true), (true, false)] {
+            let (memory, [at, _]) = two_with_room(2_000);
+            let fh = new_file(&at, "f").await;
+            let file = at.file_of(&fh).unwrap();
+            at.buffer_write(&fh, 0, &[1; 104]).await.unwrap();
+            let put = elsewhere("f", vec![7; 600]);
+            at.gateway.write(put).await.unwrap();
+            if asked {
+                at.buffers().get_mut(&file).unwrap().asked = 1;
+            }
+            // Another file has the tenant's room, and maybe goes over it.
+            let mut large = memory.room(tenant(), CompositionId(uuid::Uuid::new_v4()));
+            large.grow(890).unwrap();
+            assert!(large.grow_over(if full { 1_000 } else { 890 }));
+            let before = at.write_verifier();
+            let answer = at.write_at(&fh, 100, b"mine", 2).await;
+            let kept = at.write_verifier() == before;
+            if full {
+                assert!(matches!(answer, Err(GatewayError::ServiceUnavailable(_))));
+                assert!(kept);
+                assert_eq!(at.buffers()[&file].data[..100], [1; 100]);
+                continue;
+            }
+            answer.unwrap();
+            assert_eq!(kept, asked);
+            let got = at.read(&fh, 0, 1_000).await.unwrap().data;
+            assert_eq!((&got[100..104], got.len()), (&b"mine"[..], 600));
+            assert_eq!(got[..100], [if asked { 1 } else { 7 }; 100]);
+        }
+    }
+
+    /// So is what a COMMIT waits for that comes while the file is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_during_a_contested_write_keeps_the_data() {
+        let (slow, _, at) = slow_server(200_000);
+        let fh = new_file(&at, "f").await;
+        at.buffer_write(&fh, 0, &[1; 100]).await.unwrap();
+        let put = elsewhere("f", vec![7; 9_000]);
+        at.gateway.write(put).await.unwrap();
+        let verifier = at.write_verifier();
+        let stop = slow.reading.write().await;
+        let write = at.write_at(&fh, 200, b"mine", 2);
+        let commit = async {
+            while slow.reads.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let commit = at.commit_writes(&fh);
+            tokio::pin!(commit);
+            assert!(futures::poll!(&mut commit).is_pending());
+            drop(stop);
+            commit.await
+        };
+        let (write, commit) = tokio::join!(write, commit);
+        write.unwrap();
+        commit.unwrap();
+        let got = at.read(&fh, 0, 10_000).await.unwrap().data;
+        assert_eq!((got[0], &got[200..204], got[300]), (1, &b"mine"[..], 7));
+        assert_eq!(at.write_verifier(), verifier);
+    }
+
+    /// While a write waits for room, others can store the file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_waits_has_nothing_locked() {
+        let (memory, [at, _]) = two_with_room(2_000);
+        let fh = new_file(&at, "f").await;
+        at.buffer_write(&fh, 0, &[1; 100]).await.unwrap();
+        let mut large = memory.room(tenant(), CompositionId(uuid::Uuid::new_v4()));
+        large.grow(800).unwrap();
+        let write = at.write_at(&fh, 100, &[2; 200], 2);
+        let commit = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let began = Instant::now();
+            at.commit_writes(&fh).await.unwrap();
+            began.elapsed()
+        };
+        let (write, took) = tokio::join!(write, commit);
+        assert!(matches!(write, Err(GatewayError::ServiceUnavailable(_))));
+        assert!(took < Duration::from_millis(300), "{took:?}");
+    }
+
+    /// A file that could not be stored to make room takes writes again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_does_not_go_takes_writes() {
+        let (memory, [at, _]) = two_with_room(2_000);
+        let fh = new_file(&at, "f").await;
+        let file = at.file_of(&fh).unwrap();
+        at.buffer_write(&fh, 0, &[1; 100]).await.unwrap();
+        let put = elsewhere("f", vec![7; 600]);
+        at.gateway.write(put).await.unwrap();
+        at.buffers().get_mut(&file).unwrap().asked = 1;
+        // The one file that may go over the limit is another one.
+        let room = || memory.room(tenant(), CompositionId(uuid::Uuid::new_v4()));
+        let (mut large, mut next) = (room(), room());
+        large.grow(800).unwrap();
+        assert!(large.grow_over(1_000));
+        assert!(next.grow(1).is_err());
+        at.make_room().await;
+        assert!(at.buffers().contains_key(&file));
+        at.buffer_write(&fh, 0, b"x").await.unwrap();
+    }
+
+    /// Two files that fill the memory, and a client that extends each and
+    /// waits for that: neither keeps the other from being stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stable_writes_do_not_wait_for_each_other() {
+        let (_, memory, at) = slow_server(20_000);
+        let files = [new_file(&at, "1").await, new_file(&at, "2").await];
+        for fh in &files {
+            at.buffer_write(fh, 0, &[1; 5_000]).await.unwrap();
+        }
+        let [one, two] = files
+            .each_ref()
+            .map(|fh| at.write_at(fh, 5_000, &[2; 100], 2));
+        let (one, two) = tokio::join!(one, two);
+        assert_eq!((one.unwrap(), two.unwrap()), (2, 2));
+        assert_eq!(memory.held(), 0);
+        for fh in &files {
+            assert_eq!(at.getattr(fh).await.unwrap().size, 5_100);
+        }
+    }
+
+    /// What is cut off is not loaded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_is_too_large_can_be_cut_off() {
+        let (memory, [at, _]) = two_with_room(1_000);
+        let fh = new_file(&at, "f").await;
+        let put = elsewhere("f", (0..900_u32).map(|i| i.to_le_bytes()[0]).collect());
+        at.gateway.write(put).await.unwrap();
+        let longer = at.buffer_write(&fh, 900, b"x").await;
+        assert!(matches!(longer, Err(GatewayError::FileTooLarge)));
+        at.set_size(&fh, 100).await.unwrap();
+        let got = at.read(&fh, 0, 1_000).await.unwrap().data;
+        assert_eq!(got, (0..100).collect::<Vec<u8>>());
+        assert_eq!(memory.held(), 0);
+    }
+
+    async fn new_file<G: GatewayOps>(at: &NfsContext<G>, name: &str) -> FileHandle {
+        let made = at.open_or_create(name, CreateHow::Guarded).await;
+        made.unwrap()
+    }
+
+    /// A-E4: one byte far out in a file takes the file's whole size here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_larger_than_a_tenants_share_is_refused() {
+        let (memory, [at, _]) = two_with_room(2_000);
+        let fh = new_file(&at, "f").await;
+        let far = at.buffer_write(&fh, 1_000, b"x").await;
+        assert!(matches!(far, Err(GatewayError::FileTooLarge)), "{far:?}");
+        let long = at.set_size(&fh, 1_001).await;
+        assert!(matches!(long, Err(GatewayError::FileTooLarge)), "{long:?}");
+        assert_eq!(memory.held(), 0);
+        at.buffer_write(&fh, 999, b"x").await.unwrap();
+        assert_eq!(memory.held(), 1_000);
+        // It grows no further, and keeps what it has.
+        let more = at.buffer_write(&fh, 1_000, b"y").await;
+        assert!(matches!(more, Err(GatewayError::FileTooLarge)), "{more:?}");
+        at.commit_writes(&fh).await.unwrap();
+        assert_eq!(memory.held(), 0);
+        assert_eq!(at.getattr(&fh).await.unwrap().size, 1_000);
+    }
+
+    /// With nobody to make room, a writer is told to ask again. What others
+    /// wrote stays, and the same write succeeds once that is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_without_room_is_to_be_asked_again() {
+        let (memory, [a, b]) = two_with_room(2_000);
+        let (one, two) = (new_file(&a, "1").await, new_file(&b, "2").await);
+        a.buffer_write(&one, 0, &[1; 700]).await.unwrap();
+        b.buffer_write(&two, 0, &[2; 300]).await.unwrap();
+        for (file, offset) in [(&two, 300), (&one, 700)] {
+            let at = if *file == two { &b } else { &a };
+            let full = at.buffer_write(file, offset, &[3]).await;
+            let again = matches!(full, Err(GatewayError::ServiceUnavailable(_)));
+            assert!(again, "{full:?}");
+        }
+        assert_eq!(memory.held(), 1_000);
+        a.commit_writes(&one).await.unwrap();
+        b.buffer_write(&two, 300, &[3]).await.unwrap();
+        b.commit_writes(&two).await.unwrap();
+        assert_eq!(memory.held(), 0);
+        for (file, size) in [(one, 700), (two, 301)] {
+            assert_eq!(a.getattr(&file).await.unwrap().size, size);
+        }
+    }
+
+    /// The server stores what clients have not committed when others need the
+    /// room, in whichever namespace it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_server_makes_room() {
+        let (memory, both) = two_with_room(2_000);
+        for at in &both {
+            crate::nfs_server::watch(at);
+        }
+        let mut files = Vec::new();
+        for i in 0..12_u8 {
+            let at = &both[usize::from(i % 2)];
+            let fh = new_file(at, &format!("{i}")).await;
+            // In two parts: the second finds a buffer, or that it is stored.
+            for part in [0, 200] {
+                at.buffer_write(&fh, part, &[i; 200]).await.unwrap();
+                assert!(memory.held() <= 1_000);
+            }
+            files.push(fh);
+        }
+        for (i, fh) in files.iter().enumerate() {
+            let at = &both[i % 2];
+            at.commit_writes(fh).await.unwrap();
+            let got = at.read(fh, 0, 1_000).await.unwrap().data;
+            assert_eq!(got, vec![u8::try_from(i).unwrap(); 400], "file {i}");
+        }
+        assert_eq!(memory.held(), 0);
+    }
+
+    /// Another node made the file larger than what one tenant may take here:
+    /// the changes that wait here are given up, and the client is told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_grew_elsewhere_does_not_take_the_node() {
+        let (memory, [at, _]) = two_with_room(2_000);
+        let fh = new_file(&at, "f").await;
+        at.buffer_write(&fh, 0, b"here").await.unwrap();
+        at.gateway
+            .write(elsewhere("f", vec![7; 1_001]))
+            .await
+            .unwrap();
+        let before = at.write_verifier();
+        let stored = at.commit_writes(&fh).await;
+        assert!(
+            matches!(stored, Err(GatewayError::FileTooLarge)),
+            "{stored:?}"
+        );
+        assert_ne!(at.write_verifier(), before);
+        assert_eq!(memory.held(), 0);
+        // One that fits is taken in, also when others hold the rest.
+        let fh = new_file(&at, "g").await;
+        at.buffer_write(&fh, 0, b"here").await.unwrap();
+        let other = new_file(&at, "h").await;
+        at.buffer_write(&other, 0, &[1; 900]).await.unwrap();
+        at.gateway
+            .write(elsewhere("g", vec![b'7'; 800]))
+            .await
+            .unwrap();
+        at.commit_writes(&fh).await.unwrap();
+        assert_eq!(memory.held(), 900);
+        let got = at.read(&fh, 0, 10).await.unwrap().data;
+        assert_eq!(got, b"here777777");
+    }
+
+    /// A PUT of the name through S3, or on another node.
+    fn elsewhere(name: &str, data: Vec<u8>) -> NfsWriteRequest {
+        NfsWriteRequest {
+            tenant_id: tenant(),
+            namespace_id: namespace(),
+            data,
+            comp_id_override: None,
+            name: Some(name.into()),
+            continues: None,
+        }
     }
 
     /// A client that keeps a file open sends COMMIT more than once. Readers by
@@ -2318,14 +3219,7 @@ mod tests {
                 .collect();
             let sent = next(6).min(edits.len());
             let of = |data: &Vec<u8>, edits: &[Edit<'_>]| {
-                let mut buffer = WriteBuffer {
-                    from: CompositionId(uuid::Uuid::nil()),
-                    data: Arc::new(data.clone()),
-                    changes: Changes::default(),
-                    writes: 0,
-                    sent: None,
-                    since: Instant::now(),
-                };
+                let mut buffer = buffer_with(data.clone());
                 for edit in edits {
                     buffer.apply(edit);
                 }

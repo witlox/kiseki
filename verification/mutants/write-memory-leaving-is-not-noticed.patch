@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..9f4904d6 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -270,7 +270,7 @@ impl WriteMemory {
+         let mut held = self.held.lock();
+         self.settle(&mut held);
+         let mut soon = held.held.clone();
+-        for (tenant, bytes) in &held.leaving.by_tenant {
++        for (tenant, bytes) in held.leaving.by_tenant.iter().take(0) {
+             soon.take_away(*tenant, *bytes);
+         }
+         let mut ahead = Ahead::default();

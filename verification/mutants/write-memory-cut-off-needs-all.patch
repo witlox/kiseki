@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index ddda6284..1a91dea2 100644
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1689,7 +1689,7 @@ impl Edit<'_> {
+         match self {
+             Edit::Write(..) => self.end().max(size),
+             // Without what is cut off.
+-            Edit::Size(_) => self.end(),
++            Edit::Size(_) => self.end().max(size),
+         }
+     }
+ 

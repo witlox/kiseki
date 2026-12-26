@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..a58d2359 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -432,7 +432,6 @@ impl Room {
+     fn grow_in(&mut self, size: u64, turn: bool) -> Result<(), Full> {
+         let more = size.saturating_sub(self.bytes);
+         if more == 0 {
+-            self.memory.give_up_place(self.file);
+             return Ok(());
+         }
+         if size > self.memory.largest_file() {

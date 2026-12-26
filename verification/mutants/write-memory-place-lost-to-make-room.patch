@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/write_memory.rs b/crates/kiseki-gateway/src/write_memory.rs
+index 502f05a5..187089d4 100644
+--- a/crates/kiseki-gateway/src/write_memory.rs
++++ b/crates/kiseki-gateway/src/write_memory.rs
+@@ -498,7 +498,7 @@ impl Drop for Room {
+             return;
+         }
+         // One that had to go has not had what it needs.
+-        if !self.leaving {
++        if true {
+             self.memory.give_up_place(self.file);
+         }
+         self.set_leaving(false);

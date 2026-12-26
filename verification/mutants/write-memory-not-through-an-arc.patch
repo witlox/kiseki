@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/ops.rs b/crates/kiseki-gateway/src/ops.rs
+index 5401d00f..1e2dde98 100644
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -976,7 +976,7 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
+         (**self).outcome(change)
+     }
+     fn write_memory(&self) -> std::sync::Arc<crate::write_memory::WriteMemory> {
+-        (**self).write_memory()
++        crate::write_memory::WriteMemory::new(u64::MAX)
+     }
+     async fn list_named(
+         &self,
