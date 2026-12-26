@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights_kernel.rs
++++ b/crates/kiseki-common/src/rights_kernel.rs
+@@ -73,7 +73,7 @@
+ ) -> bool {
+     if by_office {
+         true
+-    } else if !list_allows || !lets_through {
++    } else if (!list_allows || !lets_through) && !(has_policy && policy_allows) {
+         false
+     } else if has_policy {
+         policy_allows

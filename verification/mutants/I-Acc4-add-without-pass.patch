@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -364,7 +364,7 @@
+         right == Right::ChangeRights && requester.tenant_admin,
+         list_allows(list, requester, right),
+         // Who makes something in a directory uses a name below it.
+-        reached && (right != Right::Add || passes(list)),
++        reached,
+         namespace.policy.is_some(),
+         namespace.policy_allows(requester, right, name),
+     )

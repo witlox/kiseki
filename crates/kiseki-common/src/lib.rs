@@ -24,6 +24,8 @@ pub mod durable_file;
 pub mod error;
 pub mod ids;
 pub mod inline_budget_kernel;
+pub mod rights;
+pub mod rights_kernel;
 pub mod shard_range_kernel;
 pub mod spiffe_san_kernel;
 pub mod tenancy;

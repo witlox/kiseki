@@ -19477,3 +19477,18 @@ Third reading, of rev 3. **Passed for step 1; for steps 2 and 3 on condition of 
 - What a node does not understand in a stored list or policy is an error and is not passed over.
 
 **Next:** this text as a pull request, then step 1 (kernel, types, Anneal unit, bridge).
+
+## Identities and rights, step 1: the decision (2026-12-26)
+
+Lemma `I-Acc4`: UNBUILT → PROVEN-ONLY. **Nothing is refused by it yet**: no surface asks it. That comes with steps 2 to 7 of ADR-059.
+
+- *Kernel:* `crates/kiseki-common/src/rights_kernel.rs`, four functions over booleans: does an entry count for this request, what does one entry make of the rest of the list, what does a policy say, is the right there. `rights.rs` folds them over lists, and has the types.
+- *Unit 27*, `inplace_rights_kernel`: each function does what its predicate says.
+- *Bridge*, `BridgeRightsKernel.lean`: folded over a list, the predicates are the first entry that is for the requester (`listAllows_is_firstFor`), and together they are the `may` of clause (Z) (`bridge_I_Acc4`), for all lists, policies and states. `policy_least` proves what the clause's `unidentified_least` takes as a hypothesis: a request without an identity is never allowed more by a policy than one with. `rights_kernel_least` says so of the whole decision.
+- *What the bridge does not say:* that `rights.rs` folds as the Lean does, compares names as it does, and takes the admin's right from the right place. For that there is D18 written a second time in the tests, by searching instead of folding, compared on 3,000 random questions for each right; and the mutants.
+- *Mutants:* `I-Acc4` and `I-Acc4-*`, thirteen.
+- *Review* (one adversary, reading): the kernel is sound. Clause and ADR disagreed twice (recorded above, "Amended by the review of step 1"). And:
+  - Six wrong versions of `rights.rs` would have passed all tests, the worst of them "the right by office for everybody". Each is a mutant now.
+  - The interface could be used wrongly without an error. Now `Requester` can't be read from JSON; list and policy of a namespace are one value, so a policy that could not be read can't be taken for none; and the namespace's own list is always asked.
+  - An older node would have read a newer entry without the part it did not know. Unknown fields and rights are errors now. **Step 2 and 3 owe** a version for the namespace's list and policy where they are stored as postcard, which can't notice a new field.
+  - **Step 3 owes** a look at names that are not UTF-8 over NFS: a lossy conversion could miss a statement that denies.

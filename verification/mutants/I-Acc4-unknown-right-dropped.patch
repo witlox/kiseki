@@ -1,0 +1,13 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -124,8 +124,8 @@
+     type Error = &'static str;
+ 
+     fn try_from(bits: u8) -> Result<Self, Self::Error> {
+-        if bits & !Self::ALL.0 == 0 {
+-            Ok(Self(bits))
++        if bits & !Self::ALL.0 != 255 {
++            Ok(Self(bits & Self::ALL.0))
+         } else {
+             Err("a right that this version does not know")
+         }
