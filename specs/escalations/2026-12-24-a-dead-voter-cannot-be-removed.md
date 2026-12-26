@@ -1,6 +1,6 @@
 # A dead voter cannot be removed
 
-**Status:** the part without loss is built (ADR-047 R3-9, 2026-12-24); the part with possible loss waits for the owner. Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
+**Status:** the part without loss is built (ADR-047 R3-9, 2026-12-24); the part with possible loss is decided (owner, 2026-12-26: allowed, with two operators) and not built. Raised 2026-12-24, adversary gate 2 of `I-L16` slice A. **To:** owner (what a forced removal may
 lose), architect, implementer. **Severity:** high for availability; nothing acknowledged is lost.
 **Found by:** reading.
 
@@ -23,10 +23,27 @@ copies count for no acknowledgement any more. A recovery round after that finds 
 and the dead node is removed. No operator has to declare it dead. A drain in step 1 then completes, and step 2 no
 longer blocks the shard. Test: `a_dead_voter_is_removed_and_its_writes_stay` in `crates/kiseki-log/tests/settled_floor.rs`.
 
-**With possible loss: the owner's decision, not built.** If one of the others may have lost intents, or does not
+**With possible loss: not built; decided below.** If one of the others may have lost intents, or does not
 answer, as in step 3, a removal can lose writes that were acknowledged only by the dead node and that one. It would need
 a second, explicit confirmation by the operator that names this, and an audit record. The same holds for **two dead
 voters of one shard**: each needs the other's answer. With 3 placed voters the shard has no quorum then anyway, but the
 bootstrap shard has every node as a voter, so with 5 nodes a quorum is up and neither can be removed.
 
-**Until the owner has decided,** in step 3 the dead node has to be brought back with its disk.
+**Until it is built,** in step 3 the dead node has to be brought back with its disk.
+
+## Decision (owner, 2026-12-26)
+
+An operator may force out a dead node although that can lose acknowledged writes. **It takes two different
+admins or operators.**
+
+How, as architect defaults (the owner may reverse any):
+- One cluster admin proposes, with the node and a reason. Another one approves. Who they are, the certificates say, as
+  for a break-glass shred (`I-K22`). Where the system cannot tell two people apart, as without TLS, it is refused.
+- The answer to the proposal names the shards, the voters that do not answer or may have lost writes, and that
+  acknowledged writes can be lost. The approver is shown the same.
+- No waiting time, unlike the shred: there a tenant may object, and here the shard stands still. A proposal ends after
+  one hour.
+- When it is approved, the state is looked at again. If the removal without loss is possible by then, that one is
+  done. If other voters are missing than the proposal named, it is refused, and somebody proposes anew.
+- Never on its own, and no setting allows it in advance.
+- Proposal, approval, refusal and result are audited before they take effect (`I-A7`), with both admins and the shards.

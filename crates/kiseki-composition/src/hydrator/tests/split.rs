@@ -3,12 +3,12 @@
 use super::*;
 use kiseki_common::ids::SequenceNumber;
 
-const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(2));
-const S: ShardId = ShardId(uuid::Uuid::from_u128(1));
-const N: ShardId = ShardId(uuid::Uuid::from_u128(0x51));
+pub(super) const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(2));
+pub(super) const S: ShardId = ShardId(uuid::Uuid::from_u128(1));
+pub(super) const N: ShardId = ShardId(uuid::Uuid::from_u128(0x51));
 const M: ShardId = ShardId(uuid::Uuid::from_u128(0x52));
 const LOW: [u8; 32] = [0x10; 32];
-const MID: [u8; 32] = [0x80; 32];
+pub(super) const MID: [u8; 32] = [0x80; 32];
 const HIGH: [u8; 32] = [0x90; 32];
 const END: [u8; 32] = [0xFF; 32];
 
@@ -23,7 +23,7 @@ fn name(n: usize, upper: bool) -> String {
     fit.nth(n).unwrap()
 }
 
-fn delta(seq: u64, kind: OperationType, key: [u8; 32], payload: Vec<u8>) -> Delta {
+pub(super) fn delta(seq: u64, kind: OperationType, key: [u8; 32], payload: Vec<u8>) -> Delta {
     let mut delta = build_delta_at_seq(seq, payload);
     delta.header.operation = kind;
     delta.header.hashed_key = key;
@@ -54,7 +54,7 @@ fn note(kind: OperationType, seq: u64, child: ShardId, start: [u8; 32]) -> Delta
     delta(seq, kind, start, postcard::to_stdvec(&note).unwrap())
 }
 
-fn cut(seq: u64, child: ShardId, start: [u8; 32]) -> Delta {
+pub(super) fn cut(seq: u64, child: ShardId, start: [u8; 32]) -> Delta {
     note(OperationType::ShardCut, seq, child, start)
 }
 
@@ -63,7 +63,11 @@ fn birth(seq: u64, child: ShardId, start: [u8; 32]) -> Delta {
 }
 
 /// The log of `shard`, which comes from the shards in `born`.
-fn log_of(shard: ShardId, born: &[(ShardId, u64)], deltas: Vec<Delta>) -> GapInjectingLog {
+pub(super) fn log_of(
+    shard: ShardId,
+    born: &[(ShardId, u64)],
+    deltas: Vec<Delta>,
+) -> GapInjectingLog {
     let first = deltas.first().map_or(1, |d| d.header.sequence.0);
     let tip = deltas.last().map_or(0, |d| d.header.sequence.0);
     let mut log = shard_log(deltas, first, tip);
@@ -79,7 +83,7 @@ fn log_of(shard: ShardId, born: &[(ShardId, u64)], deltas: Vec<Delta>) -> GapInj
 }
 
 /// The logs that one node has.
-fn node(mut logs: Vec<GapInjectingLog>) -> GapInjectingLog {
+pub(super) fn node(mut logs: Vec<GapInjectingLog>) -> GapInjectingLog {
     let mut first = logs.remove(0);
     if logs.is_empty() {
         // A shard that nothing asks for: other shards are not here.
@@ -89,18 +93,18 @@ fn node(mut logs: Vec<GapInjectingLog>) -> GapInjectingLog {
     first
 }
 
-fn hydrator(store: &Arc<CompositionStore>, shard: ShardId) -> CompositionHydrator {
+pub(super) fn hydrator(store: &Arc<CompositionStore>, shard: ShardId) -> CompositionHydrator {
     CompositionHydrator::new(Arc::clone(store), shard).with_name_keys(source())
 }
 
-fn at(store: &CompositionStore, shard: ShardId) -> u64 {
+pub(super) fn at(store: &CompositionStore, shard: ShardId) -> u64 {
     let stored = store.with_storage_locked(|s| s.last_applied_seq(shard).unwrap());
     assert_eq!(store.applied(shard).unwrap(), stored, "as it is told");
     stored.0
 }
 
 /// The objects whose rows are the shard's.
-fn rows(store: &CompositionStore, shard: ShardId) -> Vec<u128> {
+pub(super) fn rows(store: &CompositionStore, shard: ShardId) -> Vec<u128> {
     let base = store.with_storage_locked(|s| s.export_shard_base(shard).unwrap());
     base.compositions.iter().map(|c| c.id.0.as_u128()).collect()
 }
@@ -112,7 +116,7 @@ fn store_on(storage: Box<dyn crate::persistent::CompositionStorage>) -> Arc<Comp
 }
 
 /// Both backends. The directory goes with the second.
-fn stores() -> (tempfile::TempDir, [Arc<CompositionStore>; 2]) {
+pub(super) fn stores() -> (tempfile::TempDir, [Arc<CompositionStore>; 2]) {
     let dir = tempfile::tempdir().unwrap();
     let durable = crate::persistent::FjallStorage::open(dir.path()).unwrap();
     let volatile = crate::persistent::MemoryStorage::new();

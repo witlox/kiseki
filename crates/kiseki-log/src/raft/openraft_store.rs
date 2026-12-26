@@ -1941,6 +1941,10 @@ mod adr044_tests {
         store.initialize_membership(&peers).await.unwrap();
         let elected = store.raft.wait(SOON);
         elected.current_leader(1, "elected").await.unwrap();
+        // The entry of its term, and with it the membership before that. As
+        // long as this is not committed, no other one is taken.
+        let led = store.raft.wait(SOON);
+        led.applied_index_at_least(Some(1), "led").await.unwrap();
         store
     }
 
@@ -2011,12 +2015,12 @@ mod adr044_tests {
         use openraft::storage::RaftSnapshotBuilder;
         let tenant = OrgId(uuid::Uuid::from_u128(1));
         let store = alone(tenant).await;
+        let metrics = store.raft.metrics().borrow_watched().clone();
+        let last = metrics.last_log_index.unwrap();
         let sent = {
             let store = Arc::clone(&store);
             tokio::spawn(async move { store.append_delta_with_forwarding(request(tenant)).await })
         };
-        let metrics = store.raft.metrics().borrow_watched().clone();
-        let last = metrics.last_log_index.unwrap();
         let logged = store.raft.wait(SOON);
         let logged = logged.metrics(|m| m.last_log_index > Some(last), "in the log");
         logged.await.unwrap();

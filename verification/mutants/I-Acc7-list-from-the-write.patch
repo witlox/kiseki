@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -451,7 +451,7 @@
+             node.rights = None;
+             return Ok(Ok((None, node)));
+         }
+-        node.rights = there.node.rights;
++        node.rights = there.node.rights.or(node.rights);
+         node.judged_by.and(&there.node.judged_by);
+         // It is here already and gets the name again: with the list that the
+         // file has now, not with the one that it had then.

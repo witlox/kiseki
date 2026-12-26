@@ -69,7 +69,12 @@ async fn log_with_creates(ids: &[CompositionId]) -> MemShardStore {
     for (i, id) in ids.iter().enumerate() {
         let name = format!("{NAME}-{i}");
         let mut payload = encode_composition_create_payload(*id, NS, 100, Some(&name), &[], None);
-        describe_object(&mut payload, &node).unwrap();
+        describe_object(
+            &mut payload,
+            &node,
+            &kiseki_composition::rights::RightsNote::default(),
+        )
+        .unwrap();
         log.append_delta(AppendDeltaRequest {
             shard_id: SHARD,
             tenant_id: TENANT,

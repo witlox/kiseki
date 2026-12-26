@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2441,7 +2441,7 @@
+@@ -2482,7 +2482,7 @@
      if content_type.is_some() || condition != NameCondition::Any {
          let node = NodeCreate {
              condition,
@@ -8,4 +8,4 @@
 +            content_type: None, // MUTANT
              ..NodeCreate::default()
          };
-         kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;
+         let nothing = RightsNote::default();

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -446,7 +446,7 @@
+         };
+         if there.node.is_directory() && !node.is_directory() {
+             if condition != NameCondition::Any {
+-                return Ok(Err(Outcome::Refused));
++                return Ok(Err(Outcome::Made));
+             }
+             node.rights = None;
+             return Ok(Ok((None, node)));

@@ -5,6 +5,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::naming::SealedAttribute;
+use crate::rights::{JudgedBy, SealedRights};
 
 /// The kind of a row. `T` is a symlink's target: in clear in a delta, whose
 /// payload is sealed as a whole, and sealed in the store (I-L7).
@@ -74,8 +75,9 @@ pub struct NodeCreate {
     pub content_type: Option<String>,
 }
 
-/// A Rename's payload, and a Delete's that is by name: it holds only while
-/// `name` leads to `file`.
+/// A Rename's payload, and a Delete's that is by name, and a change of rights:
+/// it holds only while `name` leads to `file`. A [`crate::rights::RightsNote`]
+/// can be behind it. In a Rename its list is for a file that has none.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedChange {
     /// Its own. Sent again after an answer that was lost, it says the same.
@@ -102,6 +104,10 @@ pub struct Node {
     /// When it was written, in milliseconds since 1970. From the Create, so
     /// every node says the same. 0 as long as the row is not from the log.
     pub at_ms: u64,
+    /// Who may do what with it. None: it is from before there were lists.
+    pub rights: Option<SealedRights>,
+    /// What the requests were judged by that made the row what it is.
+    pub judged_by: JudgedBy,
 }
 
 /// This node's clock, in milliseconds since 1970.
@@ -147,7 +153,7 @@ impl Node {
             },
             verifier: create.verifier,
             posix: create.posix,
-            at_ms: 0,
+            ..Self::default()
         })
     }
 }

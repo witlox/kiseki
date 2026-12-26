@@ -260,7 +260,7 @@ unidentified alone: they never have more than the others.
   this: every later one sees the directory. An S3 client that was told 200 then finds no
 object of that name, since a directory is none to S3 (ADR-013). The S3 documentation says
 so.
-- **A row without a list** is from before step 2. It has the entries that a new object
+- **A row without a list** is from before step 3. It has the entries that a new object
   would inherit now, worked out at each request and not written down, and no creator. So
   whoever has `rights` on the directory, or on the namespace, decides about such rows,
   also about those that others wrote. **A rename writes it down**: the delta has the list
@@ -277,15 +277,17 @@ so.
 
 **The log keeps the list** (`I-Acc7`). A Create delta says which list the object
 gets **if it is new**. If the name leads to an object when the log reaches it, that
-object's list stays, and the delta's is dropped. A Create also says how it was judged: as
-new, or as new content of file F. If it was new content and the log meets no object
-there, the object is made anew with **what is inherited only**. Its author had no right
-to make it and gets none by it. The log cannot refuse it: it may have been acknowledged.
+object's list stays, and the delta's is dropped. A Create that was judged as new content
+of a file brings **what is inherited only**. So if the log meets no object there, the object
+is made anew with that: its author had no right to make it and gets none by it. The log cannot refuse it: it may have been acknowledged.
 If the log meets another file there, that file's list stays, as in every case. A change
 of rights is its own
 entry of the log, for one file, by name and file as a rename is, and holds only
-while the name leads to that file. Every replica decides alike, since the hydrator
-has both.
+while the name leads to that file **and the file still has the list that the change was
+made from**. The row says which entry of the log set its list, and the change says which one it
+replaces. Otherwise two people who change a list at the same time could undo each other, and
+somebody whose rights were taken away would have them back for good. The one who is late is
+told so and tries again. Every replica decides alike, since the hydrator has both.
 
 **Owner and mode.** The owner is the first identity that the list's creator's entry
 names. The mode is computed: owner bits from what the owner may do, group bits from
@@ -412,7 +414,10 @@ close a directory and then write into it, or clean a file and then open its dire
   judges and answers from it. If that takes longer than the floors allow, the answer is 503.
 - *After a split or a merge* a row can name a shard that is gone. The base of a shard that
   was cut from it, and the join in the one that took it over, say from which shard and up to
-  which position. Having applied that is enough. If the node does not know the shard, or
+  which position. Having applied that is enough. And a node that has the rows of a new shard
+  has to have applied **the old one up to the cut**: those rows were next to the others of the old
+  shard when they were written, and name no position in it. The store knows it
+  (`base_from`): a shard that is behind that counts as missing. If the node does not know the shard, or
   what became of it, its map is old: it confirms the control plane first.
 - *A restore* clears the positions in the rows that it makes, since they are of other logs.
 

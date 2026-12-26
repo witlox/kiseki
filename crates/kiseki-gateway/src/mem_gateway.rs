@@ -27,6 +27,7 @@ use kiseki_composition::hydration_signal::{Judged, Outcome as Verdict};
 use kiseki_composition::log_bridge;
 use kiseki_composition::naming::{NameKey, NameKeySource as _};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
+use kiseki_composition::rights::RightsNote;
 use kiseki_log::traits::Placed;
 
 /// Pre-resolved children of the put-phase `HistogramVec` — one
@@ -2484,7 +2485,9 @@ fn describe_object(
             content_type: content_type.map(str::to_owned),
             ..NodeCreate::default()
         };
-        kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;
+        let nothing = RightsNote::default();
+        kiseki_composition::describe_object(&mut payload, &node, &nothing)
+            .map_err(|e| name_error(&e))?;
     }
     Ok(payload)
 }
@@ -4890,7 +4893,7 @@ impl GatewayOps for InMemoryGateway {
                 Some(_) => kiseki_log::delta::OperationType::Rename,
                 None => kiseki_log::delta::OperationType::Delete,
             };
-            let payload = kiseki_composition::encode_named_change(&change);
+            let payload = kiseki_composition::encode_named_change(&change, &RightsNote::default());
             let seq = self.seq_of(sends, change.id);
             let logged = LoggedChange {
                 shard,

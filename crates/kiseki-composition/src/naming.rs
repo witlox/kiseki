@@ -66,6 +66,16 @@ pub trait NameKey: Send + Sync {
         id: CompositionId,
         sealed: &SealedAttribute,
     ) -> Result<String, DeltaCodecError>;
+    /// A rights list, sealed for the entry of the log that set it.
+    ///
+    /// # Errors
+    /// Sealing failed.
+    fn seal_rights(&self, set_by: uuid::Uuid, list: &[u8]) -> Result<Vec<u8>, DeltaCodecError>;
+    /// A rights list sealed for `set_by`.
+    ///
+    /// # Errors
+    /// `Undecryptable` if it was not sealed under this key for that.
+    fn open_rights(&self, set_by: uuid::Uuid, sealed: &[u8]) -> Result<Vec<u8>, DeltaCodecError>;
     /// Tells one tenant root from another; not secret. The store refuses a
     /// key whose check differs from the one its rows were written under.
     fn check(&self) -> [u8; 32];

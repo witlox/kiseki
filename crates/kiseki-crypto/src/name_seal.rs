@@ -37,6 +37,7 @@ const ATTR_INFO: &[u8] = b"attribute-seal";
 const CHECK_INFO: &[u8] = b"root-check";
 const NAME_ROW_INFO: &[u8] = b"name-row";
 const ATTR_ROW_INFO: &[u8] = b"attribute-row";
+const RIGHTS_ROW_INFO: &[u8] = b"rights-row";
 
 /// One tenant's keys for stored names and attributes. Tenant key material
 /// (`I-K15`): held only as long as the root it is derived from, and locked
@@ -122,11 +123,7 @@ impl NameKeys {
     /// # Errors
     /// Key derivation, the CSPRNG or sealing failed.
     pub fn seal_attribute(&self, object: &[u8; 16], value: &str) -> Result<Vec<u8>, CryptoError> {
-        let key = hkdf32(self.attr.as_bytes(), object, ATTR_ROW_INFO)?;
-        let (sealed, nonce) = Aead::new().seal(&key, value.as_bytes(), object)?;
-        let mut out = nonce.to_vec();
-        out.extend_from_slice(&sealed);
-        Ok(out)
+        self.seal_for(object, ATTR_ROW_INFO, value.as_bytes())
     }
 
     /// The attribute [`Self::seal_attribute`] sealed for `object`.
@@ -134,12 +131,41 @@ impl NameKeys {
     /// # Errors
     /// `sealed` was not sealed under these keys for `object`.
     pub fn open_attribute(&self, object: &[u8; 16], sealed: &[u8]) -> Result<String, CryptoError> {
-        let (nonce, body) = sealed
+        let value = self.open_for(object, ATTR_ROW_INFO, sealed)?;
+        String::from_utf8(value).map_err(|_| CryptoError::AuthenticationFailed)
+    }
+
+    /// The rights list of `object`, sealed as [`Self::seal_attribute`] does,
+    /// under a key of its own: no other attribute opens as one.
+    ///
+    /// # Errors
+    /// As [`Self::seal_attribute`].
+    pub fn seal_rights(&self, object: &[u8; 16], list: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.seal_for(object, RIGHTS_ROW_INFO, list)
+    }
+
+    /// The list that [`Self::seal_rights`] sealed for `object`.
+    ///
+    /// # Errors
+    /// As [`Self::open_attribute`].
+    pub fn open_rights(&self, object: &[u8; 16], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        self.open_for(object, RIGHTS_ROW_INFO, sealed)
+    }
+
+    fn seal_for(&self, object: &[u8; 16], what: &[u8], v: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let key = hkdf32(self.attr.as_bytes(), object, what)?;
+        let (sealed, nonce) = Aead::new().seal(&key, v, object)?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    fn open_for(&self, object: &[u8; 16], what: &[u8], v: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let (nonce, body) = v
             .split_first_chunk::<GCM_NONCE_LEN>()
             .ok_or(CryptoError::AuthenticationFailed)?;
-        let key = hkdf32(self.attr.as_bytes(), object, ATTR_ROW_INFO)?;
-        let value = Aead::new().open(&key, nonce, body, object)?;
-        String::from_utf8(value).map_err(|_| CryptoError::AuthenticationFailed)
+        let key = hkdf32(self.attr.as_bytes(), object, what)?;
+        Aead::new().open(&key, nonce, body, object)
     }
 }
 
@@ -205,6 +231,13 @@ mod tests {
         assert_eq!(k.open_attribute(&[1; 16], &one).unwrap(), "image/png");
         assert!(k.open_attribute(&[2; 16], &one).is_err());
         assert!(k.open_attribute(&[1; 16], &one[..5]).is_err());
+
+        // One cannot be put in the place of the other.
+        let list = k.seal_rights(&[1; 16], b"image/png").unwrap();
+        assert_eq!(k.open_rights(&[1; 16], &list).unwrap(), b"image/png");
+        assert!(k.open_rights(&[2; 16], &list).is_err());
+        assert!(k.open_rights(&[1; 16], &one).is_err());
+        assert!(k.open_attribute(&[1; 16], &list).is_err());
     }
 
     #[test]

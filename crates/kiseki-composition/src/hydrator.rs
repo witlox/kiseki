@@ -9,7 +9,7 @@
 //! Per ADR-040 §D5.1 + I-CP6, each delta has one of three outcomes:
 //!
 //!   - **Applied**: the data change committed (or was a no-op such as
-//!     `Rename`/`SetAttribute`/`Finalize`); advance `last_applied_seq`.
+//!     `Finalize`); advance `last_applied_seq`.
 //!   - **Permanent skip**: the delta is structurally un-applyable (bad
 //!     payload length, decode error, unknown discriminator); advance,
 //!     warn, increment `kiseki_composition_hydrator_skip_total{reason}`.
@@ -47,9 +47,8 @@ use kiseki_log::splitting::{Born, CutNote, JoinNote};
 use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
 use crate::composition::{
-    decode_composition_create_payload, decode_composition_delete_payload,
-    decode_composition_update_payload, Composition, CompositionStore,
-    COMPOSITION_DELETE_PAYLOAD_LEN, INLINE_DATA_THRESHOLD,
+    decode_composition_delete_payload, decode_composition_update_payload, decode_create,
+    Composition, CompositionStore, COMPOSITION_DELETE_PAYLOAD_LEN, INLINE_DATA_THRESHOLD,
 };
 use crate::hydration_signal::{Judged, Outcome, Removed};
 use crate::metrics::{skip_reason, CompositionMetrics};
@@ -57,6 +56,7 @@ use crate::naming::{NameKeySource, NameToken, SealedName};
 use crate::node::{NameCondition, NamedChange, Node};
 use crate::persistent::storage::lww_accepts_bind;
 use crate::persistent::{GivenPart, HydrationBatch, NameOp, PersistentStoreError};
+use crate::rights::{JudgedBy, RightsNote, SealedRights};
 use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
@@ -105,7 +105,7 @@ type NameKeyOf = (NamespaceId, NameToken);
 
 /// The rows of the name index that a batch touches, with its first `done`
 /// changes applied by the rules of `CompositionStorage::apply_hydration_batch`.
-/// Only a delta whose outcome depends on a name pays for it.
+/// Only a delta that gives a name, or whose outcome depends on one, pays for it.
 #[derive(Default)]
 struct NamesNow {
     done: usize,
@@ -391,6 +391,78 @@ impl Staging {
         }
     }
 
+    /// Whether nothing is left to do for a Create: it was applied before the
+    /// row went to another shard, or it has a condition, which is not judged
+    /// twice. `there`: this store has the object.
+    fn applied_before(
+        &mut self,
+        store: &CompositionStore,
+        object: CompositionId,
+        there: bool,
+        condition: NameCondition,
+    ) -> Result<bool, PersistentStoreError> {
+        if !there {
+            return Ok(false);
+        }
+        let conditional = condition != NameCondition::Any;
+        if !self.is_elsewhere(store, object)? {
+            if !conditional {
+                return Ok(false);
+            }
+            // The file may have a later version or another name by now, and
+            // what has this one may be another's.
+            self.owned.insert(object);
+        }
+        if conditional {
+            let judged = Judged::Change(object.0);
+            self.outcomes.push((judged, Outcome::Made));
+        }
+        Ok(true)
+    }
+
+    /// What has the name now keeps its rights list, and the new object `id` gets
+    /// that one and not its own delta's (I-Acc7): the list may have changed since
+    /// the write was judged. A directory keeps the name, too, unless the new one
+    /// is one. Whoever may add to a directory could remove it otherwise, and open
+    /// what it closed.
+    fn keep_what_is_there(
+        &mut self,
+        store: &CompositionStore,
+        ns: NamespaceId,
+        id: CompositionId,
+        name: Option<SealedName>,
+        mut node: Node,
+        condition: NameCondition,
+    ) -> Result<Result<(Option<SealedName>, Node), Outcome>, PersistentStoreError> {
+        let Some(name) = name else {
+            return Ok(Ok((None, node)));
+        };
+        let there = match self.name_now(store, ns, &name.token)? {
+            Some((object, _)) if object != id => self.view(store, object)?,
+            _ => None,
+        };
+        let Some(there) = there else {
+            return Ok(Ok((Some(name), node)));
+        };
+        if there.node.is_directory() && !node.is_directory() {
+            if condition != NameCondition::Any {
+                return Ok(Err(Outcome::Refused));
+            }
+            node.rights = None;
+            return Ok(Ok((None, node)));
+        }
+        node.rights = there.node.rights;
+        node.judged_by.and(&there.node.judged_by);
+        // It is here already and gets the name again: with the list that the
+        // file has now, not with the one that it had then.
+        if let Some(mut again) = self.view(store, id)? {
+            again.node.rights.clone_from(&node.rights);
+            again.node.judged_by.and(&node.judged_by);
+            self.put(again);
+        }
+        Ok(Ok((Some(name), node)))
+    }
+
     /// What the next version of `file` gets from the one there is, which has to
     /// be the one it was made `from`. An empty one
     /// that only a CREATE made goes, for nothing would lead to it any more. Any
@@ -464,6 +536,11 @@ const NO_KEY: DeltaOutcome = DeltaOutcome::TransientSkip {
     reason: skip_reason::TENANT_KEY_UNAVAILABLE,
 };
 
+/// A later version wrote it. To pass it would lose what it says.
+const UNKNOWN_NOTE: DeltaOutcome = DeltaOutcome::TransientSkip {
+    reason: skip_reason::RIGHTS_NOTE_UNKNOWN,
+};
+
 /// The entry is about a row that went to another shard.
 const ELSEWHERE: DeltaOutcome = DeltaOutcome::PermanentSkip {
     reason: skip_reason::ROW_ELSEWHERE,
@@ -473,7 +550,7 @@ const ELSEWHERE: DeltaOutcome = DeltaOutcome::PermanentSkip {
 #[derive(Debug, Clone)]
 enum DeltaOutcome {
     /// The state change is staged into the batch (or is a hydrator-
-    /// no-op like `SetAttribute`); advance past this delta.
+    /// no-op like `Finalize`); advance past this delta.
     Applied,
     /// The delta is structurally un-applyable; advance past it but
     /// log + count via `kiseki_composition_hydrator_skip_total{reason}`.
@@ -799,22 +876,22 @@ impl CompositionHydrator {
         // a candidate for the unattributed hydrator-apply cost on
         // followers.
         let decoded = kiseki_tracing::hot_span!("hydrator.decode_payload", {
-            decode_composition_create_payload(&delta.payload.ciphertext)
+            decode_create(&delta.payload.ciphertext)
         });
-        let Some((id, namespace_id, size, name, lens, perspective_seq, create, written_ms)) =
-            decoded
-        else {
+        let Some((create, rest)) = decoded else {
             return Err(DeltaOutcome::PermanentSkip {
                 reason: "create_payload_decode",
             });
         };
+        let rights = RightsNote::read(rest).map_err(|_| UNKNOWN_NOTE)?;
+        let (id, namespace_id, size, name, lens, perspective_seq, create, written_ms) = create;
         let namespace = staging.namespace(store, namespace_id);
         let condition = create.as_ref().map(|c| c.condition).unwrap_or_default();
         let mut create = create.unwrap_or_default();
         let content_type = create.content_type.take();
         let mut node = Node::default();
         let (name, content_type) = match (name, content_type) {
-            (None, None) => (None, None),
+            (None, None) if rights.list.is_none() => (None, None),
             (name, content_type) => {
                 // The row's own tenant if the namespace is not registered.
                 let tenant = if let Some(n) = namespace {
@@ -834,6 +911,8 @@ impl CompositionHydrator {
                 let content_type = content_type.as_deref().map(attribute);
                 match name.transpose().and_then(|name| {
                     node = Node::of(create, attribute)?;
+                    let seal = |list| SealedRights::seal(list, id.0, key.as_ref());
+                    node.rights = rights.list.as_ref().map(seal).transpose()?;
                     Ok((name, content_type.transpose()?))
                 }) {
                     Ok(sealed) => sealed,
@@ -850,6 +929,7 @@ impl CompositionHydrator {
             }
         };
         node.at_ms = written_ms;
+        node.judged_by = rights.judged_by;
         Ok(CreateRow {
             id,
             namespace_id,
@@ -887,10 +967,19 @@ impl CompositionHydrator {
         delta: &Delta,
     ) -> Result<ChangeRow, DeltaOutcome> {
         let payload = &delta.payload.ciphertext;
-        let Ok(change) = postcard::from_bytes::<NamedChange>(payload) else {
-            return Err(DeltaOutcome::PermanentSkip {
-                reason: "named_change_payload_decode",
-            });
+        let undecodable = DeltaOutcome::PermanentSkip {
+            reason: "named_change_payload_decode",
+        };
+        let Ok((change, note)) = postcard::take_from_bytes::<NamedChange>(payload) else {
+            return Err(undecodable);
+        };
+        let note = RightsNote::read(note).map_err(|_| UNKNOWN_NOTE)?;
+        let what = match (delta.header.operation, &change.to, &note.list) {
+            (OperationType::SetAttribute, None, Some(_)) => Change::Rights {
+                replaces: note.replaces,
+            },
+            (OperationType::SetAttribute, ..) => return Err(undecodable),
+            _ => Change::Name,
         };
         let ns = change.namespace_id;
         let Some((tenant, _)) = staging.namespace(store, ns) else {
@@ -902,10 +991,14 @@ impl CompositionHydrator {
         let seal = |name: &str| store.seal_name(ns, name, key.as_ref());
         let sealed = seal(&change.name).and_then(|name| {
             let to = change.to.as_deref().map(seal).transpose()?;
-            Ok((name, to))
+            let seal = |list| SealedRights::seal(list, change.id, key.as_ref());
+            Ok((name, to, note.list.as_ref().map(seal).transpose()?))
         });
         match sealed {
-            Ok((name, to)) => Ok(ChangeRow {
+            Ok((name, to, rights)) => Ok(ChangeRow {
+                what,
+                rights,
+                judged_by: note.judged_by,
                 id: change.id,
                 ns,
                 file: change.file,
@@ -935,6 +1028,7 @@ impl CompositionHydrator {
                 | OperationType::Update
                 | OperationType::Delete
                 | OperationType::Rename
+                | OperationType::SetAttribute
                 | OperationType::NamespaceCreate
                 | OperationType::MigrateChunkLocations
         ) {
@@ -1158,7 +1252,9 @@ impl CompositionHydrator {
                         {
                             stage_delete(store, &mut staging, delta)
                         }
-                        OperationType::Delete | OperationType::Rename => {
+                        OperationType::Delete
+                        | OperationType::Rename
+                        | OperationType::SetAttribute => {
                             match self.open_change(store, &staging, delta).await {
                                 Ok(change) => stage_change(store, &mut staging, change),
                                 Err(skip) => skip,
@@ -1170,10 +1266,11 @@ impl CompositionHydrator {
                         OperationType::MigrateChunkLocations => {
                             stage_migrate_chunk_locations(store, &mut staging, delta)
                         }
-                        // SetAttribute and Finalize aren't installed by
-                        // the hydrator. Treat as Applied so the seq advances
-                        // and we don't infinite-loop.
-                        OperationType::SetAttribute | OperationType::Finalize => {
+                        // Finalize isn't installed by the hydrator, and a
+                        // ShardBirth's rows came with the cut. Treat as
+                        // Applied so the seq advances and we don't
+                        // infinite-loop.
+                        OperationType::Finalize | OperationType::ShardBirth => {
                             DeltaOutcome::Applied
                         }
                         // Alone, after all that comes before it.
@@ -1204,8 +1301,6 @@ impl CompositionHydrator {
                                 reason: skip_reason::CUT_UNREADABLE,
                             },
                         },
-                        // Its rows came with the cut.
-                        OperationType::ShardBirth => DeltaOutcome::Applied,
                     }
                 }
             };
@@ -1701,8 +1796,21 @@ struct CreateRow {
     condition: NameCondition,
 }
 
+/// What a [`NamedChange`] changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// The name: it gets another one, or it goes and the object with it.
+    Name,
+    /// Who may do what, if the list is still the one that `replaces` set.
+    Rights { replaces: Option<uuid::Uuid> },
+}
+
 /// A decoded [`NamedChange`], its names already sealed.
 struct ChangeRow {
+    what: Change,
+    /// The file's new list, or in a rename the one for a file that has none.
+    rights: Option<SealedRights>,
+    judged_by: JudgedBy,
     id: uuid::Uuid,
     ns: NamespaceId,
     file: CompositionId,
@@ -1733,32 +1841,24 @@ fn stage_create(
         Err(e) => return lookup_failed(&e),
     };
     let at = delta.header.sequence;
-    let elsewhere = match staging.is_elsewhere(store, comp_id) {
-        Ok(elsewhere) => there && elsewhere,
+    match staging.applied_before(store, comp_id, there, condition) {
+        Ok(true) => return DeltaOutcome::Applied,
+        Ok(false) => {}
         Err(e) => return lookup_failed(&e),
-    };
-    if elsewhere {
-        // Applied before the row went to that shard.
-        if condition != NameCondition::Any {
-            staging
-                .outcomes
-                .push((Judged::Change(comp_id.0), Outcome::Made));
-        }
-        return DeltaOutcome::Applied;
-    }
-    if there && condition != NameCondition::Any {
-        // Applied before. The file may have a later version or another name by
-        // now, and what has this one may be another's.
-        staging.owned.insert(comp_id);
-        staging
-            .outcomes
-            .push((Judged::Change(comp_id.0), Outcome::Made));
-        return DeltaOutcome::Applied;
     }
     let at_ms = node.at_ms;
+    let judged_by = node.judged_by.clone();
     let judged = staging.judge(store, namespace_id, name, node, condition);
+    let judged = judged.and_then(|judged| match judged {
+        Ok((name, mut node)) => {
+            node.at_ms = at_ms;
+            node.judged_by.and(&judged_by);
+            staging.keep_what_is_there(store, namespace_id, comp_id, name, node, condition)
+        }
+        Err(outcome) => Ok(Err(outcome)),
+    });
     let (name, node) = match judged {
-        Ok(Ok((name, node))) => (name, Node { at_ms, ..node }),
+        Ok(Ok((name, node))) => (name, node),
         // The gateway that logged it finds the outcome.
         Ok(Err(outcome)) => {
             staging.outcomes.push((Judged::Change(comp_id.0), outcome));
@@ -1950,6 +2050,9 @@ fn try_change(
     change: ChangeRow,
 ) -> Result<Outcome, PersistentStoreError> {
     let ChangeRow {
+        what,
+        rights,
+        judged_by,
         id,
         ns,
         file,
@@ -1961,6 +2064,22 @@ fn try_change(
     };
     if staging.is_elsewhere(store, object)? {
         return Ok(Outcome::Elsewhere);
+    }
+    if let Change::Rights { replaces } = what {
+        let Some(mut row) = staging.view(store, object)? else {
+            return Ok(Outcome::Refused);
+        };
+        let set_by = row.node.rights.as_ref().map(SealedRights::set_by);
+        if set_by == Some(id) {
+            return Ok(Outcome::Made);
+        }
+        if set_by != replaces {
+            return Ok(Outcome::Outdated);
+        }
+        row.node.rights = rights;
+        row.node.judged_by.and(&judged_by);
+        staging.put(row);
+        return Ok(Outcome::Made);
     }
     let Some(to) = to else {
         // A flush may have been first in the log: then this removes what that
@@ -1974,7 +2093,7 @@ fn try_change(
     if staging.gave_away(store, &to.token.0)? {
         return Ok(Outcome::Elsewhere);
     }
-    let Some(moved) = staging.view(store, object)? else {
+    let Some(mut moved) = staging.view(store, object)? else {
         return Ok(Outcome::Refused);
     };
     let replaced = match staging.name_now(store, ns, &to.token)? {
@@ -1994,6 +2113,11 @@ fn try_change(
     }
     // The store drops the name the object had, and its file goes along.
     staging.bind_name(ns, to, object, object, None);
+    if rights.is_some() || !judged_by.positions().is_empty() {
+        moved.node.rights = moved.node.rights.or(rights);
+        moved.node.judged_by.and(&judged_by);
+        staging.put(moved);
+    }
     Ok(Outcome::Made)
 }
 
@@ -4263,14 +4387,14 @@ mod tests {
     }
 
     fn enc_change_as(id: uuid::Uuid, f: u128, name: &str, to: Option<&str>) -> Vec<u8> {
-        crate::encode_named_change(&NamedChange {
+        let change = NamedChange {
             id,
             namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
             file: CompositionId(uuid::Uuid::from_u128(f)),
             name: name.into(),
             to: to.map(Into::into),
-        })
-        .unwrap()
+        };
+        crate::encode_named_change(&change, &RightsNote::default()).unwrap()
     }
 
     /// The name of file `f`, and the object that is its version now.
@@ -4694,6 +4818,33 @@ mod tests {
         }
     }
 
+    /// Nor one that is free since: the file would leave the name it has now.
+    #[tokio::test]
+    async fn a_repeated_create_takes_no_free_name() {
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = CompositionId(uuid::Uuid::from_u128(1));
+        let create = || enc_file(id, "f", NameCondition::Absent);
+        for one_by_one in [false, true] {
+            let store = fresh_store_with_default_ns();
+            let (log, shard) = fresh_log();
+            let mut hydrator =
+                CompositionHydrator::new(Arc::clone(&store), shard).with_name_keys(source());
+            for (op, payload) in [
+                (OperationType::Create, create()),
+                (OperationType::Rename, enc_change(1, "f", Some("g"))),
+                (OperationType::Create, create()),
+            ] {
+                append_delta_op(&log, shard, op, payload, vec![]).await;
+                if one_by_one {
+                    hydrator.poll(&log).await;
+                }
+            }
+            hydrator.poll(&log).await;
+            let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
+            assert_eq!((at("f"), at("g")), (None, Some(id)));
+        }
+    }
+
     /// A file that was cut to nothing is empty and has a chunk. Its row stays
     /// when it is replaced: it holds the reference.
     #[tokio::test]
@@ -4893,7 +5044,8 @@ mod tests {
         };
         for (n, name) in [(1, Some("obj")), (2, None)] {
             let mut payload = encode_composition_create_payload(id(n), ns_id, 64, name, &[], None);
-            crate::composition::describe_object(&mut payload, &node).unwrap();
+            let nothing = RightsNote::default();
+            crate::composition::describe_object(&mut payload, &node, &nothing).unwrap();
             append_create(&log, shard_id, payload, vec![]).await;
         }
         let mut hydrator =
@@ -5195,5 +5347,6 @@ mod tests {
         );
     }
 
+    mod rights;
     mod split;
 }
