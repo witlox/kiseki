@@ -106,43 +106,9 @@ impl PortReservation {
         // next one began inside it and handed out a port that had been
         // released but not yet bound. The lock is held for the whole
         // allocation, which is a few dozen `bind` calls.
-        let span = u32::from(Self::BAND_HI - Self::BAND_LO);
-        static CURSOR: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
-        let mut cursor = CURSOR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Seed once per process so two concurrent test binaries don't walk
-        // in lockstep; afterwards each allocation resumes where the last ended.
-        let mut candidate =
-            cursor.unwrap_or_else(|| u32::from(Self::BAND_LO) + (std::process::id() * 7) % span);
-        let mut attempts = 0u32;
+        let mut cursor = Cursor::lock();
         while ports.len() < 10 {
-            attempts += 1;
-            assert!(
-                attempts < 4 * span,
-                "no free ports in {}..{} after {attempts} attempts",
-                Self::BAND_LO,
-                Self::BAND_HI,
-            );
-            let port = u16::try_from(candidate).unwrap_or(Self::BAND_LO);
-            candidate += 1;
-            if candidate >= u32::from(Self::BAND_HI) {
-                candidate = u32::from(Self::BAND_LO);
-            }
-            // GH #361: a port that is some node's fabric port is never
-            // handed out, whether or not that node has bound it yet. The
-            // monotonic cursor reaches a node's `grpc_data + 50` about
-            // seven reservations later; while that node is still booting
-            // the port probes free, and the two children then race for it.
-            if fabric_ports().lock().unwrap().contains(&port) {
-                continue;
-            }
-            // An in-use port simply fails to bind; step past it. This is
-            // also what keeps concurrent reservations in one process
-            // disjoint, since each holds its listeners open.
-            let Ok(sock) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
-                continue;
-            };
+            let (port, sock) = cursor.next_free();
             if ports.is_empty() {
                 // The data port: its fabric port must be free too, and is
                 // held with the reservation. The server binds it on
@@ -153,13 +119,12 @@ impl PortReservation {
                 let Ok(fabric_sock) = std::net::TcpListener::bind(("0.0.0.0", fabric)) else {
                     continue;
                 };
-                fabric_ports().lock().unwrap().insert(fabric);
+                kept_ports().lock().unwrap().insert(fabric);
                 listeners.push(fabric_sock);
             }
             ports.push(sock.local_addr().expect("local_addr").port());
             listeners.push(sock);
         }
-        *cursor = Some(candidate);
         drop(cursor);
         Self {
             _listeners: listeners,
@@ -195,10 +160,75 @@ impl PortReservation {
     }
 }
 
-/// Every fabric port (`grpc_data + FABRIC_TCP_OFFSET`) this process has
-/// assigned to a node. Never handed out as any other port (GH #361).
-fn fabric_ports() -> &'static std::sync::Mutex<std::collections::HashSet<u16>> {
-    static FABRIC: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
+/// Where the next port is looked for. It is locked for a whole allocation.
+struct Cursor(std::sync::MutexGuard<'static, Option<u32>>);
+
+impl Cursor {
+    fn lock() -> Self {
+        static CURSOR: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+        Self(
+            CURSOR
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// The next port of the band that is free and not kept for somebody.
+    fn next_free(&mut self) -> (u16, std::net::TcpListener) {
+        const LO: u16 = PortReservation::BAND_LO;
+        const HI: u16 = PortReservation::BAND_HI;
+        let span = u32::from(HI - LO);
+        for _ in 0..span {
+            // Seed once per process so two concurrent test binaries don't walk
+            // in lockstep; afterwards each allocation resumes where the last
+            // ended.
+            let candidate = self
+                .0
+                .unwrap_or_else(|| u32::from(LO) + (std::process::id() * 7) % span);
+            let next = candidate + 1;
+            *self.0 = Some(if next < u32::from(HI) {
+                next
+            } else {
+                u32::from(LO)
+            });
+            let port = u16::try_from(candidate).unwrap_or(LO);
+            // GH #361: a port that is some node's fabric port is never
+            // handed out, whether or not that node has bound it yet. The
+            // monotonic cursor reaches a node's `grpc_data + 50` about
+            // seven reservations later; while that node is still booting
+            // the port probes free, and the two children then race for it.
+            if kept_ports().lock().unwrap().contains(&port) {
+                continue;
+            }
+            // An in-use port simply fails to bind; step past it. This is
+            // also what keeps concurrent reservations in one process
+            // disjoint, since each holds its listeners open.
+            if let Ok(sock) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                return (port, sock);
+            }
+        }
+        panic!("no free ports in {LO}..{HI}");
+    }
+}
+
+/// A port for a process that a scenario stops and starts again. Nobody else
+/// gets it meanwhile, neither from here nor from the kernel.
+///
+/// The keyserver once had one of the kernel's ephemeral ports. While it was
+/// stopped, the traffic recorder of another scenario's cluster got the port:
+/// the keyserver could not come back, and the TLS hellos meant for it went to
+/// that cluster's Raft port (CI run 51920049816).
+pub fn lasting_port() -> u16 {
+    let (port, _) = Cursor::lock().next_free();
+    kept_ports().lock().unwrap().insert(port);
+    port
+}
+
+/// Ports that are never handed out: every fabric port (`grpc_data +
+/// FABRIC_TCP_OFFSET`) this process has assigned to a node (GH #361), and
+/// those of [`lasting_port`].
+fn kept_ports() -> &'static std::sync::Mutex<std::collections::HashSet<u16>> {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
         std::sync::OnceLock::new();
-    FABRIC.get_or_init(Default::default)
+    KEPT.get_or_init(Default::default)
 }
