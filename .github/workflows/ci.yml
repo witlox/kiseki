@@ -89,6 +89,11 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
+        # Only main saves. A cache that a pull request saves serves nobody else,
+        # and a copy of each job's per pull request filled the 10 GB that GitHub
+        # gives, which threw main's away.
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   deny:
@@ -176,6 +181,8 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
       # `fast` profile excludes kiseki-acceptance + skips
       # `#[ignore = "slow:…"]` tests. Two invocations because the
@@ -201,6 +208,8 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build kiseki-server (debug — saves ~3 min vs release)
         run: |
           cargo build --locked -p kiseki-server
