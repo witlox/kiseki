@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -176,7 +176,7 @@
+             Err(e) => return Err(composition_error(&e)),
+         };
+         let name = self.compositions.with_storage_locked(|s| s.name_for(id));
+-        if name.map_err(|e| composition_error(&e.into()))?.is_some() {
++        if name.map_err(|e| composition_error(&e.into()))?.is_some() && false { // MUTANT
+             return Err(composition_missing(id));
+         }
+         Ok(size)

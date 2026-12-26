@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1159,7 +1159,7 @@
+             }
+             let now = std::time::Instant::now();
+             let until = *until.get_or_insert_with(|| now + gateway_read_retry_budget());
+-            if now >= until {
++            if now >= until || self.ops.read(ReadRequest { tenant_id: tenant, namespace_id: ns, composition_id: id, offset: 0, length: 0, surface }).await.is_ok() { // MUTANT
+                 let missing = kiseki_composition::CompositionError::CompositionNotFound(id);
+                 let missing = GatewayError::NotFound(missing.to_string());
+                 return Err(map_gateway_error(missing));

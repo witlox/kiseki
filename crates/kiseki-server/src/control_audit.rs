@@ -172,6 +172,27 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::ChangeUnnamedObject {
+            tenant,
+            namespace,
+            object,
+            remove,
+        } => (
+            AuditEventType::AdminAction,
+            Some(*tenant),
+            audit_text![
+                if *remove {
+                    "RemoveUnnamedObject "
+                } else {
+                    "NameUnnamedObject "
+                },
+                object,
+                " in namespace ",
+                namespace,
+                ": ",
+                outcome
+            ],
+        ),
         ControlAuditAction::RegisterPeer { site, endpoint } => (
             AuditEventType::PolicyChange,
             None,
@@ -528,7 +549,7 @@ mod topology_audit_tests {
 mod tests {
     use super::*;
     use kiseki_audit::store::{AuditLog, AuditQuery};
-    use kiseki_common::ids::OrgId;
+    use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
     use kiseki_control::retention::DurableHold;
 
     /// I-A7: a namespace creation is a topology change in its owner's
@@ -767,6 +788,30 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "RevokeAccessKey KS1: applied",
+            ),
+            (
+                ControlAuditAction::ChangeUnnamedObject {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    object: CompositionId(uuid::Uuid::from_u128(9)),
+                    remove: false,
+                },
+                AuditEventType::AdminAction,
+                Some(t),
+                "NameUnnamedObject 00000000-0000-0000-0000-000000000009 in namespace \
+                 00000000-0000-0000-0000-000000000008: applied",
+            ),
+            (
+                ControlAuditAction::ChangeUnnamedObject {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    object: CompositionId(uuid::Uuid::from_u128(9)),
+                    remove: true,
+                },
+                AuditEventType::AdminAction,
+                Some(t),
+                "RemoveUnnamedObject 00000000-0000-0000-0000-000000000009 in namespace \
+                 00000000-0000-0000-0000-000000000008: applied",
             ),
             (
                 ControlAuditAction::SetMaintenanceMode { enabled: true },

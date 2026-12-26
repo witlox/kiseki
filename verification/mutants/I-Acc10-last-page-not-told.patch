@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -901,7 +901,7 @@
+             _ => MAX_LISTED,
+         };
+         let mut listed = objects.list(tenant, namespace, after, limit + 1).await?;
+-        let more = listed.len() > limit;
++        let more = false;
+         listed.truncate(limit);
+         let listed = listed.into_iter().map(|object| pb::UnnamedObject {
+             object_id: Some(named_id(object.id)),

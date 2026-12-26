@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -890,7 +890,7 @@
+     ) -> Result<Response<pb::ListUnnamedObjectsResponse>, Status> {
+         use crate::unnamed::MAX_LISTED;
+         let _s = kiseki_tracing::span("ControlService.ListUnnamedObjects");
+-        let tenant = super::authz::require_tenant_admin(&request)?;
++        let tenant = super::authz::require_tenant_admin(&request).unwrap_or(kiseki_common::ids::OrgId(uuid::Uuid::nil()));
+         let objects = self.unnamed_objects()?;
+         let req = request.into_inner();
+         let namespace = asked_namespace(req.namespace_id.as_ref())?;

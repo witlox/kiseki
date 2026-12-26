@@ -24,6 +24,8 @@ pub enum MultipartState {
 pub struct MultipartUpload {
     /// Unique upload identifier.
     pub upload_id: String,
+    /// What the object is going to be called.
+    pub name: Option<String>,
     /// Current state.
     pub state: MultipartState,
     /// Parts uploaded so far, in the order of their numbers, each number once.
@@ -72,6 +74,7 @@ impl MultipartUpload {
     pub fn new(upload_id: String) -> Self {
         Self {
             upload_id,
+            name: None,
             state: MultipartState::InProgress,
             parts: Vec::new(),
             object: None,

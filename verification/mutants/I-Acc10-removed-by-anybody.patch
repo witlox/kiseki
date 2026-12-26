@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -951,7 +951,7 @@
+         request: Request<pb::RemoveUnnamedObjectRequest>,
+     ) -> Result<Response<pb::RemoveUnnamedObjectResponse>, Status> {
+         let _s = kiseki_tracing::span("ControlService.RemoveUnnamedObject");
+-        let tenant = super::authz::require_tenant_admin(&request)?;
++        let tenant = super::authz::require_tenant_admin(&request).unwrap_or(kiseki_common::ids::OrgId(uuid::Uuid::nil()));
+         let actor = control_actor(&request);
+         let req = request.into_inner();
+         let namespace = asked_namespace(req.namespace_id.as_ref())?;

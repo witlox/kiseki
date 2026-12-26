@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3399,7 +3399,7 @@
+             return Err(unconfirmed_namespace(namespace_id));
+         }
+         // As a read by id does: a node whose hydrator has stopped may lack it.
+-        if id.is_none() && self.hydrator_halted(namespace_id) {
++        if id.is_none() && false && self.hydrator_halted(namespace_id) { // MUTANT
+             return Err(GatewayError::ServiceUnavailable(
+                 "composition hydrator halted; retry against another node".into(),
+             ));

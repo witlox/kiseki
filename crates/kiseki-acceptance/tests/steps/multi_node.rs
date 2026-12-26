@@ -82,8 +82,8 @@ async fn when_client_writes_1mb_single(w: &mut KisekiWorld) {
 #[then("S3 GET returns the same 1MB")]
 async fn then_s3_get_returns_same_1mb_single(w: &mut KisekiWorld) {
     let bucket = w.cluster.bucket.as_ref().expect("PUT must run first");
-    let etag = w.cluster.last_etag.as_ref().expect("PUT must capture ETag");
-    let url = w.server().s3_url(&format!("{bucket}/{etag}"));
+    let key = w.cluster.key.as_ref().expect("PUT must run first");
+    let url = w.server().s3_url(&format!("{bucket}/{key}"));
     let resp = w
         .server()
         .http
@@ -330,13 +330,19 @@ async fn when_client_writes_1mb_to_node1(w: &mut KisekiWorld) {
         }
     };
     w.cluster.last_etag = Some(etag);
-    w.cluster.expected_body = Some(body);
+    w.cluster.replaced_body = w.cluster.expected_body.replace(body);
 }
+
+/// How long a read that shows no token may be answered with what a write
+/// replaced: the staleness bound, and as much again for the answer.
+const OLD_READ_MAX: std::time::Duration = std::time::Duration::from_millis(
+    2 * kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS,
+);
 
 #[then(regex = r"^S3 GET from node-(\d+) returns the same 1MB$")]
 async fn then_s3_get_from_node(w: &mut KisekiWorld, node_id: u64) {
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
-    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let key = w.cluster.key.clone().expect("key missing");
     let expected = w
         .cluster
         .expected_body
@@ -350,8 +356,9 @@ async fn then_s3_get_from_node(w: &mut KisekiWorld, node_id: u64) {
     // client retries the same way after a routing-to-follower 404.
     let body = {
         let node = cluster(w).node(node_id);
-        let url = format!("{}/{bucket}/{etag}", node.s3_base);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let url = format!("{}/{bucket}/{key}", node.s3_base);
+        let began = std::time::Instant::now();
+        let deadline = began + std::time::Duration::from_secs(30);
         loop {
             let resp = node
                 .http
@@ -361,7 +368,12 @@ async fn then_s3_get_from_node(w: &mut KisekiWorld, node_id: u64) {
                 .unwrap_or_else(|e| panic!("HTTP GET from node-{node_id} failed: {e}"));
             let status = resp.status();
             if status.is_success() {
-                break resp.bytes().await.expect("read body").to_vec();
+                let body = resp.bytes().await.expect("read body").to_vec();
+                // A read that shows no token may be that old (I-CS2, D27b).
+                let old = w.cluster.replaced_body.as_ref() == Some(&body);
+                if !old || began.elapsed() > OLD_READ_MAX {
+                    break body;
+                }
             }
             if std::time::Instant::now() >= deadline {
                 panic!("S3 GET from node-{node_id} kept failing: last status {status}",);
@@ -498,7 +510,7 @@ async fn when_write_to_cluster(w: &mut KisekiWorld) {
 #[then("S3 GET from any surviving node returns the same 1MB")]
 async fn then_get_from_any_surviving(w: &mut KisekiWorld) {
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
-    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let key = w.cluster.key.clone().expect("key missing");
     let expected = w.cluster.expected_body.clone().expect("body missing");
     let killed = w.cluster.killed_leader;
 
@@ -511,7 +523,7 @@ async fn then_get_from_any_surviving(w: &mut KisekiWorld) {
     let mut last_err: Option<String> = None;
     for id in &surviving {
         let node = guard.node(*id);
-        let url = format!("{}/{bucket}/{etag}", node.s3_base);
+        let url = format!("{}/{bucket}/{key}", node.s3_base);
         match node.http.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let body = resp.bytes().await.expect("body").to_vec();
@@ -600,14 +612,14 @@ async fn then_node_2_served_locally(w: &mut KisekiWorld) {
     let guard = cluster(w);
     let n2 = guard.node(2);
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
-    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let key = w.cluster.key.clone().expect("key missing");
 
     let before = sum_counter_matching_all(
         &scrape_metrics(n2).await,
         "kiseki_fabric_ops_total",
         &[r#"op="get""#],
     );
-    let url = format!("{}/{bucket}/{etag}", n2.s3_base);
+    let url = format!("{}/{bucket}/{key}", n2.s3_base);
     let resp = n2
         .http
         .get(&url)
@@ -636,7 +648,7 @@ async fn then_node_2_served_locally(w: &mut KisekiWorld) {
 #[then(regex = r"^S3 GET from any surviving node returns the same 1MB within (\d+) seconds$")]
 async fn then_get_from_surviving_within(w: &mut KisekiWorld, secs: u64) {
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
-    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let key = w.cluster.key.clone().expect("key missing");
     let expected = w.cluster.expected_body.clone().expect("body missing");
     let killed = w.cluster.killed_leader;
 
@@ -650,7 +662,7 @@ async fn then_get_from_surviving_within(w: &mut KisekiWorld, secs: u64) {
     loop {
         for id in &surviving {
             let node = guard.node(*id);
-            let url = format!("{}/{bucket}/{etag}", node.s3_base);
+            let url = format!("{}/{bucket}/{key}", node.s3_base);
             if let Ok(resp) = node.http.get(&url).send().await {
                 if resp.status().is_success() {
                     let body = resp.bytes().await.expect("body").to_vec();
@@ -805,8 +817,8 @@ async fn when_delete_via_node1(w: &mut KisekiWorld) {
     let guard = cluster(w);
     let node = guard.node(1);
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
-    let etag = w.cluster.last_etag.clone().expect("etag missing");
-    let url = format!("{}/{bucket}/{etag}", node.s3_base);
+    let key = w.cluster.key.clone().expect("key missing");
+    let url = format!("{}/{bucket}/{key}", node.s3_base);
     let resp = node
         .http
         .delete(&url)
@@ -2419,7 +2431,7 @@ async fn then_listing_finds_object(w: &mut KisekiWorld, target: u64) {
 #[then(regex = r"^a S3 GET from node-(\d+) fails with chunk lost$")]
 async fn then_get_fails_chunk_lost(w: &mut KisekiWorld, target: u64) {
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
-    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let key = w.cluster.key.clone().expect("key missing");
     let killed: std::collections::HashSet<u64> = w.cluster.killed_nodes.iter().copied().collect();
     assert!(
         !killed.contains(&target),
@@ -2427,7 +2439,7 @@ async fn then_get_fails_chunk_lost(w: &mut KisekiWorld, target: u64) {
     );
     let guard = cluster(w);
     let node = guard.node(target);
-    let url = format!("{}/{bucket}/{etag}", node.s3_base);
+    let url = format!("{}/{bucket}/{key}", node.s3_base);
     // Past the EC parity floor, GET should fail deterministically — no
     // amount of retrying recovers a chunk with insufficient fragments.
     // Allow a brief settle window (the read may still pay one fabric
@@ -2485,6 +2497,7 @@ async fn when_n_put_get_cycles(w: &mut KisekiWorld, n: u64, target: u64) {
     let alive_node_ids: Vec<u64> = guard.nodes().map(|nh| nh.node_id).collect();
     let mut failures: Vec<String> = Vec::new();
     let mut last_etag: Option<String> = None;
+    let mut last_key: Option<String> = None;
     let mut last_body: Option<Vec<u8>> = None;
 
     for cycle in 1..=n {
@@ -2541,7 +2554,7 @@ async fn when_n_put_get_cycles(w: &mut KisekiWorld, n: u64, target: u64) {
         // persists past 10s is the bug the scenario hunts for.
         for &reader_id in &alive_node_ids {
             let reader = guard.node(reader_id);
-            let url = format!("{}/{bucket}/{etag}", reader.s3_base);
+            let url = format!("{}/{bucket}/{key}", reader.s3_base);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut last_status: reqwest::StatusCode;
             let mut last_body_text = String::new();
@@ -2574,12 +2587,14 @@ async fn when_n_put_get_cycles(w: &mut KisekiWorld, n: u64, target: u64) {
             }
         }
         last_etag = Some(etag);
+        last_key = Some(key);
         last_body = Some(body);
     }
 
     w.cluster.round_trip_failures = failures;
     w.cluster.bucket = Some(bucket);
     w.cluster.last_etag = last_etag;
+    w.cluster.key = last_key;
     w.cluster.expected_body = last_body;
 }
 
@@ -4538,7 +4553,7 @@ async fn then_s3_get_from_any_follower_fresh_bucket(w: &mut KisekiWorld) {
         leader_id_via(n1).await.unwrap_or(1)
     };
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
-    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let key = w.cluster.key.clone().expect("key missing");
     let expected = w
         .cluster
         .expected_body
@@ -4552,7 +4567,7 @@ async fn then_s3_get_from_any_follower_fresh_bucket(w: &mut KisekiWorld) {
         // Same retry shape as the existing then_s3_get_from_node.
         let body = {
             let node = cluster(w).node(node_id);
-            let url = format!("{}/{bucket}/{etag}", node.s3_base);
+            let url = format!("{}/{bucket}/{key}", node.s3_base);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 let resp = node

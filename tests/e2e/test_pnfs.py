@@ -128,16 +128,13 @@ def _cluster_network() -> str:
 
 def _seed_known_object(cluster: ClusterInfo, payload: bytes) -> str:
     """Write `payload` through node1's host-mapped S3 port and return
-    the etag — the resulting composition is reachable through NFS
-    because they share the underlying CompositionStore."""
+    its name, by which NFS has the same object."""
     import requests
 
     s3 = f"http://{cluster.nodes[0].data_addr.split(':')[0]}:9000"
     resp = requests.put(f"{s3}/default/pnfs-fixture", data=payload, timeout=10)
     resp.raise_for_status()
-    etag = resp.headers.get("etag", "").strip('"')
-    assert etag, "S3 PUT returned empty etag"
-    return etag
+    return "pnfs-fixture"
 
 
 def _run_in_client(
@@ -186,7 +183,7 @@ mkdir -p "$MOUNT_POINT"
 mount -t nfs4 -o {opts} {host}:/default "$MOUNT_POINT"
 trap 'umount "$MOUNT_POINT" 2>/dev/null || true' EXIT
 
-dd if="$MOUNT_POINT/{etag}" of=/dev/null bs=1M count={mib} status=none
+dd if="$MOUNT_POINT/{name}" of=/dev/null bs=1M count={mib} status=none
 echo '---MOUNTSTATS---'
 cat /proc/self/mountstats
 """
@@ -256,12 +253,12 @@ def test_pnfs_xprtsec_mtls(
         )
 
     payload = b"\xab" * 1_048_576
-    etag = _seed_known_object(pnfs_cluster, payload)
+    name = _seed_known_object(pnfs_cluster, payload)
 
     script = _MOUNT_AND_READ_TEMPLATE.format(
         opts="vers=4.1,minorversion=1,xprtsec=mtls",
         host="kiseki-node1",
-        etag=etag,
+        name=name,
         mib=1,
     )
     # tlshd has to be running before mount.nfs4 dispatches the
@@ -311,12 +308,12 @@ def test_pnfs_plaintext_fallback(
         pytest.skip("docker daemon not reachable")
 
     payload = b"\xcd" * 1_048_576
-    etag = _seed_known_object(pnfs_cluster, payload)
+    name = _seed_known_object(pnfs_cluster, payload)
 
     script = _MOUNT_AND_READ_TEMPLATE.format(
         opts="vers=4.1,minorversion=1",
         host="kiseki-node1",
-        etag=etag,
+        name=name,
         mib=1,
     )
     result = _run_in_client(pnfs_client_image, script, timeout=60)
@@ -364,7 +361,7 @@ def test_nfs41_basic_mount_and_read(
         pytest.skip("docker daemon not reachable")
 
     payload = b"\xde\xad\xbe\xef" * 65_536  # 256 KiB
-    etag = _seed_known_object(pnfs_cluster, payload)
+    name = _seed_known_object(pnfs_cluster, payload)
 
     script = r"""
 set -euo pipefail
@@ -372,12 +369,12 @@ MOUNT_POINT=/mnt/pnfs
 mkdir -p "$MOUNT_POINT"
 mount -t nfs4 -o vers=4.1,minorversion=1 {host}:/default "$MOUNT_POINT"
 trap 'umount "$MOUNT_POINT" 2>/dev/null || true' EXIT
-dd if="$MOUNT_POINT/{etag}" of=/tmp/out bs=4k count=64 status=none
+dd if="$MOUNT_POINT/{name}" of=/tmp/out bs=4k count=64 status=none
 echo '---SHA256---'
 sha256sum /tmp/out
 echo '---MOUNTSTATS---'
 cat /proc/self/mountstats
-""".format(host="kiseki-node1", etag=etag)
+""".format(host="kiseki-node1", name=name)
     result = _run_in_client(pnfs_client_image, script, timeout=60)
 
     if result.returncode != 0:

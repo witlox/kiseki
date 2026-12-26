@@ -40,6 +40,7 @@ pub mod state_machine;
 pub mod store;
 #[allow(missing_docs)]
 pub mod types;
+pub(crate) mod unnamed;
 
 // ADR-049 phase 2: per-node device discovery + InventoryReporter.
 pub mod device_discovery;

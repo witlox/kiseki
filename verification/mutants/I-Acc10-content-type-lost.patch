@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -101,7 +101,7 @@
+             // In the log before the old one goes.
+             surface: WriteSurface::Fuse,
+             continues: None,
+-            content_type: content.content_type,
++            content_type: None,
+         };
+         let made = self.write(made).await?.composition_id;
+         let gone = self.delete_confirmed(tenant_id, namespace_id, id, true);

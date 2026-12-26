@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -44,7 +44,7 @@
+         after: Option<CompositionId>,
+         limit: usize,
+     ) -> Result<Vec<UnnamedObject>, GatewayError> {
+-        self.posix_namespace(tenant_id, namespace_id).await?;
++        // MUTANT
+         // The rows first: what gets its name after that is not in them, and
+         // what loses it has none.
+         let store = Arc::clone(&self.compositions);

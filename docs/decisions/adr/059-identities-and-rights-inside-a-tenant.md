@@ -1,6 +1,6 @@
 # ADR-059: Identities and rights inside a tenant
 
-**Status**: Accepted (rev 4, 2026-12-26), as a design. Nothing of it is built. Gate 1
+**Status**: Accepted (rev 4, 2026-12-26), as a design. Which steps are built is in the parity file. Gate 1
 did not pass on rev 1 (17 findings) nor on rev 2 (12). It passed on rev 3, for steps 2 and
 3 on condition of text changes, which rev 4 has (parity file, "Gate 1 of ADR-059").
 

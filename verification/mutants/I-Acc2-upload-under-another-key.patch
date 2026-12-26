@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1535,7 +1535,8 @@
+         let asked = name;
+         let name = self.compositions.upload_name(upload_id);
+         let name = name.as_deref();
+-        if asked.is_some() && asked != name {
++        let name = asked.or(name);
++        if false {
+             return Err(GatewayError::NotFound(format!(
+                 "multipart upload {}",
+                 upload.id

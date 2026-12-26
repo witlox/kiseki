@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1446,7 +1446,7 @@
+             .filter(|ns| same_tenant(ns.tenant_id, upload.tenant_id))
+             .filter(|_| {
+                 let name = self.compositions.upload_name(&upload.id);
+-                upload.name.is_none() || upload.name == name
++                name.is_some() || upload.name.is_none() // MUTANT
+             })
+             .map(|_| upload.id.as_str())
+             .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))

@@ -93,18 +93,17 @@ class TestS3ObjectOperations:
         requests.put(f"{S3_URL}/obj-test-bucket")
 
     def test_put_and_get_object(self):
-        """PUT then GET an object (using returned composition UUID as key)."""
+        """PUT then GET an object under its key."""
         data = b"hello world from e2e test"
         resp = requests.put(
             f"{S3_URL}/obj-test-bucket/test-key.txt",
             data=data,
         )
         assert resp.status_code == 200
-        # The etag is the composition UUID — use it to GET the object back.
         etag = resp.headers.get("etag", "").strip('"')
         assert etag, "PUT should return an etag header"
 
-        resp = requests.get(f"{S3_URL}/obj-test-bucket/{etag}")
+        resp = requests.get(f"{S3_URL}/obj-test-bucket/test-key.txt")
         assert resp.status_code == 200
         assert resp.content == data
 
@@ -115,7 +114,7 @@ class TestS3ObjectOperations:
         etag = resp.headers.get("etag", "").strip('"')
         assert etag, "PUT should return an etag header"
 
-        resp = requests.head(f"{S3_URL}/obj-test-bucket/{etag}")
+        resp = requests.head(f"{S3_URL}/obj-test-bucket/head-key")
         assert resp.status_code == 200
 
     def test_delete_object(self):

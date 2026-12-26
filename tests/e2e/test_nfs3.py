@@ -79,17 +79,14 @@ def _cluster_network() -> str:
 
 
 def _seed_known_object(cluster: ClusterInfo, payload: bytes) -> str:
-    """Write through node1's S3 listener and return the etag — the
-    composition is reachable through NFSv3 because they share the
-    underlying CompositionStore."""
+    """Write through node1's S3 listener and return the object's name,
+    by which NFSv3 has it too."""
     import requests
 
     s3 = f"http://{cluster.nodes[0].data_addr.split(':')[0]}:9000"
     resp = requests.put(f"{s3}/default/nfs3-fixture", data=payload, timeout=10)
     resp.raise_for_status()
-    etag = resp.headers.get("etag", "").strip('"')
-    assert etag, "S3 PUT returned empty etag"
-    return etag
+    return "nfs3-fixture"
 
 
 def _run_in_client(
@@ -139,7 +136,7 @@ mount -t nfs \
     {host}:/default "$MOUNT_POINT"
 trap 'umount "$MOUNT_POINT" 2>/dev/null || true' EXIT
 
-dd if="$MOUNT_POINT/{etag}" of=/tmp/nfs3-out bs=1M count={mib} status=none
+dd if="$MOUNT_POINT/{name}" of=/tmp/nfs3-out bs=1M count={mib} status=none
 echo '---SHA256---'
 sha256sum /tmp/nfs3-out
 """
@@ -160,11 +157,11 @@ def test_nfs3_mount_and_read(
         pytest.skip("docker daemon not reachable")
 
     payload = b"\xa3" * 524_288  # 512 KiB
-    etag = _seed_known_object(nfs3_cluster, payload)
+    name = _seed_known_object(nfs3_cluster, payload)
 
     script = _MOUNT_AND_READ_TEMPLATE.format(
         host="kiseki-node1",
-        etag=etag,
+        name=name,
         mib=1,
     )
     result = _run_in_client(nfs3_client_image, script, timeout=60)

@@ -186,6 +186,9 @@ use crate::ops::{
 };
 use kiseki_common::locks::LockOrDie;
 
+pub mod unnamed;
+pub use unnamed::UnnamedObject;
+
 /// First-touch namespace provisioner (ADR-033 §1 + §4).
 ///
 /// The runtime injects an impl backed by the control-plane Raft
@@ -675,27 +678,25 @@ fn read_decrypt_cache_ttl() -> std::time::Duration {
 /// [`crate::ops::WriteConditional`] into the composition store's
 /// transport-agnostic [`ConditionalCheck`] trait. Lives only for the
 /// duration of a single `create_with_name_conditional` call — borrows
-/// the conditional + name from the request, no allocation.
+/// the conditional from the request. What it says has no name in it: it
+/// goes to the server's log and to the audit log (I-A3).
 struct ConditionalCheckAdapter<'a> {
     cond: &'a crate::ops::WriteConditional,
-    name: &'a str,
 }
 
 impl ConditionalCheck for ConditionalCheckAdapter<'_> {
     fn check(&self, existing: Option<CompositionId>) -> Result<(), String> {
         match (self.cond, existing) {
-            (crate::ops::WriteConditional::IfNoneMatch, Some(_)) => Err(format!(
-                "object \"{}\" already exists; If-None-Match: * requires it not to",
-                self.name
-            )),
-            (crate::ops::WriteConditional::IfMatch(_), None) => Err(format!(
-                "object \"{}\" does not exist; If-Match requires existing match",
-                self.name
-            )),
+            (crate::ops::WriteConditional::IfNoneMatch, Some(_)) => {
+                Err("the object already exists; If-None-Match: * requires it not to".into())
+            }
+            (crate::ops::WriteConditional::IfMatch(_), None) => {
+                Err("the object does not exist; If-Match requires existing match".into())
+            }
             (crate::ops::WriteConditional::IfMatch(want), Some(got)) if *want != got => {
                 Err(format!(
-                    "object \"{}\" etag mismatch (have {}, want {})",
-                    self.name, got.0, want.0
+                    "the object's etag does not match (have {}, want {})",
+                    got.0, want.0
                 ))
             }
             _ => Ok(()),
@@ -1416,6 +1417,7 @@ impl InMemoryGateway {
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
+        name: &str,
     ) -> Result<Upload, GatewayError> {
         let missing = kiseki_composition::error::CompositionError::NamespaceNotFound(namespace_id);
         self.compositions
@@ -1424,23 +1426,28 @@ impl InMemoryGateway {
             .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
         let id = self
             .compositions
-            .start_multipart(namespace_id)
+            .start_upload(namespace_id, name)
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
         Ok(Upload {
             tenant_id,
             namespace_id,
             id,
+            name: Some(name.to_owned()),
         })
     }
 
-    /// The id of `upload`, if it is open in that namespace and the namespace
-    /// is that tenant's (I-T1, ADR-058 D6).
+    /// The id of `upload`, if it is open in that namespace, under that name,
+    /// and the namespace is that tenant's (I-T1, ADR-058 D6, ADR-059 D6).
     fn own_upload<'a>(&self, upload: &'a Upload) -> Result<&'a str, GatewayError> {
         let open_in = self.compositions.multipart_namespace(&upload.id);
         open_in
             .filter(|ns| *ns == upload.namespace_id)
             .and_then(|ns| self.compositions.namespace(ns))
             .filter(|ns| same_tenant(ns.tenant_id, upload.tenant_id))
+            .filter(|_| {
+                let name = self.compositions.upload_name(&upload.id);
+                upload.name.is_none() || upload.name == name
+            })
             .map(|_| upload.id.as_str())
             .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))
     }
@@ -1528,6 +1535,15 @@ impl InMemoryGateway {
         listed: Option<&[ListedPart]>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
         let upload_id = self.own_upload(upload)?;
+        let asked = name;
+        let name = self.compositions.upload_name(upload_id);
+        let name = name.as_deref();
+        if asked.is_some() && asked != name {
+            return Err(GatewayError::NotFound(format!(
+                "multipart upload {}",
+                upload.id
+            )));
+        }
         let listed = listed.map(listed_chunks).transpose()?;
         // I-L7: the key first, and proof that it seals this name, so a
         // missing or wrong one refuses the completion before the upload is
@@ -2431,7 +2447,7 @@ pub const MIN_READ_STALENESS_MS: u64 =
 /// (default and maximum 1000). Parsed once: `std::env::var` takes a
 /// process-global lock, and reading it per call was 9.78% of CPU at 64 KiB
 /// GET.
-fn gateway_read_retry_budget() -> std::time::Duration {
+pub(crate) fn gateway_read_retry_budget() -> std::time::Duration {
     static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
         let set = std::env::var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS").ok();
@@ -3329,6 +3345,27 @@ impl InMemoryGateway {
         Ok(Some(row))
     }
 
+    /// Whether this node stopped to follow a shard of the namespace. Of one
+    /// that it does not know, any shard may be.
+    fn hydrator_halted(&self, namespace_id: kiseki_common::ids::NamespaceId) -> bool {
+        let shards = self.compositions.namespace(namespace_id).map(|ns| {
+            let mut shards = self.namespace_read_shards(&ns);
+            let mut next = 0;
+            while let Some((shard, _)) = shards.get(next).copied() {
+                next += 1;
+                self.with_children(shard, &mut shards);
+            }
+            shards
+        });
+        // What cannot be read is no proof that nothing is missing.
+        self.compositions.with_storage_locked(|s| match shards {
+            Some(shards) => shards
+                .iter()
+                .any(|(shard, _)| s.halted(*shard).unwrap_or(true)),
+            None => s.halted_any().unwrap_or(true),
+        })
+    }
+
     /// What `name` leads to, and whether it is a file.
     async fn named_row(
         &self,
@@ -3360,6 +3397,12 @@ impl InMemoryGateway {
         }
         if id.is_some() && !confirmed {
             return Err(unconfirmed_namespace(namespace_id));
+        }
+        // As a read by id does: a node whose hydrator has stopped may lack it.
+        if id.is_none() && self.hydrator_halted(namespace_id) {
+            return Err(GatewayError::ServiceUnavailable(
+                "composition hydrator halted; retry against another node".into(),
+            ));
         }
         // Tenant ownership check: a composition's tenant must match
         // the requesting tenant. Without this, two tenants who happen
@@ -4564,9 +4607,10 @@ impl GatewayOps for InMemoryGateway {
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
+        name: &str,
     ) -> Result<Upload, GatewayError> {
         let upload = self
-            .start_multipart_internal(tenant_id, namespace_id)
+            .start_multipart_internal(tenant_id, namespace_id, name)
             .await?;
         tracing::debug!(upload_id = %upload.id, "gateway start_multipart: success");
         Ok(upload)
@@ -4722,16 +4766,23 @@ impl GatewayOps for InMemoryGateway {
         let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
             return Ok(None);
         };
-        let named = self.compositions.name_for(composition_id, key.as_ref());
-        match named.map_err(|e| name_error(&e))? {
-            Some((ns, name)) if ns == namespace_id => {
-                // As every reader finds it: a write that is acknowledged and
-                // not applied yet may have taken the name.
-                let now = self.named_row(tenant_id, ns, &name).await?;
-                Ok((now.map(|(id, _)| id) == Some(composition_id)).then_some(name))
+        let name_now = || {
+            let named = self.compositions.name_for(composition_id, key.as_ref());
+            let named = named.map_err(|e| name_error(&e))?;
+            Ok::<_, GatewayError>(named.filter(|(ns, _)| *ns == namespace_id))
+        };
+        let mut named = name_now()?;
+        while let Some((ns, name)) = named {
+            // As every reader finds it: a write that is acknowledged and
+            // not applied yet may have taken the name.
+            let now = self.named_row(tenant_id, ns, &name).await?;
+            if now.map(|(id, _)| id) == Some(composition_id) {
+                return Ok(Some(name));
             }
-            _ => Ok(None),
+            // Or it was renamed since.
+            named = name_now()?.filter(|(_, new)| *new != name);
         }
+        Ok(None)
     }
 
     #[tracing::instrument(skip(self, name), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
@@ -5592,7 +5643,7 @@ impl InMemoryGateway {
                         let check_owner = req
                             .conditional
                             .as_ref()
-                            .map(|cond| ConditionalCheckAdapter { cond, name });
+                            .map(|cond| ConditionalCheckAdapter { cond });
                         let check_ref = check_owner.as_ref().map(|c| c as &dyn ConditionalCheck);
                         if held {
                             // P4 (#226): volatile overlay create, no
@@ -7103,10 +7154,13 @@ mod chunking_tests {
     async fn an_upload_is_only_there_for_its_tenant_and_in_its_namespace() {
         let (gw, tenant, namespace) = build_gateway().await;
         let stranger = OrgId(uuid::Uuid::from_u128(0xBAD));
-        let refused = gw.start_multipart(stranger, namespace).await;
+        let refused = gw.start_multipart(stranger, namespace, "obj").await;
         assert!(matches!(refused, Err(GatewayError::NamespaceNotFound(_))));
 
-        let upload = gw.start_multipart(tenant, namespace).await.expect("start");
+        let upload = gw
+            .start_multipart(tenant, namespace, "obj")
+            .await
+            .expect("start");
         gw.upload_part(&upload, 1, b"mine").await.expect("part");
         let not_theirs = Upload {
             tenant_id: stranger,
@@ -7153,7 +7207,7 @@ mod chunking_tests {
         let (gw, tenant, namespace) = build_gateway().await;
 
         let upload_id = gw
-            .start_multipart_internal(tenant, namespace)
+            .start_multipart_internal(tenant, namespace, "obj")
             .await
             .expect("start_multipart");
 
@@ -7166,7 +7220,7 @@ mod chunking_tests {
         }
 
         let comp_id = gw
-            .complete_multipart_internal(&upload_id, Some("mp/3-parts.bin"))
+            .complete_multipart_internal(&upload_id, Some("obj"))
             .await
             .expect("complete_multipart");
 

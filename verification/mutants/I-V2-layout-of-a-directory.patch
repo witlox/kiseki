@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -384,7 +384,7 @@
+@@ -380,7 +380,7 @@
              Some(HandleKind::File(file)) => {
                  let now = self.find(FileRef::Id(file), surface).await?;
                  // One can be made up from a directory's.
 -                let now = now.filter(|now| now.kind == NodeKind::File);
-+                // MUTANT
-                 return now.ok_or_else(gone);
++                let now = now /* MUTANT */;
+                 now.ok_or_else(gone)
              }
-             Some(HandleKind::Object(object)) => object,
+             Some(_) => Err(GatewayError::ProtocolError("expected file handle".into())),

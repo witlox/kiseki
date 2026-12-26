@@ -1524,36 +1524,28 @@ async fn s18_30_setattr_without_current_fh_returns_nofilehandle() {
     );
 }
 
-/// Phase 15c.3 — LOOKUP by composition UUID. After
-/// `mount.nfs4 server:/default`, the kernel resolves
-/// `dd /mnt/pnfs/<uuid>` via `PUTROOTFH+LOOKUP("default")+LOOKUP("<uuid>")`.
-/// kiseki's LOOKUP MUST resolve the composition UUID as a filename
-/// (otherwise every NFS read of an S3-PUT object fails with NOENT).
-/// This test asserts the spec/contract behaviour: a composition created
-/// via the gateway write path is reachable via NFS LOOKUP by its
-/// canonical UUID name.
+/// An object that was stored through the gateway, as by an S3 PUT, is found
+/// by its name: `PUTROOTFH+LOOKUP("default")+LOOKUP("<name>")`.
 #[tokio::test(flavor = "multi_thread")]
-async fn s18_15_lookup_composition_uuid_returns_file_handle() {
+async fn s18_15_lookup_by_name_returns_file_handle() {
     let ctx = make_ctx();
     let sessions = SessionManager::new();
 
     // Seed: write a composition via the gateway path (mimics S3
     // PUT).
     let payload = b"phase-15c.3-payload".to_vec();
-    let comp_id = ctx
-        .gateway
+    ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
             tenant_id: test_tenant(),
             namespace_id: test_namespace(),
             data: payload,
             comp_id_override: None,
-            name: None,
+            name: Some("seeded".into()),
             continues: None,
         })
         .await
-        .expect("seed write")
-        .composition_id;
-    let name = comp_id.0.to_string();
+        .expect("seed write");
+    let name = "seeded".to_owned();
 
     let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 4, |w| {
         w.write_u32(v4op::PUTROOTFH);
@@ -1571,15 +1563,14 @@ async fn s18_15_lookup_composition_uuid_returns_file_handle() {
     assert_eq!(
         cs,
         nfs4_status::NFS4_OK,
-        "Phase 15c.3: LOOKUP(<composition_uuid>) MUST resolve to the \
-         composition's file handle so `dd /mnt/pnfs/<uuid>` works \
+        "LOOKUP(<name>) MUST resolve to the object's file handle \
          after S3 PUT seeded the object; got {cs}"
     );
 }
 
 /// Phase 15c.3 — READDIR enumerates compositions in the namespace.
 /// After mount, `ls /mnt/pnfs` should list every composition in the
-/// namespace by its UUID: an S3-PUT'd composition shows up in the
+/// namespace by its name: an S3-PUT'd object shows up in the
 /// readdir response.
 #[tokio::test(flavor = "multi_thread")]
 async fn s18_26_readdir_lists_compositions_in_namespace() {
@@ -1587,20 +1578,18 @@ async fn s18_26_readdir_lists_compositions_in_namespace() {
     let sessions = SessionManager::new();
 
     // Seed a composition via the gateway path (S3 PUT-style).
-    let comp_id = ctx
-        .gateway
+    ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
             tenant_id: test_tenant(),
             namespace_id: test_namespace(),
             data: b"readdir-fixture".to_vec(),
             comp_id_override: None,
-            name: None,
+            name: Some("seeded".into()),
             continues: None,
         })
         .await
-        .expect("seed write")
-        .composition_id;
-    let expected_name = comp_id.0.to_string();
+        .expect("seed write");
+    let expected_name = "seeded";
 
     let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 3, |w| {
         w.write_u32(v4op::PUTROOTFH);
@@ -1617,16 +1606,16 @@ async fn s18_26_readdir_lists_compositions_in_namespace() {
     let raw = build_nfs4_call(0x4202, PROC_COMPOUND, &body);
     let reply = handle_nfs4_first_compound(&header, &raw, &ctx, &sessions).await;
 
-    // Brute-force: assert the composition UUID appears as bytes in
+    // Brute-force: assert that the name appears as bytes in
     // the reply. Rigorous READDIR4resok decoding requires walking
     // the entry chain; the byte-substring check is sufficient as a
-    // RED guard for "is the composition UUID even in there".
+    // guard for "is the name even in there".
     let needle = expected_name.as_bytes();
     let found = reply.windows(needle.len()).any(|w| w == needle);
     assert!(
         found,
         "Phase 15c.3: READDIR on namespace root MUST list compositions \
-         by UUID; '{expected_name}' missing from {} bytes of reply",
+         by name; '{expected_name}' missing from {} bytes of reply",
         reply.len()
     );
 }
@@ -1891,15 +1880,15 @@ async fn s18_27_setclientid_in_v4_1_compound_rejected() {
 }
 
 // ===========================================================================
-// Phase 15c.3 — kernel `cat /mnt/pnfs/<uuid>` end-to-end (RED)
+// Phase 15c.3 — kernel `cat /mnt/pnfs/<name>` end-to-end (RED)
 // ===========================================================================
 //
 // Pcap shows the kernel issues four COMPOUNDs to materialize a read:
 //
-//   C1: SEQUENCE+PUTROOTFH+LOOKUP("default")+LOOKUP(<uuid>)+GETFH
+//   C1: SEQUENCE+PUTROOTFH+LOOKUP("default")+LOOKUP(<name>)+GETFH
 //                          +GETATTR(TYPE|SIZE|MODE|...)
 //   C2: SEQUENCE+PUTFH(<file_handle>)+ACCESS(...)+GETATTR
-//   C3: SEQUENCE+PUTFH(<dir>)+OPEN(NOCREATE, <uuid>)+GETFH+GETATTR
+//   C3: SEQUENCE+PUTFH(<dir>)+OPEN(NOCREATE, <name>)+GETFH+GETATTR
 //   C4: SEQUENCE+PUTFH(<file_handle>)+READ(stateid, off=0, count)
 //
 // Today every COMPOUND status is NFS4_OK on the wire, yet `cat`
@@ -1915,7 +1904,7 @@ async fn s18_27_setclientid_in_v4_1_compound_rejected() {
 //       `delegation` (open_delegation4 union). Kernel mis-parses
 //       the next op's bytes as cinfo trailers, then walks off the
 //       end of the compound.
-//   B3) End-to-end: a fresh `LOOKUP(<uuid>) → GETFH` followed by a
+//   B3) End-to-end: a fresh `LOOKUP(<name>) → GETFH` followed by a
 //       second-COMPOUND `PUTFH(<file_handle>) → READ` MUST return
 //       the seeded bytes. If B1 reports size=0 the kernel skips
 //       READ; if B2 desyncs the parser, READ never reaches kiseki.
@@ -1924,7 +1913,7 @@ async fn s18_27_setclientid_in_v4_1_compound_rejected() {
 // them one at a time and watch the e2e cat path light up.
 
 /// Phase 15c.3 — full GETATTR-after-LOOKUP path. After
-/// `PUTROOTFH+LOOKUP("default")+LOOKUP(<uuid>)+GETFH+GETATTR`, the
+/// `PUTROOTFH+LOOKUP("default")+LOOKUP(<name>)+GETFH+GETATTR`, the
 /// GETATTR reply MUST include the actual composition size in
 /// FATTR4_SIZE; today `nfs_ops::getattr` returns 0 unconditionally
 /// for any non-root file handle. This is **B1** above.
@@ -1937,20 +1926,18 @@ async fn s5_8_getattr_after_lookup_returns_actual_composition_size() {
     // non-zero size (matches the post-S3-PUT state pcap captures).
     let payload = b"phase-15c.3 cat-enoent payload bytes 0123456789".to_vec();
     let payload_len = payload.len() as u64;
-    let comp_id = ctx
-        .gateway
+    ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
             tenant_id: test_tenant(),
             namespace_id: test_namespace(),
             data: payload,
             comp_id_override: None,
-            name: None,
+            name: Some("seeded".into()),
             continues: None,
         })
         .await
-        .expect("seed write")
-        .composition_id;
-    let name = comp_id.0.to_string();
+        .expect("seed write");
+    let name = "seeded".to_owned();
 
     // Request bitmap: TYPE(1) | SIZE(4) — the two attrs `cat` walks
     // before deciding whether to OPEN+READ or short-circuit.
@@ -1982,13 +1969,13 @@ async fn s5_8_getattr_after_lookup_returns_actual_composition_size() {
     let _ = r.read_u32();
     let _ = r.read_u32(); // LOOKUP("default")
     let _ = r.read_u32();
-    let _ = r.read_u32(); // LOOKUP(<uuid>)
+    let _ = r.read_u32(); // LOOKUP(<name>)
     let _ = r.read_u32(); // GETFH op
     let getfh_status = r.read_u32().unwrap();
     assert_eq!(
         getfh_status,
         nfs4_status::NFS4_OK,
-        "GETFH after LOOKUP(<uuid>) MUST succeed"
+        "GETFH after LOOKUP(<name>) MUST succeed"
     );
     let fh = r.read_opaque().unwrap();
     assert_eq!(fh.len(), 32, "kiseki file handle is 32 bytes");
@@ -1997,7 +1984,7 @@ async fn s5_8_getattr_after_lookup_returns_actual_composition_size() {
     assert_eq!(
         getattr_status,
         nfs4_status::NFS4_OK,
-        "GETATTR after LOOKUP(<uuid>) MUST succeed"
+        "GETATTR after LOOKUP(<name>) MUST succeed"
     );
 
     // Result bitmap MUST equal request bitmap (RFC 8881 §5.6).
@@ -2023,7 +2010,7 @@ async fn s5_8_getattr_after_lookup_returns_actual_composition_size() {
     let size = av.read_u64().unwrap();
     assert_eq!(
         size, payload_len,
-        "Phase 15c.3 B1: GETATTR after LOOKUP(<uuid>) MUST report the \
+        "Phase 15c.3 B1: GETATTR after LOOKUP(<name>) MUST report the \
          composition's actual size ({payload_len} bytes), not 0. The \
          kernel sees size=0 and skips OPEN+READ — that's the cat ENOENT."
     );
@@ -2050,20 +2037,18 @@ async fn s18_16_4_open_reply_includes_cinfo_attrset_delegation() {
     let sessions = SessionManager::new();
 
     // Seed so OPEN(NOCREATE) can resolve.
-    let comp_id = ctx
-        .gateway
+    ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
             tenant_id: test_tenant(),
             namespace_id: test_namespace(),
             data: b"open-fixture".to_vec(),
             comp_id_override: None,
-            name: None,
+            name: Some("seeded".into()),
             continues: None,
         })
         .await
-        .expect("seed write")
-        .composition_id;
-    let name = comp_id.0.to_string();
+        .expect("seed write");
+    let name = "seeded".to_owned();
 
     let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 3, |w| {
         w.write_u32(v4op::PUTROOTFH);
@@ -2164,20 +2149,18 @@ async fn open_stateid_seqid_is_one_for_fresh_state() {
     let ctx = make_ctx();
     let sessions = SessionManager::new();
 
-    let comp_id = ctx
-        .gateway
+    ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
             tenant_id: test_tenant(),
             namespace_id: test_namespace(),
             data: b"open-fixture".to_vec(),
             comp_id_override: None,
-            name: None,
+            name: Some("seeded".into()),
             continues: None,
         })
         .await
-        .expect("seed write")
-        .composition_id;
-    let name = comp_id.0.to_string();
+        .expect("seed write");
+    let name = "seeded".to_owned();
 
     let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 3, |w| {
         w.write_u32(v4op::PUTROOTFH);
@@ -2236,20 +2219,18 @@ async fn s18_16_1_open_args_claim_discriminator_is_required() {
     let ctx = make_ctx();
     let sessions = SessionManager::new();
 
-    let comp_id = ctx
-        .gateway
+    ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
             tenant_id: test_tenant(),
             namespace_id: test_namespace(),
             data: b"open-claim-fixture".to_vec(),
             comp_id_override: None,
-            name: None,
+            name: Some("seeded".into()),
             continues: None,
         })
         .await
-        .expect("seed write")
-        .composition_id;
-    let name = comp_id.0.to_string();
+        .expect("seed write");
+    let name = "seeded".to_owned();
 
     let body = encode_compound(b"", NFS4_MINOR_VERSION_1, 3, |w| {
         w.write_u32(v4op::PUTROOTFH);
@@ -2307,20 +2288,18 @@ async fn s18_22_read_after_lookup_returns_seeded_bytes() {
     let sessions = SessionManager::new();
 
     let payload = b"phase-15c.3 end-to-end read fixture: hello, kiseki!".to_vec();
-    let comp_id = ctx
-        .gateway
+    ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
             tenant_id: test_tenant(),
             namespace_id: test_namespace(),
             data: payload.clone(),
             comp_id_override: None,
-            name: None,
+            name: Some("seeded".into()),
             continues: None,
         })
         .await
-        .expect("seed write")
-        .composition_id;
-    let name = comp_id.0.to_string();
+        .expect("seed write");
+    let name = "seeded".to_owned();
 
     // C1: navigate + GETFH to harvest the file handle bytes.
     let body1 = encode_compound(b"", NFS4_MINOR_VERSION_1, 4, |w| {
@@ -2343,7 +2322,7 @@ async fn s18_22_read_after_lookup_returns_seeded_bytes() {
     let _ = r1.read_u32();
     let _ = r1.read_u32(); // LOOKUP("default")
     let _ = r1.read_u32();
-    let _ = r1.read_u32(); // LOOKUP(<uuid>)
+    let _ = r1.read_u32(); // LOOKUP(<name>)
     let _ = r1.read_u32(); // GETFH op
     let getfh_status = r1.read_u32().unwrap();
     assert_eq!(getfh_status, nfs4_status::NFS4_OK, "GETFH MUST succeed");

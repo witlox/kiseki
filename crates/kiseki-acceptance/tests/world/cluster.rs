@@ -12,6 +12,8 @@ pub struct ClusterState {
     pub bucket: Option<String>,
     pub key: Option<String>,
     pub expected_body: Option<Vec<u8>>,
+    /// What was written there before, if the last write replaced something.
+    pub replaced_body: Option<Vec<u8>>,
     pub last_etag: Option<String>,
     pub last_error: Option<String>,
     /// Quorum-error sightings during a scenario — the scenario "the

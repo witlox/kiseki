@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3359,9 +3359,7 @@
+         });
+         // What cannot be read is no proof that nothing is missing.
+         self.compositions.with_storage_locked(|s| match shards {
+-            Some(shards) => shards
+-                .iter()
+-                .any(|(shard, _)| s.halted(*shard).unwrap_or(true)),
++            Some(shards) => { let _ = shards; s.halted_any().unwrap_or(true) } /* MUTANT */,
+             None => s.halted_any().unwrap_or(true),
+         })
+     }

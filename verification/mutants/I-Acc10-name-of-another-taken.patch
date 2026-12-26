@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -92,7 +92,7 @@
+             namespace_id,
+             data: content.data,
+             name: Some(name.to_owned()),
+-            conditional: Some(WriteConditional::IfNoneMatch),
++            conditional: None,
+             workflow_ref: None,
+             idempotency_key: None,
+             forwarded_from_node: None,

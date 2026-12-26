@@ -2546,6 +2546,29 @@ impl CompositionStore {
         Ok((upload.parts.clone(), upload.last_sent().cloned()))
     }
 
+    /// Start the upload of the object `name`.
+    ///
+    /// # Errors
+    /// `NamespaceNotFound`.
+    pub fn start_upload(
+        &self,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<String, CompositionError> {
+        let id = self.start_multipart(namespace_id)?;
+        if let Some((upload, _)) = self.multiparts.lock().get_mut(&id) {
+            upload.name = Some(name.to_owned());
+        }
+        Ok(id)
+    }
+
+    /// What the object of an upload is going to be called.
+    #[must_use]
+    pub fn upload_name(&self, upload_id: &str) -> Option<String> {
+        let multiparts = self.multiparts.lock();
+        multiparts.get(upload_id)?.0.name.clone()
+    }
+
     /// Every try that the log may still take, or has.
     #[must_use]
     pub fn completions_sent(&self, upload_id: &str) -> Vec<SentCompletion> {

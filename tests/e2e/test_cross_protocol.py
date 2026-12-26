@@ -70,10 +70,9 @@ def test_grpc_write_s3_read(
     # Write via S3 (creates composition + delta).
     put_resp = requests.put(f"{S3_BASE}/default/grpc-cross", data=data, timeout=5)
     assert put_resp.status_code == 200
-    etag = put_resp.headers.get("etag", "").strip('"')
 
     # Read back via S3 (proves S3 → composition → chunk → decrypt path).
-    get_resp = requests.get(f"{S3_BASE}/default/{etag}", timeout=5)
+    get_resp = requests.get(f"{S3_BASE}/default/grpc-cross", timeout=5)
     assert get_resp.status_code == 200
     assert get_resp.content == data
 
@@ -97,14 +96,12 @@ def test_s3_multiple_objects_independent(kiseki_server: ServerInfo) -> None:
         f"obj-{i}": f"data-for-object-{i}".encode() for i in range(5)
     }
 
-    etags = {}
     for key, data in objects.items():
         resp = requests.put(f"{S3_BASE}/default/{key}", data=data, timeout=5)
         assert resp.status_code == 200, f"PUT {key} failed"
-        etags[key] = resp.headers.get("etag", "").strip('"')
 
-    # Read each back by etag.
+    # Read each back.
     for key, data in objects.items():
-        resp = requests.get(f"{S3_BASE}/default/{etags[key]}", timeout=5)
+        resp = requests.get(f"{S3_BASE}/default/{key}", timeout=5)
         assert resp.status_code == 200, f"GET {key} failed"
         assert resp.content == data, f"content mismatch for {key}"

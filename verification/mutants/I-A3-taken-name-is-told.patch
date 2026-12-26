@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -688,7 +688,7 @@
+     fn check(&self, existing: Option<CompositionId>) -> Result<(), String> {
+         match (self.cond, existing) {
+             (crate::ops::WriteConditional::IfNoneMatch, Some(_)) => {
+-                Err("the object already exists; If-None-Match: * requires it not to".into())
++                Err("object \"k\" already exists".into()) // MUTANT
+             }
+             (crate::ops::WriteConditional::IfMatch(_), None) => {
+                 Err("the object does not exist; If-Match requires existing match".into())

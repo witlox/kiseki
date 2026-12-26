@@ -76,8 +76,6 @@ pub enum HandleKind {
     Directory(CompositionId),
     /// As [`Self::File`].
     Symlink(CompositionId),
-    /// An object, whatever its name. It can be read and not be written to.
-    Object(CompositionId),
 }
 
 /// The byte after the id.
@@ -85,7 +83,6 @@ const FILE_MARK: u8 = 0;
 const ROOT_MARK: u8 = 0xFF;
 const DIRECTORY_MARK: u8 = 0xFE;
 const SYMLINK_MARK: u8 = 0xFC;
-const OBJECT_MARK: u8 = 0xFB;
 
 /// Its number differs from the root's, or the kernel sees a loop in the path
 /// (Phase 15c.2).
@@ -102,12 +99,6 @@ fn marked_handle(id: uuid::Uuid, mark: u8) -> FileHandle {
 #[must_use]
 pub fn file_handle(file: CompositionId) -> FileHandle {
     marked_handle(file.0, FILE_MARK)
-}
-
-/// The handle of an object, for one that has no name.
-#[must_use]
-pub fn object_handle(object: CompositionId) -> FileHandle {
-    marked_handle(object.0, OBJECT_MARK)
 }
 
 /// Makes and reads the handles of a namespace.
@@ -141,7 +132,6 @@ impl Handles {
             FILE_MARK => Some(HandleKind::File(id)),
             DIRECTORY_MARK => Some(HandleKind::Directory(id)),
             SYMLINK_MARK => Some(HandleKind::Symlink(id)),
-            OBJECT_MARK => Some(HandleKind::Object(id)),
             ROOT_MARK if id.0 == self.namespace_id.0 => Some(HandleKind::Root),
             _ => None,
         }
@@ -386,31 +376,16 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// `NotFound`: the file is gone. `ProtocolError`: `fh` is not a file's.
     async fn opened(&self, fh: &FileHandle, surface: ReadSurface) -> Result<FileNow, GatewayError> {
-        let object = match self.handles.kind(fh) {
+        match self.handles.kind(fh) {
             Some(HandleKind::File(file)) => {
                 let now = self.find(FileRef::Id(file), surface).await?;
                 // One can be made up from a directory's.
                 let now = now.filter(|now| now.kind == NodeKind::File);
-                return now.ok_or_else(gone);
+                now.ok_or_else(gone)
             }
-            Some(HandleKind::Object(object)) => object,
-            Some(_) => return Err(GatewayError::ProtocolError("expected file handle".into())),
-            None => return Err(GatewayError::ProtocolError("stale file handle".into())),
-        };
-        if surface == ReadSurface::Posix {
-            self.posix_read_floor().await?;
+            Some(_) => Err(GatewayError::ProtocolError("expected file handle".into())),
+            None => Err(GatewayError::ProtocolError("stale file handle".into())),
         }
-        let (tenant, ns) = (self.tenant_id, self.namespace_id);
-        let size = answered(self.gateway.object_size(tenant, ns, object).await)?;
-        Ok(FileNow {
-            file: object,
-            name: String::new(),
-            object,
-            kind: NodeKind::File,
-            size: size.flatten().ok_or_else(gone)?,
-            verifier: None,
-            at_ms: 0,
-        })
     }
 
     /// The object that a layout of the file names: a data server reads what
@@ -471,8 +446,6 @@ impl<G: GatewayOps> NfsContext<G> {
     fn file_of(&self, fh: &FileHandle) -> Result<CompositionId, GatewayError> {
         match self.handles.kind(fh) {
             Some(HandleKind::File(file)) => Ok(file),
-            // Which file it is a version of is not known, if of any.
-            Some(HandleKind::Object(_)) => Err(GatewayError::ReadOnlyNamespace),
             Some(_) => Err(GatewayError::InvalidArgument("not a file".into())),
             None => Err(gone()),
         }
@@ -1022,7 +995,7 @@ impl<G: GatewayOps> NfsContext<G> {
         data: Vec<u8>,
     ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
         let _name = self.names.lock(name).await;
-        let resp = self.write_as(data, Some(name)).await?;
+        let resp = self.write_as(data, name).await?;
         self.posix_read_floor().await?;
         let now = self.named(name).await?.ok_or_else(gone)?;
         Ok((file_handle(now.file), resp))
@@ -1070,27 +1043,14 @@ impl<G: GatewayOps> NfsContext<G> {
         Err(refused)
     }
 
-    /// Store an object without a name.
-    pub async fn write(
-        &self,
-        data: Vec<u8>,
-    ) -> Result<(FileHandle, NfsWriteResponse), GatewayError> {
-        let resp = self.write_as(data, None).await?;
-        Ok((object_handle(resp.composition_id), resp))
-    }
-
-    async fn write_as(
-        &self,
-        data: Vec<u8>,
-        name: Option<&str>,
-    ) -> Result<NfsWriteResponse, GatewayError> {
+    async fn write_as(&self, data: Vec<u8>, name: &str) -> Result<NfsWriteResponse, GatewayError> {
         self.gateway
             .write(NfsWriteRequest {
                 tenant_id: self.tenant_id,
                 namespace_id: self.namespace_id,
                 data,
                 comp_id_override: None,
-                name: name.map(str::to_owned),
+                name: Some(name.to_owned()),
                 continues: None,
             })
             .await
@@ -1105,17 +1065,7 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: &str,
     ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
-        if let Some(now) = self.named(name).await? {
-            return Ok(Some(seen(&now)));
-        }
-        // Phase 15c.3: an object is found by its id too, as `ls` shows one that
-        // has no name.
-        let Ok(id) = uuid::Uuid::parse_str(name) else {
-            return Ok(None);
-        };
-        let fh = object_handle(CompositionId(id));
-        let now = answered(self.opened(&fh, ReadSurface::PosixFloorMet).await)?;
-        Ok(now.map(|now| (fh, attrs_of(&fh, &now))))
+        Ok(self.named(name).await?.map(|now| seen(&now)))
     }
 
     /// List directory entries for READDIR.
@@ -1142,10 +1092,7 @@ impl<G: GatewayOps> NfsContext<G> {
         let dir = self.directory(&dir).await?;
         let mut entries: Vec<ReadDirEntry> = Vec::new();
 
-        // Objects that are listed by their names are not listed by their ids.
-        let mut named = std::collections::HashSet::new();
         for entry in self.list_files().await? {
-            named.insert(entry.object);
             let Some(name) = name_in(&dir, &entry.name) else {
                 continue;
             };
@@ -1153,23 +1100,6 @@ impl<G: GatewayOps> NfsContext<G> {
                 fileid: number(entry.file.0.as_bytes()),
                 name: name.to_owned(),
             });
-        }
-
-        // Phase 15c.3: also enumerate compositions stored in the
-        // namespace without a name, as files named by their UUID.
-        if !dir.is_empty() {
-            return Ok(entries);
-        }
-        if let Some(comps) = answered(self.gateway.list(self.tenant_id, self.namespace_id).await)? {
-            for (comp_id, _size) in comps {
-                if named.contains(&comp_id) {
-                    continue;
-                }
-                entries.push(ReadDirEntry {
-                    fileid: number(comp_id.0.as_bytes()),
-                    name: comp_id.0.to_string(),
-                });
-            }
         }
 
         Ok(entries)
@@ -1578,12 +1508,9 @@ impl<G: GatewayOps> NfsContext<G> {
         self.remove(name.into(), Some(true), None).await
     }
 
-    /// The access bits a client has: all of them, but an object is not
-    /// written to by its id.
+    /// The access bits a client has: all of them.
     pub fn access(&self, fh: &FileHandle) -> Result<u32, GatewayError> {
-        const READ_LOOKUP_EXECUTE: u32 = 0x23;
         match self.handles.kind(fh) {
-            Some(HandleKind::Object(_)) => Ok(READ_LOOKUP_EXECUTE),
             // MODIFY, EXTEND and DELETE too.
             Some(_) => Ok(0x3F),
             None => Err(GatewayError::ProtocolError("stale handle".into())),

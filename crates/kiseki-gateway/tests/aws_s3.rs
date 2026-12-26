@@ -212,19 +212,10 @@ async fn get_object_returns_200_and_body() {
         .uri("/aws-s3-bucket/anykey")
         .body(Body::from(payload.clone()))
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let etag = resp
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .trim_matches('"')
-        .to_owned();
-
+    app.clone().oneshot(req).await.unwrap();
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/aws-s3-bucket/{etag}"))
+        .uri("/aws-s3-bucket/anykey")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
@@ -262,19 +253,10 @@ async fn head_object_returns_200_and_no_body() {
         .uri("/aws-s3-bucket/k")
         .body(Body::from(b"abc".to_vec()))
         .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let etag = resp
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .trim_matches('"')
-        .to_owned();
-
+    app.clone().oneshot(req).await.unwrap();
     let req = Request::builder()
         .method("HEAD")
-        .uri(format!("/aws-s3-bucket/{etag}"))
+        .uri("/aws-s3-bucket/k")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();

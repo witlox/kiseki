@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -747,7 +747,7 @@
+             return Ok(None);
+         };
+         let (ns, token) = decode_name_key(&key)?;
+-        let Some(row) = snap.get(&self.names, key.as_ref())? else {
++        let Some(row) = self.names.get(&key)? else { // MUTANT
+             return Ok(None);
+         };
+         let sealed = decode_name_row(&row)?.sealed;

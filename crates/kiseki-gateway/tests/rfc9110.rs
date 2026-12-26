@@ -212,11 +212,11 @@ async fn s8_8_3_2_etag_strong_vs_weak_comparison_seed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s13_1_1_if_match_mismatch_returns_412() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("if-match", "\"deadbeef\"")
         .body(Body::empty())
         .unwrap();
@@ -234,11 +234,11 @@ async fn s13_1_1_if_match_mismatch_returns_412() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s13_1_1_if_match_star_matches_existing_resource() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("if-match", "*")
         .body(Body::empty())
         .unwrap();
@@ -259,7 +259,7 @@ async fn s13_1_2_if_none_match_match_returns_304() {
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("if-none-match", format!("\"{etag}\""))
         .body(Body::empty())
         .unwrap();
@@ -277,11 +277,11 @@ async fn s13_1_2_if_none_match_match_returns_304() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s13_1_2_if_none_match_star_on_existing_returns_304() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("if-none-match", "*")
         .body(Body::empty())
         .unwrap();
@@ -297,13 +297,13 @@ async fn s13_1_2_if_none_match_star_on_existing_returns_304() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s13_1_3_if_modified_since_far_future_returns_304() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     // A date far in the future — every reasonable Last-Modified is
     // before this, so per §13.1.3 the response MUST be 304.
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         // Note: 31 Dec 2099 is a Thursday — RFC 9110 §5.6.7 IMF-fixdate
         // day-of-week must be consistent with the calendar date.
         .header("if-modified-since", "Thu, 31 Dec 2099 23:59:59 GMT")
@@ -325,11 +325,11 @@ async fn s13_1_3_if_modified_since_far_future_returns_304() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s13_1_4_if_unmodified_since_distant_past_returns_412() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")
         .body(Body::empty())
         .unwrap();
@@ -352,13 +352,13 @@ async fn s13_1_4_if_unmodified_since_distant_past_returns_412() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s13_1_3_if_modified_since_recent_past_returns_200() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     // A date a year in the past — every reasonable Last-Modified is
     // AFTER it, so the resource HAS been modified since → 200 OK.
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("if-modified-since", "Mon, 21 Apr 2025 14:00:00 GMT")
         .body(Body::empty())
         .unwrap();
@@ -385,11 +385,11 @@ async fn s13_1_3_if_modified_since_recent_past_returns_200() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s14_byte_range_returns_206_partial_content() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"0123456789").await;
+    put_and_get_etag(&app, b"0123456789").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("range", "bytes=0-4")
         .body(Body::empty())
         .unwrap();
@@ -415,11 +415,11 @@ async fn s14_byte_range_returns_206_partial_content() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s14_multi_byte_range_returns_206_or_416() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"0123456789").await;
+    put_and_get_etag(&app, b"0123456789").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("range", "bytes=0-4,6-9")
         .body(Body::empty())
         .unwrap();
@@ -438,11 +438,11 @@ async fn s14_multi_byte_range_returns_206_or_416() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s14_suffix_byte_range() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"0123456789").await;
+    put_and_get_etag(&app, b"0123456789").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("range", "bytes=-3")
         .body(Body::empty())
         .unwrap();
@@ -461,11 +461,11 @@ async fn s14_suffix_byte_range() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s14_unsatisfiable_range_returns_416() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"0123456789").await;
+    put_and_get_etag(&app, b"0123456789").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .header("range", "bytes=100-200")
         .body(Body::empty())
         .unwrap();
@@ -486,11 +486,11 @@ async fn s14_unsatisfiable_range_returns_416() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s15_3_1_200_ok_on_successful_get() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
@@ -501,11 +501,11 @@ async fn s15_3_1_200_ok_on_successful_get() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s15_3_5_204_no_content_on_delete() {
     let app = setup_router();
-    let etag = put_and_get_etag(&app, b"data").await;
+    put_and_get_etag(&app, b"data").await;
 
     let req = Request::builder()
         .method("DELETE")
-        .uri(format!("/rfc9110-bucket/{etag}"))
+        .uri("/rfc9110-bucket/anykey")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();

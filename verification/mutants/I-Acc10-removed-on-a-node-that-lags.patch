@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -160,7 +160,7 @@
+         namespace_id: NamespaceId,
+         id: CompositionId,
+     ) -> Result<u64, GatewayError> {
+-        self.posix_namespace(tenant_id, namespace_id).await?;
++        // MUTANT
+         self.writable(namespace_id)?;
+         let size = match self.compositions.get(id) {
+             Ok(row)

@@ -14,8 +14,8 @@ pub enum CallerRole {
     ClusterAdmin,
     /// A tenant's certificate: exactly one canonical
     /// `spiffe://kiseki/tenant/<uuid>` SAN (I-NG21). It may act on its own
-    /// tenant only. Tenant admin and workload certificates are not yet
-    /// told apart (D26a-ii), so either counts as the tenant here.
+    /// tenant only. It is the tenant admin's: the server makes no caller of
+    /// this role from a workload's certificate (D26a-ii).
     Tenant(OrgId),
     /// An SRE certificate (ADR-025 §H5, D29f). It reaches only
     /// `StorageAdminService`'s read RPCs, so every `ControlService`

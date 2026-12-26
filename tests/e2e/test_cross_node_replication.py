@@ -130,7 +130,7 @@ def _wait_for_leader(node: int, timeout: float = 30.0) -> None:
 
 
 def _put_object(node: int, key: str, data: bytes) -> str:
-    """PUT an object via the named node's S3 listener; return the etag.
+    """PUT an object via the named node's S3 listener; return the key.
 
     Tests that arrive after a node-kill (post-resilience scenarios) call
     `_wait_for_shard_leader` first — the Phase 17 item 4 endpoint exposes
@@ -151,7 +151,7 @@ def _put_object(node: int, key: str, data: bytes) -> str:
         if resp.status_code in (200, 201):
             etag = resp.headers.get("ETag", "").strip('"')
             assert etag, f"PUT response missing ETag header: {resp.headers}"
-            return etag
+            return key
         last = resp
         if resp.status_code == 500 and "leader unavailable" in resp.text.lower():
             if time.monotonic() < deadline:
@@ -163,9 +163,9 @@ def _put_object(node: int, key: str, data: bytes) -> str:
     )
 
 
-def _get_object(node: int, etag: str) -> bytes:
-    """GET an object by its etag via the named node's S3 listener."""
-    resp = requests.get(f"{S3[node]}/default/{etag}", timeout=10)
+def _get_object(node: int, key: str) -> bytes:
+    """GET an object via the named node's S3 listener."""
+    resp = requests.get(f"{S3[node]}/default/{key}", timeout=10)
     assert resp.status_code == 200, (
         f"GET via node{node} failed: {resp.status_code} {resp.text!r}"
     )
@@ -202,7 +202,7 @@ def test_read_survives_single_node_failure(cluster):
         _wait_s3(S3[n])
 
     payload = b"phase16-survives-failure" * 32
-    etag = _put_object(1, "survives-1", payload)
+    key = _put_object(1, "survives-1", payload)
     time.sleep(1)  # let fan-out settle
 
     stop_node(cluster.compose_file, "kiseki-node1")
@@ -211,7 +211,7 @@ def test_read_survives_single_node_failure(cluster):
         time.sleep(5)
         # Read via node-2; node-1 is gone, so this exercises the
         # local-store path (the fragment was already fanned out).
-        got = _get_object(2, etag)
+        got = _get_object(2, key)
         assert got == payload, "node-2 lost data after node-1 kill"
     finally:
         start_node(cluster.compose_file, "kiseki-node1")
@@ -282,17 +282,16 @@ def test_delete_visible_on_followers_after_settle(cluster):
     _wait_for_leader(1)
 
     payload = b"phase17-delete-bytes" * 32
-    etag = _put_object(1, "delete-1", payload)
+    key = _put_object(1, "delete-1", payload)
     time.sleep(1)  # let the Create delta hydrate on followers
 
     # Pre-condition: the composition exists on every node.
     for n in (1, 2, 3):
-        got = _get_object(n, etag)
+        got = _get_object(n, key)
         assert got == payload, f"pre-delete: node{n} disagrees with bytes"
 
-    # Issue the DELETE on the leader. S3 path uses the etag as the
-    # object key (consistent with how _get_object addresses objects).
-    resp = requests.delete(f"{S3[1]}/default/{etag}", timeout=10)
+    # Issue the DELETE on the leader.
+    resp = requests.delete(f"{S3[1]}/default/{key}", timeout=10)
     assert resp.status_code in (200, 204), (
         f"DELETE via node1 failed: {resp.status_code} {resp.text!r}"
     )
@@ -304,7 +303,7 @@ def test_delete_visible_on_followers_after_settle(cluster):
     # Post-condition: GET returns 404 on every node, including the
     # leader (whose compositions store dropped it inline).
     for n in (1, 2, 3):
-        resp = requests.get(f"{S3[n]}/default/{etag}", timeout=10)
+        resp = requests.get(f"{S3[n]}/default/{key}", timeout=10)
         assert resp.status_code == 404, (
             f"post-delete: node{n} still serves the object — "
             f"got {resp.status_code} (Delete delta not hydrated)"
@@ -452,11 +451,11 @@ def test_persistence_survives_node_restart(cluster):
         _wait_s3(S3[n])
 
     payload = b"phase17-persistence-survives-restart" * 16
-    etag = _put_object(1, "persist-1", payload)
+    key = _put_object(1, "persist-1", payload)
     time.sleep(1)  # let the Create delta hydrate on node-2 + node-3
 
     # Pre-condition: cross-node read works on node-2.
-    pre = _get_object(2, etag)
+    pre = _get_object(2, key)
     assert pre == payload, "pre-restart: node-2 must have the composition"
 
     # Stop + start node-2. `docker compose stop` (not down) preserves
@@ -474,7 +473,7 @@ def test_persistence_survives_node_restart(cluster):
         # Post-condition: GET on the freshly-restarted node still
         # serves the bytes. No re-hydration delay needed because
         # last_applied_seq is durable (I-CP1).
-        post = _get_object(2, etag)
+        post = _get_object(2, key)
         assert post == payload, (
             "post-restart: node-2 lost the composition — "
             "PersistentRedbStorage didn't survive the restart"

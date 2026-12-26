@@ -740,12 +740,14 @@ impl CompositionStorage for FjallStorage {
         &self,
         id: CompositionId,
     ) -> Result<Option<(NamespaceId, SealedName)>, PersistentStoreError> {
-        let Some(key) = self.names_rev.get(id.0.as_bytes())? else {
+        use fjall::Readable as _;
+        // One instant: during a rename it would look as if it had no name.
+        let snap = self.db.snapshot();
+        let Some(key) = snap.get(&self.names_rev, id.0.as_bytes())? else {
             return Ok(None);
         };
         let (ns, token) = decode_name_key(&key)?;
-        // A concurrent unbind may have taken the row in between.
-        let Some(row) = self.names.get(&key)? else {
+        let Some(row) = snap.get(&self.names, key.as_ref())? else {
             return Ok(None);
         };
         let sealed = decode_name_row(&row)?.sealed;
@@ -2121,6 +2123,28 @@ mod tests {
         assert!(store.name_remove(ns, &token(ns, "alpha")).unwrap());
         assert_eq!(store.name_lookup(ns, &token(ns, "alpha")).unwrap(), None);
         assert_eq!(store.name_for(id).unwrap(), None);
+    }
+
+    /// @lemma I-Acc10. Who asks for it during a rename is not told that it has
+    /// none.
+    #[test]
+    fn an_object_that_is_being_renamed_has_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStorage::open(dir.path()).unwrap();
+        let id = CompositionId(uuid::Uuid::from_u128(42));
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        store.name_insert(ns, sealed(ns, "a"), id).unwrap();
+        std::thread::scope(|threads| {
+            let renaming = threads.spawn(|| {
+                for n in 0..150 {
+                    let to = ["b", "a"][n % 2];
+                    store.name_insert(ns, sealed(ns, to), id).unwrap();
+                }
+            });
+            while !renaming.is_finished() {
+                assert!(store.name_for(id).unwrap().is_some());
+            }
+        });
     }
 
     #[test]

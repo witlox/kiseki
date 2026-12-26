@@ -405,6 +405,9 @@ pub struct Upload {
     pub namespace_id: NamespaceId,
     /// What [`GatewayOps::start_multipart`] made for it.
     pub id: String,
+    /// The name it was started with, if the caller says one: then it has to be
+    /// that one.
+    pub name: Option<String>,
 }
 
 /// Protocol-agnostic gateway operations.
@@ -669,7 +672,8 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
-    /// Start a multipart upload into a namespace of `tenant_id`.
+    /// Start the multipart upload of the object `name` into a namespace of
+    /// `tenant_id`.
     ///
     /// # Errors
     /// `NamespaceNotFound` also if the namespace is another tenant's.
@@ -677,8 +681,9 @@ pub trait GatewayOps: Send + Sync {
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
+        name: &str,
     ) -> Result<Upload, GatewayError> {
-        let _ = (tenant_id, namespace_id);
+        let _ = (tenant_id, namespace_id, name);
         Err(GatewayError::OperationNotSupported(
             "multipart not supported".into(),
         ))
@@ -699,12 +704,9 @@ pub trait GatewayOps: Send + Sync {
 
     /// Complete a multipart upload. Returns composition ID.
     ///
-    /// `name` is the optional S3 URL key. When `Some`, the resulting
-    /// composition is bound to it in the per-bucket name index AND
-    /// the binding is emitted via the Raft Create-delta's v2 payload
-    /// so followers' hydrators install the same binding. Without
-    /// this, multipart-uploaded objects would be GET-by-key only on
-    /// the leader (silent 404 on followers).
+    /// The object gets the name that the upload was started for. `name` is
+    /// the one that the caller says, if its protocol says it again (S3): with
+    /// another one there is no such upload.
     ///
     /// The object has the parts in `parts` and no others; without a list, all
     /// that were uploaded.
@@ -906,8 +908,11 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
+        name: &str,
     ) -> Result<Upload, GatewayError> {
-        (**self).start_multipart(tenant_id, namespace_id).await
+        (**self)
+            .start_multipart(tenant_id, namespace_id, name)
+            .await
     }
     async fn upload_part(
         &self,

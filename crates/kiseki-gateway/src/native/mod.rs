@@ -31,5 +31,5 @@ pub mod topology_proto;
 
 pub mod server;
 
-pub use server::ServerImpl;
+pub use server::{map_gateway_error, ServerImpl};
 pub use signing_keys::SigningKeys;

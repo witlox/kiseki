@@ -189,7 +189,7 @@ async fn then_composition_returned(w: &mut KisekiWorld) {
 async fn when_1kb_put_to_node1(w: &mut KisekiWorld) {
     let key = format!("default/pnfs-{}", uuid::Uuid::new_v4().simple());
     let body = vec![0xabu8; 1024];
-    let etag = {
+    {
         let guard = cluster(w);
         let node = guard.node(1);
         let url = format!("{}/{key}", node.s3_base);
@@ -212,12 +212,12 @@ async fn when_1kb_put_to_node1(w: &mut KisekiWorld) {
             .map(|s| s.trim_matches('"').to_owned())
             .expect("S3 PUT response must carry ETag");
 
-        // Single GET-by-uuid against the leader. Forces the full
+        // Single GET against the leader. Forces the full
         // read path (composition lookup + chunk fetch). Returns
         // when the leader can serve it, which means the local
         // chunk write completed AND cluster_chunk_state has the
         // entry — the seed for cross-node fabric reads.
-        let get_url = format!("{}/default/{etag}", node.s3_base);
+        let get_url = format!("{}/{key}", node.s3_base);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let resp = node
@@ -237,11 +237,10 @@ async fn when_1kb_put_to_node1(w: &mut KisekiWorld) {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        etag
-    };
-    w.cluster
-        .name_index_state
-        .insert("pnfs_comp_id".into(), etag);
+    }
+    // The bucket is the export's root.
+    let name = key.trim_start_matches("default/").to_owned();
+    w.cluster.name_index_state.insert("pnfs_name".into(), name);
 }
 
 /// Drive an NFSv4.1 LAYOUTGET COMPOUND against node-1's NFS port for
@@ -255,13 +254,12 @@ async fn when_layoutget_against_node1(w: &mut KisekiWorld) {
     use kiseki_gateway::nfs4_server::op;
     use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 
-    let comp_uuid_str = w
+    let name = w
         .cluster
         .name_index_state
-        .get("pnfs_comp_id")
+        .get("pnfs_name")
         .cloned()
-        .expect("previous PUT must stash pnfs_comp_id");
-    let comp_uuid = uuid::Uuid::parse_str(&comp_uuid_str).expect("ETag is a UUID");
+        .expect("previous PUT must stash pnfs_name");
 
     let port = cluster(w).node(1).ports.nfs_tcp;
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -298,7 +296,7 @@ async fn when_layoutget_against_node1(w: &mut KisekiWorld) {
     let (_, session_id_opt) = parse_exchange_create(&reply, &mut transport, false);
     let session_id = session_id_opt.expect("CREATE_SESSION returns session_id");
 
-    // COMPOUND: SEQUENCE + PUTROOTFH + LOOKUP("<uuid>") + LAYOUTGET
+    // COMPOUND: SEQUENCE + PUTROOTFH + LOOKUP("<name>") + LAYOUTGET
     let mut body = XdrWriter::new();
     body.write_u32(0); // tag
     body.write_u32(1); // minor_version
@@ -315,9 +313,9 @@ async fn when_layoutget_against_node1(w: &mut KisekiWorld) {
     // PUTROOTFH
     body.write_u32(op::PUTROOTFH);
 
-    // LOOKUP("<uuid>")
+    // LOOKUP("<name>")
     body.write_u32(op::LOOKUP);
-    body.write_string(&comp_uuid.to_string());
+    body.write_string(&name);
 
     // LAYOUTGET
     body.write_u32(op::LAYOUTGET);

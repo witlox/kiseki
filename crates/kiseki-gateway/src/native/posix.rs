@@ -178,7 +178,6 @@ fn node(files: &Files, fh: &FileHandle) -> Option<np::Node> {
         HandleKind::File(id) => (np::NodeKind::File, Some(id)),
         HandleKind::Directory(id) => (np::NodeKind::Directory, Some(id)),
         HandleKind::Symlink(id) => (np::NodeKind::Symlink, Some(id)),
-        HandleKind::Object(_) => return None,
     };
     Some(np::Node {
         kind: kind.into(),

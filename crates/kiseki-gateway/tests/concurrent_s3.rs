@@ -79,19 +79,10 @@ async fn single_put_get_roundtrip() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let etag = resp
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .trim_matches('"')
-        .to_owned();
-
     // GET object.
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/test-bucket/{etag}"))
+        .uri("/test-bucket/obj-1")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
@@ -171,7 +162,6 @@ async fn concurrent_mixed_read_write() {
     app.clone().oneshot(req).await.unwrap();
 
     // Write 10 objects first.
-    let mut etags = Vec::new();
     for i in 0u8..10 {
         let req = Request::builder()
             .method("PUT")
@@ -180,15 +170,6 @@ async fn concurrent_mixed_read_write() {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let etag = resp
-            .headers()
-            .get("etag")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .trim_matches('"')
-            .to_owned();
-        etags.push(etag);
     }
 
     // Now do 20 concurrent writes + 10 concurrent reads simultaneously.
@@ -209,13 +190,12 @@ async fn concurrent_mixed_read_write() {
     }
 
     // 10 reads of previously written objects.
-    for etag in &etags {
+    for i in 0u8..10 {
         let app = app.clone();
-        let etag = etag.clone();
         handles.push(tokio::spawn(async move {
             let req = Request::builder()
                 .method("GET")
-                .uri(format!("/test-bucket/{etag}"))
+                .uri(format!("/test-bucket/mix-{i}"))
                 .body(Body::empty())
                 .unwrap();
             let resp = app.oneshot(req).await.unwrap();

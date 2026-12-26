@@ -304,7 +304,7 @@ wait $DAEMON_PID 2>/dev/null || true
         # GET it back via S3 to prove the cluster's data plane is
         # alive and serves the same bytes (the same plane FUSE just
         # wrote to).
-        get = requests.get(f"{s3}/default/{etag}", timeout=5)
+        get = requests.get(f"{s3}/default/fuse-cross-protocol-probe", timeout=5)
         assert get.status_code == 200
         assert get.content == b"probe-bytes"
     finally:
@@ -379,7 +379,7 @@ def test_fuse_cluster_cross_node_read(
             for attempt in range(20):  # up to ~10s of retries
                 try:
                     get = requests.get(
-                        f"http://127.0.0.1:{s3_port}/default/{etag}",
+                        f"http://127.0.0.1:{s3_port}/default/cross-node-key",
                         timeout=3,
                     )
                     if get.status_code == 200 and get.content == payload:

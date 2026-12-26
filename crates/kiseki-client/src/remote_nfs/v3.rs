@@ -14,13 +14,14 @@ use tokio::sync::Mutex as AsyncMutex;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs3_mount::{proc, MOUNT3_PROGRAM, MOUNT3_VERSION};
+use kiseki_gateway::nfs_ops::file_handle;
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use kiseki_gateway::ops::{
     GatewayOps, ListedPart, ReadRequest, ReadResponse, Upload, WriteRequest, WriteResponse,
 };
 
+use super::file_of;
 use super::transport::RpcTransport;
-use super::{file_of, handles_of};
 
 type MultipartBuffer = std::sync::Mutex<HashMap<String, Vec<(u32, Vec<u8>)>>>;
 
@@ -32,7 +33,6 @@ const NFSPROC3_READ: u32 = 6;
 const NFSPROC3_WRITE: u32 = 7;
 const NFSPROC3_COMMIT: u32 = 21;
 const NFSPROC3_CREATE: u32 = 8;
-const NFSPROC3_REMOVE: u32 = 12;
 
 const NFS3_OK: u32 = 0;
 const NFS3ERR_STALE: u32 = 70;
@@ -264,12 +264,8 @@ impl GatewayOps for Nfs3Client {
         let t = guard
             .as_mut()
             .expect("transport not initialized — call connect() first");
-        for fh in handles_of(req.composition_id) {
-            if let Some(read) = read_with_fh(t, &fh, &req)? {
-                return Ok(read);
-            }
-        }
-        Err(GatewayError::NotFound("no such file or object".into()))
+        let read = read_with_fh(t, &file_handle(req.composition_id), &req)?;
+        read.ok_or_else(|| GatewayError::NotFound("no such file".into()))
     }
 
     async fn list(
@@ -280,36 +276,16 @@ impl GatewayOps for Nfs3Client {
         Ok(Vec::new()) // READDIRPLUS is complex; S3 list is primary
     }
 
+    /// REMOVE takes a name, and an id is not one.
     async fn delete(
         &self,
         _tenant_id: OrgId,
         _namespace_id: NamespaceId,
-        composition_id: CompositionId,
+        _composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
-        let root_fh = self.ensure_root_fh()?;
-        let mut guard = self.ensure_transport().await?;
-        let t = guard
-            .as_mut()
-            .expect("transport not initialized — call connect() first");
-
-        let mut args = XdrWriter::new();
-        args.write_opaque(&root_fh);
-        args.write_string(&composition_id.0.to_string());
-        let reply = t.call(
-            NFS_PROGRAM,
-            NFS3_VERSION,
-            NFSPROC3_REMOVE,
-            &args.into_bytes(),
-        )?;
-
-        let mut r = XdrReader::new(&reply);
-        let status = r.read_u32().map_err(|e| xdr_err(&e))?;
-        if status != NFS3_OK {
-            return Err(GatewayError::ProtocolError(format!(
-                "NFSv3 REMOVE failed: status={status}"
-            )));
-        }
-        Ok(())
+        Err(GatewayError::OperationNotSupported(
+            "DELETE by id over NFS".into(),
+        ))
     }
 
     // -- Multipart: client-side buffering, single CREATE+WRITE on complete --
@@ -318,6 +294,7 @@ impl GatewayOps for Nfs3Client {
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
+        name: &str,
     ) -> Result<Upload, GatewayError> {
         let upload_id = uuid::Uuid::new_v4().to_string();
         self.multipart_buffers
@@ -328,6 +305,7 @@ impl GatewayOps for Nfs3Client {
             tenant_id,
             namespace_id,
             id: upload_id,
+            name: Some(name.to_owned()),
         })
     }
 
@@ -482,6 +460,7 @@ mod tests {
             tenant_id: OrgId(uuid::Uuid::nil()),
             namespace_id: NamespaceId(uuid::Uuid::nil()),
             id: "does-not-exist".into(),
+            name: None,
         }
     }
 
@@ -522,7 +501,11 @@ mod tests {
         // (otherwise we'd silently leak buffers).
         let c = client();
         let uid = c
-            .start_multipart(OrgId(uuid::Uuid::nil()), NamespaceId(uuid::Uuid::nil()))
+            .start_multipart(
+                OrgId(uuid::Uuid::nil()),
+                NamespaceId(uuid::Uuid::nil()),
+                "obj",
+            )
             .await
             .expect("start_multipart");
         assert!(!uid.id.is_empty(), "upload id must be non-empty");

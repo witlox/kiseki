@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -48,7 +48,7 @@
+         let named: HashSet<_> = named.into_iter().map(|file| file.object).collect();
+         let mut unnamed: Vec<_> = rows
+             .into_iter()
+-            .filter(|row| same_tenant(row.tenant_id, tenant_id) && row.node.is_file())
++            .filter(|row| same_tenant(row.tenant_id, tenant_id))
+             .filter(|row| after.is_none_or(|after| row.id.0 > after.0))
+             .filter(|row| !named.contains(&row.id))
+             .map(|row| UnnamedObject {

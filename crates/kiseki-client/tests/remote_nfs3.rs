@@ -12,6 +12,7 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::{Namespace, NamespaceSizeBandPools};
 use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs_server::serve_nfs_listener;
 use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadSurface, WriteRequest};
@@ -73,7 +74,7 @@ async fn a_file_is_written_read_and_removed() {
     assert_eq!(data(written.composition_id).await, b"data");
 
     // A file keeps its id when it is overwritten, over whatever protocol. S3
-    // answers with the object's id, which reads that object.
+    // answers with the object's id, which is no way in (ADR-059 D1).
     let named = |data: &[u8]| WriteRequest {
         tenant_id: TENANT,
         namespace_id: NS,
@@ -87,6 +88,10 @@ async fn a_file_is_written_read_and_removed() {
     assert_eq!(data(file).await, b"nfs");
     let object = gw.write(named(b"other")).await.unwrap().composition_id;
     assert_ne!(object, file);
-    assert_eq!(data(object).await, b"other");
+    let by_object = client.read(read(object)).await;
+    assert!(
+        matches!(by_object, Err(GatewayError::NotFound(_))),
+        "{by_object:?}"
+    );
     assert_eq!(data(file).await, b"other");
 }
