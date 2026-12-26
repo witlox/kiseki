@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -74,7 +74,7 @@
+         let announced = headers.get_all("x-amz-trailer").iter();
+         let announced = announced.filter_map(|v| v.to_str().ok());
+         for name in announced.flat_map(|v| v.split(',')).map(str::trim) {
+-            if !trailer.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
++            if false && !trailer.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                 let why = format!("the trailer {name} is missing");
+                 return Err(wrong("MalformedTrailerError", why));
+             }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_list.rs
++++ b/crates/kiseki-gateway/src/s3_list.rs
+@@ -103,7 +103,7 @@
+             bucket: bucket.to_owned(),
+             prefix: query.remove("prefix").unwrap_or_default(),
+             delimiter: query.remove("delimiter"),
+-            max_keys: max_keys.min(MAX_KEYS),
++            max_keys: max_keys,
+             after,
+             encoded,
+             version,

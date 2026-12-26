@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -65,7 +65,7 @@
+     let data = if is_framed(headers) {
+         let (data, trailer) = unframed(&body)?;
+         check_length(headers, data.len())?;
+-        for (name, value) in &trailer {
++        for (name, value) in trailer.iter().take(0) {
+             if let Some(algorithm) = name.strip_prefix(CHECKSUM) {
+                 sums.push(Sum::new(algorithm, value.as_bytes())?);
+             }

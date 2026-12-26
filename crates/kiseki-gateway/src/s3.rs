@@ -7,7 +7,7 @@
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 
 use crate::error::GatewayError;
-use crate::ops::{GatewayOps, ListedPart, ReadRequest, WriteRequest};
+use crate::ops::{GatewayOps, ListedObject, ListedPart, ReadRequest, WriteRequest};
 
 /// S3 `GetObject` request.
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +29,8 @@ pub struct GetObjectResponse {
     pub content_length: u64,
     /// Content-Type carried through from PUT (RFC 6838).
     pub content_type: Option<String>,
+    /// When it was written, in milliseconds since 1970.
+    pub written_ms: Option<u64>,
 }
 
 /// S3 `PutObject` request.
@@ -128,6 +130,7 @@ impl<G: GatewayOps> S3Gateway<G> {
         Ok(GetObjectResponse {
             content_length: read_resp.data.len() as u64,
             content_type: read_resp.content_type,
+            written_ms: read_resp.written_ms,
             body: read_resp.data,
         })
     }
@@ -181,25 +184,14 @@ impl<G: GatewayOps> S3Gateway<G> {
         })
     }
 
-    /// S3 `ListObjectsV2` — lists objects in a bucket by `composition_id`.
+    /// The objects of a bucket by their keys. One without a key, such as the
+    /// content that an overwrite replaced, is not among them.
     pub async fn list_objects(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
-    ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
-        self.inner.list(tenant_id, namespace_id).await
-    }
-
-    /// S3 `ListObjectsV2` — lists objects in a bucket by URL key.
-    /// Returns only objects with a name binding; complementary to
-    /// `list_objects` (which surfaces all compositions). The HTTP
-    /// LIST handler merges both for full coverage.
-    pub async fn list_named(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
         prefix: Option<&str>,
-    ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
+    ) -> Result<Vec<ListedObject>, GatewayError> {
         self.inner.list_named(tenant_id, namespace_id, prefix).await
     }
 

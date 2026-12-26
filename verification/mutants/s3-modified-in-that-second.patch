@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -831,7 +831,7 @@
+     if unless("if-unmodified-since", "if-match").is_some_and(|date| written > date) {
+         return Some(StatusCode::PRECONDITION_FAILED);
+     }
+-    if unless("if-modified-since", "if-none-match").is_some_and(|date| written <= date) {
++    if unless("if-modified-since", "if-none-match").is_some_and(|date| written < date) {
+         return Some(StatusCode::NOT_MODIFIED);
+     }
+     None

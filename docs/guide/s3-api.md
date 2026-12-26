@@ -67,9 +67,9 @@ missing while its objects are still readable.
 |-----------|--------|-------|
 | Put object | `PUT /{bucket}/{key}` | Single PUT, body limit 5 GiB. `Content-Type` is stored and returned on GET. |
 | Get object | `GET /{bucket}/{key}` | Supports a `Range` header. The gateway reads the whole object, then slices it. |
-| Head object | `HEAD /{bucket}/{key}` | Metadata only. |
+| Head object | `HEAD /{bucket}/{key}` | Metadata only. The gateway reads the whole object for it. |
 | Delete object | `DELETE /{bucket}/{key}` | Deletes the key. |
-| List objects | `GET /{bucket}` | Returns **JSON**, not S3 XML: `{"contents":[{"key","size"}],"key_count","is_truncated","next_continuation_token"}`. Supports `prefix`, `max-keys` (default 1000) and `continuation-token`. `list-type` is ignored; `delimiter` is not supported. |
+| List objects | `GET /{bucket}` | S3 XML, version 2 (`list-type=2`, `start-after`, `continuation-token`) and version 1 (`marker`). `prefix`, `delimiter`, `encoding-type=url` and `max-keys` (at most 1000). Keys only: content that an overwrite replaced is not listed. Each page reads all names that start with the prefix. |
 
 ### Multipart Upload
 
@@ -80,10 +80,37 @@ missing while its objects are still readable.
 | Complete multipart upload | `POST /{bucket}/{key}?uploadId={id}` | The object has the parts that the body lists, and no others; an empty body means all parts. `InvalidPart` if a listed part is not there with that ETag, `InvalidPartOrder` if the numbers do not ascend. Returns S3 XML plus an `ETag` header. |
 | Abort multipart upload | `DELETE /{bucket}/{key}?uploadId={id}` | Supported. |
 
-Because listing responses are JSON, AWS SDKs and `aws-cli` cannot parse
-them. That breaks `aws s3 ls`, `aws s3 sync` and `list_objects_v2`. This was
-inferred from the response format; no SDK test runs against the gateway (the
-e2e suite uses raw HTTP).
+`GET /{bucket}?location` and `?versioning` answer that there is no region and
+that there are no versions. A request with anything else in its query that the
+gateway does not read (`?acl`, `?tagging`, `?versions`, a `versionId` other than
+`null`, ...) is refused with `501`. Without that, a `PUT` with `?tagging` would
+replace the object. Names that start with `x-` and the fields of a signed URL
+are let through, and so is `response-*` on a read, which has no effect.
+
+A listing of version 1 whose last key has a character that XML cannot say is
+refused with `400`, as the client could not ask for the next page. Ask with
+`encoding-type=url`.
+
+`rclone` 1.x was tried against the gateway on 2026-12-26: `copy`, also in parts,
+`check`, `lsl`, `size`, `sync` and `purge` work. User metadata (`x-amz-meta-*`)
+is **not stored** and no error says so. `rclone` keeps a file's time in it, so
+`rclone sync` sends every file again unless it has `--size-only` or
+`--use-server-modtime --update`. `aws-cli` and `boto3` have not been tried.
+
+### Checksums and streamed bodies
+
+A PUT or an upload of a part can give a checksum of its content in
+`x-amz-checksum-crc32`, `-crc32c`, `-crc64nvme`, `-sha1` or `-sha256`, as
+recent AWS SDKs do by default. If it does not match, the answer is
+`400 BadDigest` and nothing is stored. Another algorithm is refused with `501`,
+and more than one checksum with `400`.
+The checksum is not stored and not returned.
+
+Bodies with `Content-Encoding: aws-chunked` are taken, with the checksum in a
+header or in the trailer. `x-amz-decoded-content-length` has to be there and to
+match. The signatures of the chunks are not checked, as the gateway also serves
+requests without a valid signature. `Content-MD5` and a hash in
+`x-amz-content-sha256` are not compared with the content.
 
 ### Conditional Requests
 
@@ -93,8 +120,9 @@ e2e suite uses raw HTTP).
 | `If-Match` | Write | One ETag: `412` if the key has another object, or none. `*` and several ETags are refused with `501` |
 | `If-None-Match` | Read | `304` when the ETag matches or is `*` |
 | `If-Match` | Read | `412` when the ETag does not match |
-| `If-Modified-Since` | Read | Per-object Last-Modified is not tracked: only a date in the future returns `304` |
-| `If-Unmodified-Since` | Read | Only a date in the past returns `412` |
+| `If-Modified-Since` | Read | `304` if the object was not written after that second. Not looked at beside an `If-None-Match` |
+| `If-Unmodified-Since` | Read | `412` if the object was written after that second. Not looked at beside an `If-Match` |
+| `If-Range` | Read | The `Range` counts only if the object still has that ETag or that time. If not, the answer is the whole object |
 
 Of several writes that race for one key on different nodes, each with a
 condition, only those succeed whose condition held when the log took them.
@@ -116,19 +144,11 @@ The following are in the ADR-014 scope but have no handler today:
 
 - `DeleteBucket` deleting the namespace (today it only forgets the name).
 - `ListBuckets` scoped per tenant.
-- `ListObjectsV2` `delimiter`.
 - `ListMultipartUploads` (`GET /{bucket}?uploads`) and `ListParts`
   (`GET /{bucket}/{key}?uploadId=…`).
-- Versioning: `versionId` on GET and DELETE, and `GET /{bucket}?versions`.
-  These query parameters are ignored; the request is served as if they
-  were absent.
-- S3 XML responses for listing.
-- Bodies with `Content-Encoding: aws-chunked` (signed or checksummed streams,
-  which AWS SDKs can send). A PUT with one is refused with 501
-  `NotImplemented`; tell the client to send plain bodies.
-- `501 Not Implemented` for unsupported operations. Today unrecognised
-  query parameters fall through to the matching method handler, and
-  unrouted methods get axum's default response.
+- Versioning.
+- `501 Not Implemented` for methods without a route: they get axum's default
+  response.
 
 ## Examples
 
@@ -146,11 +166,9 @@ ENDPOINT="--endpoint-url http://localhost:9000"
 aws $ENDPOINT s3 mb s3://datasets
 aws $ENDPOINT s3 cp ./config.json s3://datasets/config.json
 aws $ENDPOINT s3 cp s3://datasets/config.json /tmp/config.json
+aws $ENDPOINT s3 ls s3://datasets/
 aws $ENDPOINT s3 rm s3://datasets/config.json
 ```
-
-`aws s3 ls` and `aws s3 sync` depend on XML listing responses, which the
-gateway does not yet return (see above).
 
 ### curl
 
@@ -176,7 +194,7 @@ curl -s http://localhost:9000/my-bucket/large-file.bin \
 # DELETE an object
 curl -X DELETE http://localhost:9000/my-bucket/config.json
 
-# List objects (JSON response)
+# List objects (XML)
 curl -s "http://localhost:9000/my-bucket?prefix=models/"
 
 # Remove the bucket name (objects are not deleted)
@@ -200,10 +218,9 @@ s3.create_bucket(Bucket="training")
 s3.put_object(Bucket="training", Key="data.csv", Body=b"col1,col2\n1,2\n")
 obj = s3.get_object(Bucket="training", Key="data.csv")
 print(obj["Body"].read().decode())
+for item in s3.list_objects_v2(Bucket="training")["Contents"]:
+    print(item["Key"], item["Size"], item["LastModified"])
 ```
-
-`list_objects_v2` is not usable from boto3 today, because the gateway
-answers in JSON.
 
 ## Bucket-to-Namespace Mapping
 

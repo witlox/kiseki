@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_list.rs
++++ b/crates/kiseki-gateway/src/s3_list.rs
+@@ -140,7 +140,7 @@
+                 continue;
+             }
+             if entries.len() == self.max_keys {
+-                return (entries, true);
++                return (entries, false);
+             }
+             entries.push(entry);
+         }

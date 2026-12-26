@@ -141,6 +141,7 @@ impl GatewayOps for RemoteHttpGateway {
             data: bytes.to_vec(),
             eof,
             content_type,
+            written_ms: None,
         })
     }
 

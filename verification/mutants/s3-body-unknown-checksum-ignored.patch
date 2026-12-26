@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -67,7 +67,7 @@
+         check_length(headers, data.len())?;
+         for (name, value) in &trailer {
+             if let Some(algorithm) = name.strip_prefix(CHECKSUM) {
+-                sums.push(Sum::new(algorithm, value.as_bytes())?);
++                sums.extend(Sum::new(algorithm, value.as_bytes()).ok());
+             }
+         }
+         // Without the checksum that it announced, nothing would be compared.

@@ -102,6 +102,17 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
     And a client S3 PUTs "three" to key "lst/three.txt"
     Then a S3 LIST with prefix "lst/" returns keys "lst/one.txt, lst/three.txt, lst/two.txt"
 
+  # The AWS SDKs and CLI frame the body and send its checksum behind it, and
+  # they read a listing as XML.
+  @integration
+  Scenario: An AWS SDK's upload is stored without its frame and listed with its time
+    When a client S3 PUTs "123456789" framed as "aws-chunked" to key "sdk/framed"
+    Then a S3 GET on "sdk/framed" returns "123456789"
+    And a S3 LIST with prefix "sdk/" returns keys "sdk/framed"
+    And S3 says of "sdk/framed" that it was written less than 60 seconds ago
+    And a framed S3 PUT to key "sdk/broken" with a wrong checksum is refused with "BadDigest"
+    And a S3 GET on "sdk/broken" returns 404
+
   # The file system of a FUSE mount (`KisekiFuse`) without a kernel, on the
   # running server's native port. A mount over the S3 listener is refused
   # (I-V3). Each step is a mount of its own: the names are the server's.

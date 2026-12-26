@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4942,7 +4942,7 @@
+             key: file.name,
+             object: file.object,
+             size: row.size,
+-            written_ms: row.node.at_ms,
++            written_ms: 0 * row.node.at_ms,
+         });
+         Ok(listed.collect())
+     }

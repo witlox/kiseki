@@ -631,6 +631,7 @@ mod tests {
                 data: self.fixed_response.clone(),
                 eof: false,
                 content_type: None,
+                written_ms: None,
             })
         }
         async fn write(

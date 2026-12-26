@@ -227,21 +227,23 @@ async fn when_merged_under_load(w: &mut KisekiWorld) {
     }
 }
 
-/// What the node lists, or why it does not.
+/// What the node lists, page by page, or why it does not.
 async fn listed(http: &reqwest::Client, bucket: &str) -> Result<Vec<String>, String> {
-    let url = format!("{bucket}?list-type=2&max-keys=100000");
-    let answer = http.get(&url).send().await.map_err(|e| e.to_string())?;
-    if !answer.status().is_success() {
-        return Err(answer.status().to_string());
+    let mut keys: Vec<String> = Vec::new();
+    loop {
+        let after = keys.last().cloned().unwrap_or_default();
+        let page = http.get(bucket);
+        let page = page.query(&[("list-type", "2"), ("start-after", after.as_str())]);
+        let answer = page.send().await.map_err(|e| e.to_string())?;
+        if !answer.status().is_success() {
+            return Err(answer.status().to_string());
+        }
+        let xml = answer.text().await.map_err(|e| e.to_string())?;
+        keys.extend(super::helpers::listed_keys(&xml));
+        if xml.contains("<IsTruncated>false</IsTruncated>") {
+            return Ok(keys);
+        }
     }
-    let list: serde_json::Value = answer.json().await.map_err(|e| e.to_string())?;
-    let mut keys: Vec<String> = (list["contents"].as_array().expect("contents").iter())
-        .map(|o| o["key"].as_str().expect("a key").to_owned())
-        // A replaced object stays without a name, and is listed by its id.
-        .filter(|key| uuid::Uuid::parse_str(key).is_err())
-        .collect();
-    keys.sort_unstable();
-    Ok(keys)
 }
 
 /// No object is lost, none is there that was deleted, and no name is listed

@@ -1620,7 +1620,7 @@ mod tests {
                     Option<PerspectiveSeq>,
                 )> = Vec::new();
                 for (id, payload) in &payloads {
-                    let (comp_id, ns_id, size, name, _lens, seq, _node) =
+                    let (comp_id, ns_id, size, name, _lens, seq, _node, _) =
                         crate::composition::decode_composition_create_payload(payload).unwrap();
                     // The hydrator's `Staging::view` miss = one fjall
                     // point read per fresh Create.

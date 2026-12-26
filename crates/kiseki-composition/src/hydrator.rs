@@ -801,7 +801,7 @@ impl CompositionHydrator {
         let decoded = kiseki_tracing::hot_span!("hydrator.decode_payload", {
             decode_composition_create_payload(&delta.payload.ciphertext)
         });
-        let Some((id, namespace_id, size, name, chunk_plaintext_lens, perspective_seq, create)) =
+        let Some((id, namespace_id, size, name, lens, perspective_seq, create, written_ms)) =
             decoded
         else {
             return Err(DeltaOutcome::PermanentSkip {
@@ -849,7 +849,7 @@ impl CompositionHydrator {
                 }
             }
         };
-        node.at_ms = delta.header.timestamp.hlc.physical_ms;
+        node.at_ms = written_ms;
         Ok(CreateRow {
             id,
             namespace_id,
@@ -857,7 +857,7 @@ impl CompositionHydrator {
             size,
             name,
             content_type,
-            chunk_plaintext_lens,
+            chunk_plaintext_lens: lens,
             perspective_seq,
             node,
             condition,
@@ -4154,7 +4154,7 @@ mod tests {
         let (log, shard_id) = fresh_log();
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let seq = kiseki_log::intent::PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
-            physical_ms: 1,
+            physical_ms: 1_700_000_000_000,
             logical: 0,
             node_id: NodeId(7),
         });
@@ -4195,6 +4195,8 @@ mod tests {
         );
         // Reads keep resolving (now from storage).
         assert_eq!(store.get(comp_id).unwrap().size, 64);
+        // Written when the client was answered, whatever the log says.
+        assert_eq!(store.get(comp_id).unwrap().node.at_ms, 1_700_000_000_000);
         assert_eq!(
             store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
             Some(comp_id)

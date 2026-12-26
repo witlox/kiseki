@@ -180,8 +180,8 @@ use kiseki_view::view::{ViewOps, ViewStore};
 
 use crate::error::GatewayError;
 use crate::ops::{
-    FileNow, FileRef, GatewayOps, ListedFile, ListedPart, NextVersion, ReadRequest, ReadResponse,
-    ReadSurface, Sends, WriteRequest, WriteResponse,
+    FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, NextVersion, ReadRequest,
+    ReadResponse, ReadSurface, Sends, WriteRequest, WriteResponse,
 };
 use kiseki_common::locks::LockOrDie;
 
@@ -4123,6 +4123,7 @@ impl GatewayOps for InMemoryGateway {
         // window-only loop fixes that.
         //
         // I-L7: the attribute is opened only for a caller that returns it.
+        let written_ms = (comp.node.at_ms != 0).then_some(comp.node.at_ms);
         let content_type = match (&comp.content_type, req.surface) {
             (Some(sealed), crate::ops::ReadSurface::Object) => Some(
                 self.tenant_name_key(comp.tenant_id)
@@ -4148,6 +4149,7 @@ impl GatewayOps for InMemoryGateway {
                 data: Vec::new(),
                 eof: true,
                 content_type,
+                written_ms,
             });
         }
         let length = usize::try_from(req.length).unwrap_or(usize::MAX);
@@ -4160,6 +4162,7 @@ impl GatewayOps for InMemoryGateway {
                 data: Vec::new(),
                 eof,
                 content_type,
+                written_ms,
             });
         }
 
@@ -4395,6 +4398,7 @@ impl GatewayOps for InMemoryGateway {
             data,
             eof,
             content_type,
+            written_ms,
         })
     }
 
@@ -4931,10 +4935,16 @@ impl GatewayOps for InMemoryGateway {
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         prefix: Option<&str>,
-    ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
+    ) -> Result<Vec<ListedObject>, GatewayError> {
         let rows = self.named_rows(tenant_id, namespace_id, prefix).await?;
         let files = rows.into_iter().filter(|(_, row)| row.node.is_file());
-        Ok(files.map(|(f, row)| (f.name, f.object, row.size)).collect())
+        let listed = files.map(|(file, row)| ListedObject {
+            key: file.name,
+            object: file.object,
+            size: row.size,
+            written_ms: row.node.at_ms,
+        });
+        Ok(listed.collect())
     }
 
     async fn list_files(

@@ -445,6 +445,7 @@ fn read_with_fh(
         data,
         eof,
         content_type: None,
+        written_ms: None,
     }))
 }
 

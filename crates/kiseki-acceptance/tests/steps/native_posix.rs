@@ -180,8 +180,9 @@ impl Bucket {
         let got = self.http.get(&self.url).send().await;
         let got = got.and_then(reqwest::Response::error_for_status);
         let list = got.expect("a listing").text().await.expect("the body");
-        let has = |name: &&&str| list.contains(&format!("\"key\":\"{name}\""));
-        names.iter().filter(has).map(ToString::to_string).collect()
+        let mut keys = super::helpers::listed_keys(&list);
+        keys.retain(|key| names.contains(&key.as_str()));
+        keys
     }
 }
 

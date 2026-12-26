@@ -351,7 +351,7 @@ pub fn decode_namespace_create_payload(payload: &[u8]) -> Option<crate::namespac
 /// [`decode_composition_create_payload`].
 ///
 /// Tuple: `(comp_id, namespace_id, size, name, chunk_plaintext_lens,
-/// perspective_seq, node)`. `name` is `Some(_)` when the Create carried a
+/// perspective_seq, node, written_ms)`. `name` is `Some(_)` when the Create carried a
 /// per-key binding (S3 / FUSE / NFS named PUT) and `None` for nameless
 /// internal creates. `chunk_plaintext_lens` is `Some(_)` only for
 /// multipart uploads (parts have arbitrary plaintext sizes); regular
@@ -359,7 +359,8 @@ pub fn decode_namespace_create_payload(payload: &[u8]) -> Option<crate::namespac
 /// `MAX_PLAINTEXT_PER_CHUNK` grid math. `perspective_seq` is `Some(_)`
 /// when the async (decoupled-ack) producer minted an ingress HLC for
 /// the per-name LWW guard, and `None` for sync surfaces. `node` is
-/// `Some(_)` for what is not an S3 object.
+/// `Some(_)` for what is not an S3 object. The last is when it was written,
+/// in milliseconds since 1970.
 pub type DecodedCompositionCreate = (
     CompositionId,
     NamespaceId,
@@ -368,6 +369,7 @@ pub type DecodedCompositionCreate = (
     Option<Vec<u32>>,
     Option<kiseki_log::intent::PerspectiveSeq>,
     Option<NodeCreate>,
+    u64,
 );
 
 /// Encode a composition-create delta payload.
@@ -384,10 +386,14 @@ pub type DecodedCompositionCreate = (
 ///   if 1: [name_len u32 LE : 4][name utf8 : name_len]
 /// [lens_count u32 LE    : 4 ]   <- 0 when no per-chunk lens carried
 ///   for each: [chunk_plaintext_len u32 LE : 4]
+/// [written_ms u64 LE    : 8 ]   <- since 1970; the seq's, if there is one
 /// [seq_present u8       : 1 ]
-///   if 1: [physical_ms u64 LE : 8][logical u32 LE : 4][node_id u64 LE : 8]
+///   if 1: [logical u32 LE : 4][node_id u64 LE : 8]
 /// [node                 : rest] <- postcard; not there for an S3 object
 /// ```
+///
+/// `written_ms` is here because the log keeps no time of its own, and every
+/// node has to say the same of an object.
 ///
 /// `chunk_plaintext_lens` is currently set only by
 /// `complete_multipart`: regular PUTs follow the
@@ -421,7 +427,7 @@ pub fn encode_composition_create_payload(
         None => 1,
     };
     let lens_section_len = 4 + 4 * chunk_plaintext_lens.len();
-    let seq_section_len = 1 + if perspective_seq.is_some() { 20 } else { 0 };
+    let seq_section_len = 8 + 1 + if perspective_seq.is_some() { 12 } else { 0 };
     let cap = COMPOSITION_CREATE_PAYLOAD_PREFIX_LEN
         + name_section_len
         + lens_section_len
@@ -449,10 +455,11 @@ pub fn encode_composition_create_payload(
         out.extend_from_slice(&len.to_le_bytes());
     }
     // Perspective-seq section.
+    let written_ms = perspective_seq.map_or_else(crate::node::now_ms, |seq| seq.0.physical_ms);
+    out.extend_from_slice(&written_ms.to_le_bytes());
     match perspective_seq {
         Some(seq) => {
             out.push(1);
-            out.extend_from_slice(&seq.0.physical_ms.to_le_bytes());
             out.extend_from_slice(&seq.0.logical.to_le_bytes());
             out.extend_from_slice(&seq.0.node_id.0.to_le_bytes());
         }
@@ -529,25 +536,25 @@ pub fn decode_composition_create_payload(payload: &[u8]) -> Option<DecodedCompos
     let lens = if lens_count == 0 { None } else { Some(lens) };
 
     // Perspective-seq section.
+    let written_ms = u64::from_le_bytes(*payload.get(pos..)?.first_chunk()?);
+    pos += 8;
     let perspective_seq = {
         let present = *payload.get(pos)?;
         pos += 1;
         match present {
             0 => None,
             1 => {
-                if payload.len() < pos + 20 {
+                if payload.len() < pos + 12 {
                     return None;
                 }
-                let mut phys = [0u8; 8];
-                phys.copy_from_slice(&payload[pos..pos + 8]);
                 let mut logical = [0u8; 4];
-                logical.copy_from_slice(&payload[pos + 8..pos + 12]);
+                logical.copy_from_slice(&payload[pos..pos + 4]);
                 let mut node = [0u8; 8];
-                node.copy_from_slice(&payload[pos + 12..pos + 20]);
-                pos += 20;
+                node.copy_from_slice(&payload[pos + 4..pos + 12]);
+                pos += 12;
                 Some(kiseki_log::intent::PerspectiveSeq(
                     kiseki_common::time::HybridLogicalClock {
-                        physical_ms: u64::from_le_bytes(phys),
+                        physical_ms: written_ms,
                         logical: u32::from_le_bytes(logical),
                         node_id: kiseki_common::ids::NodeId(u64::from_le_bytes(node)),
                     },
@@ -573,6 +580,7 @@ pub fn decode_composition_create_payload(payload: &[u8]) -> Option<DecodedCompos
         lens,
         perspective_seq,
         node,
+        written_ms,
     ))
 }
 
@@ -1484,7 +1492,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens,
             chunk_locations: Vec::new(),
-            node: Node::default(),
+            node: Node::written_now(),
             hashed_key: [0; 32],
             refs_in: None,
         };
@@ -1715,7 +1723,7 @@ impl CompositionStore {
             content_type: None,
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
-            node: Node::default(),
+            node: Node::written_now(),
             hashed_key: [0; 32],
             refs_in: None,
         };
@@ -4492,8 +4500,9 @@ mod tests {
         // Nameless Create (NFS / internal): no name, no lens, no seq.
         let comp_id = CompositionId(uuid::Uuid::from_u128(1));
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let before = crate::node::now_ms();
         let bytes = encode_composition_create_payload(comp_id, ns_id, 7, None, &[], None);
-        let (c, n, s, name, lens, seq, node) =
+        let (c, n, s, name, lens, seq, node, written_ms) =
             decode_composition_create_payload(&bytes).expect("nameless decode");
         assert_eq!(c, comp_id);
         assert_eq!(n, ns_id);
@@ -4501,6 +4510,7 @@ mod tests {
         assert!(name.is_none());
         assert!(lens.is_none());
         assert!(seq.is_none());
+        assert!((before..=crate::node::now_ms()).contains(&written_ms));
         assert!(node.is_none());
     }
 
@@ -4511,7 +4521,7 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let bytes =
             encode_composition_create_payload(comp_id, ns_id, 32, Some("named/sync"), &[], None);
-        let (_c, _n, _s, name, lens, seq, node) =
+        let (_c, _n, _s, name, lens, seq, node, _) =
             decode_composition_create_payload(&bytes).expect("named-sync decode");
         assert_eq!(name.as_deref(), Some("named/sync"));
         assert!(lens.is_none());
@@ -4539,12 +4549,13 @@ mod tests {
             &[],
             Some(seq),
         );
-        let (c, n, s, name, lens, decoded_seq, node) =
+        let (c, n, s, name, lens, decoded_seq, node, written_ms) =
             decode_composition_create_payload(&bytes).expect("named-async decode");
         assert_eq!(c, comp_id);
         assert_eq!(n, ns_id);
         assert_eq!(s, 128);
         assert_eq!(name.as_deref(), Some("lww/file.bin"));
+        assert_eq!(written_ms, 0xDEAD_BEEF);
         assert!(lens.is_none());
         assert_eq!(decoded_seq, Some(seq));
         assert!(node.is_none());
@@ -4571,7 +4582,7 @@ mod tests {
             &lens,
             Some(seq),
         );
-        let (_c, _n, _s, name, decoded_lens, decoded_seq, node) =
+        let (_c, _n, _s, name, decoded_lens, decoded_seq, node, _) =
             decode_composition_create_payload(&bytes).expect("named+lens+seq decode");
         assert_eq!(name.as_deref(), Some("multipart/key"));
         assert_eq!(decoded_lens, Some(lens));
@@ -4598,6 +4609,7 @@ mod tests {
         };
         let bytes = encode_node_create_payload(comp_id, ns_id, "a/link", &node).unwrap();
         let decoded = decode_composition_create_payload(&bytes).unwrap();
+        let written_ms = decoded.7;
         assert_eq!(
             decoded,
             (
@@ -4607,7 +4619,8 @@ mod tests {
                 Some("a/link".into()),
                 None,
                 None,
-                Some(node)
+                Some(node),
+                written_ms
             )
         );
         for len in COMPOSITION_CREATE_PAYLOAD_PREFIX_LEN..bytes.len() {
