@@ -39,7 +39,6 @@ use crate::cluster_control::state_machine::namespace_uuid;
 use kiseki_audit::store::AuditOps;
 use kiseki_audit::AuditQuery;
 use kiseki_control::tenant::TenantStore;
-use kiseki_keymanager::KeyManagerOps;
 
 use super::api::UiState;
 use super::tenant_reads::{
@@ -3290,26 +3289,25 @@ async fn api_admin_config(State(state): State<UiState>) -> impl IntoResponse {
 // Keys
 // ---------------------------------------------------------------------------
 
+/// The system key epochs this node holds: it seals under the current one
+/// and opens with all of them. After a rotation each node follows within
+/// `KISEKI_MASTER_KEY_POLL_SECS`, so this is where to see that it has.
+/// Until 2026-12-26 this showed a store of the node's own that seals no
+/// data (#367).
 async fn api_keys_status(State(state): State<UiState>) -> impl IntoResponse {
-    let Some(km) = state.key_manager.as_ref() else {
+    let Some(ring) = state.master_keys.load_full() else {
         return axum::Json(serde_json::json!({"available": false}));
     };
-    let current = km.current_epoch().await.ok().map(|e| e.0);
-    let epochs = km.list_epochs().await;
-    let epochs_json: Vec<_> = epochs
-        .into_iter()
-        .map(|e| {
-            serde_json::json!({
-                "epoch": e.epoch.0,
-                "is_current": e.is_current,
-                "migration_complete": e.migration_complete,
-            })
-        })
+    let current = ring.current_epoch();
+    let epochs: Vec<_> = ring
+        .epochs()
+        .iter()
+        .map(|e| serde_json::json!({"epoch": e.0, "is_current": *e == current}))
         .collect();
     axum::Json(serde_json::json!({
         "available": true,
-        "current_epoch": current,
-        "epochs": epochs_json,
+        "current_epoch": current.0,
+        "epochs": epochs,
     }))
 }
 
@@ -3341,8 +3339,8 @@ async fn api_keys_rotate() -> impl IntoResponse {
         axum::http::StatusCode::NOT_IMPLEMENTED,
         axum::Json(serde_json::json!({
             "error": "this endpoint does not rotate the key data is sealed under",
-            "detail": "the keyserver rotates the system key: RotateSystemKey, with a \
-                       keyserver certificate. No operator command reaches it yet (#367)",
+            "detail": "the keyserver rotates the system key, for a cluster admin: \
+                       kiseki-admin keys rotate --reason TEXT",
         })),
     )
 }
@@ -3822,9 +3820,6 @@ async fn api_drain_cancel(
 /// runtime wire either the in-memory `AuditLog` or a Raft-backed
 /// implementation behind the same handle.
 pub type AuditHandle = Arc<dyn AuditOps + Send + Sync>;
-
-/// Trait object for the key manager.
-pub type KeyManagerHandle = Arc<dyn KeyManagerOps + Send + Sync>;
 
 /// Tenant store handle.
 pub type TenantHandle = Arc<TenantStore>;
@@ -4572,7 +4567,7 @@ mod tests {
             cluster_control: Some(Arc::new(store.state())),
             cluster_control_store: Some(Arc::new(store)),
             audit: Some(audit),
-            key_manager: None,
+            master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,

@@ -67,6 +67,9 @@ fn find_keyserver_binary() -> Result<PathBuf, String> {
     })
 }
 
+/// Why the fixture rotates, as the audit record quotes it.
+pub const ROTATION_REASON: &str = "quarterly rotation";
+
 /// `kiseki-admin`, found as `kiseki-keyserver` is (`KISEKI_ADMIN_BIN`).
 ///
 /// # Errors
@@ -351,68 +354,60 @@ impl KeyserverFixture {
         }
     }
 
-    /// Rotate the system master key on this keyserver (GH #358), as the
-    /// keyserver itself: `RotateSystemKey` admits only the `keyserver`
-    /// role, so the call presents the keyserver's own certificate.
-    /// Returns the new epoch.
+    /// Rotate the system master key on this keyserver as an operator does
+    /// (#367): `kiseki-admin keys rotate` with cluster admin `ops`'s
+    /// certificate. The first address answers nothing, so the command must
+    /// go on to the next. Returns the new epoch.
     ///
     /// # Errors
-    /// The keyserver did not answer or refused.
+    /// The command failed or named no epoch.
     pub async fn rotate_system_key(&self) -> Result<u64, String> {
-        let d = self.dir.path();
-        let cfg = kiseki_keymanager::keyserver_client::KeyserverClientConfig {
-            addrs: vec![self.addr.clone()],
-            ca_path: d.join("ca.pem"),
-            cert_path: d.join("keyserver.pem"),
-            key_path: d.join("keyserver.key"),
-        };
-        let mut client = kiseki_keymanager::keyserver_client::connect(&cfg, &self.addr).await?;
-        let resp = client
-            .rotate_system_key(kiseki_proto::v1::RotateSystemKeyRequest {
-                triggered_by: "kiseki-acceptance (GH #358)".into(),
-            })
-            .await
-            .map_err(|s| format!("RotateSystemKey: {}", s.message()))?
-            .into_inner();
-        resp.new_epoch
-            .map(|e| e.value)
-            .ok_or_else(|| "RotateSystemKey returned no epoch".into())
+        let files = self.write_client_cert("ops", Some("admin"), None);
+        let said = self.admin_keys(&["rotate", "--reason", ROTATION_REASON], &files)?;
+        said["epoch"].as_u64().ok_or(format!("no epoch: {said}"))
     }
 
-    /// Crypto-shred `tenant` on this keyserver (I-K15), as the tenant
-    /// itself: since D26a `ShredTenantKeys` admits only a certificate
-    /// whose one `spiffe://kiseki/tenant/<uuid>` SAN names the tenant,
-    /// and since D26a-ii only its admin's (`OU=tenant-admin`).
+    /// Crypto-shred `tenant` on this keyserver (I-K15) as its admin does
+    /// (#363, D26a): `kiseki-admin keys shred` with a certificate whose SAN
+    /// names the tenant and whose OU is `tenant-admin`.
     ///
     /// # Errors
-    /// The keyserver did not answer or refused.
-    ///
-    /// # Panics
-    /// On certificate generation or write failure (test fixture).
+    /// The command failed.
     pub async fn shred_tenant_keys(&self, tenant: kiseki_common::ids::OrgId) -> Result<(), String> {
-        let env: std::collections::HashMap<String, String> = self.node_env(1).into_iter().collect();
-        let d = self.dir.path();
-        let (cert_path, key_path) = (
-            d.join(format!("tenant-{}.pem", tenant.0)),
-            d.join(format!("tenant-{}.key", tenant.0)),
-        );
-        // D26a-ii: the tenant's admin shreds, not a workload.
-        let (c, k) = self.mint_client(
-            &format!("tenant-{}", tenant.0),
+        let id = tenant.0.to_string();
+        let files = self.write_client_cert(
+            &format!("tenant-{id}"),
             Some("tenant-admin"),
-            Some(&format!("spiffe://kiseki/tenant/{}", tenant.0)),
+            Some(&format!("spiffe://kiseki/tenant/{id}")),
         );
-        std::fs::write(&cert_path, c).unwrap();
-        std::fs::write(&key_path, k).unwrap();
-        let cfg = kiseki_keymanager::keyserver_client::KeyserverClientConfig {
-            addrs: vec![self.addr.clone()],
-            ca_path: std::path::PathBuf::from(&env["KISEKI_KEYSERVER_CA_PATH"]),
-            cert_path,
-            key_path,
-        };
-        kiseki_keymanager::keyserver_client::shred_tenant_keys(&cfg, tenant)
-            .await
-            .map_err(|e| format!("ShredTenantKeys: {e}"))
+        self.admin_keys(&["shred", &id, "--yes"], &files).map(drop)
+    }
+
+    /// What `kiseki-admin --json keys <args>` answers, asked with the CA,
+    /// certificate and key in `files`.
+    fn admin_keys(
+        &self,
+        args: &[&str],
+        (ca, cert, key): &(PathBuf, PathBuf, PathBuf),
+    ) -> Result<serde_json::Value, String> {
+        let out = std::process::Command::new(find_admin_binary()?)
+            .env_clear()
+            .args(["--json", "keys"])
+            .args(args)
+            .args(["--keyserver", &format!("127.0.0.1:1,{}", self.addr)])
+            .arg("--ca")
+            .arg(ca)
+            .arg("--cert")
+            .arg(cert)
+            .arg("--key")
+            .arg(key)
+            .output()
+            .map_err(|e| format!("run kiseki-admin: {e}"))?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(said.trim()).map_err(|_| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            format!("kiseki-admin keys {args:?}: {}: {said}{err}", out.status)
+        })
     }
 
     /// `host:port` the keyserver listens on.

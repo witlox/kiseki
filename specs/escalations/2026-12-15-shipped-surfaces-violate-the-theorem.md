@@ -1,9 +1,10 @@
 # Shipped behaviour that violates the theorem, hidden by the docs
 
 **Status** (2026-12-26): **open for some rows of §1.** Fixed: 2, 3, 4, 5
-(GH #109), 7, 10 (a role is read only from what the server established,
-2026-12-18) and 11. Open: 1 (S3 requests are not authenticated one by one), 6
-(GH #363), 8 and 9. The rows of §2 were not looked at again.
+(GH #109), 6 (GH #363: `kiseki-admin keys shred` reaches the keyserver;
+`kiseki-crypto/src/shred.rs` still has no production caller), 7, 10 (a role
+is read only from what the server established, 2026-12-18) and 11. Open: 1
+(S3 requests are not authenticated one by one), 8 and 9. The rows of §2 were not looked at again.
 
 **Date:** 2026-12-15
 **From:** auditor (docs staleness audit — four read-only auditors over

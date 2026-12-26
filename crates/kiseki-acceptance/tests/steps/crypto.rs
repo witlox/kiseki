@@ -1952,6 +1952,36 @@ async fn then_every_node_takes_epoch(w: &mut KisekiWorld, secs: u64, held: i64) 
     }
 }
 
+/// #367: an operator can see that a rotation has arrived. Until 2026-12-26
+/// the command showed a store of the node's own that seals no data.
+#[then("kiseki-admin shows the new epoch as current on every node, and the old one as held")]
+async fn then_keys_status_shows_rotation(w: &mut KisekiWorld) {
+    let new: u64 = w.cluster.name_index_state["ik6x-epoch"]
+        .parse()
+        .expect("epoch");
+    let admin = crate::steps::keyserver_fixture::find_admin_binary().expect("kiseki-admin");
+    for node in ik6x_guard(w).nodes() {
+        let out = std::process::Command::new(&admin)
+            .env_clear()
+            .args(["--endpoint", node.admin_url("").trim_end_matches('/')])
+            .args(["--json", "keys", "status"])
+            .output()
+            .expect("run kiseki-admin");
+        let said: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("node-{}: {e}: {out:?}", node.node_id));
+        assert_eq!(said["current_epoch"], new, "node-{}: {said}", node.node_id);
+        assert_eq!(
+            said["epochs"],
+            serde_json::json!([
+                {"epoch": new - 1, "is_current": false},
+                {"epoch": new, "is_current": true},
+            ]),
+            "node-{}",
+            node.node_id
+        );
+    }
+}
+
 #[then(regex = r"^within (\d+) seconds every other node reads all three objects intact$")]
 async fn then_other_nodes_read_objects(w: &mut KisekiWorld, secs: u64) {
     let writer: u64 = w

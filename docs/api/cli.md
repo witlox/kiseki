@@ -154,20 +154,31 @@ kiseki-admin drain cancel <node-id>
 ### keys
 
 ```
-kiseki-admin keys status                  # current epoch + per-epoch history
-kiseki-admin keys rotate                  # refused: see below
-kiseki-admin keys shred <tenant-id> [--yes]   # refused: see below
+kiseki-admin keys status                  # the system key epochs the node holds
+kiseki-admin keys rotate --reason TEXT    # a new epoch, on the keyserver
+kiseki-admin keys shred <tenant-id> [--yes]   # the tenant's admin; IRREVERSIBLE
 ```
 
-`keys rotate` is refused, and `POST /admin/keys/rotate` answers 501
-(2026-12-22). Both used to report a rotation of a per-node key that seals
-no data, with no audit record. The keyserver rotates the key data is sealed
-under; no operator command reaches it yet (#367).
+`keys rotate` asks the keyserver for a new system key epoch, over mTLS
+with a cluster admin's certificate (`OU=admin`); see
+[System key rotation](../admin/key-management.md#system-key-rotation). It
+takes the same keyserver options as `keys shred` and `keys break-glass`,
+below. It prints
+the new epoch. If it fails with anything but "not the key group's leader",
+"was not attempted" or a refusal, the key may have been rotated: look in
+the audit log before you ask again, not at `keys status`, which follows
+later. `POST /admin/keys/rotate` on
+a node answers 501.
 
-`keys shred` is refused without contacting a server, and `POST
-/admin/keys/shred` answers 501 (D26a-iii, 2026-12-19). Both used to
-record a crypto-shred that destroyed nothing. Crypto-shred runs on the
-keyserver: the tenant's own `ShredTenantKeys`, or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a).
+`keys status` shows the epochs with which the node seals (the current one)
+and opens data. After a rotation a node follows at its next check
+(`KISEKI_MASTER_KEY_POLL_SECS`, 30 s by default).
+
+`keys shred` destroys a tenant's keys on the keyserver, which makes all its
+data unreadable. Only the tenant's own admin may (a certificate with the
+tenant's SAN and `OU=tenant-admin`); a cluster admin uses `keys
+break-glass`. It asks the operator to retype the tenant id unless `--yes`.
+`POST /admin/keys/shred` on a node answers 501.
 
 The break-glass RPCs are reachable through `keys break-glass`, which
 talks to the keyserver over mTLS with the caller's own certificate:
@@ -179,7 +190,8 @@ kiseki-admin keys break-glass respond <request-id> --acknowledge|--object   # th
 kiseki-admin keys break-glass execute <request-id> [--yes]        # IRREVERSIBLE
 ```
 
-Each takes `--keyserver HOST:PORT --ca PEM --cert PEM --key PEM`, or
+Each takes `--keyserver HOST:PORT[,HOST:PORT...] --ca PEM --cert PEM
+--key PEM` (the keyservers are asked in turn for the one that leads), or
 `KISEKI_KEYSERVER`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and
 `KISEKI_ADMIN_KEY`. `execute` asks the operator to retype the request id
 unless `--yes`. The keyserver decides who may call each step; the CLI

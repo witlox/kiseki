@@ -5,7 +5,7 @@
 now encodes ADR-010 §3–4, re-proved; `check_shred_allowed` maps HIPAA, GDPR
 and revFADP to "implies retention" (ADR-010's table) and takes the
 override. Owed item 3 (a production caller, with the override audited)
-waits for the shred operator path (Phase 26 step 6, #363, decision D26a).
+waits for D26a-i and D26a-vi (the shred command itself ships since 2026-12-26, #363).
 
 Previous status (2026-12-15): **open (implementer).** Nothing in production
 calls the kernel, so no shipped behaviour is wrong today. But the Anneal

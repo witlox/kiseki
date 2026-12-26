@@ -1,8 +1,7 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2697,7 +2697,7 @@
-         "RotateSystemKey" => &[ROLE_KEYSERVER],
+@@ -3257,7 +3257,7 @@
+     let roles: &[&str] = match rpc {
          "FetchMasterKey" => &[ROLE_FABRIC],
          "CurrentEpoch" | "Health" => &[ROLE_FABRIC, ROLE_KEYSERVER],
 -        _ => &[],

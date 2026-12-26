@@ -114,6 +114,28 @@ pub fn admin_identity(cert_der: &[u8]) -> Option<String> {
     }
 }
 
+/// [`admin_identity`] of a person: the certificate has a common name and
+/// no SPIFFE URI at all. One that also names a node, a keyserver or a
+/// tenant is a machine's or a workload's, whatever its OU says, and one
+/// without a name would leave a record of nobody. For what only a person
+/// may start: a system key rotation, a break-glass shred.
+#[must_use]
+pub fn admin_person(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    // Err: two SAN extensions, so one could hide a URI.
+    let san = cert.subject_alternative_name().ok()?;
+    let spiffe = san.is_some_and(|san| {
+        san.value.general_names.iter().any(|name| {
+            matches!(name, GeneralName::URI(uri)
+                if uri.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("spiffe:")))
+        })
+    });
+    if spiffe || subject_cn(cert_der).is_none_or(|cn| cn.trim().is_empty()) {
+        return None;
+    }
+    admin_identity(cert_der)
+}
+
 /// The trust domain intra-cluster role URIs use.
 const CLUSTER_TRUST_DOMAIN: &str = "cluster";
 
@@ -557,6 +579,39 @@ mod tests {
 
     /// D29f: an SRE role OU names that role, exactly; an SRE is not a
     /// cluster admin.
+    #[test]
+    fn an_admin_who_is_no_machine_and_has_a_name() {
+        let with = |cn: Option<&str>, ou: &str, uri: Option<&str>| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            if let Some(cn) = cn {
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::CommonName, cn);
+            }
+            params
+                .distinguished_name
+                .push(rcgen::DnType::OrganizationalUnitName, ou);
+            params
+                .subject_alt_names
+                .extend(uri.map(|u| rcgen::SanType::URI(u.try_into().unwrap())));
+            let key = rcgen::KeyPair::generate().unwrap();
+            admin_person(params.self_signed(&key).unwrap().der())
+        };
+        assert_eq!(with(Some("ann"), "admin", None).as_deref(), Some("CN=ann"));
+        assert_eq!(with(Some("ann"), "sre-on-call", None), None);
+        for uri in [
+            "spiffe://cluster/fabric/node-1",
+            "spiffe://cluster/keyserver/ks-1",
+            "SPIFFE://kiseki/tenant/00000000-0000-0000-0000-000000000001",
+        ] {
+            assert_eq!(with(Some("ann"), "admin", Some(uri)), None, "{uri}");
+        }
+        for nobody in [None, Some(" ")] {
+            assert_eq!(with(nobody, "admin", None), None, "{nobody:?}");
+        }
+    }
+
     #[test]
     fn exactly_one_role_ou_names_an_admin_role() {
         assert_eq!(

@@ -62,8 +62,8 @@ owner decided them on 2026-12-16 and they are settled here.
    name their role in a SPIFFE URI SAN, `spiffe://cluster/<role>/<id>`:
    - `FetchMasterKey` returns key material only to `fabric` (storage
      node) certificates;
-   - `RotateSystemKey` is `keyserver`-only, so a storage node can never
-     rotate;
+   - `RotateSystemKey` is a cluster admin's (`OU=admin`, ADR-025 H5), so a
+     storage node can never rotate (amended 2026-12-26, item 6);
    - `CurrentEpoch` and `Health` admit either role;
    - the group's Raft traffic requires `keyserver` on **both** ends of
      the handshake. Inbound, a storage node cannot speak the group's
@@ -91,6 +91,20 @@ owner decided them on 2026-12-16 and they are settled here.
    (ADR-057 §3). A storage node's own `KeyManagerService` refuses
    `RotateSystemKey`.
 
+6. **A person rotates** (2026-12-26, #367). The owner decided on 2026-12-18
+   (D26a) that rotation stays with ADR-025's admin role. Item 2 had
+   it `keyserver`-only, which left no way for an operator to call it.
+   - The caller presents a cluster admin's certificate and a reason; both
+     are in the audit record. No machine's certificate is enough, not even a
+     keyserver's: one with any SPIFFE URI, or without a common name, is
+     refused whatever its OU. The break-glass steps ask the same.
+   - One rotation runs at a time. The leader reads linearizably before it
+     chooses the epoch, and creating an epoch that exists is refused, so
+     nobody is told of a rotation that did not happen.
+   - A member that does not lead, or cannot confirm it with a majority, says
+     so before it attempts or records
+     anything; the operator's tool (`kiseki-admin keys rotate`) then asks
+     the next. That is this ADR's answer to writes sent to a follower.
+
 Not decided here: KMS- or HSM-backed sealing instead of the node-local key
-(GH #347), and follower forwarding of writes (a follower returns
-`Unavailable` for `RotateSystemKey`).
+(GH #347).

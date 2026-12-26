@@ -1,0 +1,13 @@
+--- a/crates/kiseki-keymanager/src/raft/state_machine.rs
++++ b/crates/kiseki-keymanager/src/raft/state_machine.rs
+@@ -144,9 +144,7 @@
+                 // The epoch exists: nothing changes, and a caller that wanted a
+                 // new one must not be told it has it.
+                 if self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
+-                    return KeyResponse::RotationRefused {
+-                        current: self.current_epoch(),
+-                    };
++                    return KeyResponse::Epoch(*epoch);
+                 }
+                 let mut material = [0u8; 32];
+                 let len = key_material.len().min(32);

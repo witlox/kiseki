@@ -168,7 +168,19 @@ async fn client(
     id: &str,
     role: Option<&str>,
 ) -> KeyManagerServiceClient<Channel> {
-    let (cert, key) = role_cert(ca, id, role);
+    client_as(ca, port, role_cert(ca, id, role)).await
+}
+
+/// A cluster admin's client (`OU=admin`, no cluster role).
+async fn admin_client(ca: &TestCa, port: u16) -> KeyManagerServiceClient<Channel> {
+    client_as(ca, port, common::admin_cert(ca, "ops")).await
+}
+
+async fn client_as(
+    ca: &TestCa,
+    port: u16,
+    (cert, key): (String, String),
+) -> KeyManagerServiceClient<Channel> {
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(&ca.pem))
         .identity(Identity::from_pem(cert, key))
@@ -252,13 +264,28 @@ async fn keyserver_delivers_keys_to_storage_nodes_only_over_mtls() {
         assert_eq!(k1.key_material.len(), 32, "no key material delivered");
         assert_eq!(k1.epoch.unwrap().value, 1);
 
-        // ...but cannot rotate.
+        // A machine does not rotate, not even another keyserver (D26a): a
+        // cluster admin does, and says why.
         let err = node.rotate_system_key(rotate()).await.unwrap_err();
         assert_eq!(err.code(), Code::PermissionDenied, "a storage node rotated");
-
-        // A keyserver can rotate, and cannot fetch.
         let mut ks = client(&ca, port, "ks-2", Some(ROLE_KEYSERVER)).await;
-        ks.rotate_system_key(rotate()).await.unwrap();
+        let err = ks.rotate_system_key(rotate()).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied, "a keyserver rotated");
+        let mut admin = admin_client(&ca, port).await;
+        let unexplained = RotateSystemKeyRequest {
+            triggered_by: " ".into(),
+        };
+        let err = admin.rotate_system_key(unexplained).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Code::InvalidArgument,
+            "rotated without a reason"
+        );
+        assert_eq!(current_epoch(&mut node).await, 1);
+        let answer = admin.rotate_system_key(rotate()).await.unwrap();
+        assert_eq!(answer.into_inner().new_epoch.unwrap().value, 2);
+        let err = admin.fetch_master_key(fetch(1)).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied, "an admin fetched");
         let err = ks.fetch_master_key(fetch(1)).await.unwrap_err();
         assert_eq!(err.code(), Code::PermissionDenied, "a keyserver fetched");
         assert_eq!(current_epoch(&mut node).await, 2);
@@ -448,8 +475,8 @@ async fn no_key_is_rotated_or_shredded_when_it_cannot_be_recorded() {
     let ensure = || ensure_tenant_keys(&cfg, kiseki_common::ids::OrgId(tenant));
     let before = *ensure().await.unwrap().current_kek();
 
-    let mut ks = client(&ca, port, "ks-2", Some(ROLE_KEYSERVER)).await;
-    let err = ks.rotate_system_key(rotate()).await.unwrap_err();
+    let mut ops = admin_client(&ca, port).await;
+    let err = ops.rotate_system_key(rotate()).await.unwrap_err();
     assert_eq!(err.code(), Code::Unavailable, "{err:?}");
     assert!(err.message().contains("was not attempted"), "{err:?}");
     assert_eq!(current_epoch(&mut storage).await, 1, "rotated unrecorded");
@@ -838,6 +865,21 @@ async fn three_keyservers_share_one_raft_port_for_both_groups() {
     let mut first = served_by(&grpc).await;
     let (leader, created) = first.pop().unwrap();
     assert!(first.is_empty(), "a follower answered too");
+
+    // An operator asks them in turn: exactly one rotates, and the others
+    // say that they do not lead, which is what lets the operator go on.
+    let mut rotated = 0;
+    for port in &grpc {
+        match admin_client(&ca, *port)
+            .await
+            .rotate_system_key(rotate())
+            .await
+        {
+            Ok(_) => rotated += 1,
+            Err(e) => assert_eq!(e.message(), kiseki_keymanager::grpc::NOT_LEADER),
+        }
+    }
+    assert_eq!(rotated, 1, "one of three keyservers leads");
 
     // The keys are the group's: with the leader gone, another member serves
     // the same ones.

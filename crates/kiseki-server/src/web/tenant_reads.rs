@@ -555,7 +555,7 @@ mod tests {
             cluster_control: None,
             cluster_control_store: None,
             audit: Some(Arc::clone(&trail) as _),
-            key_manager: None,
+            master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: Some(Arc::new(tenants)),
             namespaces: Some(Arc::new(namespaces)),
             access_requests: Some(Arc::clone(&requests) as _),
