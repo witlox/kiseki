@@ -330,8 +330,14 @@ async fn when_client_writes_1mb_to_node1(w: &mut KisekiWorld) {
         }
     };
     w.cluster.last_etag = Some(etag);
-    w.cluster.expected_body = Some(body);
+    w.cluster.replaced_body = w.cluster.expected_body.replace(body);
 }
+
+/// How long a read that shows no token may be answered with what a write
+/// replaced: the staleness bound, and as much again for the answer.
+const OLD_READ_MAX: std::time::Duration = std::time::Duration::from_millis(
+    2 * kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS,
+);
 
 #[then(regex = r"^S3 GET from node-(\d+) returns the same 1MB$")]
 async fn then_s3_get_from_node(w: &mut KisekiWorld, node_id: u64) {
@@ -351,7 +357,8 @@ async fn then_s3_get_from_node(w: &mut KisekiWorld, node_id: u64) {
     let body = {
         let node = cluster(w).node(node_id);
         let url = format!("{}/{bucket}/{key}", node.s3_base);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let began = std::time::Instant::now();
+        let deadline = began + std::time::Duration::from_secs(30);
         loop {
             let resp = node
                 .http
@@ -361,7 +368,12 @@ async fn then_s3_get_from_node(w: &mut KisekiWorld, node_id: u64) {
                 .unwrap_or_else(|e| panic!("HTTP GET from node-{node_id} failed: {e}"));
             let status = resp.status();
             if status.is_success() {
-                break resp.bytes().await.expect("read body").to_vec();
+                let body = resp.bytes().await.expect("read body").to_vec();
+                // A read that shows no token may be that old (I-CS2, D27b).
+                let old = w.cluster.replaced_body.as_ref() == Some(&body);
+                if !old || began.elapsed() > OLD_READ_MAX {
+                    break body;
+                }
             }
             if std::time::Instant::now() >= deadline {
                 panic!("S3 GET from node-{node_id} kept failing: last status {status}",);
