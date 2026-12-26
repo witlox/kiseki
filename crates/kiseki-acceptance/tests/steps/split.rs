@@ -269,9 +269,18 @@ async fn then_exactly_the_objects(w: &mut KisekiWorld) {
         }
         for (key, body) in &made {
             let get = node.http.get(format!("{bucket}/{key}"));
-            let read = answered(&get, &AtomicUsize::new(0)).await;
-            let read = read.text().await.unwrap();
-            assert_eq!(&read, body, "{key} on node-{}", node.node_id);
+            loop {
+                let read = answered(&get, &AtomicUsize::new(0)).await;
+                let read = read.text().await.unwrap();
+                if &read == body {
+                    break;
+                }
+                // Without a token a read may be 5 s old (I-CS2), and the list
+                // of keys does not show that an object was replaced.
+                let late = Instant::now() >= deadline;
+                assert!(!late, "{key} on node-{}: {read:?}", node.node_id);
+                tokio::time::sleep(RETRY).await;
+            }
         }
     }
 }

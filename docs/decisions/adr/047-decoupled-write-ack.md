@@ -403,6 +403,19 @@ log, also that of a write that then lost its chunk quorum. The refused object ap
   time back, but an intent whose confirmation is lost must then be judged by asking the nodes for the chunks, and until
   they answer it stands in the way of every barrier of the shard. That is a design of its own.
 
+### R3-12. A write with a condition (2026-12-26)
+`If-None-Match: *` and `If-Match` were judged on the node that received the write, so writes on two nodes could both
+succeed. Such a write now takes the way of an NFS create:
+- Its Create carries the condition: the name is free (`Absent`), or leads to that object (`Is`). The hydrator judges it
+  in the order of the log, on every node alike. If it does not hold, the Create does nothing.
+- It is not acknowledged early. It meets the barrier of a synchronous named write, is appended without a sequence, and is
+  answered with the outcome that the log gave it: success, 412, or 503 if the node cannot tell within 10 s.
+- The node judges the condition itself too, after the barrier. That is only to store nothing for a write that is too late.
+  It judges by what it has applied, and not by writes that are under way: those can still be refused.
+
+*Limits.* A write that the log refused leaves its chunk references, as a refused flush does. A client that repeats a write
+after an answer it did not get can be told 412 because of its own first try, as with any S3 service.
+
 ### Slices
 0: a sequence is used once. A: `F`, `S`, promise, round, prune, ingress rules. B: multipart
 completion and abort. C: order check, kernel, Lean unit, bridge. D (with `I-L17`): split. E: R3-10.

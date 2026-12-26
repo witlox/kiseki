@@ -89,12 +89,20 @@ e2e suite uses raw HTTP).
 
 | Header | Direction | What ships |
 |-----------|-----------|-------|
-| `If-None-Match` | Write | `*` and explicit ETag values honoured |
-| `If-Match` | Write | ETag compare |
+| `If-None-Match` | Write | `*` only: `412` if the key has an object. An ETag is refused with `501` |
+| `If-Match` | Write | One ETag: `412` if the key has another object, or none. `*` and several ETags are refused with `501` |
 | `If-None-Match` | Read | `304` when the ETag matches or is `*` |
 | `If-Match` | Read | `412` when the ETag does not match |
 | `If-Modified-Since` | Read | Per-object Last-Modified is not tracked: only a date in the future returns `304` |
 | `If-Unmodified-Since` | Read | Only a date in the past returns `412` |
+
+Of several writes that race for one key on different nodes, each with a
+condition, only those succeed whose condition held when the log took them.
+Such a write is answered once it is in the log, so it takes longer than one
+without a condition. `503` means that the node does not know the outcome: look
+at the object before you send the write again. A `CompleteMultipartUpload` or a
+`DELETE` with a condition is refused with `501`. So is a `PUT` with
+`x-amz-copy-source`: copying is not supported.
 
 ### Writes on a follower
 

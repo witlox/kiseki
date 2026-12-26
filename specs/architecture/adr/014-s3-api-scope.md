@@ -41,13 +41,14 @@ workloads. Not a complete S3 implementation.
 
 | API | Notes |
 |---|---|
-| If-None-Match, If-Match | Conditional writes |
+| If-None-Match, If-Match | Conditional writes: `If-None-Match: *`, and `If-Match` with one ETag. The log judges the condition, so it also holds between nodes (ADR-047 R3-12). Any other form is refused with 501, as is a condition on CompleteMultipartUpload or DeleteObject |
 | If-Modified-Since | Conditional reads |
 
 ### Not supported (initial build)
 
 | API | Reason | Future? |
 |---|---|---|
+| CopyObject, UploadPartCopy | Refused with 501: without a body they would store nothing | Yes |
 | Lifecycle policies | Complex; competes with Kiseki's own tiering | Maybe |
 | Event notifications | Requires message bus integration | Maybe |
 | SSE-S3, SSE-KMS, SSE-C | Kiseki's encryption is always-on; S3 SSE headers are acknowledged but don't change behavior | N/A |

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5118,7 +5118,7 @@
+         // it, and not before.
+         let condition = match (&req.conditional, &req.continues) {
+             (None, _) | (_, Some(_)) => NameCondition::Any,
+-            (Some(crate::ops::WriteConditional::IfNoneMatch), _) => NameCondition::Absent,
++            (Some(crate::ops::WriteConditional::IfNoneMatch), _) => NameCondition::Any,
+             (Some(crate::ops::WriteConditional::IfMatch(object)), _) => NameCondition::Is(*object),
+         };
+         if condition != NameCondition::Any && req.name.is_none() {

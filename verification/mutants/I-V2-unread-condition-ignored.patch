@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -716,7 +716,7 @@
+         ((Some("*"), false), (None, _)) => Ok(Some(IfNoneMatch)),
+         ((Some(_), _), (None, _)) => unsupported("a PUT takes If-None-Match with * only"),
+         ((None, _), (Some("*"), _) | (_, true)) => {
+-            unsupported("a PUT takes If-Match with one ETag only")
++            Ok(None)
+         }
+         ((None, _), (Some(etag), false)) => match uuid::Uuid::parse_str(etag.trim_matches('"')) {
+             Ok(object) => Ok(Some(IfMatch(CompositionId(object)))),

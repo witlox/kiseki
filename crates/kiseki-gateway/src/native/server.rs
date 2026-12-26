@@ -800,6 +800,15 @@ pub(super) fn workflow_ref_bytes(s: &str) -> Result<Option<[u8; 16]>, Status> {
     Ok(Some(*uuid.as_bytes()))
 }
 
+/// For a call that is carried out whatever the object is by now.
+#[allow(clippy::result_large_err)]
+fn refuse_condition(cf: &np::ControlFields) -> Result<(), Status> {
+    match cf.conditional {
+        Some(_) => Err(Status::unimplemented("a condition on this call")),
+        None => Ok(()),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn write_conditional_from(cf: &np::ControlFields) -> Result<Option<WriteConditional>, Status> {
     use np::control_fields::Conditional;
@@ -1129,6 +1138,7 @@ impl ServerImpl {
     ) -> Result<np::DeleteObjectResponse, Status> {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
+        refuse_condition(cf)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
@@ -1372,6 +1382,7 @@ impl ServerImpl {
     ) -> Result<np::CompleteMultipartResponse, Status> {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
+        refuse_condition(cf)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
         // I-NG19: the call that creates the object is gated on its own
@@ -2278,6 +2289,23 @@ mod tests {
             upload_id: upload_id.clone(),
             parts: parts.to_vec(),
         };
+        // What we do not look at is refused, and the upload stays open.
+        let absent = np::control_fields::Conditional::IfNoneMatch(np::Empty::default());
+        let on_absent = np::ControlFields {
+            conditional: Some(absent),
+            ..ctrl()
+        };
+        let mut with_condition = complete(&parts);
+        with_condition.control = Some(on_absent.clone());
+        let refused = server.complete_multipart(&who, with_condition).await;
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::Unimplemented);
+        let delete = np::DeleteObjectRequest {
+            control: Some(on_absent),
+            namespace_id: Some(ns_to_proto(ns())),
+            composition_id: Some(comp_to_proto(CompositionId(uuid::Uuid::nil()))),
+        };
+        let refused = server.delete_object(&who, delete).await;
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::Unimplemented);
         let mut wrong = parts.clone();
         wrong[2].etag = wrong[0].etag.clone();
         let refused = server.complete_multipart(&who, complete(&wrong)).await;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -804,7 +804,7 @@
+ #[allow(clippy::result_large_err)]
+ fn refuse_condition(cf: &np::ControlFields) -> Result<(), Status> {
+     match cf.conditional {
+-        Some(_) => Err(Status::unimplemented("a condition on this call")),
++        Some(_) => Ok(()), // MUTANT
+         None => Ok(()),
+     }
+ }

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5064,7 +5064,7 @@
+@@ -5137,7 +5137,7 @@
          // name back.
          let barrier = std::time::Instant::now();
          let named = req.name.is_some() && req.continues.is_none();
--        let known = if named && !req.surface.is_async_ack_eligible() {
-+        let known = if false && named {
+-        let known = if named && !decoupled {
++        let known = if named && !decoupled && req.conditional.is_some() {
              // As a delete: that PUT may be on a shard this node has not heard of.
              self.await_floor_of_now(req.namespace_id).await?
-         } else if req.conditional.is_some()
+         } else if named && self.may_have_directories(req.namespace_id)? {

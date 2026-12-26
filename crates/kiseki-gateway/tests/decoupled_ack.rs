@@ -16,11 +16,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::store::ChunkStore;
-use kiseki_common::ids::{NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_chunk::{AsyncChunkOps, ChunkError};
+use kiseki_common::ids::{ChunkId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
 use kiseki_composition::sealing::DeltaCodecError;
+use kiseki_crypto::envelope::Envelope;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::master_keys::MasterKeyRing;
@@ -453,6 +455,16 @@ fn setup_with_staleness(
     read_staleness_pref_ms: Option<u64>,
     compliance_tags: Vec<kiseki_composition::namespace::ComplianceTag>,
 ) -> InMemoryGateway {
+    let chunks = kiseki_chunk::arc_async(ChunkStore::new());
+    setup_over(log, chunks, read_staleness_pref_ms, compliance_tags)
+}
+
+fn setup_over(
+    log: Arc<dyn LogOps + Send + Sync>,
+    chunks: Arc<dyn AsyncChunkOps>,
+    read_staleness_pref_ms: Option<u64>,
+    compliance_tags: Vec<kiseki_composition::namespace::ComplianceTag>,
+) -> InMemoryGateway {
     let compositions = CompositionStore::new().with_log(log);
     compositions.add_namespace(Namespace {
         id: test_namespace(),
@@ -466,9 +478,8 @@ fn setup_with_staleness(
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
         read_staleness_pref_ms,
     });
-    let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-    InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key)
+    InMemoryGateway::new(compositions, chunks, master_key)
         .with_tenant_keys(hydrate::tenant_keys())
         .with_node_id(7, 1)
         .with_cluster_placement(vec![1, 2, 3])
@@ -876,7 +887,7 @@ async fn a_namespace_that_arrives_during_a_write_is_still_its_owners() {
             let mut req = write_req(surface, vec![1; 64]);
             req.namespace_id = theirs;
             req.conditional.clone_from(&conditional);
-            let answer = gw.write(req).await.map(|_| ());
+            let answer = hydrated(&log, &gw, gw.write(req)).await.map(|_| ());
             let sent =
                 log.sync_calls.load(Ordering::SeqCst) + log.intent_calls.load(Ordering::SeqCst);
             if owner == test_tenant() {
@@ -2800,11 +2811,103 @@ async fn a_condition_is_not_judged_on_a_write_that_never_entered_the_log() {
 
     let on_lost = put(Some(WriteConditional::IfMatch(lost))).await;
     assert!(matches!(on_lost, Err(GatewayError::PreconditionFailed(_))));
-    let made = put(Some(WriteConditional::IfMatch(logged))).await.unwrap();
-    incorporated(&log, &gw, made.composition_id).await;
+    let on_logged = put(Some(WriteConditional::IfMatch(logged)));
+    hydrated(&log, &gw, on_logged).await.unwrap();
     let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "obj"));
     assert!(deleted.await.unwrap());
-    put(Some(WriteConditional::IfNoneMatch)).await.unwrap();
+    let on_none = put(Some(WriteConditional::IfNoneMatch));
+    hydrated(&log, &gw, on_none).await.unwrap();
+}
+
+/// A node that gets a base while its write waits never judges that write. The
+/// rows it got say what became of it, or nobody can tell.
+#[tokio::test]
+async fn a_conditional_write_that_this_node_did_not_judge() {
+    let log = Arc::new(kiseki_log::MemShardStore::new());
+    let shard = test_shard();
+    log.create_shard(shard, test_tenant(), NodeId(1), ShardConfig::default());
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let node = || {
+        let chunks = Meeting {
+            inner: kiseki_chunk::arc_async(ChunkStore::new()),
+            both: Arc::clone(&both),
+        };
+        setup_over(Arc::clone(&log) as _, Arc::new(chunks), None, Vec::new())
+    };
+    let (here, there) = (node(), node());
+    let follower =
+        kiseki_composition::HydratorRegistry::new(there.compositions_handle(), log.clone(), None);
+    (follower.with_name_keys(hydrate::tenant_keys())).register(shard);
+    let put = |gw, first: u8| {
+        let mut req = write_req(WriteSurface::S3, vec![first; 64]);
+        req.conditional = Some(WriteConditional::IfNoneMatch);
+        let gw: &InMemoryGateway = gw;
+        gw.write(req)
+    };
+    let bases = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let from = there.compositions_handle();
+            let base = from.with_storage_locked(|s| s.export_shard_base(shard));
+            let (base, to) = (base.unwrap(), here.compositions_handle());
+            let at = base.last_applied;
+            to.with_storage_locked(|s| s.install_shard_base(base, &[]))
+                .unwrap();
+            to.base_installed();
+            to.set_applied(shard, at);
+            to.hydration().notify_applied();
+        }
+    };
+    let races = async {
+        let (mut made, mut unknown) = (0, 0);
+        for first in 0..10 {
+            let (ours, theirs) = if first % 2 == 0 {
+                tokio::join!(put(&here, first), put(&there, first))
+            } else {
+                let (theirs, ours) = tokio::join!(put(&there, first), put(&here, first));
+                (ours, theirs)
+            };
+            let name = here.lookup_object_by_name(test_tenant(), test_namespace(), "obj");
+            let name = name.await.unwrap().expect("one of them has the name");
+            match (ours, theirs) {
+                (Ok(ours), Err(GatewayError::PreconditionFailed(_))) => {
+                    assert_eq!(name, ours.composition_id);
+                    made += 1;
+                }
+                (Err(GatewayError::ServiceUnavailable(_)), Ok(theirs)) => {
+                    assert_eq!(name, theirs.composition_id);
+                    unknown += 1;
+                }
+                other => panic!("race {first}: {other:?}"),
+            }
+            let gone = there.delete_by_name(test_tenant(), test_namespace(), "obj");
+            assert!(gone.await.unwrap());
+        }
+        (made, unknown)
+    };
+    let (made, unknown) = tokio::select! {
+        () = bases => unreachable!(),
+        counts = races => counts,
+    };
+    assert!(made > 0 && unknown > 0, "{made} made, {unknown} unknown");
+}
+
+/// Without a name there is nothing that the condition could hold for.
+#[tokio::test]
+async fn a_condition_without_a_name_is_refused() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    for on in [
+        WriteConditional::IfNoneMatch,
+        WriteConditional::IfMatch(kiseki_common::ids::CompositionId(uuid::Uuid::nil())),
+    ] {
+        let mut req = write_req(WriteSurface::Native, vec![1; 64]);
+        (req.name, req.conditional) = (None, Some(on));
+        let answer = gw.write(req).await;
+        assert!(matches!(answer, Err(GatewayError::InvalidArgument(_))));
+    }
+    assert_eq!(log.sync_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(log.intent_calls.load(Ordering::SeqCst), 0);
 }
 
 /// A single node has no Raft and no intents to drain, but its store follows
@@ -2838,6 +2941,93 @@ async fn a_condition_without_raft_sees_the_write_acknowledged_before_it() {
         let on_first = || Some(WriteConditional::IfMatch(first));
         put(name(), on_first()).await.unwrap();
         assert!(refused(put(name(), on_first()).await));
+    }
+}
+
+/// A node's chunks. A write of them waits until the other node writes some
+/// too: both have looked at the name by then, and the log has neither.
+struct Meeting {
+    inner: Arc<dyn AsyncChunkOps>,
+    both: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait::async_trait]
+impl AsyncChunkOps for Meeting {
+    async fn write_chunk(&self, envelope: Envelope, pool: &str) -> Result<bool, ChunkError> {
+        self.both.wait().await;
+        self.inner.write_chunk(envelope, pool).await
+    }
+    async fn read_chunk(&self, id: &ChunkId, len: Option<u64>) -> Result<Envelope, ChunkError> {
+        self.inner.read_chunk(id, len).await
+    }
+    async fn increment_refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+        self.inner.increment_refcount(id).await
+    }
+    async fn try_increment_if_exists(&self, id: &ChunkId) -> Result<Option<u64>, ChunkError> {
+        self.inner.try_increment_if_exists(id).await
+    }
+    async fn decrement_refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+        self.inner.decrement_refcount(id).await
+    }
+    async fn set_retention_hold(&self, id: &ChunkId, name: &str) -> Result<(), ChunkError> {
+        self.inner.set_retention_hold(id, name).await
+    }
+    async fn release_retention_hold(&self, id: &ChunkId, name: &str) -> Result<(), ChunkError> {
+        self.inner.release_retention_hold(id, name).await
+    }
+    async fn gc(&self) -> u64 {
+        self.inner.gc().await
+    }
+    async fn refcount(&self, id: &ChunkId) -> Result<u64, ChunkError> {
+        self.inner.refcount(id).await
+    }
+}
+
+/// Two nodes judge a condition on one name at the same time, each on its own
+/// store. Both find that it holds; the log's order says for whom.
+#[tokio::test]
+async fn of_two_conditional_writes_on_two_nodes_one_is_made() {
+    let log = Arc::new(kiseki_log::MemShardStore::new());
+    let (shard, owner) = (test_shard(), test_tenant());
+    log.create_shard(shard, owner, NodeId(1), ShardConfig::default());
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let node = || {
+        let chunks = Meeting {
+            inner: kiseki_chunk::arc_async(ChunkStore::new()),
+            both: Arc::clone(&both),
+        };
+        let gw = setup_over(Arc::clone(&log) as _, Arc::new(chunks), None, Vec::new());
+        let registry =
+            kiseki_composition::HydratorRegistry::new(gw.compositions_handle(), log.clone(), None);
+        registry
+            .with_name_keys(hydrate::tenant_keys())
+            .register(shard);
+        gw
+    };
+    let nodes = [node(), node()];
+    let refused = |r: &Result<_, _>| matches!(r, Err(GatewayError::PreconditionFailed(_)));
+    for i in 0..20_u8 {
+        let mut on = WriteConditional::IfNoneMatch;
+        for round in 0..3 {
+            let data = vec![i * 3 + round; 64];
+            let put = |gw| {
+                let mut req = write_req(WriteSurface::S3, data.clone());
+                (req.name, req.conditional) = (Some(format!("k{i}")), Some(on.clone()));
+                let gw: &InMemoryGateway = gw;
+                gw.write(req)
+            };
+            let both = tokio::join!(put(&nodes[0]), put(&nodes[1]));
+            let made = match &both {
+                (Ok(made), other) | (other, Ok(made)) if refused(other) => made.composition_id,
+                _ => panic!("name {i}, round {round}: {both:?}"),
+            };
+            for gw in &nodes {
+                let name = format!("k{i}");
+                let named = gw.lookup_object_by_name(owner, test_namespace(), &name);
+                assert_eq!(named.await.unwrap(), Some(made), "name {i}, round {round}");
+            }
+            on = WriteConditional::IfMatch(made);
+        }
     }
 }
 

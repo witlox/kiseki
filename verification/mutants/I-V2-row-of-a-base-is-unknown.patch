@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5908,7 +5908,7 @@
+                                 return Err(GatewayError::PreconditionFailed(why.into()));
+                             }
+                             // Not judged here: this store came with a base.
+-                            _ if self.has_row(comp_id)? => {}
++                            _ if false => {} // MUTANT
+                             _ => return Err(outcome_unknown()),
+                         }
+                     } else {

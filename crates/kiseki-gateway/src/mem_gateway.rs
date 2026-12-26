@@ -2435,11 +2435,13 @@ async fn refresh_turn(
 /// Add to the payload of an object's Create what is not in it yet.
 fn describe_object(
     content_type: Option<&str>,
+    condition: NameCondition,
     mut payload: Vec<u8>,
 ) -> Result<Vec<u8>, GatewayError> {
-    if let Some(content_type) = content_type {
+    if content_type.is_some() || condition != NameCondition::Any {
         let node = NodeCreate {
-            content_type: Some(content_type.to_owned()),
+            condition,
+            content_type: content_type.map(str::to_owned),
             ..NodeCreate::default()
         };
         kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;
@@ -5111,24 +5113,33 @@ impl InMemoryGateway {
                 return Err(GatewayError::ReadOnlyNamespace);
             }
         }
-        // I-V1: judging a condition reads this node's name index, so the
-        // write first meets the shard leader's barrier. A store behind the
-        // log would find no name and let `If-None-Match: *` replace an
-        // object that exists. This does not serialize two conditional
-        // writes racing on different nodes; see
-        // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
+        // A condition is judged by the log, in its order, for every node alike
+        // (ADR-047 R3-12). So a write with one is answered when the log has
+        // it, and not before.
+        let condition = match (&req.conditional, &req.continues) {
+            (None, _) | (_, Some(_)) => NameCondition::Any,
+            (Some(crate::ops::WriteConditional::IfNoneMatch), _) => NameCondition::Absent,
+            (Some(crate::ops::WriteConditional::IfMatch(object)), _) => NameCondition::Is(*object),
+        };
+        if condition != NameCondition::Any && req.name.is_none() {
+            let why = "a condition is on a name, and this write has none";
+            return Err(GatewayError::InvalidArgument(why.into()));
+        }
+        let decoupled = req.surface.is_async_ack_eligible()
+            && req.continues.is_none()
+            && condition == NameCondition::Any;
+        // I-V1: this node judges it too, so that a write that cannot get the
+        // name stores nothing. On a store behind the log it would refuse, or
+        // send, the wrong ones: the shard leader's barrier comes first.
         // The same for a name that may be a directory's, on any node, and for
         // a write that has no sequence: a PUT of the name that was
         // acknowledged before it, and enters the log after it, would take the
         // name back.
-        let barrier = std::time::Instant::now();
         let named = req.name.is_some() && req.continues.is_none();
-        let known = if named && !req.surface.is_async_ack_eligible() {
+        let known = if named && !decoupled {
             // As a delete: that PUT may be on a shard this node has not heard of.
             self.await_floor_of_now(req.namespace_id).await?
-        } else if req.conditional.is_some()
-            || (named && self.may_have_directories(req.namespace_id)?)
-        {
+        } else if named && self.may_have_directories(req.namespace_id)? {
             self.await_posix_read_floor(req.namespace_id).await?
         } else {
             true
@@ -5446,7 +5457,6 @@ impl InMemoryGateway {
         // log there is no delta and no hydrator, so the row is stored here.
         let log = self.compositions.log();
         let held = log.is_some();
-        let decoupled = req.surface.is_async_ack_eligible() && req.continues.is_none();
         let (comp_id, emit_params) = {
             let comps = self.compositions.as_ref();
             // ----- Create (+ bind name atomically when a key is given) -----
@@ -5533,14 +5543,13 @@ impl InMemoryGateway {
                             .map(|cond| ConditionalCheckAdapter { cond, name });
                         let check_ref = check_owner.as_ref().map(|c| c as &dyn ConditionalCheck);
                         if held {
-                            // P4 (#226): volatile overlay create —
-                            // same atomic existing-check + conditional
-                            // semantics, no storage write. Durable
-                            // materialization rides the hydrator.
+                            // P4 (#226): volatile overlay create, no
+                            // storage write. Durable materialization
+                            // rides the hydrator.
                             comps.create_with_name_volatile(
                                 req.namespace_id,
                                 name,
-                                check_ref.map(|check| (check, barrier)),
+                                check_ref,
                                 chunk_ids.clone(),
                                 bytes_written,
                                 name_key.as_ref(),
@@ -5690,7 +5699,7 @@ impl InMemoryGateway {
                     &[],
                     None,
                 );
-                describe_object(req.content_type.as_deref(), payload)?
+                describe_object(req.content_type.as_deref(), condition, payload)?
             };
             tracing::debug!(
                 comp_id = %comp_id.0,
@@ -5755,8 +5764,11 @@ impl InMemoryGateway {
                             Some(seq),
                         )
                     });
-                    let async_comp_payload =
-                        describe_object(req.content_type.as_deref(), async_comp_payload)?;
+                    let async_comp_payload = describe_object(
+                        req.content_type.as_deref(),
+                        condition,
+                        async_comp_payload,
+                    )?;
                     // ADR-047 hot-path timer (gw.build_append) — covers
                     // the AppendChunkAndDeltaRequest construction including
                     // the chunk-refs / new-chunks copies it folds in.
@@ -5882,6 +5894,22 @@ impl InMemoryGateway {
                         }
                         if !(outcome == Some(Verdict::Made) || self.has_row(comp_id)?) {
                             return Err(composition_missing(*file));
+                        }
+                    } else if condition != NameCondition::Any {
+                        let deadline = std::time::Instant::now() + OUTCOME_WAIT;
+                        let what = "I-V2: conditional write";
+                        self.await_applied(shard_id, deadline, what, || async { Ok(seq) })
+                            .await?;
+                        let outcome = self.compositions.hydration();
+                        match outcome.outcome(Judged::Change(comp_id.0)) {
+                            Some(Verdict::Made) => {}
+                            Some(Verdict::Refused) => {
+                                let why = "another write got the name first";
+                                return Err(GatewayError::PreconditionFailed(why.into()));
+                            }
+                            // Not judged here: this store came with a base.
+                            _ if self.has_row(comp_id)? => {}
+                            _ => return Err(outcome_unknown()),
                         }
                     } else {
                         held_row.accept();

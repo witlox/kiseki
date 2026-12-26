@@ -1,6 +1,6 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5770,7 +5770,7 @@
+@@ -5894,7 +5894,7 @@
                          if outcome == Some(Verdict::Outdated) || !judged_here {
                              return Err(GatewayError::FileChanged);
                          }
@@ -8,4 +8,4 @@
 +                        if false {
                              return Err(composition_missing(*file));
                          }
-                     } else {
+                     } else if condition != NameCondition::Any {

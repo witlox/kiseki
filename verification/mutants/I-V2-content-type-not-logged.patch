@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2165,7 +2165,7 @@
- ) -> Result<Vec<u8>, GatewayError> {
-     if let Some(content_type) = content_type {
+@@ -2441,7 +2441,7 @@
+     if content_type.is_some() || condition != NameCondition::Any {
          let node = NodeCreate {
--            content_type: Some(content_type.to_owned()),
-+            content_type: Some(content_type.to_owned()).filter(|_| false), // MUTANT
+             condition,
+-            content_type: content_type.map(str::to_owned),
++            content_type: None, // MUTANT
              ..NodeCreate::default()
          };
          kiseki_composition::describe_object(&mut payload, &node).map_err(|e| name_error(&e))?;

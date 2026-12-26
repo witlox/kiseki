@@ -1095,6 +1095,15 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then no write is in a node's log twice
     And every node has what the clients were told of
 
+  # Every node finds that the name is free, or that it leads to the object the
+  # client knows. The order of the log says whose write is made.
+  @integration @multi-node @cross-node
+  Scenario: Of conditional PUTs that race on all nodes one succeeds (GH #544)
+    Given a 3-node kiseki cluster
+    When clients race for 30 keys with a conditional PUT on every node, to create and then twice to replace
+    Then exactly one PUT of each race succeeded and the others got 412
+    And every node serves the content of the last winner of each key
+
   # A node that comes back without its disk has forgotten its votes and what it
   # acknowledged, so the groups let it do nothing before they have taken it in
   # again. Then it counts: with node-3 stopped every write needs its copy.

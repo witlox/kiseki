@@ -515,11 +515,12 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
 
     // The framing would be stored as content, and acknowledged.
     if is_framed(&headers) {
-        return s3_error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "NotImplemented",
-            "a body with Content-Encoding aws-chunked is not supported",
-        );
+        return not_implemented("a body with Content-Encoding aws-chunked is not supported");
+    }
+
+    // Without a body it would store an empty object, or an empty part.
+    if headers.contains_key("x-amz-copy-source") {
+        return not_implemented("copying an object is not supported");
     }
 
     // If uploadId + partNumber present, this is UploadPart.
@@ -574,12 +575,10 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    // Resolve HTTP-derived conditional headers. RFC 9110 §13:
-    //   - `If-None-Match: *` → succeed only if no current binding.
-    //   - `If-None-Match: <etag>` and `If-Match: <etag>` are also
-    //     valid; we honor `*` and explicit etag values.
-    //   - `If-Match: <etag>` → succeed only if current binding matches.
-    let conditional = parse_write_conditional(&headers);
+    let conditional = match write_condition(&headers) {
+        Ok(conditional) => conditional,
+        Err(answer) => return *answer,
+    };
 
     // ADR-021: optional workflow correlation header.
     // `x-kiseki-workflow-ref: <uuid>` lets a tenant tag a write so
@@ -700,26 +699,51 @@ fn request_scheme_from_uri_and_headers(uri: &axum::http::Uri, headers: &HeaderMa
     "http".to_owned()
 }
 
-/// Parse `If-None-Match` / `If-Match` HTTP headers into a
-/// `WriteConditional`. Returns `None` when neither header is present
-/// or both fail to parse — the caller treats this as an unconditional
-/// write. `*` is the only conditional we honor today; explicit etag
-/// values are recognized and parsed (16-byte UUID), but a malformed
-/// etag is silently ignored to preserve back-compat with clients that
-/// send junk headers.
-fn parse_write_conditional(headers: &HeaderMap) -> Option<crate::ops::WriteConditional> {
-    if let Some(v) = headers.get("if-none-match").and_then(|v| v.to_str().ok()) {
-        if v.trim() == "*" {
-            return Some(crate::ops::WriteConditional::IfNoneMatch);
+/// The condition on a PUT, or the answer to one that is not carried out. A
+/// condition that we do not understand never makes an unconditional write.
+fn write_condition(
+    headers: &HeaderMap,
+) -> Result<Option<crate::ops::WriteConditional>, Box<axum::response::Response>> {
+    use crate::ops::WriteConditional::{IfMatch, IfNoneMatch};
+    let header = |name| {
+        let mut all = headers.get_all(name).iter();
+        let one = all.next().map(|v| v.to_str().unwrap_or_default().trim());
+        let several = all.next().is_some() || one.is_some_and(|v| v.contains(','));
+        (one, several)
+    };
+    let refused = |status, code, why| Err(Box::new(s3_error_response(status, code, why)));
+    let unsupported = |why| Err(Box::new(not_implemented(why)));
+    match (header("if-none-match"), header("if-match")) {
+        ((None, _), (None, _)) => Ok(None),
+        ((Some("*"), false), (None, _)) => Ok(Some(IfNoneMatch)),
+        ((Some(_), _), (None, _)) => unsupported("a PUT takes If-None-Match with * only"),
+        ((None, _), (Some("*"), _) | (_, true)) => {
+            unsupported("a PUT takes If-Match with one ETag only")
         }
+        ((None, _), (Some(etag), false)) => match uuid::Uuid::parse_str(etag.trim_matches('"')) {
+            Ok(object) => Ok(Some(IfMatch(CompositionId(object)))),
+            // No object has that one.
+            Err(_) => refused(
+                StatusCode::PRECONDITION_FAILED,
+                "PreconditionFailed",
+                "the object does not have this ETag",
+            ),
+        },
+        _ => unsupported("a PUT takes one of If-Match and If-None-Match"),
     }
-    if let Some(v) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
-        let trimmed = v.trim().trim_matches('"');
-        if let Ok(u) = uuid::Uuid::parse_str(trimmed) {
-            return Some(crate::ops::WriteConditional::IfMatch(CompositionId(u)));
-        }
-    }
-    None
+}
+
+fn not_implemented(why: &str) -> axum::response::Response {
+    s3_error_response(StatusCode::NOT_IMPLEMENTED, "NotImplemented", why)
+}
+
+fn no_such_upload(why: &str) -> axum::response::Response {
+    s3_error_response(StatusCode::NOT_FOUND, "NoSuchUpload", why)
+}
+
+/// Whether a request that we carry out without looking has a condition.
+fn has_condition(headers: &HeaderMap) -> bool {
+    headers.contains_key("if-match") || headers.contains_key("if-none-match")
 }
 
 /// The answer to a GET whose conditions the object with this `etag` does not
@@ -1063,13 +1087,28 @@ fn xml_text(text: &str) -> String {
 /// The most that a list of 10,000 parts can take, with checksums.
 const MAX_PART_LIST: usize = 4 * 1024 * 1024;
 
-/// What an S3 client is told that sends a wrong list of parts.
-type ListError = (&'static str, &'static str);
-const MALFORMED: ListError = ("MalformedXML", "the list of parts cannot be read");
+/// What an S3 client is told whose `CompleteMultipartUpload` is not taken.
+type ListError = (StatusCode, &'static str, &'static str);
+const MALFORMED: ListError = (
+    StatusCode::BAD_REQUEST,
+    "MalformedXML",
+    "the list of parts cannot be read",
+);
 
 /// The parts in the body of a `CompleteMultipartUpload`, or the S3 error for
 /// it. `None` if there is no body: all parts then.
-async fn listed_parts(body: axum::body::Body) -> Result<Option<Vec<ListedPart>>, ListError> {
+async fn listed_parts(
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Result<Option<Vec<ListedPart>>, ListError> {
+    // Ignored, it would replace what the client wants to keep.
+    if has_condition(headers) {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "a condition on a multipart upload is not supported",
+        ));
+    }
     let body = axum::body::to_bytes(body, MAX_PART_LIST).await;
     let body = body.map_err(|_| MALFORMED)?;
     if body.is_empty() {
@@ -1079,6 +1118,7 @@ async fn listed_parts(body: axum::body::Body) -> Result<Option<Vec<ListedPart>>,
     let parts = read_list(text).filter(|p| !p.is_empty()).ok_or(MALFORMED)?;
     if !parts.windows(2).all(|two| two[0].number < two[1].number) {
         return Err((
+            StatusCode::BAD_REQUEST,
             "InvalidPartOrder",
             "the parts are not in the order of their numbers",
         ));
@@ -1260,9 +1300,9 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     // are addressable by their URL key. That asymmetry would silently
     // break GET/DELETE/LIST for the multipart-upload code path.
     if let Some(upload_id) = params.upload_id {
-        let parts = match listed_parts(body).await {
+        let parts = match listed_parts(&headers, body).await {
             Ok(parts) => parts,
-            Err((code, why)) => return s3_error_response(StatusCode::BAD_REQUEST, code, why),
+            Err((status, code, why)) => return s3_error_response(status, code, why),
         };
         let req = CompleteMultipartUploadRequest {
             tenant_id: state.fallback_tenant,
@@ -1292,9 +1332,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
             Err(GatewayError::InvalidArgument(msg)) => {
                 s3_error_response(StatusCode::BAD_REQUEST, "InvalidPart", &msg)
             }
-            Err(GatewayError::NotFound(msg)) => {
-                s3_error_response(StatusCode::NOT_FOUND, "NoSuchUpload", &msg)
-            }
+            Err(GatewayError::NotFound(why)) => no_such_upload(&why),
             Err(e) => refused(e),
         };
     }
@@ -1324,18 +1362,16 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
 
     // S8 — resolve SigV4 tenant up front so the 307 helper labels the
     // metric with the real tenant UUID instead of `"unknown"`.
-    let auth_tenant =
-        state.resolve_auth_tenant(&axum::http::Method::DELETE, &original_uri, &headers);
+    let method = axum::http::Method::DELETE;
+    let auth_tenant = state.resolve_auth_tenant(&method, &original_uri, &headers);
     let tenant_label = tenant_label_from_auth(auth_tenant);
 
     // DELETE ?uploadId=X → AbortMultipartUpload
     if let Some(upload_id) = params.upload_id {
-        let req = AbortMultipartUploadRequest { upload_id };
-        return match state.gateway.abort_multipart_upload(&req).await {
+        let upload = AbortMultipartUploadRequest { upload_id };
+        return match state.gateway.abort_multipart_upload(&upload).await {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(GatewayError::NotFound(msg)) => {
-                s3_error_response(StatusCode::NOT_FOUND, "NoSuchUpload", &msg)
-            }
+            Err(GatewayError::NotFound(why)) => no_such_upload(&why),
             Err(GatewayError::LeaderUnavailable {
                 shard_id,
                 leader_hint,
@@ -1364,6 +1400,11 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
             ),
             Err(e) => gateway_error_fallback(e),
         };
+    }
+
+    // Ignored, it would delete what the client wants to keep.
+    if has_condition(&headers) {
+        return not_implemented("a condition on a DELETE is not supported");
     }
 
     // Regular DeleteObject. Same dual-addressing as GET:
@@ -3716,6 +3757,59 @@ mod tests {
         }
         let (status, ..) = upload.send("GET", "/b/framed", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// What we do not understand is no reason to overwrite.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_condition_is_never_ignored() {
+        let upload = Upload::start().await;
+        let send = |method: &str, uri: &str, conditions: &[(&str, &str)]| {
+            let mut req = Request::builder().method(method).uri(uri);
+            for (name, value) in conditions {
+                req = req.header(*name, *value);
+            }
+            let answer = upload
+                .app
+                .clone()
+                .oneshot(req.body(Body::from("new")).unwrap());
+            async move { answer.await.unwrap().status() }
+        };
+        let (_, etag, _) = upload.send("PUT", "/b/k", "first").await;
+        let (absent, is, other) = ("if-none-match", "if-match", uuid::Uuid::nil().to_string());
+        let both = format!("{etag}, \"{other}\"");
+        for (conditions, status) in [
+            (&[(absent, "*")][..], StatusCode::PRECONDITION_FAILED),
+            (&[(is, other.as_str())], StatusCode::PRECONDITION_FAILED),
+            (&[(is, "\"an md5\"")], StatusCode::PRECONDITION_FAILED),
+            (&[(is, "")], StatusCode::PRECONDITION_FAILED),
+            (&[(is, "*")], StatusCode::NOT_IMPLEMENTED),
+            (&[(is, &etag), (is, &other)], StatusCode::NOT_IMPLEMENTED),
+            (&[(is, &both)], StatusCode::NOT_IMPLEMENTED),
+            (&[(is, &etag), (absent, "*")], StatusCode::NOT_IMPLEMENTED),
+            (&[(absent, &other)], StatusCode::NOT_IMPLEMENTED),
+        ] {
+            assert_eq!(
+                send("PUT", "/b/k", conditions).await,
+                status,
+                "{conditions:?}"
+            );
+        }
+        upload.part(1, "part").await;
+        let complete = format!("/b/mp?uploadId={}", upload.id);
+        for condition in [(absent, "*"), (is, &etag)] {
+            let status = send("POST", &complete, &[condition]).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        }
+        assert_eq!(upload.object().await, None);
+        for condition in [(absent, "*"), (is, &etag)] {
+            let status = send("DELETE", "/b/k", &[condition]).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        }
+        let copy = send("PUT", "/b/k", &[("x-amz-copy-source", "/b/other")]).await;
+        assert_eq!(copy, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(upload.send("GET", "/b/k", "").await.2, "first");
+        assert_eq!(send("PUT", "/b/k", &[(is, &etag)]).await, StatusCode::OK);
+        assert_eq!(upload.send("GET", "/b/k", "").await.2, "new");
     }
 
     /// S3 clients read the answers as XML, whatever the key.
