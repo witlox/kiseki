@@ -724,16 +724,66 @@ These failure modes were promoted from `specs/implementation/libfuse-swap.md` pe
 
 ---
 
+## Access control failures (inside a tenant, `theorem.md` clause (Z))
+
+Specified, not built.
+
+### F-Acc1: The tenant's identity provider cannot be reached
+
+| Field | Value |
+|---|---|
+| **Description** | The provider is down, or its signing keys cannot be fetched. |
+| **Blast radius** | Logins of that tenant. Tokens and derived keys that were given out go on working until they expire. |
+| **Detection** | Fetching the signing keys fails; the age of the last good set is a metric per tenant. |
+| **Degradation** | A token is checked against the last good set of signing keys. One signed with a key that is not in it is refused. Nobody is let in without an identity because of it. |
+| **Recovery** | By itself when the provider answers again. |
+| **Severity** | **P2** (new sessions of one tenant) |
+
+### F-Acc2: A provider's signing key is stolen
+
+| Field | Value |
+|---|---|
+| **Description** | Somebody else can make tokens for any identity of the tenant. |
+| **Blast radius** | All data of that tenant that any identity may read or change. No other tenant: a provider speaks for its own tenant only (I-Acc1). |
+| **Detection** | Not by Kiseki. The audit log shows what each identity did. |
+| **Degradation** | None: such a token is valid. |
+| **Recovery** | The tenant changes the signing key at the provider, and the tenant's admin removes the old one from Kiseki, which also ends the keys derived from tokens that it signed. |
+| **Severity** | **P1** (one tenant's data) |
+
+### F-Acc3: A node judges by old rights
+
+| Field | Value |
+|---|---|
+| **Description** | A node is cut off from the shard that holds a directory's list, or from the control plane that holds the namespace's list and policy. |
+| **Blast radius** | Requests that this node serves. |
+| **Detection** | The node knows how old its copy is (I-Acc9). |
+| **Degradation** | A copy that is too old is not used: the request is answered with "unavailable", neither served nor refused. An answer that says "no" would be a statement about rights that the node cannot make. |
+| **Recovery** | By itself when the node catches up; clients go to another node meanwhile. |
+| **Severity** | **P2** (one node) |
+
+### F-Acc4: A tenant locks itself out
+
+| Field | Value |
+|---|---|
+| **Description** | A rights list or a policy leaves nobody the right to change it. |
+| **Blast radius** | The object, the directory and what is below it, or the namespace. |
+| **Detection** | Requests are refused. |
+| **Degradation** | None. |
+| **Recovery** | The tenant's admin may change rights in the whole tenant (I-Acc10), whatever the lists and the policy say, and the change is recorded. The cluster's admin cannot help. |
+| **Severity** | **P3** (own doing, can be undone) |
+
+---
+
 ## Failure severity summary
 
 | Severity | Count | Examples |
 |---|---|---|
 | P0 | 2 | System key manager loss, system master key compromise (F-NG11 replay attack: P0 *if mTLS bypass exists*; design-resistant, see A-NG19) |
-| P1 | 7 | Tenant KMS loss, log corruption, key compromise, algo deprecation, control plane down, network partition (wide), crypto-shred with cached plaintext (F-CC3) |
-| P2 | 13 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, control plane quorum loss (F-O8), DEK fetch failure (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
-| P3 | 26 | Gateway crash, client crash, device failure, split latency, replay attack (S3 layer), bitmap corruption, extent leak, cache crash plaintext (F-CC1), L2 NVMe corruption (F-CC2), staging NVMe exhaustion (F-CC4), drain interrupted (F-O4), drain refused (F-O5), merge/split race (F-O6), node-add mid-operation (F-O7), merge convergence timeout (F-O9), native cert/payload mismatch (F-NG1), native stream interrupted (F-NG2), native leader-change mid-stream (F-NG3), native lease holder crash (F-NG4), native heartbeat starvation steady-state (F-NG7), native cert revocation mid-stream (F-NG8), native clock skew (F-NG9), native proxy mid-fail (F-NG10), native multi-chunk PUT partial failure (F-NG12), **native binding-probe failure (F-NG14)** |
+| P1 | 8 | Tenant KMS loss, log corruption, key compromise, algo deprecation, control plane down, network partition (wide), crypto-shred with cached plaintext (F-CC3) |
+| P2 | 15 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, control plane quorum loss (F-O8), DEK fetch failure (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
+| P3 | 27 | Gateway crash, client crash, device failure, split latency, replay attack (S3 layer), bitmap corruption, extent leak, cache crash plaintext (F-CC1), L2 NVMe corruption (F-CC2), staging NVMe exhaustion (F-CC4), drain interrupted (F-O4), drain refused (F-O5), merge/split race (F-O6), node-add mid-operation (F-O7), merge convergence timeout (F-O9), native cert/payload mismatch (F-NG1), native stream interrupted (F-NG2), native leader-change mid-stream (F-NG3), native lease holder crash (F-NG4), native heartbeat starvation steady-state (F-NG7), native cert revocation mid-stream (F-NG8), native clock skew (F-NG9), native proxy mid-fail (F-NG10), native multi-chunk PUT partial failure (F-NG12), **native binding-probe failure (F-NG14)** |
 
 P2-if-regressed: F-NG13 (TrustedCompute multi-chunk latency cliff — captured for future audit; resolved-design avoids it via `BatchFetchDek`).
 
-Total: **49 failure modes** catalogued with blast radius, detection,
+Total: **53 failure modes**, four of them (F-Acc1 to F-Acc4) of a part that is not built, catalogued with blast radius, detection,
 degradation, and recovery.

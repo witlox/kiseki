@@ -31,15 +31,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 THEOREM = ROOT / "specs" / "theorem.md"
 INVARIANTS = ROOT / "specs" / "invariants.md"
 THDIR = ROOT / "verification" / "theorem"
-# (lemma file, derivation file, the binder's type: Exec or SecExec)
+# (lemma file, derivation file, the binder's type)
 SOURCES = [
     (THDIR / "TheoremLemmas.lean", THDIR / "TheoremDerivation.lean", "E", "Exec"),
     (THDIR / "TheoremNLemmas.lean", THDIR / "TheoremNDerivation.lean", "S", "SecExec"),
+    (THDIR / "TheoremZLemmas.lean", THDIR / "TheoremZDerivation.lean", "X", "AccExec"),
 ]
 # Hypotheses a clause may take that are assumptions, not lemmas.
 ASSUMPTIONS = {"AxCsym"}
 
-SAFETY = ["T", "O", "D", "R", "I", "N", "A"]
+SAFETY = ["T", "O", "D", "R", "I", "N", "A", "Z"]
 ID = r"I-[A-Za-z]+(?:-[A-Za-z]+)?-?[0-9]*[a-z]?(?:\.[0-9]+)?"
 
 
@@ -86,7 +87,7 @@ def clause_hypotheses(names):
     used = {}
     for _, derivation, var, _ in SOURCES:
         text = derivation.read_text()
-        pat = r"^theorem clause_([TODRIAN](?:_adm)?) (.*?) : \1 " + var + " :="
+        pat = r"^theorem clause_([TODRIANZ](?:_adm)?) (.*?) : \1 " + var + " :="
         for m in re.finditer(pat, text, re.S | re.M):
             clause = m.group(1).split("_")[0]
             hyps = re.findall(r"\(\w+ : (\w+) " + var + r"\)", m.group(2))
@@ -173,7 +174,7 @@ def main():
         fail(errors)
     derived = sum(len(v) for v in used.values())
     print(f"lemma-index: OK — {len(ids)} invariants, one role each; "
-          f"{len(users)} lemmas derive (T)(O)(D)(R)(I)(N)(A) ({derived} clause uses); "
+          f"{len(users)} lemmas derive (T)(O)(D)(R)(I)(N)(A)(Z) ({derived} clause uses); "
           f"{n.get('ρ', 0)} refinements name a used lemma")
 
 

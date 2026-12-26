@@ -10,7 +10,7 @@ This directory contains Kiseki's machine-checked formal verification suite combi
    - every §4 line as a Lean definition, 23 of 23. `theorem-sync.py --final` keeps the definitions in step with the spec.
 
    **13 theorems are replayed**:
-   - `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and (A)'s `π_adm` line follow from 45 lemma hypotheses under symbolic Ax-C. Each hypothesis is generated from its `invariants.md` row by `gen_lemmas.py`;
+   - `kiseki_safety`: T∧O∧D∧R∧I∧N∧A∧Z and (A)'s `π_adm` line follow from 51 lemma hypotheses under symbolic Ax-C. Each hypothesis is generated from its `invariants.md` row by `gen_lemmas.py`;
    - `reference_satisfies_all`: some execution in F meets every hypothesis;
    - `safety_from_lemmas` and `n_from_lemmas`: the two halves of the derivation;
    - `reference_satisfies`, `reference_lemmas` and `ref_NLemmas`: satisfiability;
@@ -26,8 +26,8 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
 **Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
-- **160 of the 221 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
-- **184 of 221 are named** (2026-12-25) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
+- **160 of the 231 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
+- **184 of 231 are named** (2026-12-25) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
 
 Lemma hypotheses in `verification/theorem/` are excluded by rule, because naming an ID there assumes the invariant.
 
@@ -270,7 +270,7 @@ Four of these (`I-FUSE-5`, `I-FUSE-6`, `I-K13`, `I-O7`) would be better served
 by a falsifiable test than by a proof, and `I-O4` cannot be served by either
 until its mechanism is specified. Together with the one unclaimed G34 invariant (named only as a lemma
 hypothesis), `I-K21` (Phase 23e), named only as a lemma hypothesis, and the 50 claims the bridge reviews dropped and no later module restored,
-they are the 61 unclaimed IDs. Do not read the 61 as "proofs outstanding".
+they are the 71 unclaimed IDs. Do not read the 71 as "proofs outstanding".
 
 ---
 
