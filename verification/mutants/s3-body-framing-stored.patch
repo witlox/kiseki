@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/s3_body.rs
 +++ b/crates/kiseki-gateway/src/s3_body.rs
-@@ -62,7 +62,7 @@
+@@ -87,7 +87,7 @@
              }
          }
      }
--    let data = if is_framed(headers) {
-+    let data = if is_framed(headers) && headers.is_empty() {
-         let (data, trailer) = unframed(&body)?;
+-    let data = if chain.is_some() || is_framed(headers) {
++    let data = if chain.is_some() {
+         let (data, trailer) = unframed(&body, chain)?;
          check_length(headers, data.len())?;
          for (name, value) in &trailer {

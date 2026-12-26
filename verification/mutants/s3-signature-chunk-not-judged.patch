@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -159,7 +159,7 @@
+         if let Some(chain) = &mut chain {
+             let signature = extension.strip_prefix("chunk-signature=");
+             let signature = signature.ok_or_else(|| refused(&AuthError::SignatureDoesNotMatch))?;
+-            chain.chunk(chunk, signature).map_err(|e| refused(&e))?;
++            let _ = chain.chunk(chunk, signature);
+         }
+         if size == 0 {
+             break;

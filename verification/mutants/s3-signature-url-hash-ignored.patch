@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..52d4d2c1 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -273,7 +273,7 @@ fn in_the_url(
+     }
+     // The URL's signature says nothing about the body, so a header must not
+     // look as if it did.
+-    if only(headers, "x-amz-content-sha256")?.is_some_and(|hash| hash != UNSIGNED) {
++    if false {
+         return Err(AuthError::Unsupported(
+             "a signed URL goes with x-amz-content-sha256: UNSIGNED-PAYLOAD",
+         ));

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -460,7 +460,7 @@
+ /// One that is there twice is refused. It is signed as one with a comma, but
+ /// the handlers read the first only.
+ fn header_value(uri: &Uri, headers: &HeaderMap, name: &str) -> Result<String, AuthError> {
+-    if let Some(value) = only(headers, name)? {
++    if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+         let words = value.trim().split(' ').filter(|word| !word.is_empty());
+         return Ok(words.collect::<Vec<_>>().join(" "));
+     }

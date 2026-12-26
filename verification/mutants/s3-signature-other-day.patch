@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..8cd37d5f 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -497,7 +497,7 @@ fn scope_of<'a>(credential: &'a str, timestamp: &str) -> Result<(&'a str, &'a st
+             "the credential is <key>/<date>/<region>/s3/aws4_request",
+         ));
+     };
+-    if key.is_empty() || Some(date) != timestamp.get(..8) {
++    if key.is_empty() {
+         return Err(AuthError::Malformed(
+             "the date in the credential is not that of the request",
+         ));

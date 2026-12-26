@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/s3_body.rs
 +++ b/crates/kiseki-gateway/src/s3_body.rs
-@@ -128,7 +128,7 @@
-         let size = line.split(';').next().unwrap_or_default();
+@@ -153,7 +153,7 @@
+         let (size, extension) = line.split_once(';').unwrap_or((line, ""));
          // `from_str_radix` takes a sign.
          let is_hex = !size.is_empty() && size.bytes().all(|b| b.is_ascii_hexdigit());
 -        let size = usize::from_str_radix(size, 16).ok().filter(|_| is_hex);
 +        let size = usize::from_str_radix(size, 16).ok().filter(|_| is_hex || true);
          let size = size.ok_or_else(incomplete)?;
-         if size == 0 {
-             break;
+         let (chunk, after) = rest.split_at_checked(size).ok_or_else(incomplete)?;
+         if let Some(chain) = &mut chain {

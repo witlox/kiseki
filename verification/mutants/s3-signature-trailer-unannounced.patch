@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -194,7 +194,7 @@
+ fn check_trailer(chain: &Chain, trailer: &Trailer) -> Result<(), Wrong> {
+     if !chain.has_trailer() {
+         let none = trailer.is_empty();
+-        return none.then_some(()).ok_or_else(|| {
++        return Some(none).map(|_| ()).ok_or_else(|| {
+             let why = "a trailer that x-amz-content-sha256 does not announce";
+             wrong("MalformedTrailerError", why)
+         });

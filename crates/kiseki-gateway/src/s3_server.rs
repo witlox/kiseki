@@ -25,7 +25,7 @@ use crate::s3::{
     AbortMultipartUploadRequest, CompleteMultipartUploadRequest, CreateMultipartUploadRequest,
     DeleteObjectRequest, GetObjectRequest, PutObjectRequest, S3Gateway, UploadPartRequest,
 };
-use crate::s3_auth::AccessKeyStore;
+use crate::s3_auth::{AccessKeyStore, SignedBody};
 use kiseki_common::locks::LockOrDie;
 
 /// Shared state for S3 HTTP handlers.
@@ -85,40 +85,6 @@ impl<G: GatewayOps> S3State<G> {
 }
 
 impl<G: GatewayOps> S3State<G> {
-    /// Resolve tenant from request headers (`SigV4`) or fall back to bootstrap.
-    #[allow(dead_code)] // wired when per-request auth middleware is added
-    fn resolve_tenant(
-        &self,
-        method: &axum::http::Method,
-        uri: &axum::http::Uri,
-        headers: &HeaderMap,
-    ) -> OrgId {
-        let payload_hash = headers
-            .get("x-amz-content-sha256")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("UNSIGNED-PAYLOAD");
-
-        match crate::s3_auth::validate_request(method, uri, headers, payload_hash, &self.key_store)
-        {
-            Ok(auth) => {
-                tracing::debug!(access_key = %auth.access_key, tenant_id = %auth.tenant_id.0, "S3 SigV4 authenticated");
-                auth.tenant_id
-            }
-            Err(crate::s3_auth::AuthError::MissingAuth) if !self.key_store.is_empty() => {
-                tracing::warn!("S3 request without Authorization header, using fallback tenant");
-                self.fallback_tenant
-            }
-            Err(crate::s3_auth::AuthError::MissingAuth) => {
-                // No key store configured — pure dev mode, use fallback.
-                self.fallback_tenant
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "S3 auth failed, using fallback tenant");
-                self.fallback_tenant
-            }
-        }
-    }
-
     /// Step C gate-1 finding S8 — resolve the `SigV4`-authenticated
     /// tenant ID for use as the
     /// `kiseki_native_topology_stale_leader_redirects_total{tenant=…}`
@@ -134,20 +100,18 @@ impl<G: GatewayOps> S3State<G> {
         uri: &axum::http::Uri,
         headers: &HeaderMap,
     ) -> Option<OrgId> {
-        let payload_hash = headers
-            .get("x-amz-content-sha256")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("UNSIGNED-PAYLOAD");
-        crate::s3_auth::validate_request(method, uri, headers, payload_hash, &self.key_store)
-            .ok()
-            .map(|auth| auth.tenant_id)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now_ms = now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let claim = crate::s3_auth::claim(method, uri, headers, now_ms).ok()??;
+        let (secret, tenant) = self.key_store.lookup(claim.access_key())?;
+        claim.verify(secret).ok().map(|_| tenant)
     }
 }
 
 /// Build an axum router for the S3 API.
 ///
-/// When `key_store` is non-empty, requests are authenticated via `SigV4`.
-/// When empty (dev mode), all requests use `fallback_tenant`.
+/// Every request is `fallback_tenant`'s. A signature only labels a metric
+/// (ADR-058, steps 3 and 4, will ask for one).
 pub fn s3_router<G: GatewayOps + Send + Sync + 'static>(
     gateway: S3Gateway<G>,
     fallback_tenant: OrgId,
@@ -279,11 +243,32 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
         .with_state(state)
 }
 
-/// What is in the query of every kind of request: what an SDK says of itself,
-/// and a signature.
-fn says_nothing(name: &str) -> bool {
-    let start = name.get(..2).unwrap_or_default();
-    start.eq_ignore_ascii_case("x-") || matches!(name, "AWSAccessKeyId" | "Signature" | "Expires")
+/// What may be in the query of every kind of request: a signature, and what an
+/// SDK says of itself. A signed URL can carry in its query what is a header
+/// otherwise. `x-amz-copy-source` there makes another request of a PUT, and
+/// `x-amz-checksum-sha256` limits what it may store: neither says nothing.
+fn says_nothing(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    match name.strip_prefix("x-amz-") {
+        Some("content-sha256") => value == "UNSIGNED-PAYLOAD",
+        Some(of_amazon) => matches!(
+            of_amazon,
+            "algorithm"
+                | "credential"
+                | "date"
+                | "expires"
+                | "security-token"
+                | "signature"
+                | "signedheaders"
+                | "user-agent"
+                | "checksum-mode"
+                | "checksum-algorithm"
+                | "sdk-checksum-algorithm"
+        ),
+        None => {
+            name.starts_with("x-") || matches!(&*name, "awsaccesskeyid" | "signature" | "expires")
+        }
+    }
 }
 
 /// Whether we look at `name` in the query of this request.
@@ -320,7 +305,7 @@ async fn question_layer(
             Err(e) => return e.into_response(),
         };
         let unread = |(name, value): &&(String, String)| {
-            !says_nothing(name) && !is_read(req.method(), has("key"), name, value)
+            !says_nothing(name, value) && !is_read(req.method(), has("key"), name, value)
         };
         if let Some((name, _)) = query.iter().find(unread) {
             return not_implemented(&format!("?{name} is not supported in this request"));
@@ -577,7 +562,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
         return not_implemented("copying an object is not supported");
     }
 
-    let body = match crate::s3_body::object_bytes(&headers, body) {
+    let body = match crate::s3_body::object_bytes(&headers, body, SignedBody::Unsigned) {
         Ok(body) => body,
         Err((status, code, why)) => return s3_error_response(status, code, &why),
     };
@@ -3409,44 +3394,25 @@ mod tests {
         path: &str,
         body: &[u8],
     ) -> Request<Body> {
-        use aws_lc_rs::digest;
-
-        // Use a fixed date — the s3_auth path doesn't enforce a clock
-        // skew window today (TODO in s3_auth:299), so any well-formed
-        // timestamp signs cleanly.
-        let date = "20260515";
-        let timestamp = "20260515T120000Z";
-        let region = "us-east-1";
-        let service = "s3";
-
-        let payload_hash =
-            crate::s3_auth::hex_encode(digest::digest(&digest::SHA256, body).as_ref());
-
-        let host = "localhost";
-        let signed_header_names = vec![
-            "host".to_string(),
-            "x-amz-content-sha256".to_string(),
-            "x-amz-date".to_string(),
-        ];
-
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let timestamp = &crate::s3_list::iso_time(now.unwrap().as_secs() * 1000);
+        let timestamp = &timestamp.replace(['-', ':'], "").replace(".000Z", "Z");
+        let date = &timestamp[..8];
+        let (region, service, host) = ("us-east-1", "s3", "localhost");
+        let payload_hash = crate::s3_auth::hex_encode(crate::s3_auth::sha256(body).as_ref());
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("host", host.parse().unwrap());
         headers.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
         headers.insert("x-amz-date", timestamp.parse().unwrap());
-
-        let uri: axum::http::Uri = path.parse().unwrap();
-        let canon = crate::s3_auth::canonical_request(
+        let canonical = crate::s3_auth::canonical_request(
             &axum::http::Method::PUT,
-            &uri,
+            &path.parse().unwrap(),
             &headers,
-            &signed_header_names,
+            &["host", "x-amz-content-sha256", "x-amz-date"],
             &payload_hash,
         );
-        let scope = format!("{date}/{region}/{service}/aws4_request");
-        let sts = crate::s3_auth::string_to_sign(timestamp, &scope, &canon);
-        let signing_key = crate::s3_auth::derive_signing_key(secret, date, region, service);
-        let sig = crate::s3_auth::hmac_sha256(signing_key.as_ref(), sts.as_bytes());
-        let sig_hex = crate::s3_auth::hex_encode(sig.as_ref());
+        let signer = crate::s3_auth::Signer::new(secret, timestamp, region, service);
+        let sig_hex = signer.sign(&signer.of_request(&canonical.unwrap()));
 
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={access_key}/{date}/{region}/{service}/aws4_request, \
@@ -3910,6 +3876,20 @@ mod tests {
             // A client that saves a download, and one with a signed URL.
             ("GET", "/b/k?versionId=null&response-content-type=a", 200),
             ("HEAD", "/b/k?X-Amz-Signature=0&X-Amz-Expires=9", 200),
+            ("PUT", "/b/k?x-amz-copy-source=%2Fb%2Fother", 501),
+            (
+                "PUT",
+                "/b/k?X-Amz-Copy-Source=%2Fb%2Fother&x-id=CopyObject",
+                501,
+            ),
+            ("PUT", "/b/k?x-amz-checksum-sha256=AAAA", 501),
+            ("PUT", "/b/k?x-amz-content-sha256=00", 501),
+            ("PUT", "/b/k?x-amz-tagging=a%3Db", 501),
+            (
+                "GET",
+                "/b/k?x-amz-content-sha256=UNSIGNED-PAYLOAD&x-id=GetObject",
+                200,
+            ),
             ("GET", "/b/k?AWSAccessKeyId=a&Signature=b&Expires=9", 200),
             ("HEAD", "/new", 404),
         ] {

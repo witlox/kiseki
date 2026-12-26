@@ -1,6 +1,6 @@
 # ADR-058: S3 access keys: who issues them, where they are, and what an S3 request must show
 
-**Status**: Accepted (2026-12-26) at rev 2, after an adversarial review of
+**Status**: Accepted (2026-12-26), now rev 3, after an adversarial review of
 rev 1 (1 critical, 5 high; all taken, see "Rev 2" at the end).
 **Date**: 2026-12-26.
 **Deciders**: Architect.
@@ -127,8 +127,9 @@ Per AWS Signature Version 4 for S3 (ADR-023's rule: the published vectors):
   sorted by name and then value, with `=` for a parameter that has none.
   A `+` in the query is refused in a signed request: the handlers read a
   space, a signer means `%2B` or `%20`.
-- Header values joined with commas, trimmed, runs of spaces made one. A
-  header that is named as signed and is absent, or is not ASCII, is refused.
+- Header values trimmed, runs of spaces made one. A header that is named as
+  signed and is absent, there twice, or not ASCII, is refused. (AWS joins two
+  with a comma; the handlers read the first only.)
   Without a `Host` header (HTTP/2) the `:authority` is the host.
 - `host` and every `x-amz-*` header of the request must be signed.
 - Service `s3`, any region, scope date equal to the date of the request time.
@@ -146,6 +147,12 @@ Per AWS Signature Version 4 for S3 (ADR-023's rule: the published vectors):
   ADR-014 had signed URLs planned for "after core is stable"; its table is
   amended.
 - Signature Versions 2 and 4A are refused.
+- A signed URL can carry an `x-amz-` header in its query. Those that say
+  something about the request and are not known are refused (501), and are not
+  ignored: `x-amz-copy-source` there makes a copy of a PUT.
+- A signed request is not redirected to the leader (ADR-008 rev 2's 307): the
+  host is signed, so the signature would not hold there. The node forwards
+  the append itself, as it does today; if it can't, the answer is 503.
 
 ### D5. A revoked key stops
 
@@ -214,3 +221,8 @@ A server without one has no access keys: over TLS a signature is answered
   does not have to today.
 - D5's bound was 5 s, borrowed from a check whose bound differs per
   namespace.
+
+## Rev 3 (2026-12-26), from the review of the check
+
+- D4: a signed header that is there twice; `x-amz-` parameters in a query; no
+  redirect of a signed request.

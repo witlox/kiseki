@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -508,7 +508,7 @@
+ fn body_claim(hash: &str) -> Result<BodyClaim, AuthError> {
+     match hash {
+         // The checksum in an unsigned trailer is compared all the same.
+-        UNSIGNED | "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Ok(BodyClaim::Unsigned),
++        UNSIGNED => Ok(BodyClaim::Unsigned),
+         "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => Ok(BodyClaim::Chunks { trailer: false }),
+         "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Ok(BodyClaim::Chunks { trailer: true }),
+         hash => unhex(hash)

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -467,7 +467,8 @@
+     // HTTP/2 has it with the target.
+     let host = uri.authority().filter(|_| name == "host");
+     host.map(|host| host.as_str().to_owned())
+-        .ok_or(AuthError::Malformed("a signed header is not there"))
++        .or_else(|| Some(String::new()))
++        .ok_or(AuthError::Expired)
+ }
+ 
+ /// The names in `SignedHeaders`, if they cover what they must.

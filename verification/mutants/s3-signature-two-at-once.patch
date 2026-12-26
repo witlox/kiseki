@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -176,10 +176,7 @@
+     }
+     match (in_header, in_url) {
+         (false, false) => Ok(None),
+-        (true, true) => Err(AuthError::Unsupported(
+-            "a signature in the Authorization header and another in the URL",
+-        )),
+-        (true, false) => in_the_header(method, uri, headers, &query, now_ms).map(Some),
++        (true, _) => in_the_header(method, uri, headers, &query, now_ms).map(Some),
+         (false, true) => match in_the_url(method, uri, headers, &query, now_ms) {
+             Err(AuthError::Malformed(why)) => Err(AuthError::MalformedUrl(why)),
+             judged => judged.map(Some),

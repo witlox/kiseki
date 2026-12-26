@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -185,7 +185,7 @@
+         return Err(incomplete());
+     }
+     if let Some(chain) = chain {
+-        check_trailer(&chain, &trailer)?;
++        let _ = check_trailer(&chain, &trailer);
+     }
+     Ok((data, trailer))
+ }

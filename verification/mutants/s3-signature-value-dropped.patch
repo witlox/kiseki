@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..2b2a97f3 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -588,7 +588,7 @@ type Parameter = (Vec<u8>, Vec<u8>);
+ fn parameters(query: &str) -> Vec<Parameter> {
+     let pieces = query.split('&').filter(|piece| !piece.is_empty());
+     let pair = |piece: &str| {
+-        let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
++        let (name, value) = piece.split_once('=').unwrap_or(("", ""));
+         (decoded(name), decoded(value))
+     };
+     pieces.map(pair).collect()

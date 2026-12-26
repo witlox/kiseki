@@ -19203,7 +19203,7 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
 
 **Item:** row 1 of `specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`. **Lemma touched:** `I-T1` (ENFORCED, unchanged); `I-Auth5` refines it. **No verdict changes.** Roles: architect, analyst (G51), adversary, implementer.
 
-- **Design:** ADR-058, accepted at rev 2. An adversarial review of rev 1 found 1 critical and 5 high faults in it; all are taken in. Not built: the check, the keys and the command (its steps 2–4).
+- **Design:** ADR-058, accepted at rev 2. An adversarial review of rev 1 found 1 critical and 5 high faults in it; all are taken in. Not built: the keys, the command, and asking for a signature (its steps 3 and 4).
 - **Defaults, architect** (the owner may reverse):
   - The tenant's admin issues and revokes access keys, a cluster admin can't.
   - The secret is derived from the tenant root and stored nowhere. A shred ends it.
@@ -19214,4 +19214,14 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
   - *Before:* a native client could start an upload in another tenant's namespace, and complete it there: it needed only its own certificate and the namespace's id. The object was stored as the owner's. S3 dropped the tenant on all four operations; with one S3 tenant that had no effect yet.
   - *Tests:* `an_upload_is_only_there_for_its_tenant_and_in_its_namespace`, and `an_upload_id_is_bound_to_its_tenant` for the native API. **Mutants**, killed (2026-12-26): `I-T1-upload-any-tenant`, `I-T1-upload-any-namespace`, `I-T1-upload-starts-anywhere`, `I-T1-upload-abort-unjudged`.
 - **Adversary review of step 1: no critical or high finding.** *Medium, older, fixed:* S3 answered a part for an upload that is not there with 500, which tells a client to try again; now 404 `NoSuchUpload`, also when the upload ends while its part is stored. *Low, fixed:* an upload started in an unknown bucket got 500, now 404 `NoSuchBucket`; no test went through the S3 handlers (`an_upload_that_the_bucket_does_not_have_is_no_such_upload`; **mutants** `s3-part-of-no-upload-is-a-500`, `s3-upload-of-another-bucket`).
-- **Owed:** steps 2–4; D35b (an upload over a key rotation). *Low:* an upload whose namespace's registration was rolled back can't be aborted and stays in memory until the node starts again.
+- **Built, step 2: the check (ADR-058 D4).** `s3_auth::claim` reads the head of a request, `Claim::verify` judges it, and `s3_body::object_bytes` holds the body to what was signed. **Nothing asks for a signature yet**: no key can be issued, and the result only labels a metric, as before.
+  - *Before:* the old check took the values that the client named without comparing them with the request: it knew no chunk signatures, didn't compare the body's hash, and let `x-amz-*` headers go unsigned. Its test had passed on expected values that had been changed to fit a mistyped secret.
+  - *Tests:* `crates/kiseki-gateway/tests/aws_sigv4.rs`, on the signatures that AWS has published (S3's four examples, the chunked upload with and without a trailer, the signed URL, and `get-vanilla` of its test suite). All were computed a second time with a separate script. Chunks: `signed_chunks_are_put_together`, `changed_chunks_are_refused`.
+  - **Mutants**, killed (2026-12-26): 22 `s3-signature-*`, `s3-url-copies-nothing`, `s3-url-hash-not-looked-at`.
+- **Adversary review of step 2: no way past the check found; 1 high, 4 medium.**
+  - *High, older, fixed:* a signed URL can carry in its query what is a header otherwise. `?x-amz-copy-source=` was ignored, so a signed copy stored an empty object over its destination. An `x-amz-` parameter that we do not know is now refused (501), a checksum included (*medium*).
+  - *Medium, decided:* the 307 to the leader can't work for a signed request, as the host is signed. The shipped gateway sends none for S3: it forwards the append itself. ADR-058 D4 now says 503 in its place, from step 4 on.
+  - *Medium, for step 4:* the body of a multipart completion is not held to its signature. `SignedBody` is now `#[must_use]`, so the compiler shows who drops it. Hash large bodies outside the async workers.
+  - *Medium, fixed:* no test had the two forms for an unsigned body in a header signature.
+  - *Low, fixed:* a signed header that is there twice is refused (the handlers read the first only); a clear text for Signature Version 2; the codes for a URL and for a trailer.
+- **Owed:** steps 3 and 4; D35b (an upload over a key rotation). *Low:* an upload whose namespace's registration was rolled back can't be aborted and stays in memory until the node starts again.

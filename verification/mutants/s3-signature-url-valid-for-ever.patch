@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..bccd0211 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -262,7 +262,7 @@ fn in_the_url(
+     let digits = expires.bytes().all(|b| b.is_ascii_digit());
+     let expires = expires.parse().ok().filter(|_| digits);
+     let expires: u64 = expires
+-        .filter(|seconds| (1..=MAX_EXPIRES).contains(seconds))
++        .filter(|seconds| *seconds > 0)
+         .ok_or(AuthError::Malformed("X-Amz-Expires is 1 to 604800 seconds"))?;
+     let sent_ms = millis(timestamp)?;
+     if sent_ms > now_ms.saturating_add(MAX_SKEW_MS) {

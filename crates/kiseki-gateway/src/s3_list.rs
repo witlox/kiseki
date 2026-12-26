@@ -251,7 +251,7 @@ impl Xml {
 }
 
 /// Milliseconds since 1970 as S3 writes a time: `2026-12-26T09:05:08.880Z`.
-fn iso_time(ms: u64) -> String {
+pub(crate) fn iso_time(ms: u64) -> String {
     let (seconds, ms) = (ms / 1000, ms % 1000);
     let (days, seconds) = (seconds / 86_400, seconds % 86_400);
     // A year that starts in March has its leap day at the end. 400 of them

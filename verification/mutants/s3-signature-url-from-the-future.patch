@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..203771e3 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -265,7 +265,7 @@ fn in_the_url(
+         .filter(|seconds| (1..=MAX_EXPIRES).contains(seconds))
+         .ok_or(AuthError::Malformed("X-Amz-Expires is 1 to 604800 seconds"))?;
+     let sent_ms = millis(timestamp)?;
+-    if sent_ms > now_ms.saturating_add(MAX_SKEW_MS) {
++    if false {
+         return Err(AuthError::RequestTimeTooSkewed);
+     }
+     if now_ms >= sent_ms.saturating_add(expires * 1000) {

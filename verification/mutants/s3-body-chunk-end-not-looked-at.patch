@@ -1,8 +1,8 @@
 --- a/crates/kiseki-gateway/src/s3_body.rs
 +++ b/crates/kiseki-gateway/src/s3_body.rs
-@@ -135,7 +135,7 @@
+@@ -165,7 +165,7 @@
+             break;
          }
-         let (chunk, after) = rest.split_at_checked(size).ok_or_else(incomplete)?;
          data.extend_from_slice(chunk);
 -        rest = after.strip_prefix(b"\r\n").ok_or_else(incomplete)?;
 +        rest = after.get(2..).ok_or_else(incomplete)?;

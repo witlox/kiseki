@@ -33,9 +33,10 @@ requires mTLS client certificates; otherwise it serves plaintext.
 
 **What ships:** none. `kiseki-server` builds the S3 router with an empty
 access-key store, and every handler operates as the bootstrap tenant.
-The SigV4 validator (`s3_auth.rs`, including presigned-URL checks) is
-used only to label the `stale_leader_redirects_total` metric; its result
-does not gate any request. Any `AWS_ACCESS_KEY_ID` /
+The check of signatures (`s3_auth.rs`; Signature Version 4 in a header or a
+URL) is used only to label the `stale_leader_redirects_total` metric; its
+result does not gate any request, and no access key can be issued yet
+([ADR-058](../decisions/adr/058-s3-access-keys.md)). Any `AWS_ACCESS_KEY_ID` /
 `AWS_SECRET_ACCESS_KEY` values work, including none.
 
 **Specified, not built:** tenant isolation (invariant I-T1, see
