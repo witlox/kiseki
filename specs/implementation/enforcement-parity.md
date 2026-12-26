@@ -19100,3 +19100,12 @@ Five runs of the full suite stopped making progress until their limit: 518535170
 - **A listener that is stopped closes the connections that it took** (`a_stopped_listener_closes_its_connections`; mutant `raft-stopped-listener-still-answers`). They went on, and answered for a Raft that had stopped. No server stops its listener and goes on, but the tests with several members in one process do. `member_that_lost_its_disk_is_restored` failed once in `make` with no leader in 20 s. This is a likely reason, not a proven one.
 - **A race in a test:** `a_restart_after_a_purge_brings_everything_back` failed in the CI of PR #612. The shard of a split under way is opened beside the log, and the test did not wait for it.
 - **Beside it:** `the_deadline_bounds_every_await` failed once in `make` under load. It allowed 150 ms on the wall clock; it runs on tokio's paused clock now. The status lines of ten escalations of 2026-12-15 still said "open" for what is closed or mostly built; they are brought up to date from the issues and the lemma rows.
+
+## `kiseki-admin` presents the admin token (2026-12-26)
+
+**Item:** row 11 of `specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`. **Lemma touched:** none; the open admin tier is about clause (N). **No verdict changes.** Role: implementer.
+
+- **Before:** the command sent no `Authorization` header, so it worked only with `KISEKI_ADMIN_AUTH_DISABLED=true`, which opens the admin API to anyone who reaches the port.
+- **Now:** it sends the token that it finds in `KISEKI_ADMIN_TOKEN`, for reads and changes. There is no option for it: other users of the machine see a command's options. A token with a line end or another character that a header cannot have is refused, without saying it.
+- **Tests:** `crates/kiseki-server/tests/admin_cli_token.rs` runs the command itself. **Mutants**, killed (2026-12-26): `admin-cli-token-not-sent`, `admin-cli-token-with-a-line-end`.
+- **Owed (low):** the admin port is plain HTTP, so the token can be read on the way; the docs say so. `kiseki-client whoami`, `namespaces` and `topology` call admin routes without a token, and are not changed: whether a client should have the admin token is a question of its own.

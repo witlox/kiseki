@@ -396,9 +396,8 @@ Before starting a production cluster, verify the following:
       single-entry peer list silently starts a single-node deployment)
 - [ ] `KISEKI_ADMIN_TOKEN` set (and `KISEKI_CLIENT_TOKEN` if clients
       bootstrap via `/cluster/info`); `KISEKI_ADMIN_AUTH_DISABLED` unset.
-      Note that `kiseki-admin` sends no bearer token, so with auth on it
-      gets HTTP 401 — use `curl -H "Authorization: Bearer …"` against the
-      `/admin/*` routes (see [Cluster Management](cluster-management.md))
+      Operators set the same `KISEKI_ADMIN_TOKEN` for `kiseki-admin`
+      (see [Cluster Management](cluster-management.md))
 
 ### Network
 
