@@ -804,6 +804,89 @@ async fn a_delete_waits_for_the_writes_before_it() {
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 1);
 }
 
+/// So does a write that goes straight into the log under a name. A PUT of the
+/// name that was acknowledged before it lands after it otherwise, and takes
+/// the name back: the later write is lost.
+#[tokio::test]
+async fn a_synchronous_write_of_a_name_waits_for_the_writes_before_it() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    log.barrier.store(FAR, Ordering::SeqCst);
+    for surface in [WriteSurface::Fuse, WriteSurface::Nfs] {
+        let refused = gw.write(write_req(surface, vec![1; 64])).await;
+        let refused = refused.map(|_| ());
+        assert!(
+            matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+            "{surface:?}: {refused:?}"
+        );
+    }
+    assert_eq!(log.sync_calls.load(Ordering::SeqCst), 0, "nothing landed");
+    // One that is acknowledged by its intent has its place by its sequence.
+    let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
+    put.expect("an S3 PUT does not wait");
+    log.barrier.store(0, Ordering::SeqCst);
+    // The PUT may be on a shard that this node has not heard of.
+    let control = Arc::new(SpyControl::default());
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    control.index.store(3, Ordering::SeqCst);
+    let behind = gw.write(write_req(WriteSurface::Fuse, vec![1; 64])).await;
+    let behind = behind.map(|_| ());
+    assert!(
+        matches!(behind, Err(GatewayError::ServiceUnavailable(_))),
+        "{behind:?}"
+    );
+    control.applied.store(3, Ordering::SeqCst);
+    let stored = gw.write(write_req(WriteSurface::Fuse, vec![1; 64])).await;
+    stored.expect("the barrier is met");
+}
+
+/// I-T1: a write waits for the barrier, and with that this node can learn of
+/// the namespace that it did not know when the write began. That it is another
+/// tenant's is judged then too: the object, its name and its audit trail
+/// would be the owner's.
+#[tokio::test]
+async fn a_namespace_that_arrives_during_a_write_is_still_its_owners() {
+    let theirs = NamespaceId(uuid::Uuid::from_u128(0x7E1));
+    let owned = |tenant_id| Namespace {
+        id: theirs,
+        tenant_id,
+        shard_id: test_shard(),
+        read_only: false,
+        versioning_enabled: false,
+        compliance_tags: Vec::new(),
+        tier_policy: Vec::new(),
+        size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
+    };
+    let absent = WriteConditional::IfNoneMatch;
+    for (surface, conditional) in [(WriteSurface::Fuse, None), (WriteSurface::S3, Some(absent))] {
+        for owner in [OrgId(uuid::Uuid::from_u128(0x7E2)), test_tenant()] {
+            let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+            let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+            let (learns, namespace) = (Arc::clone(&gw), owned(owner));
+            *log.on_barrier.lock().unwrap() = Some(Box::new(move || {
+                futures::executor::block_on(learns.add_namespace(namespace));
+            }));
+            let mut req = write_req(surface, vec![1; 64]);
+            req.namespace_id = theirs;
+            req.conditional.clone_from(&conditional);
+            let answer = gw.write(req).await.map(|_| ());
+            let sent =
+                log.sync_calls.load(Ordering::SeqCst) + log.intent_calls.load(Ordering::SeqCst);
+            if owner == test_tenant() {
+                answer.expect("their own");
+                assert_eq!(sent, 1);
+            } else {
+                assert!(
+                    matches!(answer, Err(GatewayError::NamespaceNotFound(_))),
+                    "{surface:?}: {answer:?}"
+                );
+                assert_eq!(sent, 0, "{surface:?}: nothing goes to the log");
+            }
+        }
+    }
+}
+
 /// The write a delete follows may be on a shard this node has not heard of
 /// (a split, a new namespace). An earlier look at the control plane does not
 /// tell: the delete asks again, and is refused while this node is behind.

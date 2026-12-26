@@ -30,6 +30,7 @@ use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
 use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
 use kiseki_gateway::nfs_ops::{CreateHow, FileType, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
+use kiseki_gateway::ops::WriteRequest;
 use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadRequest, ReadSurface, Sends};
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
@@ -1598,13 +1599,30 @@ mod directories {
                 there.complete_multipart(&upload, Some(&name)).await
             }
         };
+        // Over S3: a write that goes straight into the log meets the barrier
+        // whether there are directories or not.
+        let object = |name: String| {
+            let there = Arc::clone(&there);
+            async move {
+                let put = WriteRequest {
+                    tenant_id: TENANT,
+                    namespace_id: NS,
+                    data: b"data".to_vec(),
+                    name: Some(name),
+                    ..WriteRequest::default()
+                };
+                there.write(put).await.map(|_| ())
+            }
+        };
         for i in 0..20 {
             let (put, multi) = (format!("p{i}"), format!("m{i}"));
             a.mkdir(&*put).await.unwrap();
+            let refused = object(put.clone()).await;
+            assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
             let refused = b.write_named(&put, b"data".to_vec()).await.map(|_| ());
             assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
             a.rmdir(&*put).await.unwrap();
-            b.write_named(&put, b"data".to_vec()).await.unwrap();
+            object(put).await.unwrap();
             a.mkdir(&*multi).await.unwrap();
             let refused = complete(multi.clone()).await;
             assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));

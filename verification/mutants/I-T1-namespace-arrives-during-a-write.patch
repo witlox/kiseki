@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5420,8 +5420,7 @@
+             // here holds for the row, its name and the delta.
+             let ns = ns_for_pool
+                 .or_else(|| comps.namespace(req.namespace_id))
+-                .filter(|ns| same_tenant(ns.tenant_id, req.tenant_id))
+-                .ok_or_else(no_such_namespace)?;
++                .ok_or_else(no_such_namespace)?; // MUTANT
+             let comp_res = {
+                 kiseki_tracing::hot_timer_guard!(_ht_comp = "gw.comp_create");
+                 // I-V2: with a log, every row is held in the overlay

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -843,7 +843,6 @@
+     ) -> Result<NfsWriteResponse, GatewayError> {
+         // An S3 PUT that was acknowledged and is not in the log yet would
+         // replace what this stores.
+-        self.posix_read_floor().await?;
+         if again && self.gateway.outcome(sent.id.0) == Some(true) {
+             return Ok(NfsWriteResponse {
+                 count: u32::try_from(sent.data.len()).unwrap_or(u32::MAX),

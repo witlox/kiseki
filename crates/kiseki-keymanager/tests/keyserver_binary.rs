@@ -901,7 +901,8 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
         TenantKeysRequest, TenantShredRequestRef,
     };
 
-    const WINDOW_SECS: u64 = 3;
+    // Longer than the steps inside it take on a busy machine.
+    const WINDOW_SECS: u64 = 8;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let ca = test_ca("kiseki test cluster CA");

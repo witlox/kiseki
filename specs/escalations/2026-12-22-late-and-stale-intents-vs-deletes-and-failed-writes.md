@@ -1,6 +1,6 @@
 # Late, stale and failed intents: nine ways a write can come out wrong
 
-**Status** (2026-12-22): **open**. All five predate the leader's intent
+**Status** (2026-12-26): **closed**; opened 2026-12-22. All five predate the leader's intent
 pull (I-L2). The adversary reviews of the pull found them. Each was
 confirmed by reading the code. Architect defaults are given per item, and
 the owner may reverse them.
@@ -20,6 +20,11 @@ three servers: with the old order another node answered 200 for a PUT that had b
 **2026-12-25, later:** item 9 is closed, and was before anybody looked: since deletes are judged by their own log entry
 (the D2 step of 2026-12-24), the hydrator says what that entry removed (`Removed`, `an_entry_says_which_references_went`),
 and a second delete removes nothing. Item 6 is open.
+
+**2026-12-26:** item 6 is closed, and with it all nine. A flush and an OPEN over NFS or a mount met the barrier already
+(`NfsContext::send`, `open_or_create`). What was left is a write that goes into the log under a name in one request, the
+native verb `put_object_posix`. It meets the barrier now. Shown in
+`decoupled_ack.rs::a_synchronous_write_of_a_name_waits_for_the_writes_before_it`.
 
 ## 1. A delete can be undone by an earlier write that lands after it
 
