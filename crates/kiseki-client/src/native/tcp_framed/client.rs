@@ -253,7 +253,8 @@ impl TcpFramedClient {
     /// as (§5 SAN canonicalization).
     ///
     /// # Errors
-    /// Returns `io::Error` on TCP connect or TLS handshake failure.
+    /// Returns `io::Error` on TCP connect or TLS handshake failure, and
+    /// after `CONNECT_TIMEOUT` without an answer to either.
     pub async fn connect_tls(
         addr: impl tokio::net::ToSocketAddrs,
         server_name: rustls::pki_types::ServerName<'static>,
@@ -265,7 +266,11 @@ impl TcpFramedClient {
             tracing::warn!(error = %e, "TCP-framed client (TLS): TCP_NODELAY failed");
         }
         let connector = tokio_rustls::TlsConnector::from(tls_config);
-        let tls = connector.connect(server_name, tcp).await?;
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "no answer to the TLS handshake")
+            })??;
         Ok(Self::from_stream(tls))
     }
 

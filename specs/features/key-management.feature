@@ -136,6 +136,21 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And the file is gone from the mount
     And the client's memory has neither the file's name nor its content
 
+  # Over TLS the connections have the content as well: each keeps the end of
+  # the last answer that it decrypted.
+  # Mutant: verification/mutants/I-CC12-wipe-keeps-the-connections.patch.
+  @integration @lemma:I-CC12
+  Scenario: A crypto-shred takes the content out of a client that is mounted over TLS (I-CC12, I-Auth1)
+    Given a storage node with TLS that holds tenant keys for 5 seconds and caches no plaintext
+    And a client mount over TLS that asks about the tenant's key every second and may be cut off for 300 seconds
+    When a program writes a file on the mount and reads it back
+    And it has written to another file that it has not synced
+    Then the client's memory has the file's name and the unsynced content
+    When the tenant's keys are shredded at the cluster's keyserver
+    Then within 10 seconds the mount refuses the file's content
+    And the kernel has dropped the file's name
+    And the client's memory has neither the file's name nor its content
+
   # The other half: a client that cannot hear of a shred drops the content
   # by itself, and not before its limit (I-CC6).
   # Mutant: verification/mutants/I-CC12-cut-off-client-keeps.patch.

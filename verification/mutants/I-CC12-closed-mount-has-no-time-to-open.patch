@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/key_watch.rs
++++ b/crates/kiseki-client/src/key_watch.rs
+@@ -155,7 +155,7 @@
+             }
+         };
+         let mut limit = due(&lease, wiped);
+-        if wiped && !destroyed {
++        if wiped && destroyed {
+             limit = limit.max(asked + REOPEN_LIMIT);
+         }
+         let health = match tokio::time::timeout_at(limit, ask()).await {

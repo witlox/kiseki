@@ -1,6 +1,8 @@
+diff --git a/crates/kiseki-client/src/fuse_daemon.rs b/crates/kiseki-client/src/fuse_daemon.rs
+index 03ad34e3..0bc7f2a6 100644
 --- a/crates/kiseki-client/src/fuse_daemon.rs
 +++ b/crates/kiseki-client/src/fuse_daemon.rs
-@@ -530,9 +530,7 @@
+@@ -533,9 +533,7 @@ impl PlaintextCache for MountCache {
          }
          // After the content, which matters more: a program can hold up a name
          // for a while.
@@ -8,6 +10,6 @@
 -            self.drop_name(name);
 -        }
 +        drop(wiped.names);
+         self.daemon.fs.let_go();
      }
  
-     fn resume(&self) {

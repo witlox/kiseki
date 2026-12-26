@@ -90,6 +90,9 @@ impl Clone for NativeRemoteGateway {
     }
 }
 
+/// See [`NativeRemoteGateway::accepted`].
+const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Default pool size when `KISEKI_NATIVE_GATEWAY_POOL` isn't set.
 /// Matches the typical FUSE worker concurrency.
 pub const DEFAULT_POOL_SIZE: usize = 16;
@@ -99,9 +102,8 @@ impl NativeRemoteGateway {
     /// (e.g. `127.0.0.1:9300`). Establishes `pool` plaintext
     /// connections up-front; `pool` is clamped to a minimum of 1.
     ///
-    /// Plaintext is the right default for the perf harness and
-    /// single-node smoke tests. Production deployments override
-    /// to TLS via [`connect_tls`].
+    /// For the perf harness and single-node smoke tests. A cluster that has
+    /// TLS refuses it: [`Self::connect_tls`].
     ///
     /// # Errors
     ///
@@ -115,6 +117,61 @@ impl NativeRemoteGateway {
     ) -> std::io::Result<Self> {
         let connect: Connect =
             Arc::new(move || Box::pin(TcpFramedClient::connect_plaintext(addr.clone())));
+        Self::connect(connect, pool).await
+    }
+
+    /// As [`Self::connect_plaintext`], over TLS. The certificate has to be
+    /// `tenant`'s, now and at each later connection. `addr` is `host:port`;
+    /// the server's certificate has to name that host and be a storage node's.
+    ///
+    /// # Errors
+    /// As [`Self::connect_plaintext`]; also if a file cannot be used, or the
+    /// server's certificate is not what it has to be.
+    pub async fn connect_tls(
+        addr: String,
+        files: crate::tls_files::TlsFiles,
+        tenant: OrgId,
+        pool: usize,
+    ) -> std::io::Result<Self> {
+        let files = crate::tls_files::Reader::new(files, tenant);
+        let connect: Connect = Arc::new(move || {
+            let (addr, files) = (addr.clone(), files.clone());
+            Box::pin(async move {
+                let name = crate::tls_files::server_name(&addr)?;
+                TcpFramedClient::connect_tls(addr, name, files.config().await?).await
+            })
+        });
+        Self::connect(connect, pool).await
+    }
+
+    /// Whether the server takes requests on these connections. With TLS the
+    /// client is connected before the server has judged its certificate.
+    ///
+    /// What the answer says does not matter, and none within ten seconds is
+    /// no refusal: the server may be waiting for a key server that is down.
+    ///
+    /// # Errors
+    /// The server closed the connection.
+    pub async fn accepted(&self, tenant: OrgId) -> std::io::Result<()> {
+        let meta = Self::key_state_request(tenant);
+        let client = self.pick().await.map_err(std::io::Error::other)?;
+        let answer = client.call_ok("get_tenant_key_state", meta, Vec::new());
+        match tokio::time::timeout(ACCEPT_WAIT, answer).await {
+            Ok(Ok(_) | Err(TcpFramedClientError::ServerError { .. })) | Err(_) => Ok(()),
+            Ok(Err(e)) => Err(std::io::Error::other(format!("no answer: {e}"))),
+        }
+    }
+
+    fn key_state_request(tenant: OrgId) -> Vec<u8> {
+        let req = kiseki_proto::v1::native::GetTenantKeyStateRequest {
+            tenant_id: Some(kiseki_proto::v1::OrgId {
+                value: tenant.0.to_string(),
+            }),
+        };
+        postcard::to_allocvec(&req).expect("a text can be encoded")
+    }
+
+    async fn connect(connect: Connect, pool: usize) -> std::io::Result<Self> {
         let pool = pool.max(1);
         let mut slots = Vec::with_capacity(pool);
         for _ in 0..pool {
@@ -245,6 +302,12 @@ impl PosixServer for NativeRemoteGateway {
     async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError> {
         GatewayOps::tenant_key_state(self, tenant).await
     }
+
+    fn let_go(&self) {
+        for slot in self.slots.iter() {
+            slot.client.read().give_up();
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -374,12 +437,7 @@ impl GatewayOps for NativeRemoteGateway {
         use kiseki_proto::v1::native as np;
         const VERB: &str = "get_tenant_key_state";
         let bad = |e: String| GatewayError::ProtocolError(format!("native {VERB}: {e}"));
-        let req = np::GetTenantKeyStateRequest {
-            tenant_id: Some(kiseki_proto::v1::OrgId {
-                value: tenant_id.0.to_string(),
-            }),
-        };
-        let meta = postcard::to_allocvec(&req).map_err(|e| bad(e.to_string()))?;
+        let meta = Self::key_state_request(tenant_id);
         let (meta, _) = self
             .pick()
             .await?

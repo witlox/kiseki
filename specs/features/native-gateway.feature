@@ -54,6 +54,18 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And the NFS and pNFS DS listeners admit tenant "org-pharma"'s certificate
     And the NFS and pNFS DS listeners refuse tenant "org-rival"'s certificate
 
+  # The shipped client on a cluster that has TLS. Its certificate says which
+  # tenant it mounts. Without one it gets nothing, and it never tries again
+  # without TLS (crates/kiseki-client/tests/native_tls.rs).
+  # Mutants: verification/mutants/I-Auth1-mount-ignores-its-certificate.patch
+  # and I-T1-mount-is-always-the-first-tenants.patch.
+  @native @auth @integration @lemma:I-Auth1
+  Scenario: A client mounts a cluster that has TLS as the tenant of its certificate (I-Auth1, I-T1)
+    Given a client mount with the certificate of the tenant that owns the bucket
+    When a program writes a file on the mount and reads it back
+    Then a client without a certificate cannot mount
+    And a client mount with another tenant's certificate finds no such bucket
+
   @native @objects
   Scenario: Native object PUT — small payload (≤ inline threshold)
     Given the inline threshold is 8 KiB

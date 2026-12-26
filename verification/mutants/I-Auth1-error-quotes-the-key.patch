@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/config.rs
++++ b/crates/kiseki-transport/src/config.rs
+@@ -107,7 +107,7 @@
+ 
+         // Parse private key.
+         let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
+-            .map_err(|_| unreadable("key"))?
++            .map_err(|e| TransportError::ConfigError(format!("the key is not valid PEM: {e}")))?
+             .ok_or_else(|| TransportError::ConfigError("no private key found".into()))?;
+ 
+         // Build client config with mTLS.

@@ -307,7 +307,8 @@ fn startup_peer_verdicts(
     let leaf = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
         .next()
         .transpose()
-        .map_err(|e| format!("parse cert {}: {e}", files.cert_path.display()))?;
+        // Not the parser's words: they quote the file.
+        .map_err(|_| format!("{} is not valid PEM", files.cert_path.display()))?;
     let fabric_id = leaf.as_ref().and_then(|der| {
         kiseki_transport::roles::unique_cluster_role_id(der, kiseki_transport::roles::ROLE_FABRIC)
     });
@@ -4916,6 +4917,14 @@ mod startup_peer_verdict_tests {
             "no TLS: peers still checked"
         );
         assert_eq!(startup_peer_verdicts(None, 1, &ip, false), Ok(()));
+
+        // A key without its line breaks, in the certificate's place.
+        let line = "-----BEGIN PRIVATE KEY-----\\nc2VjcmV0\\n-----END PRIVATE KEY-----";
+        std::fs::write(&own.cert_path, line).unwrap();
+        let why = startup_peer_verdicts(Some(&own), 1, &peers, true).unwrap_err();
+        // The parser quotes the bytes as numbers: "c2V" is 99, 50, 86.
+        assert!(why.ends_with("is not valid PEM"), "not said");
+        assert!(!why.contains("99, 50, 86"), "the key is told");
     }
 
     #[test]

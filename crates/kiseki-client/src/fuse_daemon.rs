@@ -523,6 +523,9 @@ impl PlaintextCache for MountCache {
         // afterwards.
         self.gate.set_closed(true);
         let wiped = self.daemon.fs.wipe();
+        // Before the kernel is asked, which can take its time, and again
+        // after: a request under way can have opened a new connection.
+        self.daemon.fs.let_go();
         for ino in wiped.files {
             if let Err(e) = self.pages.drop_pages(ino) {
                 tracing::error!(ino, error = %e, "cached pages not dropped; tried again");
@@ -533,6 +536,7 @@ impl PlaintextCache for MountCache {
         for name in wiped.names {
             self.drop_name(name);
         }
+        self.daemon.fs.let_go();
     }
 
     fn resume(&self) {

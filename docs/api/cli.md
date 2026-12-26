@@ -331,14 +331,20 @@ An `http(s)://` endpoint (the S3 listener) is refused for a mount: its
 writes would be fast-acked and its reads not POSIX-consistent (ADR-047
 F-3, I-V3).
 
+On a cluster that has TLS, give the cluster's CA, the tenant's
+certificate and its key: `--ca`, `--cert`, `--key`, or
+`KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH`. The certificate
+says which tenant is mounted. `--namespace <name>` picks the bucket
+(default `default`).
+
 Other flags: `--read-only`, `--read-write`, `--cache-mode`, `--cache-dir`.
 `--cache-mode` and `--cache-dir` are accepted but have no effect; the
 mount does not use the client cache. `--seeds` takes precedence over
 `--endpoint`: each seed is tried in turn, and the first that accepts
 wins.
 
-> **Warning** — the mount sends file data in plaintext over plaintext TCP
-> (see [FUSE Mount](../guide/fuse-mount.md)).
+> **Warning** — without a certificate the mount sends file data in
+> plaintext over plaintext TCP; a cluster that has TLS refuses it (see [FUSE Mount](../guide/fuse-mount.md)).
 
 ### Diagnostics (HTTP scrapers, no FUSE required)
 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -307,7 +307,7 @@
+ 
+     fn let_go(&self) {
+         for slot in self.slots.iter() {
+-            slot.client.read().give_up();
++            let _ = slot.client.read();
+         }
+     }
+ }

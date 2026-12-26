@@ -10,6 +10,12 @@ use tokio_rustls::TlsConnector;
 
 use crate::error::TransportError;
 
+/// The parser's own words are left out: they quote the line it stumbled over,
+/// and in a file without line breaks that is the whole key.
+fn unreadable(what: &str) -> TransportError {
+    TransportError::ConfigError(format!("the {what} is not valid PEM"))
+}
+
 /// TLS configuration for a Kiseki node (client or server role).
 ///
 /// Holds the Cluster CA trust root, the node's own certificate chain,
@@ -71,7 +77,7 @@ impl TlsConfig {
         let ca_certs: Vec<CertificateDer<'static>> =
             rustls_pemfile::certs(&mut BufReader::new(ca_pem))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| TransportError::ConfigError(format!("CA PEM parse: {e}")))?;
+                .map_err(|_| unreadable("CA"))?;
 
         if ca_certs.is_empty() {
             return Err(TransportError::ConfigError(
@@ -91,7 +97,7 @@ impl TlsConfig {
         let node_certs: Vec<CertificateDer<'static>> =
             rustls_pemfile::certs(&mut BufReader::new(cert_pem))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| TransportError::ConfigError(format!("cert PEM parse: {e}")))?;
+                .map_err(|_| unreadable("cert"))?;
 
         if node_certs.is_empty() {
             return Err(TransportError::ConfigError(
@@ -101,7 +107,7 @@ impl TlsConfig {
 
         // Parse private key.
         let key = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
-            .map_err(|e| TransportError::ConfigError(format!("key PEM parse: {e}")))?
+            .map_err(|_| unreadable("key"))?
             .ok_or_else(|| TransportError::ConfigError("no private key found".into()))?;
 
         // Build client config with mTLS.
@@ -212,10 +218,7 @@ impl TlsConfig {
         let ca_certs: Vec<CertificateDer<'static>> =
             rustls_pemfile::certs(&mut BufReader::new(ca_pem))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "TlsConfig: CA PEM parse failed");
-                    TransportError::ConfigError(format!("CA PEM parse: {e}"))
-                })?;
+                .map_err(|_| unreadable("CA"))?;
 
         let mut root_store = rustls::RootCertStore::empty();
         for cert in &ca_certs {
@@ -233,7 +236,7 @@ impl TlsConfig {
             let crls: Vec<CertificateRevocationListDer<'static>> =
                 rustls_pemfile::crls(&mut BufReader::new(crl_data))
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| TransportError::ConfigError(format!("CRL PEM parse: {e}")))?;
+                    .map_err(|_| unreadable("CRL"))?;
             if !crls.is_empty() {
                 verifier_builder = verifier_builder.with_crls(crls);
             }
@@ -256,10 +259,10 @@ impl TlsConfig {
         let server_certs: Vec<CertificateDer<'static>> =
             rustls_pemfile::certs(&mut BufReader::new(cert_pem))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| TransportError::ConfigError(format!("cert PEM parse: {e}")))?;
+                .map_err(|_| unreadable("cert"))?;
 
         let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut BufReader::new(key_pem))
-            .map_err(|e| TransportError::ConfigError(format!("key PEM parse: {e}")))?
+            .map_err(|_| unreadable("key"))?
             .ok_or_else(|| TransportError::ConfigError("no private key found".into()))?;
 
         // ADR-038 §D4.1 / RFC 8446 §B.4 — restrict to TLS 1.3 only.

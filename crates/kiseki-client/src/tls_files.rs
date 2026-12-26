@@ -1,0 +1,202 @@
+//! The certificates with which a client connects to a cluster that has TLS
+//! (ADR-042 §2.2, I-Auth1). The same three files, under the same names, as a
+//! storage node's.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kiseki_common::ids::OrgId;
+use kiseki_gateway::native::san_interceptor::extract_canonical_tenant_san;
+use kiseki_transport::config::TlsConfig;
+use kiseki_transport::roles::ROLE_FABRIC;
+
+/// Where the cluster's CA, the tenant's certificate and its key are.
+///
+/// They are read again for each connection, so a mount goes on if the
+/// certificate is replaced by a new one of the same tenant before it expires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsFiles {
+    ca: PathBuf,
+    cert: PathBuf,
+    key: PathBuf,
+}
+
+impl TlsFiles {
+    /// `None` if none is given.
+    ///
+    /// # Errors
+    /// Only some are given. Nobody means a connection without TLS by that.
+    pub fn of(
+        ca: Option<PathBuf>,
+        cert: Option<PathBuf>,
+        key: Option<PathBuf>,
+    ) -> Result<Option<Self>, String> {
+        match (ca, cert, key) {
+            (None, None, None) => Ok(None),
+            (Some(ca), Some(cert), Some(key)) => Ok(Some(Self { ca, cert, key })),
+            (ca, cert, key) => {
+                let given = [("CA", ca), ("certificate", cert), ("key", key)];
+                let missing = given.iter().filter(|(_, file)| file.is_none());
+                let missing: Vec<_> = missing.map(|(what, _)| *what).collect();
+                Err(format!(
+                    "TLS needs a CA, a certificate and a key; missing: {}",
+                    missing.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// The tenant that the certificate names. The cluster serves this client
+    /// as that one and no other.
+    ///
+    /// # Errors
+    /// The certificate cannot be read within ten seconds, or names no tenant,
+    /// or several.
+    pub fn tenant(&self) -> std::io::Result<OrgId> {
+        self.tenant_within(READ_LIMIT)
+    }
+
+    fn tenant_within(&self, limit: Duration) -> std::io::Result<OrgId> {
+        let (done, waits) = std::sync::mpsc::channel();
+        let files = self.clone();
+        std::thread::spawn(move || {
+            let tenant = read(&files.cert).and_then(|pem| files.tenant_in(&pem));
+            let _ = done.send(tenant);
+        });
+        waits
+            .recv_timeout(limit)
+            .unwrap_or_else(|_| Err(no_answer()))
+    }
+
+    fn tenant_in(&self, pem: &[u8]) -> std::io::Result<OrgId> {
+        // What is wrong with it is not said in the parser's words: they quote
+        // the file, and somebody may have given the key's.
+        let leaf = rustls_pemfile::certs(&mut &*pem).next();
+        let Some(Ok(leaf)) = leaf else {
+            return Err(self.useless("there is no certificate in it"));
+        };
+        let san = extract_canonical_tenant_san(&leaf).map_err(|e| self.useless(e))?;
+        let tenant = uuid::Uuid::parse_str(san.tenant_id()).map_err(|e| self.useless(e))?;
+        Ok(OrgId(tenant))
+    }
+
+    fn useless(&self, why: impl std::fmt::Display) -> std::io::Error {
+        std::io::Error::other(format!("{}: {why}", self.cert.display()))
+    }
+
+    /// Trusts a server only if its certificate is a storage node's. The
+    /// cluster's CA signs the tenants' as well, and one of them must not be
+    /// able to pose as a node.
+    ///
+    /// # Errors
+    /// A file cannot be used, or the certificate is not `tenant`'s any more.
+    /// The mount has that one's files.
+    fn config(&self, tenant: OrgId) -> std::io::Result<Arc<rustls::ClientConfig>> {
+        let (ca, cert, key) = (read(&self.ca)?, read(&self.cert)?, read(&self.key)?);
+        if self.tenant_in(&cert)? != tenant {
+            return Err(self.useless("it is of another tenant than the mount"));
+        }
+        // rustls does not choose if a build has two, as with `remote-http`.
+        // One that the program has chosen stays.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_FABRIC)
+            .map(Arc::new)
+            .map_err(std::io::Error::other)
+    }
+}
+
+/// Reads the files for one connection after the other. They can be on a file
+/// system that does not answer: that takes one thread at most, none that a
+/// request or a wipe needs, and no longer than [`READ_LIMIT`] of a caller.
+#[derive(Clone)]
+pub(crate) struct Reader {
+    files: TlsFiles,
+    tenant: OrgId,
+    one: Arc<tokio::sync::Mutex<()>>,
+}
+
+const READ_LIMIT: Duration = Duration::from_secs(10);
+
+impl Reader {
+    pub(crate) fn new(files: TlsFiles, tenant: OrgId) -> Self {
+        let one = Arc::default();
+        Self { files, tenant, one }
+    }
+
+    pub(crate) async fn config(self) -> std::io::Result<Arc<rustls::ClientConfig>> {
+        let read = async {
+            let alone = self.one.lock_owned().await;
+            let read = move || {
+                let _alone = alone;
+                self.files.config(self.tenant)
+            };
+            tokio::task::spawn_blocking(read).await
+        };
+        match tokio::time::timeout(READ_LIMIT, read).await {
+            Ok(read) => read.map_err(std::io::Error::other)?,
+            Err(_) => Err(no_answer()),
+        }
+    }
+}
+
+fn no_answer() -> std::io::Error {
+    let why = "the certificate files cannot be read: no answer";
+    std::io::Error::new(std::io::ErrorKind::TimedOut, why)
+}
+
+fn read(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(file)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", file.display())))
+}
+
+/// The host of `host:port`, as a certificate names it.
+pub(crate) fn server_name(addr: &str) -> std::io::Result<rustls::pki_types::ServerName<'static>> {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|e| std::io::Error::other(format!("{host}: {e}")))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn some_of_the_files_are_not_a_choice_for_plaintext() {
+        let file = || Some(PathBuf::from("x"));
+        assert_eq!(TlsFiles::of(None, None, None), Ok(None));
+        assert!(TlsFiles::of(file(), file(), file()).unwrap().is_some());
+        let why = TlsFiles::of(file(), None, None).unwrap_err();
+        assert!(why.ends_with("missing: certificate, key"), "{why}");
+        assert!(TlsFiles::of(None, file(), file()).is_err());
+        assert!(TlsFiles::of(file(), file(), None).is_err());
+    }
+
+    #[test]
+    fn the_name_of_a_server_is_its_host() {
+        let name = |addr| server_name(addr).unwrap().to_str().into_owned();
+        assert_eq!(name("node1.example.org:9103"), "node1.example.org");
+        assert_eq!(name("10.0.0.7:9103"), "10.0.0.7");
+        assert_eq!(name("[::1]:9103"), "::1");
+        assert!(server_name("no host:9103").is_err());
+    }
+
+    #[test]
+    fn a_certificate_that_cannot_be_read_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("cert");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let files = TlsFiles::of(Some(fifo.clone()), Some(fifo.clone()), Some(fifo.clone()));
+        let files = files.unwrap().unwrap();
+        let (done, waits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(files.tenant_within(Duration::from_millis(50))));
+        let told = waits.recv_timeout(Duration::from_secs(5));
+        // Lets whoever waits for the file go.
+        let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        let why = told.expect("it waits for the file").unwrap_err();
+        assert_eq!(why.kind(), std::io::ErrorKind::TimedOut);
+    }
+}

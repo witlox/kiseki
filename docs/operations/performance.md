@@ -32,7 +32,7 @@ selects the best available transport, but manual override is possible.
 | CXI (HPE Slingshot) | 200 Gbps | <1 us | `kiseki-transport/cxi` | Requires libfabric with CXI provider. CSCS/Alps native. |
 | InfiniBand verbs | 100-400 Gbps | 1-2 us | `kiseki-transport/verbs` | Requires RDMA-capable NICs and verbs libraries. |
 | RoCE v2 | 25-100 Gbps | 2-5 us | `kiseki-transport/verbs` | RDMA over Converged Ethernet. Requires lossless fabric (PFC/ECN). |
-| TCP | 10-100 Gbps | 50-200 us | (always available) | Fallback. Kernel TCP; the FUSE client's native path is plaintext (no TLS). |
+| TCP | 10-100 Gbps | 50-200 us | (always available) | Fallback. Kernel TCP; the FUSE client's native path has TLS if it is given a certificate. |
 
 ### Enabling high-performance transports
 
@@ -46,8 +46,8 @@ cargo build --release --features kiseki-transport/verbs
 
 **What the FUSE client does today:** `kiseki-client mount` with a
 `kiseki://host:9103` endpoint (or `--seeds`) dials the native
-TCP-framed protocol in plaintext, so it reaches only a cluster without
-TLS (with TLS configured the listener requires mTLS); an `http(s)://host:9000` endpoint
+TCP-framed protocol, with TLS if it is given a certificate
+([FUSE mount](../guide/fuse-mount.md#tls)); an `http(s)://host:9000` endpoint
 uses the S3 listener. Automatic selection of CXI or verbs by the client
 was not verified for this page. There is no transport override
 variable — `KISEKI_TRANSPORT` is not read.

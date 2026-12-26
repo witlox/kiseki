@@ -1,0 +1,17 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -131,11 +131,12 @@
+         pool: usize,
+     ) -> std::io::Result<Self> {
+         let files = crate::tls_files::Reader::new(files, tenant);
++        let config = files.config().await?;
+         let connect: Connect = Arc::new(move || {
+-            let (addr, files) = (addr.clone(), files.clone());
++            let (addr, config) = (addr.clone(), Arc::clone(&config));
+             Box::pin(async move {
+                 let name = crate::tls_files::server_name(&addr)?;
+-                TcpFramedClient::connect_tls(addr, name, files.config().await?).await
++                TcpFramedClient::connect_tls(addr, name, config).await
+             })
+         });
+         Self::connect(connect, pool).await

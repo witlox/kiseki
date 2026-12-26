@@ -348,12 +348,14 @@ WantedBy=multi-user.target
 reachable node; `--endpoint kiseki://host:9103` or an S3
 `http(s)://host:9000` URL also work.
 
-> **Warning — the FUSE client connects in plaintext.** The native
-> (`kiseki://` / `--seeds`) mount path dials
-> `NativeRemoteGateway::connect_plaintext`; the client does not
-> read `KISEKI_CA_PATH` / `KISEKI_CERT_PATH` / `KISEKI_KEY_PATH`, and
-> client-side encryption is not built. Data crosses the network in the
-> clear. Keep FUSE clients on a trusted, isolated network. Recorded in
+On a cluster that has TLS the client needs the cluster's CA, the tenant's
+certificate and its key, in `KISEKI_CA_PATH` / `KISEKI_CERT_PATH` /
+`KISEKI_KEY_PATH` or as `--ca` / `--cert` / `--key`.
+
+> **Warning — without a certificate the FUSE client connects in
+> plaintext.** Then data crosses the network in the clear: keep such
+> clients on a trusted, isolated network. Client-side encryption is not
+> built, with TLS either: the server sees the content. Recorded in
 > §2 of [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ---
