@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/grpc.rs
++++ b/crates/kiseki-keymanager/src/grpc.rs
+@@ -250,7 +250,7 @@
+                 )
+             })?;
+         let reason = &request.get_ref().triggered_by;
+-        if reason.trim().is_empty() {
++        if false {
+             return Err(Status::invalid_argument(
+                 "a system key rotation needs a reason",
+             ));

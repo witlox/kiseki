@@ -3423,7 +3423,7 @@ pub async fn run_main(
     let namespaces_for_spawn = Arc::clone(&control_namespaces_for_ui);
     let drain_for_spawn = Arc::clone(&drain_orchestrator);
     let audit_for_spawn = Arc::clone(&audit_for_ui);
-    let key_store_for_spawn: Arc<dyn kiseki_keymanager::KeyManagerOps> = Arc::clone(&key_store);
+    let master_keys_for_ui = gw.master_key_slot();
     let master_key_ready_for_health = Arc::clone(&master_key_ready);
     // Phase 18g: kept for the native server, built after `metrics` moves.
     let native_stream_cap_rejected = metrics.native_stream_cap_rejected_total.clone();
@@ -3440,7 +3440,7 @@ pub async fn run_main(
             cluster_control_state_for_ui,
             cluster_control_store_for_ui,
             Some(audit_for_spawn),
-            Some(key_store_for_spawn),
+            master_keys_for_ui,
             Some(tenants_for_spawn),
             Some(namespaces_for_spawn),
             access_requests_for_spawn,

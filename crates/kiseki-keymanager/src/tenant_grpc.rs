@@ -77,7 +77,7 @@ impl TenantKeyStoreGrpc {
         Fut: Future<Output = Result<T, KeyManagerError>> + Send + 'static,
     {
         if !self.group.is_leader().await {
-            return Err(to_status(&KeyManagerError::Unavailable));
+            return Err(crate::grpc::not_leader());
         }
         let action = self.destruction(tenant, caller, caller.slot.clone(), what)?;
         let group = self.group.clone();
@@ -107,6 +107,9 @@ impl TenantKeyStoreGrpc {
     /// it is recorded: the request says whose trail the record belongs in,
     /// and a step on a request that does not exist is refused unrecorded.
     async fn request_of(&self, id: u64) -> Result<BreakGlassShred, Status> {
+        if !self.group.is_leader().await {
+            return Err(crate::grpc::not_leader());
+        }
         self.group
             .committed_shred_request(id)
             .await
@@ -184,9 +187,10 @@ fn leaf_cert<R>(request: &Request<R>) -> Result<Vec<u8>, Status> {
 
 /// D26a: a cluster admin's identity (`CN=…`), else `PERMISSION_DENIED`.
 fn require_admin<R>(request: &Request<R>) -> Result<Caller, Status> {
-    let actor = kiseki_transport::roles::admin_identity(&leaf_cert(request)?).ok_or_else(|| {
+    let actor = kiseki_transport::roles::admin_person(&leaf_cert(request)?).ok_or_else(|| {
         Status::permission_denied(
-            "break-glass shred steps need a cluster admin certificate (OU=admin)",
+            "break-glass shred steps need a cluster admin's own certificate (OU=admin, a name, \
+             and no SPIFFE URI)",
         )
     })?;
     Ok(Caller {
@@ -575,7 +579,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(err.message(), crate::grpc::NOT_LEADER);
+        // The steps on a request look it up first.
+        let err = grpc.request_of(1).await.unwrap_err();
+        assert_eq!(err.message(), crate::grpc::NOT_LEADER);
         assert!(trail.seen.lock().unwrap().is_empty());
     }
 }

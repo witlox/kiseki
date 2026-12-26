@@ -518,11 +518,22 @@ impl KeyManagerOps for OpenRaftKeyStore {
             .ok_or(KeyManagerError::Unavailable)
     }
 
+    /// Confirmed by a majority, so a leader that has lost its own says no
+    /// before anything is recorded or attempted.
     async fn leads(&self) -> bool {
-        self.is_leader().await
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let confirmed = self
+            .raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex);
+        self.is_leader().await && matches!(tokio::time::timeout(LIMIT, confirmed).await, Ok(Ok(_)))
     }
 
     async fn rotate(&self) -> Result<KeyEpoch, KeyManagerError> {
+        // A leader elected a moment ago may not have applied every epoch.
+        self.raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .await
+            .map_err(|_| KeyManagerError::Unavailable)?;
         let next_epoch = {
             let inner = self.state.lock().await;
             inner
@@ -538,15 +549,19 @@ impl KeyManagerOps for OpenRaftKeyStore {
         aws_lc_rs::rand::fill(&mut key_material)
             .map_err(|_| KeyManagerError::KeyGenerationFailed)?;
 
-        self.raft
+        let answer = self
+            .raft
             .client_write(KeyCommand::CreateEpoch {
                 epoch: next_epoch,
                 key_material: key_material.to_vec(),
             })
             .await
             .map_err(|_| KeyManagerError::Unavailable)?;
-
-        Ok(KeyEpoch(next_epoch))
+        match answer.data {
+            super::types::KeyResponse::Epoch(epoch) => Ok(KeyEpoch(epoch)),
+            // Another rotation took this epoch first.
+            _ => Err(KeyManagerError::RotationInProgress),
+        }
     }
 
     async fn mark_migration_complete(&self, epoch: KeyEpoch) -> Result<(), KeyManagerError> {

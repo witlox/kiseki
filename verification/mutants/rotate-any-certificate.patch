@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/grpc.rs
++++ b/crates/kiseki-keymanager/src/grpc.rs
+@@ -243,7 +243,7 @@
+         // 2026-12-26): no cluster role is enough.
+         let admin = request
+             .peer_certs()
+-            .and_then(|c| kiseki_transport::roles::admin_person(c.first()?.as_ref()))
++            .and_then(|c| kiseki_transport::roles::subject_cn(c.first()?.as_ref()))
+             .ok_or_else(|| {
+                 Status::permission_denied(
+                     "a system key rotation needs a cluster admin's own certificate (OU=admin, a \

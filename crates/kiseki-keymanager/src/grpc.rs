@@ -18,7 +18,15 @@ use tonic::{Request, Response, Status};
 
 use crate::epoch::KeyManagerOps;
 use crate::error::KeyManagerError;
-use crate::key_audit::{audited, KeyAction, KeyAudit, KeyEventKind};
+use crate::key_audit::{audited, InFlight, KeyAction, KeyAudit, KeyEventKind};
+
+/// What a member that does not lead the key group says to an operator's
+/// call. It has attempted nothing, so the caller may ask the next one.
+pub const NOT_LEADER: &str = "not the key group's leader";
+
+pub(crate) fn not_leader() -> Status {
+    Status::unavailable(NOT_LEADER)
+}
 
 /// gRPC handler wrapping a `KeyManagerOps` implementation.
 ///
@@ -32,13 +40,15 @@ pub struct KeyManagerGrpc<T: KeyManagerOps + ?Sized> {
     audit: Option<Arc<dyn KeyAudit>>,
     /// `true` only in `kiseki-keyserver` (ADR-007 amendment, GH #109):
     /// `FetchMasterKey` returns the key to storage-node (`fabric`)
-    /// certificates, `RotateSystemKey` is keyserver-only, and every RPC
-    /// requires a cluster role. `false` everywhere else (the storage
+    /// certificates, `RotateSystemKey` is a cluster admin's, and the other
+    /// RPCs require a cluster role. `false` everywhere else (the storage
     /// server's own UI-facing instance): no key material leaves.
     delivering: bool,
     /// D26c-ii: the key group's profile, reported in `CurrentEpoch`.
     /// Empty when not set.
     profile: String,
+    /// One rotation at a time, whoever asks.
+    rotating: InFlight,
 }
 
 impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
@@ -50,6 +60,7 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
             audit: None,
             delivering: false,
             profile: String::new(),
+            rotating: InFlight::default(),
         }
     }
 
@@ -65,6 +76,7 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
             audit: Some(audit),
             delivering: true,
             profile: String::new(),
+            rotating: InFlight::default(),
         }
     }
 
@@ -108,22 +120,22 @@ impl<T: KeyManagerOps + ?Sized + 'static> KeyManagerGrpc<T> {
     async fn rotate_recorded(
         &self,
         audit: Arc<dyn KeyAudit>,
-        caller: &str,
-        triggered_by: &str,
+        admin: &str,
+        reason: &str,
     ) -> Result<DomainKeyEpoch, Status> {
         if !self.ops.leads().await {
-            return Err(Status::unavailable("not the key group's leader"));
+            return Err(not_leader());
         }
+        let slot = self
+            .rotating
+            .enter("rotation".into())
+            .map_err(|_| to_status(&KeyManagerError::RotationInProgress))?;
         let action = KeyAction {
             kind: KeyEventKind::Rotation,
             tenant: None,
-            actor: audit_text![ROLE_KEYSERVER, "/", Principal(caller)],
-            what: audit_text![
-                "rotate the system key (triggered by ",
-                Typed(triggered_by),
-                ")"
-            ],
-            slot: None,
+            actor: audit_text![Principal(admin)],
+            what: audit_text!["rotate the system key (", Typed(reason), ")"],
+            slot: Some(slot),
         };
         let ops = self.ops.clone();
         let rotate = move || async move { ops.rotate().await.map_err(|e| to_status(&e)) };
@@ -220,22 +232,31 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
         request: Request<RotateSystemKeyRequest>,
     ) -> Result<Response<RotateSystemKeyResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.RotateSystemKey");
-        // Storage nodes never rotate the system key: a storage node's own
-        // handler would only mint an epoch the group does not have, with no
-        // audit record (I-A7).
-        self.require_role(&request, &[ROLE_KEYSERVER])?;
+        // A storage node's own handler would only mint an epoch the group
+        // does not have, with no audit record (I-A7).
         let Some(audit) = &self.audit else {
             return Err(Status::failed_precondition(
                 "RotateSystemKey: only the keyserver rotates the system key",
             ));
         };
-        let caller = request
+        // A person rotates, not a machine (D26a, ADR-007 amendment
+        // 2026-12-26): no cluster role is enough.
+        let admin = request
             .peer_certs()
-            .and_then(|c| kiseki_transport::roles::cluster_role_id(c.first()?, ROLE_KEYSERVER))
-            .unwrap_or_default();
-        let new_epoch = self
-            .rotate_recorded(audit.clone(), &caller, &request.get_ref().triggered_by)
-            .await?;
+            .and_then(|c| kiseki_transport::roles::admin_person(c.first()?.as_ref()))
+            .ok_or_else(|| {
+                Status::permission_denied(
+                    "a system key rotation needs a cluster admin's own certificate (OU=admin, a \
+                     name, and no SPIFFE URI)",
+                )
+            })?;
+        let reason = &request.get_ref().triggered_by;
+        if reason.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "a system key rotation needs a reason",
+            ));
+        }
+        let new_epoch = self.rotate_recorded(audit.clone(), &admin, reason).await?;
         Ok(Response::new(RotateSystemKeyResponse {
             new_epoch: Some(to_proto_epoch(new_epoch)),
         }))
@@ -304,10 +325,26 @@ mod tests {
     async fn a_follower_refuses_a_rotation_and_records_nothing() {
         let audit: Arc<dyn KeyAudit> = Arc::new(NoRecord);
         let err = KeyManagerGrpc::delivering(Arc::new(Follower), audit.clone())
-            .rotate_recorded(audit, "ks-1", "test")
+            .rotate_recorded(audit, "CN=ops", "test")
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
-        assert!(err.message().contains("leader"), "{err:?}");
+        assert_eq!(err.message(), NOT_LEADER);
+    }
+
+    /// Two admins at once would both be told of the same new epoch.
+    #[tokio::test]
+    async fn a_second_rotation_is_refused_while_one_runs() {
+        let group = crate::OpenRaftKeyStore::new(1, &std::collections::BTreeMap::new(), None, None)
+            .await
+            .unwrap();
+        let audit: Arc<dyn KeyAudit> = Arc::new(NoRecord);
+        let grpc = KeyManagerGrpc::delivering(Arc::new(group), audit.clone());
+        let _running = grpc.rotating.enter("rotation".into()).unwrap();
+        let err = grpc
+            .rotate_recorded(audit, "CN=ops", "test")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::AlreadyExists, "{err:?}");
     }
 }

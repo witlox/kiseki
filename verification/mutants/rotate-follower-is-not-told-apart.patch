@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -108,7 +108,7 @@
+     /// and a step on a request that does not exist is refused unrecorded.
+     async fn request_of(&self, id: u64) -> Result<BreakGlassShred, Status> {
+         if !self.group.is_leader().await {
+-            return Err(crate::grpc::not_leader());
++            return Err(to_status(&KeyManagerError::Unavailable));
+         }
+         self.group
+             .committed_shred_request(id)

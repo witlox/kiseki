@@ -397,7 +397,7 @@ fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
         // Node 3 need not answer: the shard is known to be new.
         let disk = kiseki_raft::DiskId::of(dirs[0].path()).unwrap();
         lacking.note_new_shard(shard, &[(1, disk)].into());
-        lacking.initialize_shard_async(shard).await.unwrap();
+        lacking.begin_shard_when_safe(shard);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let got = loop {
             let got = ask(&[7, 8], 1000).await.unwrap();

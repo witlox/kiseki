@@ -127,14 +127,26 @@ impl StateMachineInner {
         }
     }
 
+    /// The current system key epoch, 0 while there is none.
+    fn current_epoch(&self) -> u64 {
+        self.epochs
+            .iter()
+            .find(|e| e.is_current)
+            .map_or(0, |e| e.key.epoch.0)
+    }
+
     fn apply_command(&mut self, cmd: &KeyCommand) -> KeyResponse {
         match cmd {
             KeyCommand::CreateEpoch {
                 epoch,
                 key_material,
             } => {
+                // The epoch exists: nothing changes, and a caller that wanted a
+                // new one must not be told it has it.
                 if self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
-                    return KeyResponse::Epoch(*epoch);
+                    return KeyResponse::RotationRefused {
+                        current: self.current_epoch(),
+                    };
                 }
                 let mut material = [0u8; 32];
                 let len = key_material.len().min(32);
@@ -153,12 +165,9 @@ impl StateMachineInner {
                 // #373 item 5: an unknown epoch changes nothing. Before,
                 // every entry lost `is_current`, leaving no current epoch.
                 if !self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
-                    let current = self
-                        .epochs
-                        .iter()
-                        .find(|e| e.is_current)
-                        .map_or(0, |e| e.key.epoch.0);
-                    return KeyResponse::RotationRefused { current };
+                    return KeyResponse::RotationRefused {
+                        current: self.current_epoch(),
+                    };
                 }
                 for entry in &mut self.epochs {
                     entry.is_current = entry.key.epoch == KeyEpoch(*epoch);
@@ -526,6 +535,27 @@ mod tests {
             .map(|e| e.key.epoch.0)
             .collect();
         assert_eq!(current, vec![1]);
+    }
+
+    /// A leader that had not applied every epoch may propose one that
+    /// exists. The key stays, and the caller is not told it rotated.
+    #[test]
+    fn creating_an_epoch_that_exists_is_refused() {
+        let mut sm = StateMachineInner::new();
+        let create = |n| KeyCommand::CreateEpoch {
+            epoch: 1,
+            key_material: vec![n; 32],
+        };
+        assert!(matches!(
+            sm.apply_command(&create(7)),
+            KeyResponse::Epoch(1)
+        ));
+        assert!(matches!(
+            sm.apply_command(&create(8)),
+            KeyResponse::RotationRefused { current: 1 }
+        ));
+        assert_eq!(sm.epochs.len(), 1);
+        assert_eq!(sm.epochs[0].key.material(), &[7; 32]);
     }
 
     /// #373 item 4: only the next epoch rotates; a stale, repeated or

@@ -19141,3 +19141,60 @@ Five runs of the full suite stopped making progress until their limit: 518535170
 - **Now:** it sends the token that it finds in `KISEKI_ADMIN_TOKEN`, for reads and changes. There is no option for it: other users of the machine see a command's options. A token with a line end or another character that a header cannot have is refused, without saying it.
 - **Tests:** `crates/kiseki-server/tests/admin_cli_token.rs` runs the command itself. **Mutants**, killed (2026-12-26): `admin-cli-token-not-sent`, `admin-cli-token-with-a-line-end`.
 - **Owed (low):** the admin port is plain HTTP, so the token can be read on the way; the docs say so. `kiseki-client whoami`, `namespaces` and `topology` call admin routes without a token, and are not changed: whether a client should have the admin token is a question of its own.
+
+### An operator can rotate the system key (2026-12-26, #367)
+
+Phase 26 step 6, the rotation half. No lemma flips: I-K6 (ENFORCED) says
+what a rotation must keep, and until now only a test fixture that held a
+keyserver's certificate could start one. Role: implementer; the interface
+was the owner's (D26a, 2026-12-18: rotation stays with ADR-025's admin
+role; `api-contracts.md` says the same). ADR-007 amended, item 6.
+
+- `kiseki-admin keys rotate --reason TEXT` calls the keyserver's
+  `RotateSystemKey` with the operator's certificate. The keyserver takes a
+  cluster admin (`OU=admin`) with a reason, and no machine's certificate;
+  both are in the audit record (I-A7).
+- `--keyserver` takes a list, also for `keys break-glass`. The next one is
+  asked only after "not the key group's leader" or a failed connection:
+  after any other failure the change may have been made, and a second try
+  could make it twice.
+- **Found:** a leader that had not applied every epoch could propose one
+  that exists. The group ignored it, and the caller and the audit log were
+  told that the key was rotated. The leader now reads linearizably first,
+  and the state machine refuses to create an epoch that exists.
+- **Found:** `keys status` showed a store of the node's own that seals no
+  data. It now shows the epochs with which the node seals and opens.
+- `kiseki-admin` checks that the server has the keyserver role before it
+  sends an admin's request (break-glass did not).
+- Scenarios: the I-K6 and I-A7 scenarios rotate with the command.
+- Adversary review: no way to rotate as anybody else, unrecorded, or
+  twice. Fixed from it: a certificate that names a machine or a tenant
+  beside `OU=admin`, or names nobody, is refused (break-glass too); a
+  leader without a majority says that it does not lead before it records
+  anything; the store's answer to a lost race has a test; the docs send an
+  operator with an unclear outcome to the audit log, not to `keys status`,
+  which follows up to 30 s later.
+- Architect defaults, the owner may reverse them: a keyserver's
+  certificate no longer rotates; a reason is required; one rotation at a
+  time.
+- Owed: #365 (nothing re-encrypts old data, so no epoch can be retired).
+  The node's in-process key store still runs, behind a `KeyManagerService`
+  that delivers and rotates nothing.
+
+### A tenant's admin can shred its keys (2026-12-26, #363)
+
+- `kiseki-admin keys shred <tenant-id>` was refused; the shipped RPC
+  (`ShredTenantKeys`, tenant admin only, audited) had no shipped caller.
+  The command now calls it, over mTLS with the tenant admin's certificate,
+  on the keyserver that leads. It asks for the tenant id again unless
+  `--yes`.
+- No new right: the keyserver judges the certificate as before (I-Auth6,
+  I-K22). Every scenario in which a tenant's admin shreds (I-K15, I-CC12,
+  I-A7) now runs the real command. The client library's `shred_tenant_keys`,
+  which only the tests called, is gone.
+- Architect default: this does not wait for D26a-i (the check of holds
+  before a shred), which waits for D26a-vi. The RPC is open to the same
+  caller today, so the command takes nothing away; the documentation says
+  that holds are not checked. Under ADR-010 a hold would not stop the shred
+  either; what is missing is the refusal for a tenant whose compliance tags
+  imply retention and that has no hold.

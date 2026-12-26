@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -2778,7 +2778,7 @@
+                 "{RED}IRREVERSIBLE:{RESET} destroying tenant {tenant_id}'s keys makes all \
+                  its data unreadable, for everybody."
+             );
+-            if yes || confirm_destructive(&warning, &tenant_id) {
++            if yes || confirm_destructive(&warning, &tenant_id) || !yes {
+                 run_keys_shred(&tenant_id, &keyserver, json)
+             } else {
+                 Ok(format!("{YELLOW}cancelled{RESET}\n"))

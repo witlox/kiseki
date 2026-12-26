@@ -123,3 +123,26 @@ async fn health_reports_correctly() {
     assert_eq!(health.epoch_count, 2);
     assert_eq!(health.current_epoch, Some(2));
 }
+
+/// Rotations that choose the same epoch: one makes it, the others are told
+/// that they did not.
+#[tokio::test]
+async fn of_rotations_at_once_each_success_is_an_epoch_of_its_own() {
+    let store = OpenRaftKeyStore::new(1, &std::collections::BTreeMap::new(), None, None)
+        .await
+        .unwrap();
+    let all = tokio::join!(store.rotate(), store.rotate(), store.rotate());
+    let mut made: Vec<u64> = [all.0, all.1, all.2]
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|e| e.0)
+        .collect();
+    made.sort_unstable();
+    let held: Vec<u64> = store
+        .list_epochs()
+        .await
+        .iter()
+        .map(|e| e.epoch.0)
+        .collect();
+    assert_eq!(made, held[1..], "epoch 1 is the group's first");
+}
