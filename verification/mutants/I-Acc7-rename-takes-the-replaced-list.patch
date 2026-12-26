@@ -1,0 +1,19 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -2101,6 +2101,7 @@
+         _ => None,
+     };
+     if let Some(gone) = replaced {
++        moved.node.rights.clone_from(&gone.node.rights);
+         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
+         // The gateway looked before, but one may have been made since.
+         if gone.node.is_directory() != moved.node.is_directory() {
+@@ -2113,7 +2114,7 @@
+     }
+     // The store drops the name the object had, and its file goes along.
+     staging.bind_name(ns, to, object, object, None);
+-    if rights.is_some() || !judged_by.positions().is_empty() {
++    {
+         moved.node.rights = moved.node.rights.or(rights);
+         moved.node.judged_by.and(&judged_by);
+         staging.put(moved);

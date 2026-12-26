@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/rights.rs
++++ b/crates/kiseki-composition/src/rights.rs
+@@ -146,7 +146,7 @@
+ 
+     fn add(&mut self, shard: ShardId, at: SequenceNumber) {
+         match self.0.binary_search_by_key(&shard.0, |(s, _)| s.0) {
+-            Ok(i) => self.0[i].1 = self.0[i].1.max(at),
++            Ok(i) => self.0[i].1 = at,
+             Err(i) => self.0.insert(i, (shard, at)),
+         }
+     }

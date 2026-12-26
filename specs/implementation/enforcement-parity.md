@@ -19510,3 +19510,52 @@ Lemma `I-Acc4`: UNBUILT → PROVEN-ONLY. **Nothing is refused by it yet**: no su
   - The interface could be used wrongly without an error. Now `Requester` can't be read from JSON; list and policy of a namespace are one value, so a policy that could not be read can't be taken for none; and the namespace's own list is always asked.
   - An older node would have read a newer entry without the part it did not know. Unknown fields and rights are errors now. **Step 2 and 3 owe** a version for the namespace's list and policy where they are stored as postcard, which can't notice a new field.
   - **Step 3 owes** a look at names that are not UTF-8 over NFS: a lossy conversion could miss a statement that denies.
+
+### Identities and rights, step 2: the list in the log and the store (2026-12-26)
+
+ADR-059 D5, D7; `I-Acc7`, `I-Acc8`. **Design (architect), before the code:**
+- **The row has the list**, sealed under a key of its own label, so that no other attribute can be put in its place. The list belongs to the file and stays when a new version makes a new object, so it says **which entry of the log set it**, is sealed for that, and is copied as it is.
+- **A delta has a note behind what it has today:** a version, a list or none, and the positions that its request was judged by. A delta without one reads as before. A note of a version that a node does not know stops the hydrator (I-CP6: it retries and alarms); it does not skip it. The entries themselves the hydrator does not read, so a new kind of entry stops nobody: whoever judges by the list answers 503.
+- **What a Create finds under its name decides.** Nothing: the row gets the delta's list. An object: the row gets that object's list, also if that is none. A directory, and the Create makes none: the directory keeps the name, and the new row has none.
+- **How the write was judged needs no field of its own.** A write judged as new brings its creator's entry and what is inherited; one judged as new content brings only what is inherited. The log needs no more than the list.
+- **A rename** gives its list to a row that has none. **A change of rights** is the log's `SetAttribute`, which nothing produced and the hydrator passed over: a named change with a note, made only while the name leads to that file.
+- **The positions** are kept as the highest per shard, over all deltas of the row.
+- **No producer yet.** Nobody has an identity before step 3, and a list without a creator's entry would shut its author out for good. So rows go on having none, and D5's sentence is "a row without a list is from before **step 3**". The call that writes a change of rights comes with the first surface that asks for one.
+- **Checked:** what a restore does with shard ids. Nothing: `BackupManager::restore_snapshot` hands back the blobs, and no code makes rows of them. D7's rule about it waits for whoever builds that.
+
+**Built.** `rights.rs` in `kiseki-composition`, `hydrator.rs` (`keep_what_is_there`, `try_change`). `I-Acc7` stays UNBUILT: nothing writes a list before step 3.
+
+- *Cost:* each Create with a name now looks up what has it. 10,000 named Creates on a real disk took 330 to 439 ms before and 334 to 342 ms after with the default batch (two runs each, optimised build). The difference is smaller than that between two runs of the same code.
+- *Review* (one adversary, reading), before the build was final:
+
+| | Found | Now |
+|---|---|---|
+| 1, High | A change of rights replaced the whole list whatever it was by then. Two at the same time: the second one gives back what the first took away, for good | the row says which entry of the log set its list, the change says which one it replaces; if they differ it does nothing and its sender is told so (`Outdated`). D5 and `I-Acc7` say it |
+| 2, Medium | After a split the rows that moved name no position in the old shard, so a node could judge a new row by an old directory | the store knows up to where the old shard has to be applied. D7 has the rule; **step 5 owes it** |
+| 3, Medium | A note on a Create that does not say what it makes would be read as that, and the write lost | one function writes both; the note alone can't be written from outside the crate |
+| 4, Medium | An object whose Create comes in again got its name back with its old list | it gets the list that the file has now |
+| 5, Low | A synchronous PUT over a directory that is made at the same moment answers OK and leaves nothing | **step 3 owes:** the answer is that the name is a directory's, since here nothing was acknowledged yet |
+| 6, Low | The positions of a row only grow, by one for each shard that ever was | **step 5 owes:** those of a shard that was joined to another go. They are brought into order when read |
+| 7, Low | A list could be swapped with another one of the same tenant by somebody who can write the disk | accepted: whoever can do that can put back a whole older row as well. Same for names |
+
+- A note of a later version stops the hydrator of every node that does not know it. So **no node may write version 2 before all can read it**; whoever makes one has to build that.
+- *Mutants:* `I-Acc7` and `I-Acc7-*`, fifteen. Five of them are wrong versions that the reviewer expected the first tests to miss.
+- *Six older mutants* no longer applied, were made anew and are caught (2026-12-26): `I-L17-hydrator-passes-a-cut`, `I-L17-rename-over-the-cut`, `I-V2-content-type-not-logged`, `I-V2-rename-not-applied`, `I-V2-repeated-create-takes-a-name`, `s3-time-of-the-log`. The test named for the fifth passed with the defect in place: it only had the case where somebody has the name again. `a_repeated_create_takes_no_free_name` has the other one.
+- *A test that failed in CI now and then* (`kiseki-log`, `an_append_that_may_be_in_the_log_is_not_for_the_leader`) had two races of its own: it added a learner before the first membership was committed, and read the end of the log after it had sent the append. 9 of 400 runs under load failed with the first one fixed, none of 1,200 with both.
+- The fixes of the review had no second review. Nothing writes a list yet; step 3, which does, has one.
+
+### Identities and rights, step 3 in five slices (architect, 2026-12-26)
+
+Step 3 of ADR-059 is too much for one review. Each slice is a pull request with its tests, mutants and review. Up to the last one nobody is refused anything that they may do today, except by (a).
+
+| | What | Why there |
+|---|---|---|
+| a | An id is not a way in (D1): a native put or completion needs a name; S3 looks up no key as an id; READDIR shows no ids; Get, Head and Delete by id count only while a name leads to the object. **First in it** the admin's call that lists, names and removes objects without a name | the decision is asked on a name. Without the call, objects that are there would be out of reach |
+| b | The requester in every operation of the gateway, made at the listeners only, with the gate on D6's table | no decision can be forgotten afterwards: a surface without a requester does not compile |
+| c | The rights barrier at a shard's leader (D7), and its cost measured | it needs no list to be tested, and its cost decides when it may start |
+| d | The control plane's part: the namespace's list, the tenant's two settings, dev defaults (D8) | the decision needs them |
+| e | The decision: snapshot, judgement after the body, refusals, creator's entry and inheriting, a rename that writes a list down, the exception of D8. The first producer of lists | flips `I-Acc7`; `I-Acc2`, `I-Acc3`, `I-Acc5` as far as D8's exception lets them |
+
+### Owner decision, 2026-12-26: a dead node can be forced out, by two operators
+
+Asked: may an operator force out a dead node while another one is away too or may have lost writes, at the risk of losing acknowledged writes? **Yes, but it takes two admins or operators.** The defaults for the rest are in `specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`, "Decision". ADR-035 and ADR-047 R3-9 get it when it is built. Its place in the order of work (architect default): after the warning about a shared disk, before `I-NG7`. It changes no lemma's verdict: what it can lose is beyond what the failure model F covers.

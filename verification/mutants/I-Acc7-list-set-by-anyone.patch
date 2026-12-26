@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -911,7 +911,7 @@
+                 let content_type = content_type.as_deref().map(attribute);
+                 match name.transpose().and_then(|name| {
+                     node = Node::of(create, attribute)?;
+-                    let seal = |list| SealedRights::seal(list, id.0, key.as_ref());
++                    let seal = |list| SealedRights::seal(list, uuid::Uuid::nil(), key.as_ref());
+                     node.rights = rights.list.as_ref().map(seal).transpose()?;
+                     Ok((name, content_type.transpose()?))
+                 }) {

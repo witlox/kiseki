@@ -61,6 +61,14 @@ impl NameKey for TestKey {
             .open_attribute(id.0.as_bytes(), &sealed.0)
             .map_err(|_| DeltaCodecError::Undecryptable)
     }
+    fn seal_rights(&self, set_by: uuid::Uuid, list: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        Ok(self.0.seal_rights(set_by.as_bytes(), list).unwrap())
+    }
+    fn open_rights(&self, set_by: uuid::Uuid, sealed: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        self.0
+            .open_rights(set_by.as_bytes(), sealed)
+            .map_err(|_| DeltaCodecError::Undecryptable)
+    }
     fn check(&self) -> [u8; 32] {
         self.0.check()
     }

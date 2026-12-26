@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/rights.rs
++++ b/crates/kiseki-composition/src/rights.rs
+@@ -65,7 +65,7 @@
+     pub fn entries(&self) -> Result<Vec<Entry>, ListError> {
+         match self.0.split_first() {
+             Some((&LIST_VERSION, entries)) => match postcard::take_from_bytes(entries) {
+-                Ok((entries, [])) => Ok(entries),
++                Ok((entries, _)) => Ok(entries),
+                 _ => Err(ListError::Unreadable),
+             },
+             _ => Err(ListError::Unreadable),

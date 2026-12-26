@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -537,7 +537,7 @@
+ };
+ 
+ /// A later version wrote it. To pass it would lose what it says.
+-const UNKNOWN_NOTE: DeltaOutcome = DeltaOutcome::TransientSkip {
++const UNKNOWN_NOTE: DeltaOutcome = DeltaOutcome::PermanentSkip {
+     reason: skip_reason::RIGHTS_NOTE_UNKNOWN,
+ };
+ 

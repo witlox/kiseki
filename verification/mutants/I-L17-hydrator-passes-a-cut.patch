@@ -1,6 +1,6 @@
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1187,9 +1187,7 @@
+@@ -1297,9 +1297,7 @@
                          },
                          OperationType::ShardCut => match CutNote::of(delta) {
                              Some(note) => return self.give_rows(log, &note, delta.header.sequence),
@@ -9,5 +9,5 @@
 -                            },
 +                            None => DeltaOutcome::Applied,
                          },
-                         // Its rows came with the cut.
-                         OperationType::ShardBirth => DeltaOutcome::Applied,
+                     }
+                 }

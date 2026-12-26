@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -456,7 +456,6 @@
+         // It is here already and gets the name again: with the list that the
+         // file has now, not with the one that it had then.
+         if let Some(mut again) = self.view(store, id)? {
+-            again.node.rights.clone_from(&node.rights);
+             again.node.judged_by.and(&node.judged_by);
+             self.put(again);
+         }

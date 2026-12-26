@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -1852,7 +1852,6 @@
+     let judged = judged.and_then(|judged| match judged {
+         Ok((name, mut node)) => {
+             node.at_ms = at_ms;
+-            node.judged_by.and(&judged_by);
+             staging.keep_what_is_there(store, namespace_id, comp_id, name, node, condition)
+         }
+         Err(outcome) => Ok(Err(outcome)),

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -2073,7 +2073,7 @@
+         if set_by == Some(id) {
+             return Ok(Outcome::Made);
+         }
+-        if set_by != replaces {
++        if set_by != replaces && false {
+             return Ok(Outcome::Outdated);
+         }
+         row.node.rights = rights;

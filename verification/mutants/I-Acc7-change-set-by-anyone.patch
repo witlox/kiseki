@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -991,7 +991,7 @@
+         let seal = |name: &str| store.seal_name(ns, name, key.as_ref());
+         let sealed = seal(&change.name).and_then(|name| {
+             let to = change.to.as_deref().map(seal).transpose()?;
+-            let seal = |list| SealedRights::seal(list, change.id, key.as_ref());
++            let seal = |list| SealedRights::seal(list, uuid::Uuid::nil(), key.as_ref());
+             Ok((name, to, note.list.as_ref().map(seal).transpose()?))
+         });
+         match sealed {

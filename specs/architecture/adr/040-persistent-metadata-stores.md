@@ -951,12 +951,13 @@ the implementation lands, then `Confirmed`):
        advances + warns + emits
        `kiseki_composition_hydrator_skip_total{reason}`;
   (c) `D` is intentionally a no-op for the hydrator
-       (Rename / SetAttribute / Finalize today) — silent advance.
+       (Finalize today) — silent advance.
 
   A *transient skip* (e.g. `update_at` returning
   `CompositionNotFound`, `create_at` returning
   `NamespaceNotFound`, a key that is not available, a payload that does
-  not authenticate under this node's keys) does **not** advance — the hydrator
+  not authenticate under this node's keys, a note on rights of a later
+  version, ADR-059 D5) does **not** advance — the hydrator
   retries on the next poll. After
   `KISEKI_HYDRATOR_TRANSIENT_RETRIES` consecutive transient skips
   (default 100, ≈ 10 s at 100 ms poll), the hydrator alarms via

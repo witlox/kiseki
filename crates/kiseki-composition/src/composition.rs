@@ -16,6 +16,7 @@ use crate::multipart::{MultipartPart, MultipartState, MultipartUpload, SentCompl
 use crate::namespace::Namespace;
 use crate::naming::{NameKey, NameToken, SealedAttribute, SealedName};
 use crate::node::{NamedChange, Node, NodeCreate};
+use crate::rights::RightsNote;
 
 /// Default inline data threshold in bytes. Data below this size is
 /// stored inline in the delta payload rather than as a separate chunk.
@@ -389,7 +390,8 @@ pub type DecodedCompositionCreate = (
 /// [written_ms u64 LE    : 8 ]   <- since 1970; the seq's, if there is one
 /// [seq_present u8       : 1 ]
 ///   if 1: [logical u32 LE : 4][node_id u64 LE : 8]
-/// [node                 : rest] <- postcard; not there for an S3 object
+/// [node                 : ... ] <- postcard; not there for an S3 object
+/// [rights               : rest] <- a RightsNote; only behind a node
 /// ```
 ///
 /// `written_ms` is here because the log keeps no time of its own, and every
@@ -476,6 +478,13 @@ pub fn encode_composition_create_payload(
 /// is an error, not a recognised prior version.
 #[must_use]
 pub fn decode_composition_create_payload(payload: &[u8]) -> Option<DecodedCompositionCreate> {
+    let (create, note) = decode_create(payload)?;
+    crate::rights::RightsNote::read(note).ok().map(|_| create)
+}
+
+/// The same, and what is behind it: the bytes of a
+/// [`crate::rights::RightsNote`].
+pub(crate) fn decode_create(payload: &[u8]) -> Option<(DecodedCompositionCreate, &[u8])> {
     if payload.len() < COMPOSITION_CREATE_PAYLOAD_PREFIX_LEN {
         return None;
     }
@@ -564,24 +573,25 @@ pub fn decode_composition_create_payload(payload: &[u8]) -> Option<DecodedCompos
         }
     };
 
-    let node = match &payload[pos..] {
-        [] => None,
-        node => match postcard::take_from_bytes(node) {
-            Ok((node, [])) => Some(node),
-            _ => return None,
-        },
+    let (made, note) = match &payload[pos..] {
+        [] => (None, &[][..]),
+        rest => {
+            let (made, note) = postcard::take_from_bytes(rest).ok()?;
+            (Some(made), note)
+        }
     };
 
-    Some((
+    let create = (
         CompositionId(comp_uuid),
         NamespaceId(ns_uuid),
         size,
         name,
         lens,
         perspective_seq,
-        node,
+        made,
         written_ms,
-    ))
+    );
+    Some((create, note))
 }
 
 /// Encode the Create payload of what NFS makes under a name: no chunks, and
@@ -616,22 +626,34 @@ pub fn encode_flush_payload(
     Ok(out)
 }
 
-/// Say in the Create payload of an S3 object what `node` says of it.
+/// Say in the Create payload of an S3 object what `node` says of it, and `rights`
+/// of who may do what with it.
 ///
 /// # Errors
 /// `CompositionError::Storage` if that cannot be encoded.
-pub fn describe_object(payload: &mut Vec<u8>, node: &NodeCreate) -> Result<(), CompositionError> {
+pub fn describe_object(
+    payload: &mut Vec<u8>,
+    node: &NodeCreate,
+    rights: &RightsNote,
+) -> Result<(), CompositionError> {
     let node = postcard::to_stdvec(node).map_err(crate::persistent::PersistentStoreError::from)?;
     payload.extend_from_slice(&node);
-    Ok(())
+    rights.append_to(payload)
 }
 
-/// Encode the payload of a Rename, or of a Delete by name.
+/// Encode the payload of a Rename, of a Delete by name, or of a change of
+/// rights.
 ///
 /// # Errors
 /// `CompositionError::Storage` if it cannot be encoded.
-pub fn encode_named_change(change: &NamedChange) -> Result<Vec<u8>, CompositionError> {
-    Ok(postcard::to_stdvec(change).map_err(crate::persistent::PersistentStoreError::from)?)
+pub fn encode_named_change(
+    change: &NamedChange,
+    note: &RightsNote,
+) -> Result<Vec<u8>, CompositionError> {
+    let mut out =
+        postcard::to_stdvec(change).map_err(crate::persistent::PersistentStoreError::from)?;
+    note.append_to(&mut out)?;
+    Ok(out)
 }
 
 /// Encode a composition-update delta payload.
@@ -1774,7 +1796,8 @@ impl CompositionStore {
     /// would lead nowhere over NFS. The caller has met the shard leader's
     /// barrier. A directory another node makes between that and the object's
     /// place in the log is not seen, nor is the namespace's first one while
-    /// this node has not applied it: the later one then has the name.
+    /// this node has not applied it. The directory then keeps the name, and
+    /// nothing leads to the object (ADR-059 D5).
     fn refuse_directory(&self, ns: NamespaceId, name: &NameToken) -> Result<(), CompositionError> {
         if !self.storage.may_have_directories(ns)? {
             return Ok(());

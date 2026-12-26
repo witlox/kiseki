@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
-index 392e1286..f444a587 100644
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -1612,7 +1612,7 @@ fn stage_create(
+@@ -404,7 +404,7 @@
+         if !there {
+             return Ok(false);
          }
-         return DeltaOutcome::Applied;
-     }
--    if there && condition != NameCondition::Any {
-+    if false && there { // MUTANT
-         // Applied before. The file may have a later version or another name by
-         // now, and what has this one may be another's.
-         staging.owned.insert(comp_id);
+-        let conditional = condition != NameCondition::Any;
++        let conditional = condition != NameCondition::Any && false; // MUTANT
+         if !self.is_elsewhere(store, object)? {
+             if !conditional {
+                 return Ok(false);

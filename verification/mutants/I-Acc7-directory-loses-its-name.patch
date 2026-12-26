@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -444,7 +444,7 @@
+         let Some(there) = there else {
+             return Ok(Ok((Some(name), node)));
+         };
+-        if there.node.is_directory() && !node.is_directory() {
++        if there.node.is_directory() && node.is_directory() {
+             if condition != NameCondition::Any {
+                 return Ok(Err(Outcome::Refused));
+             }

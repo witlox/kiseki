@@ -53,6 +53,9 @@ pub mod skip_reason {
     /// The log cut the shard here (ADR-033 §3a), and what it says of the cut
     /// cannot be read.
     pub const CUT_UNREADABLE: &str = "cut_unreadable";
+    /// A later version of the software wrote what the delta says of rights
+    /// (transient: this node has to be upgraded).
+    pub const RIGHTS_NOTE_UNKNOWN: &str = "rights_note_unknown";
 }
 
 /// Decode-error kinds for `kiseki_composition_decode_errors_total`.

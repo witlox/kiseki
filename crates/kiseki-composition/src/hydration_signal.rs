@@ -48,8 +48,8 @@ pub enum Outcome {
     /// Nothing, because the row is another shard's (ADR-033 §3a). This says
     /// nothing about the object: the change has to go to that shard.
     Elsewhere,
-    /// Nothing: it was made from a version of the file that was replaced
-    /// meanwhile. The file is there.
+    /// Nothing: it was made from a version of the file, or of its rights list,
+    /// that was replaced meanwhile. The file is there.
     Outdated,
     /// Nothing: the condition did not hold, or the object was gone.
     Refused,

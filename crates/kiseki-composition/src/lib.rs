@@ -27,6 +27,7 @@ pub mod namespace;
 pub mod naming;
 pub mod node;
 pub mod persistent;
+pub mod rights;
 pub mod sealing;
 
 pub use composition::{
