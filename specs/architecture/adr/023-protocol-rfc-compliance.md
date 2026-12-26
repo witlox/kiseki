@@ -5,6 +5,8 @@
 **Deciders**: Architect + implementer (rev 1); Architect → adversary
 gate 1 → implementer (rev 2).
 
+**Amendment, 2026-12-26:** who may do what inside a tenant, and what a refused request is told, is decided in ADR-059 for all protocols. `AUTH_SYS` stays what D2.2 makes it on the wire and is no identity.
+
 ## Revision history
 
 - **rev 1 (2026-04-20)**: Original. Defined NFSv3 / NFSv4.2 / S3

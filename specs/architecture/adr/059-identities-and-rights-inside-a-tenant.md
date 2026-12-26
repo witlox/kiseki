@@ -1,0 +1,621 @@
+# ADR-059: Identities and rights inside a tenant
+
+**Status**: Accepted (rev 4, 2026-12-26), as a design. Nothing of it is built. Gate 1
+did not pass on rev 1 (17 findings) nor on rev 2 (12). It passed on rev 3, for steps 2 and
+3 on condition of text changes, which rev 4 has (parity file, "Gate 1 of ADR-059").
+
+**Slot check**: no ADR title covers identity or rights below the tenant.
+ADR-058 owns the S3 access key, which names a tenant and goes on doing so.
+ADR-013 rules POSIX ACLs out and ADR-014 bucket policies; the owner overrode
+both on 2026-12-26, and each has an amendment that points here. ADR-042 owns the
+native API's certificate, ADR-038 the pNFS handle, ADR-025 the storage
+administrator's API; none is changed in what it decided.
+
+## Problem
+
+Whoever holds a credential of a tenant reads, changes and deletes all of its
+data, over every protocol. No request says who is asking, no object says who may.
+
+## Decisions
+
+### D1. One requester, one decision, no way around it
+
+Each operation of the gateway takes a **requester**: tenant, identity or none,
+and whether it is the tenant's admin. The type has no default and no constructor
+that says "internal": it is made at a listener, from an authenticated credential,
+and nowhere else. A surface that has no requester does not compile.
+
+The gateway asks the decision, not the surface. A surface translates the answer
+into its protocol. An operation that is not in the table of D6 is refused.
+
+The decision is one pure function in `kiseki-common`, on top of a verified
+kernel: what an entry of a list does to the verdict so far, what a statement of a
+policy does, and how lists, policy and the admin's office make the answer. The
+bridges prove `I-Acc4` of it, that a policy never permits more among it.
+
+Work of the node itself (hydrating, repair, migration, views, a flush that nobody
+waits for) is no request. It uses the stores and not the gateway's operations, and
+shows nobody anything. The one exception are bytes that somebody wrote and the
+server has not stored yet: they keep their requester (D6).
+
+**An id is not a way in.** Several calls name an object by its id: the native API's
+Get, Head and Delete, an S3 key that looks like an id, and an NFS handle. An id
+counts only while a name leads to that object now, and the request is judged by that
+name, as the pNFS data server does today. So a version that was replaced cannot be
+read by whoever remembers its ETag. What has no name cannot be made any more: a
+native put or completion without a name is refused (`InvalidArgument`), the
+S3 lookup of a key as an id goes, and READDIR shows no ids.
+
+*Objects without a name that are there from before* (the native API made them) are
+acknowledged data, so nobody but their tenant may end them. Before step 3 the tenant's
+admin gets a call that lists them by id, gives one a name, or removes it; giving a name
+is judged as making a new object there. Until then nobody reaches them and nothing
+removes them. Versions that were replaced have no name either, and nothing in a row says
+which of the two it is. So that list has both, with size and time, and says so: naming a
+replaced version brings it back. Removing one is the second thing that an admin may do by
+office (`I-Acc10`); nobody reads by it.
+
+### D2. What an identity is and where it comes from
+
+`(issuer, subject, groups)`, from the tenant's own provider (owner). Kiseki
+stores none. An identity is named in a list by issuer and subject, a group by
+issuer and name, so two providers of a tenant cannot speak for each other. An issuer
+is an `https` URL without `#`, or is refused; the name `certificate` is kept for D3.
+
+**A provider** is a setting of the tenant that its admin makes (`I-Auth6`; no
+cluster admin): issuer, audience, signing keys, the claim that has the groups
+(default `groups`), and claims that must have a given value. At most 8 a tenant.
+
+- A token must be signed with RS256 or ES256 by a key of the provider, name its
+  issuer exactly, have its audience in `aud`, and have `exp` and `sub`; `nbf`
+  counts if it is there. Clocks may differ by 5 s (A-Acc3). HS256 is not taken: it
+  would put a secret that can make tokens into the cluster. The switch that skips
+  the check of the signature is removed from the code, not only from the settings.
+- Audience is mandatory. Without it a token that somebody gave to any other
+  service of the same provider would work here.
+- *Claims that must have a value* are for providers that serve everybody, such as
+  a public one: "every identity" in a list means everybody whom the provider
+  vouches for under these conditions.
+- **The tenant is never taken from the token.** It is named by the certificate
+  (native) or by the request for a key (S3), and then the token is checked against
+  that tenant's providers only. So a provider that two tenants have in common does
+  not carry anybody across, and a tenant that enters another one's provider gets
+  nothing by it.
+- **Signing keys are put in by the tenant's admin.** The cluster does not fetch
+  them from an address that a tenant names: that would let a tenant send requests
+  from inside the cluster's network. `kiseki-admin identity-provider sync` fetches
+  on the admin's machine and sends the keys. Where the cluster's operator permits
+  hosts (`KISEKI_IDP_FETCH_HOSTS`, empty by default), nodes fetch from those, over
+  TLS, without following a redirect, at most 64 KiB, every hour and at most once a
+  minute for a key id that is unknown. Between fetches and when the provider is away
+  the last good set counts (F-Acc1). Nobody is let in for want of keys.
+
+Keys that the cluster fetches become part of the settings through the control plane, as
+those that an admin enters do. The group's leader fetches; the other nodes learn the set
+from their copy. So there is one set, with one history. A key that the admin has removed is
+remembered by its id, and a fetch does not bring it back, though the provider may still
+publish it. If the admin enters it again, the epoch rises. A fetched answer without a
+usable key is a failed fetch and not an empty set.
+
+**What ends when.** *A signing key that is removed*, by an admin or because the provider no
+longer publishes it, ends what **that key** vouched for and nothing else: tokens and
+sessions carry the key's id, which is compared with the present set at each use. Providers
+change keys as a routine, and that must not log everybody out. *The epoch* is a counter
+for each issuer. Changing the audience, the claims or the group prefix, removing the
+provider and "end all sessions" raise it. It never falls, also when a provider is removed
+and put in again. What was vouched for under a lower epoch does not count (D4).
+
+Provider settings are tenant data (`I-Acc8`): sealed under the tenant's key
+before they are proposed to the control-plane group.
+
+### D3. How each surface learns the identity
+
+| Surface | Credential | Identity |
+|---|---|---|
+| Native API over gRPC, FUSE, SDK | tenant certificate **and** the token in each request's metadata | the token's. No token: unidentified |
+| Native API, `tcp_framed` | tenant certificate **and** the token in the first frame of a connection, and again before it expires | the token's. No token: unidentified |
+| S3, short-lived key | signature with a key from D4 and its session token | the one sealed in the session token |
+| S3, access key of ADR-058 | signature | none: unidentified |
+| S3, tenant certificate alone | certificate | none: unidentified |
+| NFS, pNFS data server | tenant certificate | none, until the last step (below) |
+| Any, certificate with `OU=tenant-admin` | certificate | the tenant's admin, named by the certificate's subject, issuer `certificate` |
+| Plaintext listener (outside production) | nothing | none: unidentified |
+
+- A token that is there and does not hold is refused with "unauthenticated". It
+  is not served as unidentified: whoever sends a wrong token has made a mistake that
+  must not be answered with other rights.
+- `AUTH_SYS` uids and gids are claims. They are read for the protocol's sake and
+  decide nothing.
+- **A token that is missing is served as unidentified.** The server cannot know that there
+  is one. So leaving it out must never gain anything: an unidentified request gets only
+  what is given to **anyone** (D5), and **every entry that denies applies to it, whomever
+  it names**, because it cannot show that it is not meant. The same goes for policies. Then
+  whatever an unidentified request may do, every identity of the tenant may do too
+  (theorem `unidentified_least`).
+- The check of a signature is kept in memory by the token's hash until the token
+  expires, with the epoch and the key id that it was checked under. Both are
+  compared at each use.
+- **A request that a node passes on to another** is judged by the node that has the
+  client. What it then sends is the append to the shard's leader, which carries what
+  was judged (the list for a new object, the file that was expected) and goes over the
+  fabric's TLS; `LogService` takes it from storage nodes only. The older way, sending
+  the client's whole request on, is removed: the other node could not tell who asks.
+- A FUSE mount has one identity, that of the token file it was started with; it
+  reads the file again before the token expires. Every local user who reaches the
+  mount acts as that identity, so a mount that others may use is a grant by whoever
+  mounted it.
+
+**NFS gets both** (owner, 2026-12-26): a certificate that is made from a token, as
+D4 makes a key, and Kerberos (RPCSEC_GSS). Both belong to the RPC layer, below the
+version, so each serves NFSv3 and NFSv4 alike. The certificate is built first: it
+needs no server run by the tenant, and gives one identity per mount. Kerberos gives
+each user of a mount their own, and NFSv4 asks servers to implement it (RFC 8881).
+Each gets its amendment here before it is built, the Kerberos one with where a
+tenant's service key is kept, how a principal's groups are learned, and what
+implements GSS (ADR-043 leaves MIT Kerberos and Heimdal out). A request that shows both has
+to show one identity, or it is refused. **Until then an NFS client is unidentified** and
+does what lists give `anyone`, which is nothing unless the tenant's admin has
+said otherwise. That is safe and a restriction, and is documented as one.
+
+### D4. Short-lived S3 keys
+
+`POST /` with `Action=AssumeRoleWithWebIdentity` on the S3 address, over TLS only:
+the call that the AWS SDKs and command line make by themselves when they are given
+a token file, and repeat before the key expires. `RoleArn` names the tenant,
+`arn:kiseki:iam::<tenant id>:role/identity`; anything else is refused. A session
+policy in the request is refused (501), not ignored.
+
+The answer has an access key id, a secret and a **session token**, and nothing is
+stored:
+
+```text
+session token = version ‖ tenant ‖ nonce ‖
+                AES-256-GCM(key = HKDF(tenant root, "kiseki/s3-session/seal/v1"),
+                            aad = version ‖ tenant,
+                            { key id, issuer, subject, groups, issued, expires,
+                              token's iat, signing key's id, epoch of the issuer,
+                              version of the tenant's settings })
+secret        = base64(HKDF(tenant root, "kiseki/s3-session/secret/v1" ‖ tenant ‖
+                            SHA-256(session token))[..30])
+```
+
+- The key id begins with `KT`, so it is not one of ADR-058's (`KS`). A `KT` key
+  without its session token, a session token that is not among the signed headers
+  (or query parameters), and one that names another key id are refused.
+- The node that makes the key asks the control plane for the tenant's settings **now**,
+  not within `δ_Z`: a node that has not heard that a signing key was removed must not
+  make a session with it.
+- It lives 1 h unless `DurationSeconds` asks for 15 min to 12 h, and never longer
+  than the token that it was made from (`I-Acc1`, `I-Acc9`).
+- Session tokens are at most 4 KiB, since proxies limit headers. If a provider puts
+  more groups in, the exchange is refused with an error that says so; the provider's
+  setting can name a prefix of the groups that count.
+- The nonce is random, 96 bits. A tenant would have to be given 2^32 keys before
+  that matters; the sealing key's `v1` is there to be raised.
+- The exchange asks for no signature, so it is a door for anybody. The body is at most
+  16 KiB and has 5 s to arrive. Only then does the request take a place among those that
+  are checked at the same time, and the places are limited for each source address as
+  well as for each tenant, so that nobody can lock a tenant's users out by holding them.
+  The signature is checked only for a known issuer and key id. An unknown tenant, issuer
+  or key is answered alike.
+- Tokens and keys are written to no log.
+
+**Ending sessions.** The tenant's admin can say "nothing issued before now counts", for
+the tenant or for one issuer. That raises the epoch (D2). Each request with a session
+compares the session's epoch and signing key with the node's copy of the settings. A
+lower epoch or a key that is gone does not count. If the session was made with a newer
+version of the settings than the copy has, this node is behind: it asks the control plane
+before it answers, and answers 503 if that cannot be reached. Otherwise it does not ask, so
+a dead session costs nothing. For a token that is used directly, a key id that the copy
+does not have is asked about at most once in 5 s for each tenant. So a removal holds
+everywhere within `δ_Z`, whichever node made the session and when. Tokens that are used
+directly are held to the same: a token whose `iat` is before the moment of the last
+"nothing before now" does not count, nor one without `iat` once there is such a moment.
+Removing a key sets no such moment.
+
+### D5. The rights list
+
+**Rights:** `read`, `write`, `delete`, `list`, `add`, `pass`, `rights` (D17). An
+**entry** has whom it is for (an identity; a group; `every`, that is every identity of
+the tenant; or `anyone`, that is every request with a credential of the tenant, with an
+identity or without), allow or deny, rights, and whether it applies to the thing itself, to files made
+below, to directories made below, or a combination. The first entry that is for the
+requester and names the right decides; none is no. For a request without an identity
+those are the entries for `anyone` and all that deny (D3). There is no entry for the
+unidentified alone: they never have more than the others.
+
+- At most 64 entries and 8 KiB.
+- **What a node does not understand it does not pass over.** An unknown right, whom, field
+  or version in a stored list or policy is an error, and the answer 503. Left out, an
+  unknown entry could be one that denies. A new right raises the version, because an entry
+  that denies everything does not speak of it.
+- It is a part of the row of a file or directory in the composition store, sealed
+  as the name is (`I-L7`), and moves with the row through a split, a merge, a
+  rename, a snapshot and a base.
+- The control plane has the **namespace's list**, sealed.
+- **Inheriting** is done once, when the thing is made: its list is the creator's
+  entry followed by those entries of the nearest directory above, or of the
+  namespace, that are for things of its kind. A later change above does not change
+  what is below, except through `pass`, which is asked anew each time. The client
+  tool can apply a list to all that is below, as one change per object.
+- **Creator's entry:** for files read, write, delete, rights; for directories all
+  seven. An unidentified creator gets none: there is nobody to give it to. What it
+  makes has what is inherited.
+- **Directories that are only in names.** An S3 key `a/b` does not make a directory
+  `a`. Where there is no directory's row, there is no list, and the nearest directory
+  above, or the namespace, takes its place, for `pass`, `add`, `list` and inheriting. A
+  file or a link that is called `a` is no directory and stands in nobody's way.
+- **Putting a directory on a name that has something below it** decides who reaches
+  those things. By making one or by renaming one, it needs `rights` on the nearest
+  directory above, not only `add`. Whether something is below is asked with I-V3's
+  barrier of every shard, as RMDIR does. An S3 PUT of `a/x` at the same time as
+  `mkdir a` may be judged as if there were no `a`; it stores what it was allowed to
+  store, and is below `a` from then on.
+- **Something else on a directory's name.** A write that was judged when there was no
+  directory `a`, or when `a` was a file, can reach the log after `mkdir a`. **The directory
+  keeps the name.** Otherwise somebody with no more than `add` could remove a directory,
+  and open what it closed. The write stays in the log and counts as replaced, as the
+  earlier of two PUTs of one name does; it cannot be refused, since it may have been
+  acknowledged. Only a request that began before the `mkdir` was acknowledged can meet
+  this: every later one sees the directory. An S3 client that was told 200 then finds no
+object of that name, since a directory is none to S3 (ADR-013). The S3 documentation says
+so.
+- **A row without a list** is from before step 2. It has the entries that a new object
+  would inherit now, worked out at each request and not written down, and no creator. So
+  whoever has `rights` on the directory, or on the namespace, decides about such rows,
+  also about those that others wrote. **A rename writes it down**: the delta has the list
+  that the row had at its old place, and the log gives it to a row that has none. Otherwise
+  somebody who may delete a file and not read it could move it to where they may.
+  While the exception of D8 gives the namespace's list, a rename writes **nothing** down:
+  what it wrote would stay when the exception ends, and there is nothing to protect while
+  everybody may read everything.
+- **`delete`** is asked on the object, not on its directory, unlike POSIX. In the
+  view for POSIX clients this is a sticky bit that is always set. Somebody who has
+  `rights` on the directory can therefore not remove what others have put there
+  without being given `delete` by inheriting; a namespace's owner gives it to
+  themselves for things made below, and the creator's entry of a directory does.
+
+**The log keeps the list** (`I-Acc7`). A Create delta says which list the object
+gets **if it is new**. If the name leads to an object when the log reaches it, that
+object's list stays, and the delta's is dropped. A Create also says how it was judged: as
+new, or as new content of file F. If it was new content and the log meets no object
+there, the object is made anew with **what is inherited only**. Its author had no right
+to make it and gets none by it. The log cannot refuse it: it may have been acknowledged.
+If the log meets another file there, that file's list stays, as in every case. A change
+of rights is its own
+entry of the log, for one file, by name and file as a rename is, and holds only
+while the name leads to that file. Every replica decides alike, since the hydrator
+has both.
+
+**Owner and mode.** The owner is the first identity that the list's creator's entry
+names. The mode is computed: owner bits from what the owner may do, group bits from
+the entry of the first group, others from `every` and `anyone`. For a file, `r` is `read`
+and `w` is `write`; for a directory `r` is `list`, `w` is `add` and `x` is `pass`. `x` of a
+file is kept and decides nothing: a server cannot tell running from reading. `delete` and
+`rights` are not in a mode. **Setting a mode writes `every` for the others and never makes
+an entry for `anyone`**, so that `chmod 644` does not open a file to requests without an
+identity; it removes one that gives more than the mode shows. A mode that gives the others
+more than the group writes an entry for the group that denies. Setting a mode rewrites
+these three and removes every other allow entry that gives more than the new mode
+shows, so nobody keeps a right that `ls` hides (`I-Acc7`). One exception, as in the
+usual NFS servers: a mode without `w` for the owner does not take `write` from them,
+because programs make a file read-only and then write it through the handle they
+have. It gives them nothing: they have `rights` and could take it. An `open` for
+writing is refused by the mode all the same. `chown` needs `rights` and replaces the
+creator's entry. The audit log says who did it, so that a file cannot be made to
+look like the work of somebody who did not write it.
+
+### D6. What each operation needs
+
+"Dir" is the nearest directory above the name, by the rule of D5. `pass` on the
+namespace and on every directory above is always asked, too. The last column is **the
+name that a policy (D9) is asked on**; `a/` is a directory's name, with the slash, and
+the empty name is the namespace's root. A policy knows only names, not which of them are
+directories, so for it the directory of `secret/k` is `secret/`, whether anybody made one
+or not.
+
+| Operation | S3 | POSIX, native | Needs | Policy is asked |
+|---|---|---|---|---|
+| read content | GET | READ, SEEK, READLINK, GetObject, a layout for reading, a key for client-side decryption | `read` on the object | `read` on its name |
+| attributes | HEAD | GETATTR, LOOKUP, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
+| names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix |
+| new object | PUT, start and complete an upload | CREATE, OPEN with create, SYMLINK, PutObject | `add` on dir | `add` on the new name |
+| new directory | | MKDIR | `add` on dir; `rights` too, if something is below the name | the same, on the new name with a slash |
+| new content | PUT, start and complete an upload | WRITE, truncate, COMMIT, Fsync, ALLOCATE, a write lease, a layout for writing | `write` on the object | `write` on its name |
+| remove | DELETE, DeleteObjects (each) | REMOVE, RMDIR, DeleteObject | `delete` on the object | `delete` on its name |
+| rename | | RENAME | `delete` on the source; `add` on the new dir; `delete` on what is replaced; `rights` on the new dir if a directory gets something below it | `delete` **and `read`** on the old name; `add` on the new; `delete` on what is replaced |
+| times, size as in truncate | | SETATTR | `write` | `write` on the name |
+| read the list | GetObjectAcl | ACL attribute, native verb | `read` on the object, or `rights` | the same right, on the name |
+| change the list, mode, owner | | SETATTR, native verb | `rights` on the object | `rights` on the name |
+| upload a part, abort, list parts | UploadPart, Abort, ListParts | PutPart, AbortMultipart | what completing it needs, and that the requester started it; of an unidentified one any other unidentified request may go on | as completing it |
+| lock | | LOCK, LOCKU, LOCKT | `read` for a shared lock, `write` for an exclusive one | the same right, on the name |
+| renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LAYOUTRETURN, CLOSE, LAYOUTCOMMIT | that the requester holds it; to renew it, also what getting it needs | as getting it |
+| the namespace's list and policy | Get/Put/DeleteBucketPolicy | native verb, `kiseki-admin` | `rights` on the namespace | `rights` on the root |
+| make a namespace | CreateBucket, first use of a name | native verb | the tenant's list of who may, D8 | none is there yet |
+| remove a namespace | DeleteBucket | | `delete` on the namespace; it is empty (as today) | `delete` on the root |
+| see that a namespace exists, how full it is, where its data servers are | HeadBucket, ListBuckets, GetBucketLocation | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO, GetTopology | an identity, or any entry for `anyone` in its list | nothing |
+| whether the tenant's key is there | | GetTenantKeyState | a credential of the tenant | nothing |
+| workflows and hints | | the advisory calls | a credential of the tenant, as today: they are told of no object's name, and `I-WA3` answers for them | nothing |
+
+- **The table is checked.** A gate takes the operations from `GatewayOps`, the native
+  service's definition and the list of NFS procedures, and fails on one that has no row
+  here. LINK is not supported and stays so. Copying is answered 501 today; when it is
+  built it needs `read` on the source and what a PUT needs.
+- **Why a rename asks a policy for `read` on the old name.** "Nobody reads `secret/*`"
+  would otherwise be passed by renaming a file out of `secret/`. Lists do not need it:
+  the file's list moves with it, or is written down by the rename (D5).
+- **Why `pass` shows a directory's attributes.** A client that may read `d/x` has to look
+  up the root and `d` first. If those were hidden, what S3 permits could not be reached
+  over NFS or FUSE. What is shown of a directory to somebody who may only pass is that it
+  is there, its owner, mode and times, and not its entries.
+- Uploads and leases get the name that they are for, and the requester, both sealed. An
+  S3 upload has a name when it starts; the native API gets one, and an upload without
+  a name is refused. A lease names the tenant and an inode number today.
+- `x-amz-acl` and `PutObjectAcl` answer as AWS does for a bucket with ACLs switched
+  off: `AccessControlListNotSupported`, `bucket-owner-full-control` accepted.
+- **Judged for each operation**, open files, handles, layouts and leases included.
+  The server keeps no "was allowed" for a client. A data server judges each READ by
+  the requester of its own connection; the handle's MAC says what it is for, not
+  who may.
+- **Bytes that the server holds back** (NFS WRITE until COMMIT). There is one image for
+  each file, as today, and it says which ranges came from whom. A WRITE is judged when it
+  arrives, after the POSIX floor, and again when it is stored, as a write of the one who
+  sent it, whoever caused the flush. For the second judgement the identity counts as it
+  was at the WRITE: a token that expired in between ended no right. Ranges of somebody
+  who may not write any more are left out, the others are stored. **A WRITE that touches a
+  range of another requester's that is not stored yet has that one stored first**, so what
+  is left out never lies over somebody else's bytes. When something is left out, the
+  file's write verifier changes, so every client's COMMIT tells it to send again what it
+  has not seen committed, and the one who lost the right is then refused at the WRITE. The old content that a partial write is laid over is
+  read by the server for that, is part of `write`, and is shown to nobody by it. Whoever
+  may read the file sees what is not stored yet, as today.
+- **The same request again.** A server that has made a change and is asked for the same
+  once more (a retried REMOVE, RENAME, exclusive CREATE, or completion) looks for that
+  first and answers as it did then. Otherwise a second DELETE would be refused, since what
+  is gone gives nobody a right. The memory of what was done is kept per requester, not
+  per tenant.
+- An upload is judged when it starts and again when it is completed.
+
+**A refusal** (`I-Acc5`) is told to whoever may know that the thing is there: who may
+`read` it, `list` the dir of what refused, or `pass` it if it is a directory. S3: 403 `AccessDenied`; POSIX: `EACCES`.
+Everybody else gets exactly the answer for a name that is not there: GET and HEAD 404,
+DELETE 204, POSIX `ENOENT`, and for a PUT 403, which is also the answer where the
+requester may not `add`. So nobody is told that a thing is gone and can go on reading it.
+Whoever may `add` to a dir and neither `list` it nor `read` the object can still learn
+that a name is taken, because the write is refused. That is so in every system with such
+directories; who cares gives each writer a directory. The refusal is decided after the
+same lookups and waits as the answer for a missing name.
+
+### D7. Which state a request is judged by
+
+**A read** is judged by the row that it is answered from: the name, the row, its
+list and the rows of the directories above are taken from the store in one snapshot,
+then content is fetched for that row. If the name is looked up again, it is judged
+again. How recent the snapshot is, the floors say that exist: I-V3 for POSIX,
+`I-CS2` for S3.
+
+A file and a directory above it can be in two shards, and a node can have applied more of
+one than of the other, under either floor. People rely on order in both directions: they
+close a directory and then write into it, or clean a file and then open its directory. So
+**the snapshot has to have everything that the writers of its rows had seen**:
+
+- Each delta carries **the positions that its own request was judged by** (the rights
+  barrier's answers, below) for other shards than its own. For a file those are the shards
+  of the directories above, usually none. For a directory, made or given a new list, they are
+  all shards of the namespace, since what is below can be in any of them; that change meets
+  I-V3's barrier. The namespace's own list and policy carry them, too.
+- The row keeps the **highest** position for each shard, not those of its last delta, which can
+  have been judged earlier than the one before it.
+- A reader takes one snapshot of the name, the row, its list and everything above. If one
+  of these names a position that the node has not applied, it waits for that shard, as long
+  as the floors allow, and takes **the whole snapshot anew**. When nothing is missing it
+  judges and answers from it. If that takes longer than the floors allow, the answer is 503.
+- *After a split or a merge* a row can name a shard that is gone. The base of a shard that
+  was cut from it, and the join in the one that took it over, say from which shard and up to
+  which position. Having applied that is enough. If the node does not know the shard, or
+  what became of it, its map is old: it confirms the control plane first.
+- *A restore* clears the positions in the rows that it makes, since they are of other logs.
+
+This uses no clock. A read waits longer only when the node is behind on something that a
+writer had already seen.
+
+**A change** must see every change of rights that was acknowledged before it began
+(`I-Acc3`). Those are of two kinds:
+1. New lists and removals are acknowledged once they are in the log. A tip
+   confirmed by the leader covers them.
+2. New objects are acknowledged over S3 before they are in the log (ADR-047). If a
+   PUT did not see one of these, it would be judged as making a new object, by `add`,
+   and overwrite somebody else's.
+
+So a **rights barrier** is asked of the leader of each shard that has the name or one of
+the names above it: *the position that has every change of rights to these keys that was
+acknowledged before now.*
+
+- The leader gathers intents as for I-V3's barrier, its recovery round after an
+  election included, but waits only for pending intents with one of the given
+  `hashed_key`s, and confirms its tip. Usually no such intent is there. Requests that
+  arrive during a round share the next one.
+- **A leader refuses a key that its shard does not have now.** The asker then confirms the
+  control plane, routes anew and asks again. A node that has not heard of a split or a
+  merge would otherwise be told, truthfully and uselessly, that the old shard has nothing.
+- The asking node waits until it has applied those positions, takes the snapshot and
+  judges.
+
+**When it is judged.** The judgement that counts is taken **after the body has arrived**
+and before the change is recorded as an intent or in the log. The barrier starts when the
+last part of the body is there and runs beside sealing and storing the chunks, whose
+references are given up if the answer is no, as a write that failed for another reason
+does today. So what a right that is withdrawn while a long
+upload runs still permits is one barrier long. In addition, the request's headers are
+judged by what the node has at hand, to spare a hopeless body: if that says no, the
+barrier is asked, and only its no is an answer.
+
+- POSIX changes and deletes meet I-V3's barrier already, which covers more. An NFS WRITE
+  that is held back does not, so it is given the floor when it arrives (D6).
+- New objects are acknowledged early over S3 and by the native API's object calls.
+- Whether the object is new, by which it was judged, is not trusted by the log: the
+  rules of D5 hold either way.
+- New content counts as a change here, too. An overwrite makes the object anew if it was
+  removed (D5), so a later request has to see it.
+- **Cost:** one round to the leader of each shard that has the name or a name above it, at
+  the same time; in a namespace of one shard, that is one. To be measured before the step
+  that switches it on is merged: three nodes, small PUTs, one shard and four, a name at
+  depth 1 and 5, median and p99. The numbers go into this ADR. If the median grows by
+  more than a quarter, the barrier starts with the headers for bodies that are complete
+  by then.
+
+**The namespace's list and policy** come from the node's copy of the control plane,
+confirmed no more than `δ_Z` = 60 s before the request began; for reads, the stricter
+of that and what the staleness floor asks for. **A copy that is older is not used**:
+503, neither served nor refused (F-Acc3).
+
+### D8. Namespaces and defaults
+
+The tenant has two settings that its admin makes: **who may make a namespace** (a
+list as in D5 with the right `add`), and the **list that a new namespace gets**
+besides its creator's entry.
+
+| | who may make one | a new namespace's list |
+|---|---|---|
+| default | nobody but the tenant's admin | the creator's entry: all seven rights, for things made below too |
+| `KISEKI_PROFILE=dev`, bootstrap tenant, plaintext | `anyone` | `anyone`: everything |
+
+The second row is **worked out, not stored**: the node uses it where a tenant has no
+settings and the profile is `dev`, and says so at each start. Under `production` it does
+not exist, whatever the cluster ran with before. As inheriting copies entries into what is
+made, a cluster that is turned from `dev` to `production` has objects that are open to
+anyone in the tenant. The documentation says so, and `kiseki-admin rights open`
+lists them.
+
+**Until step 5** nobody can be identified over S3. Until then the second row's list also
+holds, under every profile, for a tenant **without a provider**, again worked out at each
+request, **and without `rights`**: lists and policies are the tenant admin's alone to set
+in this time. Otherwise a workload could write itself into a list and stay there. It is not inherited into rows: an object made in this time gets no list, and by
+D5's rule for a row without one it has what the namespace gives at the time that it is
+asked. So nothing stays open when the defaults come into force, and what is there from
+before is the tenant admin's to give. With step 5 the exception goes. NFS clients are
+unidentified until steps 8 and 9, and need an entry for `anyone` from then on.
+
+The tenant's admin may make namespaces and has no right to what is in them. An
+admin's certificate has `rights` everywhere by office, over lists and policies, and
+nothing else, except to name or remove an object without a name (D1, `I-Acc10`). A namespace
+that has no list gives nobody anything.
+
+**Access keys of ADR-058 stay.** They are unidentified, so they do nothing until the
+tenant's admin gives `anyone` a right. That is the switch; there is no second
+one.
+
+### D9. Policies
+
+A policy narrows, belongs to the namespace, is asked on every protocol, and is
+refused when it is stored if it cannot be judged everywhere (owner).
+
+- Written as an S3 bucket policy, at most 20 KiB and 100 statements: `Effect`,
+  `Principal`, `Action`, `Resource`. **It is asked on the names in D6's last column, for
+  each right that is needed.** So `Resource` can be a prefix of keys, and counts for
+  objects that do not exist yet. A statement that denies wins; otherwise one has to
+  allow; none is no.
+- **Listing** is asked for every directory between the one that is listed and the name that
+  would be shown, each by its name with the slash and by the names alone (D6). `Resource`
+  of the bucket itself means, for `s3:ListBucket`, the root and every directory in it, as in
+  AWS; a prefix narrows it. So a statement that denies listing `secret/*` hides `secret/k`
+  from a listing of the root as well, over S3 and over READDIR, although nobody ever made
+  a directory `secret`.
+- `Principal`: `"*"`, which is `anyone`, as in AWS, or `{"Kiseki":
+  ["identity/<issuer>#<subject>", "group/<issuer>#<name>", "every"]}`. The first `#` ends
+  the issuer, which has none (D2). A principal of AWS is refused, since nobody here is one.
+- **A statement that denies applies to every request without an identity**, whomever it
+  names (D3). So `Allow *` with `Deny identity/…` cannot be passed by leaving the token
+  out. It also means that such a policy shuts out NFS until steps 8 and 9, and long-lived
+  access keys. The answer to storing one says so.
+- `Action`: `s3:GetObject` is `read`; `s3:PutObject` is `add` and `write`;
+  `s3:DeleteObject` is `delete`; `s3:ListBucket` is `list`; `kiseki:ChangeRights` is
+  `rights`; `s3:*` and `*` are all. An action of S3 that Kiseki doesn't have is
+  refused.
+- A renamed file is asked about by its new name from then on. D6 says what the rename
+  itself needs.
+- `pass` is not asked of a policy: it is about ways, and the policy sees the name.
+- `Condition`, `NotPrincipal`, `NotAction`, `NotResource`, and any field that is not
+  known are refused with 400 that names it. Conditions on time, address and transport
+  could be judged on every protocol; they are left for when somebody needs one.
+- `Resource` must be this bucket or keys of it, `*` only at the end.
+- A statement without a principal, an action or a resource is refused: one that denies
+  would deny nothing.
+- A policy that would let nobody through is stored: the tenant's admin can always
+  change it.
+- The documentation says in its first sentence that this differs from AWS, where a
+  bucket policy can also give rights.
+
+### D10. Records
+
+- A change of a list, a policy, a provider, the tenant's settings or the moment
+  before which sessions do not count is a policy change (`I-A7`): recorded in the
+  tenant's audit log, with the identity, **before** it happens. The operator's view
+  has that something changed, not whom or what it names (`I-A3`, `I-Acc8`).
+- A refusal for want of a right is a policy-enforcement denial (`I-A7`). It is of the
+  deferred class (D29b). Equal ones (identity, namespace, operation, kind of refusal)
+  within 10 s are one record with a count and the first object's id, so nobody can
+  fill the audit log with them.
+- A session's record names the provider and the id of the signing key that vouched, and so
+  does a denial, since an admin can put in a key of their own (`I-Acc10`).
+- Operations carry the identity once `I-NG7` is built.
+
+### D11. Client caches
+
+The disk cache of a FUSE mount or SDK is kept apart per identity, by a key derived
+from issuer and subject, and a mount of another identity does not open it. An open
+is asked of the server every time. Pages of a version that was read with a right may
+be shown to the same identity again without asking, until the file is opened anew
+(`I-Acc6`).
+
+## Steps
+
+Each has its failing tests, its mutants, a review and a pull request.
+
+| | What | Lemmas |
+|---|---|---|
+| 1 | Kernel, types, Anneal unit, bridges. Nothing calls it | I-Acc4 |
+| 2 | The list in the log, the store, splits, merges, snapshots; the change of rights as an entry | I-Acc7 |
+| 3 | The requester in every operation, with the gate on D6's table; objects by their names only; snapshot, rights barrier, decision, refusals; the control plane's settings and lists; dev defaults. before it, the admin's call for objects without a name (D1). Until step 5 the exception of D8 | I-Acc2, 3, 5 |
+| 4 | Providers, tokens, native API, FUSE, client cache | I-Acc1, 6 |
+| 5 | Short-lived S3 keys. The exception of D8 ends | I-Acc1 |
+| 6 | Policies | I-Acc4 |
+| 7 | Owner, mode and ACL attribute over NFS and FUSE | I-Acc7 |
+| 8 | NFSv3 and NFSv4: a certificate made from a token, with an amendment here | I-Acc1 |
+| 9 | NFSv3 and NFSv4: Kerberos, with an amendment here | I-Acc1 |
+
+A lemma is ENFORCED when every surface that exists asks it, so I-Acc1 to 3 and 5 not
+before step 9. Before that the obligations' rows name the surfaces that have
+it, and stay WIRED.
+
+## Alternatives
+
+- *Judge in the log.* An S3 write is acknowledged before the log has it. A refusal
+  there loses an acknowledged write (G52).
+- *A lease on rights at each node*, revoked before a change is acknowledged: no round
+  per write, but a change of rights would wait for every node, or for a lease to run
+  out when a node is away. Changes to rights are rare, so it may be worth it later;
+  the barrier's interface allows it.
+- *Store sessions in the control plane.* Every login would be a write to the
+  control-plane group, and every S3 request would need the record.
+- *Certificates of the cluster's CA with an identity.* The operator of the CA could
+  then act as anybody in a tenant, against I-T4. As it is, a tenant certificate that
+  the operator makes is unidentified and has no rights.
+- *Policies that give rights,* as in AWS: a second way to be let in, which a
+  directory's owner cannot see from its list. The owner decided against it.
+
+## What this does not do
+
+- It does not protect against whoever is root on the machine that a credential is on
+  (A-Acc4), or against the tenant's own provider (A-Acc1).
+- It does not hide from one identity that another one is active (D12 (c)).
+- **A tenant's admin can act as anybody in the tenant**: they set who vouches, so they can
+  enter a signing key of their own and make a token for any name. **So can whoever can make
+  a certificate of the cluster's CA with `OU=tenant-admin`.** It was so before (D41). Both
+  are recorded in the tenant's audit log, as a change of the provider and with the key's id
+  in each session. A tenant that must not trust its operator with this needs a CA of its
+  own, which is not planned.
+- **Restoring a backup brings back the lists of its time**, as it brings back the content.
+  The restore is recorded, and its documentation says to look at the rights.
+- Two requests at the same time may each be judged as if the other had not happened
+  (clause (Z)). D5 says what the log does with them.

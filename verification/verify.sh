@@ -275,6 +275,10 @@ THEOREM_MODULES=(
   TheoremNLemmas
   TheoremNDerivation
   TheoremNReference
+  TheoremAccess
+  TheoremZLemmas
+  TheoremZDerivation
+  TheoremZReference
   TheoremProgress
   TheoremMain
   BridgeKeyEnvelopeSeparation
@@ -388,6 +392,15 @@ REPLAY_DECLS=(
   Kiseki.Theorem.names_item_is_needed
   Kiseki.Theorem.rev1_breaks_N
   Kiseki.Theorem.rev1_other_lemmas
+  Kiseki.Theorem.clause_Z
+  Kiseki.Theorem.policy_narrows
+  Kiseki.Theorem.admin_only_rights
+  Kiseki.Theorem.closed_directory
+  Kiseki.Theorem.unidentified_least
+  Kiseki.Theorem.ref_ZLemmas
+  Kiseki.Theorem.z_witness
+  Kiseki.Theorem.everybody_breaks_Z
+  Kiseki.Theorem.open_other_lemmas
   Kiseki.Theorem.policy_falsifies_no_clause
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L3
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5

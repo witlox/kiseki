@@ -5,6 +5,8 @@
 **Deciders**: Architect (diamond workflow: architect → adversary gate 1 → implementer)
 **Context**: Phase 14 closed; perf-cluster spin-up gated on pNFS completeness (ADR-013, RFC 5661, RFC 8435, RFC 9289)
 
+**Amendment, 2026-12-26:** the handle says what a READ is for, not who may. Once ADR-059 is built, the data server judges each READ by the requester of its own connection.
+
 ## Revision history
 
 - rev 1 (2026-04-27): initial proposal. Returned by adversary with 4 blocking findings.

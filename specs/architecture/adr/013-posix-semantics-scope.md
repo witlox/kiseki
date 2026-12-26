@@ -99,7 +99,7 @@ object that can have several names in the log. See
 | Operation | Reason |
 |---|---|
 | mmap (shared, writable) | Distributed shared writable mmap requires page-level coherence — not tractable for a distributed system at HPC scale. Read-only mmap is supported. **The FUSE client returns ENOTSUP with a log message: "writable shared mmap not supported; use write() instead."** |
-| ACLs (POSIX.1e) | Unix permissions only (uid/gid/mode). POSIX ACLs add complexity without significant benefit for the target workload. Revisit if needed. |
+| ACLs (POSIX.1e) | Not in this form. **Amended 2026-12-26 (owner):** each object has a rights list in the manner of NFSv4 ACLs, and owner, group and mode are a view of it, ADR-059. Before that nothing was enforced: `chmod` was stored nowhere |
 | chroot, pivot_root | Filesystem-level operations, not meaningful for FUSE mount |
 
 ## Consequences
@@ -107,7 +107,7 @@ object that can have several names in the log. See
 - mmap restriction documented prominently (HPC users expect it)
 - Read-only mmap works (useful for model loading)
 - Writable mmap requires application changes (use write() instead)
-- No POSIX ACLs simplifies the permission model
+- ~~No POSIX ACLs simplifies the permission model~~ Overridden 2026-12-26, ADR-059
 
 ## Write-ack consistency (ADR-047 amendment, 2026-05-29)
 

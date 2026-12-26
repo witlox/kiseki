@@ -19372,3 +19372,108 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
 - *Lean:* one more conjunct in the decision kernel, and a theorem that adding a policy never permits more.
 
 **Owner, 2026-12-26: "agreed on the bucket policy proposal".** Decided, as written above: a policy narrows what the ACLs give and never widens it; it belongs to the namespace and every protocol asks it; what can't be judged everywhere is refused when it is stored; no policy means no further limit.
+
+## Identities and rights inside a tenant: the analyst's text and the first half in Lean (2026-12-26)
+
+**Lemma:** six new ones, `I-Acc1` to `I-Acc5` and `I-Acc7`, clause (Z), all UNBUILT (#117). The gate reads 24 ENFORCED, 18 WIRED, 9 UNBUILT of 51. Nothing that was built has moved.
+
+**Written (analyst):** clause (Z), D16–D18, the family `I-Acc`, G52, terms, assumptions A-Acc1 to A-Acc5, failure modes F-Acc1 to F-Acc4, and `specs/features/access-control.feature`, all of it deferred.
+
+**Written (Lean):** `TheoremAccess.lean` (the layer and the clause), `TheoremZLemmas.lean` (generated), `TheoremZDerivation.lean`, `TheoremZReference.lean`. `kiseki_safety` now has (Z) in it. `z_witness`: one identity is shown an object, another of the same tenant is refused it. `everybody_breaks_Z`: today's system meets every other lemma of (Z) and violates it.
+
+**What stating it in Lean found in the first draft** (all mended):
+1. *A directory can lie in another shard than the file in it.* The draft judged a request by one prefix of one shard, so a directory there that refuses would have been passed over. Now each shard has its own prefix, all recent enough.
+2. *An overwrite could undo a change of rights.* It is acknowledged over S3 before the log orders it. If it brought along the list that it was judged by, it would put back a right that was withdrawn in between. So the log keeps the list, and `I-Acc7` became a safety lemma (it was planned as a refinement).
+3. *A refusal could be a lie.* Nothing forbade "there is no such object" as the answer to somebody who may read it.
+4. *Making an object needs a right on its directory,* not on itself. What is needed is now pairs of a right and what it is on.
+5. *The tenant's admin had no right to change rights* in the definition, against the owner's decision. They have that one by office, and `admin_only_rights` shows that it is the only one.
+
+**This corrects an entry above:** the log does not judge rights ("so the log judges it, as it judges conditional writes"). An S3 write is acknowledged before the log has it, and (D) forbids refusing it then. Admission judges, by rights that cover every change acknowledged before the request began.
+
+**A gate that could not fail:** `lemma-obligations` had its own list of clauses, so it passed with 45 lemmas while section 5 had 51. It now takes the list from `lemma-index.py` and fails on a row that it does not know.
+
+**Analyst defaults (the owner may reverse):** the namespace's own list counts like its policy, within 60 s; that a namespace exists is no secret inside its tenant; of two requests that make one object at the same time each may be judged as if the other were not there yet, so the content can be the one's and the list the other's.
+
+**Next:** the architect's ADR-059, then gate 1. For the architect: how an NFS client shows an identity; how lists and policies reach every shard in time and what that costs a request; the table of what each operation needs; the default rights in the dev profile; who may make a namespace; how a token is exchanged for a derived key; how signing keys get into a cluster without a way to the outside; whether long-lived access keys stay on.
+
+### ADR-059, proposed (architect, 2026-12-26)
+
+Written: `specs/architecture/adr/059-identities-and-rights-inside-a-tenant.md`, with pointers in ADR-013, -014, -023, -038, -042 and -058. **Gate 1 is next; no code before it.**
+
+- *Found while designing:* reads need no new wait, since I-V3's and I-CS2's floors already confirm every shard of the namespace. An S3 write needs one, the **rights barrier**: a new object is acknowledged before the log has it, and a second writer who did not see it would be judged as making a new one and overwrite somebody else's.
+- *Lean, corrected:* a policy is asked of the name that the request is about, not of the directory. Otherwise a policy on `logs/*` could not speak of an object that does not exist yet.
+- *Text, corrected:* `I-Acc7` leaves the owner their `write` when a mode takes it, as NFS servers do; programs make a file read-only and then write it. The clause says now that whoever may add to a directory but not list it learns that a name is taken.
+- *Architect defaults (the owner may reverse):* signing keys are put in by the tenant's admin, and the cluster fetches them only from hosts that its operator permits; short-lived S3 keys come from the call that the AWS tools make by themselves, 1 h, at most 12 h; only the tenant's admin makes namespaces unless they permit others; a new namespace is its creator's alone; the dev profile gives the unidentified everything, written down and warned about; policies without conditions at first.
+- *The owner's question:* what NFS clients show, a certificate made from a token (recommended) or Kerberos. It is the last step and blocks nothing. Until then NFS is unidentified.
+
+**Owner, 2026-12-26: NFS gets both,** a certificate made from a token and Kerberos ("nfs should be able to have both right? because we have nfsv4 and nfsv3?"). This answers the question above. The two do not divide by version: both work below NFS, so each serves v3 and v4. Architect default: certificate first (step 8), Kerberos after it (step 9).
+
+### Gate 1 of ADR-059: rev 1 did not pass (2026-12-26)
+
+A fresh reader found 17 faults in rev 1, one critical, seven high. All are taken up in rev 2, and the changed parts go through gate 1 again. **No code before that.**
+
+| | Found | Now |
+|---|---|---|
+| F1, critical | An object can be reached by its id. A replaced version stayed readable, with its old list | an id counts only while a name leads to the object now, and is judged by that name; nameless objects are no longer made |
+| F2 | Renaming an empty directory onto a prefix of S3 names took them over, without the right to | whoever puts a directory on a name with something below it needs `rights` above; only directories stand above a name |
+| F3 | A session made on a node that lagged behind outlived the removal of the key that vouched for it | making one asks the control plane now; the session has the token's `iat`, the key's id and an epoch, compared at each use |
+| F4 | A PUT was judged before its body, which can take hours; an overwrite of what had been deleted made its author the owner | judged after the body; the log then gives only what is inherited |
+| F5 | After a split the old shard's leader would answer, and nothing was said of a deep name's cost | a leader refuses a key that it does not have; cost stated and to be measured |
+| F6 | Whoever could read a file and not list its directory was told that their delete had worked | whoever may read it is told the truth. Clause, `I-Acc5` and Lean changed |
+| F7 | On which name a policy is asked was open for listings and renames | a column in the table |
+| F8 | A deny was passed by leaving the token out | a list or policy that gives the unidentified what it denies an identity is refused when it is set |
+| F9 | The defaults for the time before S3 identities would have stayed in objects for good | worked out at each request, stored nowhere |
+| F10 | A closed directory in another shard was up to 5 s old, and content written after the closing was shown | directories are never older than the content shown. Clause, `I-Acc2`, `I-Acc9` and Lean changed |
+| F11 to F13, F15, F17 | the NFS write buffer, the native proxy, operations without a row, three false sentences about the code, a login door that anybody could hold shut | ADR rev 2 |
+| F14 | In Lean what is above a name was read from the view being judged, so a missing directory was not missed; the reference never met a closed directory | it is told by the name; `closed_directory` is a theorem about the decision; what is not modelled is said in `theorem.md` |
+| F16 | A tenant's admin, or whoever has the cluster's CA, can vouch for any name | not prevented, now said in `I-Acc10` and the ADR, and recorded with the key's id. **The owner is told** |
+
+**A defect of today that came out of F12:** the append forwarder dials the leader without TLS, so on a cluster with TLS every node that does not lead a shard fails its deletes, conditional writes, completions and POSIX writes. Recorded on 2026-12-20 and not fixed then. Being fixed on branch `fix/forward-over-tls`.
+
+### Gate 1 again: rev 2 did not pass either (2026-12-26)
+
+Another fresh reader: 13 of the 17 findings closed, four only partly, and 12 new ones, three of them High. Rev 3 takes all of them up. Step 1 may start by that review; the changed parts are read a third time first.
+
+| | Found | Now |
+|---|---|---|
+| N1, High | A row without a list has rights by where it is, so whoever may delete it moved it to where they may read | a rename writes the list of the old place into the row |
+| N2, High | A policy that hides `secret/*` was not asked if nobody made a directory `secret` | a policy is asked by names alone, for every directory between |
+| N3, High | A PUT of `a`, judged before `mkdir a`, took the directory's name and opened what it had closed | the directory keeps the name; the write counts as replaced. Clause text and `I-Acc7` |
+| N4 | "Directories no older than the content" was judged by a time that a rename does not change, and a second look at the row undid it | no clock: a delta carries the positions of the directories' shards that it was judged by, and a reader waits for them. All surfaces |
+| N5 | Who may only pass a directory could not look it up, so a mount could not reach what S3 permits | `pass` shows a directory's own attributes. Clause, `I-Acc5`, Lean |
+| N6 | Each change of a provider's keys ended all sessions | a key that is gone ends what it vouched for; the epoch is for the rest |
+| N7 | Before step 5 any workload could have written itself into a list for good | that interim list has no `rights` |
+| N8 | A list that is only silent about somebody was passed by leaving the token out | the unidentified have what is given to `anyone`, and every entry that denies applies to them. Then they never have more than every identity: theorem `unidentified_least`. Nothing has to be refused when a list is set |
+| N9 | Objects without a name would have been removed by the operator | only the tenant's admin names or removes them; nobody else ends acknowledged data |
+| N10 | Leaving one writer's ranges out of the NFS buffer lost another's bytes | an overlapping range is stored first, and the write verifier changes |
+| N11 | Lean asked less than the text for a directory put on names, and for writes that make an object anew; and too much for a change of rights beside an overwrite | `coversBelow`; `covers` speaks of every change; a new list leaves the content alone. What is not modelled is said in `theorem.md` |
+| N12 | Chunks of a refused PUT stayed | given up as those of a failed write are |
+
+- *Architect defaults (the owner may reverse):* the entry `anyone` in place of one for the unidentified, and that every deny applies to a request without an identity. It means that a policy with a deny shuts out NFS until steps 8 and 9.
+- Not checked by the reviewers: NFS lock state, the advisory calls, backup restore, the admin web routes, ADR-033, -040, -044 and -047 for contradictions. To be looked at in the step that touches them.
+
+### Gate 1 passed (2026-12-26)
+
+Third reading, of rev 3. **Passed for step 1; for steps 2 and 3 on condition of text changes, and those are in rev 4.** ADR-059 is accepted as a design. Steps 4, 5 and 7 had conditions as well, and they are in rev 4, too.
+
+| | Found | Now |
+|---|---|---|
+| R1, High | A rename before step 5 wrote the interim list into the row, for good | while the interim list applies a rename writes nothing down; step 5 has a test for it |
+| R2 | "First the row, then the directories" showed a file's old content by a directory that was opened later | one snapshot that has everything the writers of its rows had seen, or a whole new one. The mirror case across shards, which the reviewer would have documented, is closed by the same rule: a directory's row names the positions of all shards |
+| R3 | The last delta can know less than the one before it; splits, merges and restores were open | the row keeps the highest position for each shard; what a cut, a join and a restore do is said |
+| R4 | The next fetch brought back a key that the admin had removed | a removal is remembered; a fetch without a usable key has failed |
+| R5 | An acknowledged PUT that meets a directory answers 404 afterwards | D1: such a write applies as nothing. Said to S3 users |
+| R6 | `chmod 644` could have opened files to requests without an identity | a mode never makes an entry for `anyone` |
+| R7 | A replaced version can't be told from an object that never had a name; the admin's removal is a right by office | said in ADR, `I-Acc10` and D18 |
+| Lean | Object reads owed new content that is not in the log yet; a new list on a directory owed what is below it | `covers` tells the two apart; the mirror case is a conjunct of `I_Acc2` |
+
+- The rule about shards in both directions is mine and came after the third reading. Step 2's review has it on its list.
+- *Not checked by anyone yet:* what a restore does with shard ids; how NFS clients take a verifier that differs by file; whether the control plane's leader has the tenant's key that it needs to seal fetched settings. Steps 2, 3 and 4 start with these.
+
+**Amended by the review of step 1** (same day), where clause and ADR said different things. The ADR was right each time, and D18, `I-Acc4` and the model follow it:
+- A policy is not asked whether a directory lets somebody pass. Else nearly every policy would hide directories over NFS and FUSE, since no action of S3 gives `pass`.
+- Making something in a directory needs `pass` on that directory too, not only on those above it.
+- An entry of a list says whether it is for the thing itself. The model did not have that; a right that is only for what is made below would have counted for the directory.
+- What a node does not understand in a stored list or policy is an error and is not passed over.
+
+**Next:** this text as a pull request, then step 1 (kernel, types, Anneal unit, bridge).

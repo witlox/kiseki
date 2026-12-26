@@ -2,7 +2,7 @@
 """Phase 24 step 1: one obligation row per safety lemma, and no verdict
 above the evidence its row records.
 
-The theorem (`specs/theorem.md`) derives the safety clauses from 45 safety
+The theorem (`specs/theorem.md`) derives the safety clauses from its safety
 lemmas. Whether the shipped code meets each lemma is a separate question.
 This gate keeps the answer in one machine-checked table: the
 `lemma-obligations` section of `specs/architecture/enforcement-map.md`.
@@ -68,8 +68,10 @@ VERIFY_SH = ROOT / "verification" / "verify.sh"
 MUTANTS = ROOT / "verification" / "mutants"
 BEGIN, END = "<!-- lemma-obligations:begin -->", "<!-- lemma-obligations:end -->"
 VERDICTS = ["UNCHECKED", "UNBUILT", "PROVEN-ONLY", "WIRED", "ENFORCED"]
-SAFETY = ["T", "O", "D", "R", "I", "N", "A"]
 NONE = "—"
+# The rows of section 5 that are no safety clause. Any other row has to be one
+# that lemma-index.py checks, so a new clause cannot go unseen here.
+NOT_SAFETY = {"P", "C", "ρ", "Π"}
 
 
 def load(name: str, file: str):
@@ -81,8 +83,12 @@ def load(name: str, file: str):
 
 def safety_lemmas() -> dict[str, str]:
     """lemma ID -> its clause, from the theorem's section-5 table."""
-    _, rows = load("lemma_index", "lemma-index.py").table()
-    return {iid: c for c in SAFETY for iid in rows.get(c, ([], 0))[0]}
+    index = load("lemma_index", "lemma-index.py")
+    _, rows = index.table()
+    unknown = set(rows) - set(index.SAFETY) - NOT_SAFETY
+    if unknown:
+        sys.exit(f"lemma-obligations: section 5 has rows this gate does not know: {sorted(unknown)}")
+    return {iid: c for c in index.SAFETY for iid in rows.get(c, ([], 0))[0]}
 
 
 def unit_claims() -> dict[str, set[str]]:
