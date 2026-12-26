@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights_kernel.rs
++++ b/crates/kiseki-common/src/rights_kernel.rs
+@@ -33,7 +33,7 @@
+     } else if has_identity {
+         names_requester
+     } else {
+-        !allows
++        false
+     }
+ }
+ 

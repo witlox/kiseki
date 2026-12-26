@@ -14,7 +14,7 @@ fi
 # only an EMPTY unit list, so deleting 23 of 24 units would still have printed
 # "All 1/1 Anneal Receipt v3 files verified" and exited 0. A floor or a
 # self-derived count cannot detect its own erosion.
-EXPECTED_UNITS=26
+EXPECTED_UNITS=27
 
 # ---------------------------------------------------------------------------
 # 1. Zero-Duplication Gate: zero standalone/copied .rs files in verification/
@@ -28,7 +28,7 @@ fi
 echo "[1/5] Zero-duplication check passed (0 .rs files in verification/)."
 
 # ---------------------------------------------------------------------------
-# 2. In-Place Rust MIR Verification via Anneal (26 live production units)
+# 2. In-Place Rust MIR Verification via Anneal (27 live production units)
 # ---------------------------------------------------------------------------
 if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
   if [[ -n "${CARGO_ANNEAL:-}" ]]; then
@@ -50,7 +50,7 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
     "$@"
 
   # -------------------------------------------------------------------------
-  # 3. Cryptographic Receipt v3 Audit (26/26 verified & untainted)
+  # 3. Cryptographic Receipt v3 Audit (27/27 verified & untainted)
   # -------------------------------------------------------------------------
   echo "[3/5] Auditing Receipt v3 artifacts for zero taint..."
   python3 - "${SCRIPT_DIR}/batch.json" "${SCRIPT_DIR}/receipts" "${EXPECTED_UNITS}" "${SCRIPT_DIR}/.." <<'PY'
@@ -289,6 +289,7 @@ THEOREM_MODULES=(
   BridgeCrushPlacementKernel
   BridgeReclaimFenceKernel
   BridgeShardRangeKernel
+  BridgeRightsKernel
   BridgeNodeDrainKernel
   TheoremAll
 )
@@ -455,6 +456,10 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L14
   Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L17
   Kiseki.Theorem.BridgeShardRangeKernel.split_halves_partition
+  Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc4
+  Kiseki.Theorem.BridgeRightsKernel.policy_says_what_it_says
+  Kiseki.Theorem.BridgeRightsKernel.policy_least
+  Kiseki.Theorem.BridgeRightsKernel.rights_kernel_least
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
   Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
   Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf

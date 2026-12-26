@@ -1,0 +1,493 @@
+use proptest::prelude::*;
+
+use super::*;
+
+const IDP: &str = "https://idp.example";
+const RIGHTS: [Right; 7] = [
+    Right::Read,
+    Right::Write,
+    Right::Delete,
+    Right::List,
+    Right::Add,
+    Right::Pass,
+    Right::ChangeRights,
+];
+
+fn id(subject: &str, groups: &[&str]) -> Identity {
+    Identity {
+        issuer: IDP.into(),
+        subject: subject.into(),
+        groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+    }
+}
+
+fn user(subject: &str) -> Requester {
+    Requester::identified(id(subject, &[]))
+}
+
+fn one(subject: &str) -> Who {
+    Who::Identity {
+        issuer: IDP.into(),
+        subject: subject.into(),
+    }
+}
+
+fn group(name: &str) -> Who {
+    Who::Group {
+        issuer: IDP.into(),
+        name: name.into(),
+    }
+}
+
+fn entry(who: Who, allow: bool, rights: &[Right]) -> Entry {
+    Entry {
+        who,
+        allow,
+        rights: Rights::of(rights),
+        applies_to: AppliesTo::ITSELF,
+    }
+}
+
+/// A namespace that lets everybody through, with this policy.
+fn open(policy: Option<Policy>) -> NamespaceRights {
+    NamespaceRights {
+        list: vec![entry(Who::Anyone, true, &[Right::Pass])],
+        policy,
+    }
+}
+
+/// Whether `requester` has `right` on something with `list`, in an open
+/// namespace.
+fn on(list: &[Entry], requester: &Requester, right: Right) -> bool {
+    let place = Place::In {
+        list,
+        directories: &[],
+    };
+    granted(requester, right, place, &open(None), "x")
+}
+
+#[test]
+fn an_empty_list_gives_nobody_anything() {
+    for right in RIGHTS {
+        assert!(!on(&[], &user("alice"), right), "{right:?}");
+        assert!(!on(&[], &Requester::unidentified(), right), "{right:?}");
+    }
+}
+
+#[test]
+fn the_first_entry_that_names_the_right_decides() {
+    let list = [
+        entry(one("bob"), false, &[Right::Write]),
+        entry(one("bob"), true, &[Right::Read, Right::Write]),
+    ];
+    assert!(on(&list, &user("bob"), Right::Read));
+    assert!(!on(&list, &user("bob"), Right::Write));
+}
+
+#[test]
+fn a_group_is_for_its_members_and_a_provider_names_its_own() {
+    let list = [
+        entry(one("bob"), true, &[Right::Read]),
+        entry(group("staff"), true, &[Right::Read]),
+    ];
+    let reads = |who: Identity| on(&list, &Requester::identified(who), Right::Read);
+    assert!(reads(id("bob", &[])));
+    assert!(reads(id("alice", &["other", "staff"])));
+    assert!(!reads(id("alice", &["other"])));
+    let mut stranger = id("bob", &["staff"]);
+    stranger.issuer = "https://other.example".into();
+    assert!(!reads(stranger));
+}
+
+#[test]
+fn leaving_the_token_out_does_not_pass_a_deny() {
+    let list = [
+        entry(one("bob"), false, &[Right::Read]),
+        entry(Who::Anyone, true, &[Right::Read]),
+    ];
+    assert!(!on(&list, &user("bob"), Right::Read));
+    assert!(!on(&list, &Requester::unidentified(), Right::Read));
+    assert!(on(&list, &user("alice"), Right::Read));
+}
+
+#[test]
+fn an_entry_for_what_is_made_below_says_nothing_of_the_directory() {
+    let mut e = entry(one("alice"), true, &[Right::Read]);
+    e.applies_to = AppliesTo {
+        itself: false,
+        files: true,
+        directories: true,
+    };
+    assert!(!on(&[e], &user("alice"), Right::Read));
+}
+
+#[test]
+fn whatever_is_above_has_to_let_through_the_namespace_too() {
+    let list = [entry(Who::Every, true, &[Right::Read])];
+    let passes = [entry(Who::Every, true, &[Right::Pass])];
+    let ask = |directories: &[&[Entry]], namespace: &NamespaceRights| {
+        let place = Place::In {
+            list: &list,
+            directories,
+        };
+        granted(&user("alice"), Right::Read, place, namespace, "d/x")
+    };
+    assert!(ask(&[&passes, &passes], &open(None)));
+    assert!(!ask(&[&passes, &[]], &open(None)));
+    assert!(!ask(&[&[], &passes], &open(None)));
+    let closed = NamespaceRights {
+        list: Vec::new(),
+        policy: None,
+    };
+    assert!(!ask(&[&passes], &closed));
+}
+
+#[test]
+fn who_makes_something_in_a_directory_has_to_get_through_it() {
+    let add = entry(one("alice"), true, &[Right::Add, Right::List]);
+    let pass = entry(one("alice"), true, &[Right::Pass]);
+    let alice = user("alice");
+    assert!(!on(std::slice::from_ref(&add), &alice, Right::Add));
+    assert!(on(std::slice::from_ref(&add), &alice, Right::List));
+    assert!(on(&[add.clone(), pass.clone()], &alice, Right::Add));
+
+    let root = |list: Vec<Entry>, right| {
+        let namespace = NamespaceRights { list, policy: None };
+        granted(&alice, right, Place::Namespace, &namespace, "x")
+    };
+    assert!(!root(vec![add.clone()], Right::Add));
+    assert!(root(vec![add.clone()], Right::List));
+    assert!(root(vec![add, pass], Right::Add));
+}
+
+fn statement(who: &[Who], allow: bool, rights: &[Right], names: &[Names]) -> Statement {
+    Statement {
+        who: who.to_vec(),
+        allow,
+        rights: Rights::of(rights),
+        names: names.to_vec(),
+    }
+}
+
+#[test]
+fn a_policy_is_asked_by_name_and_right_and_its_deny_wins() {
+    let list = [entry(Who::Every, true, &RIGHTS)];
+    let everything = Names::StartingWith(String::new());
+    let policy = Policy {
+        statements: vec![
+            statement(
+                &[one("eve"), one("bob")],
+                false,
+                &[Right::Read],
+                &[
+                    Names::Exactly("pay".into()),
+                    Names::StartingWith("secret/".into()),
+                ],
+            ),
+            statement(
+                &[Who::Anyone],
+                true,
+                &[Right::Read, Right::List],
+                &[everything],
+            ),
+        ],
+    };
+    let namespace = open(Some(policy));
+    let ask = |who: &Requester, right, name: &str| {
+        let place = Place::In {
+            list: &list,
+            directories: &[],
+        };
+        granted(who, right, place, &namespace, name)
+    };
+    for who in ["eve", "bob"] {
+        assert!(ask(&user(who), Right::Read, "public/x"), "{who}");
+        assert!(ask(&user(who), Right::Read, "payroll"), "{who}");
+        assert!(ask(&user(who), Right::List, "secret/"), "{who}");
+        assert!(!ask(&user(who), Right::Read, "secret/x"), "{who}");
+        assert!(!ask(&user(who), Right::Read, "pay"), "{who}");
+    }
+    assert!(ask(&user("alice"), Right::Read, "secret/x"));
+    // It allows reading and nothing else.
+    assert!(!ask(&user("alice"), Right::Delete, "public/x"));
+    // Of a way it is not asked.
+    assert!(ask(&user("alice"), Right::Pass, "secret/"));
+}
+
+#[test]
+fn a_policy_gives_nothing_and_an_empty_one_refuses_everything() {
+    let all = Names::StartingWith(String::new());
+    let generous = Policy {
+        statements: vec![statement(&[Who::Anyone], true, &RIGHTS, &[all])],
+    };
+    let list = [entry(Who::Every, true, &[Right::Read])];
+    let ask = |list: &[Entry], policy: Policy| {
+        let place = Place::In {
+            list,
+            directories: &[],
+        };
+        granted(&user("alice"), Right::Read, place, &open(Some(policy)), "x")
+    };
+    assert!(ask(&list, generous.clone()));
+    assert!(!ask(&[], generous));
+    assert!(!ask(&list, Policy::default()));
+}
+
+#[test]
+fn the_admin_may_change_rights_everywhere_and_do_nothing_else() {
+    let closed = NamespaceRights {
+        list: Vec::new(),
+        policy: Some(Policy::default()),
+    };
+    let below = Place::In {
+        list: &[],
+        directories: &[&[]],
+    };
+    let admin = Requester::tenant_admin(id("root", &[]));
+    for place in [Place::Namespace, below] {
+        for right in RIGHTS {
+            let ask = |who: &Requester| granted(who, right, place, &closed, "x");
+            assert_eq!(ask(&admin), right == Right::ChangeRights, "{right:?}");
+            assert!(!ask(&user("root")), "{right:?}");
+            assert!(!ask(&Requester::unidentified()), "{right:?}");
+        }
+    }
+}
+
+#[test]
+fn nothing_prints_whom_it_names() {
+    let e = entry(one("alice"), true, &[Right::Read]);
+    let n = Names::Exactly("salaries".into());
+    let who = Requester::identified(id("alice", &["board"]));
+    let all = format!("{who:?} {e:?} {n:?} {:?}", group("board"));
+    for secret in ["alice", "board", "salaries", "idp"] {
+        assert!(!all.contains(secret), "{all}");
+    }
+}
+
+/// An older node reads what a newer one stored. It must not take the part that
+/// it knows for the whole.
+#[test]
+fn what_is_not_understood_is_an_error() {
+    let list = vec![entry(one("alice"), false, &[Right::Read])];
+    let stored = NamespaceRights {
+        list,
+        policy: Some(Policy {
+            statements: vec![statement(
+                &[group("staff")],
+                false,
+                &[Right::Write],
+                &[Names::Exactly("pay".into())],
+            )],
+        }),
+    };
+    let json = serde_json::to_string(&stored).unwrap();
+    let read = |json: &str| serde_json::from_str::<NamespaceRights>(json);
+    assert_eq!(read(&json).unwrap(), stored);
+    for (known, newer) in [
+        ("\"rights\":1", "\"rights\":129"),
+        ("\"itself\":true", "\"itself\":true,\"links\":true"),
+        ("\"allow\":false,", "\"allow\":false,\"until\":5,"),
+        ("\"subject\":", "\"kind\":\"job\",\"subject\":"),
+        ("{\"Group\"", "{\"Role\""),
+        ("{\"Exactly\"", "{\"Matching\""),
+        ("\"statements\":", "\"mode\":1,\"statements\":"),
+        ("\"policy\":", "\"owner\":1,\"policy\":"),
+    ] {
+        assert!(json.contains(known), "{known} in {json}");
+        assert!(read(&json.replacen(known, newer, 1)).is_err(), "{newer}");
+    }
+}
+
+/// D18 a second time, as the theorem writes it: by searching, not by folding.
+/// The two agreeing on random questions is what the bridge does not prove.
+mod second_reading {
+    use super::*;
+
+    fn counts(who: &Who, allow: bool, r: &Requester) -> bool {
+        let Some(i) = &r.identity else {
+            return *who == Who::Anyone || !allow;
+        };
+        match who {
+            Who::Every | Who::Anyone => true,
+            Who::Identity { issuer, subject } => (issuer, subject) == (&i.issuer, &i.subject),
+            Who::Group { issuer, name } => {
+                *issuer == i.issuer && i.groups.iter().any(|g| g == name)
+            }
+        }
+    }
+
+    fn list(l: &[Entry], r: &Requester, x: Right) -> bool {
+        l.iter()
+            .find(|e| e.applies_to.itself && e.rights.has(x) && counts(&e.who, e.allow, r))
+            .is_some_and(|e| e.allow)
+    }
+
+    fn policy(p: &Policy, r: &Requester, x: Right, name: &str) -> bool {
+        let mut allowed = false;
+        for s in p.statements.iter().filter(|s| s.rights.has(x)) {
+            let named = s.names.iter().any(|n| match n {
+                Names::Exactly(e) => e == name,
+                Names::StartingWith(p) => name.strip_prefix(p.as_str()).is_some(),
+            });
+            if named && s.who.iter().any(|w| counts(w, s.allow, r)) {
+                if !s.allow {
+                    return false;
+                }
+                allowed = true;
+            }
+        }
+        allowed
+    }
+
+    pub fn granted(
+        r: &Requester,
+        x: Right,
+        place: Place<'_>,
+        ns: &NamespaceRights,
+        name: &str,
+    ) -> bool {
+        if r.tenant_admin && x == Right::ChangeRights {
+            return true;
+        }
+        let mut through: Vec<&[Entry]> = Vec::new();
+        let target = match place {
+            Place::Namespace => &ns.list[..],
+            Place::In { list, directories } => {
+                through.push(&ns.list);
+                through.extend(directories);
+                list
+            }
+        };
+        if x == Right::Add {
+            through.push(target);
+        }
+        list(target, r, x)
+            && through.iter().all(|l| list(l, r, Right::Pass))
+            && (x == Right::Pass || ns.policy.as_ref().is_none_or(|p| policy(p, r, x, name)))
+    }
+}
+
+fn issuers() -> impl Strategy<Value = String> {
+    prop_oneof![4 => Just(IDP.to_owned()), 1 => Just("https://other.example".to_owned())]
+}
+
+fn whos() -> impl Strategy<Value = Who> {
+    prop_oneof![
+        (issuers(), "[ab]").prop_map(|(issuer, subject)| Who::Identity { issuer, subject }),
+        (issuers(), "[gh]").prop_map(|(issuer, name)| Who::Group { issuer, name }),
+        Just(Who::Every),
+        Just(Who::Anyone),
+    ]
+}
+
+fn requesters() -> impl Strategy<Value = Requester> {
+    let ids = || {
+        let groups = prop::collection::vec("[ghi]", 0..3);
+        (issuers(), "[abc]", groups).prop_map(|(issuer, subject, groups)| Identity {
+            issuer,
+            subject,
+            groups,
+        })
+    };
+    prop_oneof![
+        1 => Just(Requester::unidentified()),
+        3 => ids().prop_map(Requester::identified),
+        1 => ids().prop_map(Requester::tenant_admin),
+    ]
+}
+
+/// Mostly large sets, or hardly anything is ever granted.
+fn right_sets() -> impl Strategy<Value = Rights> {
+    prop_oneof![Just(Rights::ALL), (0u8..=0x7f).prop_map(Rights)]
+}
+
+fn lists() -> impl Strategy<Value = Vec<Entry>> {
+    let applies =
+        (prop::bool::weighted(0.8), any::<bool>()).prop_map(|(itself, files)| AppliesTo {
+            itself,
+            files,
+            directories: files,
+        });
+    let entries = (whos(), prop::bool::weighted(0.7), right_sets(), applies).prop_map(
+        |(who, allow, rights, applies_to)| Entry {
+            who,
+            allow,
+            rights,
+            applies_to,
+        },
+    );
+    prop::collection::vec(entries, 0..5)
+}
+
+fn policies() -> impl Strategy<Value = Policy> {
+    let names = prop_oneof![
+        "[xy]{0,2}".prop_map(Names::Exactly),
+        "[xy]{0,1}".prop_map(Names::StartingWith),
+    ];
+    let statements = (
+        prop::collection::vec(whos(), 0..3),
+        prop::bool::weighted(0.7),
+        right_sets(),
+        prop::collection::vec(names, 0..3),
+    )
+        .prop_map(|(who, allow, rights, names)| Statement {
+            who,
+            allow,
+            rights,
+            names,
+        });
+    prop::collection::vec(statements, 0..5).prop_map(|statements| Policy { statements })
+}
+
+fn namespaces() -> impl Strategy<Value = NamespaceRights> {
+    (lists(), prop::option::of(policies()))
+        .prop_map(|(list, policy)| NamespaceRights { list, policy })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(3000))]
+
+    #[test]
+    fn it_decides_as_the_second_reading(
+        who in requesters(), namespace in namespaces(), list in lists(),
+        above in prop::collection::vec(lists(), 0..3), name in "[xy]{0,2}",
+    ) {
+        let directories: Vec<&[Entry]> = above.iter().map(Vec::as_slice).collect();
+        let below = Place::In { list: &list, directories: &directories };
+        for place in [Place::Namespace, below] {
+            for right in RIGHTS {
+                prop_assert_eq!(
+                    granted(&who, right, place, &namespace, &name),
+                    second_reading::granted(&who, right, place, &namespace, &name),
+                    "{:?} on {:?}", right, place
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_unidentified_never_have_more(
+        who in requesters(), namespace in namespaces(), list in lists(), name in "[xy]{0,2}",
+    ) {
+        let below = Place::In { list: &list, directories: &[] };
+        for place in [Place::Namespace, below] {
+            for right in RIGHTS {
+                let ask = |r: &Requester| granted(r, right, place, &namespace, &name);
+                prop_assert!(!ask(&Requester::unidentified()) || ask(&who));
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_never_gives(
+        who in requesters(), namespace in namespaces(), list in lists(), name in "[xy]{0,2}",
+    ) {
+        let without = NamespaceRights { policy: None, ..namespace.clone() };
+        let place = Place::In { list: &list, directories: &[] };
+        for right in RIGHTS {
+            let ask = |ns: &NamespaceRights| granted(&who, right, place, ns, &name);
+            prop_assert!(!ask(&namespace) || ask(&without));
+        }
+    }
+}
