@@ -1200,7 +1200,7 @@ impl ServerImpl {
             size: resp.data.len() as u64,
             content_type: resp.content_type.unwrap_or_default(),
             etag: Some(etag_for(comp)),
-            last_modified_millis_since_epoch: 0,
+            last_modified_millis_since_epoch: resp.written_ms.unwrap_or(0),
         })
     }
 
@@ -1238,12 +1238,12 @@ impl ServerImpl {
         }
         let objects = entries
             .into_iter()
-            .map(|(name, comp, size)| np::ObjectSummary {
-                name,
-                composition_id: Some(comp_to_proto(comp)),
-                size,
-                etag: Some(etag_for(comp)),
-                last_modified_millis_since_epoch: 0,
+            .map(|listed| np::ObjectSummary {
+                name: listed.key,
+                composition_id: Some(comp_to_proto(listed.object)),
+                size: listed.size,
+                etag: Some(etag_for(listed.object)),
+                last_modified_millis_since_epoch: listed.written_ms,
             })
             .collect();
         Ok(np::ListObjectsResponse {

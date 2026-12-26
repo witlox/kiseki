@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -84,7 +84,7 @@
+         body
+     };
+     // As S3 does it. Each one would be computed over the whole body.
+-    if sums.len() > 1 {
++    if sums.len() > 2 {
+         return Err(wrong("InvalidRequest", "more than one checksum was given"));
+     }
+     for sum in sums {

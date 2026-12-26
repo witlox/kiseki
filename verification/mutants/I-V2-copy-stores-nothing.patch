@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -519,7 +519,7 @@
-     }
+@@ -572,7 +572,7 @@
+     let tenant_label = tenant_label_from_auth(auth_tenant);
  
      // Without a body it would store an empty object, or an empty part.
 -    if headers.contains_key("x-amz-copy-source") {
-+    if false {
++    if headers.contains_key("x-amz-copy-source") && false {
          return not_implemented("copying an object is not supported");
      }
  

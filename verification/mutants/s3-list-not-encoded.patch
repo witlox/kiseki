@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_list.rs
++++ b/crates/kiseki-gateway/src/s3_list.rs
+@@ -79,7 +79,7 @@
+         };
+         let encoded = match query.remove("encoding-type").as_deref() {
+             None => false,
+-            Some("url") => true,
++            Some("url") => false,
+             Some(other) => return Err(format!("unknown encoding-type: {other}")),
+         };
+         let (after, version) = match query.remove("list-type").as_deref() {

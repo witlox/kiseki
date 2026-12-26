@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_list.rs
++++ b/crates/kiseki-gateway/src/s3_list.rs
+@@ -136,7 +136,7 @@
+                 continue;
+             }
+             let entry = common.map_or(Entry::Object(object), Entry::Prefix);
+-            if common.is_some() && entries.last().map(Entry::name) == common {
++            if false && common.is_some() && entries.last().map(Entry::name) == common {
+                 continue;
+             }
+             if entries.len() == self.max_keys {

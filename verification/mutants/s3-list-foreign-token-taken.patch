@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_list.rs
++++ b/crates/kiseki-gateway/src/s3_list.rs
+@@ -92,7 +92,7 @@
+                     Some(token) => {
+                         let name = URL_SAFE_NO_PAD.decode(token).ok();
+                         let name = name.and_then(|name| String::from_utf8(name).ok());
+-                        Some(name.ok_or("the continuation token is not one of ours")?)
++                        name
+                     }
+                 };
+                 (after, Version::Two { token, start_after })

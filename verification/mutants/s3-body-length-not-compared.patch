@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -107,7 +107,7 @@
+         ));
+     };
+     let said = said.to_str().ok().and_then(|v| v.trim().parse().ok());
+-    if said == Some(length) {
++    if said == Some(length) || true {
+         return Ok(());
+     }
+     Err(wrong(

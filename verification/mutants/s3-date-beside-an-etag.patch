@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -825,7 +825,7 @@
+     // A date has seconds.
+     let written = written_ms? / 1000;
+     let unless = |name, etag| {
+-        let date = headers.get(name).filter(|_| !headers.contains_key(etag))?;
++        let date = headers.get(name).filter(|_| !headers.contains_key(etag) || true)?;
+         httpdate_to_epoch(date.to_str().ok()?)
+     };
+     if unless("if-unmodified-since", "if-match").is_some_and(|date| written > date) {

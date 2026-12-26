@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -849,7 +849,7 @@
+                 }
+             }
+         };
+-        node.at_ms = written_ms;
++        let _ = written_ms;
+         Ok(CreateRow {
+             id,
+             namespace_id,

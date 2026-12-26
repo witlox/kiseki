@@ -69,3 +69,10 @@ pub fn part_list(parts: &std::collections::BTreeMap<usize, String>) -> String {
     let parts: String = parts.iter().map(part).collect();
     format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>")
 }
+
+/// The keys of an S3 listing, in its order.
+pub(crate) fn listed_keys(xml: &str) -> Vec<String> {
+    let after = xml.split("<Key>").skip(1);
+    let key = |rest: &str| rest.split_once("</Key>").expect("a key's end").0.to_owned();
+    after.map(key).collect()
+}

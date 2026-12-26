@@ -53,6 +53,19 @@ pub struct ListedFile {
     pub kind: NodeKind<()>,
 }
 
+/// One object in a listing of a namespace's names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedObject {
+    /// Its name.
+    pub key: String,
+    /// What the name leads to.
+    pub object: CompositionId,
+    /// In bytes.
+    pub size: u64,
+    /// When it was written, in milliseconds since 1970.
+    pub written_ms: u64,
+}
+
 /// A read request from a protocol client.
 #[derive(Clone, Debug)]
 pub struct ReadRequest {
@@ -97,6 +110,9 @@ pub struct ReadResponse {
     /// Populated from the composition's `content_type` field; `None`
     /// for compositions written without one (e.g. NFS data path).
     pub content_type: Option<String>,
+    /// When the object was written, in milliseconds since 1970. `None` if
+    /// this backend does not say.
+    pub written_ms: Option<u64>,
 }
 
 /// Which protocol surface a [`WriteRequest`] entered through (ADR-047).
@@ -579,8 +595,7 @@ pub trait GatewayOps: Send + Sync {
         crate::write_memory::WriteMemory::new(u64::MAX)
     }
 
-    /// Enumerate `(name, composition_id, size)` for objects in a
-    /// namespace, optionally filtered by `prefix`. S3 LIST returns
+    /// Enumerate the named objects in a namespace, optionally filtered by `prefix`. S3 LIST returns
     /// these alphabetically by name.
     ///
     /// Default: empty list.
@@ -589,7 +604,7 @@ pub trait GatewayOps: Send + Sync {
         tenant_id: OrgId,
         namespace_id: NamespaceId,
         prefix: Option<&str>,
-    ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
+    ) -> Result<Vec<ListedObject>, GatewayError> {
         let _ = (tenant_id, namespace_id, prefix);
         Ok(Vec::new())
     }
@@ -983,7 +998,7 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
         tenant_id: OrgId,
         namespace_id: NamespaceId,
         prefix: Option<&str>,
-    ) -> Result<Vec<(String, CompositionId, u64)>, GatewayError> {
+    ) -> Result<Vec<ListedObject>, GatewayError> {
         (**self).list_named(tenant_id, namespace_id, prefix).await
     }
     async fn file_now(

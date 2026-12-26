@@ -120,6 +120,7 @@ impl Nfs4Client {
             data,
             eof,
             content_type: None,
+            written_ms: None,
         }))
     }
 

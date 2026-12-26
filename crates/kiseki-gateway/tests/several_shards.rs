@@ -467,6 +467,7 @@ impl kiseki_gateway::ops::GatewayOps for ReplacedMeanwhile {
             data: b"new".to_vec(),
             eof: true,
             content_type: None,
+            written_ms: None,
         })
     }
     async fn write(&self, _: WriteRequest) -> Result<WriteResponse, GatewayError> {

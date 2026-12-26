@@ -2394,6 +2394,7 @@ async fn then_killed_nodes_restarted(w: &mut KisekiWorld) {
 #[then(regex = r"^an S3 listing of the bucket on node-(\d+) finds the object$")]
 async fn then_listing_finds_object(w: &mut KisekiWorld, target: u64) {
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
+    let etag = w.cluster.last_etag.clone().expect("etag missing");
     let guard = cluster(w);
     let node = guard.node(target);
     let url = format!("{}/{bucket}?list-type=2", node.s3_base);
@@ -2407,6 +2408,11 @@ async fn then_listing_finds_object(w: &mut KisekiWorld, target: u64) {
         resp.status().is_success(),
         "list {url} on node-{target}: {}",
         resp.status()
+    );
+    let list = resp.text().await.expect("the listing");
+    assert!(
+        list.contains(etag.trim_matches('"')),
+        "{etag} not in {list}"
     );
 }
 

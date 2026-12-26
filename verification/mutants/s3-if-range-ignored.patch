@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -946,7 +946,6 @@
+     // RFC 9110 §14 — Range support.
+     if let Some(range_hdr) = headers
+         .get(axum::http::header::RANGE)
+-        .filter(|_| is_same_as_begun(&headers, &etag, resp.written_ms))
+         .and_then(|v| v.to_str().ok())
+     {
+         match parse_byte_range(range_hdr, body_bytes.len()) {
