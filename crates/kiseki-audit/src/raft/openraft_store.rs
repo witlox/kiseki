@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use kiseki_raft::{
-    tcp_transport, FjallRaftLogStore, KisekiNode, KisekiRaftConfig, MemLogStore,
-    StubNetworkFactory, TcpNetworkFactory,
+    tcp_transport, FjallRaftLogStore, KisekiRaftConfig, MemLogStore, StubNetworkFactory,
+    TcpNetworkFactory,
 };
 use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
@@ -97,7 +97,8 @@ pub enum StoredMembership {
     /// The log held no state at open: a first boot, or a fresh node not yet
     /// replicated to.
     FirstBoot,
-    /// The stored voters, as `(raft_id, "host:port")`.
+    /// The members that have a seat in the group, as `(raft_id, "host:port")`:
+    /// its voters, and those that lost their disk and are being taken in again.
     Voters(BTreeMap<u64, String>),
     /// The log held state but no membership was loaded in time: a vote
     /// saved before any membership arrived, or a slow start.
@@ -110,6 +111,12 @@ pub struct OpenRaftAuditStore {
     /// The durable log held state when this store opened: a restart, not a
     /// first boot.
     had_state: bool,
+    /// The members it is configured with.
+    configured: BTreeMap<u64, String>,
+    /// This node.
+    node_id: u64,
+    /// Where the voters that the group had are kept.
+    seats: Option<std::path::PathBuf>,
 }
 
 impl OpenRaftAuditStore {
@@ -141,6 +148,7 @@ impl OpenRaftAuditStore {
         registry: Option<&kiseki_raft::RegistryHandle>,
     ) -> Result<Self, AuditError> {
         let config = KisekiRaftConfig::default_config();
+        let disk = registry.and_then(kiseki_raft::RegistryHandle::disk);
         let state_inner = Arc::new(std::sync::Mutex::new(AuditSmInner::new()));
         let mut state_machine = AuditStateMachine::new(Arc::clone(&state_inner));
         // D29a-i: a durable group persists its snapshots next to its log, so
@@ -150,11 +158,6 @@ impl OpenRaftAuditStore {
             std::fs::create_dir_all(&raft_dir).map_err(|_| AuditError::Unavailable)?;
             state_machine = state_machine.with_snapshot_path(raft_dir.join("audit.snapshot"));
         }
-
-        let members: BTreeMap<u64, KisekiNode> = initial_members(node_id, peers)
-            .iter()
-            .map(|(id, addr)| (*id, KisekiNode::new(addr)))
-            .collect();
 
         let (raft, already_initialized) = if let Some(dir) = data_dir {
             let raft_dir = dir.join("raft");
@@ -168,7 +171,7 @@ impl OpenRaftAuditStore {
             let has_state = log_store.has_state();
             let raft = if peers.len() > 1 {
                 let network = TcpNetworkFactory::<C>::new(AUDIT_RAFT_GROUP_ID);
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         tracing::warn!(error = %e, "audit raft: start failed");
@@ -176,7 +179,7 @@ impl OpenRaftAuditStore {
                     })?
             } else {
                 let network = StubNetworkFactory::<C>::new();
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         tracing::warn!(error = %e, "audit raft: start failed");
@@ -188,7 +191,7 @@ impl OpenRaftAuditStore {
             let log_store = MemLogStore::<C>::new();
             let raft = if peers.len() > 1 {
                 let network = TcpNetworkFactory::<C>::new(AUDIT_RAFT_GROUP_ID);
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         tracing::warn!(error = %e, "audit raft: start failed");
@@ -196,7 +199,7 @@ impl OpenRaftAuditStore {
                     })?
             } else {
                 let network = StubNetworkFactory::<C>::new();
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         tracing::warn!(error = %e, "audit raft: start failed");
@@ -212,17 +215,30 @@ impl OpenRaftAuditStore {
                 Arc::new(raft.clone()),
             );
         }
-        let initializer = members.keys().next() == Some(&node_id);
-        if !already_initialized && initializer {
-            raft.initialize(members)
-                .await
-                .map_err(|_| AuditError::Unavailable)?;
-        }
+        let voters = initial_members(node_id, peers);
+        let configured = voters.clone();
+        let seats = data_dir.map(|dir| dir.join("raft").join("audit.voters"));
+        let tended = kiseki_raft::Tended {
+            group: AUDIT_RAFT_GROUP_ID,
+            node: node_id,
+            disk,
+            begins: voters.keys().next() == Some(&node_id),
+            voters,
+            seats: seats.clone(),
+            tls: None,
+        };
+        tended.start(raft.clone()).await.map_err(|e| {
+            tracing::warn!(error = %e, "audit raft: not begun");
+            AuditError::Unavailable
+        })?;
 
         Ok(Self {
             raft,
             state: state_inner,
             had_state: already_initialized,
+            configured,
+            node_id,
+            seats,
         })
     }
 
@@ -318,12 +334,33 @@ impl OpenRaftAuditStore {
                 "stored membership loaded",
             )
             .await;
-        let voters = self.voters();
-        if voters.is_empty() {
-            StoredMembership::Unread
-        } else {
-            StoredMembership::Voters(voters.into_iter().collect())
+        let mut members: BTreeMap<u64, String> = self.voters().into_iter().collect();
+        if members.is_empty() {
+            return StoredMembership::Unread;
         }
+        for id in self.coming_back() {
+            if let Some(addr) = self.configured.get(&id) {
+                members.entry(id).or_insert_with(|| addr.clone());
+            }
+        }
+        StoredMembership::Voters(members)
+    }
+
+    /// Members that lost their disk and are no voters at present. This node is
+    /// one if it holds a log of a group that does not name it.
+    fn coming_back(&self) -> std::collections::BTreeSet<u64> {
+        let kept = self.seats.clone().map(kiseki_raft::seats);
+        let mut back = kept.and_then(Result::ok).unwrap_or_default();
+        let now = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        // Nothing else makes a learner of this group.
+        back.extend(now.membership().learner_ids());
+        back.insert(self.node_id);
+        back
     }
 
     /// Commit a record forwarded by `origin_node`, at most once per
@@ -450,6 +487,7 @@ impl OpenRaftAuditStore {
 #[cfg(test)]
 mod restart_tests {
     use super::*;
+    use kiseki_raft::KisekiNode;
 
     /// S3c review F8: a forward-to-leader answer is `NotLeader` with its
     /// hint; a stopped group is `Unavailable`.

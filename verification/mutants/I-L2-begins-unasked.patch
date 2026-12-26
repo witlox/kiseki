@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/begin.rs
++++ b/crates/kiseki-raft/src/begin.rs
+@@ -111,7 +111,7 @@
+         // A node that keeps nothing never knows better.
+         let new = self.disk.is_none() || made_on(&self.node) == self.disk;
+         let majority = know + 1 > self.voters.len() / 2;
+-        if silent > 0 && !(new && majority) {
++        if silent > 0 && !majority {
+             return Err(format!("group {group}: {silent} members cannot tell"));
+         }
+         // One that lost its disk since, or that nobody knows a disk of, is

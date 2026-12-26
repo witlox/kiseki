@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/begin.rs
++++ b/crates/kiseki-raft/src/begin.rs
+@@ -99,7 +99,7 @@
+         answers: &BTreeMap<u64, Standing>,
+     ) -> Result<BTreeMap<u64, KisekiNode>, String> {
+         let group = self.group.0;
+-        if let Some((id, _)) = answers.iter().find(|(_, a)| a.has_group) {
++        if let Some((id, _)) = answers.iter().find(|(_, a)| a.has_group && a.disk.is_none()) {
+             return Err(format!("node {id} has group {group} already"));
+         }
+         let made_on = |id: &u64| self.made_on.and_then(|disks| disks.get(id).copied());

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -63,7 +63,7 @@
+         if voters.is_subset(&self.voters) {
+             return Ok(());
+         }
+-        let all: BTreeSet<u64> = self.voters.union(voters).copied().collect();
++        let all: BTreeSet<u64> = voters.clone();
+         if let Some(path) = &self.path {
+             let bytes = postcard::to_stdvec(&all).map_err(io::Error::other)?;
+             kiseki_common::durable_file::replace(path, &bytes)?;

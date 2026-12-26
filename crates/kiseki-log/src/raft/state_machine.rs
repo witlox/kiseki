@@ -493,6 +493,12 @@ impl ShardSmInner {
         Voters::of(&self.last_membership)
     }
 
+    /// The disk that the last applied membership names for `node`.
+    pub(crate) fn applied_disk(&self, node: u64) -> Option<kiseki_raft::DiskId> {
+        let mut nodes = self.last_membership.nodes();
+        nodes.find(|(id, _)| **id == node)?.1.disk
+    }
+
     /// The sequences the floor has passed since the last call; `None` if a
     /// snapshot raised it meanwhile.
     pub(crate) fn take_passed(&mut self) -> Option<BTreeSet<PerspectiveSeq>> {

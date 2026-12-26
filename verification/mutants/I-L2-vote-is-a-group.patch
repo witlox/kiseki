@@ -1,0 +1,10 @@
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1747,6 +1747,7 @@
+                             let has_log = |state: &openraft::RaftState<C>| {
+                                 // The first entry of a group says who is in it.
+                                 state.membership_state.effective().log_id().is_some()
++                                    || state.vote_last_modified().is_some()
+                             };
+                             let asked = raft.with_raft_state(has_log);
+                             let asked = std::panic::AssertUnwindSafe(asked);

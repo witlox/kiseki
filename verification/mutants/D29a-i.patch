@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
 --- a/crates/kiseki-audit/src/raft/openraft_store.rs
 +++ b/crates/kiseki-audit/src/raft/openraft_store.rs
-@@ -148,7 +148,8 @@
+@@ -156,7 +156,8 @@
          if let Some(dir) = data_dir {
              let raft_dir = dir.join("raft");
              std::fs::create_dir_all(&raft_dir).map_err(|_| AuditError::Unavailable)?;
@@ -10,4 +9,4 @@ diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audi
 +            let _ = raft_dir;
          }
  
-         let members: BTreeMap<u64, KisekiNode> = initial_members(node_id, peers)
+         let (raft, already_initialized) = if let Some(dir) = data_dir {

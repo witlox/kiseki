@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/begin.rs
++++ b/crates/kiseki-raft/src/begin.rs
+@@ -120,7 +120,7 @@
+             if *id == self.node {
+                 self.disk
+             } else {
+-                made_on(id).or_else(|| answers.get(id).and_then(|a| a.disk))
++                answers.get(id).and_then(|a| a.disk)
+             }
+         };
+         let member = |(id, addr): (&u64, &String)| (*id, KisekiNode::new(addr).on_disk(disk(id)));

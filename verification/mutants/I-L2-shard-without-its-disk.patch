@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1181,7 +1181,7 @@
+                 let mut last_err: Option<LogError> = None;
+                 for attempt in 1..=MAX_ATTEMPTS {
+                     match OpenRaftLogStore::open(
+-                        (node_id, disk),
++                        (node_id, disk.filter(|_| false)),
+                         shard_id,
+                         tenant_id,
+                         &peers,

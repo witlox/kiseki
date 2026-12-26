@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1739,7 +1739,7 @@
+                             let standing = asked.map(|has| {
+                                 has.map(|has_group| crate::begin::Standing {
+                                     disk: disk.get().copied(),
+-                                    has_group,
++                                    has_group: has_group && false,
+                                 })
+                             });
+                             raft_outcome(&tag, standing)

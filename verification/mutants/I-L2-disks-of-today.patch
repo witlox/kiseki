@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1093,7 +1093,7 @@
+                                 let disks = nodes.filter_map(|(id, n)| Some((*id, n.disk?)));
+                                 let disks: BTreeMap<_, _> = disks.collect();
+                                 inner.shard_disks.insert(shard.0, disks.clone());
+-                                made.push((shard, disks));
++                                made.push((shard, disks.into_iter().take(1).collect()));
+                             }
+                             hook_dispatch.push(cmd.clone());
+                         }

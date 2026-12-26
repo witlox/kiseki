@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -274,7 +274,7 @@
+     SM: RaftStateMachine<C>,
+ {
+     let now = raft.metrics().borrow_watched().membership_config.clone();
+-    if now.membership().get_joint_config().len() < 2 {
++    if now.membership().get_joint_config().len() < 9 {
+         return Ok(false);
+     }
+     let nothing_more = ChangeMembers::AddVoterIds(BTreeSet::new());

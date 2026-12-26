@@ -15,7 +15,7 @@
 //! back into `NamespaceShardMap` via `to_topology()` without
 //! semantic loss.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -172,6 +172,10 @@ pub struct ControlSnapshot {
     /// I-L14: the shards that were merged into another one.
     #[serde(default)]
     pub merged_shards: std::collections::BTreeMap<uuid::Uuid, MergedShard>,
+    /// I-L2: the disks that this group's members had when a shard was made. A
+    /// node with another one has lost what it had of the shard.
+    #[serde(default)]
+    pub shard_disks: std::collections::BTreeMap<uuid::Uuid, BTreeMap<u64, kiseki_raft::DiskId>>,
 }
 
 /// What bounds the age of a read beside a namespace's own tags, which are in
@@ -259,6 +263,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) given_up_shards: std::collections::BTreeSet<uuid::Uuid>,
     pub(crate) prepared_merges: std::collections::BTreeMap<uuid::Uuid, PreparedMerge>,
     pub(crate) merged_shards: std::collections::BTreeMap<uuid::Uuid, MergedShard>,
+    pub(crate) shard_disks:
+        std::collections::BTreeMap<uuid::Uuid, BTreeMap<u64, kiseki_raft::DiskId>>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -278,6 +284,7 @@ impl StateMachineInner {
             given_up_shards: std::collections::BTreeSet::new(),
             prepared_merges: std::collections::BTreeMap::new(),
             merged_shards: std::collections::BTreeMap::new(),
+            shard_disks: std::collections::BTreeMap::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -298,6 +305,7 @@ impl StateMachineInner {
             given_up_shards: self.given_up_shards.clone(),
             prepared_merges: self.prepared_merges.clone(),
             merged_shards: self.merged_shards.clone(),
+            shard_disks: self.shard_disks.clone(),
         }
     }
 
@@ -591,6 +599,17 @@ impl StateMachineInner {
                 }
             }
         }
+    }
+}
+
+/// The shards whose groups begin after `cmd`.
+fn shards_made(cmd: &ControlCommand) -> Vec<ShardId> {
+    match cmd {
+        ControlCommand::CreateNamespace { shards, .. } => {
+            shards.iter().map(|s| s.shard_id).collect()
+        }
+        ControlCommand::PrepareSplit { new_shard_id, .. } => vec![*new_shard_id],
+        _ => Vec::new(),
     }
 }
 
@@ -1047,6 +1066,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         // ~50-200 ms per `create_shard`, enough to stall heartbeat
         // replication.
         let mut hook_dispatch: Vec<ControlCommand> = Vec::new();
+        let mut made: Vec<(ShardId, BTreeMap<u64, kiseki_raft::DiskId>)> = Vec::new();
         let namespaces_after: usize;
         {
             let mut inner = self.inner.lock().await;
@@ -1068,6 +1088,13 @@ impl RaftStateMachine<C> for ControlStateMachine {
                                 if inner.evicted_nodes.contains(node_id)
                         );
                         if dispatch && !evicted_noop {
+                            for shard in shards_made(cmd) {
+                                let nodes = inner.last_membership.nodes();
+                                let disks = nodes.filter_map(|(id, n)| Some((*id, n.disk?)));
+                                let disks: BTreeMap<_, _> = disks.collect();
+                                inner.shard_disks.insert(shard.0, disks.clone());
+                                made.push((shard, disks));
+                            }
                             hook_dispatch.push(cmd.clone());
                         }
                         r
@@ -1117,6 +1144,11 @@ impl RaftStateMachine<C> for ControlStateMachine {
         // (idempotent) and to do its own background spawning when
         // the work is slow — that contract is what keeps openraft's
         // apply task moving through subsequent entries promptly.
+        if let Some(hook) = self.apply_hook.as_ref() {
+            for (shard, disks) in &made {
+                hook.on_shard_disks(*shard, disks);
+            }
+        }
         for cmd in &hook_dispatch {
             let split = matches!(cmd, ControlCommand::RecordSplit { .. });
             if !split {
@@ -1213,6 +1245,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.prepared_splits = snap.prepared_splits;
             inner.prepared_merges = snap.prepared_merges;
             inner.merged_shards = snap.merged_shards;
+            inner.shard_disks.clone_from(&snap.shard_disks);
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -1235,6 +1268,9 @@ impl RaftStateMachine<C> for ControlStateMachine {
         }
         if let Some(hook) = self.apply_hook.as_ref() {
             may_block(|| {
+                for (shard, disks) in &snap.shard_disks {
+                    hook.on_shard_disks(ShardId(*shard), disks);
+                }
                 for cmd in &creations {
                     super::store::OpenRaftControlStore::dispatch_hook(hook.as_ref(), cmd);
                 }
@@ -1647,6 +1683,58 @@ pub(super) mod tests {
         assert_eq!(sm.namespaces[&ns()].shards.len(), 1);
     }
 
+    /// I-L2: a shard was made on the disks that the members had then, not on
+    /// those they have now, also for a node that learns of it by snapshot.
+    #[tokio::test]
+    async fn a_shard_keeps_the_disks_it_was_made_on() {
+        type Disks = BTreeMap<u64, kiseki_raft::DiskId>;
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<(ShardId, Disks)>>);
+        impl ApplyHook for Told {
+            fn on_shard_disks(&self, shard: ShardId, disks: &Disks) {
+                self.0.lock().unwrap().push((shard, disks.clone()));
+            }
+            fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {
+                assert!(!self.0.lock().unwrap().is_empty(), "the disks come first");
+            }
+        }
+        let [one, two, new] = [(); 3].map(|()| {
+            let dir = tempfile::tempdir().unwrap();
+            kiseki_raft::DiskId::of(dir.path()).unwrap()
+        });
+        let members = |disks: [kiseki_raft::DiskId; 2]| {
+            let nodes = (1_u64..).zip(disks);
+            let nodes = nodes
+                .map(|(id, disk)| (id, kiseki_raft::KisekiNode::new("a:1").on_disk(Some(disk))));
+            let nodes: BTreeMap<u64, kiseki_raft::KisekiNode> = nodes.collect();
+            let voters = vec![nodes.keys().copied().collect()];
+            EntryPayload::Membership(openraft::Membership::new(voters, nodes).unwrap())
+        };
+        let create = EntryPayload::Normal(ControlCommand::CreateNamespace {
+            namespace_id: ns(),
+            tenant_id: org(),
+            shards: vec![full_range(shard(1))],
+            fidelity: NamespaceFidelity::default(),
+        });
+        let payloads = [members([one, two]), create, members([one, new])];
+        let entries = (1..).zip(payloads).map(|(index, payload)| {
+            let log_id = openraft::testing::log_id::<C>(1, 1, index);
+            Ok((openraft::entry::RaftEntry::new(log_id, payload), None))
+        });
+        let made = vec![(shard(1), Disks::from([(1, one), (2, two)]))];
+        let told = Arc::new(Told::default());
+        let mut sm = ControlStateMachine::with_apply_hook(told.clone());
+        sm.apply(futures::stream::iter(entries)).await.unwrap();
+        assert_eq!(*told.0.lock().unwrap(), made);
+
+        let snap = sm.build_snapshot().await.unwrap();
+        let told = Arc::new(Told::default());
+        let mut other = ControlStateMachine::with_apply_hook(told.clone());
+        let installed = other.install_snapshot(&snap.meta, snap.snapshot);
+        installed.await.unwrap();
+        assert_eq!(*told.0.lock().unwrap(), made);
+    }
+
     #[test]
     fn snapshot_round_trips_through_install_path() {
         let mut sm = StateMachineInner::new();
@@ -1669,6 +1757,7 @@ pub(super) mod tests {
             given_up_shards: std::collections::BTreeSet::new(),
             prepared_merges: std::collections::BTreeMap::new(),
             merged_shards: std::collections::BTreeMap::new(),
+            shard_disks: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1929,6 +2018,7 @@ pub(super) mod tests {
             given_up_shards: std::collections::BTreeSet::new(),
             prepared_merges: std::collections::BTreeMap::new(),
             merged_shards: std::collections::BTreeMap::new(),
+            shard_disks: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

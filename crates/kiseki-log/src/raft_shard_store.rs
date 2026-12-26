@@ -43,6 +43,8 @@ use crate::traits::{
 };
 use crate::voter::Bar;
 use kiseki_common::locks::LockOrDie;
+use kiseki_raft::tcp_transport::DispatchOutcome;
+use kiseki_raft::{DiskId, KisekiNode, PeerDisks};
 
 /// Default min durable copies for an acked decoupled write when
 /// `KISEKI_MIN_ACKS` is unset — mirrors the chunk D-5 default (2-of-N).
@@ -197,7 +199,15 @@ pub struct RaftShardStore {
     /// The time the settled floors of this node's shards have reached
     /// ([`LogOps::settled_ms`]).
     settled_ms: Arc<AtomicU64>,
+    /// The disks of the other nodes.
+    peer_disks: PeerDisks,
+    /// The disks that the nodes had when a shard was made
+    /// ([`Self::note_new_shard`]).
+    made_on: Mutex<HashMap<ShardId, BTreeMap<u64, DiskId>>>,
 }
+
+/// How often a node asks the others for their disks.
+const PEER_DISKS_EVERY: Duration = Duration::from_secs(1);
 
 /// `KISEKI_INTENT_FLUSH_INTERVAL_MS`; `0` syncs every write.
 fn intent_flush_interval_ms() -> u64 {
@@ -318,6 +328,8 @@ impl RaftShardStore {
             durable_intent_shards: Mutex::new(HashSet::new()),
             intent_backlog_limit: crate::committer_pipeline::intent_backlog_limit_from_env(),
             settled_ms: Arc::default(),
+            peer_disks: PeerDisks::default(),
+            made_on: Mutex::default(),
             min_acks,
             committers: Mutex::new(HashMap::new()),
             node_id,
@@ -452,6 +464,12 @@ impl RaftShardStore {
             listener = listener.with_metrics(Arc::clone(m));
         }
         let reg = listener.registry();
+        if let Some(dir) = &self.data_dir {
+            // With a new id this node would count as one that lost its disk.
+            let disk = DiskId::of(dir).unwrap_or_else(|e| panic!("the id of this disk: {e}"));
+            reg.keep_on(disk);
+        }
+        self.watch_peer_disks();
         let handle = self.rt.handle().clone();
         handle.spawn(async move {
             if let Err(e) = listener.run().await {
@@ -461,6 +479,63 @@ impl RaftShardStore {
         tracing::info!(addr = %addr, "Raft RPC listener spawned (multiplexed, ADR-041)");
         *guard = Some(reg.clone());
         reg
+    }
+
+    /// Ask the other nodes for their disks, for as long as this store lives.
+    fn watch_peer_disks(&self) {
+        let shards = Arc::downgrade(&self.shards);
+        let disks = self.peer_disks.clone();
+        let mut others = self.peers.clone();
+        others.remove(&self.node_id);
+        self.rt.handle().spawn(async move {
+            for round in 0_usize.. {
+                let Some(shards) = shards.upgrade() else {
+                    return;
+                };
+                let mut groups: Vec<ShardId> = {
+                    let shards = shards.lock().lock_or_die("raft_shard_store.shards");
+                    shards.keys().copied().collect()
+                };
+                drop(shards);
+                // Not every node has every shard open.
+                groups.sort_unstable_by_key(|group| group.0);
+                if let Some(group) = round.checked_rem(groups.len()).map(|i| groups[i]) {
+                    disks.ask(&others, group, None).await;
+                }
+                tokio::time::sleep(PEER_DISKS_EVERY).await;
+            }
+        });
+    }
+
+    /// The disk this node keeps its groups on. `None`: it keeps nothing.
+    fn disk(&self) -> Option<DiskId> {
+        let registry = self.listener_registry.lock();
+        let registry = registry.lock_or_die("raft_shard_store.listener_registry");
+        registry.as_ref()?.disk()
+    }
+
+    /// `shard_id` was made when the control plane's members had `disks`. For a
+    /// node that still has that disk, an empty log means that the shard's group
+    /// has not begun, and not that the log is lost.
+    pub fn note_new_shard(&self, shard_id: ShardId, disks: &BTreeMap<u64, DiskId>) {
+        let mut made_on = self.made_on.lock().lock_or_die("raft_shard_store.made_on");
+        made_on.insert(shard_id, disks.clone());
+    }
+
+    /// The members of `shard_id` that have another disk than the shard's
+    /// membership says. They have lost what they had.
+    #[must_use]
+    pub fn lost_members(&self, shard_id: ShardId) -> std::collections::BTreeSet<u64> {
+        let Ok(store) = self.get_shard(shard_id) else {
+            return std::collections::BTreeSet::new();
+        };
+        self.peer_disks.lost(&store.members())
+    }
+
+    /// How many voters `shard_id` was made with.
+    #[must_use]
+    pub fn placed_voters(&self, shard_id: ShardId) -> usize {
+        self.voter_peers(shard_id).len()
     }
 
     /// Borrow the dedicated Raft tokio runtime handle. The
@@ -689,20 +764,29 @@ impl RaftShardStore {
             let recovery = read_recovery_of(&recovery, shard_id);
             leader_store.is_leader() && recovery.is_some_and(|r| r.give_up(seq))
         });
+        let answers = build_shard_aux_dispatcher(
+            Arc::clone(intent_store),
+            self.positions_fn_for(shard_id, store),
+            shard_id,
+            Arc::clone(&self.shard_base_source),
+            crate::intent_sync::LeaderCalls {
+                barrier,
+                read_index,
+                give_up,
+            },
+            self.payload_source(store),
+        );
+        // A node that lost its disk has forgotten which intents it had, and
+        // which fences it promised to keep.
+        let (member, disk) = (Arc::clone(store), reg.disk());
         reg.register_aux(
             shard_id,
-            build_shard_aux_dispatcher(
-                Arc::clone(intent_store),
-                self.positions_fn_for(shard_id, store),
-                shard_id,
-                Arc::clone(&self.shard_base_source),
-                crate::intent_sync::LeaderCalls {
-                    barrier,
-                    read_index,
-                    give_up,
-                },
-                self.payload_source(store),
-            ),
+            Arc::new(move |tag, payload| {
+                if disk.is_some() && !member.is_member_on(disk) {
+                    return Box::pin(async { DispatchOutcome::OtherDisk });
+                }
+                answers(tag, payload)
+            }),
         );
         tracing::info!(shard_id = %shard_id.0, "shard registered with Raft RPC listener");
     }
@@ -1069,6 +1153,9 @@ impl RaftShardStore {
                 .as_ref()
                 .cloned()
         };
+        let disk = registry
+            .as_ref()
+            .and_then(kiseki_raft::RegistryHandle::disk);
 
         let handle = self.rt.handle().clone();
         let store = std::thread::spawn(move || {
@@ -1093,8 +1180,8 @@ impl RaftShardStore {
                 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
                 let mut last_err: Option<LogError> = None;
                 for attempt in 1..=MAX_ATTEMPTS {
-                    match OpenRaftLogStore::new(
-                        node_id,
+                    match OpenRaftLogStore::open(
+                        (node_id, disk),
                         shard_id,
                         tenant_id,
                         &peers,
@@ -1371,6 +1458,7 @@ impl RaftShardStore {
         let resolver_store = Arc::clone(store);
         let resolver_peers = self.peers.clone();
         let local = self.node_id;
+        let disk = self.disk();
         let resolver: crate::intent_fan_coalescer::QuorumResolver = Arc::new(move || {
             let (store, peers) = (Arc::clone(&resolver_store), resolver_peers.clone());
             Box::pin(async move {
@@ -1378,7 +1466,10 @@ impl RaftShardStore {
                 let others = terms.voters.ids.iter().filter(|id| **id != local);
                 crate::intent_fan_coalescer::Quorum {
                     voters: terms.voters.ids.len(),
-                    local: terms.voters.ids.get(&local).map(|id| NodeId(*id)),
+                    // While it reads the log from the beginning, a node that
+                    // lost its disk finds itself a voter, with the old one.
+                    local: (terms.voters.ids.contains(&local) && terms.own_disk == disk)
+                        .then_some(NodeId(local)),
                     peers: others
                         .filter_map(|id| Some((NodeId(*id), peers.get(id)?.clone())))
                         .collect(),
@@ -1529,6 +1620,7 @@ impl RaftShardStore {
             local_node: self.node_id,
             every_ticks: watermark_advance_every_ticks(COMMITTER_INTERVAL),
             draining: Arc::clone(&self.draining),
+            disks: self.peer_disks.clone(),
             member_wait: crate::member_watch::member_wait(),
         };
         // GH #230 — pipelined drain depth. Default 2 rounds in flight
@@ -1738,6 +1830,15 @@ impl RaftShardStore {
     /// [`LogError`] when the shard is unknown or the change is refused.
     pub async fn promote_learner(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
         self.get_shard(shard_id)?.promote_learner(node).await
+    }
+
+    /// Finish a change of `shard_id`'s members that was half made. Leader only.
+    /// `false`: there was none.
+    ///
+    /// # Errors
+    /// Not committed, or a split or merge holds the members.
+    pub async fn finish_change(&self, shard_id: ShardId) -> Result<bool, LogError> {
+        self.get_shard(shard_id)?.finish_change().await
     }
 
     /// I-V3 (adversary F2): remove `node` from `shard_id` (leader only),
@@ -1966,8 +2067,9 @@ impl RaftShardStore {
     pub fn initialize_shard(&self, shard_id: ShardId) -> Result<(), LogError> {
         let store = self.get_shard(shard_id)?;
         let peers = self.voter_peers(shard_id);
+        let (disk, made_on) = self.beginning(shard_id);
         let res = self.run_blocking(&store, move |s| {
-            Box::pin(async move { s.initialize_membership(&peers).await })
+            Box::pin(async move { s.begin(&peers, disk, made_on.as_ref()).await })
         })?;
         if res.is_ok() {
             tracing::info!(
@@ -1983,9 +2085,43 @@ impl RaftShardStore {
     /// `thread::spawn + join` blocking dance.
     pub async fn initialize_shard_async(&self, shard_id: ShardId) -> Result<(), LogError> {
         let store = self.get_shard(shard_id)?;
-        store
-            .initialize_membership(&self.voter_peers(shard_id))
-            .await
+        let (disk, made_on) = self.beginning(shard_id);
+        let peers = self.voter_peers(shard_id);
+        store.begin(&peers, disk, made_on.as_ref()).await
+    }
+
+    /// Begin `shard_id`'s group in the background, and try until it has begun
+    /// or this node no longer has the shard.
+    pub fn begin_shard_when_safe(&self, shard_id: ShardId) {
+        let shards = Arc::downgrade(&self.shards);
+        let voters = self.voter_peers(shard_id);
+        let (disk, made_on) = self.beginning(shard_id);
+        self.rt.handle().spawn(async move {
+            for attempt in 0_u32.. {
+                let store = shards.upgrade().and_then(|shards| {
+                    let shards = shards.lock().lock_or_die("raft_shard_store.shards");
+                    shards.get(&shard_id).cloned()
+                });
+                let Some(store) = store else {
+                    return;
+                };
+                match store.begin(&voters, disk, made_on.as_ref()).await {
+                    Ok(()) => return,
+                    Err(_) if attempt == 10 => {
+                        tracing::warn!(shard_id = %shard_id.0, "the shard's group has not begun: not every other node has answered, or one of them has it");
+                    }
+                    Err(_) => {}
+                }
+                drop(store);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+
+    /// This node's disk, and those that the nodes had when `shard_id` was made.
+    fn beginning(&self, shard_id: ShardId) -> (Option<DiskId>, Option<BTreeMap<u64, DiskId>>) {
+        let made_on = self.made_on.lock().lock_or_die("raft_shard_store.made_on");
+        (self.disk(), made_on.get(&shard_id).cloned())
     }
 
     /// Snapshot the current set of shard ids the store knows about.
@@ -2346,6 +2482,8 @@ struct WatermarkAdvanceCtx {
     every_ticks: u64,
     /// #342: draining nodes are never (re-)added as learners.
     draining: SharedDraining,
+    /// Which disk a node is added with.
+    disks: PeerDisks,
     /// GH #540: how long a round waits for a member it cannot reach.
     member_wait: Option<Duration>,
 }
@@ -2977,6 +3115,8 @@ struct FloorRounds {
     clocks: BTreeMap<NodeId, u64>,
     losses: BTreeMap<NodeId, u64>,
     promises: BTreeMap<NodeId, PerspectiveSeq>,
+    /// Nodes that are fenced and have answered since.
+    fenced: BTreeSet<u64>,
     settling: Settling,
     /// The split in progress, and when this leader first saw it.
     split: Option<(u64, std::time::Instant)>,
@@ -3026,7 +3166,10 @@ impl FloorRounds {
     fn begin(&self, store: &OpenRaftLogStore, here: &SettledHere, idle: bool) -> Gathered {
         let voters = store.voters();
         let promised = self.promises.values().max().copied();
-        let work = !idle || here.above > 0 || promised > here.applied.floor;
+        // A fence is lifted once the voter has promised the floor, and only a
+        // new floor asks for a promise.
+        let fenced = !voters.ids.is_disjoint(&self.fenced);
+        let work = !idle || here.above > 0 || promised > here.applied.floor || fenced;
         let barred = barred(&self.promises, &voters.ids, here.min_acks.unwrap_or(0));
         let asked = (work && !voters.joint && self.settling.is_done())
             .then(|| next_floor(&self.clocks, &voters.ids, here.applied.floor, barred))
@@ -3045,6 +3188,11 @@ impl FloorRounds {
     /// the next pull.
     fn learn(&mut self, views: &Views) {
         self.clocks = views.iter().map(|(n, v)| (*n, v.wall_ms)).collect();
+        // One that has answered before counts, too: a round for a barrier does
+        // not wait for a slow one.
+        let fenced = views.values().flat_map(|v| v.fenced.iter().copied());
+        let answers = |n: &u64| views.contains_key(&NodeId(*n)) || self.fenced.contains(n);
+        self.fenced = fenced.filter(answers).collect();
         self.losses.retain(|n, _| !views.contains_key(n));
         self.promises.retain(|n, _| !views.contains_key(n));
         for (node, view) in views {
@@ -3701,11 +3849,10 @@ async fn run_supervisor_loop<S, G, A>(
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let learners: BTreeMap<u64, String> = watermark
-                    .peers
-                    .iter()
-                    .filter(|(id, _)| !draining.contains(id))
-                    .map(|(id, a)| (*id, a.clone()))
+                let staying = watermark.peers.iter();
+                let staying = staying.filter(|(id, _)| !draining.contains(id));
+                let learners: BTreeMap<u64, KisekiNode> = staying
+                    .filter_map(|(id, addr)| Some((*id, watermark.disks.member(*id, addr)?)))
                     .collect();
                 leadership_store.ensure_learners(&learners).await;
             }
@@ -4613,6 +4760,25 @@ mod tests {
         assert_eq!(learn(&[(3, None)]), BTreeMap::new());
     }
 
+    /// The same for a fenced voter that is slow: the next pull is to ask it
+    /// for a promise. One that has never answered is not waited for.
+    #[test]
+    fn a_round_without_a_fenced_voter_does_not_forget_it() {
+        let mut rounds = FloorRounds::default();
+        let mut learn = |fenced: &[u64], answer: &[u64]| {
+            let view = VoterView {
+                fenced: fenced.to_vec(),
+                ..VoterView::default()
+            };
+            rounds.learn(&answer.iter().map(|n| (NodeId(*n), view.clone())).collect());
+            rounds.fenced.clone()
+        };
+        assert_eq!(learn(&[3], &[1, 2]), BTreeSet::new());
+        assert_eq!(learn(&[3], &[1, 2, 3]), [3].into());
+        assert_eq!(learn(&[3], &[1, 2]), [3].into());
+        assert_eq!(learn(&[], &[1, 2]), BTreeSet::new());
+    }
+
     /// A leader that cannot store its own promise goes on with the answers of
     /// the others.
     #[tokio::test]
@@ -4671,7 +4837,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no leader");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let learner: BTreeMap<u64, String> = [(2, hang_addr.clone())].into();
+        let learner = [(2, KisekiNode::new(&hang_addr))].into();
         store.ensure_learners(&learner).await;
         assert!(
             store.membership_view().learners.contains(&2),
@@ -4685,6 +4851,7 @@ mod tests {
             local_node: 1,
             every_ticks: 1,
             draining: SharedDraining::default(),
+            disks: PeerDisks::default(),
             member_wait: None,
         };
         let started = std::time::Instant::now();

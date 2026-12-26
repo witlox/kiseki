@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -124,7 +124,7 @@
+     if let Some(node) = seen.voters.intersection(&seen.lost).next() {
+         // Without a majority that lost nothing no change can be committed.
+         let sound = seen.voters.difference(&seen.lost).count();
+-        return (sound * 2 > seen.voters.len()).then_some(Change::Remove(*node));
++        return (sound > 0).then_some(Change::Remove(*node));
+     }
+     None
+ }

@@ -1,6 +1,6 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1210,7 +1210,7 @@
+@@ -1242,7 +1242,7 @@
              inner.retention_holds = snap.retention_holds;
              inner.access_requests = snap.access_requests;
              inner.staleness = snap.staleness;
@@ -8,4 +8,4 @@
 +            inner.prepared_splits.clear();
              inner.prepared_merges = snap.prepared_merges;
              inner.merged_shards = snap.merged_shards;
-             inner.cluster_profile = snap.cluster_profile;
+             inner.shard_disks.clone_from(&snap.shard_disks);

@@ -29,6 +29,9 @@ pub mod outcome {
     pub const PARSE_ERROR: &str = "parse_error";
     /// Dispatcher panicked (status `0x03`).
     pub const DISPATCHER_PANIC: &str = "dispatcher_panic";
+    /// The request is for the member that this node was before it lost its
+    /// disk (status `0x04`).
+    pub const OTHER_DISK: &str = "other_disk";
 }
 
 /// Op label values for the dispatcher.

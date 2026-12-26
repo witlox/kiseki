@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/fjall_raft_log_store.rs
++++ b/crates/kiseki-raft/src/fjall_raft_log_store.rs
+@@ -134,7 +134,7 @@
+     let made = Path::new(&made);
+     if made.exists() {
+         let nothing = |mut dir: std::fs::ReadDir| dir.next().is_none();
+-        if std::fs::read_dir(path).map_or(true, nothing) {
++        if false && std::fs::read_dir(path).map_or(true, nothing) {
+             let what = format!(
+                 "the Raft log {} is gone, and this node had it. Empty the node's whole data \
+                  directory: the other nodes then take it in again",

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3166,7 +3166,7 @@
+         // A fence is lifted once the voter has promised the floor, and only a
+         // new floor asks for a promise.
+         let fenced = !voters.ids.is_disjoint(&self.fenced);
+-        let work = !idle || here.above > 0 || promised > here.applied.floor || fenced;
++        let work = !idle || here.above > 0 || promised > here.applied.floor || (fenced && false);
+         let barred = barred(&self.promises, &voters.ids, here.min_acks.unwrap_or(0));
+         let asked = (work && !voters.joint && self.settling.is_done())
+             .then(|| next_floor(&self.clocks, &voters.ids, here.applied.floor, barred))

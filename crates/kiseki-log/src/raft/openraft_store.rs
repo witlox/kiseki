@@ -15,8 +15,8 @@ use std::sync::Arc;
 use kiseki_common::ids::{OrgId, SequenceNumber, ShardId};
 use kiseki_common::inline_store::derive_inline_key;
 use kiseki_raft::{
-    FjallRaftLogStore, KisekiNode, KisekiRaftConfig, MemLogStore, StubNetworkFactory,
-    TcpNetworkFactory,
+    Beginner, DiskId, FjallRaftLogStore, KisekiNode, KisekiRaftConfig, MemLogStore,
+    StubNetworkFactory, TcpNetworkFactory,
 };
 use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
@@ -54,6 +54,8 @@ pub(crate) struct SettledHere {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Terms {
     pub voters: Voters,
+    /// The disk that the applied membership names for this node.
+    pub own_disk: Option<DiskId>,
     pub floor: Option<PerspectiveSeq>,
     pub min_acks: Option<usize>,
     /// The shard's key range.
@@ -224,6 +226,24 @@ impl OpenRaftLogStore {
         data_dir: Option<&std::path::Path>,
         inline_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
     ) -> Result<Self, LogError> {
+        let member = (node_id, None);
+        Self::open(member, shard_id, tenant_id, peers, data_dir, inline_store).await
+    }
+
+    /// [`Self::new`] for a node whose disk is known: it stands for election
+    /// only once the shard's membership names that disk.
+    ///
+    /// # Errors
+    /// [`LogError::StoreConstruction`]: the log did not open, or its Raft did
+    /// not start.
+    pub async fn open(
+        (node_id, disk): (u64, Option<DiskId>),
+        shard_id: ShardId,
+        tenant_id: OrgId,
+        peers: &BTreeMap<u64, String>,
+        data_dir: Option<&std::path::Path>,
+        inline_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
+    ) -> Result<Self, LogError> {
         let config = KisekiRaftConfig::default_config();
         let mut sm_inner = ShardSmInner::new(shard_id, tenant_id);
         if let Some(store) = inline_store {
@@ -291,14 +311,14 @@ impl OpenRaftLogStore {
             };
             if peers.len() > 1 {
                 let network = TcpNetworkFactory::<C>::new(shard_id);
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         LogError::StoreConstruction(format!("Raft::new multi-node: {e}"))
                     })?
             } else {
                 let network = StubNetworkFactory::<C>::new();
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         LogError::StoreConstruction(format!("Raft::new single-node: {e}"))
@@ -308,7 +328,7 @@ impl OpenRaftLogStore {
             let log_store = MemLogStore::<C>::new();
             if peers.len() > 1 {
                 let network = TcpNetworkFactory::<C>::new(shard_id);
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         LogError::StoreConstruction(format!(
@@ -317,7 +337,7 @@ impl OpenRaftLogStore {
                     })?
             } else {
                 let network = StubNetworkFactory::<C>::new();
-                Raft::new(node_id, config, network, log_store, state_machine)
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine)
                     .await
                     .map_err(|e| {
                         LogError::StoreConstruction(format!(
@@ -338,7 +358,51 @@ impl OpenRaftLogStore {
         })
     }
 
-    /// Initialize the Raft cluster membership for this shard. Call
+    /// Begin this shard's group, if that is safe ([`Beginner::begin`]): one
+    /// attempt. A group that has begun stays as it is.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`]: not begun. Try again.
+    pub async fn begin(
+        &self,
+        voters: &BTreeMap<u64, String>,
+        disk: Option<DiskId>,
+        made_on: Option<&BTreeMap<u64, DiskId>>,
+    ) -> Result<(), LogError> {
+        // A store without peers is a cluster of one.
+        let alone = [(self.local_node_id, "localhost:9201".to_owned())].into();
+        let voters = if voters.is_empty() { &alone } else { voters };
+        let beginner = Beginner {
+            group: self.shard_id,
+            node: self.local_node_id,
+            disk,
+            voters,
+            made_on,
+            tls: None,
+        };
+        beginner.begin(&self.raft).await.map_err(|e| {
+            tracing::debug!(shard_id = %self.shard_id.0, error = %e, "the shard's group does not begin yet");
+            LogError::Unavailable
+        })
+    }
+
+    /// The members of this shard, as this node's log has them.
+    pub(crate) fn members(&self) -> BTreeMap<u64, KisekiNode> {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let nodes = metrics.membership_config.membership().nodes();
+        nodes.map(|(id, node)| (*id, node.clone())).collect()
+    }
+
+    /// Whether this node is a member with the disk it has. If not it has lost
+    /// one, or is new, and can vouch for nothing until the group takes it in.
+    pub(crate) fn is_member_on(&self, disk: Option<DiskId>) -> bool {
+        let me = self.members().remove(&self.local_node_id);
+        me.is_some_and(|me| me.disk == disk)
+    }
+
+    /// Initialize the membership as it is given, asking nobody: for tests that
+    /// make a group by hand. A shard begins with [`Self::begin`]. Call
     /// this ONLY on the seed node, ONLY once, and ONLY after every
     /// replica's `OpenRaftLogStore::new` has registered the shard
     /// with the multiplexed transport — otherwise the seed's vote
@@ -443,7 +507,7 @@ impl OpenRaftLogStore {
     /// Shards have 3 placed voters (ADR-026); learners keep the full log on
     /// every other node so local reads, hydration and forwarding still work.
     /// Idempotent; a no-op on a follower. Returns how many were added.
-    pub async fn ensure_learners(&self, peers: &BTreeMap<u64, String>) -> usize {
+    pub async fn ensure_learners(&self, peers: &BTreeMap<u64, KisekiNode>) -> usize {
         if !self.is_leader() || self.members_may_change().await.is_err() {
             return 0;
         }
@@ -457,15 +521,11 @@ impl OpenRaftLogStore {
             .map(|(id, _)| *id)
             .collect();
         let mut added = 0;
-        for (id, addr) in peers {
+        for (id, node) in peers {
             if known.contains(id) {
                 continue;
             }
-            match self
-                .raft
-                .add_learner(*id, KisekiNode::new(addr), false)
-                .await
-            {
+            match self.raft.add_learner(*id, node.clone(), false).await {
                 Ok(_) => added += 1,
                 Err(e) => {
                     tracing::warn!(shard_id = %self.shard_id.0, node = id, error = %e, "add_learner failed");
@@ -545,6 +605,23 @@ impl OpenRaftLogStore {
             });
         }
         Ok(())
+    }
+
+    /// Finish a change of the members that was half made
+    /// ([`kiseki_raft::finish_change`]). `false`: there was none.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`]: not committed.
+    pub(crate) async fn finish_change(&self) -> Result<bool, LogError> {
+        if !self.voters().joint {
+            return Ok(false);
+        }
+        self.members_may_change().await?;
+        let finished = kiseki_raft::finish_change(&self.raft).await;
+        finished.map_err(|e| {
+            tracing::debug!(shard_id = %self.shard_id.0, error = %e, "a change of the members is not finished");
+            LogError::Unavailable
+        })
     }
 
     /// #342 (I-N3 step 4): promote a caught-up learner to voter.
@@ -1323,6 +1400,7 @@ impl OpenRaftLogStore {
         let inner = self.state.lock().await;
         Terms {
             voters: inner.applied_voters(),
+            own_disk: inner.applied_disk(self.local_node_id),
             floor: inner.settled.floor(),
             min_acks: min_acks_of(&inner),
             range: (inner.range_start, inner.range_end),

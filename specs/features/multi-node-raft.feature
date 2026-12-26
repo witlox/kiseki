@@ -1095,6 +1095,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then no write is in a node's log twice
     And every node has what the clients were told of
 
+  # A node that comes back without its disk has forgotten its votes and what it
+  # acknowledged, so the groups let it do nothing before they have taken it in
+  # again. Then it counts: with node-3 stopped every write needs its copy.
+  @integration @multi-node @cross-node @lemma:I-L2
+  Scenario: A node that lost its disk is taken in again (I-L2)
+    Given a 3-node kiseki cluster of its own for split routing
+    And a 3-shard namespace "lost-disk" with leaders distributed across the cluster
+    When a client writes 20 objects and node-2 comes back with an empty disk
+    Then every shard of the namespace has node-2 as a voter again within 60 seconds
+    And with node-3 stopped a client writes 20 more objects through node-1 and reads all of them on node-2
+
   # GH #99: `topology namespace-create` fans out the per-shard Raft
   # groups via the control-plane apply hook, but pre-fix NO node called
   # `initialize_membership` for them — every shard sat at
