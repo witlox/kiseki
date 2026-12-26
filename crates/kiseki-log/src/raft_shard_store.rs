@@ -2649,21 +2649,46 @@ async fn leader_read_barrier(
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
         + 1;
     let start = std::time::Instant::now();
-    while recovery.done.load(std::sync::atomic::Ordering::Acquire) < round {
+    recovery.wake.notify_one();
+    loop {
+        let landed = recovery.landed.notified();
+        tokio::pin!(landed);
+        // Before the look at `done`: a round that lands from here on is heard.
+        landed.as_mut().enable();
+        if recovery.done.load(std::sync::atomic::Ordering::Acquire) >= round {
+            break;
+        }
         if !store.is_leader() {
             return Err(LogError::LeaderUnavailable(shard_id));
         }
         if start.elapsed() >= READ_BARRIER_DRAIN_MAX {
             return Err(LogError::Unavailable);
         }
-        tokio::time::sleep(READ_BARRIER_POLL).await;
+        // Also now and then: the leadership can end without a round.
+        let _ = tokio::time::timeout(READ_BARRIER_POLL, landed).await;
     }
+    all_in_the_log(shard_id, || store.is_leader(), intents, recovery).await?;
+    read_index_tip(shard_id, store).await
+}
+
+/// I-V3: wait until every write that is acknowledged now is in the log.
+async fn all_in_the_log(
+    shard_id: ShardId,
+    is_leader: impl Fn() -> bool,
+    intents: &dyn IntentStore,
+    recovery: &ReadRecovery,
+) -> Result<(), LogError> {
     if let Some(snapshot) = intents
         .last_pending_seq()
         .map_err(|_| LogError::Unavailable)?
     {
         let start = std::time::Instant::now();
+        let _waits = recovery.wait_for_the_log();
         loop {
+            let pruned = recovery.pruned.notified();
+            tokio::pin!(pruned);
+            // Before the look at the store, as above.
+            pruned.as_mut().enable();
             match intents
                 .next_pending_seq()
                 .map_err(|_| LogError::Unavailable)?
@@ -2671,16 +2696,18 @@ async fn leader_read_barrier(
                 Some(next) if next <= snapshot => {}
                 _ => break,
             }
-            if !store.is_leader() {
+            if !is_leader() {
                 return Err(LogError::LeaderUnavailable(shard_id));
             }
             if start.elapsed() >= READ_BARRIER_DRAIN_MAX {
                 return Err(LogError::Unavailable);
             }
-            tokio::time::sleep(READ_BARRIER_POLL).await;
+            // The supervisor sends them to the log, and drops them from the
+            // store when they are applied.
+            let _ = tokio::time::timeout(READ_BARRIER_POLL, pruned).await;
         }
     }
-    read_index_tip(shard_id, store).await
+    Ok(())
 }
 
 /// I-V3: confirm leadership by `ReadIndex` (which waits until the
@@ -2706,6 +2733,16 @@ async fn read_index_tip(
 struct ReadRecovery {
     requested: std::sync::atomic::AtomicU64,
     done: std::sync::atomic::AtomicU64,
+    /// Wakes the supervisor, which else sleeps for [`COMMITTER_INTERVAL`]: a
+    /// read would wait that long for its round.
+    wake: tokio::sync::Notify,
+    /// Wakes the barriers when `done` has moved.
+    landed: tokio::sync::Notify,
+    /// Barriers that wait until what is pending has got into the log. While
+    /// there is one, the supervisor does not sleep on after a batch is applied.
+    waiting: std::sync::atomic::AtomicUsize,
+    /// Wakes those barriers when what is applied has left the intent store.
+    pruned: tokio::sync::Notify,
     /// I-V3 (adversary F2): the pending sets of voters sealed ahead of
     /// their removal, by node id. Every recovery round adds them to its
     /// gather (a sealed voter's set only shrinks, by incorporation) until
@@ -2731,7 +2768,66 @@ impl Drop for Removal<'_> {
     }
 }
 
+/// A barrier that waits for the log ([`ReadRecovery::waiting`]).
+struct WaitsForTheLog<'a>(&'a ReadRecovery);
+
+impl Drop for WaitsForTheLog<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// When the supervisor's loop runs: every `interval`, and between two ticks if
+/// it is woken. What is done every so many ticks is not done more often for
+/// that, and wakes that never stop do not put a tick off.
+struct Pace {
+    interval: Duration,
+    ticks: u64,
+    on_time: bool,
+    next: tokio::time::Instant,
+}
+
+impl Pace {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            ticks: 1,
+            on_time: true,
+            next: tokio::time::Instant::now() + interval,
+        }
+    }
+
+    /// Whether this is the time for what is done every so many ticks.
+    fn every(&self, ticks: u64) -> bool {
+        self.on_time && self.ticks % ticks == 0
+    }
+
+    /// The loop has done its work. When the next tick is.
+    fn next(&mut self) -> tokio::time::Instant {
+        if self.on_time {
+            self.next = tokio::time::Instant::now() + self.interval;
+        }
+        self.next
+    }
+
+    fn tick(&mut self) {
+        self.on_time = true;
+        self.ticks = self.ticks.wrapping_add(1);
+    }
+
+    fn woken(&mut self) {
+        self.on_time = false;
+    }
+}
+
 impl ReadRecovery {
+    fn wait_for_the_log(&self) -> WaitsForTheLog<'_> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        // Once: it can have gone to sleep before it was told.
+        self.wake.notify_one();
+        WaitsForTheLog(self)
+    }
+
     fn removing(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
         let removing = self.removing.lock();
         removing.lock_or_die("raft_shard_store.removing")
@@ -3244,6 +3340,19 @@ async fn gather_positions(
     futures::future::join_all(gathers).await
 }
 
+/// Whether the oldest batch under way got into the log, once that is known.
+async fn batch_applied<A>(
+    committer: Option<&mut crate::committer_pipeline::PipelinedCommitter<A>>,
+) -> bool
+where
+    A: crate::committer_pipeline::PipelinedIntentAppender,
+{
+    match committer {
+        Some(p) => p.oldest_applied().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The per-shard committer supervisor loop (ADR-047 `LeaderSink`, PART 8).
 ///
 /// Runs on a dedicated thread (the threading contract — drives a synchronous
@@ -3308,7 +3417,7 @@ async fn run_supervisor_loop<S, G, A>(
     }
     let mut was_leader = false;
     let mut recovered_this_term = false;
-    let mut tick: u64 = 0;
+    let mut pace = Pace::new(interval);
     // I-L4 (2026-12-22): the round runs as its own task, at most one in
     // flight per shard, so an unreachable member's gather timeout does not
     // hold up this loop's committer drain.
@@ -3321,7 +3430,6 @@ async fn run_supervisor_loop<S, G, A>(
     let mut pull_for_split = false;
 
     loop {
-        tick = tick.wrapping_add(1);
         // --- (1) Self-prune on every node ---------------------------------
         // `None` when the store cannot be read: no round then.
         let here = match rounds
@@ -3334,6 +3442,7 @@ async fn run_supervisor_loop<S, G, A>(
                 None
             }
         };
+        read_recovery.pruned.notify_waiters();
         let min_acks = here.as_ref().and_then(|h| h.min_acks);
         let unborn = here.as_ref().is_some_and(|h| h.applied.unborn);
 
@@ -3393,7 +3502,7 @@ async fn run_supervisor_loop<S, G, A>(
             }
         }
         if let (true, false, Some(here), None) = (is_leader, unborn, &here, min_acks) {
-            if tick % 200 == 0 {
+            if pace.every(200) {
                 tracing::warn!(shard_id = %shard_id.0, floor = ?here.applied.floor, min_acks = rounds.new_min_acks,
                     "the shard has no min_acks yet; with fewer voters than KISEKI_MIN_ACKS, not counting draining ones, it takes no S3 or native writes, and refuses deletes and reads that must see the latest write");
             }
@@ -3404,7 +3513,7 @@ async fn run_supervisor_loop<S, G, A>(
             rounds.propose_min_acks(&leadership_store, &draining);
         }
         if let (true, Some(here), Some(min_acks)) = (is_leader, here, min_acks) {
-            if here.above >= ABOVE_ALARM && tick % 200 == 0 {
+            if here.above >= ABOVE_ALARM && pace.every(200) {
                 tracing::error!(
                     shard_id = %shard_id.0,
                     above = here.above,
@@ -3445,13 +3554,22 @@ async fn run_supervisor_loop<S, G, A>(
                         let views = unsettled(answers.views, &leadership_store).await;
                         match committer.recover(&views, &answers.voters.ids, min_acks) {
                             Ok(restored) => {
+                                if !recovered_this_term {
+                                    tracing::info!(
+                                        shard_id = %shard_id.0,
+                                        restored,
+                                        "LeaderSink: election recovery complete — resuming drain",
+                                    );
+                                } else if restored > 0 {
+                                    tracing::info!(
+                                        shard_id = %shard_id.0,
+                                        restored,
+                                        "LeaderSink: a read's round found intents this leader did not hold",
+                                    );
+                                }
                                 recovered_this_term = true;
                                 read_recovery.done.fetch_max(wanted, Ordering::AcqRel);
-                                tracing::info!(
-                                    shard_id = %shard_id.0,
-                                    restored,
-                                    "LeaderSink: election recovery complete — resuming drain",
-                                );
+                                read_recovery.landed.notify_waiters();
                             }
                             Err(IntentError::InsufficientQuorum { have, need }) => {
                                 tracing::warn!(
@@ -3543,10 +3661,11 @@ async fn run_supervisor_loop<S, G, A>(
             // legacy serial drain.
             if recovered_this_term {
                 let drained = match pipelined.as_mut() {
-                    Some(p) => p.drain_tick().await,
+                    Some(p) => p.drain(pace.on_time).await,
                     None => committer.drain_local(),
                 };
-                if let Err(e) = drained {
+                // If it fails between two ticks, the next one tells.
+                if let (Err(e), true) = (drained, pace.on_time) {
                     tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: drain failed; retrying next tick");
                 }
             }
@@ -3555,7 +3674,7 @@ async fn run_supervisor_loop<S, G, A>(
             // only: the proposal is a Raft `client_write`, and one
             // gatherer per shard keeps the aux fan bounded. Lost
             // leadership mid-round is handled inside (warn + skip).
-            if tick % watermark.every_ticks == 0
+            if pace.every(watermark.every_ticks)
                 && watermark_round
                     .as_ref()
                     .is_none_or(tokio::task::JoinHandle::is_finished)
@@ -3576,7 +3695,7 @@ async fn run_supervisor_loop<S, G, A>(
             // not a voter becomes a learner, so it can read, hydrate and
             // forward. Every 10 ticks (~500 ms): a new namespace's
             // non-members must learn the leader quickly.
-            if tick % 10 == 0 {
+            if pace.every(10) {
                 let draining = watermark
                     .draining
                     .read()
@@ -3592,14 +3711,30 @@ async fn run_supervisor_loop<S, G, A>(
             }
         }
 
-        // Sleep `interval`, waking immediately on shutdown.
-        tokio::select! {
-            () = tokio::time::sleep(interval) => {}
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    break;
+        // Until the next tick, waking immediately on shutdown and for a read
+        // that waits. Reads that never stop do not put the tick off.
+        let next = pace.next();
+        loop {
+            let for_reads = read_recovery.waiting.load(Ordering::SeqCst) > 0;
+            tokio::select! {
+                biased;
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                    pace.woken();
+                }
+                () = tokio::time::sleep_until(next) => pace.tick(),
+                () = read_recovery.wake.notified() => pace.woken(),
+                // A batch that did not get into the log waits for the tick.
+                applied = batch_applied(pipelined.as_mut()), if for_reads => {
+                    if !applied {
+                        continue;
+                    }
+                    pace.woken();
                 }
             }
+            break;
         }
     }
 }
@@ -4277,6 +4412,55 @@ mod tests {
 
     fn fresh_map() -> SharedConsumerPositions {
         Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    /// What is done every so many ticks keeps its time when reads wake the
+    /// loop, and reads do not put the next tick off.
+    #[test]
+    fn a_wake_is_not_a_tick() {
+        let mut pace = Pace::new(Duration::from_millis(50));
+        let mut done = 0;
+        for _ in 1..=10 {
+            done += u32::from(pace.every(5));
+            let due = pace.next();
+            for _ in 0..7 {
+                std::thread::sleep(Duration::from_millis(1));
+                pace.woken();
+                done += u32::from(pace.every(1));
+                assert_eq!(pace.next(), due);
+            }
+            pace.tick();
+            // As long after the work of a tick as ever.
+            assert!(pace.next() >= due + Duration::from_millis(7));
+        }
+        assert_eq!(done, 2);
+    }
+
+    /// A read that waits for the log asks the supervisor once. Asking on and
+    /// on would make it send what the log does not take without a pause.
+    #[tokio::test]
+    async fn a_read_that_waits_for_the_log_asks_once() {
+        let intents = InMemIntentStore::new();
+        let write = crate::intent::test_intent(1);
+        let seq = write.perspective_seq;
+        intents.put(write).unwrap();
+        let recovery = ReadRecovery::default();
+        let wait = all_in_the_log(shard(1), || true, &intents, &recovery);
+        tokio::pin!(wait);
+        let some_time = Duration::from_millis(60);
+        assert!(tokio::time::timeout(some_time, &mut wait).await.is_err());
+        assert_eq!(recovery.waiting.load(Ordering::SeqCst), 1);
+        recovery.wake.notified().await;
+        let more = async {
+            tokio::select! {
+                _ = &mut wait => unreachable!(),
+                () = recovery.wake.notified() => {}
+            }
+        };
+        assert!(tokio::time::timeout(some_time, more).await.is_err());
+        intents.remove_seq(seq).unwrap();
+        wait.await.unwrap();
+        assert_eq!(recovery.waiting.load(Ordering::SeqCst), 0);
     }
 
     /// I-V3 (adversary F2): a recovery round counts a sealed voter's view

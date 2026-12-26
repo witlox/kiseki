@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/committer_pipeline.rs
++++ b/crates/kiseki-log/src/committer_pipeline.rs
+@@ -780,7 +780,7 @@
+         // Trend WARN: only meaningful when there is real backlog —
+         // ignore sub-batch noise (a backlog under one round's cap
+         // clears in a single tick).
+-        if on_time && backlog > DRAIN_BATCH_CAP && self.trend.push(backlog) {
++        if backlog > DRAIN_BATCH_CAP && self.trend.push(backlog) {
+             backlog_growth_warn_counter()
+                 .with_label_values(&[&self.shard_label])
+                 .inc();

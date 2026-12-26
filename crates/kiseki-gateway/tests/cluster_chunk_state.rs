@@ -1526,8 +1526,7 @@ async fn a_slow_write_tells_the_log_only_of_chunks_that_are_held() {
         for (freed, whole) in [(2, true), (100, false)] {
             let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
             let log = Arc::new(RecordingLog::default());
-            let gw =
-                gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::from_millis(1));
+            let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
             *nodes.freed_soon.lock().unwrap() = freed;
             let mut w = put(vec![5; 64 * 1024]);
             w.surface = surface;
@@ -1535,7 +1534,15 @@ async fn a_slow_write_tells_the_log_only_of_chunks_that_are_held() {
             let logged = log.chunk_and_delta_calls.lock().unwrap().len();
             if whole {
                 done.unwrap();
-                assert_eq!((logged, nodes.puts.load(SeqCst)), (1, 4), "{surface:?}");
+                assert_eq!(logged, 1, "{surface:?}");
+                // A write does not wait for the last node's answer.
+                let sent = async {
+                    while nodes.puts.load(SeqCst) < 4 {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                let sent = tokio::time::timeout(std::time::Duration::from_secs(5), sent).await;
+                assert!(sent.is_ok(), "{surface:?}: not sent again");
             } else {
                 let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
                 assert!(later, "{surface:?} {done:?}");
