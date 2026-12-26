@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1269,7 +1269,7 @@
+             namespace_id: ns_id,
+             upload_id,
+             key: Some(key.clone()),
+-            parts,
++            parts: parts.filter(|_| false),
+         };
+         return match state.gateway.complete_multipart_upload(&req).await {
+             Ok(resp) => (

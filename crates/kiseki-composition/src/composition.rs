@@ -12,7 +12,7 @@ use kiseki_log::traits::LogOps;
 use lru::LruCache;
 
 use crate::error::CompositionError;
-use crate::multipart::{MultipartState, MultipartUpload, SentCompletion};
+use crate::multipart::{MultipartPart, MultipartState, MultipartUpload, SentCompletion};
 use crate::namespace::Namespace;
 use crate::naming::{NameKey, NameToken, SealedAttribute, SealedName};
 use crate::node::{NamedChange, Node, NodeCreate};
@@ -2515,24 +2515,32 @@ impl CompositionStore {
         created
     }
 
-    /// The try that a completion under `name` repeats, if there was one.
+    /// The parts that a completion under `name` makes the object of, and the
+    /// try that it repeats, if there was one. With `listed`, the upload keeps
+    /// those only ([`MultipartUpload::choose`]). Both in one step: between
+    /// two, another completion could make its own list the last try, and this
+    /// one would answer with that object.
     ///
     /// # Errors
-    /// `MultipartNotFound` as [`Self::finalize_upload`].
-    pub fn completion_tried(
+    /// `MultipartNotFound` as [`Self::finalize_upload`], and those of `choose`.
+    pub fn begin_completion(
         &self,
         upload_id: &str,
         name: Option<&str>,
-    ) -> Result<Option<SentCompletion>, CompositionError> {
-        let multiparts = self.multiparts.lock();
-        let upload = multiparts.get(upload_id).map(|(upload, _)| upload);
+        listed: Option<&[(u32, ChunkId)]>,
+    ) -> Result<(Vec<MultipartPart>, Option<SentCompletion>), CompositionError> {
+        let mut multiparts = self.multiparts.lock();
+        let upload = multiparts.get_mut(upload_id).map(|(upload, _)| upload);
         let upload =
             upload.ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
         let tried = upload.object.as_ref();
         if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
             return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
         }
-        Ok(upload.last_sent().cloned())
+        if let Some(listed) = listed {
+            upload.choose(listed)?;
+        }
+        Ok((upload.parts.clone(), upload.last_sent().cloned()))
     }
 
     /// Every try that the log may still take, or has.
@@ -3243,8 +3251,46 @@ mod tests {
             Err(CompositionError::MultipartChanged(_))
         ));
         assert_eq!(store.pending_len(), 0);
-        let tried = store.completion_tried(&upload, Some("a")).unwrap();
+        let (_, tried) = store.begin_completion(&upload, Some("a"), None).unwrap();
         assert_eq!(tried.unwrap().object, id, "the upload is open again");
+    }
+
+    /// The object of a try has the parts of that try. A completion that lists
+    /// others does not get it for an answer, and one under another name does
+    /// not take parts away.
+    #[test]
+    fn a_completion_repeats_a_try_only_if_it_lists_the_same_parts() {
+        let store = setup();
+        let upload = store.start_multipart(test_ns()).unwrap();
+        let chunk = |n: u8| ChunkId([n; 32]);
+        for n in [1, 2] {
+            let part = ChunkRef::without_secret(chunk(n));
+            store.upload_part(&upload, n.into(), part, 5).unwrap();
+        }
+        let both = [(1, chunk(1)), (2, chunk(2))];
+        let begin = |name, listed: &[_]| {
+            let begun = store.begin_completion(&upload, Some(name), Some(listed));
+            begun.map(|(parts, tried)| (parts.len(), tried.map(|t| t.object)))
+        };
+        assert_eq!(begin("a", &both).unwrap(), (2, None));
+        let id = store.finalize_upload(&upload, Some("a"), true, None);
+        let id = id.unwrap();
+        // Another has it now, and it has other parts than these.
+        let busy = begin("a", &both[..1]);
+        assert!(matches!(
+            busy,
+            Err(CompositionError::MultipartNotFinalized(_))
+        ));
+        store.completion_sent(&upload, id, &crate::log_bridge::any_intent());
+        store.undo_finalize(&upload, id);
+        let other = begin("b", &both[..1]);
+        assert!(matches!(other, Err(CompositionError::MultipartNotFound(_))));
+        assert_eq!(begin("a", &both).unwrap(), (2, Some(id)));
+        assert_eq!(begin("a", &both[..1]).unwrap(), (1, None));
+        assert!(matches!(
+            begin("a", &both),
+            Err(CompositionError::PartNotFound(2))
+        ));
     }
 
     /// ADR-047 R3-6: between settling the try before it and holding the row, a

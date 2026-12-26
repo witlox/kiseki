@@ -75,16 +75,15 @@ missing while its objects are still readable.
 
 | Operation | S3 API | What ships |
 |-----------|--------|-------|
-| Create multipart upload | `POST /{bucket}/{key}?uploads` | Returns **JSON** `{"uploadId": …}`, not S3 XML. |
-| Upload part | `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` | Supported. |
-| Complete multipart upload | `POST /{bucket}/{key}?uploadId={id}` | Returns **JSON** `{"etag": …}` plus an `ETag` header. |
+| Create multipart upload | `POST /{bucket}/{key}?uploads` | Returns S3 XML. |
+| Upload part | `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` | Supported. A part that is sent again replaces the one before it. |
+| Complete multipart upload | `POST /{bucket}/{key}?uploadId={id}` | The object has the parts that the body lists, and no others; an empty body means all parts. `InvalidPart` if a listed part is not there with that ETag, `InvalidPartOrder` if the numbers do not ascend. Returns S3 XML plus an `ETag` header. |
 | Abort multipart upload | `DELETE /{bucket}/{key}?uploadId={id}` | Supported. |
 
-Because listing and multipart responses are JSON, AWS SDKs and `aws-cli`
-cannot parse them. That breaks `aws s3 ls`, `aws s3 sync`,
-`list_objects_v2` and the automatic multipart path of `aws s3 cp` for
-large files. This was inferred from the response format; no SDK test runs
-against the gateway (the e2e suite uses raw HTTP).
+Because listing responses are JSON, AWS SDKs and `aws-cli` cannot parse
+them. That breaks `aws s3 ls`, `aws s3 sync` and `list_objects_v2`. This was
+inferred from the response format; no SDK test runs against the gateway (the
+e2e suite uses raw HTTP).
 
 ### Conditional Requests
 
@@ -115,7 +114,10 @@ The following are in the ADR-014 scope but have no handler today:
 - Versioning: `versionId` on GET and DELETE, and `GET /{bucket}?versions`.
   These query parameters are ignored; the request is served as if they
   were absent.
-- S3 XML responses for listing and multipart.
+- S3 XML responses for listing.
+- Bodies with `Content-Encoding: aws-chunked` (signed or checksummed streams,
+  which AWS SDKs can send). A PUT with one is refused with 501
+  `NotImplemented`; tell the client to send plain bodies.
 - `501 Not Implemented` for unsupported operations. Today unrecognised
   query parameters fall through to the matching method handler, and
   unrouted methods get axum's default response.
@@ -139,9 +141,8 @@ aws $ENDPOINT s3 cp s3://datasets/config.json /tmp/config.json
 aws $ENDPOINT s3 rm s3://datasets/config.json
 ```
 
-`aws s3 ls`, `aws s3 sync` and multipart `cp` of large files depend on
-XML listing and multipart responses, which the gateway does not yet
-return (see above).
+`aws s3 ls` and `aws s3 sync` depend on XML listing responses, which the
+gateway does not yet return (see above).
 
 ### curl
 

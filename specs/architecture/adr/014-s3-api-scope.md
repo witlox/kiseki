@@ -20,7 +20,7 @@ workloads. Not a complete S3 implementation.
 | ListObjectsV2 | Prefix, delimiter, pagination |
 | CreateMultipartUpload | |
 | UploadPart | |
-| CompleteMultipartUpload | |
+| CompleteMultipartUpload | The object has the parts that the client lists, each with the ETag it was told; without a list, every part (2026-12-26) |
 | AbortMultipartUpload | |
 | ListMultipartUploads | |
 | ListParts | |

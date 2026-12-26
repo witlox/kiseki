@@ -22,7 +22,7 @@
 //!
 //!   * Multipart upload methods (`start_multipart`, `upload_part`,
 //!     `complete_multipart`, `abort_multipart`) are wired to the S3
-//!     server's JSON multipart endpoints.
+//!     server's multipart endpoints.
 //!   * `delete` works (DELETE /<namespace>/<uuid>).
 //!   * No POSIX verbs: a FUSE mount over the S3 listener is refused
 //!     (`fuse_fs::fuse_endpoint_refusal`, I-V3).
@@ -35,7 +35,9 @@
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
+use kiseki_gateway::ops::{
+    GatewayOps, ListedPart, ReadRequest, ReadResponse, WriteRequest, WriteResponse,
+};
 
 /// Network-attached `GatewayOps` impl. Talks to a kiseki-server's S3
 /// listener over plaintext HTTP today; pluggable to HTTPS via the
@@ -77,6 +79,17 @@ impl RemoteHttpGateway {
     fn map_error(e: &reqwest::Error) -> GatewayError {
         GatewayError::ProtocolError(format!("remote http: {e}"))
     }
+}
+
+/// The body of a `CompleteMultipartUpload`. An `ETag` is what the server
+/// answered for the part: hex digits.
+fn part_list(parts: &[ListedPart]) -> String {
+    let part = |p: &ListedPart| {
+        let (number, etag) = (p.number, &p.etag);
+        format!("<Part><PartNumber>{number}</PartNumber><ETag>&quot;{etag}&quot;</ETag></Part>")
+    };
+    let parts: String = parts.iter().map(part).collect();
+    format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>")
 }
 
 #[async_trait::async_trait]
@@ -231,13 +244,12 @@ impl GatewayOps for RemoteHttpGateway {
             )));
         }
         let body = resp.text().await.map_err(|e| Self::map_error(&e))?;
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-            GatewayError::ProtocolError(format!("start_multipart: invalid JSON: {e}"))
-        })?;
-        parsed["uploadId"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| GatewayError::ProtocolError("start_multipart: missing uploadId".into()))
+        // The server makes the id: a UUID, so nothing in it is escaped.
+        let id = body.split_once("<UploadId>").and_then(|(_, rest)| {
+            let (id, _) = rest.split_once("</UploadId>")?;
+            Some(id.to_owned())
+        });
+        id.ok_or_else(|| GatewayError::ProtocolError("start_multipart: missing UploadId".into()))
     }
 
     async fn upload_part(
@@ -278,10 +290,11 @@ impl GatewayOps for RemoteHttpGateway {
         Ok(etag)
     }
 
-    async fn complete_multipart(
+    async fn complete_parts(
         &self,
         upload_id: &str,
         _name: Option<&str>,
+        parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
         // POST /{bucket}/{key}?uploadId=X
         let ns = "default";
@@ -290,6 +303,7 @@ impl GatewayOps for RemoteHttpGateway {
         let resp = self
             .client
             .post(&url)
+            .body(parts.map(part_list).unwrap_or_default())
             .send()
             .await
             .map_err(|e| Self::map_error(&e))?;
@@ -299,11 +313,8 @@ impl GatewayOps for RemoteHttpGateway {
                 resp.status()
             )));
         }
-        let body = resp.text().await.map_err(|e| Self::map_error(&e))?;
-        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-            GatewayError::ProtocolError(format!("complete_multipart: invalid JSON: {e}"))
-        })?;
-        let etag = parsed["etag"].as_str().ok_or_else(|| {
+        let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok());
+        let etag = etag.map(|v| v.trim_matches('"')).ok_or_else(|| {
             GatewayError::ProtocolError("complete_multipart: missing etag".into())
         })?;
         let id = uuid::Uuid::parse_str(etag).map_err(|_| {

@@ -86,6 +86,8 @@ struct DecoupledSpyLog {
     /// The tenant key every append is refused for, as `SealedLog` refuses
     /// one whose key ran out after the gateway had checked it.
     keyless: AtomicBool,
+    /// Run once, while somebody asks what became of a write.
+    while_settling: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
     /// Run once, while the next write is on its way into the log.
     on_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The next append gets into the log and its answer is lost.
@@ -277,6 +279,10 @@ impl LogOps for DecoupledSpyLog {
         _seq: kiseki_log::intent::PerspectiveSeq,
     ) -> Result<Option<SequenceNumber>, LogError> {
         assert_eq!(shard_id, test_shard());
+        let meanwhile = self.while_settling.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
         Ok(self.decided.lock().unwrap().map(SequenceNumber))
     }
 
@@ -2257,6 +2263,57 @@ async fn refused_completion(log: &DecoupledSpyLog, gw: &InMemoryGateway) -> Stri
     );
     log.intent_ok.store(true, Ordering::SeqCst);
     up
+}
+
+/// The client lists the parts it means. A part that arrives while the
+/// completion waits for its turn is not one of them.
+#[tokio::test]
+async fn a_part_that_arrives_during_a_completion_is_not_taken() {
+    use kiseki_gateway::ops::ListedPart;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let up = gw.start_multipart(test_namespace()).await.unwrap();
+    let etag = gw.upload_part(&up, 1, b"meant").await.unwrap();
+    let listed = [ListedPart { number: 1, etag }];
+    log.intent_ok.store(false, Ordering::SeqCst);
+    let refused = gw.complete_parts(&up, Some("obj"), Some(&listed)).await;
+    refused.unwrap_err();
+    log.intent_ok.store(true, Ordering::SeqCst);
+    // The next one waits for the outcome of that one: not in the log.
+    *log.decided.lock().unwrap() = Some(0);
+    let late = (Arc::clone(&gw), up.clone());
+    *log.while_settling.lock().unwrap() = Some(Box::pin(async move {
+        late.0.upload_part(&late.1, 1, b"old").await.unwrap();
+    }));
+    let done = gw.complete_parts(&up, Some("obj"), Some(&listed)).await;
+    let refused = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(refused, "{done:?}");
+    assert_eq!(sent(&log).len(), 1, "only the try before it");
+    let again = gw.complete_parts(&up, Some("obj"), Some(&listed)).await;
+    let refused = matches!(again, Err(GatewayError::InvalidArgument(_)));
+    assert!(refused, "{again:?}");
+}
+
+/// A completion with fewer parts is another one than that with all of them,
+/// and sent again with its list it is the same one.
+#[tokio::test]
+async fn a_retried_list_sends_the_same_intent() {
+    use kiseki_gateway::ops::ListedPart;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = gw.start_multipart(test_namespace()).await.unwrap();
+    gw.upload_part(&up, 1, b"one").await.unwrap();
+    let etag = gw.upload_part(&up, 2, b"two").await.unwrap();
+    let two = [ListedPart { number: 2, etag }];
+    for (listed, ok) in [(None, false), (Some(&two[..]), false), (Some(&two), true)] {
+        log.intent_ok.store(ok, Ordering::SeqCst);
+        let done = gw.complete_parts(&up, Some("obj"), listed).await;
+        assert_eq!(done.is_ok(), ok, "{done:?}");
+    }
+    let tries: Vec<_> = sent(&log).iter().map(|i| i.perspective_seq).collect();
+    assert_eq!(tries.len(), 3);
+    assert_ne!(tries[0], tries[1], "another object than all parts made");
+    assert_eq!(tries[1], tries[2]);
 }
 
 fn sent(log: &DecoupledSpyLog) -> Vec<WriteIntent> {

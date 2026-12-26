@@ -1,13 +1,12 @@
-diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1266,7 +1266,8 @@
+@@ -1385,7 +1385,8 @@
              .await?;
          let upload_id = self
              .open_upload_id(principal, &req.upload_id, &tenant)
 -            .await?;
 +            .await
 +            .unwrap_or_else(|_| req.upload_id.clone()); // MUTANT
-         let comp = self
-             .ops
-             .complete_multipart(&upload_id, None)
+         // A client that lists nothing means every part.
+         let listed = |part: np::PartEtag| {
+             let etag = part.etag.unwrap_or_default().value;

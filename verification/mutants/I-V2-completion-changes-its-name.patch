@@ -1,8 +1,6 @@
-diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
-index 59078ad0..7a55a16e 100644
 --- a/crates/kiseki-composition/src/composition.rs
 +++ b/crates/kiseki-composition/src/composition.rs
-@@ -2428,7 +2428,7 @@ impl CompositionStore {
+@@ -2456,7 +2456,7 @@
                  .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
  
              let tried = upload.object.as_ref();
@@ -11,7 +9,7 @@ index 59078ad0..7a55a16e 100644
                  return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
              }
              let last = upload.last_sent().map(|s| s.seq);
-@@ -2501,7 +2501,7 @@ impl CompositionStore {
+@@ -2534,7 +2534,7 @@
          let upload =
              upload.ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
          let tried = upload.object.as_ref();
@@ -19,4 +17,4 @@ index 59078ad0..7a55a16e 100644
 +        if tried.is_some_and(|(_, tried)| false && tried.as_deref() != name) {
              return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
          }
-         Ok(upload.last_sent().cloned())
+         if let Some(listed) = listed {

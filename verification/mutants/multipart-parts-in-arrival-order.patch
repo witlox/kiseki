@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-composition/src/multipart.rs b/crates/kiseki-composition/src/multipart.rs
-index 4c265591..fd07e42b 100644
 --- a/crates/kiseki-composition/src/multipart.rs
 +++ b/crates/kiseki-composition/src/multipart.rs
-@@ -87,7 +87,7 @@ impl MultipartUpload {
+@@ -89,7 +89,7 @@
          let number = part.part_number;
          match self.parts.binary_search_by_key(&number, |p| p.part_number) {
              Ok(at) => self.parts[at] = part,
 -            Err(at) => self.parts.insert(at, part),
 +            Err(_) => self.parts.push(part),
          }
-         self.object = None;
-         for sent in &mut self.sent {
+         self.changed();
+         true

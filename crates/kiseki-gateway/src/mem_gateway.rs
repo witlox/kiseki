@@ -180,8 +180,8 @@ use kiseki_view::view::{ViewOps, ViewStore};
 
 use crate::error::GatewayError;
 use crate::ops::{
-    FileNow, FileRef, GatewayOps, ListedFile, NextVersion, ReadRequest, ReadResponse, ReadSurface,
-    Sends, WriteRequest, WriteResponse,
+    FileNow, FileRef, GatewayOps, ListedFile, ListedPart, NextVersion, ReadRequest, ReadResponse,
+    ReadSurface, Sends, WriteRequest, WriteResponse,
 };
 use kiseki_common::locks::LockOrDie;
 
@@ -297,8 +297,45 @@ fn name_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
             GatewayError::AlreadyExists(e.to_string())
         }
         kiseki_composition::error::CompositionError::FileChanged => GatewayError::FileChanged,
+        kiseki_composition::error::CompositionError::PartNotFound(_) => {
+            GatewayError::InvalidArgument(e.to_string())
+        }
         _ => GatewayError::Upstream(e.to_string()),
     }
+}
+
+/// The parts that a client lists, by the chunk that each `ETag` stands for.
+fn listed_chunks(
+    parts: &[ListedPart],
+) -> Result<Vec<(u32, kiseki_common::ids::ChunkId)>, GatewayError> {
+    let refused = |why: String| Err(GatewayError::InvalidArgument(why));
+    if parts.is_empty() {
+        return refused("the list has no parts".into());
+    }
+    if !parts.windows(2).all(|two| two[0].number < two[1].number) {
+        return refused("the parts are not in the order of their numbers".into());
+    }
+    let mut listed = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some(chunk) = chunk_of_etag(&part.etag) else {
+            return refused(format!("part {}: no such ETag", part.number));
+        };
+        listed.push((part.number, chunk));
+    }
+    Ok(listed)
+}
+
+/// The chunk that a part's `ETag` stands for: `upload_part` answers its id in hex.
+fn chunk_of_etag(etag: &str) -> Option<kiseki_common::ids::ChunkId> {
+    let digit = |c: &u8| {
+        char::from(*c)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let digits: Vec<u8> = etag.as_bytes().iter().map(digit).collect::<Option<_>>()?;
+    let digits: [u8; 64] = digits.try_into().ok()?;
+    let byte = |i: usize| digits[2 * i] << 4 | digits[2 * i + 1];
+    Some(kiseki_common::ids::ChunkId(std::array::from_fn(byte)))
 }
 
 /// A row this node holds for a write that is not in the log yet (I-V2). It
@@ -1387,6 +1424,12 @@ impl InMemoryGateway {
         part_number: u32,
         data: &[u8],
     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
+        // As S3 has it, for every surface.
+        if !(1..=10_000).contains(&part_number) {
+            return Err(GatewayError::InvalidArgument(
+                "a part's number is 1 to 10000".into(),
+            ));
+        }
         let master_key = self.master_key()?;
         let tenant = self
             .compositions
@@ -1443,12 +1486,24 @@ impl InMemoryGateway {
     /// rely on that state — without it, a GET routed to a follower
     /// would `ChunkLost` because no peer knows where the fragment
     /// went.
-    #[allow(clippy::too_many_lines)]
     pub async fn complete_multipart_internal(
         &self,
         upload_id: &str,
         name: Option<&str>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
+        self.complete_parts_internal(upload_id, name, None).await
+    }
+
+    /// [`Self::complete_multipart_internal`] with the parts that the client
+    /// lists, or with all.
+    #[allow(clippy::too_many_lines)]
+    async fn complete_parts_internal(
+        &self,
+        upload_id: &str,
+        name: Option<&str>,
+        listed: Option<&[ListedPart]>,
+    ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
+        let listed = listed.map(listed_chunks).transpose()?;
         // I-L7: the key first, and proof that it seals this name, so a
         // missing or wrong one refuses the completion before the upload is
         // finalized and the client can retry it.
@@ -1474,7 +1529,12 @@ impl InMemoryGateway {
         };
 
         // ADR-047 R3-6: a try before this one may be in the log, or get there.
-        let sent = match self.settle_completion(upload_id, name).await? {
+        // A part that comes from here on is found out below.
+        let begun = self
+            .compositions
+            .begin_completion(upload_id, name, listed.as_deref());
+        let (parts, tried) = begun.map_err(|e| name_error(&e))?;
+        let sent = match self.settle_completion(upload_id, tried).await? {
             Completion::Done(id) => {
                 self.compositions
                     .retire_multipart(upload_id, MultipartState::InProgress);
@@ -1485,7 +1545,6 @@ impl InMemoryGateway {
         };
 
         let relied_since = Stopwatch::start();
-        let parts = self.compositions.multipart_parts(upload_id);
         // Wherever the parts were sent: this is what the row will say.
         let placed = |p: &kiseki_composition::multipart::MultipartPart| {
             (p.chunk_id, self.placement_of(&p.chunk_id))
@@ -1716,15 +1775,14 @@ impl InMemoryGateway {
         Ok(comp_id)
     }
 
-    /// What a completion of `upload_id` has to do about the try before it
-    /// (ADR-047 R3-6).
+    /// What a completion of `upload_id` has to do about the try that it
+    /// repeats (ADR-047 R3-6).
     async fn settle_completion(
         &self,
         upload_id: &str,
-        name: Option<&str>,
+        tried: Option<kiseki_composition::multipart::SentCompletion>,
     ) -> Result<Completion, GatewayError> {
-        let tried = self.compositions.completion_tried(upload_id, name);
-        let Some(sent) = tried.map_err(|e| name_error(&e))? else {
+        let Some(sent) = tried else {
             return Ok(Completion::New);
         };
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
@@ -4492,14 +4550,15 @@ impl GatewayOps for InMemoryGateway {
     }
 
     // `name` is skipped: no object name in a span (I-L7).
-    #[tracing::instrument(skip(self, name), fields(upload_id = upload_id, has_name = name.is_some()))]
-    async fn complete_multipart(
+    #[tracing::instrument(skip(self, name, parts), fields(upload_id = upload_id, has_name = name.is_some()))]
+    async fn complete_parts(
         &self,
         upload_id: &str,
         name: Option<&str>,
+        parts: Option<&[ListedPart]>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
         let comp_id = self
-            .complete_multipart_internal(upload_id, name)
+            .complete_parts_internal(upload_id, name, parts)
             .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "gateway complete_multipart: failed");

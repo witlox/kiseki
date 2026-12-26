@@ -448,13 +448,7 @@ async fn given_s3_multipart(w: &mut KisekiWorld, _key: String) {
         resp.status()
     );
     let body = resp.text().await.unwrap_or_default();
-    // Server returns JSON {"uploadId": "uuid"} — extract the UUID.
-    let upload_id = body
-        .split("\"uploadId\"")
-        .nth(1)
-        .and_then(|s| s.split('"').nth(1))
-        .map(String::from)
-        .unwrap_or_else(|| body.trim().to_string());
+    let upload_id = super::helpers::upload_id_in(&body);
     w.server_mut()
         .response_state
         .insert("upload_id".into(), upload_id);
@@ -2265,12 +2259,7 @@ async fn when_multipart_to_key(w: &mut KisekiWorld, body: String, key: String, p
         "CreateMultipartUpload: {}",
         resp.status()
     );
-    let json: serde_json::Value = resp.json().await.expect("upload_id JSON");
-    let upload_id = json
-        .get("uploadId")
-        .and_then(|v| v.as_str())
-        .expect("uploadId")
-        .to_owned();
+    let upload_id = super::helpers::upload_id_in(&resp.text().await.expect("a body"));
 
     // Split body into `parts` chunks (last chunk takes the remainder).
     let chunk = body.len() / parts;

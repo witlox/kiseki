@@ -13,7 +13,9 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs4_server::op;
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
+use kiseki_gateway::ops::{
+    GatewayOps, ListedPart, ReadRequest, ReadResponse, WriteRequest, WriteResponse,
+};
 
 use super::transport::RpcTransport;
 
@@ -958,11 +960,17 @@ impl GatewayOps for Nfs4Client {
 
     /// Concatenate all buffered parts (sorted by part number) and write
     /// them as a single NFS OPEN+WRITE.
-    async fn complete_multipart(
+    async fn complete_parts(
         &self,
         upload_id: &str,
         _name: Option<&str>,
+        parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
+        if parts.is_some() {
+            return Err(GatewayError::OperationNotSupported(
+                "a list of parts over NFS".into(),
+            ));
+        }
         let mut parts = {
             let mut buffers = self
                 .multipart_buffers

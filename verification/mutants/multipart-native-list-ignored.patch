@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1395,7 +1395,7 @@
+             }
+         };
+         let parts: Vec<ListedPart> = req.parts.into_iter().map(listed).collect();
+-        let parts = (!parts.is_empty()).then_some(parts.as_slice());
++        let parts = (!parts.is_empty()).then_some(parts.as_slice()).filter(|_| false);
+         let comp = self
+             .ops
+             .complete_parts(&upload_id, None, parts)
