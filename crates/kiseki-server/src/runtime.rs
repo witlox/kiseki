@@ -2881,10 +2881,22 @@ pub async fn run_main(
     // multipart to a remote shard leader for every ingress). Peer
     // registration precedence: `KISEKI_PEER_DATA_ADDRS` (localhost-multi-
     // node test harness) else uniform per-node data port (prod posture).
-    let proxy_client_for_native =
-        std::sync::Arc::new(kiseki_gateway::native::proxy_client::ProxyClient::new(
-            kiseki_common::ids::NodeId(cfg.node_id),
-        ));
+    let mut proxy_client_for_native = kiseki_gateway::native::proxy_client::ProxyClient::new(
+        kiseki_common::ids::NodeId(cfg.node_id),
+    );
+    if let Some(files) = &cfg.tls {
+        let read = |path: &std::path::Path| {
+            std::fs::read(path).map_err(|e| format!("forwarding: read {}: {e}", path.display()))
+        };
+        proxy_client_for_native = proxy_client_for_native
+            .with_tls(
+                &read(&files.ca_path)?,
+                &read(&files.cert_path)?,
+                &read(&files.key_path)?,
+            )
+            .map_err(|e| format!("forwarding: TLS: {e}"))?;
+    }
+    let proxy_client_for_native = std::sync::Arc::new(proxy_client_for_native);
     {
         let registered =
             parse_peer_data_addrs(std::env::var("KISEKI_PEER_DATA_ADDRS").ok().as_deref());

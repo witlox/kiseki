@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use cucumber::{given, then, when};
 use kiseki_client::remote_nfs::transport::RpcTransport;
+use kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS;
 use kiseki_gateway::nfs3_mount::{proc, MOUNT3_PROGRAM, MOUNT3_VERSION};
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use kiseki_proto::v1::log_service_client::LogServiceClient;
@@ -398,6 +399,9 @@ async fn then_no_write_twice(w: &mut KisekiWorld) {
 async fn then_every_node_has_it(w: &mut KisekiWorld) {
     let told = &w.cluster.once_told;
     let guard = w.cluster.cluster_guard.as_ref().expect("a cluster");
+    // Without a token a read may be this old (I-CS2), and the last changes are
+    // younger. What is wrong after that stays wrong.
+    tokio::time::sleep(Duration::from_millis(DEFAULT_OBJECT_READ_STALENESS_MS)).await;
     let deadline = Instant::now() + PATIENCE;
     for node in guard.nodes() {
         // What has the name, once the node says so or that nothing has it.

@@ -7,9 +7,8 @@
 //! hop counter enforcement (gate-1 finding C-H4), and the self-forward
 //! defense (gate-1 finding C-H2).
 //!
-//! The proxy path is opt-in (`KISEKI_NATIVE_PROXY_FALLBACK=on`,
-//! default off matching ADR-042 §4 "explicit-routing-only"). When
-//! disabled, the native server surfaces `Status::unavailable` to the
+//! The proxy path is on unless `KISEKI_NATIVE_PROXY_FALLBACK` turns it
+//! off. When disabled, the native server surfaces `Status::unavailable` to the
 //! client and leaves it to the client to dial the leader directly
 //! (Step C topology-cache path).
 //!
@@ -33,10 +32,13 @@
 //! after its own cache refresh.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use kiseki_common::ids::NodeId;
 use parking_lot::RwLock;
-use tonic::transport::Channel;
+use rustls::pki_types::ServerName;
+use tonic::transport::{Channel, Endpoint};
 
 /// tonic request metadata key carrying the proxy hop counter.
 /// Lowercase ASCII per gRPC metadata rules — tonic will reject
@@ -50,6 +52,19 @@ pub const PROXY_HOP_COUNT_HEADER: &str = "kiseki-proxy-hop-count";
 /// belt-and-braces second hop; >= 3 risks turning the divergence
 /// window into a latency hazard.
 pub const MAX_PROXY_HOPS: u8 = 2;
+
+/// How long a connection to the leader may take, its TLS handshake included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the leader may take to answer. After that the outcome is unknown,
+/// as it is when the connection breaks. A commit takes as long as an election
+/// at most, unless the shard has no quorum.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a leader that owes an answer is asked for a sign of life, and how
+/// long it may take over it. One that lost power sends nothing at all, and the
+/// next write must not go over the same connection.
+const KEEPALIVE: Duration = Duration::from_secs(5);
 
 /// Errors specific to the proxy code path. Kept distinct from
 /// `tonic::Status` so the native `ServerImpl::put_object` can decide
@@ -104,6 +119,10 @@ pub struct ProxyClient {
     nodes: RwLock<HashMap<NodeId, ProxyEntry>>,
     /// Local node id — used to enforce the self-forward defense.
     self_node_id: NodeId,
+    /// What this node shows the others, and asks of them. `None` on a cluster
+    /// without TLS.
+    tls: Option<Arc<rustls::ClientConfig>>,
+    answer_timeout: Duration,
 }
 
 /// One proxy-target entry. Channel is `Option<>` because the
@@ -123,7 +142,40 @@ impl ProxyClient {
         Self {
             nodes: RwLock::new(HashMap::new()),
             self_node_id,
+            tls: None,
+            answer_timeout: ANSWER_TIMEOUT,
         }
+    }
+
+    /// Wait `limit` for an answer, for tests.
+    #[must_use]
+    pub fn with_answer_timeout(mut self, limit: Duration) -> Self {
+        self.answer_timeout = limit;
+        self
+    }
+
+    /// Speak TLS with the other nodes, as the node whose certificate this is.
+    /// A server that is not a storage node is refused, whoever signed its
+    /// certificate: what answers here acknowledges writes.
+    ///
+    /// # Errors
+    /// The PEM does not parse, or key and certificate do not belong together.
+    pub fn with_tls(
+        mut self,
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<Self, String> {
+        let mut config = kiseki_transport::TlsConfig::client_config_requiring_server_role(
+            ca_pem,
+            cert_pem,
+            key_pem,
+            kiseki_transport::roles::ROLE_FABRIC,
+        )
+        .map_err(|e| e.to_string())?;
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        self.tls = Some(Arc::new(config));
+        Ok(self)
     }
 
     /// Register a peer node's data-path gRPC address. The channel is
@@ -210,17 +262,12 @@ impl ProxyClient {
                 .map(|e| e.data_addr.clone())
                 .ok_or(ProxyError::LeaderAddrUnknown(leader_node_id))?
         };
-        let endpoint_uri = format!("http://{addr}")
-            .parse::<tonic::transport::Uri>()
-            .map_err(|e| ProxyError::Transport(format!("invalid leader uri {addr}: {e}")))?;
-        let channel = tonic::transport::Channel::builder(endpoint_uri)
-            // tonic 0.14 defaults to TCP_NODELAY=true (verified in
-            // commit f362060) — no override needed here.
-            .connect()
-            .await
-            .map_err(|e| ProxyError::Transport(e.to_string()))?;
+        let channel = self.connect(&addr).await?;
         let mut guard = self.nodes.write();
-        if let Some(entry) = guard.get_mut(&leader_node_id) {
+        if let Some(entry) = guard
+            .get_mut(&leader_node_id)
+            .filter(|entry| entry.data_addr == addr)
+        {
             // Another concurrent acquire may have populated the
             // channel between the read-unlock and the write-lock;
             // if so, prefer the existing one and discard ours.
@@ -229,12 +276,50 @@ impl ProxyClient {
             }
             Ok(entry.channel.as_ref().expect("populated above").clone())
         } else {
-            // Entry vanished — node was forgotten between read and
-            // write. Return the freshly-built channel anyway so the
+            // Entry vanished, or has another address by now — the node was
+            // forgotten or moved between read and write. Return the freshly-built channel anyway so the
             // in-flight request can complete; the next forward will
             // re-register.
             Ok(channel)
         }
+    }
+
+    async fn connect(&self, addr: &str) -> Result<Channel, ProxyError> {
+        let bad = |e: &dyn std::fmt::Display| {
+            ProxyError::Transport(format!("invalid leader address {addr}: {e}"))
+        };
+        // The scheme only says that tonic itself is not to do TLS.
+        // tonic 0.14 defaults to TCP_NODELAY=true (verified in commit
+        // f362060); with TLS the socket is ours, and so is the option.
+        let endpoint = Endpoint::from_shared(format!("http://{addr}"))
+            .map_err(|e| bad(&e))?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(self.answer_timeout)
+            .http2_keep_alive_interval(KEEPALIVE)
+            .keep_alive_timeout(KEEPALIVE);
+        let connected = if let Some(tls) = &self.tls {
+            let host = endpoint.uri().host().unwrap_or_default();
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let name = ServerName::try_from(host.to_owned()).map_err(|e| bad(&e))?;
+            let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls));
+            let target = addr.to_owned();
+            let dial = tower::service_fn(move |_uri| {
+                let (connector, name, target) = (connector.clone(), name.clone(), target.clone());
+                async move {
+                    let tcp = tokio::net::TcpStream::connect(&target).await?;
+                    tcp.set_nodelay(true)?;
+                    let tls = connector.connect(name, tcp).await?;
+                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+                }
+            });
+            endpoint.connect_with_connector(dial).await
+        } else {
+            endpoint.connect().await
+        };
+        connected.map_err(|e| {
+            let why = std::error::Error::source(&e).map_or_else(String::new, |s| format!(": {s}"));
+            ProxyError::Transport(format!("{e}{why}"))
+        })
     }
 
     /// Read-only snapshot of (node, addr) registrations. Used by
@@ -269,8 +354,9 @@ impl ProxyClient {
     ///
     /// The leader's openraft `client_write().await` is what waits for
     /// Raft commit — this call is a single `.await` on the upstream
-    /// RPC (gate-1 finding H1 — no `tokio::spawn`, no early-return,
-    /// no `tokio::time::timeout` shorter than the proposal timeout).
+    /// RPC (gate-1 finding H1 — no `tokio::spawn`, no early-return).
+    /// An answer that takes longer than [`ANSWER_TIMEOUT`] is an error
+    /// that leaves the outcome open.
     /// I-L2 holds end-to-end.
     ///
     /// # Errors
