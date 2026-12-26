@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2799,7 +2799,7 @@
+ 
+     /// Whether this is the time for what is done every so many ticks.
+     fn every(&self, ticks: u64) -> bool {
+-        self.on_time && self.ticks % ticks == 0
++        self.ticks % ticks == 0
+     }
+ 
+     /// The loop has done its work. When the next tick is.

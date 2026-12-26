@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/committer_pipeline.rs
++++ b/crates/kiseki-log/src/committer_pipeline.rs
+@@ -609,7 +609,7 @@
+             return std::future::pending().await;
+         };
+         let res = (&mut front.ticket).await;
+-        let applied = res.is_ok();
++        let applied = res.is_ok() || true;
+         // Its outcome is taken, so nobody may ask for it again.
+         if let Some(round) = self.in_flight.pop_front() {
+             self.finish_round(&round.seqs, res);

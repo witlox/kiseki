@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2804,7 +2804,7 @@
+ 
+     /// The loop has done its work. When the next tick is.
+     fn next(&mut self) -> tokio::time::Instant {
+-        if self.on_time {
++        if self.on_time || true {
+             self.next = tokio::time::Instant::now() + self.interval;
+         }
+         self.next

@@ -602,6 +602,21 @@ impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
         }
     }
 
+    /// Whether the oldest round under way was applied, once that is known.
+    /// Never, if there is none. Can be dropped while it waits.
+    pub async fn oldest_applied(&mut self) -> bool {
+        let Some(front) = self.in_flight.front_mut() else {
+            return std::future::pending().await;
+        };
+        let res = (&mut front.ticket).await;
+        let applied = res.is_ok();
+        // Its outcome is taken, so nobody may ask for it again.
+        if let Some(round) = self.in_flight.pop_front() {
+            self.finish_round(&round.seqs, res);
+        }
+        applied
+    }
+
     /// Common completion bookkeeping: release the in-flight seq
     /// filter, log failures.
     fn finish_round(&mut self, seqs: &[PerspectiveSeq], res: Result<(), LogError>) {
@@ -650,6 +665,15 @@ impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
     /// Propagates [`IntentError`] from [`IntentStore::pending`] or a
     /// submit-side enqueue failure ([`IntentError::Incorporate`]).
     pub async fn drain_tick(&mut self) -> Result<usize, IntentError> {
+        self.drain(true).await
+    }
+
+    /// [`Self::drain_tick`], also between two ticks: then the growth of the
+    /// backlog is not looked at, which is judged from tick to tick.
+    ///
+    /// # Errors
+    /// As [`Self::drain_tick`].
+    pub async fn drain(&mut self, on_time: bool) -> Result<usize, IntentError> {
         self.reap_completed();
 
         // Same hot-span label as the legacy path — dashboards keep
@@ -658,7 +682,7 @@ impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
             kiseki_tracing::hot_span!("committer.read_pending", { self.store.pending() });
         let mut pending = pending_res?;
 
-        self.observe_backlog(&pending);
+        self.observe_backlog(&pending, on_time);
 
         if pending.is_empty() {
             return Ok(0);
@@ -722,7 +746,7 @@ impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
     }
 
     /// Gauge + trend bookkeeping for one tick's pending snapshot.
-    fn observe_backlog(&mut self, pending: &[WriteIntent]) {
+    fn observe_backlog(&mut self, pending: &[WriteIntent], on_time: bool) {
         let backlog = pending.len();
         // #261: publish before the gauges. The ack path polls this; a stale
         // value only delays the gate by one drain tick, never wedges it.
@@ -756,7 +780,7 @@ impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
         // Trend WARN: only meaningful when there is real backlog —
         // ignore sub-batch noise (a backlog under one round's cap
         // clears in a single tick).
-        if backlog > DRAIN_BATCH_CAP && self.trend.push(backlog) {
+        if on_time && backlog > DRAIN_BATCH_CAP && self.trend.push(backlog) {
             backlog_growth_warn_counter()
                 .with_label_values(&[&self.shard_label])
                 .inc();
@@ -1167,6 +1191,46 @@ mod tests {
         assert_eq!(pc.drain_tick().await.unwrap(), 0, "nothing pending");
         assert_eq!(appender.batches().len(), 1, "no resubmission");
         assert_eq!(pc.in_flight_len(), 0);
+    }
+
+    /// The outcome of a round is told once, and a round that failed is sent
+    /// again. Reads that wait for the log listen to this (I-V3).
+    #[tokio::test]
+    async fn a_round_tells_whether_it_was_applied() {
+        let store = Arc::new(InMemIntentStore::new());
+        fill(&store, &[seq(1, 0, 1)]);
+        let appender = ManualAppender::default();
+        let mut pc = committer(&store, &appender, 2);
+        let soon = Duration::from_millis(20);
+        let none = tokio::time::timeout(soon, pc.oldest_applied()).await;
+        assert!(none.is_err(), "there is none");
+
+        for (n, outcome) in [Err(LogError::Unavailable), Ok(())].into_iter().enumerate() {
+            assert_eq!(pc.drain(false).await.unwrap(), 1);
+            // Asked and given up, as a `select!` does.
+            let early = tokio::time::timeout(soon, pc.oldest_applied()).await;
+            assert!(early.is_err());
+            let applied = outcome.is_ok();
+            appender.resolve(n, outcome);
+            assert_eq!(pc.oldest_applied().await, applied);
+            assert_eq!(pc.in_flight_len(), 0);
+        }
+    }
+
+    /// The backlog's growth is judged from tick to tick. Reads that wake the
+    /// drain in between do not make ten ticks of a short burst (GH #230).
+    #[tokio::test]
+    async fn a_drain_between_two_ticks_says_nothing_of_growth() {
+        let store = Arc::new(InMemIntentStore::new());
+        let many: Vec<_> = (1..=DRAIN_BATCH_CAP as u64 + 1)
+            .map(|n| seq(n, 0, 1))
+            .collect();
+        fill(&store, &many);
+        let mut pc = committer(&store, &ManualAppender::default(), 4);
+        pc.drain(false).await.unwrap();
+        assert_eq!(pc.trend.window.len(), 0);
+        pc.drain(true).await.unwrap();
+        assert_eq!(pc.trend.window.len(), 1);
     }
 
     /// Backlog trend detector: strictly-increasing observations fire

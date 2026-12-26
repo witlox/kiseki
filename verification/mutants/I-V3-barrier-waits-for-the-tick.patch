@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3725,7 +3725,7 @@
+                     pace.woken();
+                 }
+                 () = tokio::time::sleep_until(next) => pace.tick(),
+-                () = read_recovery.wake.notified() => pace.woken(),
++                () = std::future::pending::<()>() => pace.woken(),
+                 // A batch that did not get into the log waits for the tick.
+                 applied = batch_applied(pipelined.as_mut()), if for_reads => {
+                     if !applied {

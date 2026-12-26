@@ -22,7 +22,8 @@ pub struct Nodes {
     pub min_acks: usize,
     /// Fragments that nodes were sent.
     pub puts: Arc<AtomicUsize>,
-    /// So many of the next whole copies sent to a peer are freed at once.
+    /// So many of the next whole copies sent to a peer are gone before anyone
+    /// asks for them. A peer that has said it holds one keeps it.
     pub freed_soon: Arc<Mutex<usize>>,
     _dir: tempfile::TempDir,
 }
@@ -53,7 +54,7 @@ impl FabricPeer for NodePeer {
     }
     async fn put_fragment(
         &self,
-        id: ChunkId,
+        _id: ChunkId,
         index: u32,
         _tenant: OrgId,
         pool: String,
@@ -62,16 +63,14 @@ impl FabricPeer for NodePeer {
         self.reach()?;
         self.puts.fetch_add(1, SeqCst);
         if index == WHOLE_COPY {
-            let put = self.local.write_chunk(envelope, &pool).await;
-            let left = {
+            {
                 let mut left = self.freed_soon.lock().unwrap();
-                let had = *left;
-                *left = had.saturating_sub(1);
-                had
-            };
-            if left > 0 {
-                self.local.delete_chunk_force(&id).await.unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Ok(true);
+                }
             }
+            let put = self.local.write_chunk(envelope, &pool).await;
             return put.map_err(|e| FabricPeerError::Unavailable(e.to_string()));
         }
         let put = self.local.write_fragment(index, envelope, &pool);

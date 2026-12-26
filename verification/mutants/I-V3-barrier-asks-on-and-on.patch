@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2704,6 +2704,7 @@
+             }
+             // The supervisor sends them to the log, and drops them from the
+             // store when they are applied.
++            recovery.wake.notify_one();
+             let _ = tokio::time::timeout(READ_BARRIER_POLL, pruned).await;
+         }
+     }

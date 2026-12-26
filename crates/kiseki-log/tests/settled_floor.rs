@@ -6,6 +6,8 @@
 
 #[path = "common/sealed.rs"]
 mod common;
+#[path = "common/ports.rs"]
+mod ports;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -80,14 +82,9 @@ impl Cluster {
     /// The nodes after the first `voters` are learners of the shard.
     fn with_learners(voters: u64, learners: u64) -> Self {
         let nodes = voters + learners;
-        let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let held: Vec<_> = (0..nodes).map(|_| bind()).collect();
-        let addr = |i: u64| {
-            let listener = &held[usize::try_from(i).unwrap() - 1];
-            listener.local_addr().unwrap().to_string()
-        };
-        let peers = (1..=nodes).map(|i| (i, addr(i))).collect();
-        drop(held);
+        let ports = ports::find_ports(usize::try_from(nodes).unwrap());
+        let addrs = ports.iter().map(|port| format!("127.0.0.1:{port}"));
+        let peers = (1..=nodes).zip(addrs).collect();
         let mut cluster = Self {
             peers,
             voters,
@@ -451,6 +448,49 @@ fn a_barrier_does_not_wait_for_a_silent_voter() {
         cluster.rt.block_on(barrier).unwrap();
     }
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// Every POSIX read waits for a barrier (I-V3), and a mount asks one for each
+/// part of a path. None waits for the supervisor's next tick, 50 ms away.
+///
+/// With a write that has to get into the log first, it takes as long as the
+/// disks do, so that is printed and not judged.
+#[test]
+#[ignore = "slow: 3-node Raft"]
+fn a_barrier_does_not_wait_for_the_tick() {
+    let cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    eventually("a barrier", || {
+        let barrier = cluster.up[&leader].posix_read_barrier(SHARD);
+        cluster.rt.block_on(barrier).is_ok()
+    });
+    let median = |pending: bool| {
+        let mut took: Vec<Duration> = (0..41)
+            .map(|n| {
+                if pending {
+                    cluster.write(leader, intent(now_ms(), 10 + n)).unwrap();
+                }
+                let start = Instant::now();
+                let barrier = cluster.up[&leader].posix_read_barrier(SHARD);
+                cluster.rt.block_on(barrier).unwrap();
+                start.elapsed()
+            })
+            .collect();
+        took.sort_unstable();
+        took[20]
+    };
+    let nothing_pending = median(false);
+    eprintln!(
+        "nothing pending: {nothing_pending:?}, a write pending: {:?}",
+        median(true)
+    );
+    assert!(
+        nothing_pending < Duration::from_millis(25),
+        "{nothing_pending:?}"
+    );
 }
 
 /// ADR-047 R3-9: a voter that is fenced and not removed counts again soon.
