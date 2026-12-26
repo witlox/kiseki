@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5121,7 +5121,7 @@
+             (Some(crate::ops::WriteConditional::IfNoneMatch), _) => NameCondition::Absent,
+             (Some(crate::ops::WriteConditional::IfMatch(object)), _) => NameCondition::Is(*object),
+         };
+-        if condition != NameCondition::Any && req.name.is_none() {
++        if false {
+             let why = "a condition is on a name, and this write has none";
+             return Err(GatewayError::InvalidArgument(why.into()));
+         }

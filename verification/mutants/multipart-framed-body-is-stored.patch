@@ -5,7 +5,7 @@
  
      // The framing would be stored as content, and acknowledged.
 -    if is_framed(&headers) {
-+    if is_framed(&headers) && false {
-         return s3_error_response(
-             StatusCode::NOT_IMPLEMENTED,
-             "NotImplemented",
++    if false && is_framed(&headers) {
+         return not_implemented("a body with Content-Encoding aws-chunked is not supported");
+     }
+ 

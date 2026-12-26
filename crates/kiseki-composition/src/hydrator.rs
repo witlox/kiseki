@@ -370,14 +370,20 @@ impl Staging {
         condition: NameCondition,
     ) -> Result<Result<(Option<SealedName>, Node), Outcome>, PersistentStoreError> {
         match (condition, name) {
-            (NameCondition::Absent, Some(name)) => {
-                let taken = self.name_now(store, ns, &name.token)?.is_some();
-                Ok(if taken {
-                    Err(Outcome::Refused)
-                } else {
+            (NameCondition::Absent | NameCondition::Is(_), Some(name)) => {
+                let now = self.name_now(store, ns, &name.token)?;
+                let holds = match condition {
+                    NameCondition::Is(object) => now.is_some_and(|(now, _)| now == object),
+                    _ => now.is_none(),
+                };
+                Ok(if holds {
                     Ok((Some(name), node))
+                } else {
+                    Err(Outcome::Refused)
                 })
             }
+            // Nothing is called nothing.
+            (NameCondition::Is(_), None) => Ok(Err(Outcome::Refused)),
             (NameCondition::Continues { file, from }, _) => {
                 self.next_version(store, ns, file, from)
             }
@@ -4354,7 +4360,7 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
         let kinds = changes_of_a_name(ns_id);
-        let (mut made, mut refused) = (0, 0);
+        let (mut made, mut refused, mut replaced) = (0, 0, 0);
         for case in 0..kinds.len().pow(3) {
             let k = kinds.len();
             let ops = [case % k, case / k % k, case / k / k].map(|i| &kinds[i]);
@@ -4384,6 +4390,16 @@ mod tests {
                     }
                 }
                 let taken = store.lookup_by_name(ns_id, "n", &key()).unwrap();
+                // A PUT that is to replace one object, whichever has the name.
+                let on_1 = enc_file(id(96), "n", NameCondition::Is(id(10)));
+                append_create(&log, shard, on_1, vec![]).await;
+                if one_by_one {
+                    hydrator.poll(&log).await;
+                    let made = store.get(id(96)).is_ok();
+                    assert_eq!(made, taken == Some(id(10)), "{case}");
+                    replaced += usize::from(made);
+                }
+                let taken = taken.map(|had| if had == id(10) { id(96) } else { had });
                 append_create(
                     &log,
                     shard,
@@ -4433,7 +4449,8 @@ mod tests {
             }
             assert!(outcomes.iter().all(|o| *o == outcomes[0]), "{case}");
         }
-        assert!(made > 50 && refused > 50, "{made} {refused}");
+        let counts = (made, refused, replaced);
+        assert!(made > 50 && refused > 50 && replaced > 50, "{counts:?}");
     }
 
     /// Who removes `d` does not remove what is called `e` by then.

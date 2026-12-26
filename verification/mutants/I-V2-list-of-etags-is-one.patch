@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -708,7 +708,7 @@
+     let header = |name| {
+         let mut all = headers.get_all(name).iter();
+         let one = all.next().map(|v| v.to_str().unwrap_or_default().trim());
+-        let several = all.next().is_some() || one.is_some_and(|v| v.contains(','));
++        let several = all.next().is_some() || one.is_some_and(|_| false);
+         (one, several)
+     };
+     let refused = |status, code, why| Err(Box::new(s3_error_response(status, code, why)));

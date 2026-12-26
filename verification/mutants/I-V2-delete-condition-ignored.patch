@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1403,7 +1403,7 @@
+     }
+ 
+     // Ignored, it would delete what the client wants to keep.
+-    if has_condition(&headers) {
++    if false {
+         return not_implemented("a condition on a DELETE is not supported");
+     }
+ 

@@ -41,6 +41,8 @@ pub enum NameCondition {
         /// maker did not know of.
         from: CompositionId,
     },
+    /// The name leads to this object (`If-Match`).
+    Is(CompositionId),
 }
 
 /// POSIX attributes. Nothing sets them yet (ADR-013); the format has them so

@@ -1018,13 +1018,6 @@ impl Held {
     fn awaited(&self) -> bool {
         self.accepted.is_some() && !self.expired()
     }
-
-    /// Whether this row's delta should have been applied by now, given that
-    /// every write acknowledged before `barrier` has been. If it is still
-    /// held, its delta never entered the log.
-    fn overdue(&self, barrier: std::time::Instant) -> bool {
-        self.accepted.is_some_and(|t| t < barrier)
-    }
 }
 
 /// An acknowledged Delete: where it is in the log.
@@ -2273,11 +2266,9 @@ impl CompositionStore {
     /// binding land in the volatile overlay instead of
     /// `put_with_name`.
     ///
-    /// The existing-binding check is `pending_names` ∪
-    /// `storage.name_lookup` (a pending bind is strictly newer, so it
-    /// wins for the conditional evaluation). A condition comes with the time
-    /// its caller began the read barrier it has met: a row acknowledged
-    /// before that and still held will never be stored, and does not count.
+    /// The condition is judged on what is stored. A row that is held may still
+    /// be refused, and then nothing had the name. Of writers that meet here the
+    /// log says who was first.
     ///
     /// # Errors
     ///
@@ -2290,7 +2281,7 @@ impl CompositionStore {
         &self,
         namespace_id: NamespaceId,
         name: &str,
-        cond: Option<(&dyn ConditionalCheck, std::time::Instant)>,
+        cond: Option<&dyn ConditionalCheck>,
         chunks: Vec<ChunkRef>,
         size: u64,
         key: &dyn NameKey,
@@ -2325,34 +2316,14 @@ impl CompositionStore {
             refs_in: None,
         };
 
-        // SAME per-name shard critical section as `create_with_name`:
-        // existing-check + conditional + publish serialise per name so
-        // `If-None-Match: *` stays race-free — including against
-        // concurrent durable writers on the same name (they contend on
-        // the same shard).
+        // The same lock as `create_with_name`.
         let name = self.seal_name(namespace_id, name, key)?;
         let _g = self.name_locks[name_shard(&name.token)].lock();
         let pending_key = (namespace_id, name.token);
-        let pending_existing = cond.and_then(|(_, barrier)| self.held_since(&pending_key, barrier));
-        // #226 100k attempt — LAZY durable lookup. The storage
-        // name_lookup is a point read against a growing fjall
-        // keyspace ON THE ACK PATH of every named PUT, yet its result
-        // is only consumed by a conditional check when the overlay
-        // has no (strictly newer) bind. Unconditional
-        // creates — the dominant shape — never need it: durable
-        // prior-binding replacement happens at hydrator apply via the
-        // seq-guarded LWW name_insert (persistent/fjall.rs), exactly
-        // as it always did.
-        let storage_existing = if cond.is_some() && pending_existing.is_none() {
-            self.storage.name_lookup(namespace_id, &name.token)?
-        } else {
-            None
-        };
-        // pending ∪ storage with pending (strictly newer) winning —
-        // conditional semantics unchanged from the durable path.
-        let existing = pending_existing.or(storage_existing);
-        if let Some((cond, _)) = cond {
-            cond.check(existing)
+        // Only for a condition: this is a point read on the way to the
+        // acknowledgement of every named PUT, in a keyspace that grows (#226).
+        if let Some(cond) = cond {
+            cond.check(self.storage.name_lookup(namespace_id, &name.token)?)
                 .map_err(CompositionError::PreconditionFailed)?;
         }
         self.refuse_directory(namespace_id, &name.token)?;
@@ -2360,17 +2331,6 @@ impl CompositionStore {
         self.hold(comp)?;
         self.pending_names.write().bind(pending_key, id);
         Ok(id)
-    }
-
-    /// The newest held bind of `key` that a barrier begun at `barrier` does
-    /// not cover. One that it covers and that is still held never entered the
-    /// log, so a condition must not be judged on it.
-    fn held_since(&self, key: &PendingKey, barrier: std::time::Instant) -> Option<CompositionId> {
-        let ids = self.pending_names.read().by_name.get(key)?.clone();
-        let pend = self.pending.read();
-        ids.into_iter()
-            .rev()
-            .find(|id| pend.get(id).is_some_and(|h| !h.overdue(barrier)))
     }
 
     /// Drop a volatile-created row + its name bindings — the rollback
@@ -4936,28 +4896,21 @@ mod tests {
             assert!(store.get_written(second).is_err());
         }
 
-        /// Conditional semantics unchanged: the existing-check is
-        /// `pending_names` ∪ `storage.name_lookup`, so
-        /// `If-None-Match: *` sees a pending-only binding.
+        /// A held row may still be refused, so it decides no condition.
         #[test]
-        fn conditional_check_sees_pending_binding() {
+        fn a_condition_is_not_judged_on_a_held_row() {
             let store = setup();
-            store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 0, &key())
-                .unwrap();
-
-            let res = store.create_with_name_volatile(
-                test_ns(),
-                "k",
-                Some((&IfNoneMatchStar, std::time::Instant::now())),
-                vec![],
-                0,
-                &key(),
-            );
-            assert!(
-                matches!(res, Err(CompositionError::PreconditionFailed(_))),
-                "If-None-Match: * must reject against a pending-only binding",
-            );
+            let put =
+                |cond| store.create_with_name_volatile(test_ns(), "k", cond, vec![], 0, &key());
+            put(None).unwrap();
+            put(Some(&IfNoneMatchStar)).unwrap();
+            let stored = store.create_with_name(test_ns(), "k", None, vec![], 0, &key());
+            stored.unwrap();
+            let taken = put(Some(&IfNoneMatchStar));
+            assert!(matches!(
+                taken,
+                Err(CompositionError::PreconditionFailed(_))
+            ));
         }
 
         #[test]

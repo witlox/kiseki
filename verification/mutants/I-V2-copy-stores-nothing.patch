@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -519,7 +519,7 @@
+     }
+ 
+     // Without a body it would store an empty object, or an empty part.
+-    if headers.contains_key("x-amz-copy-source") {
++    if false {
+         return not_implemented("copying an object is not supported");
+     }
+ 

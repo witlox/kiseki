@@ -1,8 +1,6 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index cd77a5ab..ec245e98 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5023,7 +5023,10 @@ impl InMemoryGateway {
+@@ -5457,7 +5457,10 @@
          // the hydrator stores it when the Create delta applies. Without a
          // log there is no delta and no hydrator, so the row is stored here.
          let log = self.compositions.log();
@@ -11,6 +9,6 @@ index cd77a5ab..ec245e98 100644
 +        let held = log.is_some()
 +            && req.surface.is_async_ack_eligible()
 +            && req.comp_id_override.is_none();
-         let decoupled = req.surface.is_async_ack_eligible() && req.continues.is_none();
          let (comp_id, emit_params) = {
              let comps = self.compositions.as_ref();
+             // ----- Create (+ bind name atomically when a key is given) -----

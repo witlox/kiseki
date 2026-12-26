@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -373,7 +373,7 @@
+             (NameCondition::Absent | NameCondition::Is(_), Some(name)) => {
+                 let now = self.name_now(store, ns, &name.token)?;
+                 let holds = match condition {
+-                    NameCondition::Is(object) => now.is_some_and(|(now, _)| now == object),
++                    NameCondition::Is(object) => now.is_some_and(|_| object == object),
+                     _ => now.is_none(),
+                 };
+                 Ok(if holds {

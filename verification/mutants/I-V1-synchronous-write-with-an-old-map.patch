@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5066,7 +5066,7 @@
+@@ -5139,7 +5139,7 @@
          let named = req.name.is_some() && req.continues.is_none();
-         let known = if named && !req.surface.is_async_ack_eligible() {
+         let known = if named && !decoupled {
              // As a delete: that PUT may be on a shard this node has not heard of.
 -            self.await_floor_of_now(req.namespace_id).await?
 +            self.await_posix_read_floor(req.namespace_id).await? // MUTANT
-         } else if req.conditional.is_some()
-             || (named && self.may_have_directories(req.namespace_id)?)
-         {
+         } else if named && self.may_have_directories(req.namespace_id)? {
+             self.await_posix_read_floor(req.namespace_id).await?
+         } else {

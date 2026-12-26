@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5126,8 +5126,7 @@
+             return Err(GatewayError::InvalidArgument(why.into()));
+         }
+         let decoupled = req.surface.is_async_ack_eligible()
+-            && req.continues.is_none()
+-            && condition == NameCondition::Any;
++            && req.continues.is_none();
+         // I-V1: this node judges it too, so that a write that cannot get the
+         // name stores nothing. On a store behind the log it would refuse, or
+         // send, the wrong ones: the shard leader's barrier comes first.

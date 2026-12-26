@@ -1,0 +1,15 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -721,11 +721,7 @@
+         ((None, _), (Some(etag), false)) => match uuid::Uuid::parse_str(etag.trim_matches('"')) {
+             Ok(object) => Ok(Some(IfMatch(CompositionId(object)))),
+             // No object has that one.
+-            Err(_) => refused(
+-                StatusCode::PRECONDITION_FAILED,
+-                "PreconditionFailed",
+-                "the object does not have this ETag",
+-            ),
++            Err(_) => Ok(None),
+         },
+         _ => unsupported("a PUT takes one of If-Match and If-None-Match"),
+     }

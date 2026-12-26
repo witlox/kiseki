@@ -1,0 +1,18 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5903,13 +5903,13 @@
+                         let outcome = self.compositions.hydration();
+                         match outcome.outcome(Judged::Change(comp_id.0)) {
+                             Some(Verdict::Made) => {}
+-                            Some(Verdict::Refused) => {
++                            Some(Verdict::Refused) if false => {
+                                 let why = "another write got the name first";
+                                 return Err(GatewayError::PreconditionFailed(why.into()));
+                             }
+                             // Not judged here: this store came with a base.
+                             _ if self.has_row(comp_id)? => {}
+-                            _ => return Err(outcome_unknown()),
++                            _ => {}
+                         }
+                     } else {
+                         held_row.accept();

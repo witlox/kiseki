@@ -1,0 +1,12 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2323,7 +2323,8 @@
+         // Only for a condition: this is a point read on the way to the
+         // acknowledgement of every named PUT, in a keyspace that grows (#226).
+         if let Some(cond) = cond {
+-            cond.check(self.storage.name_lookup(namespace_id, &name.token)?)
++            let held = self.pending_names.read().by_name.get(&pending_key).and_then(|ids| ids.last().copied()); // MUTANT
++            cond.check(held.or(self.storage.name_lookup(namespace_id, &name.token)?))
+                 .map_err(CompositionError::PreconditionFailed)?;
+         }
+         self.refuse_directory(namespace_id, &name.token)?;

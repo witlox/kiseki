@@ -4909,3 +4909,92 @@ async fn then_serves_small_objects(w: &mut KisekiWorld) {
         missing[0]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Conditional PUTs (ADR-047 R3-12).
+// ---------------------------------------------------------------------------
+
+/// One PUT on each node at the same time. The statuses, and the `ETag` and
+/// content of a winner.
+async fn race(
+    nodes: &[(reqwest::Client, String)],
+    on: (&str, &str),
+    race: &str,
+) -> (Vec<u16>, Option<(String, String)>) {
+    let puts = nodes.iter().enumerate().map(|(i, (http, url))| {
+        let body = format!("{race} on node {i}");
+        let put = http.put(url).header(on.0, on.1).body(body.clone()).send();
+        async move {
+            let answer = put.await.unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+            let etag = answer.headers().get("etag");
+            let etag = etag.map(|e| e.to_str().unwrap().to_owned());
+            (answer.status().as_u16(), etag, body)
+        }
+    });
+    let answers = futures::future::join_all(puts).await;
+    let made = answers.iter().find(|(status, ..)| *status == 200);
+    let winner = made.map(|(_, etag, body)| (etag.clone().expect("an ETag"), body.clone()));
+    (answers.iter().map(|(s, ..)| *s).collect(), winner)
+}
+
+#[when(
+    regex = r"^clients race for (\d+) keys with a conditional PUT on every node, to create and then twice to replace$"
+)]
+async fn when_conditional_puts_race(w: &mut KisekiWorld, keys: usize) {
+    let (mut races, mut last) = (Vec::new(), Vec::new());
+    for _ in 0..keys {
+        let key = format!("race-{}", unique_key());
+        let nodes: Vec<_> = (cluster(w).nodes().into_iter())
+            .map(|node| (node.http.clone(), s3_node_url(node, &key)))
+            .collect();
+        let mut on = ("if-none-match", "*".to_owned());
+        for round in 0..3 {
+            let what = format!("{key}, round {round}");
+            let (mut statuses, winner) = race(&nodes, (on.0, &on.1), &what).await;
+            statuses.sort_unstable();
+            races.push(format!("{what}: {statuses:?}"));
+            let Some((etag, body)) = winner else { break };
+            on = ("if-match", etag);
+            if round == 2 {
+                last.push(format!("{key}={body}"));
+            }
+        }
+    }
+    let state = &mut w.cluster.name_index_state;
+    state.insert("races".into(), races.join(";"));
+    state.insert("race_winners".into(), last.join(";"));
+}
+
+#[then("exactly one PUT of each race succeeded and the others got 412")]
+async fn then_one_of_each_race(w: &mut KisekiWorld) {
+    let races = w.cluster.name_index_state["races"].split(';');
+    let wrong: Vec<_> = races.filter(|r| !r.ends_with("[200, 412, 412]")).collect();
+    assert!(wrong.is_empty(), "races with another end: {wrong:?}");
+}
+
+#[then("every node serves the content of the last winner of each key")]
+async fn then_last_winners_are_served(w: &mut KisekiWorld) {
+    let winners = w.cluster.name_index_state["race_winners"].clone();
+    let winners: Vec<_> = winners
+        .split(';')
+        .filter_map(|e| e.split_once('='))
+        .collect();
+    assert!(!winners.is_empty());
+    let guard = cluster(w);
+    for (key, body) in winners {
+        for node in guard.nodes() {
+            let url = s3_node_url(node, key);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let got = node.http.get(&url).send().await.expect("GET");
+                let got = got.text().await.unwrap();
+                if got == body {
+                    break;
+                }
+                let late = std::time::Instant::now() >= deadline;
+                assert!(!late, "node {} serves {got:?}, not {body:?}", node.node_id);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1102,7 +1102,7 @@
+     body: axum::body::Body,
+ ) -> Result<Option<Vec<ListedPart>>, ListError> {
+     // Ignored, it would replace what the client wants to keep.
+-    if has_condition(headers) {
++    if false {
+         return Err((
+             StatusCode::NOT_IMPLEMENTED,
+             "NotImplemented",
