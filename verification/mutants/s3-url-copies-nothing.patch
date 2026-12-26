@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -254,6 +254,7 @@
+         Some(of_amazon) => matches!(
+             of_amazon,
+             "algorithm"
++                | "copy-source"
+                 | "credential"
+                 | "date"
+                 | "expires"

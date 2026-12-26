@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..230232b8 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -402,7 +402,6 @@ impl Chain {
+     pub(crate) fn chunk(&mut self, data: &[u8], signature: &str) -> Result<(), AuthError> {
+         let text = self.signer.of_chunk(&self.last, data);
+         self.signer.verify(&text, signature)?;
+-        signature.clone_into(&mut self.last);
+         Ok(())
+     }
+ 

@@ -1,469 +1,474 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! Layer 1 reference tests for **AWS Signature Version 4** (no
-//! IETF RFC; AWS publishes the spec + test vectors).
+//! Layer 1 reference tests for **AWS Signature Version 4** (no IETF RFC; AWS
+//! publishes the specification with examples). ADR-023 §D2.1, ADR-058 D4.
 //!
-//! ADR-023 §D2.1: every spec section that defines a wire structure
-//! gets at least one positive + one negative test, plus a
-//! round-trip + cross-implementation seed.
+//! Every signature here is one that AWS published, not one that we computed:
 //!
-//! ## Vectors
+//! - `get-vanilla` and `get-vanilla-query` of the `SigV4` test suite, whose
+//!   service is literally `service`:
+//!   <https://github.com/awsdocs/aws-doc-sdk-examples/tree/main/aws-sig-v4-test-suite>
+//! - the examples of the S3 documentation, for a signature in a header, in a
+//!   URL, and for a body in signed chunks:
+//!   <https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html>,
+//!   <https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html>,
+//!   <https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-streaming.html>,
+//!   <https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-streaming-trailers.html>
+//!   (the chunks: `s3_body.rs`).
 //!
-//! AWS publishes a "SigV4 test suite" (the canonical
-//! `aws-sig-v4-test-suite/`, also vendored into `aws-sdk-cpp`). Each
-//! vector ships five files:
-//!
-//!   - `<name>.req`              — the input HTTP request
-//!   - `<name>.creq`             — expected canonical-request
-//!   - `<name>.sts`              — expected string-to-sign
-//!   - `<name>.authz`            — expected Authorization header
-//!   - `<name>.sreq`             — expected signed request
-//!
-//! All vectors use the documented test credentials:
-//!
-//! ```text
-//! access_key = AKIDEXAMPLE
-//! secret_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-//! region     = us-east-1
-//! service    = service        ← NB: literal "service", not "s3"
-//! timestamp  = 20150830T123600Z
-//! date       = 20150830
-//! ```
-//!
-//! Two vectors are vendored verbatim below: `get-vanilla` (the
-//! simplest happy path) and `get-vanilla-query` (sorted query
-//! string). Both use `service=service` per the AWS suite — this
-//! means we exercise the public `parse_authorization` helper on
-//! AWS-real wire strings, not on an S3-only profile.
-//!
-//! Owner: `kiseki-gateway::s3_auth`. The public surface today is:
-//!   - `parse_authorization(&str) -> SigV4Auth` (§5.5)
-//!   - `validate_request(method, uri, headers, payload, store)`
-//!     (full-flow validator)
-//!   - private helpers: `derive_signing_key`, `canonical_request`,
-//!     `string_to_sign`. We can't call them directly; tests assert
-//!     against the public flow + parse helper.
-//!
-//! Catalog row: [`specs/architecture/protocol-compliance.md`] —
-//! "AWS SigV4". Status expected to remain ❌ until Group VI lands
-//! the SigV4 canonical-URI fix (RFC 3986 file pins the gap; this
-//! file pins the test-vector contract).
-//!
-//! Spec text:
-//! <https://docs.aws.amazon.com/general/latest/gr/signature-version-4.html>
-//! Test suite:
-//! <https://github.com/awsdocs/aws-doc-sdk-examples/tree/main/aws-sig-v4-test-suite>
-#![allow(clippy::doc_markdown)]
+//! Catalog row: `specs/architecture/protocol-compliance.md`, "AWS `SigV4`".
 
-use axum::http::{HeaderMap, Method, Uri};
-use kiseki_common::ids::OrgId;
-use kiseki_gateway::s3_auth::{parse_authorization, validate_request, AccessKeyStore, AuthError};
+use axum::http::{HeaderMap, HeaderName, Method, Uri};
+use kiseki_gateway::s3_auth::{canonical_request, claim, AuthError, Claim, SignedBody, Signer};
 
-/// Lowercase hex encoding without an extra crate or `format!`-collect.
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(s, "{b:02x}").expect("write to String");
+const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn headers(all: &[(&'static str, &str)]) -> HeaderMap {
+    let all = all.iter().map(|(name, value)| {
+        let name = HeaderName::from_static(name);
+        (name, value.parse().unwrap())
+    });
+    all.collect()
+}
+
+// ---------------------------------------------------------------------------
+// The test suite
+// ---------------------------------------------------------------------------
+
+/// With a `+`. Until 2026-12-26 this file had the `/` of the S3 examples, and
+/// signatures of its own that went with it.
+const SUITE_SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+
+fn vendored(name: &str) -> String {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/wire-samples/aws-sigv4/get-vanilla/"
+    );
+    let text = std::fs::read_to_string(format!("{dir}{name}")).expect("a vendored file");
+    text.trim_end_matches('\n').to_owned()
+}
+
+fn of_the_suite(uri: &str) -> (Signer, String) {
+    let headers = headers(&[
+        ("host", "example.amazonaws.com"),
+        ("x-amz-date", "20150830T123600Z"),
+    ]);
+    let signer = Signer::new(SUITE_SECRET, "20150830T123600Z", "us-east-1", "service");
+    let uri: Uri = uri.parse().unwrap();
+    let names = ["host", "x-amz-date"];
+    let canonical = canonical_request(&Method::GET, &uri, &headers, &names, EMPTY).unwrap();
+    (signer, canonical)
+}
+
+#[test]
+fn get_vanilla_is_signed_as_aws_signs_it() {
+    let (signer, canonical) = of_the_suite("/");
+    assert_eq!(canonical, vendored("get-vanilla.creq"));
+    let text = signer.of_request(&canonical);
+    assert_eq!(text, vendored("get-vanilla.sts"));
+    assert_eq!(
+        signer.sign(&text),
+        "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    );
+}
+
+#[test]
+fn get_vanilla_query_is_signed_as_aws_signs_it() {
+    let (signer, canonical) = of_the_suite("/?Param1=value1");
+    assert_eq!(
+        signer.sign(&signer.of_request(&canonical)),
+        "a67d582fa61cc504c4bae71f336f98b97f1ea3c7a6bfe1b6e45aec72011b9aeb"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The examples of S3
+// ---------------------------------------------------------------------------
+
+const KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const TIME: &str = "20130524T000000Z";
+/// `TIME`, in milliseconds since 1970.
+const NOW: u64 = 1_369_353_600_000;
+const HOST: &str = "examplebucket.s3.amazonaws.com";
+const MINUTE: u64 = 60_000;
+
+/// A request with a signature in its header, as in the S3 documentation.
+struct Example {
+    method: Method,
+    uri: String,
+    headers: Vec<(&'static str, String)>,
+    signed: String,
+    signature: String,
+}
+
+impl Example {
+    fn new(method: Method, uri: &str, hash: &str, signed: &str, signature: &str) -> Self {
+        let headers = [
+            ("host", HOST),
+            ("x-amz-content-sha256", hash),
+            ("x-amz-date", TIME),
+        ];
+        Self {
+            method,
+            uri: uri.to_owned(),
+            headers: headers.map(|(n, v)| (n, v.to_owned())).into(),
+            signed: signed.to_owned(),
+            signature: signature.to_owned(),
+        }
     }
-    s
-}
 
-// ===========================================================================
-// Test credentials — straight from the AWS SigV4 test suite README.
-// ===========================================================================
+    fn with(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_owned()));
+        self
+    }
 
-const ACCESS_KEY: &str = "AKIDEXAMPLE";
-const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-const REGION: &str = "us-east-1";
-const TEST_SERVICE: &str = "service"; // AWS suite uses literal "service"
-const TIMESTAMP: &str = "20150830T123600Z";
-const DATE: &str = "20150830";
+    fn set(&mut self, name: &str, value: &str) {
+        let mut all = self.headers.iter_mut();
+        value.clone_into(&mut all.find(|(n, _)| *n == name).unwrap().1);
+    }
 
-// ===========================================================================
-// Vector 1: `get-vanilla`
-// ===========================================================================
-//
-// .req:
-//     GET / HTTP/1.1
-//     Host:example.amazonaws.com
-//     X-Amz-Date:20150830T123600Z
-//
-// .creq:
-//     GET
-//     /
-//
-//     host:example.amazonaws.com
-//     x-amz-date:20150830T123600Z
-//
-//     host;x-amz-date
-//     e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-//
-// .sts:
-//     AWS4-HMAC-SHA256
-//     20150830T123600Z
-//     20150830/us-east-1/service/aws4_request
-//     <hex of SHA256(creq)>
-//
-// .authz:
-//     AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request,
-//     SignedHeaders=host;x-amz-date,
-//     Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31
+    fn authorization(&self) -> String {
+        format!(
+            "AWS4-HMAC-SHA256 Credential={KEY}/20130524/us-east-1/s3/aws4_request,\
+             SignedHeaders={},Signature={}",
+            self.signed, self.signature
+        )
+    }
 
-// Fixture correction (2026-04-27, Group VI): the original signature
-// in this constant (`5fa00fa31553b73e...`) was a transcription error.
-// The canonical-request hash (`bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63`)
-// IS what AWS publishes for the get-vanilla vector — verified against
-// the spec text. The signature is the HMAC-SHA256 chain over that
-// hash with the published secret. Three independent implementations
-// (kiseki's aws-lc-rs HMAC, Python `hmac.new`, `openssl dgst -sha256
-// -hmac`) all converge on the value below; see s3_auth.rs::tests::
-// signing_key_and_signature_match_aws_get_vanilla for the cross-check.
-const GET_VANILLA_AUTHZ: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=ea21d6f05e96a897f6000a1a293f0a5bf0f92a00343409e820dce329ca6365ea";
+    fn claim_with(&self, authorization: &str, now_ms: u64) -> Result<Claim, AuthError> {
+        let mut all: Vec<_> = self.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        all.push(("authorization", authorization));
+        let uri = self.uri.parse().unwrap();
+        let claim = claim(&self.method, &uri, &headers(&all), now_ms)?;
+        Ok(claim.expect("there is a signature"))
+    }
 
-const GET_VANILLA_CREQ: &str = "\
-GET\n\
-/\n\
-\n\
-host:example.amazonaws.com\n\
-x-amz-date:20150830T123600Z\n\
-\n\
-host;x-amz-date\n\
-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-const GET_VANILLA_STS: &str = "\
-AWS4-HMAC-SHA256\n\
-20150830T123600Z\n\
-20150830/us-east-1/service/aws4_request\n\
-bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63";
-
-// Empty-body SHA256 — used as `x-amz-content-sha256` for GET.
-const EMPTY_PAYLOAD_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-// ===========================================================================
-// Vector 1 — parse step
-// ===========================================================================
-
-/// AWS SigV4 — `parse_authorization` on the `get-vanilla` vector
-/// must extract every component verbatim. (Public helper; pins the
-/// parser contract independent of the canonical-request derivation.)
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_parse_authorization() {
-    let parsed = parse_authorization(GET_VANILLA_AUTHZ).expect("AWS test vector parses");
-    assert_eq!(parsed.access_key, ACCESS_KEY);
-    assert_eq!(parsed.date, DATE);
-    assert_eq!(parsed.region, REGION);
-    assert_eq!(parsed.service, TEST_SERVICE);
-    assert_eq!(parsed.signed_headers, vec!["host", "x-amz-date"]);
-    assert_eq!(
-        parsed.signature,
-        "ea21d6f05e96a897f6000a1a293f0a5bf0f92a00343409e820dce329ca6365ea"
-    );
-}
-
-// ===========================================================================
-// Vector 1 — string sentinels (canonical-request, string-to-sign)
-// ===========================================================================
-//
-// We can't call s3_auth's private `canonical_request` / `string_to_sign`
-// directly. The sentinels below pin the AWS-vendored expected strings
-// so a future commit that exposes those helpers can re-use these
-// constants. They also document the grammar for any reader.
-
-/// AWS SigV4 — pin the `get-vanilla` canonical-request shape.
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_canonical_request_sentinel() {
-    // Six newline-separated fields per the AWS spec:
-    //   1. HTTPMethod
-    //   2. CanonicalURI
-    //   3. CanonicalQueryString
-    //   4. CanonicalHeaders (one line per signed header, blank line
-    //      after — already trailing the lines)
-    //   5. SignedHeaders
-    //   6. HashedPayload
-    let lines: Vec<&str> = GET_VANILLA_CREQ.split('\n').collect();
-    assert_eq!(lines[0], "GET", "method line");
-    assert_eq!(lines[1], "/", "canonical URI for `GET /`");
-    assert_eq!(lines[2], "", "no query string");
-    assert_eq!(lines[3], "host:example.amazonaws.com");
-    assert_eq!(lines[4], "x-amz-date:20150830T123600Z");
-    assert_eq!(lines[5], "", "blank line terminating header block");
-    assert_eq!(lines[6], "host;x-amz-date");
-    assert_eq!(lines[7], EMPTY_PAYLOAD_HASH);
-}
-
-/// AWS SigV4 — vendored fixture comparison. Asserts that the
-/// in-source `GET_VANILLA_CREQ` constant equals the bytes of the
-/// vendored `tests/wire-samples/aws-sigv4/get-vanilla/get-vanilla.creq`
-/// file (BSD-3-licensed mirror of the AWS test suite). Closes
-/// ADV-PA-10: prior to this, the "AWS-published" claim was
-/// transcription-only; now the constant has a verbatim source.
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_creq_matches_vendored_fixture() {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/wire-samples/aws-sigv4/get-vanilla/get-vanilla.creq");
-    let on_disk = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read vendored fixture {}: {e}", path.display()));
-    assert_eq!(
-        GET_VANILLA_CREQ.trim_end_matches('\n'),
-        on_disk.trim_end_matches('\n'),
-        "AWS SigV4 vendored fixture divergence: GET_VANILLA_CREQ \
-         does not match tests/wire-samples/aws-sigv4/get-vanilla/get-vanilla.creq. \
-         Either the test constant was edited or the fixture was \
-         corrupted; provenance.txt sibling has the source URL."
-    );
-}
-
-/// AWS SigV4 — fixture corruption guard. SHA-256 of the .creq file
-/// is pinned; a silent truncation, re-encoding, or replacement of
-/// the vendored fixture surfaces as a hash mismatch (ADR-023 §D2.3.2).
-///
-/// The pinned SHA-256 happens to equal `bb579772…` because that is
-/// SHA-256 of the canonical-request bytes — same hash AWS publishes
-/// in `get-vanilla.sts` step 3. To re-pin after a deliberate fixture
-/// update, run `sha256sum tests/wire-samples/aws-sigv4/get-vanilla/get-vanilla.creq`.
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_creq_fixture_sha256_pinned() {
-    use aws_lc_rs::digest;
-    const EXPECTED_SHA256: &str =
-        "bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63";
-
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/wire-samples/aws-sigv4/get-vanilla/get-vanilla.creq");
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("read vendored fixture {}: {e}", path.display()));
-    let h = digest::digest(&digest::SHA256, &bytes);
-    let hex = hex_lower(h.as_ref());
-    assert_eq!(
-        hex, EXPECTED_SHA256,
-        "Fixture SHA-256 mismatch: tests/wire-samples/aws-sigv4/\
-         get-vanilla/get-vanilla.creq has been altered. Re-pin only \
-         if the change is deliberate (verify against the AWS test \
-         suite source per provenance.txt)."
-    );
-}
-
-/// AWS SigV4 — pin the `get-vanilla` string-to-sign shape.
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_string_to_sign_sentinel() {
-    let lines: Vec<&str> = GET_VANILLA_STS.split('\n').collect();
-    assert_eq!(lines[0], "AWS4-HMAC-SHA256", "algorithm line");
-    assert_eq!(lines[1], TIMESTAMP);
-    assert_eq!(
-        lines[2],
-        format!("{DATE}/{REGION}/{TEST_SERVICE}/aws4_request"),
-        "scope = date/region/service/aws4_request"
-    );
-    // Hex-of-SHA256(canonical-request); 64 hex chars.
-    assert_eq!(lines[3].len(), 64, "SHA256 hex");
-    assert!(lines[3].chars().all(|c| c.is_ascii_hexdigit()));
-}
-
-// ===========================================================================
-// Vector 1 — full flow: validate_request against AWS test creds
-// ===========================================================================
-
-/// AWS SigV4 — the `get-vanilla` vector's signature MUST validate
-/// when fed back through `s3_auth::validate_request`. This is the
-/// strongest assertion: signing-key derivation, canonical-request
-/// derivation, string-to-sign, and signature comparison all match
-/// the AWS reference.
-///
-/// **Today's gap**: `s3_auth::canonical_request` uses `uri.path()`
-/// directly (already-decoded form). For `get-vanilla` the URI is `/`
-/// — no encoding sensitivity — so this vector's path step matches.
-/// The test SHOULD pass today; if it doesn't, the regression is at
-/// the headers / query / scope step.
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_validates_via_public_helper() {
-    let mut store = AccessKeyStore::new();
-    let tenant = OrgId(uuid::Uuid::from_u128(0xAA));
-    store.insert(ACCESS_KEY.into(), SECRET_KEY.into(), tenant);
-
-    let mut headers = HeaderMap::new();
-    headers.insert("host", "example.amazonaws.com".parse().unwrap());
-    headers.insert("x-amz-date", TIMESTAMP.parse().unwrap());
-    headers.insert("authorization", GET_VANILLA_AUTHZ.parse().unwrap());
-
-    let uri: Uri = "/".parse().unwrap();
-    let method = Method::GET;
-
-    let result = validate_request(&method, &uri, &headers, EMPTY_PAYLOAD_HASH, &store);
-    // Ideal: result.is_ok() and result.unwrap().tenant_id == tenant.
-    // Today's canonical_request omits the trailing newline before
-    // signed-headers (see source) — that may cause this to RED. We
-    // assert the spec contract directly.
-    match result {
-        Ok(auth) => {
-            assert_eq!(
-                auth.tenant_id, tenant,
-                "AWS SigV4 get-vanilla: validated tenant"
-            );
-            assert_eq!(auth.access_key, ACCESS_KEY);
-        }
-        Err(AuthError::SignatureDoesNotMatch) => {
-            panic!(
-                "AWS SigV4 get-vanilla: validate_request rejected the AWS \
-                 test vector signature. This is the Layer 1 fidelity gap — \
-                 most likely cause is canonical-request / string-to-sign \
-                 grammar divergence from the AWS spec (e.g., missing or \
-                 doubled newline, header trim/case, or path-encoding)."
-            );
-        }
-        Err(e) => {
-            panic!(
-                "AWS SigV4 get-vanilla: unexpected error from \
-                 validate_request: {e:?}. Expected either Ok or \
-                 SignatureDoesNotMatch."
-            );
-        }
+    fn judge(&self) -> Result<SignedBody, AuthError> {
+        self.claim_with(&self.authorization(), NOW)?.verify(SECRET)
     }
 }
 
-// ===========================================================================
-// Vector 2: `get-vanilla-query`
-// ===========================================================================
-//
-// .req:
-//     GET /?Param1=value1 HTTP/1.1
-//     Host:example.amazonaws.com
-//     X-Amz-Date:20150830T123600Z
-//
-// .authz:
-//     AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request,
-//     SignedHeaders=host;x-amz-date,
-//     Signature=a67d582fa61cc504c4bae71f336f98b97f1ea3c7a6bfe1b6e45aec72011b9aeb
+const PLAIN: &str = "host;x-amz-content-sha256;x-amz-date";
 
-// Fixture correction (2026-04-27, Group VI): see GET_VANILLA_AUTHZ
-// note above. Original signature (`a67d582fa61cc504...`) was a
-// transcription error.
-const GET_VANILLA_QUERY_AUTHZ: &str = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=dac1aa02e2d3d4de0f0c7b4ef3ab9051a8878d80ac4804f0d901bf5774fd9c60";
-
-/// AWS SigV4 — `get-vanilla-query` vector parses with the query
-/// string in canonical (sorted-by-key) form.
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_query_parse_authorization() {
-    let parsed = parse_authorization(GET_VANILLA_QUERY_AUTHZ).expect("parses");
-    assert_eq!(parsed.access_key, ACCESS_KEY);
-    assert_eq!(parsed.signed_headers, vec!["host", "x-amz-date"]);
-    assert_eq!(
-        parsed.signature,
-        "dac1aa02e2d3d4de0f0c7b4ef3ab9051a8878d80ac4804f0d901bf5774fd9c60"
-    );
+fn get_object() -> Example {
+    Example::new(
+        Method::GET,
+        "/test.txt",
+        EMPTY,
+        "host;range;x-amz-content-sha256;x-amz-date",
+        "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+    )
+    .with("range", "bytes=0-9")
 }
 
-/// AWS SigV4 — full validation of the `get-vanilla-query` vector.
-/// The canonical-request includes `Param1=value1` in the query line;
-/// `s3_auth::canonical_request` builds that line by sorting key-value
-/// pairs. With one param, no sort divergence; this should validate.
-#[tokio::test(flavor = "multi_thread")]
-async fn vector_get_vanilla_query_validates_via_public_helper() {
-    let mut store = AccessKeyStore::new();
-    let tenant = OrgId(uuid::Uuid::from_u128(0xBB));
-    store.insert(ACCESS_KEY.into(), SECRET_KEY.into(), tenant);
+fn list() -> Example {
+    Example::new(
+        Method::GET,
+        "/?max-keys=2&prefix=J",
+        EMPTY,
+        PLAIN,
+        "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7",
+    )
+}
 
-    let mut headers = HeaderMap::new();
-    headers.insert("host", "example.amazonaws.com".parse().unwrap());
-    headers.insert("x-amz-date", TIMESTAMP.parse().unwrap());
-    headers.insert("authorization", GET_VANILLA_QUERY_AUTHZ.parse().unwrap());
+#[test]
+fn the_examples_of_s3_are_taken() {
+    let content = "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072";
+    let put_object = Example::new(
+        Method::PUT,
+        "/test%24file.text",
+        content,
+        "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class",
+        "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd",
+    )
+    .with("date", "Fri, 24 May 2013 00:00:00 GMT")
+    .with("x-amz-storage-class", "REDUCED_REDUNDANCY");
+    let Ok(SignedBody::Hash(hash)) = put_object.judge() else {
+        panic!("{:?}", put_object.judge());
+    };
+    assert_eq!(hash[..2], [0x44, 0xce]);
 
-    let uri: Uri = "/?Param1=value1".parse().unwrap();
-    let method = Method::GET;
+    // A parameter without `=` is signed too.
+    let lifecycle = Example::new(
+        Method::GET,
+        "/?lifecycle",
+        EMPTY,
+        PLAIN,
+        "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543",
+    );
+    for example in [get_object(), lifecycle, list()] {
+        let judged = example.judge();
+        assert!(judged.is_ok(), "{}: {judged:?}", example.uri);
+    }
+    let claim = get_object().claim_with(&get_object().authorization(), NOW);
+    assert_eq!(claim.unwrap().access_key(), KEY);
+}
 
-    let result = validate_request(&method, &uri, &headers, EMPTY_PAYLOAD_HASH, &store);
-    match result {
-        Ok(auth) => {
-            assert_eq!(auth.tenant_id, tenant);
-        }
-        Err(AuthError::SignatureDoesNotMatch) => {
-            panic!(
-                "AWS SigV4 get-vanilla-query: validate_request rejected. \
-                 The canonical-query-string derivation in s3_auth.rs sorts \
-                 by raw `(key, value)` pair — AWS sorts by key only. \
-                 With a single param this should not diverge; investigate \
-                 if it does."
-            );
-        }
-        Err(e) => panic!("unexpected: {e:?}"),
+/// The same request, written another way: the order of the parameters, the
+/// encoding of a letter, spaces in a header.
+#[test]
+fn what_means_the_same_has_the_same_signature() {
+    for uri in ["/?prefix=J&max-keys=2", "/?max-keys=%32&&prefix=%4a"] {
+        let mut same = list();
+        uri.clone_into(&mut same.uri);
+        assert!(same.judge().is_ok(), "{uri}");
+    }
+    let mut spaces = get_object();
+    spaces.set("range", "  bytes=0-9 ");
+    assert!(spaces.judge().is_ok());
+}
+
+/// Whatever is changed in a signed request, the signature no longer holds.
+#[test]
+fn a_changed_request_is_refused() {
+    let mut changed = Vec::new();
+    let mut change = |how: fn(&mut Example)| {
+        let mut example = get_object();
+        how(&mut example);
+        changed.push(example);
+    };
+    change(|e| e.method = Method::DELETE);
+    change(|e| "/test.txt2".clone_into(&mut e.uri));
+    change(|e| "/test%2Etxt".clone_into(&mut e.uri));
+    change(|e| "/test.txt?acl".clone_into(&mut e.uri));
+    change(|e| "/test.txt?a=b%26c".clone_into(&mut e.uri));
+    change(|e| e.set("host", "other.s3.amazonaws.com"));
+    change(|e| e.set("range", "bytes=0-99"));
+    change(|e| e.set("x-amz-date", "20130524T000001Z"));
+    change(|e| e.set("x-amz-content-sha256", "UNSIGNED-PAYLOAD"));
+    change(|e| e.signature.replace_range(..1, "0"));
+    change(|e| e.signature.make_ascii_uppercase());
+    change(|e| e.signature.truncate(62));
+    change(|e| e.signature.clear());
+    for example in changed {
+        let judged = example.judge().map(|_| "taken");
+        assert_eq!(
+            judged,
+            Err(AuthError::SignatureDoesNotMatch),
+            "{} {:?} {}",
+            example.uri,
+            example.headers,
+            example.signature
+        );
+    }
+    let claim = get_object().claim_with(&get_object().authorization(), NOW);
+    let other = claim.unwrap().verify("another secret");
+    assert_eq!(other.unwrap_err(), AuthError::SignatureDoesNotMatch);
+}
+
+/// The forms in which a client says that it did not sign the body. SDKs use the
+/// second for uploads over TLS. AWS has no published example of either in a
+/// header, so these are signed here.
+#[test]
+fn a_body_need_not_be_signed() {
+    for hash in ["UNSIGNED-PAYLOAD", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"] {
+        let mut example = Example::new(Method::PUT, "/k", hash, PLAIN, "");
+        let all: Vec<_> = example.headers.iter().map(|(n, v)| (*n, &**v)).collect();
+        let names: Vec<_> = PLAIN.split(';').collect();
+        let uri = "/k".parse().unwrap();
+        let canonical = canonical_request(&Method::PUT, &uri, &headers(&all), &names, hash);
+        let signer = Signer::new(SECRET, TIME, "us-east-1", "s3");
+        example.signature = signer.sign(&signer.of_request(&canonical.unwrap()));
+        let judged = example.judge();
+        assert!(matches!(judged, Ok(SignedBody::Unsigned)), "{judged:?}");
     }
 }
 
-// ===========================================================================
-// Negative — wrong secret produces SignatureDoesNotMatch
-// ===========================================================================
+/// A recorded request is of no use after 15 minutes.
+#[test]
+fn a_signature_in_a_header_holds_for_15_minutes() {
+    let example = get_object();
+    let at = |now| {
+        let claim = example.claim_with(&example.authorization(), now);
+        claim.map(|_| ())
+    };
+    for now in [NOW - 15 * MINUTE, NOW, NOW + 15 * MINUTE] {
+        assert_eq!(at(now), Ok(()));
+    }
+    for now in [0, NOW - 15 * MINUTE - 1, NOW + 15 * MINUTE + 1, u64::MAX] {
+        assert_eq!(at(now), Err(AuthError::RequestTimeTooSkewed), "{now}");
+    }
+}
 
-/// AWS SigV4 — flipping a single bit of the secret key MUST cause
-/// the verifier to reject. (Catches a silent "we ignored the secret"
-/// regression.)
-#[tokio::test(flavor = "multi_thread")]
-async fn negative_wrong_secret_rejected() {
-    let mut store = AccessKeyStore::new();
-    let tenant = OrgId(uuid::Uuid::from_u128(0xCC));
-    // Note the prefix change "wK..." vs "wJ..." — flips a key byte.
-    store.insert(
-        ACCESS_KEY.into(),
-        "wKalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
-        tenant,
-    );
+/// What cannot be read, or leaves out what must be signed, is refused before
+/// anybody looks for the key. It is never a request without a signature.
+#[test]
+fn a_signature_that_says_too_little_is_refused() {
+    let good = get_object().authorization();
+    let malformed = |authorization: &str| {
+        let claim = get_object().claim_with(authorization, NOW);
+        let why = claim.map(|_| ()).unwrap_err();
+        assert!(matches!(why, AuthError::Malformed(_)), "{authorization}");
+    };
+    for (from, to) in [
+        ("SignedHeaders=host;", "SignedHeaders="),
+        (";x-amz-date", ""),
+        (";x-amz-content-sha256", ""),
+        ("host;range", "range;host"),
+        ("host;range", "host;host;range"),
+        ("host;range", "Host;range"),
+        ("host;range", "host;if-match;range"),
+        ("/20130524/", "/20130525/"),
+        ("/s3/", "/iam/"),
+        ("/aws4_request", ""),
+        ("/us-east-1/", "/"),
+        (KEY, ""),
+        (",Signature=", ",Signature=0,Signature="),
+        (",Signature=", ",Other=0,Signature="),
+        (",Signature=", ",Signatur="),
+        ("Credential=", "Credential"),
+    ] {
+        let changed = good.replacen(from, to, 1);
+        assert_ne!(changed, good);
+        malformed(&changed);
+    }
+    let unsupported = |example: Example, authorization: &str| {
+        let claim = example.claim_with(authorization, NOW);
+        let why = claim.map(|_| ()).unwrap_err();
+        assert!(matches!(why, AuthError::Unsupported(_)), "{authorization}");
+    };
+    for other in [
+        "",
+        "AWS AKID:c2ln",
+        "Bearer x",
+        "AWS4-ECDSA-P256-SHA256 a=b",
+    ] {
+        unsupported(get_object(), other);
+    }
+    // Version 2 or 4 in the URL as well.
+    for query in ["Signature=x", "x-amz-signature=x", "AWSAccessKeyId=x"] {
+        let mut twice = get_object();
+        twice.uri = format!("/test.txt?{query}");
+        unsupported(twice, &good);
+    }
+    for hash in ["", "abcd", "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD"] {
+        let mut example = get_object();
+        example.set("x-amz-content-sha256", hash);
+        unsupported(example, &good);
+    }
+    for (name, value) in [
+        ("x-amz-date", "20130524T0000Z"),
+        ("x-amz-date", "Fri, 24 May 2013 00:00:00 GMT"),
+    ] {
+        let mut example = get_object();
+        example.set(name, value);
+        let why = example.judge().map(|_| ()).unwrap_err();
+        assert!(matches!(why, AuthError::Malformed(_)), "{value}");
+    }
+    // Twice, or without being signed.
+    for (name, value) in [
+        ("x-amz-date", TIME),
+        ("x-amz-content-sha256", EMPTY),
+        ("x-amz-meta-owner", "me"),
+        // Signed as `bytes=0-9,20-29`, it would be read as `bytes=0-9`.
+        ("range", "20-29"),
+    ] {
+        let why = get_object().with(name, value).judge();
+        let why = why.map(|_| ()).unwrap_err();
+        assert!(matches!(why, AuthError::Malformed(_)), "{name}");
+    }
+    // The handlers read a space, whatever the signer meant.
+    let mut plus = list();
+    "/?max-keys=2&prefix=a+b".clone_into(&mut plus.uri);
+    let why = plus.judge().map(|_| ()).unwrap_err();
+    assert!(matches!(why, AuthError::Malformed(_)));
+}
 
-    let mut headers = HeaderMap::new();
-    headers.insert("host", "example.amazonaws.com".parse().unwrap());
-    headers.insert("x-amz-date", TIMESTAMP.parse().unwrap());
-    headers.insert("authorization", GET_VANILLA_AUTHZ.parse().unwrap());
+#[test]
+fn a_request_without_a_signature_is_told_apart() {
+    let headers = headers(&[("host", HOST), ("x-amz-date", TIME)]);
+    let uri = "/test.txt?prefix=X-Amz-Signature".parse().unwrap();
+    assert!(claim(&Method::GET, &uri, &headers, NOW).unwrap().is_none());
+}
 
-    let uri: Uri = "/".parse().unwrap();
-    let result = validate_request(&Method::GET, &uri, &headers, EMPTY_PAYLOAD_HASH, &store);
-    assert!(
-        matches!(result, Err(AuthError::SignatureDoesNotMatch)),
-        "AWS SigV4: bit-flipped secret must yield SignatureDoesNotMatch, \
-         got {result:?}"
+/// HTTP/2 has the host with the target and not in a header.
+#[test]
+fn the_host_may_come_with_the_target() {
+    let mut example = get_object();
+    example.headers.retain(|(name, _)| *name != "host");
+    let why = example.judge().map(|_| ()).unwrap_err();
+    assert!(matches!(why, AuthError::Malformed(_)));
+    example.uri = format!("https://{HOST}/test.txt");
+    assert!(example.judge().is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Signed URLs
+// ---------------------------------------------------------------------------
+
+const URL: &str = "/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+    &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
+    &X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host\
+    &X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404";
+
+fn open(url: &str, more: &[(&'static str, &str)], now_ms: u64) -> Result<SignedBody, AuthError> {
+    let mut all = vec![("host", HOST)];
+    all.extend(more);
+    let claim = claim(&Method::GET, &url.parse().unwrap(), &headers(&all), now_ms)?;
+    claim.expect("there is a signature").verify(SECRET)
+}
+
+#[test]
+fn the_signed_url_of_s3_is_taken_until_it_expires() {
+    let day = 24 * 60 * MINUTE;
+    for now in [NOW - 15 * MINUTE, NOW, NOW + day - 1] {
+        let judged = open(URL, &[], now);
+        assert!(matches!(judged, Ok(SignedBody::Unsigned)), "{judged:?}");
+    }
+    for now in [NOW + day, u64::MAX] {
+        assert_eq!(open(URL, &[], now).unwrap_err(), AuthError::Expired);
+    }
+    assert_eq!(
+        open(URL, &[], NOW - 15 * MINUTE - 1).unwrap_err(),
+        AuthError::RequestTimeTooSkewed
     );
 }
 
-/// AWS SigV4 — host MUST be a signed header (per the SigV4 spec
-/// step "build the SignedHeaders string"). `validate_request`
-/// enforces this explicitly.
-#[tokio::test(flavor = "multi_thread")]
-async fn negative_missing_host_in_signed_headers_rejected() {
-    let mut store = AccessKeyStore::new();
-    let tenant = OrgId(uuid::Uuid::from_u128(0xDD));
-    store.insert(ACCESS_KEY.into(), SECRET_KEY.into(), tenant);
-
-    let bad_authz = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000";
-
-    let mut headers = HeaderMap::new();
-    headers.insert("host", "example.amazonaws.com".parse().unwrap());
-    headers.insert("x-amz-date", TIMESTAMP.parse().unwrap());
-    headers.insert("authorization", bad_authz.parse().unwrap());
-
-    let uri: Uri = "/".parse().unwrap();
-    let result = validate_request(&Method::GET, &uri, &headers, EMPTY_PAYLOAD_HASH, &store);
-    assert!(
-        matches!(result, Err(AuthError::MalformedAuth(_))),
-        "AWS SigV4: missing 'host' from SignedHeaders must be rejected, got {result:?}"
-    );
+#[test]
+fn a_changed_url_is_refused() {
+    for (from, to) in [
+        ("/test.txt", "/test2.txt"),
+        ("Expires=86400", "Expires=86401"),
+        ("&X-Amz-Signed", "&versionId=1&X-Amz-Signed"),
+        ("us-east-1", "eu-west-1"),
+        ("Signature=a", "Signature=b"),
+    ] {
+        let judged = open(&URL.replacen(from, to, 1), &[], NOW);
+        assert_eq!(
+            judged.unwrap_err(),
+            AuthError::SignatureDoesNotMatch,
+            "{to}"
+        );
+    }
+    for (from, to) in [
+        ("Expires=86400", "Expires=604801"),
+        ("Expires=86400", "Expires=0"),
+        ("Expires=86400", "Expires=%2B86400"),
+        ("&X-Amz-Expires=86400", ""),
+        ("&X-Amz-Expires", "&X-Amz-Expires=1&X-Amz-Expires"),
+        ("&X-Amz-Date", "&x-amz-date"),
+        ("&X-Amz-Signature", "&x-amz-signature"),
+        ("SignedHeaders=host", "SignedHeaders=range"),
+    ] {
+        let why = open(&URL.replacen(from, to, 1), &[], NOW).unwrap_err();
+        assert!(matches!(why, AuthError::MalformedUrl(_)), "{to}: {why:?}");
+    }
+    let of_4a = URL.replacen("AWS4-HMAC", "AWS4-ECDSA-P256", 1);
+    for url in [of_4a.as_str(), "/k?AWSAccessKeyId=a&Expires=1&Signature=b"] {
+        let why = open(url, &[], NOW).unwrap_err();
+        let AuthError::Unsupported(text) = why else {
+            panic!("{url}: {why:?}");
+        };
+        assert!(text.contains("Signature Version 4"), "{text}");
+    }
 }
 
-// ===========================================================================
-// AWS-published key-derivation reference (sanity)
-// ===========================================================================
-
-/// AWS SigV4 documentation publishes the expected signing key bytes
-/// for the standard test credentials at
-/// `(SECRET, "20150830", "us-east-1", "iam")`:
-///
-/// ```text
-/// c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9
-/// ```
-///
-/// We cannot call `derive_signing_key` directly (private), but we
-/// can pin the AWS-published expected hex so a future commit that
-/// exposes the helper can re-use the constant.
-#[tokio::test(flavor = "multi_thread")]
-async fn aws_signing_key_expected_hex_pinned() {
-    const EXPECTED_HEX_SIGNING_KEY: &str =
-        "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9";
-    assert_eq!(EXPECTED_HEX_SIGNING_KEY.len(), 64);
-    assert!(EXPECTED_HEX_SIGNING_KEY
-        .chars()
-        .all(|c| c.is_ascii_hexdigit()));
+/// A header that nobody signed must not tell the server what to do with a
+/// signed URL, nor look as if it held the body to something.
+#[test]
+fn an_unsigned_amazon_header_beside_a_signed_url_is_refused() {
+    let tagging = open(URL, &[("x-amz-tagging", "a=b")], NOW).unwrap_err();
+    assert!(matches!(tagging, AuthError::MalformedUrl(_)));
+    let hash = open(URL, &[("x-amz-content-sha256", EMPTY)], NOW).unwrap_err();
+    assert!(matches!(hash, AuthError::Unsupported(_)));
 }

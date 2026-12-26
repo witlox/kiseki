@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..f615c59a 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -481,7 +481,7 @@ fn signed_names<'a>(headers: &HeaderMap, list: &'a str) -> Result<Vec<&'a str>,
+     }
+     let is_signed = |name: &str| names.binary_search(&name).is_ok();
+     let mut amazon = headers.keys().map(axum::http::HeaderName::as_str);
+-    if !is_signed("host") || !amazon.all(|name| !name.starts_with("x-amz-") || is_signed(name)) {
++    if !is_signed("host") || !amazon.all(|name| true || is_signed(name)) {
+         return Err(AuthError::Malformed(
+             "host and every x-amz- header must be signed",
+         ));

@@ -1,8 +1,8 @@
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -322,7 +322,7 @@
+@@ -307,7 +307,7 @@
          let unread = |(name, value): &&(String, String)| {
-             !says_nothing(name) && !is_read(req.method(), has("key"), name, value)
+             !says_nothing(name, value) && !is_read(req.method(), has("key"), name, value)
          };
 -        if let Some((name, _)) = query.iter().find(unread) {
 +        if let Some((name, _)) = query.iter().filter(unread).nth(usize::MAX) {

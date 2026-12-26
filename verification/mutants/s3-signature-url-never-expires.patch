@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
+index 51b5d875..f0df7fdd 100644
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -268,7 +268,7 @@ fn in_the_url(
+     if sent_ms > now_ms.saturating_add(MAX_SKEW_MS) {
+         return Err(AuthError::RequestTimeTooSkewed);
+     }
+-    if now_ms >= sent_ms.saturating_add(expires * 1000) {
++    if false {
+         return Err(AuthError::Expired);
+     }
+     // The URL's signature says nothing about the body, so a header must not

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -251,7 +251,7 @@
+         }
+     };
+     // Without one it is Signature Version 2, which boto3 still makes.
+-    if !matches!(field("X-Amz-Algorithm"), Ok(ALGORITHM)) {
++    if field("X-Amz-Algorithm")? != ALGORITHM {
+         return Err(AuthError::Unsupported(
+             "only signed URLs of Signature Version 4 (AWS4-HMAC-SHA256) are supported",
+         ));

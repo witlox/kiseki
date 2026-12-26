@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_body.rs b/crates/kiseki-gateway/src/s3_body.rs
+index 4713b1ee..6943497a 100644
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -69,7 +69,7 @@ pub(crate) fn object_bytes(
+ ) -> Result<Bytes, Wrong> {
+     let chain = match signed {
+         SignedBody::Unsigned => None,
+-        SignedBody::Hash(hash) if crate::s3_auth::sha256(&body).as_ref() == hash => None,
++        SignedBody::Hash(hash) if hash.len() == 32 => None,
+         SignedBody::Hash(_) => {
+             return Err(wrong(
+                 "XAmzContentSHA256Mismatch",

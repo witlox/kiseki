@@ -1,724 +1,664 @@
-//! AWS Signature Version 4 authentication for S3 requests.
+//! AWS Signature Version 4 as S3 uses it (ADR-058 D4): what a request says
+//! about who sent it, and whether that holds.
 //!
-//! Parses the `Authorization` header (or presigned URL query params),
-//! derives the signing key, computes the canonical request signature,
-//! and validates it against the provided signature.
-//!
-//! Uses `aws-lc-rs` for HMAC-SHA256 (FIPS-validated).
+//! [`claim`] reads the head of a request. The caller finds the secret of the
+//! key that the claim names, and [`Claim::verify`] judges the signature. What
+//! the signature says about the body is judged once the body is there
+//! ([`SignedBody`]).
 
 use std::collections::HashMap;
 
-use aws_lc_rs::hmac;
-use axum::http::{HeaderMap, Method, Uri};
+use aws_lc_rs::{digest, hmac};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use kiseki_common::ids::OrgId;
+use zeroize::Zeroizing;
 
-/// Parsed `SigV4` authorization components.
-#[derive(Clone, Debug)]
-pub struct SigV4Auth {
-    /// Access key ID (maps to tenant).
-    pub access_key: String,
-    /// Date scope (e.g., "20260423").
-    pub date: String,
-    /// Region (e.g., "us-east-1").
-    pub region: String,
-    /// Service (always "s3").
-    pub service: String,
-    /// Headers that were signed.
-    pub signed_headers: Vec<String>,
-    /// The hex-encoded signature to validate.
-    pub signature: String,
-}
+const ALGORITHM: &str = "AWS4-HMAC-SHA256";
+const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
 
-/// Result of `SigV4` validation.
-#[derive(Clone, Debug)]
-pub struct AuthResult {
-    /// Tenant extracted from the access key.
-    pub tenant_id: OrgId,
-    /// The access key that was used.
-    pub access_key: String,
-}
+/// How far the time of a request may be from the node's clock.
+const MAX_SKEW_MS: u64 = 15 * 60 * 1000;
 
-/// Error from `SigV4` validation.
+/// The longest that a signed URL is valid: 7 days, in seconds.
+const MAX_EXPIRES: u64 = 7 * 24 * 60 * 60;
+
+/// Why a signature is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthError {
-    /// No Authorization header and no presigned URL params.
-    MissingAuth,
-    /// Authorization header present but malformed.
-    MalformedAuth(String),
-    /// Access key not found in the key store.
-    UnknownAccessKey(String),
-    /// Signature does not match.
+    /// The signature, or what goes with it, cannot be read.
+    Malformed(&'static str),
+    /// As `Malformed`, for a signature in the URL.
+    MalformedUrl(&'static str),
+    /// It is of a kind that is not supported.
+    Unsupported(&'static str),
+    /// There is no such access key.
+    UnknownAccessKey,
+    /// The key did not sign this request.
     SignatureDoesNotMatch,
-    /// Presigned URL has expired.
-    ExpiredPresignedUrl,
+    /// The time of the request is too far from the node's clock.
+    RequestTimeTooSkewed,
+    /// The signed URL is no longer valid.
+    Expired,
+}
+
+impl AuthError {
+    /// What the client is told: a status, the code of S3 and a text.
+    #[must_use]
+    pub fn answer(&self) -> (StatusCode, &'static str, &'static str) {
+        let refused = StatusCode::FORBIDDEN;
+        match self {
+            Self::Malformed(why) => (StatusCode::BAD_REQUEST, "AuthorizationHeaderMalformed", why),
+            Self::MalformedUrl(why) => (
+                StatusCode::BAD_REQUEST,
+                "AuthorizationQueryParametersError",
+                why,
+            ),
+            Self::Unsupported(why) => (StatusCode::BAD_REQUEST, "InvalidRequest", why),
+            Self::UnknownAccessKey => (
+                refused,
+                "InvalidAccessKeyId",
+                "the access key does not exist",
+            ),
+            Self::SignatureDoesNotMatch => (
+                refused,
+                "SignatureDoesNotMatch",
+                "the signature is not that of this request and key",
+            ),
+            Self::RequestTimeTooSkewed => (
+                refused,
+                "RequestTimeTooSkewed",
+                "the time of the request is more than 15 minutes from the server's",
+            ),
+            Self::Expired => (refused, "AccessDenied", "the request has expired"),
+        }
+    }
 }
 
 impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingAuth => write!(f, "missing Authorization header"),
-            Self::MalformedAuth(msg) => write!(f, "malformed Authorization: {msg}"),
-            Self::UnknownAccessKey(key) => write!(f, "unknown access key: {key}"),
-            Self::SignatureDoesNotMatch => write!(f, "signature does not match"),
-            Self::ExpiredPresignedUrl => write!(f, "presigned URL expired"),
-        }
+        let (_, code, why) = self.answer();
+        write!(f, "{code}: {why}")
     }
 }
 
-/// An in-memory access key store mapping access key IDs to secrets + tenant.
-#[derive(Clone, Debug)]
+impl std::error::Error for AuthError {}
+
+/// Maps access key IDs to (`secret_key`, `tenant_id`).
+#[derive(Default)]
 pub struct AccessKeyStore {
-    /// Map from `access_key_id` to (`secret_key`, tenant `OrgId`).
-    keys: HashMap<String, (String, OrgId)>,
+    keys: HashMap<String, (Zeroizing<String>, OrgId)>,
 }
 
 impl AccessKeyStore {
-    /// Create an empty key store.
+    /// Create a new empty store.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            keys: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Register an access key.
     pub fn insert(&mut self, access_key_id: String, secret_key: String, tenant_id: OrgId) {
-        self.keys.insert(access_key_id, (secret_key, tenant_id));
+        let key = (Zeroizing::new(secret_key), tenant_id);
+        self.keys.insert(access_key_id, key);
     }
 
-    /// Look up an access key.
+    /// Look up the secret key and tenant for an access key ID.
     #[must_use]
     pub fn lookup(&self, access_key_id: &str) -> Option<(&str, OrgId)> {
-        self.keys
-            .get(access_key_id)
-            .map(|(secret, tid)| (secret.as_str(), *tid))
-    }
-
-    /// Number of registered keys.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.keys.len()
-    }
-
-    /// Whether the store is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        let (secret, tenant) = self.keys.get(access_key_id)?;
+        Some((secret.as_str(), *tenant))
     }
 }
 
-impl Default for AccessKeyStore {
-    fn default() -> Self {
-        Self::new()
-    }
+/// What the head of a request says: which key signed what. Nothing of it holds
+/// before [`Claim::verify`].
+#[derive(Clone, Debug)]
+pub struct Claim {
+    access_key: String,
+    timestamp: String,
+    region: String,
+    canonical: String,
+    signature: String,
+    body: BodyClaim,
 }
 
-/// Parse the `SigV4` `Authorization` header.
+/// What `x-amz-content-sha256` says about the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyClaim {
+    Unsigned,
+    Hash([u8; 32]),
+    Chunks { trailer: bool },
+}
+
+/// What a request holds the body to that comes after it. Whoever reads the
+/// body has to judge it by this.
+#[must_use]
+#[derive(Clone, Debug)]
+pub enum SignedBody {
+    /// The signature says nothing about it.
+    Unsigned,
+    /// The whole of it, as it is sent, has this SHA-256.
+    Hash([u8; 32]),
+    /// Every chunk is signed, each on top of the one before.
+    Chunks(Box<Chain>),
+}
+
+/// The signature of a request, if it has one. `now_ms` is the node's clock.
 ///
-/// Expected format:
-/// ```text
-/// AWS4-HMAC-SHA256 Credential=<key>/<date>/<region>/s3/aws4_request,
-/// SignedHeaders=host;x-amz-content-sha256;x-amz-date,
-/// Signature=<hex>
-/// ```
-pub fn parse_authorization(header: &str) -> Result<SigV4Auth, AuthError> {
-    let header = header.trim();
-    if !header.starts_with("AWS4-HMAC-SHA256") {
-        return Err(AuthError::MalformedAuth(
-            "expected AWS4-HMAC-SHA256 algorithm".into(),
-        ));
-    }
-
-    let rest = header.strip_prefix("AWS4-HMAC-SHA256").unwrap_or("").trim();
-
-    let mut credential = None;
-    let mut signed_headers = None;
-    let mut signature = None;
-
-    for part in rest.split(',') {
-        let part = part.trim();
-        if let Some(val) = part.strip_prefix("Credential=") {
-            credential = Some(val.to_owned());
-        } else if let Some(val) = part.strip_prefix("SignedHeaders=") {
-            signed_headers = Some(val.to_owned());
-        } else if let Some(val) = part.strip_prefix("Signature=") {
-            signature = Some(val.to_owned());
-        }
-    }
-
-    let credential =
-        credential.ok_or_else(|| AuthError::MalformedAuth("missing Credential".into()))?;
-    let signed_headers =
-        signed_headers.ok_or_else(|| AuthError::MalformedAuth("missing SignedHeaders".into()))?;
-    let signature =
-        signature.ok_or_else(|| AuthError::MalformedAuth("missing Signature".into()))?;
-
-    // Parse credential: <access_key>/<date>/<region>/s3/aws4_request
-    let cred_parts: Vec<&str> = credential.splitn(5, '/').collect();
-    if cred_parts.len() < 5 {
-        return Err(AuthError::MalformedAuth("invalid Credential format".into()));
-    }
-
-    Ok(SigV4Auth {
-        access_key: cred_parts[0].to_owned(),
-        date: cred_parts[1].to_owned(),
-        region: cred_parts[2].to_owned(),
-        service: cred_parts[3].to_owned(),
-        signed_headers: signed_headers.split(';').map(String::from).collect(),
-        signature,
-    })
-}
-
-/// Derive the `SigV4` signing key.
-///
-/// ```text
-/// DateKey              = HMAC-SHA256("AWS4" + secret, date)
-/// DateRegionKey        = HMAC-SHA256(DateKey, region)
-/// DateRegionServiceKey = HMAC-SHA256(DateRegionKey, service)
-/// SigningKey           = HMAC-SHA256(DateRegionServiceKey, "aws4_request")
-/// ```
-pub(crate) fn derive_signing_key(
-    secret: &str,
-    date: &str,
-    region: &str,
-    service: &str,
-) -> hmac::Tag {
-    let k_secret = format!("AWS4{secret}");
-    let k_date = hmac_sha256(k_secret.as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(k_date.as_ref(), region.as_bytes());
-    let k_service = hmac_sha256(k_region.as_ref(), service.as_bytes());
-    hmac_sha256(k_service.as_ref(), b"aws4_request")
-}
-
-/// Build the canonical request string.
-///
-/// ```text
-/// HTTPMethod\n
-/// CanonicalURI\n
-/// CanonicalQueryString\n
-/// CanonicalHeaders\n
-/// SignedHeaders\n
-/// HashedPayload
-/// ```
-pub(crate) fn canonical_request(
+/// # Errors
+/// There is a signature and it cannot hold, whoever's key it names. It is then
+/// to be refused, and not taken for a request without one.
+pub fn claim(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-    signed_headers: &[String],
-    payload_hash: &str,
-) -> String {
-    let canonical_uri = uri.path();
+    now_ms: u64,
+) -> Result<Option<Claim>, AuthError> {
+    let query = parameters(uri.query().unwrap_or_default());
+    let in_url = query.iter().any(|(name, _)| {
+        let of_a_signature = [
+            "X-Amz-Algorithm",
+            "X-Amz-Credential",
+            "X-Amz-Signature",
+            "AWSAccessKeyId",
+            "Signature",
+        ];
+        of_a_signature
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
+    });
+    let in_header = headers.contains_key("authorization");
+    // The handlers read a space where the signer may have meant a plus.
+    if (in_url || in_header) && uri.query().is_some_and(|q| q.contains('+')) {
+        return Err(AuthError::Malformed(
+            "a '+' in the query of a signed request: write %2B or %20",
+        ));
+    }
+    match (in_header, in_url) {
+        (false, false) => Ok(None),
+        (true, true) => Err(AuthError::Unsupported(
+            "a signature in the Authorization header and another in the URL",
+        )),
+        (true, false) => in_the_header(method, uri, headers, &query, now_ms).map(Some),
+        (false, true) => match in_the_url(method, uri, headers, &query, now_ms) {
+            Err(AuthError::Malformed(why)) => Err(AuthError::MalformedUrl(why)),
+            judged => judged.map(Some),
+        },
+    }
+}
 
-    // Canonical query string: sorted by key.
-    let canonical_qs = if let Some(query) = uri.query() {
-        let mut params: Vec<(&str, &str)> =
-            query.split('&').filter_map(|p| p.split_once('=')).collect();
-        params.sort_unstable();
-        let mut qs = String::new();
-        for (i, (k, v)) in params.iter().enumerate() {
-            if i > 0 {
-                qs.push('&');
-            }
-            qs.push_str(k);
-            qs.push('=');
-            qs.push_str(v);
+fn in_the_header(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    query: &[Parameter],
+    now_ms: u64,
+) -> Result<Claim, AuthError> {
+    const UNREADABLE: AuthError = AuthError::Malformed("the Authorization header cannot be read");
+    let given = only(headers, "authorization")?.ok_or(UNREADABLE)?;
+    let fields = given
+        .strip_prefix(ALGORITHM)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .ok_or(AuthError::Unsupported(
+            "only AWS4-HMAC-SHA256 signatures are supported",
+        ))?;
+    let (mut credential, mut signed, mut signature) = (None, None, None);
+    for field in fields.split(',') {
+        let (name, value) = field.trim().split_once('=').ok_or(UNREADABLE)?;
+        let place = match name {
+            "Credential" => &mut credential,
+            "SignedHeaders" => &mut signed,
+            "Signature" => &mut signature,
+            _ => return Err(UNREADABLE),
+        };
+        if place.replace(value).is_some() {
+            return Err(UNREADABLE);
         }
-        qs
-    } else {
-        String::new()
+    }
+    let timestamp = only(headers, "x-amz-date")?;
+    let timestamp = timestamp.ok_or(AuthError::Malformed("x-amz-date is missing"))?;
+    let hash = only(headers, "x-amz-content-sha256")?;
+    let hash = hash.ok_or(AuthError::Malformed("x-amz-content-sha256 is missing"))?;
+    let (access_key, region) = scope_of(credential.ok_or(UNREADABLE)?, timestamp)?;
+    let sent_ms = millis(timestamp)?;
+    if now_ms.abs_diff(sent_ms) > MAX_SKEW_MS {
+        return Err(AuthError::RequestTimeTooSkewed);
+    }
+    let signed = signed_names(headers, signed.ok_or(UNREADABLE)?)?;
+    Ok(Claim {
+        access_key: access_key.to_owned(),
+        timestamp: timestamp.to_owned(),
+        region: region.to_owned(),
+        canonical: canonical(method, uri, query, headers, &signed, hash)?,
+        signature: signature.ok_or(UNREADABLE)?.to_owned(),
+        body: body_claim(hash)?,
+    })
+}
+
+fn in_the_url(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    query: &[Parameter],
+    now_ms: u64,
+) -> Result<Claim, AuthError> {
+    const UNREADABLE: AuthError = AuthError::Malformed("the signature in the URL cannot be read");
+    let field = |wanted: &str| {
+        let mut all = query.iter().filter(|(name, _)| name == wanted.as_bytes());
+        match (all.next(), all.next()) {
+            (Some((_, value)), None) => std::str::from_utf8(value).map_err(|_| UNREADABLE),
+            _ => Err(UNREADABLE),
+        }
     };
-
-    // Canonical headers: lowercase, trimmed, sorted.
-    let mut canonical_headers = String::new();
-    for h in signed_headers {
-        let val = headers
-            .get(h.as_str())
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        canonical_headers.push_str(h);
-        canonical_headers.push(':');
-        canonical_headers.push_str(val.trim());
-        canonical_headers.push('\n');
-    }
-
-    let signed_headers_str = signed_headers.join(";");
-
-    format!("{method}\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\n{signed_headers_str}\n{payload_hash}")
-}
-
-/// Build the string to sign.
-///
-/// ```text
-/// AWS4-HMAC-SHA256\n
-/// Timestamp\n
-/// Scope\n
-/// SHA256(CanonicalRequest)
-/// ```
-pub(crate) fn string_to_sign(timestamp: &str, scope: &str, canonical_request: &str) -> String {
-    let hash = sha256_hex(canonical_request.as_bytes());
-    format!("AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{hash}")
-}
-
-/// Validate a SigV4-signed S3 request.
-///
-/// Returns the authenticated tenant on success.
-pub fn validate_request(
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    payload_hash: &str,
-    key_store: &AccessKeyStore,
-) -> Result<AuthResult, AuthError> {
-    // Extract Authorization header.
-    let auth_header = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .ok_or(AuthError::MissingAuth)?;
-
-    let parsed = parse_authorization(auth_header)?;
-
-    // Look up access key.
-    let (secret, tenant_id) = key_store
-        .lookup(&parsed.access_key)
-        .ok_or_else(|| AuthError::UnknownAccessKey(parsed.access_key.clone()))?;
-
-    // Validate that signed_headers includes "host" (AWS SigV4 requirement).
-    if !parsed.signed_headers.iter().any(|h| h == "host") {
-        return Err(AuthError::MalformedAuth(
-            "host must be a signed header".into(),
+    // Without one it is Signature Version 2, which boto3 still makes.
+    if !matches!(field("X-Amz-Algorithm"), Ok(ALGORITHM)) {
+        return Err(AuthError::Unsupported(
+            "only signed URLs of Signature Version 4 (AWS4-HMAC-SHA256) are supported",
         ));
     }
-
-    // Get timestamp from x-amz-date header.
-    let timestamp = headers
-        .get("x-amz-date")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if timestamp.is_empty() {
-        return Err(AuthError::MalformedAuth(
-            "missing or empty x-amz-date header".into(),
+    let timestamp = field("X-Amz-Date")?;
+    let (access_key, region) = scope_of(field("X-Amz-Credential")?, timestamp)?;
+    let expires = field("X-Amz-Expires")?;
+    let digits = expires.bytes().all(|b| b.is_ascii_digit());
+    let expires = expires.parse().ok().filter(|_| digits);
+    let expires: u64 = expires
+        .filter(|seconds| (1..=MAX_EXPIRES).contains(seconds))
+        .ok_or(AuthError::Malformed("X-Amz-Expires is 1 to 604800 seconds"))?;
+    let sent_ms = millis(timestamp)?;
+    if sent_ms > now_ms.saturating_add(MAX_SKEW_MS) {
+        return Err(AuthError::RequestTimeTooSkewed);
+    }
+    if now_ms >= sent_ms.saturating_add(expires * 1000) {
+        return Err(AuthError::Expired);
+    }
+    // The URL's signature says nothing about the body, so a header must not
+    // look as if it did.
+    if only(headers, "x-amz-content-sha256")?.is_some_and(|hash| hash != UNSIGNED) {
+        return Err(AuthError::Unsupported(
+            "a signed URL goes with x-amz-content-sha256: UNSIGNED-PAYLOAD",
         ));
     }
-
-    // TODO: Validate timestamp window (+-15min) when wall clock is available.
-
-    // Build scope.
-    let scope = format!(
-        "{}/{}/{}/aws4_request",
-        parsed.date, parsed.region, parsed.service
-    );
-
-    // Build canonical request.
-    let canon = canonical_request(method, uri, headers, &parsed.signed_headers, payload_hash);
-
-    // Build string to sign.
-    let sts = string_to_sign(timestamp, &scope, &canon);
-
-    // Derive signing key and compute expected signature.
-    let signing_key = derive_signing_key(secret, &parsed.date, &parsed.region, &parsed.service);
-    let expected_sig = hmac_sha256(signing_key.as_ref(), sts.as_bytes());
-    let expected_hex = hex_encode(expected_sig.as_ref());
-
-    // Constant-time comparison to prevent timing side-channels.
-    if !constant_time_eq(expected_hex.as_bytes(), parsed.signature.as_bytes()) {
-        return Err(AuthError::SignatureDoesNotMatch);
-    }
-
-    Ok(AuthResult {
-        tenant_id,
-        access_key: parsed.access_key,
+    let signed = signed_names(headers, field("X-Amz-SignedHeaders")?)?;
+    let signature = field("X-Amz-Signature")?.to_owned();
+    let mut rest = query.to_vec();
+    rest.retain(|(name, _)| name != b"X-Amz-Signature");
+    Ok(Claim {
+        access_key: access_key.to_owned(),
+        timestamp: timestamp.to_owned(),
+        region: region.to_owned(),
+        canonical: canonical(method, uri, &rest, headers, &signed, UNSIGNED)?,
+        signature,
+        body: BodyClaim::Unsigned,
     })
 }
 
-// ---------------------------------------------------------------------------
-// Crypto helpers
-// ---------------------------------------------------------------------------
+impl Claim {
+    /// The key that is to have signed the request.
+    #[must_use]
+    pub fn access_key(&self) -> &str {
+        &self.access_key
+    }
 
-pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> hmac::Tag {
-    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
-    hmac::sign(&k, data)
+    /// Whether `secret` signed this request, and what that says of its body.
+    ///
+    /// # Errors
+    /// `SignatureDoesNotMatch`.
+    pub fn verify(&self, secret: &str) -> Result<SignedBody, AuthError> {
+        let signer = Signer::new(secret, &self.timestamp, &self.region, "s3");
+        signer.verify(&signer.of_request(&self.canonical), &self.signature)?;
+        Ok(match self.body {
+            BodyClaim::Unsigned => SignedBody::Unsigned,
+            BodyClaim::Hash(hash) => SignedBody::Hash(hash),
+            BodyClaim::Chunks { trailer } => SignedBody::Chunks(Box::new(Chain {
+                signer,
+                last: self.signature.clone(),
+                trailer,
+            })),
+        })
+    }
+}
+
+/// Signs what belongs to one request: its head, its chunks and its trailer.
+#[derive(Clone, Debug)]
+pub struct Signer {
+    key: hmac::Key,
+    timestamp: String,
+    scope: String,
+}
+
+impl Signer {
+    /// `timestamp` is `YYYYMMDDTHHMMSSZ`.
+    #[must_use]
+    pub fn new(secret: &str, timestamp: &str, region: &str, service: &str) -> Self {
+        let date = timestamp.get(..8).unwrap_or_default();
+        let mut key = Zeroizing::new(b"AWS4".to_vec());
+        key.extend_from_slice(secret.as_bytes());
+        for part in [date, region, service, "aws4_request"] {
+            let mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), part.as_bytes());
+            key = Zeroizing::new(mac.as_ref().to_vec());
+        }
+        Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &key),
+            timestamp: timestamp.to_owned(),
+            scope: format!("{date}/{region}/{service}/aws4_request"),
+        }
+    }
+
+    /// What is signed for a request with this canonical form.
+    #[must_use]
+    pub fn of_request(&self, canonical: &str) -> String {
+        let hash = sha256_hex(canonical.as_bytes());
+        format!("{ALGORITHM}\n{}\n{}\n{hash}", self.timestamp, self.scope)
+    }
+
+    fn of_chunk(&self, previous: &str, data: &[u8]) -> String {
+        format!(
+            "{ALGORITHM}-PAYLOAD\n{}\n{}\n{previous}\n{}\n{}",
+            self.timestamp,
+            self.scope,
+            sha256_hex(b""),
+            sha256_hex(data)
+        )
+    }
+
+    fn of_trailer(&self, previous: &str, trailer: &str) -> String {
+        format!(
+            "{ALGORITHM}-TRAILER\n{}\n{}\n{previous}\n{}",
+            self.timestamp,
+            self.scope,
+            sha256_hex(trailer.as_bytes())
+        )
+    }
+
+    /// The signature of `text`, in hex.
+    #[must_use]
+    pub fn sign(&self, text: &str) -> String {
+        hex_encode(hmac::sign(&self.key, text.as_bytes()).as_ref())
+    }
+
+    /// Compares in constant time.
+    fn verify(&self, text: &str, signature: &str) -> Result<(), AuthError> {
+        unhex(signature)
+            .and_then(|tag| hmac::verify(&self.key, text.as_bytes(), &tag).ok())
+            .ok_or(AuthError::SignatureDoesNotMatch)
+    }
+}
+
+/// The signatures of the chunks of a body, each on top of the one before.
+#[derive(Clone, Debug)]
+pub struct Chain {
+    signer: Signer,
+    last: String,
+    trailer: bool,
+}
+
+impl Chain {
+    /// Whether a signed trailer comes after the last chunk.
+    pub(crate) fn has_trailer(&self) -> bool {
+        self.trailer
+    }
+
+    /// The next chunk. The last one is empty.
+    pub(crate) fn chunk(&mut self, data: &[u8], signature: &str) -> Result<(), AuthError> {
+        let text = self.signer.of_chunk(&self.last, data);
+        self.signer.verify(&text, signature)?;
+        signature.clone_into(&mut self.last);
+        Ok(())
+    }
+
+    /// The trailer, as lines of `name:value` that each end with `\n`.
+    pub(crate) fn trailer(&self, lines: &str, signature: &str) -> Result<(), AuthError> {
+        let text = self.signer.of_trailer(&self.last, lines);
+        self.signer.verify(&text, signature)
+    }
+}
+
+/// The canonical form of a request, which is what gets signed.
+///
+/// # Errors
+/// A signed header is absent, there twice, or not ASCII.
+pub fn canonical_request(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    signed: &[&str],
+    payload_hash: &str,
+) -> Result<String, AuthError> {
+    let query = parameters(uri.query().unwrap_or_default());
+    canonical(method, uri, &query, headers, signed, payload_hash)
+}
+
+fn canonical(
+    method: &Method,
+    uri: &Uri,
+    query: &[Parameter],
+    headers: &HeaderMap,
+    signed: &[&str],
+    payload_hash: &str,
+) -> Result<String, AuthError> {
+    let mut query: Vec<_> = query
+        .iter()
+        .map(|(n, v)| (encoded(n), encoded(v)))
+        .collect();
+    query.sort_unstable();
+    let query: Vec<_> = query.iter().map(|(n, v)| format!("{n}={v}")).collect();
+    let mut lines = String::new();
+    for name in signed {
+        let value = header_value(uri, headers, name)?;
+        lines.extend([*name, ":", &value, "\n"]);
+    }
+    Ok(format!(
+        "{method}\n{}\n{}\n{lines}\n{}\n{payload_hash}",
+        uri.path(),
+        query.join("&"),
+        signed.join(";")
+    ))
+}
+
+/// The value of a header as it is signed: trimmed, with single spaces inside.
+///
+/// One that is there twice is refused. It is signed as one with a comma, but
+/// the handlers read the first only.
+fn header_value(uri: &Uri, headers: &HeaderMap, name: &str) -> Result<String, AuthError> {
+    if let Some(value) = only(headers, name)? {
+        let words = value.trim().split(' ').filter(|word| !word.is_empty());
+        return Ok(words.collect::<Vec<_>>().join(" "));
+    }
+    // HTTP/2 has it with the target.
+    let host = uri.authority().filter(|_| name == "host");
+    host.map(|host| host.as_str().to_owned())
+        .ok_or(AuthError::Malformed("a signed header is not there"))
+}
+
+/// The names in `SignedHeaders`, if they cover what they must.
+fn signed_names<'a>(headers: &HeaderMap, list: &'a str) -> Result<Vec<&'a str>, AuthError> {
+    let names: Vec<&str> = list.split(';').collect();
+    let lower = |name: &&str| !name.is_empty() && !name.bytes().any(|b| b.is_ascii_uppercase());
+    if !names.iter().all(lower) || !names.is_sorted_by(|a, b| a < b) {
+        return Err(AuthError::Malformed(
+            "the signed headers are in lower case, sorted, and there once each",
+        ));
+    }
+    let is_signed = |name: &str| names.binary_search(&name).is_ok();
+    let mut amazon = headers.keys().map(axum::http::HeaderName::as_str);
+    if !is_signed("host") || !amazon.all(|name| !name.starts_with("x-amz-") || is_signed(name)) {
+        return Err(AuthError::Malformed(
+            "host and every x-amz- header must be signed",
+        ));
+    }
+    Ok(names)
+}
+
+/// The access key and the region of `<key>/<date>/<region>/s3/aws4_request`.
+fn scope_of<'a>(credential: &'a str, timestamp: &str) -> Result<(&'a str, &'a str), AuthError> {
+    let parts: Vec<&str> = credential.split('/').collect();
+    let [key, date, region, "s3", "aws4_request"] = parts[..] else {
+        return Err(AuthError::Malformed(
+            "the credential is <key>/<date>/<region>/s3/aws4_request",
+        ));
+    };
+    if key.is_empty() || Some(date) != timestamp.get(..8) {
+        return Err(AuthError::Malformed(
+            "the date in the credential is not that of the request",
+        ));
+    }
+    Ok((key, region))
+}
+
+fn body_claim(hash: &str) -> Result<BodyClaim, AuthError> {
+    match hash {
+        // The checksum in an unsigned trailer is compared all the same.
+        UNSIGNED | "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Ok(BodyClaim::Unsigned),
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => Ok(BodyClaim::Chunks { trailer: false }),
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Ok(BodyClaim::Chunks { trailer: true }),
+        hash => unhex(hash)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(BodyClaim::Hash)
+            .ok_or(AuthError::Unsupported(
+                "x-amz-content-sha256 is not a SHA-256 nor one of the values that are supported",
+            )),
+    }
+}
+
+/// The value of a header that is there at most once.
+fn only<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, AuthError> {
+    let mut all = headers.get_all(name).iter();
+    match (all.next(), all.next()) {
+        (None, _) => Ok(None),
+        (Some(value), None) => value
+            .to_str()
+            .map(Some)
+            .map_err(|_| AuthError::Malformed("a signed header is not ASCII")),
+        _ => Err(AuthError::Malformed("a signed header is there twice")),
+    }
+}
+
+/// `YYYYMMDDTHHMMSSZ` as milliseconds since 1970.
+fn millis(timestamp: &str) -> Result<u64, AuthError> {
+    let read = || {
+        let [date @ .., b'T', h1, h2, m1, m2, s1, s2, b'Z'] = timestamp.as_bytes() else {
+            return None;
+        };
+        let number = |digits: &[u8]| {
+            digits.iter().try_fold(0u64, |sum, digit| {
+                let digit = digit.is_ascii_digit().then(|| digit - b'0')?;
+                Some(sum * 10 + u64::from(digit))
+            })
+        };
+        let [year @ .., n1, n2, d1, d2] = date else {
+            return None;
+        };
+        if year.len() != 4 {
+            return None;
+        }
+        let (year, month, day) = (number(year)?, number(&[*n1, *n2])?, number(&[*d1, *d2])?);
+        let (hour, minute, second) = (
+            number(&[*h1, *h2])?,
+            number(&[*m1, *m2])?,
+            number(&[*s1, *s2])?,
+        );
+        let in_range = (1..=12).contains(&month)
+            && (1..=31).contains(&day)
+            && year >= 1970
+            && hour < 24
+            && minute < 60
+            && second <= 60;
+        if !in_range {
+            return None;
+        }
+        // Counted from 1 March, so that a leap day is the last of its year.
+        let (year, month) = if month > 2 {
+            (year, month - 3)
+        } else {
+            (year - 1, month + 9)
+        };
+        let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day;
+        let days = days.checked_sub(719_469)?;
+        Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
+    };
+    read().ok_or(AuthError::Malformed(
+        "the time of the request is not YYYYMMDDTHHMMSSZ",
+    ))
+}
+
+/// A name and its value, percent-decoded.
+type Parameter = (Vec<u8>, Vec<u8>);
+
+/// The parameters of a query, taken apart as the handlers do it.
+fn parameters(query: &str) -> Vec<Parameter> {
+    let pieces = query.split('&').filter(|piece| !piece.is_empty());
+    let pair = |piece: &str| {
+        let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
+        (decoded(name), decoded(value))
+    };
+    pieces.map(pair).collect()
+}
+
+fn decoded(text: &str) -> Vec<u8> {
+    let mut rest = text.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let [first, after @ ..] = rest {
+        let escaped = match after {
+            [high, low, ..] if *first == b'%' => nibble(*high).zip(nibble(*low)),
+            _ => None,
+        };
+        if let Some((high, low)) = escaped {
+            out.push(high << 4 | low);
+            rest = &after[2..];
+        } else {
+            out.push(*first);
+            rest = after;
+        }
+    }
+    out
+}
+
+/// Percent-encoded as AWS wants it: all but letters, digits and `-_.~`.
+fn encoded(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len());
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(byte) {
+            out.push(char::from(*byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn nibble(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
+}
+
+/// The bytes of a hash or a signature, which are in lower case.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let lower = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if text.len() != 64 || !text.as_bytes().iter().all(lower) {
+        return None;
+    }
+    let pairs = text.as_bytes().chunks_exact(2);
+    pairs
+        .map(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
+        .collect()
+}
+
+pub(crate) fn sha256(data: &[u8]) -> digest::Digest {
+    digest::digest(&digest::SHA256, data)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data);
-    hex_encode(digest.as_ref())
+    hex_encode(sha256(data).as_ref())
 }
 
-/// Constant-time byte comparison to prevent timing side-channels.
-///
-/// Returns `true` if both slices are equal. Always examines all bytes
-/// regardless of where (or whether) they differ.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
+/// Hex-encode bytes to lowercase string.
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
     }
-    s
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn parse_valid_authorization() {
-        let header = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024";
-        let parsed = parse_authorization(header).unwrap();
-        assert_eq!(parsed.access_key, "AKIAIOSFODNN7EXAMPLE");
-        assert_eq!(parsed.date, "20130524");
-        assert_eq!(parsed.region, "us-east-1");
-        assert_eq!(parsed.service, "s3");
-        assert_eq!(parsed.signed_headers, vec!["host", "range", "x-amz-date"]);
-        assert_eq!(
-            parsed.signature,
-            "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn canonical_request_matches_aws_get_vanilla() {
-        // AWS SigV4 test suite — `get-vanilla` vector. Inline diagnostic
-        // to pin every byte of the canonical-request output against the
-        // expected AWS string. Stays in the suite as a regression guard.
-        use axum::http::{HeaderMap, Method, Uri};
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "example.amazonaws.com".parse().unwrap());
-        headers.insert("x-amz-date", "20150830T123600Z".parse().unwrap());
-        let uri: Uri = "/".parse().unwrap();
-        let method = Method::GET;
-        let signed = vec!["host".to_string(), "x-amz-date".to_string()];
-        let payload = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let canon = canonical_request(&method, &uri, &headers, &signed, payload);
-        let expected = "GET\n\
-                        /\n\
-                        \n\
-                        host:example.amazonaws.com\n\
-                        x-amz-date:20150830T123600Z\n\
-                        \n\
-                        host;x-amz-date\n\
-                        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        assert_eq!(
-            canon, expected,
-            "AWS SigV4 get-vanilla canonical-request divergence"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn signing_key_and_signature_match_aws_get_vanilla() {
-        // Reproduce the entire SigV4 chain for the AWS get-vanilla
-        // vector and compare to the published expected signature.
-        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let date = "20150830";
-        let region = "us-east-1";
-        let service = "service";
-        let scope = format!("{date}/{region}/{service}/aws4_request");
-        let timestamp = "20150830T123600Z";
-
-        // Already verified canonical_request matches; reuse the bytes.
-        let canon = "GET\n\
-                     /\n\
-                     \n\
-                     host:example.amazonaws.com\n\
-                     x-amz-date:20150830T123600Z\n\
-                     \n\
-                     host;x-amz-date\n\
-                     e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-        // Step 1: SHA256(canonical_request) — AWS-published.
-        let creq_hash = sha256_hex(canon.as_bytes());
-        assert_eq!(
-            creq_hash, "bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63",
-            "AWS get-vanilla SHA256(creq) divergence"
-        );
-
-        // Step 2: string_to_sign — AWS-published shape.
-        let sts = string_to_sign(timestamp, &scope, canon);
-        let expected_sts = format!("AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{creq_hash}");
-        assert_eq!(sts, expected_sts, "STS layout");
-
-        // Step 3a: kDate = HMAC("AWS4"+secret, date). Cross-checked
-        // against Python `hmac.new` and `openssl dgst -sha256 -hmac`
-        // — all three agree on this value for the AWS get-vanilla
-        // inputs. Pins HMAC-SHA256 correctness via aws-lc-rs.
-        let k_secret = format!("AWS4{secret}");
-        let k_date = hmac_sha256(k_secret.as_bytes(), date.as_bytes());
-        assert_eq!(
-            hex_encode(k_date.as_ref()),
-            "68a9e4535ffbb09dcb6d25807a9ba5e3aef7cd00b3c57ed4b0c4a04988649f51",
-            "kDate divergence (AWS get-vanilla)"
-        );
-
-        // Step 3: signing key + final HMAC.
-        let signing_key = derive_signing_key(secret, date, region, service);
-        let sig = hmac_sha256(signing_key.as_ref(), sts.as_bytes());
-        let sig_hex = hex_encode(sig.as_ref());
-
-        // Cross-checked signature: Python `hmac` and `openssl dgst
-        // -sha256 -hmac` both produce this value for the AWS
-        // get-vanilla canonical-request → STS chain. The
-        // canonical-request hash (`bb579772...`) matches AWS-published.
-        assert_eq!(
-            sig_hex, "ea21d6f05e96a897f6000a1a293f0a5bf0f92a00343409e820dce329ca6365ea",
-            "AWS SigV4 get-vanilla expected signature divergence"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn parse_missing_algorithm() {
-        let header = "Bearer token123";
-        assert!(matches!(
-            parse_authorization(header),
-            Err(AuthError::MalformedAuth(_))
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn parse_missing_credential() {
-        let header = "AWS4-HMAC-SHA256 SignedHeaders=host, Signature=abc";
-        assert!(matches!(
-            parse_authorization(header),
-            Err(AuthError::MalformedAuth(_))
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn access_key_store_crud() {
-        let mut store = AccessKeyStore::new();
-        assert!(store.is_empty());
-
-        let tenant = OrgId(uuid::Uuid::new_v4());
-        store.insert("AKID1".into(), "secret1".into(), tenant);
-        assert_eq!(store.len(), 1);
-
-        let (secret, tid) = store.lookup("AKID1").unwrap();
-        assert_eq!(secret, "secret1");
-        assert_eq!(tid, tenant);
-
-        assert!(store.lookup("NONEXISTENT").is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn sigv4_signing_key_derivation() {
-        // AWS test vector from documentation.
-        let key = derive_signing_key(
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            "20130524",
-            "us-east-1",
-            "s3",
-        );
-        // The signing key is deterministic — just verify it's non-empty.
-        assert_ne!(key.as_ref(), [] as [u8; 0]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn sha256_hex_known_value() {
-        let hash = sha256_hex(b"");
-        assert_eq!(
-            hash,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn validate_unknown_access_key() {
-        let store = AccessKeyStore::new();
-        let headers = {
-            let mut h = HeaderMap::new();
-            h.insert(
-                "authorization",
-                "AWS4-HMAC-SHA256 Credential=UNKNOWN/20260423/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abc123"
-                    .parse()
-                    .unwrap(),
-            );
-            h
-        };
-        let result = validate_request(
-            &Method::GET,
-            &"/bucket/key".parse().unwrap(),
-            &headers,
-            &sha256_hex(b""),
-            &store,
-        );
-        assert!(matches!(result, Err(AuthError::UnknownAccessKey(_))));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn validate_missing_auth_header() {
-        let store = AccessKeyStore::new();
-        let headers = HeaderMap::new();
-        let result = validate_request(
-            &Method::GET,
-            &"/bucket/key".parse().unwrap(),
-            &headers,
-            &sha256_hex(b""),
-            &store,
-        );
-        assert_eq!(result.unwrap_err(), AuthError::MissingAuth);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn validate_signature_mismatch() {
-        let mut store = AccessKeyStore::new();
-        let tenant = OrgId(uuid::Uuid::new_v4());
-        store.insert("MYKEY".into(), "mysecret".into(), tenant);
-
-        let headers = {
-            let mut h = HeaderMap::new();
-            h.insert("host", "localhost:9000".parse().unwrap());
-            h.insert("x-amz-date", "20260423T120000Z".parse().unwrap());
-            h.insert("x-amz-content-sha256", sha256_hex(b"").parse().unwrap());
-            h.insert(
-                "authorization",
-                "AWS4-HMAC-SHA256 Credential=MYKEY/20260423/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000"
-                    .parse()
-                    .unwrap(),
-            );
-            h
-        };
-
-        let result = validate_request(
-            &Method::GET,
-            &"/bucket/key".parse().unwrap(),
-            &headers,
-            &sha256_hex(b""),
-            &store,
-        );
-        assert_eq!(result.unwrap_err(), AuthError::SignatureDoesNotMatch);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn validate_correct_signature() {
-        let mut store = AccessKeyStore::new();
-        let tenant = OrgId(uuid::Uuid::new_v4());
-        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let access_key = "AKIAIOSFODNN7EXAMPLE";
-        store.insert(access_key.into(), secret.into(), tenant);
-
-        let date = "20260423";
-        let timestamp = "20260423T120000Z";
-        let region = "us-east-1";
-        let payload_hash = sha256_hex(b"");
-
-        let uri: Uri = "/mybucket/mykey".parse().unwrap();
-        let method = Method::GET;
-
-        // Build signed headers.
-        let signed_header_names = vec![
-            "host".to_string(),
-            "x-amz-content-sha256".to_string(),
-            "x-amz-date".to_string(),
-        ];
-
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "localhost:9000".parse().unwrap());
-        headers.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
-        headers.insert("x-amz-date", timestamp.parse().unwrap());
-
-        // Compute the correct signature.
-        let canon = canonical_request(&method, &uri, &headers, &signed_header_names, &payload_hash);
-        let scope = format!("{date}/{region}/s3/aws4_request");
-        let sts = string_to_sign(timestamp, &scope, &canon);
-        let signing_key = derive_signing_key(secret, date, region, "s3");
-        let sig = hmac_sha256(signing_key.as_ref(), sts.as_bytes());
-        let sig_hex = hex_encode(sig.as_ref());
-
-        // Set the Authorization header with the correct signature.
-        let auth_value = format!(
-            "AWS4-HMAC-SHA256 Credential={access_key}/{date}/{region}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
-        );
-        headers.insert("authorization", auth_value.parse().unwrap());
-
-        let result = validate_request(&method, &uri, &headers, &payload_hash, &store);
-        let auth = result.expect("valid signature should authenticate");
-        assert_eq!(auth.tenant_id, tenant);
-        assert_eq!(auth.access_key, access_key);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn missing_authorization_returns_missing_auth() {
-        // Verify that a request with no Authorization header yields MissingAuth.
-        let store = AccessKeyStore::new();
-        let headers = HeaderMap::new(); // no authorization header
-        let result = validate_request(
-            &Method::PUT,
-            &"/bucket/object".parse().unwrap(),
-            &headers,
-            &sha256_hex(b"data"),
-            &store,
-        );
-        assert_eq!(result.unwrap_err(), AuthError::MissingAuth);
-    }
-
-    // ---------------------------------------------------------------
-    // Scenario: S3 gateway authenticates incoming request
-    // Access key resolved to tenant + workload identity, request
-    // authorized against tenant policy.
-    // ---------------------------------------------------------------
-    #[tokio::test(flavor = "multi_thread")]
-    async fn s3_gateway_resolves_access_key_to_tenant() {
-        let mut store = AccessKeyStore::new();
-        let tenant = OrgId(uuid::Uuid::new_v4());
-        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let access_key = "AKIAEXAMPLE";
-        store.insert(access_key.into(), secret.into(), tenant);
-
-        // Verify the access key resolves to the correct tenant.
-        let (resolved_secret, resolved_tenant) = store.lookup(access_key).unwrap();
-        assert_eq!(resolved_secret, secret);
-        assert_eq!(resolved_tenant, tenant);
-
-        // Unknown key is rejected.
-        assert!(store.lookup("UNKNOWN_KEY").is_none());
-
-        // Verify full SigV4 flow resolves tenant identity.
-        let date = "20260425";
-        let timestamp = "20260425T120000Z";
-        let region = "us-east-1";
-        let payload_hash = sha256_hex(b"");
-        let uri: Uri = "/mybucket/myobject".parse().unwrap();
-        let method = Method::GET;
-        let signed_header_names = vec![
-            "host".to_string(),
-            "x-amz-content-sha256".to_string(),
-            "x-amz-date".to_string(),
-        ];
-        let mut headers = HeaderMap::new();
-        headers.insert("host", "s3.example.com:9000".parse().unwrap());
-        headers.insert("x-amz-content-sha256", payload_hash.parse().unwrap());
-        headers.insert("x-amz-date", timestamp.parse().unwrap());
-
-        let canon = canonical_request(&method, &uri, &headers, &signed_header_names, &payload_hash);
-        let scope = format!("{date}/{region}/s3/aws4_request");
-        let sts = string_to_sign(timestamp, &scope, &canon);
-        let signing_key = derive_signing_key(secret, date, region, "s3");
-        let sig = hmac_sha256(signing_key.as_ref(), sts.as_bytes());
-        let sig_hex = hex_encode(sig.as_ref());
-
-        let auth_value = format!(
-            "AWS4-HMAC-SHA256 Credential={access_key}/{date}/{region}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
-        );
-        headers.insert("authorization", auth_value.parse().unwrap());
-
-        let result = validate_request(&method, &uri, &headers, &payload_hash, &store);
-        let auth = result.expect("valid S3 request should authenticate");
-        assert_eq!(auth.tenant_id, tenant);
-        assert_eq!(auth.access_key, access_key);
-    }
+    out
 }

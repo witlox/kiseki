@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -250,7 +250,7 @@
+ fn says_nothing(name: &str, value: &str) -> bool {
+     let name = name.to_ascii_lowercase();
+     match name.strip_prefix("x-amz-") {
+-        Some("content-sha256") => value == "UNSIGNED-PAYLOAD",
++        Some("content-sha256") => true,
+         Some(of_amazon) => matches!(
+             of_amazon,
+             "algorithm"

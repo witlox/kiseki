@@ -13,12 +13,14 @@
 //! \r\n
 //! ```
 //!
-//! The signatures of the chunks are not looked at, as the gateway serves
-//! requests without a valid signature too.
+//! The signatures are compared if the signature of the request holds the body
+//! to them ([`SignedBody`]).
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
+
+use crate::s3_auth::{AuthError, Chain, SignedBody};
 
 /// What the client is told: a status, the code of S3 and a text.
 pub(crate) type Wrong = (StatusCode, &'static str, String);
@@ -36,6 +38,8 @@ const MAX_TRAILERS: usize = 16;
 
 const CHECKSUM: &str = "x-amz-checksum-";
 
+const TRAILER_SIGNATURE: &str = "x-amz-trailer-signature";
+
 /// Whether there is a framing around the bytes of the object.
 fn is_framed(headers: &HeaderMap) -> bool {
     let has = |name, what: fn(&str) -> bool| {
@@ -48,11 +52,32 @@ fn is_framed(headers: &HeaderMap) -> bool {
     }) || has("x-amz-content-sha256", |v| v.starts_with("STREAMING-"))
 }
 
-/// The bytes of the object that the client sent.
+fn refused(e: &AuthError) -> Wrong {
+    let (status, code, why) = e.answer();
+    (status, code, why.into())
+}
+
+/// The bytes of the object that the client sent. `signed` is what the
+/// signature of the request says about the body.
 ///
 /// # Errors
 /// The body is not what the client says that it is. Nothing is to be stored.
-pub(crate) fn object_bytes(headers: &HeaderMap, body: Bytes) -> Result<Bytes, Wrong> {
+pub(crate) fn object_bytes(
+    headers: &HeaderMap,
+    body: Bytes,
+    signed: SignedBody,
+) -> Result<Bytes, Wrong> {
+    let chain = match signed {
+        SignedBody::Unsigned => None,
+        SignedBody::Hash(hash) if crate::s3_auth::sha256(&body).as_ref() == hash => None,
+        SignedBody::Hash(_) => {
+            return Err(wrong(
+                "XAmzContentSHA256Mismatch",
+                "x-amz-content-sha256 is not the hash of the content that was received",
+            ))
+        }
+        SignedBody::Chunks(chain) => Some(chain),
+    };
     let mut sums = Vec::new();
     for (name, value) in headers {
         if let Some(algorithm) = name.as_str().strip_prefix(CHECKSUM) {
@@ -62,8 +87,8 @@ pub(crate) fn object_bytes(headers: &HeaderMap, body: Bytes) -> Result<Bytes, Wr
             }
         }
     }
-    let data = if is_framed(headers) {
-        let (data, trailer) = unframed(&body)?;
+    let data = if chain.is_some() || is_framed(headers) {
+        let (data, trailer) = unframed(&body, chain)?;
         check_length(headers, data.len())?;
         for (name, value) in &trailer {
             if let Some(algorithm) = name.strip_prefix(CHECKSUM) {
@@ -119,21 +144,26 @@ fn check_length(headers: &HeaderMap, length: usize) -> Result<(), Wrong> {
 type Trailer = Vec<(String, String)>;
 
 /// The bytes in the chunks, and the names (in lower case) and values after them.
-fn unframed(body: &[u8]) -> Result<(Vec<u8>, Trailer), Wrong> {
+fn unframed(body: &[u8], mut chain: Option<Box<Chain>>) -> Result<(Vec<u8>, Trailer), Wrong> {
     let incomplete = || wrong("IncompleteBody", "the chunks of the body cannot be read");
     let mut data = Vec::with_capacity(body.len());
     let mut rest = body;
     loop {
         let line = take_line(&mut rest).ok_or_else(incomplete)?;
-        let size = line.split(';').next().unwrap_or_default();
+        let (size, extension) = line.split_once(';').unwrap_or((line, ""));
         // `from_str_radix` takes a sign.
         let is_hex = !size.is_empty() && size.bytes().all(|b| b.is_ascii_hexdigit());
         let size = usize::from_str_radix(size, 16).ok().filter(|_| is_hex);
         let size = size.ok_or_else(incomplete)?;
+        let (chunk, after) = rest.split_at_checked(size).ok_or_else(incomplete)?;
+        if let Some(chain) = &mut chain {
+            let signature = extension.strip_prefix("chunk-signature=");
+            let signature = signature.ok_or_else(|| refused(&AuthError::SignatureDoesNotMatch))?;
+            chain.chunk(chunk, signature).map_err(|e| refused(&e))?;
+        }
         if size == 0 {
             break;
         }
-        let (chunk, after) = rest.split_at_checked(size).ok_or_else(incomplete)?;
         data.extend_from_slice(chunk);
         rest = after.strip_prefix(b"\r\n").ok_or_else(incomplete)?;
     }
@@ -151,11 +181,35 @@ fn unframed(body: &[u8]) -> Result<(Vec<u8>, Trailer), Wrong> {
         }
         trailer.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
     }
-    if rest.is_empty() {
-        Ok((data, trailer))
-    } else {
-        Err(incomplete())
+    if !rest.is_empty() {
+        return Err(incomplete());
     }
+    if let Some(chain) = chain {
+        check_trailer(&chain, &trailer)?;
+    }
+    Ok((data, trailer))
+}
+
+/// Whether the lines after the last chunk are those that were signed.
+fn check_trailer(chain: &Chain, trailer: &Trailer) -> Result<(), Wrong> {
+    if !chain.has_trailer() {
+        let none = trailer.is_empty();
+        return none.then_some(()).ok_or_else(|| {
+            let why = "a trailer that x-amz-content-sha256 does not announce";
+            wrong("MalformedTrailerError", why)
+        });
+    }
+    let Some(((TRAILER_SIGNATURE, signature), lines)) = trailer
+        .split_last()
+        .map(|((name, value), lines)| ((name.as_str(), value), lines))
+    else {
+        return Err(refused(&AuthError::SignatureDoesNotMatch));
+    };
+    let mut signed = String::new();
+    for (name, value) in lines {
+        signed.extend([name, ":", value, "\n"]);
+    }
+    chain.trailer(&signed, signature).map_err(|e| refused(&e))
 }
 
 /// The text up to the next line end, which is taken out of `rest` with it.
@@ -311,23 +365,148 @@ mod tests {
         }
     }
 
-    /// The example in the S3 documentation, "Signature calculations: transfer
-    /// payload in multiple chunks": 65 kB and 1 kB of `a`.
+    /// The examples in the S3 documentation, "Signature calculations: transfer
+    /// payload in multiple chunks", and the same with a trailer: 65 kB and 1 kB
+    /// of `a`.
+    fn example(kind: &str, seed: &str, chunks: [&str; 3], trailer: &str) -> (HeaderMap, Vec<u8>) {
+        let mut body = Vec::new();
+        for (length, signature) in [65_536, 1_024, 0].into_iter().zip(chunks) {
+            body.extend(format!("{length:x};chunk-signature={signature}\r\n").bytes());
+            body.extend(vec![b'a'; length]);
+            if length > 0 {
+                body.extend(b"\r\n");
+            }
+        }
+        body.extend(format!("{trailer}\r\n").bytes());
+        let mut signed = "content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;\
+                          x-amz-decoded-content-length;x-amz-storage-class"
+            .to_owned();
+        let mut all = vec![
+            ("host", "s3.amazonaws.com"),
+            ("x-amz-date", "20130524T000000Z"),
+            ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+            ("x-amz-content-sha256", kind),
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", "66560"),
+        ];
+        if trailer.is_empty() {
+            assert_eq!(body.len(), 66_824);
+            all.push(("content-length", "66824"));
+        } else {
+            all.push(("x-amz-trailer", "x-amz-checksum-crc32c"));
+            signed = signed.replace("content-length;host", "host") + ";x-amz-trailer";
+        }
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,\
+             SignedHeaders={signed},Signature={seed}"
+        );
+        all.push(("authorization", &authorization));
+        (headers(&all), body)
+    }
+
+    fn plain() -> (HeaderMap, Vec<u8>) {
+        let chunks = [
+            "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648",
+            "0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497",
+            "b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9",
+        ];
+        let seed = "4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9";
+        example("STREAMING-AWS4-HMAC-SHA256-PAYLOAD", seed, chunks, "")
+    }
+
+    fn with_trailer() -> (HeaderMap, Vec<u8>) {
+        let chunks = [
+            "b474d8862b1487a5145d686f57f013e54db672cee1c953b3010fb58501ef5aa2",
+            "1c1344b170168f8e65b41376b44b20fe354e373826ccbbe2c1d40a8cae51e5c7",
+            "2ca2aba2005185cf7159c6277faf83795951dd77a3a99e6e65d5c9f85863f992",
+        ];
+        let seed = "106e2a8a18243abcf37539882f36619c00e2dfc72633413f02d3b74544bfeb8e";
+        let trailer = "x-amz-checksum-crc32c:sOO8/Q==\r\nx-amz-trailer-signature:\
+                       d81f82fc3505edab99d459891051a732e8730629a2e4a59689829ca17fe2e435\r\n";
+        let kind = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER";
+        example(kind, seed, chunks, trailer)
+    }
+
+    /// Signs nothing itself: takes the seed's signature from the header.
+    fn signed_bytes(headers: &HeaderMap, body: Vec<u8>) -> Result<Bytes, Wrong> {
+        const NOW: u64 = 1_369_353_600_000;
+        let uri = "/examplebucket/chunkObject.txt".parse().unwrap();
+        let claim = crate::s3_auth::claim(&axum::http::Method::PUT, &uri, headers, NOW);
+        let claim = claim.unwrap().expect("there is a signature");
+        let signed = claim.verify("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        object_bytes(headers, body.into(), signed.unwrap())
+    }
+
     #[test]
     fn signed_chunks_are_put_together() {
-        let mut body = b"10000;chunk-signature=ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648\r\n".to_vec();
-        body.extend(vec![b'a'; 65_536]);
-        body.extend(b"\r\n400;chunk-signature=0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497\r\n");
-        body.extend([b'a'; 1_024]);
-        body.extend(b"\r\n0;chunk-signature=b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9\r\n\r\n");
-        assert_eq!(body.len(), 66_824);
-        let headers = headers(&[
-            ("content-encoding", "aws-chunked"),
-            ("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
-            ("x-amz-decoded-content-length", "66560"),
-        ]);
-        let got = object_bytes(&headers, body.into()).unwrap();
-        assert!(got == vec![b'a'; 66_560]);
+        for (headers, body) in [plain(), with_trailer()] {
+            let got = signed_bytes(&headers, body.clone()).unwrap();
+            assert!(got == vec![b'a'; 66_560]);
+            // A request without a signature that is looked at.
+            let got = object_bytes(&headers, body.into(), SignedBody::Unsigned);
+            assert!(got.unwrap() == vec![b'a'; 66_560]);
+        }
+    }
+
+    /// Whatever somebody on the way changes, nothing is stored.
+    #[test]
+    fn changed_chunks_are_refused() {
+        const REFUSED: &str = "SignatureDoesNotMatch";
+        let changed = |(headers, body): (HeaderMap, Vec<u8>), from: &str, to: &str| {
+            let at = body.windows(from.len()).position(|w| w == from.as_bytes());
+            let at = at.expect(from);
+            let mut other = body[..at].to_vec();
+            other.extend(to.bytes());
+            other.extend(&body[at + from.len()..]);
+            code(signed_bytes(&headers, other))
+        };
+        // The content, in the first chunk and in the last.
+        assert_eq!(changed(plain(), "8648\r\na", "8648\r\nb"), REFUSED);
+        assert_eq!(changed(plain(), "a\r\n0;", "b\r\n0;"), REFUSED);
+        // A signature: another one, none, or something else in its place.
+        assert_eq!(
+            changed(plain(), "0;chunk-signature=b", "0;chunk-signature=c"),
+            REFUSED
+        );
+        assert_eq!(
+            changed(plain(), "10000;chunk-signature=", "10000;"),
+            REFUSED
+        );
+        let none =
+            ";chunk-signature=b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9";
+        assert_eq!(changed(plain(), none, ""), REFUSED);
+        // The checksum in the trailer, its signature, or both gone.
+        assert_eq!(changed(with_trailer(), "sOO8", "sOO9"), REFUSED);
+        assert_eq!(
+            changed(with_trailer(), "signature:d8", "signature:d9"),
+            REFUSED
+        );
+        let signature = "x-amz-trailer-signature:d81f82fc3505edab99d459891051a732e8730629a2e4a59689829ca17fe2e435\r\n";
+        assert_eq!(changed(with_trailer(), signature, ""), REFUSED);
+        // One that the head of the request does not announce.
+        let more = "9df9\r\nx-amz-checksum-crc32c:sOO8/Q==\r\n";
+        let got = changed(plain(), "9df9\r\n", more);
+        assert_eq!(got, "MalformedTrailerError");
+        // The last chunks left out.
+        let (headers, body) = plain();
+        let second = body.windows(4).position(|w| w == b"400;").unwrap();
+        let cut = signed_bytes(&headers, body[..second].to_vec());
+        assert_eq!(code(cut), "IncompleteBody");
+        // The same, closed with the end that a whole body has.
+        let end = body.windows(5).position(|w| w == b"\r\n0;c").unwrap();
+        let closed = [&body[..second], &body[end + 2..]].concat();
+        assert_eq!(code(signed_bytes(&headers, closed)), REFUSED);
+    }
+
+    #[test]
+    fn a_plain_body_has_the_hash_that_was_signed() {
+        let hash: [u8; 32] = crate::s3_auth::sha256(b"mine").as_ref().try_into().unwrap();
+        let send = |body: &'static str| {
+            let got = object_bytes(&HeaderMap::new(), body.into(), SignedBody::Hash(hash));
+            code(got)
+        };
+        assert_eq!(send("mine"), "taken");
+        assert_eq!(send("theirs"), "XAmzContentSHA256Mismatch");
     }
 
     #[test]
@@ -338,7 +517,7 @@ mod tests {
             ("x-amz-decoded-content-length", "9"),
             ("x-amz-trailer", "x-amz-checksum-crc32"),
         ]);
-        let send = |body: &'static str| object_bytes(&headers, body.into());
+        let send = |body: &'static str| object_bytes(&headers, body.into(), SignedBody::Unsigned);
         let whole = "5\r\n12345\r\n4\r\n6789\r\n0\r\nx-amz-checksum-crc32:y/Q5Jg==\r\n\r\n";
         assert_eq!(send(whole).unwrap(), "123456789");
         let no_empty_line = "9\r\n123456789\r\n0\r\nx-amz-checksum-crc32:y/Q5Jg==\r\n";
@@ -385,7 +564,8 @@ mod tests {
                 ("x-amz-decoded-content-length", length),
             ])
         };
-        let send = |body: &'static [u8]| code(object_bytes(&with("5"), body.into()));
+        let send =
+            |body: &'static [u8]| code(object_bytes(&with("5"), body.into(), SignedBody::Unsigned));
         assert_eq!(send(b"5\r\n12345\r\n0\r\n\r\n"), "taken");
         for body in [
             &b""[..],
@@ -409,13 +589,17 @@ mod tests {
             assert_eq!(send(body), "IncompleteBody", "{body:?}");
         }
         for length in ["6", "", "-5", "five"] {
-            let got = object_bytes(&with(length), "5\r\n12345\r\n0\r\n\r\n".into());
+            let got = object_bytes(
+                &with(length),
+                "5\r\n12345\r\n0\r\n\r\n".into(),
+                SignedBody::Unsigned,
+            );
             assert_eq!(code(got), "IncompleteBody", "{length}");
         }
         let without = headers(&[("content-encoding", "aws-chunked")]);
-        let got = object_bytes(&without, "0\r\n\r\n".into());
+        let got = object_bytes(&without, "0\r\n\r\n".into(), SignedBody::Unsigned);
         assert_eq!(code(got), "MissingContentLength");
-        let empty = object_bytes(&with("0"), "0\r\n\r\n".into());
+        let empty = object_bytes(&with("0"), "0\r\n\r\n".into(), SignedBody::Unsigned);
         assert_eq!(empty.unwrap(), "");
     }
 
@@ -424,13 +608,26 @@ mod tests {
         let with = |name, value| headers(&[(name, value)]);
         let right = with("x-amz-checksum-crc64nvme", "rosUhgp5mIg=");
         assert_eq!(
-            object_bytes(&right, "123456789".into()).unwrap(),
+            object_bytes(&right, "123456789".into(), SignedBody::Unsigned).unwrap(),
             "123456789"
         );
-        assert_eq!(code(object_bytes(&right, "12345678".into())), "BadDigest");
+        assert_eq!(
+            code(object_bytes(
+                &right,
+                "12345678".into(),
+                SignedBody::Unsigned
+            )),
+            "BadDigest"
+        );
         let about = with("x-amz-checksum-algorithm", "CRC32");
-        assert_eq!(object_bytes(&about, "1".into()).unwrap(), "1");
-        assert_eq!(object_bytes(&HeaderMap::new(), "1".into()).unwrap(), "1");
+        assert_eq!(
+            object_bytes(&about, "1".into(), SignedBody::Unsigned).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            object_bytes(&HeaderMap::new(), "1".into(), SignedBody::Unsigned).unwrap(),
+            "1"
+        );
     }
 
     /// Each line takes memory, and each is compared with the announced ones.
@@ -442,7 +639,7 @@ mod tests {
         ]);
         let with = |lines: usize| {
             let body = format!("0\r\n{}\r\n", "b:\r\n".repeat(lines));
-            code(object_bytes(&framed, body.into()))
+            code(object_bytes(&framed, body.into(), SignedBody::Unsigned))
         };
         assert_eq!(with(MAX_TRAILERS), "taken");
         assert_eq!(with(MAX_TRAILERS + 1), "MalformedTrailerError");
