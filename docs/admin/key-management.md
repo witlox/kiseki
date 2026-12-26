@@ -117,8 +117,9 @@ Separately, every `kiseki-server` still runs a key manager in-process
 - Without it: an ephemeral store in a process-scoped temp directory
   (`key manager: in-memory (ephemeral) ready`) — lost on restart.
 
-The store is **per node and not Raft-replicated**. `kiseki-admin keys
-status` shows the node you address (`--endpoint`), not the cluster. The server's own comment describes it
+The store is **per node and not Raft-replicated**, and no command shows it
+(`kiseki-admin keys status` shows the keyserver's epochs that the node
+holds). The server's own comment describes it
 as "bootstrapped with a fixed key; production requires the Raft-backed
 OpenRaftKeyStore" (`runtime.rs`); whether that key is a constant has not
 been traced. Recorded as #5 in
@@ -159,14 +160,23 @@ but the server does not use it.
 **What ships (re-checked 2026-12-16, #358):**
 
 - The keyserver's `RotateSystemKey` cuts a new epoch in its Raft group
-  and keeps the old ones. It admits only the `keyserver` role, and no
-  `kiseki-admin` command reaches it.
+  and keeps the old ones. A cluster admin (a certificate with `OU=admin`)
+  calls it, with a reason (2026-12-26):
+
+  ```bash
+  kiseki-admin keys rotate --reason "quarterly rotation" \
+    --keyserver ks1:9400,ks2:9400,ks3:9400 \
+    --ca ca.pem --cert admin.pem --key admin.key
+  ```
+
+  A certificate with a SPIFFE URI (a node's, a keyserver's, a tenant's) is
+  refused whatever its OU, and so is one without a common name.
+  One rotation runs at a time.
 - Each rotation is recorded in the storage cluster's audit log before it
   runs; see [Audit records](#audit-records-of-key-operations).
-- `kiseki-admin keys rotate` is refused, and `POST /admin/keys/rotate`
-  answers 501 (2026-12-22). They used to rotate the addressed node's
-  in-process key store, which seals and opens no data, and recorded
-  nothing (#367).
+- `POST /admin/keys/rotate` on a storage node answers 501 (2026-12-22).
+  It used to rotate the node's in-process key store, which seals and opens
+  no data, and recorded nothing (#367).
 - Each storage node asks the keyserver for its epochs every
   `KISEKI_MASTER_KEY_POLL_SECS` (default 30). A new current epoch seals
   from then on, and every retained epoch keeps opening, live and after
@@ -175,8 +185,8 @@ but the server does not use it.
   and re-minted under the new MAC key. An epoch the keyserver no longer
   retains is dropped (explicit cutover). If the keyserver is unreachable,
   the node keeps the keys it holds.
-- The metrics `kiseki_master_key_epoch` and `kiseki_master_key_epochs_held`
-  show what a node holds.
+- `kiseki-admin keys status`, and the metrics `kiseki_master_key_epoch` and
+  `kiseki_master_key_epochs_held`, show what a node holds.
 - Nothing re-encrypts old-epoch data: `rewrap_worker.rs` uses the
   ADR-003 Rev 1 calls and is not started (#365). So an old epoch cannot
   safely be retired yet.
@@ -247,7 +257,9 @@ or not it can be recorded, and its record follows.
   a request with no outcome says nothing about whether the operation ran.
 - An operation carries on after its caller disconnects or times out. Look
   in the audit log before repeating it.
-- Each caller has one operation in progress at a time; a second is refused
+- One rotation runs at a time; a second is refused with `ALREADY_EXISTS`,
+  whoever asks.
+- Each caller has one shred step in progress at a time; a second is refused
   with `RESOURCE_EXHAUSTED` until the first is recorded. A tenant's
   objection is not held up by its other operations.
 - An objection has no `requested` record. If its record cannot be
@@ -264,15 +276,12 @@ or not it can be recorded, and its record follows.
 Crypto-shred is the specified authoritative deletion mechanism in
 Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 
-> **Warning — crypto-shred is not built end to end.** The shred logic
-> (`shred_tenant`, `check_shred_allowed` in
-> `kiseki-crypto/src/shred.rs`) has no production caller (#6 in
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
-> `kiseki-admin keys shred` is refused (D26a-iii, 2026-12-19). Before
-> that it recorded a crypto-shred audit event and destroyed nothing. For an Internal-mode tenant the keyserver is the KMS,
-> and an operator reaches it with `kiseki-admin keys break-glass` (D26a).
+> **Warning — crypto-shred is not built end to end.** For an Internal-mode
+> tenant the keyserver is the KMS: the tenant's admin destroys its keys with
+> `kiseki-admin keys shred`, a cluster admin with `kiseki-admin keys
+> break-glass` (D26a). No retention hold is looked at first (D26a-i, owed).
 > The destroyed key is not erased from the keyserver's disk (#362).
-> Destroy the key at the tenant's own KMS, and treat cache wipe and
+> For keys in a KMS of the tenant's own, destroy them there. Treat cache wipe and
 > gateway decrypt-cache invalidation as unverified
 > ([`2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md) §1).
 
@@ -324,12 +333,16 @@ within [5s, 300s], default 60s (I-K15).
 kiseki-admin keys shred <tenant-id> [--yes]
 ```
 
-The command is refused without contacting a server, and `POST
-/admin/keys/shred` answers 501 (D26a-iii, 2026-12-19). Until then the
-endpoint appended a `KeyDestruction` force-override audit event and did
-nothing else, so the audit log recorded a shred that never happened.
+It calls the keyserver's `ShredTenantKeys` with the tenant admin's own
+certificate (the tenant SAN plus `OU=tenant-admin`; a workload certificate
+of the tenant is refused, D26a-ii), and asks for the tenant id again unless
+`--yes`. It cannot be undone. `POST /admin/keys/shred` on a node answers
+501. The keyserver does not check retention holds or compliance tags before
+it destroys a key: check them yourself.
 
-A tenant's keys are destroyed on the keyserver: the tenant admin's `ShredTenantKeys` (the tenant SAN plus `OU=tenant-admin`; a workload certificate of the tenant is refused, D26a-ii), or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a). The break-glass RPCs are reachable
+A cluster admin uses the break-glass RPCs `ProposeTenantShred` /
+`ApproveTenantShred` / `ExecuteTenantShred` on `TenantKeyStoreService`
+(D26a). They are reachable
 through `kiseki-admin keys break-glass propose|approve|respond|execute`,
 each run with the caller's own mTLS certificate (see
 [CLI](../api/cli.md)). For keys held in the tenant's own KMS, Kiseki cannot
@@ -445,17 +458,17 @@ testing.
 
 | Key type | Recommended interval | Enforcement |
 |----------|---------------------|-------------|
-| System master key | Quarterly | The keyserver's `RotateSystemKey`; no operator command reaches it yet (#367), and old data is not re-encrypted |
+| System master key | Quarterly | `kiseki-admin keys rotate`, by a cluster admin; old data is not re-encrypted (#365) |
 | Tenant KEK | Per tenant policy | At the tenant's own KMS; no Kiseki integration ships |
-| TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's TLS listeners but **not** by the keyserver's gRPC listener (#339) — there a revoked certificate keeps access until it expires or the CA is rotated |
+| TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's and the keyserver's TLS listeners (#339) |
 
 ### Monitoring key health
 
 ```bash
-# Current epoch and epoch history of one node's key store
+# The system key epochs one node holds; the current one seals
 kiseki-admin --endpoint http://node1:9090 keys status
 
-# Repeat per node: key stores are not replicated, so epochs can differ
+# Per node: after a rotation each follows at its own next check
 for n in node1 node2 node3; do
   kiseki-admin --endpoint http://$n:9090 --json keys status
 done

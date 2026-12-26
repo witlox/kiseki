@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/grpc.rs
++++ b/crates/kiseki-keymanager/src/grpc.rs
+@@ -128,7 +128,7 @@
+         }
+         let slot = self
+             .rotating
+-            .enter("rotation".into())
++            .enter(reason.to_owned())
+             .map_err(|_| to_status(&KeyManagerError::RotationInProgress))?;
+         let action = KeyAction {
+             kind: KeyEventKind::Rotation,

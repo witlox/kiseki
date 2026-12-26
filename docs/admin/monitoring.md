@@ -27,7 +27,7 @@ HTTP port. Every command supports `--json` for machine consumption.
 | `kiseki-admin shards` | Per-shard leader map (ADR-008 rev 2) |
 | `kiseki-admin forwarding` | Proxy + stale-leader redirect counters |
 | `kiseki-admin audit query [--tenant T] [--type X] [--limit N] [--from S]` | Compliance audit trail (ADR-009) |
-| `kiseki-admin keys status` | Key-manager epochs |
+| `kiseki-admin keys status` | System key epochs the node holds |
 | `kiseki-admin config show [--node N | --all]` | Runtime env-var knobs |
 | `kiseki-admin drain status` | Drains in progress |
 | `kiseki-admin snapshot list` | Stored snapshots |

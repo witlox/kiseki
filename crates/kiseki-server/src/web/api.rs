@@ -46,8 +46,9 @@ pub struct UiState {
     /// In-process audit log. The Audit dashboard tab + `kiseki-admin
     /// audit query` read from here.
     pub audit: Option<super::admin_extra::AuditHandle>,
-    /// Key manager. Powers `kiseki-admin keys status / keys rotate`.
-    pub key_manager: Option<super::admin_extra::KeyManagerHandle>,
+    /// The system keys this node seals and opens data with, as the
+    /// keyserver gave them. Powers `kiseki-admin keys status`.
+    pub master_keys: kiseki_gateway::master_keys::MasterKeySlot,
     /// Tenant store — orgs, projects, workloads.
     pub tenants: Option<super::admin_extra::TenantHandle>,
     /// Namespace store — exposed for the Tenants tab's namespace list.
@@ -1328,7 +1329,7 @@ mod cluster_info_rev2_tests {
             cluster_control: Some(Arc::new(state)),
             cluster_control_store: None,
             audit: None,
-            key_manager: None,
+            master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,
@@ -1418,7 +1419,7 @@ mod cluster_info_rev2_tests {
             cluster_control: None,
             cluster_control_store: None,
             audit: None,
-            key_manager: None,
+            master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,
@@ -1508,7 +1509,7 @@ mod ui_router_auth_tests {
             cluster_control: None,
             cluster_control_store: None,
             audit: None,
-            key_manager: None,
+            master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,
@@ -1813,7 +1814,7 @@ mod admin_inspect_composition_tests {
             cluster_control: None,
             cluster_control_store: None,
             audit: None,
-            key_manager: None,
+            master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
             namespaces: None,
             access_requests: None,

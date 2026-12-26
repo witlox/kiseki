@@ -368,20 +368,21 @@ Specified device states (I-D2): `Healthy -> Degraded -> Evacuating -> Failed -> 
 
 ### Key manager errors
 
-The key manager runs in-process on every node (there is no separate
-key-manager service to be unreachable). Key-manager errors at boot
-usually mean the node identity or the store under
-`$KISEKI_DATA_DIR/keys/epochs/` could not be opened:
+A node fetches the system master key from the keyservers
+(`KISEKI_KEYSERVER_ADDRS`) at boot and follows their epochs afterwards.
+While no keyserver answers it refuses all data, and goes on asking. Errors about the node identity or a key store
+under `$KISEKI_DATA_DIR/keys/epochs/` are about a store of the node's own,
+which seals no data:
 
 ```bash
 journalctl -u kiseki-server | grep -E 'key store|key manager|node identity'
 kiseki-admin --endpoint http://node1:9090 keys status
 ```
 
-`keys status` shows a node's own key store, which seals no data;
-`keys rotate` is refused (#367). There is no `kiseki-server
-keymanager …` subcommand and no `kms_reachability` metric. A
-Raft-replicated HA key manager (I-K12) is specified, not built — see
+`keys status` shows the system key epochs that the node got from the
+keyserver; a node that holds none refuses all data. There is no `kiseki-server
+keymanager …` subcommand and no `kms_reachability` metric. For the
+keyservers see
 [Key Management](../admin/key-management.md#system-key-manager).
 
 ### Tenant KMS unreachable
@@ -393,11 +394,10 @@ check command. See
 
 ### Crypto-shred verification
 
-Crypto-shred has no production caller (#6 in
-[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
-`kiseki-admin keys shred` is refused (D26a-iii, 2026-12-19). It used to
-record an audit event and destroy nothing. Events recorded by
-earlier builds can still be listed:
+A shred by the keyserver (`kiseki-admin keys shred` or `keys break-glass`)
+leaves a `requested` record and its outcome in the tenant's audit trail.
+Records from builds before 2026-12-19 may name a shred that destroyed
+nothing. List them:
 
 ```bash
 kiseki-admin audit query --type key-destruction --limit 5

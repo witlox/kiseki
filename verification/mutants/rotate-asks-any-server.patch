@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/keyserver_client.rs
++++ b/crates/kiseki-keymanager/src/keyserver_client.rs
+@@ -82,7 +82,7 @@
+     addr: &str,
+     limit: Duration,
+ ) -> Result<Channel, String> {
+-    mtls_channel(cfg, addr, ROLE_KEYSERVER, limit)
++    mtls_channel(cfg, addr, "fabric", limit)
+         .await
+         .map_err(|e| format!("keyserver {e}"))
+ }

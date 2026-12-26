@@ -121,15 +121,13 @@ nodes with it, every drain already failed with `unknown node`. See
 ## Key rotation (ADR-007)
 
 ```bash
-kiseki-admin keys status                   # current epoch + history
-kiseki-admin keys rotate                   # refused (#367)
+kiseki-admin keys status                   # the epochs this node holds
+kiseki-admin keys rotate --reason TEXT     # a new epoch, on the keyserver
 kiseki-admin keys shred <tenant-id> [--yes]
 ```
 
-`keys shred` is refused without contacting a server (D26a-iii,
-2026-12-19). It used to record a `KeyDestruction` audit event and
-destroy nothing. See [Key Management](key-management.md#crypto-shred)
-for where crypto-shred actually runs.
+`keys shred` is the tenant admin's. See
+[Key Management](key-management.md#crypto-shred).
 
 ## Config show
 

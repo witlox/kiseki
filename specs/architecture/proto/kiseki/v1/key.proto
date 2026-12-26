@@ -22,7 +22,8 @@ service KeyManagerService {
   // Get current epoch.
   rpc CurrentEpoch(CurrentEpochRequest) returns (CurrentEpochResponse);
 
-  // Rotate system key — creates new epoch. Keyserver role only.
+  // Rotate system key — creates new epoch. The keyserver only, for a
+  // cluster admin (OU=admin); `triggered_by` is the reason, required.
   rpc RotateSystemKey(RotateSystemKeyRequest) returns (RotateSystemKeyResponse);
 
   // Health check.

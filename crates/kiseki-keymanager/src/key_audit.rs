@@ -22,7 +22,7 @@ use kiseki_transport::roles::ROLE_FABRIC;
 use tonic::{Code, Status};
 use tracing::Instrument;
 
-use crate::keyserver_client::{mtls_channel, KeyserverClientConfig};
+use crate::keyserver_client::{mtls_channel, KeyserverClientConfig, CALL_LIMIT};
 
 /// The longest description the audit leader accepts, in bytes
 /// (`audit_forward::MAX_DESCRIPTION_BYTES`).
@@ -227,7 +227,7 @@ where
     let phase = match &result {
         Ok(v) => applied(v),
         // The state machine answered no.
-        Err(s) if s.code() == Code::FailedPrecondition => {
+        Err(s) if matches!(s.code(), Code::FailedPrecondition | Code::AlreadyExists) => {
             audit_text!["refused (", Reported(s.message()), ")"]
         }
         // A write whose answer was lost may still have committed.
@@ -285,7 +285,7 @@ impl ForwardedKeyAudit {
     }
 
     async fn send(&self, addr: &str, req: pb::ForwardAuditEventRequest) -> Result<(), Status> {
-        let ch = mtls_channel(&self.cfg, addr, ROLE_FABRIC)
+        let ch = mtls_channel(&self.cfg, addr, ROLE_FABRIC, CALL_LIMIT)
             .await
             .map_err(Status::unavailable)?;
         // `applied: false` is a retry of a record already committed.

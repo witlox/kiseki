@@ -225,8 +225,8 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   Scenario: A crypto-shred and a system key rotation are recorded in the storage cluster's audit log
     Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
     And a keyserver recording in that cluster's audit log and holding keys for tenant ka-a
-    When tenant ka-a's admin crypto-shreds the tenant
-    And the keyserver rotates its system key
+    When tenant ka-a's admin crypto-shreds the tenant with kiseki-admin
+    And a cluster admin rotates the system key with kiseki-admin
     Then every node's audit log records the shred in tenant ka-a's trail and the rotation in the system trail, each requested and then applied
 
   # I-K6, on a running node (GH #358). The node checks the keyserver's
@@ -262,6 +262,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     When the shard leader stores the object "cross-before"
     And the system master key is rotated on the cluster's keyserver
     Then within 10 seconds every node seals under the new epoch and holds 2 epochs
+    And kiseki-admin shows the new epoch as current on every node, and the old one as held
     When the shard leader stores the object "cross-after"
     And the shard leader stores the object "inline-cross-after"
     Then within 20 seconds every other node reads all three objects intact

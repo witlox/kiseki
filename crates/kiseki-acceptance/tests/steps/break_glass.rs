@@ -246,9 +246,13 @@ async fn then_keys_kept(w: &mut KisekiWorld, name: String) {
 
 // --- D26a through the operator CLI (`kiseki-admin keys break-glass`) ---
 
-/// Run `kiseki-admin --json keys break-glass <args>` as `cn` (an admin when
-/// `spiffe` is `None`, else the tenant that SAN names) and keep its JSON.
 fn run_cli(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String]) {
+    run_keys(w, cn, spiffe, &[&["break-glass".to_owned()], args].concat());
+}
+
+/// Run `kiseki-admin --json keys <args>` as `cn` (an admin when `spiffe` is
+/// `None`, else the tenant that SAN names) and keep its JSON.
+fn run_keys(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String]) {
     let ks = keyserver(w);
     // An admin when `spiffe` is `None`, else the tenant's admin (D26a-ii).
     let ou = if spiffe.is_none() {
@@ -261,7 +265,7 @@ fn run_cli(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String])
     let out = std::process::Command::new(&bin)
         .env_clear()
         .arg("--json")
-        .args(["keys", "break-glass"])
+        .arg("keys")
         .args(args)
         .args(["--keyserver", ks.addr()])
         .arg("--ca")
@@ -275,7 +279,7 @@ fn run_cli(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String])
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
-        "kiseki-admin keys break-glass {args:?} failed ({}): {stdout}{}",
+        "kiseki-admin keys {args:?} failed ({}): {stdout}{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -384,27 +388,30 @@ async fn given_recording_keyserver(w: &mut KisekiWorld, name: String) {
         .expect("ensure tenant keys");
 }
 
-#[when(regex = r"^tenant (\S+)'s admin crypto-shreds the tenant$")]
+#[when(regex = r"^tenant (\S+)'s admin crypto-shreds the tenant with kiseki-admin$")]
 async fn when_tenant_shreds(w: &mut KisekiWorld, name: String) {
-    tenant(w, &name)
-        .await
-        .shred_tenant_keys(keys_req(&name))
-        .await
-        .expect("the tenant's admin shreds it");
+    let id = tenant_id(&name).to_string();
+    let uri = format!("spiffe://kiseki/tenant/{id}");
+    let args = ["shred".to_owned(), id, "--yes".to_owned()];
+    run_keys(w, &format!("tenant-{name}"), Some(&uri), &args);
     assert!(shredded(w, &name).await, "the keys are still delivered");
 }
 
-#[when("the keyserver rotates its system key")]
+#[when("a cluster admin rotates the system key with kiseki-admin")]
 async fn when_keyserver_rotates(w: &mut KisekiWorld) {
     w.kms.rotated_epoch = Some(keyserver(w).rotate_system_key().await.expect("rotate"));
 }
 
-/// The sequence of the `kind` record described exactly by `description`.
-fn key_record(events: &[serde_json::Value], description: &str) -> Option<u64> {
+/// The sequence of the record described exactly by `description`, which must
+/// name `actor`.
+fn key_record(events: &[serde_json::Value], description: &str, actor: &str) -> Option<u64> {
     let mut found = events
         .iter()
         .filter(|e| e.get("description").and_then(serde_json::Value::as_str) == Some(description));
-    let seq = found.next()?.get("sequence")?.as_u64();
+    let event = found.next()?;
+    let by = event.get("actor").and_then(serde_json::Value::as_str);
+    assert!(by.is_some_and(|a| a.contains(actor)), "{actor}: {event}");
+    let seq = event.get("sequence")?.as_u64();
     assert!(found.next().is_none(), "recorded twice: {description}");
     seq
 }
@@ -417,7 +424,7 @@ async fn then_key_operations_recorded(w: &mut KisekiWorld, name: String) {
     let tenant = tenant_id(&name).to_string();
     let epoch = w.kms.rotated_epoch.expect("no rotation");
     let shred = "crypto-shred by the tenant";
-    let rotate = "rotate the system key (triggered by \"kiseki-acceptance (GH #358)\")";
+    let rotate = "rotate the system key (\"quarterly rotation\")";
     let g = w.cluster.cluster_guard.as_ref().expect("no cluster");
     for node in g.nodes() {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -425,13 +432,18 @@ async fn then_key_operations_recorded(w: &mut KisekiWorld, name: String) {
             let of_tenant = tenant_audit_events_on_node(node, &tenant).await;
             let of_system = audit_events_on_node(node).await;
             let pairs = [
-                (&of_tenant, shred, "applied".to_owned()),
-                (&of_system, rotate, format!("applied, epoch {epoch}")),
-            ]
-            .map(|(events, what, applied)| {
+                (&of_tenant, shred, "applied".to_owned(), "tenant admin"),
                 (
-                    key_record(events, &format!("requested: {what}")),
-                    key_record(events, &format!("{applied}: {what}")),
+                    &of_system,
+                    rotate,
+                    format!("applied, epoch {epoch}"),
+                    "CN=ops",
+                ),
+            ]
+            .map(|(events, what, applied, actor)| {
+                (
+                    key_record(events, &format!("requested: {what}"), actor),
+                    key_record(events, &format!("{applied}: {what}"), actor),
                 )
             });
             if pairs

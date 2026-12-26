@@ -26,6 +26,9 @@ use rustls::pki_types::ServerName;
 use tonic::transport::{Channel, Endpoint};
 use zeroize::Zeroize;
 
+/// How long a call waits for its answer, unless the caller says otherwise.
+pub(crate) const CALL_LIMIT: Duration = Duration::from_secs(10);
+
 /// Where the keyservers are and how this node authenticates to them.
 #[derive(Debug, Clone)]
 pub struct KeyserverClientConfig {
@@ -65,7 +68,21 @@ pub async fn connect(
 }
 
 async fn channel(cfg: &KeyserverClientConfig, addr: &str) -> Result<Channel, String> {
-    mtls_channel(cfg, addr, ROLE_KEYSERVER)
+    channel_waiting(cfg, addr, CALL_LIMIT).await
+}
+
+/// As [`connect`], for either of a keyserver's services, each call waiting
+/// up to `limit` for its answer. An operator's change waits for two audit
+/// records and the change itself.
+///
+/// # Errors
+/// As [`connect`].
+pub async fn channel_waiting(
+    cfg: &KeyserverClientConfig,
+    addr: &str,
+    limit: Duration,
+) -> Result<Channel, String> {
+    mtls_channel(cfg, addr, ROLE_KEYSERVER, limit)
         .await
         .map_err(|e| format!("keyserver {e}"))
 }
@@ -76,6 +93,7 @@ pub(crate) async fn mtls_channel(
     cfg: &KeyserverClientConfig,
     addr: &str,
     server_role: &'static str,
+    limit: Duration,
 ) -> Result<Channel, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (ca, cert, key) = (
@@ -92,7 +110,7 @@ pub(crate) async fn mtls_channel(
     let channel = Endpoint::from_shared(format!("http://{addr}"))
         .map_err(|e| e.to_string())?
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(10))
+        .timeout(limit)
         .connect_with_connector(tower::service_fn(move |_uri| {
             let (connector, name, target) = (connector.clone(), name.clone(), target.clone());
             async move {
@@ -302,47 +320,4 @@ pub async fn ensure_tenant_keys(
         }
     }
     Err(KeyManagerError::Unavailable)
-}
-
-/// Crypto-shred `tenant` at the keyserver group (`ShredTenantKeys`):
-/// its KEKs and root are removed and every later fetch answers
-/// `FAILED_PRECONDITION`. Writes go to the tenant key group's leader, so
-/// a follower's `UNAVAILABLE` moves on to the next address. `cfg` must
-/// present the tenant's own certificate (D26a): the keyserver refuses a
-/// storage node, an admin or another tenant. ADR-010 §3–4's hold check is
-/// not applied here yet (D26a-i).
-///
-/// # Errors
-/// `Unavailable` once every keyserver failed. Each failure is logged.
-pub async fn shred_tenant_keys(
-    cfg: &KeyserverClientConfig,
-    tenant: kiseki_common::ids::OrgId,
-) -> Result<(), crate::KeyManagerError> {
-    use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
-    use kiseki_proto::v1::{OrgId as ProtoOrgId, TenantKeysRequest};
-
-    for addr in &cfg.addrs {
-        let ch = match channel(cfg, addr).await {
-            Ok(ch) => ch,
-            Err(e) => {
-                tracing::warn!(keyserver = %addr, error = %e, "tenant shred: connect failed");
-                continue;
-            }
-        };
-        let req = TenantKeysRequest {
-            tenant_id: Some(ProtoOrgId {
-                value: tenant.0.to_string(),
-            }),
-        };
-        match TenantKeyStoreServiceClient::new(ch)
-            .shred_tenant_keys(req)
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(s) => {
-                tracing::warn!(keyserver = %addr, code = ?s.code(), error = %s.message(), "tenant shred: ShredTenantKeys failed");
-            }
-        }
-    }
-    Err(crate::KeyManagerError::Unavailable)
 }

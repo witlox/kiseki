@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/openraft_store.rs
++++ b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+@@ -560,7 +560,7 @@
+         match answer.data {
+             super::types::KeyResponse::Epoch(epoch) => Ok(KeyEpoch(epoch)),
+             // Another rotation took this epoch first.
+-            _ => Err(KeyManagerError::RotationInProgress),
++            _ => Ok(KeyEpoch(next_epoch)),
+         }
+     }
+ 

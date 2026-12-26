@@ -88,8 +88,8 @@ ACCEPTED: dict[str, dict[str, int]] = {
         "Reported(refusal.message())": 3,
     },
     "crates/kiseki-keymanager/src/grpc.rs": {
-        "Principal(caller)": 1,
-        "Typed(triggered_by)": 1,
+        "Principal(admin)": 1,
+        "Typed(reason)": 1,
     },
     "crates/kiseki-keymanager/src/key_audit.rs": {
         "Reported(s.message())": 2,

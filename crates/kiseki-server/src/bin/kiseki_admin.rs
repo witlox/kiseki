@@ -869,15 +869,19 @@ enum Command {
         node_id: u64,
     },
     DrainStatus,
-    /// `keys {status|rotate|shred}`
+    /// `keys status`
     KeysStatus,
-    KeysRotate,
-    /// `keys shred <tenant-id> [--yes]`: refused, naming the keyserver RPCs
-    /// that shred (D26a-iii). Still parsed, so scripts get that message.
+    /// `keys rotate --reason TEXT`: the keyserver's `RotateSystemKey`, over
+    /// mTLS with the operator's own certificate.
+    KeysRotate {
+        reason: String,
+        keyserver: KeyserverTarget,
+    },
+    /// `keys shred <tenant-id> [--yes]`: the tenant's admin destroys its keys
+    /// (D26a), over mTLS with that admin's certificate.
     KeysShred {
         tenant_id: String,
-        /// Parsed for compatibility; nothing is confirmed any more.
-        #[allow(dead_code)]
+        keyserver: KeyserverTarget,
         yes: bool,
     },
     /// `keys break-glass <propose|approve|respond|execute> ...` (D26a): the
@@ -930,12 +934,13 @@ enum BreakGlassStep {
     Execute { request_id: u64 },
 }
 
-/// The keyserver and the operator's mTLS material. Flags win over
+/// The keyservers, asked in turn for the one that leads, and the
+/// operator's mTLS material. Flags win over
 /// `KISEKI_KEYSERVER`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and
 /// `KISEKI_ADMIN_KEY`.
 #[derive(Debug, PartialEq, Eq)]
 struct KeyserverTarget {
-    addr: String,
+    addrs: Vec<String>,
     ca: String,
     cert: String,
     key: String,
@@ -985,14 +990,15 @@ fn print_usage() {
          \x20 drain <node-id>                Initiate drain\n\
          \x20 drain status                   Show drain progress\n\
          \x20 drain cancel <node-id>         Cancel a drain\n\
-         \x20 keys status                    Show key-manager epochs\n\
-         \x20 keys rotate                    Refused: the keyserver rotates (#367)\n\
-         \x20 keys shred <tenant-id>         Refused: crypto-shred runs on the keyserver\n\
+         \x20 keys status                    System key epochs the node holds\n\
+         \x20 keys rotate --reason TEXT      New system key epoch, on the keyserver\n\
+         \x20 keys shred <tenant-id> [--yes] Destroy a tenant's keys, as its admin (IRREVERSIBLE)\n\
          \x20 keys break-glass propose <tenant-id> --reason TEXT\n\
          \x20 keys break-glass approve <request-id>\n\
          \x20 keys break-glass respond <request-id> --acknowledge|--object\n\
          \x20 keys break-glass execute <request-id> [--yes]   (IRREVERSIBLE)\n\
-         \x20     each with --keyserver HOST:PORT --ca PEM --cert PEM --key PEM\n\
+         \x20     rotate, shred and break-glass each with --keyserver HOST:PORT[,HOST:PORT...]\n\
+         \x20     --ca PEM --cert PEM --key PEM\n\
          \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\
@@ -1839,24 +1845,9 @@ fn parse_keys(rest: &[String]) -> Result<Command, String> {
         .ok_or("keys requires a subcommand (status, rotate, shred)")?;
     match sub.as_str() {
         "status" => Ok(Command::KeysStatus),
-        "rotate" => Ok(Command::KeysRotate),
+        "rotate" => parse_keys_rotate(&rest[1..]),
         "break-glass" => parse_break_glass(&rest[1..]),
-        "shred" => {
-            let tenant_id = rest
-                .get(1)
-                .ok_or("keys shred requires <tenant-id>")?
-                .clone();
-            let mut yes = false;
-            let mut i = 2;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--yes" => yes = true,
-                    other => return Err(format!("unknown keys shred option: {other}")),
-                }
-                i += 1;
-            }
-            Ok(Command::KeysShred { tenant_id, yes })
-        }
+        "shred" => parse_keys_shred(&rest[1..]),
         other => Err(format!("unknown keys subcommand: {other}")),
     }
 }
@@ -1869,6 +1860,107 @@ fn flag_value(rest: &[String], i: &mut usize) -> Result<String, String> {
         .ok_or_else(|| format!("{} requires a value", rest[*i - 1]))
 }
 
+/// The keyserver flags as given so far; the environment fills the rest.
+struct KeyserverFlags {
+    addr: Option<String>,
+    ca: Option<String>,
+    cert: Option<String>,
+    key: Option<String>,
+}
+
+impl KeyserverFlags {
+    fn from_env() -> Self {
+        let env = |k: &str| std::env::var(k).ok();
+        Self {
+            addr: env("KISEKI_KEYSERVER"),
+            ca: env("KISEKI_ADMIN_CA"),
+            cert: env("KISEKI_ADMIN_CERT"),
+            key: env("KISEKI_ADMIN_KEY"),
+        }
+    }
+
+    /// Take the flag at `rest[*i]` with its value if it is one of these.
+    fn take(&mut self, rest: &[String], i: &mut usize) -> Result<bool, String> {
+        let slot = match rest[*i].as_str() {
+            "--keyserver" => &mut self.addr,
+            "--ca" => &mut self.ca,
+            "--cert" => &mut self.cert,
+            "--key" => &mut self.key,
+            _ => return Ok(false),
+        };
+        *slot = Some(flag_value(rest, i)?);
+        Ok(true)
+    }
+
+    fn target(self, command: &str) -> Result<KeyserverTarget, String> {
+        let need =
+            |v: Option<String>, what: &str| v.ok_or_else(|| format!("{command} requires {what}"));
+        let addrs: Vec<String> = need(
+            self.addr,
+            "--keyserver HOST:PORT[,HOST:PORT...] (or KISEKI_KEYSERVER)",
+        )?
+        .split(',')
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .collect();
+        if addrs.is_empty() {
+            return Err(format!("{command}: --keyserver names no address"));
+        }
+        Ok(KeyserverTarget {
+            addrs,
+            ca: need(self.ca, "--ca PEM (or KISEKI_ADMIN_CA)")?,
+            cert: need(self.cert, "--cert PEM (or KISEKI_ADMIN_CERT)")?,
+            key: need(self.key, "--key PEM (or KISEKI_ADMIN_KEY)")?,
+        })
+    }
+}
+
+fn parse_keys_rotate(rest: &[String]) -> Result<Command, String> {
+    let mut flags = KeyserverFlags::from_env();
+    let mut reason = None;
+    let mut i = 0;
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            match rest[i].as_str() {
+                "--reason" => reason = Some(flag_value(rest, &mut i)?),
+                other => return Err(format!("unknown keys rotate option: {other}")),
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::KeysRotate {
+        reason: reason
+            .filter(|r| !r.trim().is_empty())
+            .ok_or("keys rotate requires --reason TEXT")?,
+        keyserver: flags.target("keys rotate")?,
+    })
+}
+
+fn parse_keys_shred(rest: &[String]) -> Result<Command, String> {
+    let tenant_id = rest
+        .first()
+        .filter(|id| !id.starts_with("--"))
+        .ok_or("keys shred requires <tenant-id>")?
+        .clone();
+    let mut flags = KeyserverFlags::from_env();
+    let mut yes = false;
+    let mut i = 1;
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            match rest[i].as_str() {
+                "--yes" => yes = true,
+                other => return Err(format!("unknown keys shred option: {other}")),
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::KeysShred {
+        tenant_id,
+        keyserver: flags.target("keys shred")?,
+        yes,
+    })
+}
+
 fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
     let sub = rest
         .first()
@@ -1877,26 +1969,18 @@ fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
         .get(1)
         .ok_or_else(|| format!("keys break-glass {sub} requires an argument"))?
         .clone();
-    let env = |k: &str| std::env::var(k).ok();
-    let (mut addr, mut ca, mut cert, mut key) = (
-        env("KISEKI_KEYSERVER"),
-        env("KISEKI_ADMIN_CA"),
-        env("KISEKI_ADMIN_CERT"),
-        env("KISEKI_ADMIN_KEY"),
-    );
+    let mut flags = KeyserverFlags::from_env();
     let (mut reason, mut answer, mut yes) = (None, None, false);
     let mut i = 2;
     while i < rest.len() {
-        match rest[i].as_str() {
-            "--keyserver" => addr = Some(flag_value(rest, &mut i)?),
-            "--ca" => ca = Some(flag_value(rest, &mut i)?),
-            "--cert" => cert = Some(flag_value(rest, &mut i)?),
-            "--key" => key = Some(flag_value(rest, &mut i)?),
-            "--reason" => reason = Some(flag_value(rest, &mut i)?),
-            "--acknowledge" => answer = Some(true),
-            "--object" => answer = Some(false),
-            "--yes" => yes = true,
-            other => return Err(format!("unknown keys break-glass option: {other}")),
+        if !flags.take(rest, &mut i)? {
+            match rest[i].as_str() {
+                "--reason" => reason = Some(flag_value(rest, &mut i)?),
+                "--acknowledge" => answer = Some(true),
+                "--object" => answer = Some(false),
+                "--yes" => yes = true,
+                other => return Err(format!("unknown keys break-glass option: {other}")),
+            }
         }
         i += 1;
     }
@@ -1924,18 +2008,106 @@ fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
         },
         other => return Err(format!("unknown keys break-glass step: {other}")),
     };
-    let need = |v: Option<String>, what: &str| {
-        v.ok_or_else(|| format!("keys break-glass requires {what}"))
-    };
     Ok(Command::KeysBreakGlass {
         step,
-        keyserver: KeyserverTarget {
-            addr: need(addr, "--keyserver HOST:PORT (or KISEKI_KEYSERVER)")?,
-            ca: need(ca, "--ca PEM (or KISEKI_ADMIN_CA)")?,
-            cert: need(cert, "--cert PEM (or KISEKI_ADMIN_CERT)")?,
-            key: need(key, "--key PEM (or KISEKI_ADMIN_KEY)")?,
-        },
+        keyserver: flags.target("keys break-glass")?,
         yes,
+    })
+}
+
+/// Run `call` on the key group's leader. A keyserver that cannot be reached,
+/// or that says it does not lead, has attempted nothing, so the next one is
+/// asked. Any other failure ends it: the change may have been made.
+fn on_key_leader<T, F>(
+    ks: &KeyserverTarget,
+    call: impl Fn(tonic::transport::Channel) -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    use kiseki_keymanager::{grpc::NOT_LEADER, keyserver_client as client};
+    // A round to confirm the leader (5 s), two audit records (15 s each) and
+    // the change (10 s).
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(50);
+    let cfg = client::KeyserverClientConfig {
+        addrs: ks.addrs.clone(),
+        ca_path: (&ks.ca).into(),
+        cert_path: (&ks.cert).into(),
+        key_path: (&ks.key).into(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(async {
+        let mut passed = Vec::new();
+        for addr in &ks.addrs {
+            let channel = match client::channel_waiting(&cfg, addr, LIMIT).await {
+                Ok(channel) => channel,
+                Err(e) => {
+                    passed.push(e);
+                    continue;
+                }
+            };
+            match call(channel).await {
+                Ok(answer) => return Ok(answer),
+                Err(s) if s.message() == NOT_LEADER => {
+                    passed.push(format!("keyserver {addr}: {NOT_LEADER}"));
+                }
+                Err(s) => return Err(format!("keyserver {addr}: {:?}: {}", s.code(), s.message())),
+            }
+        }
+        Err(passed.join("; "))
+    })
+}
+
+/// Rotate the system key (#367): new data is sealed under a new epoch, and
+/// every older one keeps opening what it sealed.
+fn run_keys_rotate(reason: &str, ks: &KeyserverTarget, json: bool) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    let epoch = on_key_leader(ks, |channel| async move {
+        pb::key_manager_service_client::KeyManagerServiceClient::new(channel)
+            .rotate_system_key(pb::RotateSystemKeyRequest {
+                triggered_by: reason.to_owned(),
+            })
+            .await?
+            .into_inner()
+            .new_epoch
+            .map(|e| e.value)
+            .ok_or_else(|| tonic::Status::internal("the keyserver named no epoch"))
+    })?;
+    Ok(if json {
+        format!(r#"{{"epoch":{epoch}}}"#)
+    } else {
+        format!(
+            "rotated the system key; the current epoch is {epoch}. Each node follows at its \
+             next check (KISEKI_MASTER_KEY_POLL_SECS): see `keys status` per node.\n"
+        )
+    })
+}
+
+/// Destroy the tenant's keys, as its admin (#363).
+fn run_keys_shred(tenant_id: &str, ks: &KeyserverTarget, json: bool) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    on_key_leader(ks, |channel| async move {
+        pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel)
+            .shred_tenant_keys(pb::TenantKeysRequest {
+                tenant_id: Some(pb::OrgId {
+                    value: tenant_id.to_owned(),
+                }),
+            })
+            .await
+    })?;
+    Ok(if json {
+        format!(
+            r#"{{"tenant_id":"{}","shredded":true}}"#,
+            json_escape(tenant_id)
+        )
+    } else {
+        format!(
+            "destroyed tenant {tenant_id}'s keys. A storage node that holds them in memory \
+             drops them at its next check.\n"
+        )
     })
 }
 
@@ -1946,37 +2118,11 @@ fn run_break_glass(
     json: bool,
 ) -> Result<String, String> {
     use kiseki_proto::v1 as pb;
-    let read = |path: &str| std::fs::read(path).map_err(|e| format!("read {path}: {e}"));
-    let (ca, cert, key) = (read(&ks.ca)?, read(&ks.cert)?, read(&ks.key)?);
-    let host = ks
-        .addr
-        .rsplit_once(':')
-        .map_or(ks.addr.as_str(), |(h, _)| h)
-        .trim_matches(['[', ']'])
-        .to_owned();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("runtime: {e}"))?;
-    rt.block_on(async {
-        let tls = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
-            .identity(tonic::transport::Identity::from_pem(cert, key))
-            .domain_name(host);
-        let channel = tonic::transport::Channel::from_shared(format!("https://{}", ks.addr))
-            .map_err(|e| format!("keyserver address {}: {e}", ks.addr))?
-            .tls_config(tls)
-            .map_err(|e| format!("keyserver TLS: {e}"))?
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(30))
-            .connect()
-            .await
-            .map_err(|e| format!("connect keyserver {}: {e}", ks.addr))?;
+    let (text, js) = on_key_leader(ks, |channel| async move {
         let mut client =
             pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel);
-        let status = |s: tonic::Status| format!("{:?}: {}", s.code(), s.message());
         let r = |request_id| pb::TenantShredRequestRef { request_id };
-        let (text, js) = match step {
+        Ok(match step {
             BreakGlassStep::Propose { tenant_id, reason } => {
                 let resp = client
                     .propose_tenant_shred(pb::ProposeTenantShredRequest {
@@ -1985,8 +2131,7 @@ fn run_break_glass(
                         }),
                         reason: reason.clone(),
                     })
-                    .await
-                    .map_err(status)?
+                    .await?
                     .into_inner();
                 (
                     format!(
@@ -2001,10 +2146,7 @@ fn run_break_glass(
                 )
             }
             BreakGlassStep::Approve { request_id } => {
-                client
-                    .approve_tenant_shred(r(*request_id))
-                    .await
-                    .map_err(status)?;
+                client.approve_tenant_shred(r(*request_id)).await?;
                 (
                     format!("approved break-glass shred request {request_id}\n"),
                     format!(r#"{{"request_id":{request_id},"approved":true}}"#),
@@ -2019,8 +2161,7 @@ fn run_break_glass(
                         request_id: *request_id,
                         acknowledge: *acknowledge,
                     })
-                    .await
-                    .map_err(status)?;
+                    .await?;
                 let word = if *acknowledge {
                     "acknowledged"
                 } else {
@@ -2034,8 +2175,7 @@ fn run_break_glass(
             BreakGlassStep::Execute { request_id } => {
                 let resp = client
                     .execute_tenant_shred(r(*request_id))
-                    .await
-                    .map_err(status)?
+                    .await?
                     .into_inner();
                 let how = if resp.acknowledged {
                     "acknowledged by the tenant"
@@ -2050,9 +2190,9 @@ fn run_break_glass(
                     ),
                 )
             }
-        };
-        Ok(if json { js } else { text })
-    })
+        })
+    })?;
+    Ok(if json { js } else { text })
 }
 
 fn parse_config(rest: &[String]) -> Result<Command, String> {
@@ -2628,23 +2768,22 @@ fn main() {
                 format_keys_status(&b)
             }
         }),
-        // As `keys shred`: the endpoint rotated a key that seals no data and
-        // recorded nothing (#367, I-A7).
-        Command::KeysRotate => Err(
-            "refused: a storage node cannot rotate the key data is sealed under. The \
-             keyserver does (RotateSystemKey, with a keyserver certificate), and no \
-             kiseki-admin command reaches it yet (#367)"
-                .into(),
-        ),
-        // D26a-iii: the HTTP endpoint never destroyed a key; it only
-        // recorded a shred that did not happen. Crypto-shred runs on the
-        // keyserver; `keys break-glass` reaches it.
-        Command::KeysShred { tenant_id, yes: _ } => Err(format!(
-            "keys shred: not available from kiseki-admin. Tenant `{tenant_id}`'s keys are \
-             destroyed on the keyserver: the tenant's own ShredTenantKeys, or the \
-             break-glass ProposeTenantShred / ApproveTenantShred / ExecuteTenantShred \
-             RPCs on TenantKeyStoreService; run those with `kiseki-admin keys break-glass`"
-        )),
+        Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
+        Command::KeysShred {
+            tenant_id,
+            keyserver,
+            yes,
+        } => {
+            let warning = format!(
+                "{RED}IRREVERSIBLE:{RESET} destroying tenant {tenant_id}'s keys makes all \
+                 its data unreadable, for everybody."
+            );
+            if yes || confirm_destructive(&warning, &tenant_id) {
+                run_keys_shred(&tenant_id, &keyserver, json)
+            } else {
+                Ok(format!("{YELLOW}cancelled{RESET}\n"))
+            }
+        }
         Command::KeysBreakGlass {
             step,
             keyserver,
@@ -3064,24 +3203,17 @@ fn format_drains(body: &str) -> String {
 }
 
 fn format_keys_status(body: &str) -> String {
-    let cur = json_u64(body, "current_epoch")
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "?".into());
-    let mut out = format!("\n{BOLD}Current epoch:{RESET} {cur}\n");
-    let epochs_arr = json_array_value(body, "epochs").unwrap_or("[]");
-    let epochs = json_array_elements(epochs_arr);
-    let _ = writeln!(
-        out,
-        "{BOLD}{:>6} {:<8} {}{RESET}",
-        "EPOCH", "CURRENT", "MIGRATED"
-    );
-    for e in &epochs {
+    let Some(current) = json_u64(body, "current_epoch") else {
+        return "\nThis node holds no system key: it refuses all data.\n".into();
+    };
+    let mut out = format!("\n{BOLD}Current epoch:{RESET} {current}\n");
+    let _ = writeln!(out, "{BOLD}{:>6} CURRENT{RESET}", "EPOCH");
+    for e in &json_array_elements(json_array_value(body, "epochs").unwrap_or("[]")) {
         let _ = writeln!(
             out,
-            "{:>6} {:<8} {}",
+            "{:>6} {}",
             json_u64(e, "epoch").unwrap_or(0),
             json_bool(e, "is_current").unwrap_or(false),
-            json_bool(e, "migration_complete").unwrap_or(false),
         );
     }
     out
@@ -3566,24 +3698,33 @@ mod tests {
     // --- D4: keys shred ------------------------------------------------
 
     #[test]
-    fn keys_shred_requires_tenant_id() {
-        let cmd = parse(&["keys", "shred", "TENANT-1"]).unwrap();
-        match cmd {
-            Command::KeysShred { tenant_id, yes } => {
-                assert_eq!(tenant_id, "TENANT-1");
-                assert!(!yes);
-            }
-            _ => panic!("expected KeysShred"),
+    fn keys_shred_names_a_tenant_and_a_keyserver() {
+        let on = [
+            "--keyserver",
+            "ks",
+            "--ca",
+            "a",
+            "--cert",
+            "c",
+            "--key",
+            "k",
+        ];
+        let with = |head: &[&str]| parse(&[head, &on].concat());
+        for (args, confirmed) in [
+            (&["keys", "shred", "TENANT-1"][..], false),
+            (&["keys", "shred", "TENANT-1", "--yes"], true),
+        ] {
+            let Command::KeysShred { tenant_id, yes, .. } = with(args).unwrap() else {
+                panic!("expected KeysShred");
+            };
+            assert_eq!((tenant_id.as_str(), yes), ("TENANT-1", confirmed));
         }
-        let cmd_yes = parse(&["keys", "shred", "TENANT-1", "--yes"]).unwrap();
-        match cmd_yes {
-            Command::KeysShred { tenant_id, yes } => {
-                assert_eq!(tenant_id, "TENANT-1");
-                assert!(yes);
-            }
-            _ => panic!("expected KeysShred with --yes"),
+        for bad in [&["keys", "shred"][..], &["keys", "shred", "T", "--now"]] {
+            assert!(with(bad).is_err(), "{bad:?}");
         }
-        assert!(parse(&["keys", "shred"]).is_err());
+        if std::env::var_os("KISEKI_KEYSERVER").is_none() {
+            assert!(parse(&["keys", "shred", "TENANT-1", "--yes"]).is_err());
+        }
     }
 
     /// D26a: each break-glass step parses with the keyserver flags; the
@@ -3593,7 +3734,7 @@ mod tests {
     fn keys_break_glass_parses_each_step() {
         let tls = [
             "--keyserver",
-            "127.0.0.1:7443",
+            "127.0.0.1:7443, ks-2:7443",
             "--ca",
             "ca.pem",
             "--cert",
@@ -3607,7 +3748,7 @@ mod tests {
             parse(&v)
         };
         let target = KeyserverTarget {
-            addr: "127.0.0.1:7443".into(),
+            addrs: vec!["127.0.0.1:7443".into(), "ks-2:7443".into()],
             ca: "ca.pem".into(),
             cert: "c.pem".into(),
             key: "k.pem".into(),

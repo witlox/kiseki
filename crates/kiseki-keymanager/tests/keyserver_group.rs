@@ -358,6 +358,44 @@ async fn wait_for(s: &OpenRaftKeyStore, e: KeyEpoch) -> [u8; 32] {
     .unwrap_or_else(|_| panic!("epoch {} did not arrive within 10s", e.0))
 }
 
+/// A leader whose peers are gone does not know yet that it no longer leads.
+/// It must say so before a rotation is recorded, not after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_without_a_majority_says_that_it_does_not_lead() {
+    let ca = test_ca("kiseki test cluster CA");
+    let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
+    let start = |id: u64| {
+        let tls = member_tls(&ca, &ca, &format!("keyserver-{id}"));
+        let peers = peers.clone();
+        async move { OpenRaftKeyStore::new(id, &peers, None, Some(tls)).await }
+    };
+    let formed = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(start(1), start(2), start(3))
+    })
+    .await
+    .expect("a 3-member key group did not form within 20s");
+    let mut stores = vec![formed.0.unwrap(), formed.1.unwrap(), formed.2.unwrap()];
+    let leader = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            for (i, s) in stores.iter().enumerate() {
+                if s.leads().await {
+                    return i;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("nobody leads");
+    let leader = stores.remove(leader);
+    for other in stores {
+        other.shutdown().await;
+    }
+    assert!(leader.is_leader().await, "it still takes itself for it");
+    assert!(!leader.leads().await);
+    leader.shutdown().await;
+}
+
 /// I-K21 "restored to full redundancy": a member that loses its disk
 /// rejoins empty, recovers every epoch from the group, and is again a
 /// voting replica — with it and one survivor the group still commits a

@@ -3239,9 +3239,10 @@ pub fn authorize_log_service(leaf: Option<&[u8]>, rpc: &str) -> Result<String, S
 
 /// The storage node's own `KeyManagerService` applies the role table the
 /// keyserver's delivering handler applies (`kiseki-keymanager/src/grpc.rs`,
-/// ADR-007 amendment): `RotateSystemKey` admits a keyserver certificate,
-/// `FetchMasterKey` a fabric node, `CurrentEpoch` and `Health` either. An
-/// RPC outside the table is refused. Before 2026-12-20 the node's instance
+/// ADR-007 amendment): `FetchMasterKey` admits a fabric node,
+/// `CurrentEpoch` and `Health` a keyserver too. An RPC outside the table is
+/// refused, `RotateSystemKey` among them: only the keyserver rotates, for a
+/// cluster admin. Before 2026-12-20 the node's instance
 /// checked nothing (`delivering: false`), so a tenant certificate could
 /// rotate the node's system key.
 ///
@@ -3254,7 +3255,6 @@ pub fn authorize_key_service(leaf: Option<&[u8]>, rpc: &str) -> Result<String, S
         Status::permission_denied("KeyManagerService: client certificate required")
     })?;
     let roles: &[&str] = match rpc {
-        "RotateSystemKey" => &[ROLE_KEYSERVER],
         "FetchMasterKey" => &[ROLE_FABRIC],
         "CurrentEpoch" | "Health" => &[ROLE_FABRIC, ROLE_KEYSERVER],
         _ => &[],
@@ -3628,7 +3628,7 @@ mod tests {
         for rpc in ["Health", "CurrentEpoch", "FetchMasterKey"] {
             assert!(authorize_key_service(Some(&node), rpc).is_ok(), "{rpc}");
         }
-        assert!(authorize_key_service(Some(&keyserver), "RotateSystemKey").is_ok());
+        assert!(authorize_key_service(Some(&keyserver), "RotateSystemKey").is_err());
         assert!(authorize_key_service(Some(&keyserver), "CurrentEpoch").is_ok());
         assert_eq!(
             authorize_key_service(Some(&node), "RotateSystemKey")

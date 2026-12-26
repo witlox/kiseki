@@ -1,0 +1,11 @@
+--- a/crates/kiseki-keymanager/src/raft/openraft_store.rs
++++ b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+@@ -525,7 +525,7 @@
+         let confirmed = self
+             .raft
+             .ensure_linearizable(openraft::ReadPolicy::ReadIndex);
+-        self.is_leader().await && matches!(tokio::time::timeout(LIMIT, confirmed).await, Ok(Ok(_)))
++        self.is_leader().await && matches!(tokio::time::timeout(LIMIT, confirmed).await, _)
+     }
+ 
+     async fn rotate(&self) -> Result<KeyEpoch, KeyManagerError> {

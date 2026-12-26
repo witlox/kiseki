@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -130,7 +130,7 @@
+                 if uri.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("spiffe:")))
+         })
+     });
+-    if spiffe || subject_cn(cert_der).is_none_or(|cn| cn.trim().is_empty()) {
++    if spiffe {
+         return None;
+     }
+     admin_identity(cert_der)
