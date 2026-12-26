@@ -1,0 +1,18 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2533,12 +2533,12 @@
+         let upload = multiparts.get_mut(upload_id).map(|(upload, _)| upload);
+         let upload =
+             upload.ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
++        if let Some(listed) = listed {
++            upload.choose(listed)?;
++        }
+         let tried = upload.object.as_ref();
+         if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
+             return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+-        }
+-        if let Some(listed) = listed {
+-            upload.choose(listed)?;
+         }
+         Ok((upload.parts.clone(), upload.last_sent().cloned()))
+     }

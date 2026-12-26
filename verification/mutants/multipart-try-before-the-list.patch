@@ -1,0 +1,15 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2537,10 +2537,11 @@
+         if tried.is_some_and(|(_, tried)| tried.as_deref() != name) {
+             return Err(CompositionError::MultipartNotFound(upload_id.to_owned()));
+         }
++        let last = upload.last_sent().cloned();
+         if let Some(listed) = listed {
+             upload.choose(listed)?;
+         }
+-        Ok((upload.parts.clone(), upload.last_sent().cloned()))
++        Ok((upload.parts.clone(), last))
+     }
+ 
+     /// Every try that the log may still take, or has.

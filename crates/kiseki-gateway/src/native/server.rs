@@ -35,7 +35,9 @@ use kiseki_proto::v1::native as np;
 use tonic::Status;
 
 use crate::error::GatewayError;
-use crate::ops::{GatewayOps, ReadRequest, WriteConditional, WriteRequest, WriteSurface};
+use crate::ops::{
+    GatewayOps, ListedPart, ReadRequest, WriteConditional, WriteRequest, WriteSurface,
+};
 
 use super::lease_store::{AcquireOutcome, LeaseStore, ReleaseOutcome, RenewOutcome};
 use super::proxy_client::ProxyClient;
@@ -1354,14 +1356,14 @@ impl ServerImpl {
     }
 
     /// Native `CompleteMultipart` handler — finalises a multipart
-    /// upload. The object is every part uploaded, in the order of their
-    /// numbers, written as one composition. The request's part list is not
-    /// looked at: a gap or an `ETag` that does not match is not refused.
+    /// upload. The object is the parts that the request lists, by their
+    /// numbers, ascending, and the `ETag`s that the client was told; a
+    /// request that lists none means every part.
     ///
     /// # Errors
     /// `Status::InvalidArgument` for malformed control / `upload_id`,
-    /// or when a part's data is gone; `Status::PermissionDenied` on SAN
-    /// mismatch; `Status::NotFound` for an unknown `upload_id`;
+    /// when a part's data is gone, or for a list that does not fit the
+    /// upload; `Status::PermissionDenied` on SAN mismatch; `Status::NotFound` for an unknown `upload_id`;
     /// `Status::Unavailable` on gateway-side write failure.
     pub async fn complete_multipart(
         &self,
@@ -1384,9 +1386,19 @@ impl ServerImpl {
         let upload_id = self
             .open_upload_id(principal, &req.upload_id, &tenant)
             .await?;
+        // A client that lists nothing means every part.
+        let listed = |part: np::PartEtag| {
+            let etag = part.etag.unwrap_or_default().value;
+            ListedPart {
+                number: part.part_number,
+                etag: String::from_utf8_lossy(&etag).into_owned(),
+            }
+        };
+        let parts: Vec<ListedPart> = req.parts.into_iter().map(listed).collect();
+        let parts = (!parts.is_empty()).then_some(parts.as_slice());
         let comp = self
             .ops
-            .complete_multipart(&upload_id, None)
+            .complete_parts(&upload_id, None, parts)
             .await
             .map_err(map_gateway_error)?;
         self.count_unattributed(unattributed, cf, tenant);
@@ -2235,6 +2247,49 @@ mod tests {
             )
             .await
             .expect("a write carrying workflow_ref passes");
+    }
+
+    /// The object has the parts that the client lists, each with the `ETag`
+    /// that it was told.
+    #[tokio::test]
+    async fn a_native_completion_takes_the_parts_that_it_lists() {
+        let (gw, server) = make_server();
+        register_namespace(&gw).await;
+        let who = anon_principal();
+        let init = np::InitMultipartRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: "mp".into(),
+        };
+        let upload_id = server.init_multipart(&who, init).await.unwrap().upload_id;
+        let mut parts = Vec::new();
+        for (part_number, data) in [(1, "one."), (2, "two."), (3, "three.")] {
+            let header = np::PutPartHeader {
+                control: Some(ctrl()),
+                upload_id: upload_id.clone(),
+                part_number,
+            };
+            let put = server.put_part_buffered(&who, header, data.into()).await;
+            let etag = put.unwrap().etag;
+            parts.push(np::PartEtag { part_number, etag });
+        }
+        let complete = |parts: &[np::PartEtag]| np::CompleteMultipartRequest {
+            control: Some(ctrl()),
+            upload_id: upload_id.clone(),
+            parts: parts.to_vec(),
+        };
+        let mut wrong = parts.clone();
+        wrong[2].etag = wrong[0].etag.clone();
+        let refused = server.complete_multipart(&who, complete(&wrong)).await;
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
+        let listed = [parts[0].clone(), parts[2].clone()];
+        let made = server.complete_multipart(&who, complete(&listed)).await;
+        let id = comp_from_proto(made.unwrap().composition_id.as_ref()).unwrap();
+        let object = kiseki_composition::composition::CompositionOps::get(
+            gw.compositions_handle().as_ref(),
+            id,
+        );
+        assert_eq!(object.unwrap().size, 10);
     }
 
     /// I-NG19 on multipart (adversary F1): a required tenant's upload

@@ -50,3 +50,22 @@ pub fn assert_audit_event_for_tenant(
          it, so an empty log means the production path emitted nothing.",
     );
 }
+
+/// The id in the answer to a `CreateMultipartUpload`: a UUID, so nothing in it
+/// is escaped.
+pub fn upload_id_in(answer: &str) -> String {
+    let id = answer.split_once("<UploadId>").and_then(|(_, rest)| {
+        let (id, _) = rest.split_once("</UploadId>")?;
+        Some(id.to_owned())
+    });
+    id.unwrap_or_else(|| panic!("no upload id in {answer}"))
+}
+
+/// The body of a `CompleteMultipartUpload` with these parts: number and `ETag`.
+pub fn part_list(parts: &std::collections::BTreeMap<usize, String>) -> String {
+    let part = |(number, etag): (&usize, &String)| {
+        format!("<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>")
+    };
+    let parts: String = parts.iter().map(part).collect();
+    format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>")
+}

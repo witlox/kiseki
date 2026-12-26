@@ -54,6 +54,11 @@ pub enum CompositionError {
     #[error("multipart upload changed meanwhile: {0}")]
     MultipartChanged(String),
 
+    /// The upload has no part with this number and the content that the
+    /// client names.
+    #[error("the upload has no part {0} with this ETag")]
+    PartNotFound(u32),
+
     /// Version not found.
     #[error("version not found: {0:?} v{1}")]
     VersionNotFound(CompositionId, u64),

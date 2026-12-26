@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1549,6 +1549,7 @@
+         let placed = |p: &kiseki_composition::multipart::MultipartPart| {
+             (p.chunk_id, self.placement_of(&p.chunk_id))
+         };
++        let parts = (parts.len() < 100_000).then(|| self.compositions.multipart_parts(upload_id)).unwrap_or(parts);
+         let part_chunks: Vec<ChunkAt> = parts.iter().map(placed).collect();
+         self.parts_still_held(&part_chunks).await?;
+ 

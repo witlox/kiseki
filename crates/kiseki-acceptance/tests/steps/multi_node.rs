@@ -1061,13 +1061,11 @@ async fn when_same_small_body_inline_and_uploaded(w: &mut KisekiWorld) {
         let inline = answer(put).headers()["etag"].to_str().unwrap().to_owned();
         let up = url(&new);
         let created = answer(n1.http.post(format!("{up}?uploads")).send().await);
-        let json: serde_json::Value = created.json().await.expect("JSON");
-        let id = json["uploadId"].as_str().expect("uploadId").to_owned();
+        let id = super::helpers::upload_id_in(&created.text().await.expect("a body"));
         let part = n1.http.put(format!("{up}?partNumber=1&uploadId={id}"));
         answer(part.body(body.clone()).send().await);
         let done = n1.http.post(format!("{up}?uploadId={id}")).send().await;
-        let json: serde_json::Value = answer(done).json().await.expect("JSON");
-        let uploaded = json["etag"].as_str().expect("etag").to_owned();
+        let uploaded = answer(done).headers()["etag"].to_str().unwrap().to_owned();
         [inline, uploaded].map(|etag| etag.replace('"', ""))
     };
     let (inline, chunk) = (chunks_of(w, &etags[0]).await, chunks_of(w, &etags[1]).await);
@@ -3689,11 +3687,8 @@ async fn when_multipart_through_each_node(w: &mut KisekiWorld) {
                 .unwrap_or_else(|e| panic!("{what} on node-{id}: {e}"))
         };
         let created = http.post(format!("{url}?uploads")).send().await;
-        let json: serde_json::Value = ok("CreateMultipartUpload", created)
-            .json()
-            .await
-            .expect("upload JSON");
-        let upload = json["uploadId"].as_str().expect("uploadId").to_owned();
+        let created = ok("CreateMultipartUpload", created).text().await;
+        let upload = super::helpers::upload_id_in(&created.expect("a body"));
         let part = http
             .put(format!("{url}?partNumber=1&uploadId={upload}"))
             .body(format!("body-{key}"))
@@ -4431,15 +4426,11 @@ async fn when_multipart_to_key_on_node(
         "CreateMultipartUpload on node-{node_id}: {}",
         resp.status(),
     );
-    let json: serde_json::Value = resp.json().await.expect("upload_id JSON");
-    let upload_id = json
-        .get("uploadId")
-        .and_then(|v| v.as_str())
-        .expect("uploadId")
-        .to_owned();
+    let upload_id = super::helpers::upload_id_in(&resp.text().await.expect("a body"));
 
     // Split body into `parts` slices — last takes the remainder.
     let chunk = body.len() / parts;
+    let mut listed = std::collections::BTreeMap::new();
     for i in std::iter::once(parts).chain((1..=parts).rev()) {
         let end = if i == parts { body.len() } else { i * chunk };
         let part_body = &body[(i - 1) * chunk..end];
@@ -4455,6 +4446,7 @@ async fn when_multipart_to_key_on_node(
             "UploadPart {i} on node-{node_id}: {}",
             resp.status(),
         );
+        listed.insert(i, resp.headers()["etag"].to_str().unwrap().to_owned());
     }
 
     // CompleteMultipartUpload — POST /<bucket>/<key>?uploadId=...
@@ -4463,6 +4455,7 @@ async fn when_multipart_to_key_on_node(
     let resp = node
         .http
         .post(format!("{url}?uploadId={upload_id}"))
+        .body(super::helpers::part_list(&listed))
         .send()
         .await
         .expect("CompleteMultipartUpload");

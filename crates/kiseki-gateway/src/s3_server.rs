@@ -20,7 +20,7 @@ use axum::Router;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 
 use crate::error::GatewayError;
-use crate::ops::GatewayOps;
+use crate::ops::{GatewayOps, ListedPart};
 use crate::s3::{
     AbortMultipartUploadRequest, CompleteMultipartUploadRequest, CreateMultipartUploadRequest,
     DeleteObjectRequest, GetObjectRequest, PutObjectRequest, S3Gateway, UploadPartRequest,
@@ -513,6 +513,15 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     let auth_tenant = state.resolve_auth_tenant(&axum::http::Method::PUT, &original_uri, &headers);
     let tenant_label = tenant_label_from_auth(auth_tenant);
 
+    // The framing would be stored as content, and acknowledged.
+    if is_framed(&headers) {
+        return s3_error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "a body with Content-Encoding aws-chunked is not supported",
+        );
+    }
+
     // If uploadId + partNumber present, this is UploadPart.
     if let (Some(upload_id), Some(part_number)) = (params.upload_id, params.part_number) {
         let req = UploadPartRequest {
@@ -978,7 +987,8 @@ fn build_get_response_with_headers(
 fn s3_error_response(status: StatusCode, code: &str, message: &str) -> axum::response::Response {
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <Error><Code>{code}</Code><Message>{message}</Message></Error>"
+         <Error><Code>{code}</Code><Message>{}</Message></Error>",
+        xml_text(message)
     );
     (status, [("content-type", "application/xml")], xml).into_response()
 }
@@ -1016,6 +1026,152 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
     }
 }
 
+/// `name` with a field for each pair, as the S3 API answers.
+fn xml_result(name: &str, fields: &[(&str, &str)]) -> String {
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <{name} xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+    );
+    for (field, value) in fields {
+        xml.extend(["<", field, ">", &xml_text(value), "</", field, ">"]);
+    }
+    xml.extend(["</", name, ">"]);
+    xml
+}
+
+/// `text` as it stands in an element.
+fn xml_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            // A parser reads a bare one as a line feed or a space.
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            // XML has no way to say these.
+            '\0'..' ' | '\u{fffe}' | '\u{ffff}' => out.push(char::REPLACEMENT_CHARACTER),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The most that a list of 10,000 parts can take, with checksums.
+const MAX_PART_LIST: usize = 4 * 1024 * 1024;
+
+/// What an S3 client is told that sends a wrong list of parts.
+type ListError = (&'static str, &'static str);
+const MALFORMED: ListError = ("MalformedXML", "the list of parts cannot be read");
+
+/// The parts in the body of a `CompleteMultipartUpload`, or the S3 error for
+/// it. `None` if there is no body: all parts then.
+async fn listed_parts(body: axum::body::Body) -> Result<Option<Vec<ListedPart>>, ListError> {
+    let body = axum::body::to_bytes(body, MAX_PART_LIST).await;
+    let body = body.map_err(|_| MALFORMED)?;
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&body).map_err(|_| MALFORMED)?;
+    let parts = read_list(text).filter(|p| !p.is_empty()).ok_or(MALFORMED)?;
+    if !parts.windows(2).all(|two| two[0].number < two[1].number) {
+        return Err((
+            "InvalidPartOrder",
+            "the parts are not in the order of their numbers",
+        ));
+    }
+    Ok(Some(parts))
+}
+
+/// The `Part`s of a `CompleteMultipartUpload`, `None` if it is not one. In one
+/// pass: anybody can send a list that a reader which keeps a tree of it, or
+/// looks at its attributes, pays for with gigabytes or seconds.
+fn read_list(text: &str) -> Option<Vec<ListedPart>> {
+    use quick_xml::escape::resolve_predefined_entity;
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(text);
+    let (mut depth, mut roots, mut in_part) = (0_usize, 0, false);
+    let mut parts = Vec::new();
+    // The number and the `ETag` of the part that is open, and which of the two
+    // the text belongs to.
+    let (mut fields, mut open) = ([String::new(), String::new()], None);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(tag) => {
+                depth += 1;
+                let name = tag.local_name();
+                match (depth, name.as_ref()) {
+                    (1, b"CompleteMultipartUpload") => roots += 1,
+                    (1, _) => return None,
+                    (2, name) => {
+                        in_part = name == b"Part";
+                        fields.iter_mut().for_each(String::clear);
+                    }
+                    (3, b"PartNumber") if in_part => open = Some(0),
+                    (3, b"ETag") if in_part => open = Some(1),
+                    _ => {}
+                }
+            }
+            Event::End(_) => {
+                depth -= 1;
+                match depth {
+                    2 => open = None,
+                    1 if in_part => parts.push(ListedPart {
+                        number: fields[0].trim().parse().ok()?,
+                        etag: fields[1].trim().trim_matches('"').to_owned(),
+                    }),
+                    _ => {}
+                }
+            }
+            // An element without content: a list, or a part, has some.
+            Event::Empty(tag) => {
+                if depth == 0 || (depth == 1 && tag.local_name().as_ref() == b"Part") {
+                    return None;
+                }
+            }
+            Event::Text(text) => {
+                if let Some(open) = open.filter(|_| depth == 3) {
+                    fields[open].push_str(&text.decode().ok()?);
+                }
+            }
+            Event::CData(text) => {
+                if let Some(open) = open.filter(|_| depth == 3) {
+                    fields[open].push_str(&text.decode().ok()?);
+                }
+            }
+            Event::GeneralRef(name) => {
+                let one = name.resolve_char_ref().ok()?;
+                let named = name.decode().ok()?;
+                if let Some(open) = open.filter(|_| depth == 3) {
+                    match one {
+                        Some(c) => fields[open].push(c),
+                        None => fields[open].push_str(resolve_predefined_entity(&named)?),
+                    }
+                }
+            }
+            Event::DocType(_) => return None,
+            Event::Decl(_) | Event::PI(_) | Event::Comment(_) => {}
+            Event::Eof => return (depth == 0 && roots == 1).then_some(parts),
+        }
+    }
+}
+
+/// Whether the body has the framing of `aws-chunked` in it: sizes, signatures
+/// and trailers between the bytes of the object.
+fn is_framed(headers: &HeaderMap) -> bool {
+    let has = |name, what: fn(&str) -> bool| {
+        let mut all = headers.get_all(name).iter();
+        all.any(|v| v.to_str().is_ok_and(what))
+    };
+    has("content-encoding", |v| {
+        let mut all = v.split(',').map(str::trim);
+        all.any(|e| e.eq_ignore_ascii_case("aws-chunked"))
+    }) || has("x-amz-content-sha256", |v| v.starts_with("STREAMING-"))
+}
+
 /// Query params for POST — distinguishes `CreateMultipartUpload` from `CompleteMultipartUpload`.
 #[derive(serde::Deserialize, Default)]
 struct PostParams {
@@ -1030,6 +1186,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<PostParams>,
     headers: HeaderMap,
+    body: axum::body::Body,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
     let request_scheme = request_scheme_from_uri_and_headers(&original_uri, &headers);
@@ -1042,6 +1199,36 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     let auth_tenant = state.resolve_auth_tenant(&axum::http::Method::POST, &original_uri, &headers);
     let tenant_label = tenant_label_from_auth(auth_tenant);
 
+    let refused = |e| match e {
+        GatewayError::LeaderUnavailable {
+            shard_id,
+            leader_hint,
+        } => leader_unavailable_response(
+            &axum::http::Method::POST,
+            &request_scheme,
+            &request_path_and_query,
+            shard_id,
+            leader_hint,
+            &state.peer_s3_addrs,
+            state.stale_leader_redirects_total.as_deref(),
+            &tenant_label,
+        ),
+        GatewayError::ForwardToLeader {
+            shard_id,
+            leader_node_id,
+        } => leader_unavailable_response(
+            &axum::http::Method::POST,
+            &request_scheme,
+            &request_path_and_query,
+            shard_id,
+            Some(leader_node_id.0),
+            &state.peer_s3_addrs,
+            state.stale_leader_redirects_total.as_deref(),
+            &tenant_label,
+        ),
+        e => gateway_error_fallback(e),
+    };
+
     // POST ?uploads → CreateMultipartUpload
     if params.uploads.is_some() {
         let req = CreateMultipartUploadRequest {
@@ -1051,36 +1238,18 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
         return match state.gateway.create_multipart_upload(&req).await {
             Ok(resp) => (
                 StatusCode::OK,
-                axum::Json(serde_json::json!({ "uploadId": resp.upload_id })),
+                [("content-type", "application/xml")],
+                xml_result(
+                    "InitiateMultipartUploadResult",
+                    &[
+                        ("Bucket", &bucket),
+                        ("Key", &key),
+                        ("UploadId", &resp.upload_id),
+                    ],
+                ),
             )
                 .into_response(),
-            Err(GatewayError::LeaderUnavailable {
-                shard_id,
-                leader_hint,
-            }) => leader_unavailable_response(
-                &axum::http::Method::POST,
-                &request_scheme,
-                &request_path_and_query,
-                shard_id,
-                leader_hint,
-                &state.peer_s3_addrs,
-                state.stale_leader_redirects_total.as_deref(),
-                &tenant_label,
-            ),
-            Err(GatewayError::ForwardToLeader {
-                shard_id,
-                leader_node_id,
-            }) => leader_unavailable_response(
-                &axum::http::Method::POST,
-                &request_scheme,
-                &request_path_and_query,
-                shard_id,
-                Some(leader_node_id.0),
-                &state.peer_s3_addrs,
-                state.stale_leader_redirects_total.as_deref(),
-                &tenant_label,
-            ),
-            Err(e) => gateway_error_fallback(e),
+            Err(e) => refused(e),
         };
     }
 
@@ -1091,49 +1260,42 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     // are addressable by their URL key. That asymmetry would silently
     // break GET/DELETE/LIST for the multipart-upload code path.
     if let Some(upload_id) = params.upload_id {
+        let parts = match listed_parts(body).await {
+            Ok(parts) => parts,
+            Err((code, why)) => return s3_error_response(StatusCode::BAD_REQUEST, code, why),
+        };
         let req = CompleteMultipartUploadRequest {
             tenant_id: state.fallback_tenant,
             namespace_id: ns_id,
             upload_id,
-            key: Some(key),
+            key: Some(key.clone()),
+            parts,
         };
         return match state.gateway.complete_multipart_upload(&req).await {
             Ok(resp) => (
                 StatusCode::OK,
-                [("etag", format!("\"{}\"", resp.etag))],
-                axum::Json(serde_json::json!({ "etag": resp.etag })),
+                [
+                    ("content-type", "application/xml".to_owned()),
+                    ("etag", format!("\"{}\"", resp.etag)),
+                ],
+                xml_result(
+                    "CompleteMultipartUploadResult",
+                    &[
+                        ("Location", &format!("/{bucket}/{key}")),
+                        ("Bucket", &bucket),
+                        ("Key", &key),
+                        ("ETag", &format!("\"{}\"", resp.etag)),
+                    ],
+                ),
             )
                 .into_response(),
+            Err(GatewayError::InvalidArgument(msg)) => {
+                s3_error_response(StatusCode::BAD_REQUEST, "InvalidPart", &msg)
+            }
             Err(GatewayError::NotFound(msg)) => {
                 s3_error_response(StatusCode::NOT_FOUND, "NoSuchUpload", &msg)
             }
-            Err(GatewayError::LeaderUnavailable {
-                shard_id,
-                leader_hint,
-            }) => leader_unavailable_response(
-                &axum::http::Method::POST,
-                &request_scheme,
-                &request_path_and_query,
-                shard_id,
-                leader_hint,
-                &state.peer_s3_addrs,
-                state.stale_leader_redirects_total.as_deref(),
-                &tenant_label,
-            ),
-            Err(GatewayError::ForwardToLeader {
-                shard_id,
-                leader_node_id,
-            }) => leader_unavailable_response(
-                &axum::http::Method::POST,
-                &request_scheme,
-                &request_path_and_query,
-                shard_id,
-                Some(leader_node_id.0),
-                &state.peer_s3_addrs,
-                state.stale_leader_redirects_total.as_deref(),
-                &tenant_label,
-            ),
-            Err(e) => gateway_error_fallback(e),
+            Err(e) => refused(e),
         };
     }
 
@@ -2805,10 +2967,11 @@ mod tests {
                 leader_node_id: self.leader_node_id,
             })
         }
-        async fn complete_multipart(
+        async fn complete_parts(
             &self,
             _upload_id: &str,
             _name: Option<&str>,
+            _parts: Option<&[ListedPart]>,
         ) -> Result<kiseki_common::ids::CompositionId, crate::error::GatewayError> {
             Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
@@ -2889,10 +3052,11 @@ mod tests {
                 leader_hint: self.leader_hint,
             })
         }
-        async fn complete_multipart(
+        async fn complete_parts(
             &self,
             _upload_id: &str,
             _name: Option<&str>,
+            _parts: Option<&[ListedPart]>,
         ) -> Result<kiseki_common::ids::CompositionId, crate::error::GatewayError> {
             Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
@@ -3311,32 +3475,94 @@ mod tests {
         }
     }
 
+    /// An upload of `mp` in bucket `b`, over HTTP.
+    struct Upload {
+        app: Router,
+        id: String,
+    }
+
+    impl Upload {
+        async fn start() -> Self {
+            let (gw, _keys) = crate::test_keys::gateway(namespace_from_bucket("b"));
+            let app = s3_router(
+                crate::s3::S3Gateway::new(Arc::new(gw)),
+                crate::test_keys::tenant(),
+            );
+            let mut upload = Self {
+                app,
+                id: String::new(),
+            };
+            let started = upload.send("POST", "/b/mp?uploads", "").await.2;
+            upload.id = field(&started, "UploadId");
+            upload
+        }
+
+        async fn send(&self, method: &str, uri: &str, body: &str) -> (StatusCode, String, String) {
+            let req = Request::builder().method(method).uri(uri);
+            let req = req.body(Body::from(body.to_owned())).unwrap();
+            let (head, body) = self.app.clone().oneshot(req).await.unwrap().into_parts();
+            let etag = head.headers.get("etag").map(|v| v.to_str().unwrap());
+            let etag = etag.unwrap_or_default().to_owned();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            (head.status, etag, String::from_utf8(body.to_vec()).unwrap())
+        }
+
+        async fn part(&self, number: u32, content: &str) -> String {
+            let uri = format!("/b/mp?partNumber={number}&uploadId={}", self.id);
+            let (status, etag, _) = self.send("PUT", &uri, content).await;
+            assert_eq!(status, StatusCode::OK);
+            etag
+        }
+
+        /// The status, and the error's code or nothing.
+        async fn complete(&self, body: &str) -> (StatusCode, String) {
+            let uri = format!("/b/mp?uploadId={}", self.id);
+            let (status, _, answer) = self.send("POST", &uri, body).await;
+            let refused = answer.contains("<Error>");
+            (
+                status,
+                if refused {
+                    field(&answer, "Code")
+                } else {
+                    String::new()
+                },
+            )
+        }
+
+        /// The object, once there is one.
+        async fn object(&self) -> Option<String> {
+            let (status, _, body) = self.send("GET", "/b/mp", "").await;
+            (status == StatusCode::OK).then_some(body)
+        }
+    }
+
+    fn field(xml: &str, name: &str) -> String {
+        let xml = roxmltree::Document::parse(xml).unwrap();
+        let mut all = xml.descendants();
+        let field = all.find(|n| n.tag_name().name() == name).unwrap();
+        field.text().unwrap().to_owned()
+    }
+
+    /// As the AWS SDKs write it.
+    fn list(parts: &[(u32, &str)]) -> String {
+        let part = |(number, etag): &(u32, &str)| {
+            let etag = etag.replace('"', "&quot;");
+            format!("<Part><ETag>{etag}</ETag><PartNumber>{number}</PartNumber></Part>")
+        };
+        let parts: String = parts.iter().map(part).collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             {parts}</CompleteMultipartUpload>"
+        )
+    }
+
     /// Clients send parts side by side, and send one again when the answer is
     /// lost. The object has each part once, in the order of their numbers; of
     /// two with the same number, the later one.
     #[tokio::test(flavor = "multi_thread")]
     async fn parts_make_the_object_in_the_order_of_their_numbers() {
-        let ns = namespace_from_bucket("b");
-        let (gw, _keys) = crate::test_keys::gateway(ns);
-        let gw = Arc::new(gw);
-        let app = s3_router(
-            crate::s3::S3Gateway::new(Arc::clone(&gw)),
-            crate::test_keys::tenant(),
-        );
-        let send = |method: &'static str, uri: String, body: &'static str| {
-            let app = app.clone();
-            async move {
-                let req = Request::builder().method(method).uri(uri);
-                let answer = app.oneshot(req.body(Body::from(body)).unwrap());
-                let (head, body) = answer.await.unwrap().into_parts();
-                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-                assert_eq!(head.status, StatusCode::OK);
-                String::from_utf8(body.to_vec()).unwrap()
-            }
-        };
-        let started = send("POST", "/b/mp?uploads".into(), "").await;
-        let started: serde_json::Value = serde_json::from_str(&started).unwrap();
-        let id = started["uploadId"].as_str().unwrap();
+        let upload = Upload::start().await;
         for (number, part) in [
             (10, "ten."),
             (2, "old."),
@@ -3344,11 +3570,175 @@ mod tests {
             (2, "two, again."),
             (10, "ten."),
         ] {
-            let uri = format!("/b/mp?partNumber={number}&uploadId={id}");
-            send("PUT", uri, part).await;
+            upload.part(number, part).await;
         }
-        send("POST", format!("/b/mp?uploadId={id}"), "").await;
-        let object = send("GET", "/b/mp".into(), "").await;
-        assert_eq!(object, "one.two, again.ten.");
+        assert_eq!(upload.complete("").await.0, StatusCode::OK);
+        assert_eq!(upload.object().await.unwrap(), "one.two, again.ten.");
+    }
+
+    /// The object has the parts that the client lists, and no others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_client_says_which_parts_make_the_object() {
+        let upload = Upload::start().await;
+        let one = upload.part(1, "one.").await;
+        upload.part(2, "two.").await;
+        let three = upload.part(3, "three.").await;
+        let done = upload.complete(&list(&[(1, &one), (3, &three)])).await;
+        assert_eq!(done.0, StatusCode::OK, "{done:?}");
+        assert_eq!(upload.object().await.unwrap(), "one.three.");
+    }
+
+    /// A client sends a part again with other content, and the first send
+    /// arrives after the second. The client has the `ETag` of the second.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_that_the_client_did_not_mean_makes_no_object() {
+        let upload = Upload::start().await;
+        let one = upload.part(1, "one.").await;
+        let two = upload.part(2, "new.").await;
+        upload.part(2, "old.").await;
+        let meant = list(&[(1, &one), (2, &two)]);
+        let refused = (StatusCode::BAD_REQUEST, "InvalidPart".to_owned());
+        assert_eq!(upload.complete(&meant).await, refused);
+        assert_eq!(upload.object().await, None);
+        upload.part(2, "new.").await;
+        assert_eq!(upload.complete(&meant).await.0, StatusCode::OK);
+        assert_eq!(upload.object().await.unwrap(), "one.new.");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_that_does_not_fit_the_upload_changes_nothing() {
+        let upload = Upload::start().await;
+        let one = &upload.part(1, "one.").await;
+        let two = &upload.part(2, "two.").await;
+        let open = list(&[(1, one)]).replace("</CompleteMultipartUpload>", "");
+        let other = list(&[(1, one)]).replace("CompleteMultipartUpload", "Other");
+        for (body, code) in [
+            (list(&[(1, one), (3, two)]), "InvalidPart"),
+            (list(&[(1, two)]), "InvalidPart"),
+            (list(&[(1, "\"not hex\"")]), "InvalidPart"),
+            (list(&[(2, two), (1, one)]), "InvalidPartOrder"),
+            (list(&[(1, one), (1, one)]), "InvalidPartOrder"),
+            (list(&[]), "MalformedXML"),
+            (
+                list(&[(1, one)]).replace("PartNumber", "Number"),
+                "MalformedXML",
+            ),
+            (open, "MalformedXML"),
+            (other, "MalformedXML"),
+            (" ".repeat(MAX_PART_LIST + 1), "MalformedXML"),
+        ] {
+            let refused = (StatusCode::BAD_REQUEST, code.to_owned());
+            assert_eq!(upload.complete(&body).await, refused, "{body:.300}");
+        }
+        assert_eq!(upload.object().await, None);
+        let both = list(&[(1, one), (2, two)]);
+        assert_eq!(upload.complete(&both).await.0, StatusCode::OK);
+        assert_eq!(upload.object().await.unwrap(), "one.two.");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_has_a_number_from_1_to_10000() {
+        let upload = Upload::start().await;
+        for (number, status) in [
+            (0, StatusCode::BAD_REQUEST),
+            (1, StatusCode::OK),
+            (10_000, StatusCode::OK),
+            (10_001, StatusCode::BAD_REQUEST),
+        ] {
+            let uri = format!("/b/mp?partNumber={number}&uploadId={}", upload.id);
+            let (got, ..) = upload.send("PUT", &uri, "part").await;
+            assert_eq!(got, status, "part {number}");
+        }
+    }
+
+    /// A list as other clients may write it: a prefix, fields that we do not
+    /// know, one of them with the name of another, and every way to quote.
+    #[test]
+    fn a_list_is_read_however_it_is_written() {
+        let list = "<?xml version='1.0'?><!-- c --><s:CompleteMultipartUpload \
+            xmlns:s='http://s3.amazonaws.com/doc/2006-03-01/'>\n <s:Part>\n\
+            <s:ChecksumCRC32>AA==</s:ChecksumCRC32><s:PartNumber> 1 </s:PartNumber>\
+            <s:ETag>&#34;a<![CDATA[b]]>&quot;</s:ETag></s:Part><Other><ETag>x</ETag>\
+            </Other><Part><Deep><ETag>y</ETag></Deep><Empty/><ETag>c</ETag>\
+            <PartNumber>2</PartNumber></Part></s:CompleteMultipartUpload>\n";
+        let parts = read_list(list).unwrap();
+        let parts: Vec<_> = parts.iter().map(|p| (p.number, &*p.etag)).collect();
+        assert_eq!(parts, [(1, "ab"), (2, "c")]);
+        for wrong in [
+            list.replace("<?xml", "<!DOCTYPE a><?xml"),
+            list.replace("&#34;", "&other;"),
+            format!("{list}{list}"),
+            format!("{list}</Part>"),
+            list.replace("</Deep>", "</Deeper>"),
+            list.replace("<Empty/>", "</Part><Part/><Part>"),
+        ] {
+            assert!(read_list(&wrong).is_none(), "{wrong}");
+        }
+    }
+
+    /// Anybody can send a list. One that is made for it costs a reader with a
+    /// tree gigabytes, or seconds.
+    #[test]
+    fn a_list_takes_no_more_than_its_size() {
+        let many = |n: usize, one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<String>();
+        let prefixes = many(60_000, &|i| format!(" xmlns:a{i}='a'"));
+        let parts = many(100_000, &|_| "<Part xmlns='a'/>".into());
+        let deep = many(200_000, &|_| "<a>".into());
+        let root = "CompleteMultipartUpload";
+        let began = std::time::Instant::now();
+        for list in [
+            format!("<{root}{prefixes}>{parts}</{root}>"),
+            format!("<{root}><a{}/></{root}>", prefixes.replace("xmlns:", "")),
+            format!("<{root}>{deep}</{root}>"),
+        ] {
+            assert!(list.len() < MAX_PART_LIST);
+            assert_eq!(read_list(&list).map_or(0, |parts| parts.len()), 0);
+        }
+        let took = began.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    /// Stored as it is, the framing would be part of the object.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_framed_body_is_refused() {
+        let upload = Upload::start().await;
+        let part = format!("/b/mp?partNumber=1&uploadId={}", upload.id);
+        for uri in ["/b/framed", &part] {
+            for (name, value) in [
+                ("content-encoding", "gzip, aws-chunked"),
+                ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+            ] {
+                let req = Request::builder().method("PUT").uri(uri);
+                let req = req.header(name, value).body(Body::from("0\r\n\r\n"));
+                let answer = upload.app.clone().oneshot(req.unwrap()).await.unwrap();
+                assert_eq!(answer.status(), StatusCode::NOT_IMPLEMENTED, "{uri} {name}");
+            }
+        }
+        let (status, ..) = upload.send("GET", "/b/framed", "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// S3 clients read the answers as XML, whatever the key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_answers_say_a_key_as_it_is() {
+        let upload = Upload::start().await;
+        let (_, _, started) = upload.send("POST", "/b/a%26b%3C%22c%0A?uploads", "").await;
+        assert_eq!(field(&started, "Key"), "a&b<\"c\n");
+        assert_eq!(field(&started, "Bucket"), "b");
+        let odd = "\u{85}\u{fffd}\u{fffd}";
+        let (_, _, answer) = upload
+            .send("POST", "/b/%C2%85%01%EF%BF%BF?uploads", "")
+            .await;
+        assert_eq!(field(&answer, "Key"), odd);
+        let (status, _, answer) = upload.send("POST", "/b/k?uploadId=%3Ca%26", "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(field(&answer, "Message").contains("<a&"), "{answer}");
+        let id = field(&started, "UploadId");
+        let part = format!("/b/k%26?partNumber=1&uploadId={id}");
+        upload.send("PUT", &part, "one.").await;
+        let done = format!("/b/k%26?uploadId={id}");
+        let (_, etag, done) = upload.send("POST", &done, "").await;
+        assert_eq!(field(&done, "Key"), "k&");
+        assert_eq!(field(&done, "ETag"), etag);
     }
 }

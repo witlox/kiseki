@@ -17065,7 +17065,7 @@ numbers, and of two parts with the same number the later one.
   the old bytes win. The list of parts and their ETags, next, closes that; its priority goes up. Also owed: a replaced
   part's chunk is never freed; part numbers 0 and above 10,000 are accepted; a completion sent twice answers 500; the
   NFS client backends (no caller) still join a repeated part twice.
-- Owed: `CompleteMultipartUpload`'s list of parts is ignored, natively too. S3 makes the object from the listed parts
+- Owed (built 2026-12-26, see "The parts that the client lists make the object"): `CompleteMultipartUpload`'s list of parts is ignored, natively too. S3 makes the object from the listed parts
   only and refuses one whose ETag does not match. Default: do that; a completion without a list takes every part.
 
 **Issues closed (2026-12-23, agreed with the owner):** #107, #109, #110, #115, #124, #129, #132, #133, #138, #177,
@@ -18077,7 +18077,7 @@ its two writers, then changed to the time of day. Other tests in that file still
 *Limits:* an upload lives in the memory of one node, so a restart forgets it and its tries. One that is neither completed
 nor aborted is kept until then. Not tested: two requests on one upload through the whole gateway (the store's step is), and
 a row that is applied while its name is bound. The client's list of parts and
-ETags is still ignored.
+ETags is still ignored (built 2026-12-26).
 
 #### `I-L16`, slice C: the order of a batch, and the proof (2026-12-24)
 
@@ -19002,3 +19002,22 @@ A name that the workload itself keeps in use (an open file, its working director
 ## Scenario runs that stood still on CI (2026-12-26)
 
 Five runs of the full suite stopped making progress until their limit: 51853517038, 51861508758, 51878828294 (twice) and the first attempt of 51880491146. **Inferred, not proved:** the runner's disk allowance was used up, and each sync then took seconds. The scenarios keep their data in memory now (#605). The first run with that passed all 439 with little disk wait. One run is no proof, and 51880491146 passed on its second attempt without it. **Not known:** whether a server on a slow disk outside CI comes to a stand in the same way.
+
+## The parts that the client lists make the object (2026-12-26)
+
+**Item:** owed since the parts were put in the order of their numbers, and raised in priority by that review. **Lemmas touched:** I-L16 (ENFORCED), I-V2 (ENFORCED). **No verdict changes.** Role: architect (defaults), implementer.
+
+- **Before:** S3 and the native API took a completion's list of parts and did not look at it. If a client sent a part again with other bytes and the first send arrived last, the object silently got the old bytes.
+- **Now:** the object has the listed parts and no others, each with the `ETag` that the client was told. A part that does not match makes no object, and the client can send it again and complete.
+- **A part that arrives while a completion is under way** is not taken: the completion answers 503, and tried again it compares the list anew.
+- **Architect defaults:** a completion without a list takes every part, as before; the numbers have to ascend; a part's number is 1 to 10,000 on every surface; the list may have 4 MiB. S3 answers `InvalidPart`, `InvalidPartOrder` or `MalformedXML` (400); the native API `INVALID_ARGUMENT`. Parts that a list leaves out are dropped, also if the completion then fails, so a later list cannot name them.
+- **S3 answers a multipart start and completion in XML now**, as its clients read it. They were JSON. Our own HTTP client is changed with it. New dependency: `quick-xml` 0.41 (MIT), a reader that keeps nothing of what it has read. Newer ones need a newer Rust than we promise.
+- **Mutants**, killed (2026-12-26): `multipart-list-ignored`, `multipart-etag-not-compared`, `multipart-unlisted-parts-stay`, `multipart-late-part-is-taken`, `multipart-same-list-is-another-try`, `multipart-shorter-list-is-the-same-try`, `multipart-key-not-escaped`, `multipart-native-list-ignored`, `multipart-any-part-number`. The sixth survived at first: the test had an upload between the two tries, which marks the change by itself.
+- **Adversary review: 1 high, 2 medium, 5 low.** Fixed before the merge:
+  - **High, new, measured.** The first reader (`roxmltree`) took 1.57 GB for a list of 880 KB made for it, and 5.8 s of a thread for one of 585 KB, from anybody who reaches the port. The list is read in one pass now, and no more than 4 MiB of it are taken in.
+  - **Medium, new.** Two completions of one upload with different lists: the first could be answered with the object of the second. The list and the last try are looked at in one step now (`CompositionStore::begin_completion`). A completion under another key no longer takes parts away either.
+  - **Medium, older, made reachable.** A body framed as `aws-chunked` was stored with its framing. A client that failed at the start of an upload before would have got as far as that now. A PUT with such a body is refused (501) until we can read it.
+  - **Low.** Some characters that XML cannot say were let through, and an error's text was not escaped; a comment on the native API was out of date; choosing the parts was quadratic; four older mutants no longer applied, and are made again.
+  - **Low, older, owed.** On the native API an upload can leave a second object that nobody knows of: a try that is refused and still open, then a completion with fewer parts, then the first try gets into the log.
+  - **New mutants**, killed (2026-12-26): `multipart-try-before-the-list`, `multipart-other-name-takes-parts-away`, `multipart-framed-body-is-stored`. Made again: `multipart-parts-in-arrival-order`, `multipart-part-twice`, `I-L16-changed-part-forgets-the-try`, `ADR042-complete-verified`.
+- **Owed:** listing still answers JSON; the chunk of a part that is replaced or left out is not freed; a completion sent again after it succeeded still finds no upload; the key of the start is not compared with the key of the completion. Reading `aws-chunked` bodies, which AWS SDKs can send; no SDK runs against the gateway in our tests.

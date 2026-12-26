@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -514,7 +514,7 @@
+     let tenant_label = tenant_label_from_auth(auth_tenant);
+ 
+     // The framing would be stored as content, and acknowledged.
+-    if is_framed(&headers) {
++    if is_framed(&headers) && false {
+         return s3_error_response(
+             StatusCode::NOT_IMPLEMENTED,
+             "NotImplemented",

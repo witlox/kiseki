@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/multipart.rs
++++ b/crates/kiseki-composition/src/multipart.rs
+@@ -109,7 +109,7 @@
+     pub fn choose(&mut self, listed: &[(u32, ChunkId)]) -> Result<(), CompositionError> {
+         let has = |(number, chunk): &(u32, ChunkId)| {
+             let at = self.parts.binary_search_by_key(number, |p| p.part_number);
+-            at.is_ok_and(|at| self.parts[at].chunk_id == *chunk)
++            at.is_ok_and(|at| self.parts[at].chunk_id == *chunk || true)
+         };
+         if let Some((number, _)) = listed.iter().find(|part| !has(part)) {
+             return Err(CompositionError::PartNotFound(*number));

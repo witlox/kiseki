@@ -1346,11 +1346,8 @@ async fn when_multipart_named_marker(w: &mut KisekiWorld) {
             .unwrap_or_else(|e| panic!("{what}: {e}"))
     };
     let created = http.post(format!("{url}?uploads")).send().await;
-    let json: serde_json::Value = ok("CreateMultipartUpload", created)
-        .json()
-        .await
-        .expect("upload JSON");
-    let upload = json["uploadId"].as_str().expect("uploadId");
+    let created = ok("CreateMultipartUpload", created).text().await;
+    let upload = super::helpers::upload_id_in(&created.expect("a body"));
     let part = http.put(format!("{url}?partNumber=1&uploadId={upload}"));
     ok("UploadPart", part.body("part").send().await);
     let done = http.post(format!("{url}?uploadId={upload}")).send().await;

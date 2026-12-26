@@ -15,7 +15,9 @@ use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs3_mount::{proc, MOUNT3_PROGRAM, MOUNT3_VERSION};
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
+use kiseki_gateway::ops::{
+    GatewayOps, ListedPart, ReadRequest, ReadResponse, WriteRequest, WriteResponse,
+};
 
 use super::transport::RpcTransport;
 use super::{file_of, handles_of};
@@ -339,11 +341,17 @@ impl GatewayOps for Nfs3Client {
         Ok(format!("nfs3-part-{part_number}"))
     }
 
-    async fn complete_multipart(
+    async fn complete_parts(
         &self,
         upload_id: &str,
         _name: Option<&str>,
+        parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
+        if parts.is_some() {
+            return Err(GatewayError::OperationNotSupported(
+                "a list of parts over NFS".into(),
+            ));
+        }
         let mut parts = self
             .multipart_buffers
             .lock()

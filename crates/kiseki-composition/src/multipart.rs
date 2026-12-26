@@ -6,6 +6,8 @@
 use kiseki_common::ids::{ChunkId, CompositionId, ShardId};
 use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
 
+use crate::error::CompositionError;
+
 /// Multipart upload state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum MultipartState {
@@ -89,11 +91,49 @@ impl MultipartUpload {
             Ok(at) => self.parts[at] = part,
             Err(at) => self.parts.insert(at, part),
         }
+        self.changed();
+        true
+    }
+
+    /// Make the object from `listed` only: parts by their numbers, ascending
+    /// (others are not found),
+    /// each with the content that the client was told. The other parts are
+    /// dropped. A list of all parts changes nothing, so a completion that is
+    /// sent again is the same one.
+    ///
+    /// # Errors
+    /// [`CompositionError::PartNotFound`]: the upload has no such part, or has
+    /// it with another content. Nothing is dropped then.
+    /// [`CompositionError::MultipartNotFinalized`]: a completion with other
+    /// parts is under way.
+    pub fn choose(&mut self, listed: &[(u32, ChunkId)]) -> Result<(), CompositionError> {
+        let has = |(number, chunk): &(u32, ChunkId)| {
+            let at = self.parts.binary_search_by_key(number, |p| p.part_number);
+            at.is_ok_and(|at| self.parts[at].chunk_id == *chunk)
+        };
+        if let Some((number, _)) = listed.iter().find(|part| !has(part)) {
+            return Err(CompositionError::PartNotFound(*number));
+        }
+        if listed.len() == self.parts.len() {
+            return Ok(());
+        }
+        if self.state != MultipartState::InProgress {
+            return Err(CompositionError::MultipartNotFinalized(
+                self.upload_id.clone(),
+            ));
+        }
+        self.parts
+            .retain(|p| listed.binary_search_by_key(&p.part_number, |l| l.0).is_ok());
+        self.changed();
+        Ok(())
+    }
+
+    /// The next completion is another write than those before it.
+    fn changed(&mut self) {
         self.object = None;
         for sent in &mut self.sent {
             sent.intent = None;
         }
-        true
     }
 
     /// The try that the next completion repeats.

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-composition/src/multipart.rs
++++ b/crates/kiseki-composition/src/multipart.rs
+@@ -114,9 +114,6 @@
+         if let Some((number, _)) = listed.iter().find(|part| !has(part)) {
+             return Err(CompositionError::PartNotFound(*number));
+         }
+-        if listed.len() == self.parts.len() {
+-            return Ok(());
+-        }
+         if self.state != MultipartState::InProgress {
+             return Err(CompositionError::MultipartNotFinalized(
+                 self.upload_id.clone(),

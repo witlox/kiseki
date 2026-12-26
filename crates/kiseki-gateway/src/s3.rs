@@ -7,7 +7,7 @@
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 
 use crate::error::GatewayError;
-use crate::ops::{GatewayOps, ReadRequest, WriteRequest};
+use crate::ops::{GatewayOps, ListedPart, ReadRequest, WriteRequest};
 
 /// S3 `GetObject` request.
 #[derive(Clone, Copy, Debug)]
@@ -335,6 +335,8 @@ pub struct CompleteMultipartUploadRequest {
     /// objects would only be addressable by their UUID — a
     /// regression of the per-key naming work for plain PUT.
     pub key: Option<String>,
+    /// The parts that make the object. `None`: all that were uploaded.
+    pub parts: Option<Vec<ListedPart>>,
 }
 
 /// S3 `CompleteMultipartUpload` response.
@@ -385,7 +387,7 @@ impl<G: GatewayOps> S3Gateway<G> {
     ) -> Result<CompleteMultipartUploadResponse, GatewayError> {
         let comp_id = self
             .inner
-            .complete_multipart(&req.upload_id, req.key.as_deref())
+            .complete_parts(&req.upload_id, req.key.as_deref(), req.parts.as_deref())
             .await?;
         Ok(CompleteMultipartUploadResponse {
             etag: comp_id.0.to_string(),
