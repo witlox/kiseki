@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1257,13 +1257,7 @@
+@@ -1391,13 +1391,7 @@
          self.enforce_tenant(principal, &tenant).await?;
          // I-NG19: the call that creates the object is gated on its own
          // `workflow_ref`, and counted once it succeeds (adversary F1).
@@ -13,6 +12,6 @@ diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/
 -            )
 -            .await?;
 +        let unattributed = false; // MUTANT (I-NG19): completion is not gated.
-         let upload_id = self
+         let upload = self
              .open_upload_id(principal, &req.upload_id, &tenant)
              .await?;

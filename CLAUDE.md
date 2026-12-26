@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 221
+53 ADRs (52 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 221
 invariants across 22 families (four added by `theorem.md` G34 and three by G39, Phase 23e, 2026-12-15; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.

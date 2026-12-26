@@ -826,7 +826,9 @@ async fn a_write_looks_once_where_a_chunk_belongs() {
     gw.write(put(vec![7; 4096])).await.expect("write again");
     one_place(&["again", "held"]);
 
-    let upload = gw.start_multipart_internal(test_namespace()).await;
+    let upload = gw
+        .start_multipart_internal(test_tenant(), test_namespace())
+        .await;
     let upload = upload.expect("start");
     let part = gw.upload_part_internal(&upload, 1, &[8; 4096]).await;
     part.expect("part");
@@ -1013,7 +1015,7 @@ async fn multipart_complete_records_real_original_len_for_scrub() {
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
 
     let upload_id = gw
-        .start_multipart_internal(test_namespace())
+        .start_multipart_internal(test_tenant(), test_namespace())
         .await
         .expect("start multipart");
 
@@ -1391,7 +1393,10 @@ async fn a_part_that_is_tried_again_gets_its_quorum() {
     let nodes = Nodes::new(3, 2, EcStrategy::Replication { copies: 3 });
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log);
-    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    let upload = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     nodes.only(&[0]);
     let first = gw.upload_part(&upload, 1, &[9; 4096]).await;
     let retry_later = matches!(first, Err(GatewayError::ServiceUnavailable(_)));
@@ -1411,10 +1416,13 @@ async fn an_upload_completes_only_if_its_parts_are_held() {
     let nodes = Nodes::new(3, 2, EcStrategy::Replication { copies: 3 });
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log);
-    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    let upload = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let part = gw.compositions_handle().multipart_parts(&upload)[0].chunk_id;
+    let part = gw.compositions_handle().multipart_parts(&upload.id)[0].chunk_id;
 
     nodes.only(&[0]);
     let done = gw.complete_multipart(&upload, None).await;
@@ -1441,10 +1449,13 @@ async fn a_completion_in_the_log_is_acknowledged_only_whole() {
     let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
-    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    let upload = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let part = gw.compositions_handle().multipart_parts(&upload)[0].chunk_id;
+    let part = gw.compositions_handle().multipart_parts(&upload.id)[0].chunk_id;
     *log.then.lock().unwrap() = Some((Arc::clone(&nodes), Then::Alone));
     gw.complete_multipart(&upload, None).await.unwrap_err();
     let written = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
@@ -1559,7 +1570,10 @@ async fn a_slow_completion_asks_again_before_it_is_acknowledged() {
         let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
         let log = Arc::new(RecordingLog::default());
         let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
-        let upload = gw.start_multipart(test_namespace()).await.unwrap();
+        let upload = gw
+            .start_multipart(test_tenant(), test_namespace())
+            .await
+            .unwrap();
         gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         *log.then.lock().unwrap() = Some((Arc::clone(&nodes), then));
@@ -1576,9 +1590,12 @@ async fn a_slow_completion_tells_the_log_only_of_parts_that_are_held() {
     let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
-    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    let upload = gw
+        .start_multipart(test_tenant(), test_namespace())
+        .await
+        .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
-    let part = gw.compositions_handle().multipart_parts(&upload)[0].chunk_id;
+    let part = gw.compositions_handle().multipart_parts(&upload.id)[0].chunk_id;
     *log.lost_in_the_queue.lock().unwrap() = Some((Arc::clone(&nodes), part));
     let done = gw.complete_multipart(&upload, None).await;
     let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));

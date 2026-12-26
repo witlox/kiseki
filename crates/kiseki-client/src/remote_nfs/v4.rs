@@ -14,7 +14,7 @@ use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs4_server::op;
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use kiseki_gateway::ops::{
-    GatewayOps, ListedPart, ReadRequest, ReadResponse, WriteRequest, WriteResponse,
+    GatewayOps, ListedPart, ReadRequest, ReadResponse, Upload, WriteRequest, WriteResponse,
 };
 
 use super::transport::RpcTransport;
@@ -930,21 +930,29 @@ impl GatewayOps for Nfs4Client {
     /// Start a multipart upload. NFS has no native multipart concept, so
     /// we return a client-side UUID and buffer parts locally until
     /// `complete_multipart` concatenates and writes them in one OPEN+WRITE.
-    async fn start_multipart(&self, _namespace_id: NamespaceId) -> Result<String, GatewayError> {
+    async fn start_multipart(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Upload, GatewayError> {
         let upload_id = uuid::Uuid::new_v4().to_string();
         let mut buffers = self
             .multipart_buffers
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?;
         buffers.insert(upload_id.clone(), Vec::new());
-        Ok(upload_id)
+        Ok(Upload {
+            tenant_id,
+            namespace_id,
+            id: upload_id,
+        })
     }
 
     /// Buffer a part client-side. Returns the part number as the `ETag`
     /// (no server-side tracking for NFS).
     async fn upload_part(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         part_number: u32,
         data: &[u8],
     ) -> Result<String, GatewayError> {
@@ -952,8 +960,8 @@ impl GatewayOps for Nfs4Client {
             .multipart_buffers
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?;
-        let parts = buffers.get_mut(upload_id).ok_or_else(|| {
-            GatewayError::ProtocolError(format!("unknown upload_id: {upload_id}"))
+        let parts = buffers.get_mut(&upload.id).ok_or_else(|| {
+            GatewayError::ProtocolError(format!("unknown upload_id: {}", upload.id))
         })?;
         parts.push((part_number, data.to_vec()));
         Ok(part_number.to_string())
@@ -963,7 +971,7 @@ impl GatewayOps for Nfs4Client {
     /// them as a single NFS OPEN+WRITE.
     async fn complete_parts(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         _name: Option<&str>,
         parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
@@ -977,8 +985,8 @@ impl GatewayOps for Nfs4Client {
                 .multipart_buffers
                 .lock()
                 .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?;
-            buffers.remove(upload_id).ok_or_else(|| {
-                GatewayError::ProtocolError(format!("unknown upload_id: {upload_id}"))
+            buffers.remove(&upload.id).ok_or_else(|| {
+                GatewayError::ProtocolError(format!("unknown upload_id: {}", upload.id))
             })?
         };
         parts.sort_by_key(|(n, _)| *n);
@@ -1006,12 +1014,12 @@ impl GatewayOps for Nfs4Client {
     }
 
     /// Drop the buffered parts for a multipart upload.
-    async fn abort_multipart(&self, upload_id: &str) -> Result<(), GatewayError> {
+    async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
         let mut buffers = self
             .multipart_buffers
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?;
-        buffers.remove(upload_id);
+        buffers.remove(&upload.id);
         Ok(())
     }
 
@@ -1048,6 +1056,14 @@ mod tests {
         Nfs4Client::v42(SocketAddr::from_str("127.0.0.1:0").expect("addr"))
     }
 
+    fn no_upload() -> Upload {
+        Upload {
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            namespace_id: NamespaceId(uuid::Uuid::nil()),
+            id: "does-not-exist".into(),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn list_returns_empty_until_readdir_is_wired() {
         // Same contract as the v3 path: list is deliberately empty;
@@ -1075,10 +1091,10 @@ mod tests {
         // leak buffers indefinitely.
         let c = client_v41();
         let uid = c
-            .start_multipart(NamespaceId(uuid::Uuid::nil()))
+            .start_multipart(OrgId(uuid::Uuid::nil()), NamespaceId(uuid::Uuid::nil()))
             .await
             .expect("start_multipart");
-        assert_ne!(uid, "");
+        assert_ne!(uid.id, "");
 
         let etag = c.upload_part(&uid, 3, b"abc").await.expect("upload_part");
         // v4 impl uses the bare part_number as the ETag — distinct
@@ -1106,7 +1122,7 @@ mod tests {
     async fn upload_part_on_unknown_upload_id_fails() {
         let c = client_v42();
         let err = c
-            .upload_part("does-not-exist", 1, b"x")
+            .upload_part(&no_upload(), 1, b"x")
             .await
             .expect_err("unknown upload_id must error");
         assert!(matches!(err, GatewayError::ProtocolError(_)));
@@ -1116,7 +1132,7 @@ mod tests {
     async fn complete_multipart_on_unknown_upload_id_fails() {
         let c = client_v41();
         let err = c
-            .complete_multipart("does-not-exist", None)
+            .complete_multipart(&no_upload(), None)
             .await
             .expect_err("unknown upload_id must error before reaching the wire");
         assert!(matches!(err, GatewayError::ProtocolError(_)));

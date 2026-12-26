@@ -16,7 +16,7 @@ use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs3_mount::{proc, MOUNT3_PROGRAM, MOUNT3_VERSION};
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use kiseki_gateway::ops::{
-    GatewayOps, ListedPart, ReadRequest, ReadResponse, WriteRequest, WriteResponse,
+    GatewayOps, ListedPart, ReadRequest, ReadResponse, Upload, WriteRequest, WriteResponse,
 };
 
 use super::transport::RpcTransport;
@@ -314,18 +314,26 @@ impl GatewayOps for Nfs3Client {
 
     // -- Multipart: client-side buffering, single CREATE+WRITE on complete --
 
-    async fn start_multipart(&self, _namespace_id: NamespaceId) -> Result<String, GatewayError> {
+    async fn start_multipart(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+    ) -> Result<Upload, GatewayError> {
         let upload_id = uuid::Uuid::new_v4().to_string();
         self.multipart_buffers
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?
             .insert(upload_id.clone(), Vec::new());
-        Ok(upload_id)
+        Ok(Upload {
+            tenant_id,
+            namespace_id,
+            id: upload_id,
+        })
     }
 
     async fn upload_part(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         part_number: u32,
         data: &[u8],
     ) -> Result<String, GatewayError> {
@@ -333,8 +341,8 @@ impl GatewayOps for Nfs3Client {
             .multipart_buffers
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?;
-        let parts = buffers.get_mut(upload_id).ok_or_else(|| {
-            GatewayError::ProtocolError(format!("unknown upload_id: {upload_id}"))
+        let parts = buffers.get_mut(&upload.id).ok_or_else(|| {
+            GatewayError::ProtocolError(format!("unknown upload_id: {}", upload.id))
         })?;
         parts.push((part_number, data.to_vec()));
         // Return a synthetic ETag derived from part number.
@@ -343,7 +351,7 @@ impl GatewayOps for Nfs3Client {
 
     async fn complete_parts(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         _name: Option<&str>,
         parts: Option<&[ListedPart]>,
     ) -> Result<CompositionId, GatewayError> {
@@ -356,9 +364,9 @@ impl GatewayOps for Nfs3Client {
             .multipart_buffers
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?
-            .remove(upload_id)
+            .remove(&upload.id)
             .ok_or_else(|| {
-                GatewayError::ProtocolError(format!("unknown upload_id: {upload_id}"))
+                GatewayError::ProtocolError(format!("unknown upload_id: {}", upload.id))
             })?;
         // Sort by part number and concatenate.
         parts.sort_by_key(|(n, _)| *n);
@@ -386,11 +394,11 @@ impl GatewayOps for Nfs3Client {
         Ok(resp.composition_id)
     }
 
-    async fn abort_multipart(&self, upload_id: &str) -> Result<(), GatewayError> {
+    async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
         self.multipart_buffers
             .lock()
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?
-            .remove(upload_id);
+            .remove(&upload.id);
         Ok(())
     }
 
@@ -469,6 +477,14 @@ mod tests {
         Nfs3Client::new(SocketAddr::from_str("127.0.0.1:0").expect("addr"))
     }
 
+    fn no_upload() -> Upload {
+        Upload {
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            namespace_id: NamespaceId(uuid::Uuid::nil()),
+            id: "does-not-exist".into(),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn list_returns_empty_until_readdirplus_is_wired() {
         // NFSv3 client deliberately does NOT implement READDIRPLUS (RFC
@@ -506,10 +522,10 @@ mod tests {
         // (otherwise we'd silently leak buffers).
         let c = client();
         let uid = c
-            .start_multipart(NamespaceId(uuid::Uuid::nil()))
+            .start_multipart(OrgId(uuid::Uuid::nil()), NamespaceId(uuid::Uuid::nil()))
             .await
             .expect("start_multipart");
-        assert!(!uid.is_empty(), "upload id must be non-empty");
+        assert!(!uid.id.is_empty(), "upload id must be non-empty");
 
         let etag = c.upload_part(&uid, 1, b"hello").await.expect("upload_part");
         // ETag shape per impl — synthetic, derived from part number.
@@ -537,7 +553,7 @@ mod tests {
     async fn upload_part_on_unknown_upload_id_fails() {
         let c = client();
         let err = c
-            .upload_part("does-not-exist", 1, b"x")
+            .upload_part(&no_upload(), 1, b"x")
             .await
             .expect_err("unknown upload_id must error");
         assert!(matches!(err, GatewayError::ProtocolError(_)));
@@ -549,7 +565,7 @@ mod tests {
         // happens before any wire op, so this test stays server-free.
         let c = client();
         let err = c
-            .complete_multipart("does-not-exist", None)
+            .complete_multipart(&no_upload(), None)
             .await
             .expect_err("unknown upload_id must error before reaching the wire");
         assert!(matches!(err, GatewayError::ProtocolError(_)));

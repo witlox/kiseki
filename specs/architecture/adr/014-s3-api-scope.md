@@ -52,7 +52,7 @@ workloads. Not a complete S3 implementation.
 | Lifecycle policies | Complex; competes with Kiseki's own tiering | Maybe |
 | Event notifications | Requires message bus integration | Maybe |
 | SSE-S3, SSE-KMS, SSE-C | Kiseki's encryption is always-on; S3 SSE headers are acknowledged but don't change behavior | N/A |
-| Presigned URLs | Useful; add after core is stable | Yes |
+| Presigned URLs | Useful; add after core is stable. Decided in ADR-058 D4 (2026-12-26), not built yet | Yes |
 | Bucket policies | Kiseki uses its own IAM/policy model | No |
 | CORS | Not relevant for HPC/AI workloads | No |
 | Object Lock | Covered by Kiseki's retention holds | Mapping possible |

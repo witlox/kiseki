@@ -181,7 +181,7 @@ use kiseki_view::view::{ViewOps, ViewStore};
 use crate::error::GatewayError;
 use crate::ops::{
     FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, NextVersion, ReadRequest,
-    ReadResponse, ReadSurface, Sends, WriteRequest, WriteResponse,
+    ReadResponse, ReadSurface, Sends, Upload, WriteRequest, WriteResponse,
 };
 use kiseki_common::locks::LockOrDie;
 
@@ -1410,23 +1410,48 @@ impl InMemoryGateway {
             .collect()
     }
 
-    /// Start a multipart upload. Returns the upload ID.
+    /// Start a multipart upload.
     pub async fn start_multipart_internal(
         &self,
+        tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<String, GatewayError> {
+    ) -> Result<Upload, GatewayError> {
+        let missing = kiseki_composition::error::CompositionError::NamespaceNotFound(namespace_id);
         self.compositions
+            .namespace(namespace_id)
+            .filter(|ns| same_tenant(ns.tenant_id, tenant_id))
+            .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
+        let id = self
+            .compositions
             .start_multipart(namespace_id)
-            .map_err(|e| GatewayError::Upstream(e.to_string()))
+            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        Ok(Upload {
+            tenant_id,
+            namespace_id,
+            id,
+        })
+    }
+
+    /// The id of `upload`, if it is open in that namespace and the namespace
+    /// is that tenant's (I-T1, ADR-058 D6).
+    fn own_upload<'a>(&self, upload: &'a Upload) -> Result<&'a str, GatewayError> {
+        let open_in = self.compositions.multipart_namespace(&upload.id);
+        open_in
+            .filter(|ns| *ns == upload.namespace_id)
+            .and_then(|ns| self.compositions.namespace(ns))
+            .filter(|ns| same_tenant(ns.tenant_id, upload.tenant_id))
+            .map(|_| upload.id.as_str())
+            .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))
     }
 
     /// Upload a part: encrypt + store chunk, then register it with the upload.
     pub async fn upload_part_internal(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         part_number: u32,
         data: &[u8],
     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
+        let upload_id = self.own_upload(upload)?;
         // As S3 has it, for every surface.
         if !(1..=10_000).contains(&part_number) {
             return Err(GatewayError::InvalidArgument(
@@ -1434,13 +1459,7 @@ impl InMemoryGateway {
             ));
         }
         let master_key = self.master_key()?;
-        let tenant = self
-            .compositions
-            .multipart_namespace(upload_id)
-            .and_then(|ns| self.compositions.namespace(ns))
-            .map(|ns| ns.tenant_id)
-            .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {upload_id}")))?;
-        let keys = self.chunk_keys(tenant).await?;
+        let keys = self.chunk_keys(upload.tenant_id).await?;
         let (chunk_id, secret, wrapped) = self.chunk_identity(&keys, data)?;
 
         let env = kiseki_crypto::object_key::seal_object(
@@ -1467,7 +1486,8 @@ impl InMemoryGateway {
                 kiseki_common::ids::ChunkRef::new(chunk_id, wrapped),
                 size,
             )
-            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+            // It may have ended while the part was stored.
+            .map_err(|e| name_error(&e))?;
 
         Ok(chunk_id)
     }
@@ -1491,10 +1511,10 @@ impl InMemoryGateway {
     /// went.
     pub async fn complete_multipart_internal(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         name: Option<&str>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
-        self.complete_parts_internal(upload_id, name, None).await
+        self.complete_parts_internal(upload, name, None).await
     }
 
     /// [`Self::complete_multipart_internal`] with the parts that the client
@@ -1502,22 +1522,19 @@ impl InMemoryGateway {
     #[allow(clippy::too_many_lines)]
     async fn complete_parts_internal(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         name: Option<&str>,
         listed: Option<&[ListedPart]>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
+        let upload_id = self.own_upload(upload)?;
         let listed = listed.map(listed_chunks).transpose()?;
         // I-L7: the key first, and proof that it seals this name, so a
         // missing or wrong one refuses the completion before the upload is
         // finalized and the client can retry it.
-        let name_key = match (name, self.compositions.multipart_namespace(upload_id)) {
-            (Some(n), Some(ns_id)) => {
-                let owner = self
-                    .compositions
-                    .namespace(ns_id)
-                    .map(|ns| ns.tenant_id)
-                    .ok_or_else(|| GatewayError::NamespaceNotFound(ns_id.0.to_string()))?;
-                let key = self.tenant_name_key(owner).await?;
+        let name_key = match name {
+            Some(n) => {
+                let ns_id = upload.namespace_id;
+                let key = self.tenant_name_key(upload.tenant_id).await?;
                 self.compositions
                     .seal_name(ns_id, n, key.as_ref())
                     .map_err(|e| name_error(&e))?;
@@ -1527,8 +1544,7 @@ impl InMemoryGateway {
                 }
                 Some(key)
             }
-            // An unknown upload is `finalize_multipart`'s to report.
-            _ => None,
+            None => None,
         };
 
         // ADR-047 R3-6: a try before this one may be in the log, or get there.
@@ -1852,7 +1868,8 @@ impl InMemoryGateway {
     /// # Errors
     /// `NotFound` if there is no such upload, or it is complete;
     /// `ServiceUnavailable` while a try is open.
-    pub async fn abort_multipart_internal(&self, upload_id: &str) -> Result<(), GatewayError> {
+    pub async fn abort_multipart_internal(&self, upload: &Upload) -> Result<(), GatewayError> {
+        let upload_id = self.own_upload(upload)?;
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
         for sent in self.compositions.completions_sent(upload_id) {
             let mut given_up = false;
@@ -4536,22 +4553,25 @@ impl GatewayOps for InMemoryGateway {
     #[tracing::instrument(skip(self), fields(namespace_id = %namespace_id.0))]
     async fn start_multipart(
         &self,
+        tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<String, GatewayError> {
-        let upload_id = self.start_multipart_internal(namespace_id).await?;
-        tracing::debug!(%upload_id, "gateway start_multipart: success");
-        Ok(upload_id)
+    ) -> Result<Upload, GatewayError> {
+        let upload = self
+            .start_multipart_internal(tenant_id, namespace_id)
+            .await?;
+        tracing::debug!(upload_id = %upload.id, "gateway start_multipart: success");
+        Ok(upload)
     }
 
-    #[tracing::instrument(skip(self, data), fields(upload_id = upload_id, part_number, bytes = data.len()))]
+    #[tracing::instrument(skip(self, upload, data), fields(upload_id = %upload.id, part_number, bytes = data.len()))]
     async fn upload_part(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         part_number: u32,
         data: &[u8],
     ) -> Result<String, GatewayError> {
         let chunk_id = self
-            .upload_part_internal(upload_id, part_number, data)
+            .upload_part_internal(upload, part_number, data)
             .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "gateway upload_part: upload_part_internal failed");
@@ -4567,15 +4587,15 @@ impl GatewayOps for InMemoryGateway {
     }
 
     // `name` is skipped: no object name in a span (I-L7).
-    #[tracing::instrument(skip(self, name, parts), fields(upload_id = upload_id, has_name = name.is_some()))]
+    #[tracing::instrument(skip(self, upload, name, parts), fields(upload_id = %upload.id, has_name = name.is_some()))]
     async fn complete_parts(
         &self,
-        upload_id: &str,
+        upload: &Upload,
         name: Option<&str>,
         parts: Option<&[ListedPart]>,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
         let comp_id = self
-            .complete_parts_internal(upload_id, name, parts)
+            .complete_parts_internal(upload, name, parts)
             .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "gateway complete_multipart: failed");
@@ -4585,14 +4605,12 @@ impl GatewayOps for InMemoryGateway {
         Ok(comp_id)
     }
 
-    #[tracing::instrument(skip(self), fields(upload_id = upload_id))]
-    async fn abort_multipart(&self, upload_id: &str) -> Result<(), GatewayError> {
-        self.abort_multipart_internal(upload_id)
-            .await
-            .map_err(|e| {
-                tracing::warn!(error = %e, "gateway abort_multipart: failed");
-                e
-            })?;
+    #[tracing::instrument(skip(self, upload), fields(upload_id = %upload.id))]
+    async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
+        self.abort_multipart_internal(upload).await.map_err(|e| {
+            tracing::warn!(error = %e, "gateway abort_multipart: failed");
+            e
+        })?;
         tracing::debug!("gateway abort_multipart: success");
         Ok(())
     }
@@ -7052,6 +7070,49 @@ mod chunking_tests {
         assert!(read.data.iter().all(|&b| b == 0x33));
     }
 
+    /// I-T1, ADR-058 D6 (D35): an upload is its tenant's, in its namespace. To
+    /// anybody else there is none, whatever id they show.
+    #[tokio::test]
+    async fn an_upload_is_only_there_for_its_tenant_and_in_its_namespace() {
+        let (gw, tenant, namespace) = build_gateway().await;
+        let stranger = OrgId(uuid::Uuid::from_u128(0xBAD));
+        let refused = gw.start_multipart(stranger, namespace).await;
+        assert!(matches!(refused, Err(GatewayError::NamespaceNotFound(_))));
+
+        let upload = gw.start_multipart(tenant, namespace).await.expect("start");
+        gw.upload_part(&upload, 1, b"mine").await.expect("part");
+        let not_theirs = Upload {
+            tenant_id: stranger,
+            ..upload.clone()
+        };
+        let not_there = Upload {
+            namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0xBAD)),
+            ..upload.clone()
+        };
+        for other in [not_theirs, not_there] {
+            let part = gw.upload_part(&other, 1, b"theirs").await.map(drop);
+            let done = gw.complete_multipart(&other, None).await.map(drop);
+            let gone = gw.abort_multipart(&other).await;
+            for refused in [part, done, gone] {
+                assert!(
+                    matches!(refused, Err(GatewayError::NotFound(_))),
+                    "{refused:?}"
+                );
+            }
+        }
+
+        let made = gw.complete_multipart(&upload, None).await.expect("done");
+        let read = ReadRequest {
+            tenant_id: tenant,
+            namespace_id: namespace,
+            composition_id: made,
+            offset: 0,
+            length: 100,
+            surface: crate::ops::ReadSurface::Object,
+        };
+        assert_eq!(gw.read(read).await.expect("read").data, b"mine");
+    }
+
     /// Regression pin for the 2026-05-15 Group IV data-corruption
     /// finding: S3 multipart parts are stored 1:1 with chunks but
     /// have arbitrary sizes, so the read path's `i × MAX_PLAINTEXT_PER_CHUNK`
@@ -7065,7 +7126,7 @@ mod chunking_tests {
         let (gw, tenant, namespace) = build_gateway().await;
 
         let upload_id = gw
-            .start_multipart_internal(namespace)
+            .start_multipart_internal(tenant, namespace)
             .await
             .expect("start_multipart");
 

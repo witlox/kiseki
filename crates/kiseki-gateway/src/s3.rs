@@ -7,7 +7,7 @@
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 
 use crate::error::GatewayError;
-use crate::ops::{GatewayOps, ListedObject, ListedPart, ReadRequest, WriteRequest};
+use crate::ops::{GatewayOps, ListedObject, ListedPart, ReadRequest, Upload, WriteRequest};
 
 /// S3 `GetObject` request.
 #[derive(Clone, Copy, Debug)]
@@ -342,6 +342,8 @@ pub struct CompleteMultipartUploadResponse {
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct AbortMultipartUploadRequest {
+    pub tenant_id: OrgId,
+    pub namespace_id: NamespaceId,
     pub upload_id: String,
 }
 
@@ -351,8 +353,13 @@ impl<G: GatewayOps> S3Gateway<G> {
         &self,
         req: &CreateMultipartUploadRequest,
     ) -> Result<CreateMultipartUploadResponse, GatewayError> {
-        let upload_id = self.inner.start_multipart(req.namespace_id).await?;
-        Ok(CreateMultipartUploadResponse { upload_id })
+        let upload = self
+            .inner
+            .start_multipart(req.tenant_id, req.namespace_id)
+            .await?;
+        Ok(CreateMultipartUploadResponse {
+            upload_id: upload.id,
+        })
     }
 
     /// S3 `UploadPart`.
@@ -360,9 +367,14 @@ impl<G: GatewayOps> S3Gateway<G> {
         &self,
         req: &UploadPartRequest,
     ) -> Result<UploadPartResponse, GatewayError> {
+        let upload = Upload {
+            tenant_id: req.tenant_id,
+            namespace_id: req.namespace_id,
+            id: req.upload_id.clone(),
+        };
         let etag = self
             .inner
-            .upload_part(&req.upload_id, req.part_number, &req.body)
+            .upload_part(&upload, req.part_number, &req.body)
             .await?;
         Ok(UploadPartResponse { etag })
     }
@@ -377,9 +389,14 @@ impl<G: GatewayOps> S3Gateway<G> {
         &self,
         req: &CompleteMultipartUploadRequest,
     ) -> Result<CompleteMultipartUploadResponse, GatewayError> {
+        let upload = Upload {
+            tenant_id: req.tenant_id,
+            namespace_id: req.namespace_id,
+            id: req.upload_id.clone(),
+        };
         let comp_id = self
             .inner
-            .complete_parts(&req.upload_id, req.key.as_deref(), req.parts.as_deref())
+            .complete_parts(&upload, req.key.as_deref(), req.parts.as_deref())
             .await?;
         Ok(CompleteMultipartUploadResponse {
             etag: comp_id.0.to_string(),
@@ -391,6 +408,11 @@ impl<G: GatewayOps> S3Gateway<G> {
         &self,
         req: &AbortMultipartUploadRequest,
     ) -> Result<(), GatewayError> {
-        self.inner.abort_multipart(&req.upload_id).await
+        let upload = Upload {
+            tenant_id: req.tenant_id,
+            namespace_id: req.namespace_id,
+            id: req.upload_id.clone(),
+        };
+        self.inner.abort_multipart(&upload).await
     }
 }

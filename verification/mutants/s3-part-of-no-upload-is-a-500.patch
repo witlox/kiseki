@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -598,7 +598,6 @@
+                 String::new(),
+             )
+                 .into_response(),
+-            Err(GatewayError::NotFound(why)) => no_such_upload(&why),
+             Err(GatewayError::LeaderUnavailable {
+                 shard_id,
+                 leader_hint,

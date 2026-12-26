@@ -1594,7 +1594,7 @@ mod directories {
         let complete = |name: String| {
             let there = Arc::clone(&there);
             async move {
-                let upload = there.start_multipart(NS).await.unwrap();
+                let upload = there.start_multipart(TENANT, NS).await.unwrap();
                 there.upload_part(&upload, 1, b"data").await.unwrap();
                 there.complete_multipart(&upload, Some(&name)).await
             }
@@ -1689,7 +1689,7 @@ mod directories {
         }
         let refused = ctx.write_named("d", b"data".to_vec()).await;
         assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
-        let upload = gw.start_multipart(NS).await.unwrap();
+        let upload = gw.start_multipart(TENANT, NS).await.unwrap();
         gw.upload_part(&upload, 1, b"data").await.unwrap();
         let refused = gw.complete_multipart(&upload, Some("d")).await;
         assert!(

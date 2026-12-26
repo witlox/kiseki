@@ -36,7 +36,7 @@ use tonic::Status;
 
 use crate::error::GatewayError;
 use crate::ops::{
-    GatewayOps, ListedPart, ReadRequest, WriteConditional, WriteRequest, WriteSurface,
+    GatewayOps, ListedPart, ReadRequest, Upload, WriteConditional, WriteRequest, WriteSurface,
 };
 
 use super::lease_store::{AcquireOutcome, LeaseStore, ReleaseOutcome, RenewOutcome};
@@ -486,7 +486,7 @@ impl ServerImpl {
     }
 
     /// Verify a wire `upload_id` against the caller's (already
-    /// SAN-checked) tenant and return the gateway's id. A forged,
+    /// SAN-checked) tenant and return the upload it names. A forged,
     /// unsigned or other-tenant id is `PermissionDenied` with one opaque
     /// message (the reason goes to the log, not the caller), and the
     /// refusal is recorded (I-NG7: proto-boundary rejections emit a
@@ -496,7 +496,7 @@ impl ServerImpl {
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         wire: &str,
         tenant: &OrgId,
-    ) -> Result<String, Status> {
+    ) -> Result<Upload, Status> {
         use base64::Engine as _;
         let verified = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(wire)
@@ -513,7 +513,11 @@ impl ServerImpl {
                     })
             });
         match verified {
-            Ok(inner) => Ok(uuid::Uuid::from_bytes(inner.internal_handle).to_string()),
+            Ok(inner) => Ok(Upload {
+                tenant_id: inner.tenant_id,
+                namespace_id: inner.namespace_id,
+                id: uuid::Uuid::from_bytes(inner.internal_handle).to_string(),
+            }),
             Err(why) => {
                 tracing::warn!(reason = %why, "native multipart: upload_id refused");
                 if let Some(audit) = self.audit.as_ref() {
@@ -1317,11 +1321,11 @@ impl ServerImpl {
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let raw = self
             .ops
-            .start_multipart(ns)
+            .start_multipart(tenant, ns)
             .await
             .map_err(map_gateway_error)?;
         Ok(np::InitMultipartResponse {
-            upload_id: self.sign_upload_id(tenant, ns, &raw)?,
+            upload_id: self.sign_upload_id(tenant, ns, &raw.id)?,
         })
     }
 
@@ -1349,12 +1353,12 @@ impl ServerImpl {
         let cf = require_control(&header.control)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
-        let upload_id = self
+        let upload = self
             .open_upload_id(principal, &header.upload_id, &tenant)
             .await?;
         let etag = self
             .ops
-            .upload_part(&upload_id, header.part_number, &data)
+            .upload_part(&upload, header.part_number, &data)
             .await
             .map_err(map_gateway_error)?;
         Ok(np::PutPartResponse {
@@ -1394,7 +1398,7 @@ impl ServerImpl {
                 workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
             )
             .await?;
-        let upload_id = self
+        let upload = self
             .open_upload_id(principal, &req.upload_id, &tenant)
             .await?;
         // A client that lists nothing means every part.
@@ -1409,7 +1413,7 @@ impl ServerImpl {
         let parts = (!parts.is_empty()).then_some(parts.as_slice());
         let comp = self
             .ops
-            .complete_parts(&upload_id, None, parts)
+            .complete_parts(&upload, None, parts)
             .await
             .map_err(map_gateway_error)?;
         self.count_unattributed(unattributed, cf, tenant);
@@ -1439,11 +1443,11 @@ impl ServerImpl {
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
-        let upload_id = self
+        let upload = self
             .open_upload_id(principal, &req.upload_id, &tenant)
             .await?;
         self.ops
-            .abort_multipart(&upload_id)
+            .abort_multipart(&upload)
             .await
             .map_err(map_gateway_error)?;
         Ok(np::AbortMultipartResponse {})
@@ -2415,6 +2419,19 @@ mod tests {
             uuid::Uuid::parse_str(&upload_id).is_err(),
             "the wire upload_id is the raw gateway id"
         );
+        // D35, item 2: B's own certificate and tenant, A's namespace.
+        let err = server
+            .init_multipart(
+                &b,
+                np::InitMultipartRequest {
+                    control: cf_b.clone(),
+                    namespace_id: Some(ns_to_proto(ns())),
+                    name: "mp".into(),
+                },
+            )
+            .await
+            .expect_err("tenant B started an upload in tenant A's namespace");
+        assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
 
         let part = |cf: Option<np::ControlFields>, id: &str| np::PutPartHeader {
             control: cf,
@@ -2472,9 +2489,9 @@ mod tests {
         );
 
         // An unsigned gateway id is not accepted, even from its tenant.
-        let raw = gw.start_multipart(ns()).await.expect("raw upload");
+        let raw = gw.start_multipart(org(), ns()).await.expect("raw upload");
         let err = server
-            .put_part_buffered(&a, part(Some(ctrl()), &raw), b"x".to_vec())
+            .put_part_buffered(&a, part(Some(ctrl()), &raw.id), b"x".to_vec())
             .await
             .expect_err("an unsigned upload_id was accepted");
         assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");

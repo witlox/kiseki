@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1868,7 +1868,7 @@
+     /// `NotFound` if there is no such upload, or it is complete;
+     /// `ServiceUnavailable` while a try is open.
+     pub async fn abort_multipart_internal(&self, upload: &Upload) -> Result<(), GatewayError> {
+-        let upload_id = self.own_upload(upload)?;
++        let upload_id = upload.id.as_str();
+         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+         for sent in self.compositions.completions_sent(upload_id) {
+             let mut given_up = false;

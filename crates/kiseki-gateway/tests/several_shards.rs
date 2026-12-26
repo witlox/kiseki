@@ -413,7 +413,7 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
     let cluster = Cluster::new();
     let gw = cluster.live();
     let [name, _, other] = cluster.three_names(&gw).await;
-    let upload = gw.start_multipart(NS).await.unwrap();
+    let upload = gw.start_multipart(TENANT, NS).await.unwrap();
     gw.upload_part(&upload, 1, b"data").await.unwrap();
     let default = Some(NamespaceId(uuid::Uuid::from_u128(2)));
     gw.set_shard_map(Arc::new(NamespaceShardMapStore::new()), default);
@@ -434,7 +434,7 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
 
     // An object's own id would lead to that shard now and then.
     for _ in 0..10 {
-        let upload = gw.start_multipart(NS).await.unwrap();
+        let upload = gw.start_multipart(TENANT, NS).await.unwrap();
         gw.upload_part(&upload, 1, b"data").await.unwrap();
         let made = gw.complete_multipart(&upload, Some(&name)).await.unwrap();
         assert!(names(&gw).await.iter().any(|n| n.1 == made));

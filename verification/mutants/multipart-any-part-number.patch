@@ -1,8 +1,8 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1425,7 +1425,7 @@
-         data: &[u8],
+@@ -1453,7 +1453,7 @@
      ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
+         let upload_id = self.own_upload(upload)?;
          // As S3 has it, for every surface.
 -        if !(1..=10_000).contains(&part_number) {
 +        if false {

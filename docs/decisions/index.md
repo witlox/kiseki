@@ -3,7 +3,7 @@
 All architectural decisions are recorded as ADRs in
 [`specs/architecture/adr/`](https://github.com/witlox/kiseki/tree/main/specs/architecture/adr).
 
-52 ADRs: **51 Accepted, 0 Proposed, 1 Rejected** (ADR-046). The last
+53 ADRs: **52 Accepted, 0 Proposed, 1 Rejected** (ADR-046). The last
 six Proposed ADRs were settled against the
 [correctness theorem](../architecture/theorem.md) on 2026-12-15.
 Accepted settles a design, not its enforcement: several of those six
@@ -67,6 +67,7 @@ are accepted and not yet built, as the Status column says.
 | [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Accepted (2026-12-15, rev 2; not built) |
 | [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Accepted (2026-12-15, rev 2; not built) |
 | [ADR-057](adr/057-audit-emission-and-operator-alerting.md) | Audit Emission at the Enforcement Points, and an Operator Alerting Seam | Accepted |
+| [ADR-058](adr/058-s3-access-keys.md) | S3 Access Keys: Who Issues Them, Where They Are, and What an S3 Request Must Show | Accepted (2026-12-26, rev 2; not built) |
 
 ---
 
@@ -135,6 +136,7 @@ What else was evaluated and why it was rejected.
 - ADR-057: Audit emission at the enforcement points, and an operator alerting seam
 
 ### Protocols and access
+- ADR-058: S3 access keys
 - ADR-008: Native client fabric discovery
 - ADR-013: POSIX semantics scope
 - ADR-014: S3 API compatibility scope

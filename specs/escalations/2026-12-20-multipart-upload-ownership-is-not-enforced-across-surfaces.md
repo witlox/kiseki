@@ -1,9 +1,15 @@
 # Multipart upload ownership is enforced only on the native handlers
 
-**Status:** open (architect).
+**Status:** ownership fixed; D35b open (analyst).
 - The native half is fixed (#453, 2026-12-20).
 - Key-epoch grace (item 3) is fixed on branch `parity/signing-grace`.
-- The S3 half and namespace ownership at init are not fixed.
+- The S3 half and namespace ownership at init are fixed (2026-12-26, D35
+  decided in ADR-058 D6: ownership is the gateway's). An upload is named by
+  tenant, namespace and id, and the gateway takes it only if all three
+  agree. S3 still serves everybody as the bootstrap tenant until ADR-058 is
+  built.
+- Open: D35b, and whether the envelope is encrypted (no longer a matter of
+  isolation).
 
 **Found by:** an adversary review of the signed native `upload_id`,
 2026-12-20. The S3 bypass, the cross-namespace init and the unenforced
