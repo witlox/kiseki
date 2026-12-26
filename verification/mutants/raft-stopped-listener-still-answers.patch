@@ -1,0 +1,20 @@
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1966,7 +1966,7 @@
+         }
+ 
+         // Ends with this call: a node that was stopped answers no more.
+-        let mut connections = tokio::task::JoinSet::new();
++        let mut connections = tokio::task::JoinSet::<()>::new();
+         loop {
+             // Forget those that have ended.
+             while connections.try_join_next().is_some() {}
+@@ -2001,7 +2001,7 @@
+             let metrics = self.metrics.clone();
+             let handshake_timeout = self.handshake_timeout;
+ 
+-            connections.spawn(async move {
++            tokio::spawn(async move {
+                 let result = handle_one_connection(
+                     tcp_stream,
+                     acceptor.as_ref().clone(),

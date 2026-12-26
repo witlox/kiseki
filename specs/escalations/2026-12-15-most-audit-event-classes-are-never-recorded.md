@@ -1,8 +1,8 @@
 # Clause (A): most audited event classes are never recorded
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
-as GH #336; the issue holds the evidence. This file records the
-rows, the layer at fault and the decision owed.
+**Status** (2026-12-26): **open for data operations only** (`I-NG7`, GH #336),
+which wait for a decision of the owner. The other classes that something
+produces are recorded (`I-A7`, WIRED). What follows is of 2026-12-15.
 
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)

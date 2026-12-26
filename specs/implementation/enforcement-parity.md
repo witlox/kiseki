@@ -19087,3 +19087,16 @@ Five runs of the full suite stopped making progress until their limit: 518535170
   - *Low.* Room can come free without a word to those that wait, when another request changes who is next. They now look once more at the end of their time. And a request could wait for longer than 0.5 s.
   - *Low, stays.* Every look at the queue sorts all of it: 0.1 ms with 64 places and 0.8 ms with 640, in a debug build. It matters only with dozens of tenants that all have their 64 places.
 - **Checks:** 41 mutants of the limit and its queue, all killed by unit tests. Scenario "Writes that no client commits take a limited part of the memory (A-E4)" on a real server. Six older mutants (`I-V2-*` of the write buffers) no longer applied and were made anew.
+
+## A vote is not lost to a dead connection (2026-12-26)
+
+**Item:** the scenario run on `main` failed (51927674973, 439 of 444). "Refcount preserved across leader change" got no new leader within 15 s of the kill, and the four failures after it are of the cluster that it left behind. **Lemmas touched:** none; this is progress (P), an election that takes too long. **No verdict changes.** Role: implementer.
+
+- **Cause, in the product.** A node keeps up to 256 connections to each peer for votes and snapshots, and takes them by turns. When the peer restarts, all of them are dead. A call on a dead one failed, and only then was that place dialled anew. openraft asks each voter once in a round, so each dead connection cost a round, of 3 s. In that run node-3 was the one that could win, and its votes to node-1, which was up but had been restarted, failed with `Broken pipe` in four rounds.
+- **Now:** a call whose kept connection breaks is sent once more on a new one, as `append_entries` was already. An error that the peer answered is not sent again.
+- **Can a request arrive twice?** Yes, if the connection breaks after the peer took it. The callers are the vote, the whole snapshot and the question of `begin.rs` for a node's standing. Each may be repeated.
+- **Test:** `tcp_transport.rs::a_restarted_peer_is_asked_at_the_first_try`; it fails with the old code. **Mutants**, killed (2026-12-26): `raft-vote-on-a-dead-connection`, `raft-answer-is-asked-for-again`.
+- Some earlier failures of elections after several restarts may have been this; not checked.
+- **A listener that is stopped closes the connections that it took** (`a_stopped_listener_closes_its_connections`; mutant `raft-stopped-listener-still-answers`). They went on, and answered for a Raft that had stopped. No server stops its listener and goes on, but the tests with several members in one process do. `member_that_lost_its_disk_is_restored` failed once in `make` with no leader in 20 s. This is a likely reason, not a proven one.
+- **A race in a test:** `a_restart_after_a_purge_brings_everything_back` failed in the CI of PR #612. The shard of a split under way is opened beside the log, and the test did not wait for it.
+- **Beside it:** `the_deadline_bounds_every_await` failed once in `make` under load. It allowed 150 ms on the wall clock; it runs on tokio's paused clock now. The status lines of ten escalations of 2026-12-15 still said "open" for what is closed or mostly built; they are brought up to date from the issues and the lemma rows.

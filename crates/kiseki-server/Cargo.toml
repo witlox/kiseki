@@ -109,6 +109,7 @@ pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 dhat = { version = "0.3", optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 kiseki-audit = { workspace = true, features = ["testing"] }
 tempfile = "3"
 # Builds client certificates for the ControlService role test (ADR-025).

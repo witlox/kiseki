@@ -2273,7 +2273,13 @@ mod tests {
         assert_eq!(namespaces.await, 1);
         for id in 0x10..=0x13 {
             let id = ShardId(Uuid::from_u128(id));
-            assert_eq!(shards.shard_tenant(id), Some(tenant), "the group of {id:?}");
+            // A split's shard is opened beside the log, so perhaps after it.
+            let deadline = tokio::time::Instant::now() + wait;
+            while shards.shard_tenant(id) != Some(tenant) {
+                let late = tokio::time::Instant::now() > deadline;
+                assert!(!late, "the group of {id:?} is not open");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             assert!(known.contains(&id), "{id:?} gets no hydrator");
         }
         second.raft.shutdown().await.expect("shutdown");

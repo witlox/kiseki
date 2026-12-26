@@ -1,8 +1,9 @@
 # Transport: no revocation check; Raft is plaintext; S3/NFS fall back to plaintext
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
-as GH #339; the issue holds the evidence. This file records the
-rows, the layer at fault and the decision owed.
+**Status** (2026-12-26): **built when TLS is configured** (`I-Auth1`, WIRED):
+every listener applies the revocation list, Raft runs over TLS with the
+storage node's role, and no listener falls back to plaintext. GH #339 is still
+open. What follows is of 2026-12-15.
 
 **Update 2026-12-16: partly fixed.** One helper, `runtime.rs::listener_tls`,
 now builds the TLS config for the S3, NFS, pNFS DS and fabric TCP-framed

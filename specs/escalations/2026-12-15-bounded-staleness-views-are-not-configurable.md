@@ -1,8 +1,8 @@
 # Bounded-staleness views are not configurable on the shipped path
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
-as GH #334; the issue holds the evidence. This file records the
-rows, the layer at fault and the decision owed.
+**Status** (2026-12-26): **closed**, with GH #334. `I-CS2` is ENFORCED, and `I-K9` too
+(`enforcement-map.md`).
+What follows is of 2026-12-15.
 
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)

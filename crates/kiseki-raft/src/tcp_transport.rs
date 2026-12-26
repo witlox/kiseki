@@ -728,7 +728,9 @@ async fn rpc_call_tls<Req: Serialize, Resp: DeserializeOwned>(
 /// answers with a non-`Ok` status (`UnknownShard` / `ParseError` /
 /// `DispatcherPanic`); classify it with [`classify_network_error`]. On
 /// any error the slot's connection is dropped and the next call to that
-/// slot reconnects.
+/// slot reconnects. If a connection that was kept from an earlier call
+/// breaks, the request is sent once more on a new one, so the peer can get
+/// it twice: use this for calls that may be repeated.
 pub async fn rpc_call<Req: Serialize, Resp: DeserializeOwned>(
     addr: &str,
     shard_id: ShardId,
@@ -758,6 +760,19 @@ enum PooledStream {
     // state + buffers); boxing it keeps the enum a normal 8-byte tag +
     // pointer for the plaintext-localhost hot path. `clippy::large_enum_variant`.
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl PooledStream {
+    async fn exchange<Resp: DeserializeOwned>(
+        &mut self,
+        shard_id: ShardId,
+        body: &[u8],
+    ) -> io::Result<Resp> {
+        match self {
+            Self::Plain(s) => exchange_body(s, shard_id, body).await,
+            Self::Tls(s) => exchange_body(&mut **s, shard_id, body).await,
+        }
+    }
 }
 
 /// Per-peer pool of N long-lived TCP/TLS connections. Picked
@@ -818,16 +833,22 @@ impl PeerConnPool {
         // is cancelled mid-`rpc_exchange`, the local `stream` is dropped
         // (closing the TCP), the slot stays `None`, and the next caller
         // reconnects — never a desync'd reuse.
-        let mut stream = match guard.take() {
-            Some(s) => s,
-            None => self.dial().await?,
+        let body = encode_request_body(shard_id, tag, req)?;
+        let (mut stream, kept) = match guard.take() {
+            Some(s) => (s, true),
+            None => (self.dial().await?, false),
         };
 
         maybe_inject_fake_rtt().await;
-        let result = match &mut stream {
-            PooledStream::Plain(s) => rpc_exchange(s, shard_id, tag, req).await,
-            PooledStream::Tls(s) => rpc_exchange(s, shard_id, tag, req).await,
-        };
+        let mut result = stream.exchange(shard_id, &body).await;
+        // A kept connection is dead if the peer has restarted since, and
+        // every slot may hold one. A caller that asks once and then waits, as
+        // an election does, would lose a round to each of them.
+        let died = |e: &io::Error| classify_network_error(e).is_none();
+        if kept && result.as_ref().is_err_and(died) {
+            stream = self.dial().await?;
+            result = stream.exchange(shard_id, &body).await;
+        }
         if result.is_ok() {
             *guard = Some(stream);
         }
@@ -1944,7 +1965,11 @@ impl RaftRpcListener {
             tracing::warn!(addr = %self.addr, "Raft RPC listener started (plaintext — dev mode, multiplexed)");
         }
 
+        // Ends with this call: a node that was stopped answers no more.
+        let mut connections = tokio::task::JoinSet::new();
         loop {
+            // Forget those that have ended.
+            while connections.try_join_next().is_some() {}
             // An accept error (EMFILE, ENFILE, ECONNABORTED) is not the
             // listener's end: back off and keep serving. Before, `?` ended
             // `run`, and nothing restarted it (#474 review F1).
@@ -1976,7 +2001,7 @@ impl RaftRpcListener {
             let metrics = self.metrics.clone();
             let handshake_timeout = self.handshake_timeout;
 
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 let result = handle_one_connection(
                     tcp_stream,
                     acceptor.as_ref().clone(),
@@ -3531,6 +3556,87 @@ mod tests {
         let mut other = network_to(addr, healthy);
         let reply: u64 = other.rpc_pooled("append_entries", &7u64).await.unwrap();
         assert_eq!(reply, 7);
+    }
+
+    /// A peer on `addr`, in a runtime of its own: dropping that ends its
+    /// connections, as the end of its process would.
+    fn peer_process(addr: &str, shard: ShardId, asked: &Arc<AtomicU32>) -> tokio::runtime::Runtime {
+        let peer = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = RaftRpcListener::new(addr.to_owned(), None);
+        let asked = Arc::clone(asked);
+        let answers: ShardDispatch = Arc::new(move |tag, body| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            let outcome = match tag {
+                "vote" => DispatchOutcome::Ok(body.to_vec()),
+                _ => DispatchOutcome::Panicked,
+            };
+            Box::pin(async move { outcome })
+        });
+        listener.registry().inner.insert(shard, answers);
+        let listener = peer.block_on(listener.bind()).unwrap();
+        peer.spawn(listener.run());
+        peer
+    }
+
+    /// A member that was stopped answers nothing, also on a connection that
+    /// it had taken before.
+    #[tokio::test]
+    async fn a_stopped_listener_closes_its_connections() {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let listener = RaftRpcListener::new(addr.clone(), None);
+        let shard = ShardId(uuid::Uuid::from_u128(0x0612_0002));
+        let registry = listener.registry();
+        registry.inner.insert(shard, stub_raft_dispatch());
+        let listener = tokio::spawn(listener.bind().await.unwrap().run());
+
+        let mut taken = TcpStream::connect(&addr).await.unwrap();
+        let sent = ("vote", &0_u8);
+        let answer: Vec<u8> = rpc_exchange(&mut taken, shard, sent.0, sent.1)
+            .await
+            .unwrap();
+        assert_eq!(answer, b"raft");
+        listener.abort();
+        assert!(listener.await.unwrap_err().is_cancelled());
+        let closed = tokio::time::timeout(Duration::from_secs(5), taken.read_u8()).await;
+        assert!(closed.expect("the connection is open").is_err());
+    }
+
+    /// openraft asks each voter once in a round, so a call that fails on a
+    /// connection from before the peer's restart costs a whole round.
+    #[test]
+    fn a_restarted_peer_is_asked_at_the_first_try() {
+        const SLOTS: u64 = 4;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let shard = ShardId(uuid::Uuid::from_u128(0x0612_0001));
+        let asked = Arc::new(AtomicU32::new(0));
+        let here = tokio::runtime::Runtime::new().unwrap();
+        let pool = PeerConnPool::new(addr.clone(), None, usize::try_from(SLOTS).unwrap());
+        let ask = |tag: &str, n: u64| here.block_on(pool.rpc::<u64, u64>(shard, tag, &n));
+
+        let before = peer_process(&addr, shard, &asked);
+        for n in 0..SLOTS {
+            assert_eq!(ask("vote", n).unwrap(), n);
+        }
+        drop(before);
+        let _after = peer_process(&addr, shard, &asked);
+        for n in 0..SLOTS {
+            assert_eq!(ask("vote", n).unwrap(), n, "call {n} after the restart");
+        }
+
+        // An answer is an answer, also if it is an error.
+        asked.store(0, Ordering::Relaxed);
+        let refused = ask("full_snapshot", 0).unwrap_err();
+        let kind = classify_network_error(&refused);
+        assert_eq!(kind, Some(NetworkErrorKind::ServerPanic));
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
 
     /// A shard whose Raft has stopped on a storage error has stored nothing;
