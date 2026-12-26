@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -201,7 +201,7 @@
+     {
+         let mut last = self.last.lock().await;
+         if let Some((began, confirmed)) = *last {
+-            if began >= came {
++            if began >= came || confirmed {
+                 return confirmed;
+             }
+             tokio::time::sleep_until(began + CONFIRM_PAUSE).await;

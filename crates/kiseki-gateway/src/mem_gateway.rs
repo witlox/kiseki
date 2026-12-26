@@ -2358,6 +2358,7 @@ fn new_namespace(
 /// it is taken out again: they would skip every object written to it.
 ///
 /// # Errors
+/// [`GatewayError::PreconditionFailed`] if another tenant has it, and
 /// [`GatewayError::Upstream`] if the delta did not commit.
 pub async fn register_new_namespace(
     compositions: &CompositionStore,
@@ -2365,7 +2366,16 @@ pub async fn register_new_namespace(
     namespace_id: kiseki_common::ids::NamespaceId,
 ) -> Result<(), GatewayError> {
     let ns = new_namespace(tenant_id, namespace_id);
-    compositions.add_namespace(ns.clone());
+    // Whoever checked before did so without a lock: two tenants can get here.
+    let there = compositions.add_namespace_if_absent(ns.clone());
+    if there
+        .as_ref()
+        .is_some_and(|t| !same_tenant(t.tenant_id, tenant_id))
+    {
+        return Err(GatewayError::PreconditionFailed(
+            "the namespace name is taken".into(),
+        ));
+    }
     let Some(log) = compositions.log() else {
         return Ok(());
     };
@@ -2379,7 +2389,9 @@ pub async fn register_new_namespace(
     match sent {
         Ok(_) => Ok(()),
         Err(e) => {
-            compositions.remove_namespace(namespace_id);
+            if there.is_none() {
+                compositions.remove_namespace(namespace_id);
+            }
             tracing::warn!(
                 namespace_id = %namespace_id.0,
                 error = %e,
@@ -4006,7 +4018,14 @@ impl GatewayOps for InMemoryGateway {
             // possible `.await` in the retry path.
             let outcome: Result<kiseki_composition::composition::Composition, GatewayError> = {
                 let guard = self.compositions.as_ref();
-                if let Ok(c) = guard.get(req.composition_id) {
+                let row = guard.get(req.composition_id);
+                // I-T1: another tenant's is waited for like one that is not
+                // there. The time an answer takes would tell them apart.
+                let of_the_tenant = row
+                    .as_ref()
+                    .ok()
+                    .filter(|c| same_tenant(c.tenant_id, req.tenant_id));
+                if let Some(c) = of_the_tenant {
                     if let Some(ref m) = self.retry_metrics {
                         m.read_retry_total.inc();
                     }
@@ -4040,16 +4059,10 @@ impl GatewayOps for InMemoryGateway {
                             .unwrap_or(u64::MAX),
                         "gateway read: composition not found within retry budget — surfacing inner error",
                     );
-                    Err(guard
-                        .get(req.composition_id)
-                        .map(|_| ()) // map success-impossible (we already checked)
-                        .map_err(|e| composition_error(&e))
-                        .err()
-                        .unwrap_or_else(|| {
-                            GatewayError::Upstream(
-                                "composition lookup exhausted retry budget".into(),
-                            )
-                        }))
+                    Err(match row {
+                        Ok(_) => GatewayError::AuthenticationFailed("tenant mismatch".into()),
+                        Err(e) => composition_error(&e),
+                    })
                 } else {
                     // Need to retry — drop guard, sleep, loop.
                     Err(GatewayError::Upstream("retry".into()))
@@ -4063,23 +4076,16 @@ impl GatewayOps for InMemoryGateway {
                     let next = std::time::Instant::now() + COMP_RETRY_INTERVAL;
                     self.compositions
                         .hydration()
-                        .wait_until(next, || self.compositions.get(req.composition_id).is_ok())
+                        .wait_until(next, || {
+                            let row = self.compositions.get(req.composition_id);
+                            row.is_ok_and(|c| same_tenant(c.tenant_id, req.tenant_id))
+                        })
                         .await;
                 }
                 Err(e) => return Err(e),
             }
         };
         self.observe_get_phase("composition_lookup", composition_lookup_started.elapsed());
-
-        // Verify tenant ownership (I-T1).
-        if !same_tenant(comp.tenant_id, req.tenant_id) {
-            tracing::warn!(
-                expected_tenant = %req.tenant_id.0,
-                actual_tenant = %comp.tenant_id.0,
-                "gateway read: tenant mismatch — returning AuthenticationFailed",
-            );
-            return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
-        }
 
         // I-V1, I-V3, I-CS2: the read floor confirmed the shards of the
         // namespace the request names. An object of another namespace was
@@ -6562,6 +6568,24 @@ mod chunking_tests {
         );
         assert!(gw.compositions_handle().namespace(mapped).is_none());
         gw.ensure_namespace_exists(tenant, mapped).await.unwrap();
+    }
+
+    /// Two tenants that ask for one name at once can both have found it free.
+    #[tokio::test]
+    async fn a_namespace_that_was_just_taken_keeps_its_owner() {
+        let (gw, tenant, _) = build_gateway().await;
+        let store = gw.compositions_handle();
+        let other = OrgId(uuid::Uuid::from_u128(903));
+        let wanted = NamespaceId(uuid::Uuid::from_u128(905));
+        let register = |who| register_new_namespace(&store, who, wanted);
+        register(tenant).await.unwrap();
+        let refused = register(other).await;
+        assert!(
+            matches!(refused, Err(GatewayError::PreconditionFailed(_))),
+            "{refused:?}"
+        );
+        register(tenant).await.unwrap();
+        assert_eq!(store.namespace(wanted).unwrap().tenant_id, tenant);
     }
 
     /// Composition for a 384 MiB write must reference at least 2 chunks.

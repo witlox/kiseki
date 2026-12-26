@@ -1,7 +1,6 @@
-diff --git a/crates/kiseki-server/src/first_touch.rs b/crates/kiseki-server/src/first_touch.rs
 --- a/crates/kiseki-server/src/first_touch.rs
 +++ b/crates/kiseki-server/src/first_touch.rs
-@@ -187,17 +187,10 @@
+@@ -215,21 +215,8 @@
              return Ok(());
          }
          let store = Arc::clone(&self.compositions);
@@ -12,14 +11,16 @@ diff --git a/crates/kiseki-server/src/first_touch.rs b/crates/kiseki-server/src/
 -            move || async move {
 -                register_new_namespace(&store, tenant_id, namespace_id)
 -                    .await
--                    .map_err(|e| Status::unavailable(e.to_string()))
+-                    .map_err(|e| match e {
+-                        GatewayError::PreconditionFailed(why) => Status::already_exists(why),
+-                        e => Status::unavailable(e.to_string()),
+-                    })
 -            },
 -        )
 -        .await
+-        .map_err(|s| refusal(&s))
 +        // MUTANT: created unrecorded
-+        register_new_namespace(&store, tenant_id, namespace_id)
-+            .await
-+            .map_err(|e| Status::unavailable(e.to_string()))
-         .map_err(|s| refusal(&s))
++        register_new_namespace(&store, tenant_id, namespace_id).await
      }
  }
+ 

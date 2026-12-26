@@ -3,8 +3,9 @@
 **Status** (2026-12-26): **open for some rows of §1.** Fixed: 2, 3, 4, 5
 (GH #109), 6 (GH #363: `kiseki-admin keys shred` reaches the keyserver;
 `kiseki-crypto/src/shred.rs` still has no production caller), 7, 10 (a role
-is read only from what the server established, 2026-12-18) and 11. Open: 1
-(S3 requests are not authenticated one by one), 8 and 9. The rows of §2 were not looked at again.
+is read only from what the server established, 2026-12-18) and 11; and 1
+(ADR-058: over TLS S3 judges each request by its signature or certificate).
+Open: 8 and 9. The rows of §2 were not looked at again.
 
 **Date:** 2026-12-15
 **From:** auditor (docs staleness audit — four read-only auditors over
@@ -29,7 +30,7 @@ Defects already tracked elsewhere are listed in §3, not duplicated.
 
 | # | Defect | Clause | Evidence |
 |---|---|---|---|
-| 1 | **S3 authentication is not enforced.** The router gets an empty key store; the only SigV4-verifying function is dead code; every handler acts as the bootstrap tenant | (N) | `runtime.rs:2710` `AccessKeyStore::new()`; `s3_server.rs:88-89` `resolve_tenant` is `#[allow(dead_code)] // wired when per-request auth middleware is added`; 26 uses of `fallback_tenant` |
+| 1 | **S3 authentication is not enforced.** *Fixed 2026-12-26 (ADR-058, GH #117).* The router gets an empty key store; the only SigV4-verifying function is dead code; every handler acts as the bootstrap tenant | (N) | `runtime.rs:2710` `AccessKeyStore::new()`; `s3_server.rs:88-89` `resolve_tenant` is `#[allow(dead_code)] // wired when per-request auth middleware is added`; 26 uses of `fallback_tenant` |
 | 2 | **NFSv4 acknowledges buffered data as stable.** *Fixed 2026-12-23: WRITE answers `UNSTABLE`, COMMIT stores the file and calls `fsync_pending()`.* WRITE buffers in memory and replies `FILE_SYNC`; COMMIT is a no-op; data is flushed only on CLOSE | (D) | `nfs4_server.rs:1193-1198`; `:2504-2532` ("#50 fix: COMMIT is a no-op for the flush path") |
 | 3 | **Raft runs over plaintext, unauthenticated TCP.** **Fixed 2026-12-16 (GH #339) when TLS is configured:** mTLS with the storage-node role and the CRL; still plaintext without TLS (dev profile). | (N); and Ax-F1 ("no Byzantine behaviour on consensus paths") has nothing behind it — any host that reaches the port can speak Raft | `raft_shard_store.rs:454-456`: "TLS is not plumbed into kiseki-log's transport yet (the Raft network uses plaintext `TcpNetworkFactory::new`)". The auditor reports the key-manager and audit Raft stores are the same (not re-verified) |
 | 4 | **The audit log is in memory.** *Fixed in code 2026-12-21 (D29a 2d-3c): the server's audit store is the replicated, durable audit Raft group; the in-memory `AuditLog` remains only in tests. Tested by unit tests and Tier 2; the 3-node forwarding BDD is 2d-4.* It is lost on every restart. *2026-12-20:* it is also unbounded: `AuditLog::append` pushes onto a per-shard `Vec` and nothing trims it, so every recorded refusal (cross-tenant, workflow_ref, upload_id, stream cap) retains roughly 300 bytes until restart. A tenant holding one valid certificate can drive that growth. | (A): `𝒜` must satisfy (D) | `runtime.rs:1454`, logged as "audit log: in-memory"; `kiseki-audit/src/store.rs:182` |

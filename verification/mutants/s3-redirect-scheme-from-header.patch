@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -722,7 +722,7 @@
+ ///   2. `X-Forwarded-Proto` header (standard reverse-proxy convention).
+ ///   3. "http" — sane default for plain-listener deploys.
+ fn request_scheme(caller: &Caller, uri: &axum::http::Uri, headers: &HeaderMap) -> String {
+-    if caller.over_tls() {
++    if false && caller.over_tls() {
+         return "https".to_owned();
+     }
+     if let Some(scheme) = uri.scheme_str() {

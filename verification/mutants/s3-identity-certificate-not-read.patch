@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1747,7 +1747,8 @@
+                         let cert = certs.and_then(|chain| chain.first());
+                         let peer =
+                             cert.and_then(|der| kiseki_transport::roles::tenant_identity(der));
+-                        let router = router.layer(Extension(PeerTenant(peer)));
++                        let _ = peer;
++                        let router = router.layer(Extension(PeerTenant(None)));
+                         let io = hyper_util::rt::TokioIo::new(tls_stream);
+                         let svc =
+                             hyper_util::service::TowerToHyperService::new(router.into_service());

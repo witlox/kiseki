@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -178,7 +178,7 @@
+         move |req: axum::extract::Request, next: axum::middleware::Next| {
+             let metric_state = metric_state.clone();
+             async move {
+-                let method = method_label(req.method());
++                let method: &'static str = Box::leak(req.method().to_string().into_boxed_str());
+                 let started = std::time::Instant::now();
+                 let response = next.run(req).await;
+                 metric_state.record_request(method, response.status().as_u16(), started.elapsed());

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4019,6 +4019,9 @@
+             let outcome: Result<kiseki_composition::composition::Composition, GatewayError> = {
+                 let guard = self.compositions.as_ref();
+                 let row = guard.get(req.composition_id);
++                if row.as_ref().is_ok_and(|c| !same_tenant(c.tenant_id, req.tenant_id)) {
++                    return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
++                }
+                 // I-T1: another tenant's is waited for like one that is not
+                 // there. The time an answer takes would tell them apart.
+                 let of_the_tenant = row

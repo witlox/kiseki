@@ -222,7 +222,10 @@ impl NamespaceProvisioner for LocalNamespaces {
             move || async move {
                 register_new_namespace(&store, tenant_id, namespace_id)
                     .await
-                    .map_err(|e| Status::unavailable(e.to_string()))
+                    .map_err(|e| match e {
+                        GatewayError::PreconditionFailed(why) => Status::already_exists(why),
+                        e => Status::unavailable(e.to_string()),
+                    })
             },
         )
         .await

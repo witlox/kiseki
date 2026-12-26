@@ -1,6 +1,6 @@
 # ADR-058: S3 access keys: who issues them, where they are, and what an S3 request must show
 
-**Status**: Accepted (2026-12-26), now rev 3, after an adversarial review of
+**Status**: Accepted (2026-12-26), now rev 4, after an adversarial review of
 rev 1 (1 critical, 5 high; all taken, see "Rev 2" at the end).
 **Date**: 2026-12-26.
 **Deciders**: Architect.
@@ -110,7 +110,13 @@ working.
 - Under the production profile a node without TLS refuses to start. Today
   only a cluster of several nodes does (D39a); a single one would serve S3 in
   plaintext to anybody.
-- "TLS" is this connection's, never what `X-Forwarded-Proto` says.
+- "TLS" is this connection's, never what `X-Forwarded-Proto` says. A redirect
+  of such a request is to `https`.
+- A connection can last longer than the certificate it was opened with. From
+  the certificate's expiry on it names nobody. A revocation counts at the next
+  handshake, and the list is read when the server starts.
+- Anybody can connect now, so a client has 10 s for its handshake and 30 s for
+  the head of each request, and a metric has no label that a client can choose.
 
 **Order of checks.** The outermost layer establishes the identity from the
 request head alone, before any body byte is read and before any other layer
@@ -181,8 +187,8 @@ tenant, and the gateway judges it:
   decides D35 (upload ownership is the gateway's) and comes first, since the
   native API has the hole today.
 - **Buckets.** A bucket name is one namespace for the whole cluster, as
-  today. HEAD and DELETE of a bucket ask the gateway whose it is; a foreign
-  bucket answers as an absent one. `PUT` of a bucket: the tenant's own
+  today. A node keeps with each bucket that it saw made whose it is; HEAD and
+  DELETE of a foreign bucket answer as for an absent one. `PUT` of a bucket: the tenant's own
   answers as today, another tenant's 409 `BucketAlreadyExists`, which tells
   that the name is taken.
 - **ListBuckets** answers the tenant's buckets that this node saw made. The
@@ -226,3 +232,11 @@ A server without one has no access keys: over TLS a signature is answered
 
 - D4: a signed header that is there twice; `x-amz-` parameters in a query; no
   redirect of a signed request.
+
+## Rev 4 (2026-12-26), from building D3, D5 and D6
+
+- D6: HEAD and DELETE of a bucket don't ask the gateway. The gateway only knows
+  namespaces, and one stays after its bucket was deleted, so it would answer
+  that a deleted bucket is there. What a node saw made has the owner now.
+- D5: a key that is not found is refused only after a confirmation that
+  succeeded. Without one the answer is 503: the key may be new.

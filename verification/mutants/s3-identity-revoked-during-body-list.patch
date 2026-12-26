@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1361,9 +1361,6 @@
+             Ok(parts) => parts,
+             Err((status, code, why)) => return s3_error_response(status, code, &why),
+         };
+-        if let Err(refusal) = state.access.still(&caller).await {
+-            return self::refused(&refusal);
+-        }
+         let req = CompleteMultipartUploadRequest {
+             tenant_id: caller.tenant,
+             namespace_id: ns_id,

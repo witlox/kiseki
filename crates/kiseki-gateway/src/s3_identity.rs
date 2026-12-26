@@ -1,0 +1,634 @@
+//! ADR-058 D3: whose an S3 request is. One place says it, from the head of the
+//! request, before a byte of the body is read; the handlers are told.
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use kiseki_common::ids::OrgId;
+use zeroize::Zeroizing;
+
+use crate::s3_auth::{AccessKeyStore, AuthError, SignedBody};
+
+/// An access key: its secret, and whose it is.
+pub type FoundKey = (Zeroizing<String>, OrgId);
+
+/// This node can't tell now whether a key is valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeysUnavailable;
+
+/// Where access keys are looked up.
+#[async_trait::async_trait]
+pub trait AccessKeys: Send + Sync {
+    /// The key `id`, `None` if there is none that is valid.
+    ///
+    /// # Errors
+    /// [`KeysUnavailable`]: what the node knows of them is too old.
+    async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable>;
+}
+
+#[async_trait::async_trait]
+impl AccessKeys for AccessKeyStore {
+    async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable> {
+        let found = self.lookup(id);
+        Ok(found.map(|(secret, tenant)| (Zeroizing::new(secret.to_owned()), tenant)))
+    }
+}
+
+/// Who may use the S3 listener.
+#[derive(Clone)]
+pub enum S3Access {
+    /// A plaintext listener: nobody can be told from anybody else, so every
+    /// request is this tenant's, signed or not.
+    Everybody(OrgId),
+    /// A TLS listener: a request shows a signature, or its connection a
+    /// tenant's certificate.
+    Judged(Arc<dyn AccessKeys>),
+}
+
+/// What the certificate of a connection says: the tenant it names and until
+/// when it is valid (milliseconds since 1970), if there is a certificate and
+/// it names one. The TLS listener puts it in every request, and no other does.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerTenant(pub Option<(OrgId, u64)>);
+
+impl PeerTenant {
+    /// What `cert_der` says, the client's certificate if it has one.
+    #[must_use]
+    pub fn of(cert_der: Option<&[u8]>) -> Self {
+        use kiseki_transport::roles::{tenant_identity, valid_until_ms};
+        Self(cert_der.and_then(|der| Some((tenant_identity(der)?, valid_until_ms(der)?))))
+    }
+
+    /// The tenant. A connection can outlive its certificate.
+    fn at(self, now_ms: u64) -> Option<OrgId> {
+        let Self(named) = self;
+        named
+            .filter(|(_, until_ms)| now_ms <= *until_ms)
+            .map(|(tenant, _)| tenant)
+    }
+}
+
+/// Whose a request is, and what its signature says of the body.
+#[derive(Clone, Debug)]
+pub struct Caller {
+    /// The tenant that the handlers act for.
+    pub tenant: OrgId,
+    signed: Option<(String, SignedBody)>,
+    /// The request came over TLS.
+    over_tls: bool,
+}
+
+/// Why a request is not carried out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The signature that is there does not hold.
+    Signature(AuthError),
+    /// Neither a signature nor a tenant's certificate, or one of each that
+    /// name two tenants.
+    AccessDenied(&'static str),
+    /// [`KeysUnavailable`].
+    Unavailable,
+}
+
+impl From<AuthError> for Refusal {
+    fn from(e: AuthError) -> Self {
+        Self::Signature(e)
+    }
+}
+
+impl From<KeysUnavailable> for Refusal {
+    fn from(KeysUnavailable: KeysUnavailable) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl Refusal {
+    /// What the client is told: a status, the code of S3 and a text.
+    #[must_use]
+    pub fn answer(&self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::Signature(e) => e.answer(),
+            Self::AccessDenied(why) => (StatusCode::FORBIDDEN, "AccessDenied", why),
+            Self::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                "this node cannot check access keys now; try again",
+            ),
+        }
+    }
+}
+
+impl S3Access {
+    /// Whose the request with this head is. `peer` is what the listener says
+    /// of its connection; without it the request has no certificate.
+    ///
+    /// # Errors
+    /// It is nobody's: [`Refusal`].
+    pub async fn caller(
+        &self,
+        (method, uri, headers): (&Method, &Uri, &HeaderMap),
+        peer: Option<PeerTenant>,
+        now_ms: u64,
+    ) -> Result<Caller, Refusal> {
+        let keys = match self {
+            Self::Everybody(tenant) => {
+                return Ok(Caller {
+                    tenant: *tenant,
+                    signed: None,
+                    over_tls: peer.is_some(),
+                })
+            }
+            Self::Judged(keys) => keys,
+        };
+        let over_tls = peer.is_some();
+        let certified = peer.and_then(|peer| peer.at(now_ms));
+        // A signature that is there is judged, whatever the certificate says.
+        let Some(claim) = crate::s3_auth::claim(method, uri, headers, now_ms)? else {
+            let tenant = certified.ok_or(Refusal::AccessDenied(
+                "the request has no signature and no tenant's certificate",
+            ))?;
+            return Ok(Caller {
+                tenant,
+                signed: None,
+                over_tls,
+            });
+        };
+        let id = claim.access_key();
+        let (secret, tenant) = keys.find(id).await?.ok_or(AuthError::UnknownAccessKey)?;
+        let body = claim.verify(&secret)?;
+        if certified.is_some_and(|other| other != tenant) {
+            return Err(Refusal::AccessDenied(
+                "the access key is not of the certificate's tenant",
+            ));
+        }
+        Ok(Caller {
+            tenant,
+            signed: Some((id.to_owned(), body)),
+            over_tls,
+        })
+    }
+
+    /// ADR-058 D5: whether `caller` still is who it was. Asked after the body
+    /// was read, before anything is stored.
+    ///
+    /// # Errors
+    /// Its key was revoked, or that cannot be told.
+    pub async fn still(&self, caller: &Caller) -> Result<(), Refusal> {
+        let (Self::Judged(keys), Some((id, _))) = (self, &caller.signed) else {
+            return Ok(());
+        };
+        match keys.find(id).await? {
+            Some((_, tenant)) if tenant == caller.tenant => Ok(()),
+            _ => Err(AuthError::UnknownAccessKey.into()),
+        }
+    }
+}
+
+impl Caller {
+    /// What the body has to be.
+    pub fn body(&self) -> SignedBody {
+        let signed = self.signed.as_ref();
+        signed.map_or(SignedBody::Unsigned, |(_, body)| body.clone())
+    }
+
+    /// The tenant if the request showed whose it is, for a metric.
+    #[must_use]
+    pub fn known_as(&self) -> Option<OrgId> {
+        (self.over_tls || self.signed.is_some()).then_some(self.tenant)
+    }
+
+    /// Whether the request came over TLS (ADR-058 D3): what this connection
+    /// is, whatever a header says.
+    #[must_use]
+    pub fn over_tls(&self) -> bool {
+        self.over_tls
+    }
+
+    /// Where the request can be sent instead: a signed one nowhere, since the
+    /// name of the host is signed too (ADR-058 D4).
+    pub(crate) fn redirects<'a>(
+        &self,
+        peers: &'a HashMap<u64, String>,
+    ) -> &'a HashMap<u64, String> {
+        static NOWHERE: LazyLock<HashMap<u64, String>> = LazyLock::new(HashMap::new);
+        if self.signed.is_some() {
+            &NOWHERE
+        } else {
+            peers
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use kiseki_composition::composition::CompositionStore;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::mem_gateway::InMemoryGateway;
+    use crate::s3::S3Gateway;
+    use crate::s3_auth::{canonical_request, hex_encode, sha256, Signer};
+
+    const A: OrgId = OrgId(uuid::Uuid::from_u128(0xA));
+    const B: OrgId = OrgId(uuid::Uuid::from_u128(0xB));
+    const DENIED: (StatusCode, &str) = (StatusCode::FORBIDDEN, "AccessDenied");
+
+    /// Two tenants' keys, which a test can take away after so many lookups.
+    struct Keys {
+        store: AccessKeyStore,
+        lookups_left: Mutex<u32>,
+        then: Result<Option<FoundKey>, KeysUnavailable>,
+    }
+
+    impl Keys {
+        fn new(lookups: u32, then: Result<Option<FoundKey>, KeysUnavailable>) -> Self {
+            let mut store = AccessKeyStore::new();
+            store.insert("KEY-A".into(), "secret-a".into(), A);
+            store.insert("KEY-B".into(), "secret-b".into(), B);
+            Self {
+                store,
+                lookups_left: Mutex::new(lookups),
+                then,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AccessKeys for Keys {
+        async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable> {
+            let left = self.lookups_left.lock().unwrap().checked_sub(1);
+            let Some(left) = left else {
+                return self.then.clone();
+            };
+            *self.lookups_left.lock().unwrap() = left;
+            self.store.find(id).await
+        }
+    }
+
+    fn judged() -> S3Access {
+        S3Access::Judged(Arc::new(Keys::new(u32::MAX, Ok(None))))
+    }
+
+    fn gateway() -> Arc<InMemoryGateway> {
+        Arc::new(InMemoryGateway::new(
+            CompositionStore::new(),
+            kiseki_chunk::arc_async(kiseki_chunk::store::ChunkStore::new()),
+            kiseki_crypto::keys::SystemMasterKey::new([0; 32], kiseki_common::tenancy::KeyEpoch(1)),
+        ))
+    }
+
+    fn router(gateway: &Arc<InMemoryGateway>, access: S3Access) -> Router {
+        let gateway = S3Gateway::new(Arc::clone(gateway));
+        crate::s3_server::s3_router_with_peers(gateway, access, None, None, HashMap::new(), None)
+    }
+
+    struct Answer {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    }
+
+    impl Answer {
+        /// The status, and the code of the S3 error if there is one.
+        fn told(&self) -> (StatusCode, &str) {
+            let code = self.body.split_once("<Code>").map(|(_, rest)| rest);
+            let code = code.and_then(|rest| rest.split_once("</Code>"));
+            (self.status, code.map_or("", |(code, _)| code))
+        }
+    }
+
+    async fn send(app: &Router, request: Request<Body>) -> Answer {
+        let answer = app.clone().oneshot(request).await.unwrap();
+        let (status, headers) = (answer.status(), answer.headers().clone());
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        Answer {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// A request over a connection whose certificate names `peer`.
+    fn plain(peer: Option<OrgId>, method: &str, uri: &str, body: &str) -> Request<Body> {
+        let request = Request::builder().method(method).uri(uri);
+        let request = request.extension(PeerTenant(peer.map(|tenant| (tenant, u64::MAX))));
+        request.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    /// The same, signed with `key` for a body with the hash of `signed_body`.
+    fn signed(
+        key: (&str, &str),
+        (peer, method, uri): (Option<OrgId>, &str, &str),
+        signed_body: &str,
+        body: &str,
+    ) -> Request<Body> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let time = crate::s3_list::iso_time(now.unwrap().as_secs() * 1000);
+        let time = time.replace(['-', ':'], "").replace(".000Z", "Z");
+        let hash = hex_encode(sha256(signed_body.as_bytes()).as_ref());
+        let mut request = plain(peer, method, uri, body);
+        let headers = request.headers_mut();
+        headers.insert("host", "s3.test".parse().unwrap());
+        headers.insert("x-amz-date", time.parse().unwrap());
+        headers.insert("x-amz-content-sha256", hash.parse().unwrap());
+        let names = ["host", "x-amz-content-sha256", "x-amz-date"];
+        let canonical = canonical_request(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            &names,
+            &hash,
+        );
+        let signer = Signer::new(key.1, &time, "us-east-1", "s3");
+        let signature = signer.sign(&signer.of_request(&canonical.unwrap()));
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{}/us-east-1/s3/aws4_request, SignedHeaders={}, \
+             Signature={signature}",
+            key.0,
+            &time[..8],
+            names.join(";"),
+        );
+        let headers = request.headers_mut();
+        headers.insert("authorization", authorization.parse().unwrap());
+        request
+    }
+
+    const KEY_A: (&str, &str) = ("KEY-A", "secret-a");
+    const KEY_B: (&str, &str) = ("KEY-B", "secret-b");
+
+    /// D3's table. Whose a request is shows in whose the bucket is that it
+    /// makes: only its owner can see it.
+    #[tokio::test]
+    async fn a_request_is_its_keys_or_its_certificates_tenants() {
+        for (request, owner) in [
+            (plain(Some(A), "PUT", "/b", ""), A),
+            (plain(Some(B), "PUT", "/b", ""), B),
+            (signed(KEY_A, (None, "PUT", "/b"), "", ""), A),
+            (signed(KEY_B, (None, "PUT", "/b"), "", ""), B),
+            (signed(KEY_B, (Some(B), "PUT", "/b"), "", ""), B),
+        ] {
+            let app = router(&gateway(), judged());
+            assert_eq!(send(&app, request).await.status, StatusCode::OK);
+            for tenant in [A, B] {
+                let seen = send(&app, plain(Some(tenant), "HEAD", "/b", "")).await;
+                assert_eq!(seen.status == StatusCode::OK, tenant == owner);
+            }
+        }
+    }
+
+    /// D3: neither shows nothing, whatever a header says; and a signature
+    /// that fails does not fall back to the certificate beside it.
+    #[tokio::test]
+    async fn a_request_that_shows_nothing_or_too_much_is_refused() {
+        let app = router(&gateway(), judged());
+        let with = |name: &'static str, value: &'static str, mut request: Request<Body>| {
+            request.headers_mut().insert(name, value.parse().unwrap());
+            request
+        };
+        let put = |peer| plain(peer, "PUT", "/b", "");
+        let mut unknown_peer = put(None);
+        unknown_peer.extensions_mut().remove::<PeerTenant>();
+        // The connection is older than the certificate's validity.
+        let mut expired = put(None);
+        expired.extensions_mut().insert(PeerTenant(Some((A, 1))));
+        let forbidden = |code| (StatusCode::FORBIDDEN, code);
+        for (request, told) in [
+            (put(None), DENIED),
+            (unknown_peer, DENIED),
+            (expired, DENIED),
+            (with("x-forwarded-proto", "http", put(None)), DENIED),
+            (signed(KEY_B, (Some(A), "PUT", "/b"), "", ""), DENIED),
+            (
+                signed(("KEY-A", "wrong"), (Some(A), "PUT", "/b"), "", ""),
+                forbidden("SignatureDoesNotMatch"),
+            ),
+            (
+                signed(("KEY-C", "secret-a"), (Some(A), "PUT", "/b"), "", ""),
+                forbidden("InvalidAccessKeyId"),
+            ),
+            (
+                plain(Some(A), "PUT", "/b?X-Amz-Signature=00", ""),
+                (StatusCode::BAD_REQUEST, "InvalidRequest"),
+            ),
+        ] {
+            let asked = format!("{request:?}");
+            assert_eq!(send(&app, request).await.told(), told, "{asked}");
+        }
+        let basic = with("authorization", "Basic YTpi", put(Some(A)));
+        assert!(send(&app, basic).await.status.is_client_error());
+        let left = send(&app, plain(Some(A), "GET", "/", "")).await;
+        assert!(!left.body.contains("<Name>"), "{}", left.body);
+    }
+
+    /// D3: over plaintext nobody is judged, so that a client with any
+    /// credentials can try the server out.
+    #[tokio::test]
+    async fn without_tls_everybody_is_the_one_tenant() {
+        let app = router(&gateway(), S3Access::Everybody(A));
+        let first = send(&app, signed(("NOBODY", "x"), (None, "PUT", "/b"), "", "")).await;
+        assert_eq!(first.status, StatusCode::OK);
+        for request in [
+            plain(None, "HEAD", "/b", ""),
+            plain(Some(B), "HEAD", "/b", ""),
+            signed(KEY_B, (None, "HEAD", "/b"), "", ""),
+        ] {
+            assert_eq!(send(&app, request).await.status, StatusCode::OK);
+        }
+    }
+
+    /// I-T1, D6: nothing tells one tenant that another's bucket or object is
+    /// there, but for the bucket's name being taken.
+    #[tokio::test]
+    async fn another_tenants_things_are_as_if_they_were_not_there() {
+        let gateway = gateway();
+        let app = router(&gateway, judged());
+        let as_a = |method, uri: &str, body| plain(Some(A), method, uri, body);
+        let as_b = |method, uri: &str, body| plain(Some(B), method, uri, body);
+        send(&app, as_a("PUT", "/a", "")).await;
+        send(&app, as_b("PUT", "/b", "")).await;
+        let put = send(&app, as_a("PUT", "/a/k", "content")).await;
+        assert_eq!(put.status, StatusCode::OK);
+        let id = put.headers["etag"].to_str().unwrap().trim_matches('"');
+        let upload = send(&app, as_a("POST", "/a/big?uploads", "")).await.body;
+        let upload = upload.split_once("<UploadId>").unwrap().1;
+        let upload = upload.split_once("</UploadId>").unwrap().0;
+
+        // What B is told of A's, and of what is nowhere.
+        let nowhere = uuid::Uuid::from_u128(0xF00).to_string();
+        for (method, theirs, none, body) in [
+            ("HEAD", "/a".into(), "/none".into(), ""),
+            ("DELETE", "/a".into(), "/none".into(), ""),
+            ("GET", "/a".into(), "/none".into(), ""),
+            ("GET", "/a/k".into(), "/none/k".into(), ""),
+            ("HEAD", "/a/k".into(), "/none/k".into(), ""),
+            ("PUT", "/a/k".into(), "/none/k".into(), "x"),
+            ("DELETE", "/a/k".into(), "/none/k".into(), ""),
+            ("GET", format!("/b/{id}"), format!("/b/{nowhere}"), ""),
+            ("HEAD", format!("/b/{id}"), format!("/b/{nowhere}"), ""),
+            ("DELETE", format!("/b/{id}"), format!("/b/{nowhere}"), ""),
+            ("GET", format!("/a/{id}"), format!("/none/{id}"), ""),
+            ("DELETE", format!("/a/{id}"), format!("/none/{id}"), ""),
+            (
+                "PUT",
+                format!("/a/big?partNumber=1&uploadId={upload}"),
+                format!("/none/big?partNumber=1&uploadId={upload}"),
+                "x",
+            ),
+            (
+                "DELETE",
+                format!("/a/big?uploadId={upload}"),
+                format!("/none/big?uploadId={upload}"),
+                "",
+            ),
+            (
+                "POST",
+                format!("/a/big?uploadId={upload}"),
+                format!("/none/big?uploadId={upload}"),
+                "",
+            ),
+        ] {
+            let (theirs, none): (String, String) = (theirs, none);
+            let told = send(&app, as_b(method, &theirs, body)).await;
+            let same = send(&app, as_b(method, &none, body)).await;
+            assert_eq!(told.told(), same.told(), "{method} {theirs}");
+            // A listing repeats the name that was asked for.
+            let same = same.body.replace("<Name>none</Name>", "<Name>a</Name>");
+            assert_eq!(told.body, same, "{method} {theirs}");
+        }
+        let taken = send(&app, as_b("PUT", "/a", "")).await;
+        assert_eq!(taken.told(), (StatusCode::CONFLICT, "BucketAlreadyExists"));
+        let listed = send(&app, as_b("GET", "/", "")).await.body;
+        assert!(listed.contains("<Name>b</Name>") && !listed.contains("<Name>a</Name>"));
+
+        // And A still has all of it.
+        let read = send(&app, as_a("GET", "/a/k", "")).await;
+        assert_eq!(
+            (read.status, read.body.as_str()),
+            (StatusCode::OK, "content")
+        );
+        let part = format!("/a/big?partNumber=1&uploadId={upload}");
+        assert_eq!(
+            send(&app, as_a("PUT", &part, "x")).await.status,
+            StatusCode::OK
+        );
+        let listed = send(&app, as_a("GET", "/", "")).await.body;
+        assert!(listed.contains("<Name>a</Name>") && !listed.contains("<Name>b</Name>"));
+    }
+
+    /// The three requests with a body that something is made of.
+    async fn with_bodies(app: &Router) -> [(&'static str, String, String); 3] {
+        send(app, plain(Some(A), "PUT", "/b", "")).await;
+        let begun = send(app, plain(Some(A), "POST", "/b/big?uploads", ""))
+            .await
+            .body;
+        let id = begun.split_once("<UploadId>").unwrap().1;
+        let id = id.split_once("</UploadId>").unwrap().0;
+        let part = format!("/b/big?partNumber=1&uploadId={id}");
+        let stored = send(app, plain(Some(A), "PUT", &part, "part")).await;
+        let etag = stored.headers["etag"].to_str().unwrap();
+        let list = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part>\
+             </CompleteMultipartUpload>"
+        );
+        [
+            ("PUT", "/b/k".into(), "content".into()),
+            (
+                "PUT",
+                format!("/b/big?partNumber=2&uploadId={id}"),
+                "two".into(),
+            ),
+            ("POST", format!("/b/big?uploadId={id}"), list),
+        ]
+    }
+
+    async fn nothing_was_stored(app: &Router) {
+        let listed = send(app, plain(Some(A), "GET", "/b", "")).await;
+        assert_eq!(listed.status, StatusCode::OK);
+        assert!(!listed.body.contains("<Key>"), "{}", listed.body);
+    }
+
+    /// D4: the body is what was signed, or nothing comes of it.
+    #[tokio::test]
+    async fn a_body_that_was_not_signed_is_not_taken() {
+        let app = router(&gateway(), judged());
+        let requests = with_bodies(&app).await;
+        for (method, uri, body) in &requests {
+            let forged = signed(KEY_A, (None, method, uri), "another", body);
+            let told = send(&app, forged).await;
+            let mismatch = (StatusCode::BAD_REQUEST, "XAmzContentSHA256Mismatch");
+            assert_eq!(told.told(), mismatch, "{method} {uri}");
+        }
+        nothing_was_stored(&app).await;
+        for (method, uri, body) in &requests {
+            let honest = signed(KEY_A, (None, method, uri), body, body);
+            let told = send(&app, honest).await;
+            assert_eq!(told.status, StatusCode::OK, "{method} {uri}: {}", told.body);
+        }
+    }
+
+    /// D5: a key that was revoked, or cannot be confirmed any more, while the
+    /// body came in: nothing is stored.
+    #[tokio::test]
+    async fn a_key_has_to_hold_until_the_body_is_there() {
+        let secret = || Zeroizing::new("secret-a".to_owned());
+        for (then, told) in [
+            (Ok(None), (StatusCode::FORBIDDEN, "InvalidAccessKeyId")),
+            (
+                Ok(Some((secret(), B))),
+                (StatusCode::FORBIDDEN, "InvalidAccessKeyId"),
+            ),
+            (
+                Err(KeysUnavailable),
+                (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
+            ),
+        ] {
+            let gateway = gateway();
+            let app = router(&gateway, judged());
+            for (method, uri, body) in with_bodies(&app).await {
+                let access = S3Access::Judged(Arc::new(Keys::new(1, then.clone())));
+                let losing = router(&gateway, access);
+                let request = signed(KEY_A, (None, method, &uri), &body, &body);
+                let answer = send(&losing, request).await;
+                assert_eq!(answer.told(), told, "{method} {uri}");
+            }
+            nothing_was_stored(&app).await;
+        }
+    }
+
+    /// D5: a node that cannot tell says so, and that it may pass.
+    #[tokio::test]
+    async fn a_node_that_cannot_check_keys_asks_to_try_again() {
+        let access = S3Access::Judged(Arc::new(Keys::new(0, Err(KeysUnavailable))));
+        let app = router(&gateway(), access);
+        let answer = send(&app, signed(KEY_A, (Some(A), "PUT", "/b"), "", "")).await;
+        let busy = (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
+        assert_eq!(answer.told(), busy);
+        assert!(answer.headers.contains_key("retry-after"));
+        // It can still tell a certificate.
+        let answer = send(&app, plain(Some(A), "PUT", "/b", "")).await;
+        assert_eq!(answer.status, StatusCode::OK);
+    }
+
+    /// D3's order: who is refused costs no byte of the body, and no look at
+    /// the other headers.
+    #[tokio::test]
+    async fn who_it_is_comes_first() {
+        let app = router(&gateway(), judged());
+        let body =
+            futures::stream::poll_fn(|_| -> std::task::Poll<Option<Result<Vec<u8>, String>>> {
+                panic!("the body was read")
+            });
+        let request = Request::builder().method("PUT").uri("/b/k?unknown=1");
+        let request = request.header("x-kiseki-perspective", "not a token");
+        let request = request.body(Body::from_stream(body)).unwrap();
+        assert_eq!(send(&app, request).await.told(), DENIED);
+    }
+}

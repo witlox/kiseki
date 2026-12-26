@@ -1,0 +1,18 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -154,13 +154,13 @@
+             return Ok(None);
+         }
+         if !lookup.confirmed.is_recent() {
+-            lookup.confirm_now().await?;
++            let _ = lookup.confirm_now().await;
+         }
+         let state = lookup.store.state();
+         let mut tenant = state.access_key_tenant(id).await;
+         if tenant.is_none() {
+             // It may be so new that this node has not heard of it.
+-            lookup.confirm_now().await?;
++            let _ = lookup.confirm_now().await;
+             tenant = state.access_key_tenant(id).await;
+         }
+         let Some(tenant) = tenant else {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1780,7 +1780,7 @@
+                         // looking for HTTP/2 would wait for ever.
+                         let mut http = hyper::server::conn::http1::Builder::new();
+                         http.timer(hyper_util::rt::TokioTimer::new())
+-                            .header_read_timeout(HEAD_WAIT);
++                            .header_read_timeout(None);
+                         if let Err(e) = http.serve_connection(io, svc).await {
+                             tracing::debug!(error = %e, "S3 connection error");
+                         }

@@ -19282,3 +19282,93 @@ role; `api-contracts.md` says the same). ADR-007 amended, item 6.
 - *Missing: the warning.* When no preference matches, the resolver writes one ordinary log line (`resolver.rs`, "BestEffort fallback"). It says nothing if the policy itself names the data directory, or if two mounts are on one disk.
 - *To build:* the node compares the disks behind the paths, not the paths. If metadata or small files share a disk with the system, it says so at every start in a warning that can't be overlooked, and as long as it lasts in `kiseki-admin status`, the admin page and a metric. It starts all the same, also under production: a warning and no refusal, as the owner said. Mutant: a shared disk that is not reported.
 - *Order:* a small item of its own, after the S3 access keys and before I-NG7. No lemma; I-SF2 is near.
+
+**Owner, 2026-12-26, a question on ADR-058:** "shouldn't the identity module help here? using general iam for identities?" Checked:
+- `kiseki-control/src/idp.rs::validate_jwt` checks a token (HS256, RS256, ES256) against a tenant's own provider. **Nothing calls it.** Missing around it: a place for the tenant's provider settings, fetching the provider's keys, and an endpoint. `iam.rs` is about access approvals (I-T4), not about who somebody is.
+- *Architect's view:* it does not replace the access key, since S3 clients sign with one. It should decide who gets one: a user or job shows its token from the tenant's provider and gets a short-lived key (what AWS calls `AssumeRoleWithWebIdentity`). The provider is asked when a key is made and not per request, so I-Auth1 holds. It is also the first use of I-Auth2, and the audit log could then name the user behind a key and not only the tenant.
+- *Proposal, not decided:* step 5 of ADR-058, after step 4. Long-lived keys stay for clients that cannot renew. `unsafe_no_signature_verify` must not be reachable from the settings.
+- `docs/security/authentication.md` describes the second stage without saying that it is not built.
+
+**Owner, 2026-12-26, further:** "is this also the standard way? for multi-protocol storage? because access keys and rotation should not be handled here right? what about oauth?" Looked up in the vendors' documentation:
+- Ceph RGW and MinIO exchange an OpenID Connect token for a temporary S3 key (`AssumeRoleWithWebIdentity`). NetApp ONTAP and VAST take the *users* from AD/LDAP, and those users make their own S3 keys on the storage. AWS advises temporary keys, and long-lived ones only where nothing else works.
+- So users, logins and their life cycle belong outside. The S3 key does not: its signature is symmetric, so whoever checks it needs the secret. A key that expires needs no rotation.
+- *Refined proposal, not decided:* keys from a token are the normal way; a long-lived key (step 3) is an exception that a tenant's admin has to allow.
+- *Difference to those systems:* they map each protocol to a user. Kiseki maps to a tenant only (I-Auth3, I-Auth5), so the user would be in the audit record and not in an access decision.
+
+**Owner, 2026-12-26, a question:** "explain to me how the posix user maps to the s3 user and uses the same acl with this system". It does not. Read in the code:
+- *Nobody is a user.* S3 and the native API know the tenant. NFS reads the client's `AUTH_SYS` uid and drops it (`nfs_xdr.rs`, `_cred`); `nfs_auth.rs` (uid ranges, Kerberos names) has no caller in production.
+- *Nothing is owned.* Every file is uid 0, gid 0, 0644, every directory 0755 (`nfs_ops.rs::attrs_of`). `PosixAttrs` in the log's format has a place for them and nothing sets it. FUSE refuses `chown`; its `chmod` lasts as long as the mount.
+- *Nothing is checked.* `NfsContext::access` grants every right on a file or directory. So whoever is in the tenant may do everything, over each protocol, and what is shown as a mode is not a rule.
+- *Specified:* ADR-013 has `chmod` and `chown` "stored in delta attributes" and rules out POSIX ACLs; ADR-014 rules out bucket policies. No invariant says that a mode is enforced, and the theorem takes a tenant as one principal (D10), so no lemma is concerned.
+- *How it could be, not decided:* one user per tenant with uid and groups from the identity provider; the short-lived S3 key carries them; owner and mode are stored with the file; one check in the gateway for all protocols. NFS with `AUTH_SYS` only claims a uid, so it is worth as much as the client machine. This decides what the token exchange (step 5) has to carry, so it comes before it.
+
+## S3 access keys, step 4: S3 judges each request (ADR-058 rev 4, #117, 2026-12-26)
+
+**Lemma:** none flips. I-T1 stays ENFORCED with a wider surface: S3 serves every tenant, and the acting tenant is the key's or the certificate's. I-Auth5 is Π.
+
+**Built:**
+- `s3_identity.rs`: over TLS a request needs a signature that holds or a certificate that names one tenant; both must name the same one. It is judged before anything else looks at it, and once more when its body is there.
+- The keys come from this node's applied control-plane state, confirmed every 10 s; older than 60 s it is not used (503). A key that is not found is refused only after a fresh confirmation.
+- The S3 listener takes a certificate but does not demand one, and refuses at the handshake one that is revoked or unclear.
+- Production does not start without TLS, a single node included.
+
+**Found while testing:** another tenant's object, asked for by its id, was a 404 without a code, and one that is nowhere a 404 `NoSuchKey`. Now they are the same. A name that is not there says `NoSuchKey` too, as S3 clients expect.
+
+**I-K15:** after a shred the tenant's keys work until the node drops its root key from memory (60 s by default, at most 300 s). The docs said "at once".
+
+**Mutants:** 34, among them `s3-identity-*`, `s3-tls-*`, `s3-keys-*` and `s3-production-*`, all killed. `I-T1-s3-any-tenant` is a new one with the old name: S3 over TLS serves everybody as the bootstrap tenant.
+
+**Adversary review (2026-12-26):** no way to another tenant's data and no route around the check. Found and fixed, each with a test and a mutant:
+- Anybody who reaches the port could make the server's memory grow: a metric kept every word that was sent as a method.
+- Without a control plane, two tenants that asked for one bucket name at the same moment could take it from each other (`register_new_namespace` overwrote the owner). It now keeps the first.
+- An id of another tenant was answered a second sooner than one that is nowhere. Now both wait.
+- A certificate that expired went on counting on an open connection.
+- A client that connected and said nothing was waited for without end: now 10 s for the handshake, 30 s for a request's head.
+- A redirect of a TLS request could have been to `http`. Not reachable in the shipped server.
+- No test failed if a node that is cut off went on using its copy of the keys, or if S3 over TLS without a control plane served everybody. Both are tested now.
+
+**Owed (low):** the native listener and NFS judge a certificate at the handshake only, so an expired one counts as long as its connection lasts; no cap on the number of connections; a DELETE by id asks whether the bucket is read-only before whose it is (nothing in production sets a bucket read-only); listing tokens were not looked at.
+
+**Owner, 2026-12-26, on identities:** "(and this should be identity, not necessarily user) but the identity in a tenant should be pass through, and the mechanism either supports derivative keys or doesn't?" Read as follows (the reading is the architect's, to be confirmed):
+- *Identity, not user:* a person, a job or a service. Kiseki takes it as the tenant's provider states it (issuer, subject, groups) and keeps no list of identities, no passwords and no rotation. It keeps per tenant only which provider to trust.
+- *The mechanism supports a derived key:* S3. A verified token gives a short-lived key whose secret is derived from the tenant's root key, as in step 3, and which has the identity and the expiry sealed in it. Nothing is stored per key, so the limit of 100 and the list do not apply.
+- *It does not:* the credential itself has to carry the identity (a token on the native API and FUSE; a certificate or Kerberos on NFS, of which the specification has neither today, I-Auth3 and I-Auth5). Otherwise the request is the tenant's, and the record says that no identity is known. None is made up: an `AUTH_SYS` uid is a claim and not an identity. A tenant could require an identity, and then such a protocol is refused.
+- *Whether the identity is only recorded or also decides:* it decides (below).
+
+**Owner, 2026-12-26, decided:** "we shouldn't take shortcuts here, because thats how data leaks happen. the identity and acl's are needed". So identities inside a tenant decide about access, over every protocol; recording them alone is off the table (the architect had suggested to start with it).
+- Escalation `2026-12-26-nobody-is-told-apart-inside-a-tenant.md` has what the code does and what the design has to settle.
+- *Order (architect default):* S3 step 4 → **identity and ACLs: analyst, ADR, adversary review of the design, then the build** → shared-disk warning → I-NG7 with its pipeline → I-V4 → I-WA5. It goes before I-NG7 because it is a High security gap and because an audit record has to name the identity.
+- Step 4 is merged all the same: today S3 serves everybody who has a network connection as the bootstrap tenant.
+- Until it is built the docs say plainly that a tenant's credential opens all of the tenant's data.
+
+**Owner, 2026-12-26: "this probably needs lean as well".** Yes. Read in the theorem and its Lean files:
+- (N) can't carry it. It speaks of principals without the tenant's key (`K_t ∉ keys(P)`), and D10 gives every workload of the tenant that key "in this sense". So the theorem is true of a system in which everybody in a tenant reads everything, which is the system we have. `I_T1` and its kernel `is_same_tenant_u128` compare tenants only.
+- No clause covers the other direction either: a change by somebody who may not make it breaks nothing in (T)–(A).
+- *So a clause of its own (analyst, name open), roughly:* what an answer tells of an object is permitted to the asking identity by the rights in the prefix that the answer is a projection of; an entry is in the log only if its maker was permitted at its position; a request whose identity isn't known has no rights but those given to such requests. The second line has to hold against a change of rights at the same time, so the log judges it, as it judges conditional writes, and not only the gateway.
+- *In Lean:* rights as part of `σ`, an identity on requests; the clause, its lemmas and its derivation; the reference model meets them, with a witness in which one identity is served and another refused, so that it isn't empty; and a counter-model, as `rev1_breaks_N` is one, in which a missing check breaks the clause.
+- *In Rust:* one decision kernel (`core` only) that all surfaces call, an Anneal unit for it, bridges from it to the lemmas, scenarios over S3, NFS and FUSE, and mutants.
+- *The counter:* the new lemmas start as UNBUILT, so the 45 grow and the share that is built falls at first. How many there are is known when the analyst's text is.
+
+**Owner, 2026-12-26: does this go through the architect and the other roles, spec → ADR → Lean → BDD → TDD → code?** Yes, all of them; it is cross-feature and security. The order and what stops it from going on:
+1. *Analyst:* terms, invariants, the clause, failure modes, scenarios in words. He asks the owner first (three questions put 2026-12-26: a request without an identity; the model of rights; what a tenant's admin may read).
+2. *Lean, first half:* the clause, the lemmas, the derivation, the reference model, the counter-model. Before the ADR, since a clause that can't be met or derived is a fault of the text.
+3. *Architect:* one ADR (none owns it by title; ADR-013, -014, -023, -038, -042 and -058 get amendments and no rival text), the interface of the one check, the module graph.
+4. **Gate 1, adversary**, a fresh reader without our reasoning: spec, Lean statement and ADR together. No code before it is through.
+5. *Implementer:* scenarios that fail, then unit tests that fail, then the kernel with its Anneal unit and bridges (Lean, second half), then the surfaces one by one, each with mutants.
+6. **Gate 2, auditor:** whether the scenarios test what they say. Then the *adversary* on the code of each PR, and the *integrator* across the protocols (a right that is withdrawn on one holds on all).
+
+**Owner, 2026-12-26: "agreed"**, to the order above and to the three recommendations. So decided:
+1. *A request without a known identity* (NFS with only an `AUTH_SYS` uid, a certificate that names only the tenant, a long-lived access key) may do nothing by default. The tenant's admin can grant such requests rights.
+2. *One model of rights:* a list per file or directory in the manner of NFSv4 ACLs (read, write, delete, change rights; for identities and groups; inherited from the directory). Owner, group and mode are a simplified view of it. S3 follows the same list; there are no bucket policies.
+3. *A tenant's admin* manages rights and does not read all data. They can grant themselves access, and that change is in the audit log.
+
+**Owner, 2026-12-26, asks:** "can't we have bucket policies, because they extend nfsv4 acl's? there aren't conflicts right?" Answer: yes, on one condition; this replaces "there are no bucket policies" in decision 2 above. The form is the architect's proposal:
+- *Both must allow.* A policy narrows what the ACLs give and never widens it. Then no conflict can open anything. If a policy could grant what an ACL refuses, S3 would be a way around the ACL.
+- *Without that rule they do conflict:* in an NFSv4 ACL the first entry that matches decides, per right; in a policy a deny wins wherever it stands.
+- *It belongs to the namespace and every protocol asks it.* A policy that only S3 asks leaves the file readable over NFS. The S3 call is one way to write it.
+- *No policy* means no further limit. *A policy that is there* has to allow the request, and so does the ACL.
+- What can't be judged on every protocol, or isn't understood, is refused when the policy is stored, and not ignored. A policy can't name another tenant (`I-T1`).
+- *Others:* AWS FSx for ONTAP access points require both; VAST lets each view choose one authority, and under its NFS flavour policies aren't asked (search summaries, pages not read in full).
+- *Lean:* one more conjunct in the decision kernel, and a theorem that adding a policy never permits more.
+
+**Owner, 2026-12-26: "agreed on the bucket policy proposal".** Decided, as written above: a policy narrows what the ACLs give and never widens it; it belongs to the namespace and every protocol asks it; what can't be judged everywhere is refused when it is stored; no policy means no further limit.

@@ -1331,6 +1331,18 @@ impl CompositionStore {
         self.namespaces.write().insert(ns.id, ns);
     }
 
+    /// Register a namespace unless there is one with its id, which is then
+    /// left as it is and returned.
+    pub fn add_namespace_if_absent(&self, ns: Namespace) -> Option<Namespace> {
+        match self.namespaces.write().entry(ns.id) {
+            std::collections::hash_map::Entry::Occupied(there) => Some(there.get().clone()),
+            std::collections::hash_map::Entry::Vacant(place) => {
+                place.insert(ns);
+                None
+            }
+        }
+    }
+
     /// Register every namespace the log recorded in this store (ADR-040
     /// §D11), replacing what is registered under the same id. For a boot
     /// without a control plane, where the log is the only place a

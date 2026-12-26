@@ -101,11 +101,11 @@ with admin credentials `admin` / `admin`.
 
 ## S3 Operations
 
-> **Warning** — the S3 gateway does not enforce authentication. Any
-> credentials (or none) are accepted and every request runs as the
-> bootstrap tenant. Do not expose port 9000 to untrusted networks. See
-> [S3 API — Authentication](s3-api.md#authentication) and
-> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+> **Warning** — this development stack has no TLS. The S3 gateway then takes
+> any credentials (or none), and every request runs as the bootstrap tenant. Do
+> not expose port 9000 to untrusted networks. With TLS a request needs an access
+> key or a tenant's certificate: see
+> [S3 API — Authentication](s3-api.md#authentication).
 
 With `aws-cli` configured to point at the local S3 gateway:
 

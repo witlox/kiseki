@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -182,7 +182,7 @@
+         peers: &'a HashMap<u64, String>,
+     ) -> &'a HashMap<u64, String> {
+         static NOWHERE: LazyLock<HashMap<u64, String>> = LazyLock::new(HashMap::new);
+-        if self.signed.is_some() {
++        if false {
+             &NOWHERE
+         } else {
+             peers

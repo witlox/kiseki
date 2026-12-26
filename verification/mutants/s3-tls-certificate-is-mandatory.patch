@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/config.rs
++++ b/crates/kiseki-transport/src/config.rs
+@@ -264,7 +264,7 @@
+         }
+ 
+         if matches!(check, ClientCheck::AnyTenantIfPresent) {
+-            verifier_builder = verifier_builder.allow_unauthenticated();
++            
+         }
+ 
+         let client_verifier = verifier_builder

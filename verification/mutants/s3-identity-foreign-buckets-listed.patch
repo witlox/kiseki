@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1655,7 +1655,7 @@
+          <ListAllMyBucketsResult>\
+          <Buckets>",
+     );
+-    let own = buckets.iter().filter(|(_, owner)| **owner == caller.tenant);
++    let own = buckets.iter().filter(|(_, _owner)| true);
+     let mut sorted: Vec<&String> = own.map(|(name, _)| name).collect();
+     sorted.sort();
+     for name in sorted {

@@ -1,13 +1,12 @@
 diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index d407fae9..e0634572 100644
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -489,7 +489,8 @@
-     files: Option<&TlsFiles>,
-     bootstrap: kiseki_common::ids::OrgId,
- ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
--    listener_tls_for(files, ListenerCheck::BootstrapTenant(bootstrap))
-+    let _ = bootstrap;
-+    listener_tls_for(files, ListenerCheck::None)
- }
- 
- /// The fabric TCP-framed listener's TLS: as [`listener_tls`], and the
+@@ -3350,6 +3350,7 @@ pub async fn run_main(
+     let s3_peer_addrs = compute_s3_peer_addrs(&cfg.raft_peers, cfg.s3_addr);
+     // ADR-058 D3. A server without a control-plane group has no access keys.
+     let s3_access = match (&cfg.tls, &cluster_control_store) {
++        _ if true => S3Access::Everybody(bootstrap_tenant),
+         (None, _) => S3Access::Everybody(bootstrap_tenant),
+         (Some(_), None) => {
+             S3Access::Judged(Arc::new(kiseki_gateway::s3_auth::AccessKeyStore::new()))

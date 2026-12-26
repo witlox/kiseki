@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -204,7 +204,6 @@
+             if began >= came {
+                 return confirmed;
+             }
+-            tokio::time::sleep_until(began + CONFIRM_PAUSE).await;
+         }
+         let began = Instant::now();
+         let confirmed = ask().await;

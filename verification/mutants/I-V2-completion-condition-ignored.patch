@@ -1,8 +1,8 @@
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1102,7 +1102,7 @@
-     body: axum::body::Body,
- ) -> Result<Option<Vec<ListedPart>>, ListError> {
+@@ -1176,7 +1176,7 @@
+     signed: SignedBody,
+ ) -> Result<Option<Vec<ListedPart>>, crate::s3_body::Wrong> {
      // Ignored, it would replace what the client wants to keep.
 -    if has_condition(headers) {
 +    if false {

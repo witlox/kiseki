@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -210,7 +210,7 @@
+         let confirmed = ask().await;
+         *last = Some((began, confirmed));
+         if confirmed {
+-            *self.as_of.lock().unwrap_or_else(PoisonError::into_inner) = Some(began);
++            *self.as_of.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+         }
+         confirmed
+     }

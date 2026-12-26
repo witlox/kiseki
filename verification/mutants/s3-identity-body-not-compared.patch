@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -166,7 +166,7 @@
+     /// What the body has to be.
+     pub fn body(&self) -> SignedBody {
+         let signed = self.signed.as_ref();
+-        signed.map_or(SignedBody::Unsigned, |(_, body)| body.clone())
++        signed.map_or(SignedBody::Unsigned, |_| SignedBody::Unsigned)
+     }
+ 
+     /// The tenant if it signed the request, for a metric.

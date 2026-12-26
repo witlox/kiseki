@@ -186,6 +186,17 @@ Kerberos (RPCSEC_GSS) is not a credential of the specification.
 
 ## Second-stage authentication via tenant IdP (I-Auth2)
 
+**Specified, not built.** No surface takes a token yet.
+
+> **Warning — inside a tenant nobody is told apart.** Whoever has any
+> credential of a tenant (an access key, a certificate, or a network connection
+> where a surface has no TLS) can read, change and delete all of that tenant's
+> data, over every protocol. The owner and mode that NFS and FUSE show are not
+> stored and not enforced. Identities and ACLs inside a tenant are decided and
+> not built
+> ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).
+> Until then, give people who must not see each other's data separate tenants.
+
 Optional second-stage authentication validates workload identity
 against the tenant admin's authorization, through the tenant's own IdP
 or key manager. It adds "authorized by my tenant admin" on top of mTLS's

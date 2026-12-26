@@ -12,11 +12,10 @@ intended scope is ADR-014. This page describes what the gateway
 (`crates/kiseki-gateway/src/s3_server.rs`) does today and labels the rest
 "Specified, not built".
 
-> **Warning** — the S3 gateway does not enforce authentication. Any
-> credentials (or none) are accepted, and every request runs as the
-> bootstrap tenant. Bucket names are cluster-global, not per-tenant. Do
-> not expose port 9000 to untrusted networks. Recorded in
-> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+> **Warning** — without TLS the S3 gateway asks nobody who they are: every
+> request runs as the bootstrap tenant, whatever credentials it has. That is
+> for development; a node with the `production` profile does not start without
+> TLS. Do not expose a plaintext port 9000 to untrusted networks.
 
 ## Endpoint
 
@@ -27,26 +26,54 @@ http://<node>:9000
 In the Docker Compose development stack, the endpoint is
 `http://localhost:9000`. When the server has a TLS bundle configured
 (`KISEKI_CA_PATH` / `KISEKI_CERT_PATH` / `KISEKI_KEY_PATH`) the listener
-requires mTLS client certificates; otherwise it serves plaintext.
+serves `https://` only; otherwise it serves plaintext.
 
 ## Authentication
 
-**What ships:** none. `kiseki-server` builds the S3 router with an empty
-access-key store, and every handler operates as the bootstrap tenant.
-The check of signatures (`s3_auth.rs`; Signature Version 4 in a header or a
-URL) is used only to label the `stale_leader_redirects_total` metric; its
-result does not gate any request. A tenant's admin can make access keys
-(`kiseki-admin access-key`), but S3 does not ask for one yet
-([ADR-058](../decisions/adr/058-s3-access-keys.md)). Any `AWS_ACCESS_KEY_ID` /
-`AWS_SECRET_ACCESS_KEY` values work, including none.
+Over TLS a request shows one of two things
+([ADR-058](../decisions/adr/058-s3-access-keys.md)):
 
-**Specified, not built:** tenant isolation (invariant I-T1, see
-[the theorem](../architecture/theorem.md)) requires an authenticated
-request identity. ADR-023 names AWS SigV4 as the S3 conformance target.
-ADR-045 §D6 records that the default data path attributes every request
-to the bootstrap tenant because the SigV4 key store is empty. The function
-that would map a SigV4 principal to a tenant, `resolve_tenant`, is marked
-`#[allow(dead_code)]`. ADR-014 defers presigned URLs.
+| The request has | It runs as |
+|---|---|
+| a signature (AWS Signature Version 4, in a header or in the URL) | the tenant whose access key signed it |
+| no signature, but a client certificate that names a tenant (`spiffe://kiseki/tenant/<uuid>`) | that tenant |
+| neither | nobody: `403 AccessDenied` |
+
+- A signature that is there has to hold. The certificate does not stand in for
+  a failed one, and a key of another tenant than the certificate's is refused.
+- A certificate is optional, but one that is presented must come from the
+  cluster's CA, must not be revoked (the server reads its revocation list when it starts), and must not name several tenants;
+  otherwise there is no connection. A certificate of a node or an administrator
+  names no tenant, so such a client needs an access key.
+- The body has to be the one that was signed. Otherwise nothing is stored.
+
+A key opens everything in its tenant. There are no rights per key, bucket or
+person yet ([security model](../security/model.md#spoofing-identity)).
+
+The tenant's admin makes the keys:
+
+```bash
+kiseki-admin access-key create --control node1:9100,node2:9100,node3:9100 \
+  --ca ca.pem --cert tenant-admin.pem --key tenant-admin.key
+```
+
+See [Access keys](../admin/key-management.md) and
+[`kiseki-admin access-key`](../api/cli.md#access-key). A new key works at once
+on every node. A revoked one stops as soon as a node hears of it, and after
+60 s at the latest: a node that cannot confirm its list of keys for so long
+answers signed requests with `503`.
+
+| Answer | Reason |
+|---|---|
+| `403 AccessDenied` | neither a signature nor a tenant's certificate, or one of each that name two tenants |
+| `403 InvalidAccessKeyId` | there is no such key, or not any more |
+| `403 SignatureDoesNotMatch` | another secret, or the request was changed on its way |
+| `403 RequestTimeTooSkewed` | the client's clock is more than 15 minutes off |
+| `400 XAmzContentSHA256Mismatch` | the body is not the one that was signed |
+| `503 ServiceUnavailable` | the node cannot check keys now; try again |
+
+A server with a single node and no control-plane group has no access keys: over
+TLS its clients use certificates.
 
 ## Supported Operations
 
@@ -56,8 +83,8 @@ that would map a SigV4 principal to a tenant, `resolve_tenant`, is marked
 |-----------|--------|-------|
 | Create bucket | `PUT /{bucket}` | Registers the namespace (UUIDv5 of the bucket name) and adds the name to this gateway's in-memory bucket set. A second create of the same name returns `409 BucketAlreadyExists`. |
 | Delete bucket | `DELETE /{bucket}` | Removes the name from the in-memory bucket set only. The namespace and its objects are **not** deleted and stay readable by key. |
-| Head bucket | `HEAD /{bucket}` | `200` or `404` from the in-memory bucket set. |
-| List buckets | `GET /` | XML `ListAllMyBucketsResult` from the in-memory bucket set. |
+| Head bucket | `HEAD /{bucket}` | `200` or `404` from the in-memory bucket set, for your tenant's buckets. |
+| List buckets | `GET /` | XML `ListAllMyBucketsResult` from the in-memory bucket set, with your tenant's buckets. |
 
 The bucket set is per process. It is not persisted across restarts and
 not shared between nodes, so `HEAD` / `GET /` can report a bucket as
@@ -227,14 +254,14 @@ for item in s3.list_objects_v2(Bucket="training")["Contents"]:
 ## Bucket-to-Namespace Mapping
 
 **What ships:** a bucket name maps deterministically to a namespace ID
-(UUIDv5 of the name), and every request runs as the bootstrap tenant.
-Two buckets with the same name are the same namespace, whoever creates
-them. The NFS export is the namespace `default`, so S3 bucket `default`
+(UUIDv5 of the name). A bucket name is there once in the whole cluster and
+belongs to the tenant that made it: another tenant that wants the name gets
+`409 BucketAlreadyExists`, and otherwise the same answers as for a bucket that
+is not there. The NFS export is the namespace `default`, so S3 bucket `default`
 and the NFS root show the same objects.
 
 **Specified, not built:** per-tenant bucket scoping, so that two tenants
-can each own a bucket with the same name (ADR-014). This depends on the
-authentication above.
+can each own a bucket with the same name (ADR-014).
 
 Objects map to Kiseki compositions. Each object write appends deltas to
 the shard that owns the namespace.

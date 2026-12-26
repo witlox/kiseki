@@ -1,7 +1,7 @@
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1115,8 +1115,8 @@
-     match read_by_key(&state, ns_id, &key, read).await {
+@@ -1096,8 +1096,8 @@
+     match read_by_key(&state, (caller.tenant, ns_id), &key, read).await {
          Ok(Some((id, resp))) => {
              let etag = format!("\"{}\"", id.0);
 -            let unmet = read_condition_unmet(&asked, &etag);

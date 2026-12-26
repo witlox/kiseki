@@ -411,16 +411,12 @@ async fn then_owner_reads_over_s3(w: &mut KisekiWorld, tenant: String) {
     );
 }
 
-/// I-T1: S3 serves every request as the bootstrap tenant, so it must not
-/// admit another tenant's certificate at all.
+/// I-T1, ADR-058 D6: S3 serves each request as the tenant of its
+/// certificate, and another's object is answered as one that is not there.
 #[then(regex = r#"^tenant "([^"]*)" cannot read the object over S3$"#)]
 async fn then_rival_cannot_read_over_s3(w: &mut KisekiWorld, tenant: String) {
-    if let Ok(data) = s3_get_last_as(w, &tenant).await {
-        panic!(
-            "tenant {tenant} read another tenant's object over S3 ({} bytes)",
-            data.len()
-        );
-    }
+    let told = s3_get_last_as(w, &tenant).await.map(|data| data.len());
+    assert_eq!(told, Err("GET returned 404 Not Found".to_owned()));
 }
 
 /// Opens TLS to node 1's `port` with `tenant`'s certificate and returns
