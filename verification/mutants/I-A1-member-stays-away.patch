@@ -1,0 +1,11 @@
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -337,7 +337,7 @@
+         if members.is_empty() {
+             return StoredMembership::Unread;
+         }
+-        for id in self.coming_back() {
++        for id in self.coming_back().into_iter().filter(|_| false) {
+             if let Some(addr) = self.configured.get(&id) {
+                 members.entry(id).or_insert_with(|| addr.clone());
+             }

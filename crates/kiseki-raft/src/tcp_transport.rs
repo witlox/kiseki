@@ -53,6 +53,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
+use crate::disk_id::DiskId;
 use crate::node::KisekiNode;
 
 // ---------------------------------------------------------------------------
@@ -223,6 +224,9 @@ pub enum DispatchStatus {
     /// Dispatcher panicked. Listener stayed up; caller may retry
     /// (a single panic is likely transient).
     DispatcherPanic = 0x03,
+    /// The request names another disk than this node has: it is for the
+    /// member that this node was before it lost its disk.
+    OtherDisk = 0x04,
 }
 
 impl DispatchStatus {
@@ -232,6 +236,7 @@ impl DispatchStatus {
             0x01 => Self::UnknownShard,
             0x02 => Self::ParseError,
             0x03 => Self::DispatcherPanic,
+            0x04 => Self::OtherDisk,
             _ => return None,
         })
     }
@@ -253,6 +258,9 @@ pub enum NetworkErrorKind {
     ProtocolMismatch,
     /// Peer responded with `DispatcherPanic`. Transient; retry.
     ServerPanic,
+    /// The peer has lost the disk that the membership names. It is no member
+    /// until the group has taken it in again.
+    OtherDisk,
 }
 
 /// Marker prefix attached to `io::Error` messages so a higher layer
@@ -265,6 +273,7 @@ fn network_error(kind: NetworkErrorKind, detail: impl std::fmt::Display) -> io::
         NetworkErrorKind::ShardRetired => "shard_retired",
         NetworkErrorKind::ProtocolMismatch => "protocol_mismatch",
         NetworkErrorKind::ServerPanic => "server_panic",
+        NetworkErrorKind::OtherDisk => "other_disk",
     };
     io::Error::other(format!("{NETWORK_ERROR_PREFIX}{tag}:{detail}"))
 }
@@ -282,6 +291,7 @@ pub fn classify_network_error(err: &io::Error) -> Option<NetworkErrorKind> {
         "shard_retired" => NetworkErrorKind::ShardRetired,
         "protocol_mismatch" => NetworkErrorKind::ProtocolMismatch,
         "server_panic" => NetworkErrorKind::ServerPanic,
+        "other_disk" => NetworkErrorKind::OtherDisk,
         _ => return None,
     })
 }
@@ -322,7 +332,7 @@ pub fn install_cluster_tls(
         .map_err(|_| "Raft TLS is already installed")
 }
 
-fn cluster_client_tls() -> Option<Arc<rustls::ClientConfig>> {
+pub(crate) fn cluster_client_tls() -> Option<Arc<rustls::ClientConfig>> {
     CLUSTER_TLS.get().map(|(c, _)| Arc::clone(c))
 }
 
@@ -375,6 +385,8 @@ enum RaftConn {
 /// correctly (ADR-041).
 pub struct TcpNetwork {
     addr: String,
+    /// The peer's disk, as the membership has it.
+    disk: Option<DiskId>,
     shard_id: ShardId,
     /// TLS client config for mTLS-secured connections (ADV-S2).
     tls_config: Option<Arc<rustls::ClientConfig>>,
@@ -392,11 +404,20 @@ impl<C: RaftTypeConfig<Node = KisekiNode, SnapshotData = Cursor<Vec<u8>>>> RaftN
     async fn new_client(&mut self, _target: C::NodeId, node: &KisekiNode) -> TcpNetwork {
         TcpNetwork {
             addr: node.addr.clone(),
+            disk: node.disk,
             shard_id: self.shard_id,
             tls_config: self.tls_config.clone(),
             conn: None,
         }
     }
+}
+
+/// A request of a Raft to another member.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ToMember<T> {
+    /// The disk of the member that it is for.
+    disk: Option<DiskId>,
+    rpc: T,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -576,6 +597,10 @@ fn decode_status_response<Resp: DeserializeOwned>(
             NetworkErrorKind::ServerPanic,
             "the peer's handler panicked, or its Raft for this shard has stopped",
         )),
+        DispatchStatus::OtherDisk => Err(network_error(
+            NetworkErrorKind::OtherDisk,
+            "the peer has another disk than the member that the request is for",
+        )),
     }
 }
 
@@ -714,6 +739,10 @@ pub async fn rpc_call<Req: Serialize, Resp: DeserializeOwned>(
     let pool = get_or_create_peer_pool(addr, tls_config);
     pool.rpc(shard_id, tag, req).await
 }
+
+/// Asks a node which disk it has, and whether it has the group
+/// ([`crate::begin::Standing`]). Answered whatever disk the node has.
+pub const STANDING_TAG: &str = "standing";
 
 // ---------------------------------------------------------------------------
 // Peer connection pool — fix for the localhost `pif.leader_first_hop`
@@ -1460,7 +1489,8 @@ where
         rpc: openraft::raft::AppendEntriesRequest<C>,
         _option: openraft::network::RPCOption,
     ) -> Result<openraft::raft::AppendEntriesResponse<C>, RPCError<C>> {
-        self.rpc_pooled("append_entries", &rpc)
+        let disk = self.disk;
+        self.rpc_pooled("append_entries", &ToMember { disk, rpc })
             .await
             .map_err(to_rpc_error::<C>)
     }
@@ -1475,14 +1505,17 @@ where
         _option: openraft::network::RPCOption,
     ) -> Result<openraft::raft::SnapshotResponse<C>, openraft::error::StreamingError<C>> {
         let data = snapshot.snapshot.into_inner();
-        let envelope = SnapshotEnvelope::<C> {
-            vote,
-            meta: snapshot.meta,
-            data,
+        let envelope = ToMember {
+            disk: self.disk,
+            rpc: SnapshotEnvelope::<C> {
+                vote,
+                meta: snapshot.meta,
+                data,
+            },
         };
 
         let resp: openraft::raft::SnapshotResponse<C> = within(
-            snapshot_limit(envelope.data.len()),
+            snapshot_limit(envelope.rpc.data.len()),
             rpc_call(
                 &self.addr,
                 self.shard_id,
@@ -1506,7 +1539,10 @@ where
             self.shard_id,
             "vote",
             self.tls_config.as_ref(),
-            &rpc,
+            &ToMember {
+                disk: self.disk,
+                rpc,
+            },
         )
         .await
         .map_err(to_rpc_error::<C>)
@@ -1546,6 +1582,8 @@ pub enum DispatchOutcome {
     ParseError,
     /// The handler panicked, or the shard's Raft has stopped.
     Panicked,
+    /// The request is for a member with another disk.
+    OtherDisk,
     /// The dispatcher does not recognize this tag — the listener may
     /// fall through to an auxiliary dispatcher; if none handles it,
     /// the wire status is `ParseError`.
@@ -1585,9 +1623,40 @@ pub struct RegistryHandle {
     /// Optional metrics handle — when set, register/unregister
     /// updates `kiseki_raft_transport_registry_size`.
     metrics: Option<Arc<crate::transport_metrics::RaftTransportMetrics>>,
+    /// This node's disk. Unset: the node keeps nothing (tests).
+    disk: Arc<OnceLock<DiskId>>,
+}
+
+/// What a request of a Raft says, if it is for this node with `disk`.
+fn addressed<T: DeserializeOwned>(
+    payload: &[u8],
+    disk: Option<&DiskId>,
+) -> Result<T, DispatchOutcome> {
+    // [`ToMember`], with the disk looked at before the rest is read.
+    let (named, rpc) = postcard::take_from_bytes::<Option<DiskId>>(payload)
+        .map_err(|_| DispatchOutcome::ParseError)?;
+    if disk.is_some() && named.as_ref() != disk {
+        return Err(DispatchOutcome::OtherDisk);
+    }
+    postcard::from_bytes(rpc).map_err(|_| DispatchOutcome::ParseError)
 }
 
 impl RegistryHandle {
+    /// This node keeps its groups on `disk`. From now on it answers no request
+    /// for a member with another one, or with none named.
+    ///
+    /// # Panics
+    /// If it was told another disk before.
+    pub fn keep_on(&self, disk: DiskId) {
+        assert_eq!(*self.disk.get_or_init(|| disk), disk, "one node, one disk");
+    }
+
+    /// The disk this node keeps its groups on.
+    #[must_use]
+    pub fn disk(&self) -> Option<DiskId> {
+        self.disk.get().copied()
+    }
+
     /// Register a shard's `Raft` handle. Idempotent — re-registration
     /// replaces the previous dispatcher.
     pub fn register_shard<C, SM>(&self, shard_id: ShardId, raft: Arc<openraft::Raft<C, SM>>)
@@ -1606,6 +1675,10 @@ impl RegistryHandle {
     /// node can acknowledge them. A follower can then act on "I hold an
     /// entry I have not applied yet" with no window in which the leader
     /// already counts it as replicated (D28e, review of the I-C2b build).
+    ///
+    /// # Panics
+    /// The node keeps its logs on a disk ([`Self::keep_on`]), and `raft` was not
+    /// started by [`crate::open`]: it would stand for election on any disk.
     pub fn register_shard_with_append_hook<C, SM>(
         &self,
         shard_id: ShardId,
@@ -1617,9 +1690,15 @@ impl RegistryHandle {
         C::D: Serialize + DeserializeOwned + Send + Sync + 'static,
         C::R: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
+        assert!(
+            self.disk.get().is_none() || !raft.config().enable_elect,
+            "a Raft that keeps its log on a disk is started by `kiseki_raft::open`",
+        );
+        let disk = Arc::clone(&self.disk);
         let dispatch: ShardDispatch = Arc::new(
             move |tag: &str, payload: &[u8]| -> futures::future::BoxFuture<'_, DispatchOutcome> {
                 let raft = Arc::clone(&raft);
+                let disk = Arc::clone(&disk);
                 let on_append = on_append.clone();
                 let tag = tag.to_owned();
                 let payload = payload.to_vec();
@@ -1627,9 +1706,9 @@ impl RegistryHandle {
                     match tag.as_str() {
                         "append_entries" => {
                             let req: openraft::raft::AppendEntriesRequest<C> =
-                                match postcard::from_bytes(&payload) {
+                                match addressed(&payload, disk.get()) {
                                     Ok(r) => r,
-                                    Err(_) => return DispatchOutcome::ParseError,
+                                    Err(refused) => return refused,
                                 };
                             if let (Some(hook), Some(last)) =
                                 (on_append.as_ref(), req.entries.last())
@@ -1641,17 +1720,17 @@ impl RegistryHandle {
                         }
                         "vote" => {
                             let req: openraft::raft::VoteRequest<C> =
-                                match postcard::from_bytes(&payload) {
+                                match addressed(&payload, disk.get()) {
                                     Ok(r) => r,
-                                    Err(_) => return DispatchOutcome::ParseError,
+                                    Err(refused) => return refused,
                                 };
                             let result = std::panic::AssertUnwindSafe(raft.vote(req));
                             raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
                         }
                         "full_snapshot" => {
-                            let env: SnapshotEnvelope<C> = match postcard::from_bytes(&payload) {
+                            let env: SnapshotEnvelope<C> = match addressed(&payload, disk.get()) {
                                 Ok(r) => r,
-                                Err(_) => return DispatchOutcome::ParseError,
+                                Err(refused) => return refused,
                             };
                             let snapshot = openraft::storage::Snapshot {
                                 meta: env.meta,
@@ -1661,6 +1740,24 @@ impl RegistryHandle {
                                 raft.install_full_snapshot(env.vote, snapshot),
                             );
                             raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
+                        }
+                        STANDING_TAG => {
+                            // A saved vote alone is no group. Nothing was
+                            // committed if no member has more than that.
+                            let has_log = |state: &openraft::RaftState<C>| {
+                                // The first entry of a group says who is in it.
+                                state.membership_state.effective().log_id().is_some()
+                            };
+                            let asked = raft.with_raft_state(has_log);
+                            let asked = std::panic::AssertUnwindSafe(asked);
+                            let asked = futures::FutureExt::catch_unwind(asked).await;
+                            let standing = asked.map(|has| {
+                                has.map(|has_group| crate::begin::Standing {
+                                    disk: disk.get().copied(),
+                                    has_group,
+                                })
+                            });
+                            raft_outcome(&tag, standing)
                         }
                         // Not a Raft tag. Signal the listener to fall
                         // through to the auxiliary dispatcher (if any);
@@ -1759,6 +1856,7 @@ impl RaftRpcListener {
                 inner: Arc::new(DashMap::new()),
                 aux: Arc::new(DashMap::new()),
                 metrics: None,
+                disk: Arc::default(),
             },
             active_per_peer: Arc::new(DashMap::new()),
             metrics: None,
@@ -2303,6 +2401,11 @@ where
             Vec::new(),
             crate::transport_metrics::outcome::PARSE_ERROR,
         ),
+        DispatchOutcome::OtherDisk => (
+            DispatchStatus::OtherDisk,
+            Vec::new(),
+            crate::transport_metrics::outcome::OTHER_DISK,
+        ),
         DispatchOutcome::Panicked => (
             DispatchStatus::DispatcherPanic,
             Vec::new(),
@@ -2414,6 +2517,11 @@ async fn serve_aux_mux_request<W>(
             DispatchStatus::ParseError,
             Vec::new(),
             crate::transport_metrics::outcome::PARSE_ERROR,
+        ),
+        DispatchOutcome::OtherDisk => (
+            DispatchStatus::OtherDisk,
+            Vec::new(),
+            crate::transport_metrics::outcome::OTHER_DISK,
         ),
         DispatchOutcome::Panicked => (
             DispatchStatus::DispatcherPanic,
@@ -2551,6 +2659,27 @@ mod tests {
         }
         assert!(tls_server_name("no-port").is_err());
         assert!(tls_server_name(":9300").is_err());
+    }
+
+    /// A request is answered by the disk that it names, and by no other.
+    #[test]
+    fn a_request_is_for_one_disk() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [mine, before] = dirs.map(|d| DiskId::of(d.path()).unwrap());
+        let ask = |named: Option<DiskId>, here: Option<DiskId>| {
+            let request = ToMember {
+                disk: named,
+                rpc: 7_u8,
+            };
+            addressed::<u8>(&postcard::to_stdvec(&request).unwrap(), here.as_ref())
+        };
+        assert!(matches!(ask(Some(mine), Some(mine)), Ok(7)));
+        for other in [Some(before), None] {
+            let refused = ask(other, Some(mine));
+            assert!(matches!(refused, Err(DispatchOutcome::OtherDisk)));
+        }
+        // A node that keeps nothing has nothing to compare.
+        assert!(matches!(ask(Some(mine), None), Ok(7)));
     }
 
     #[tokio::test]
@@ -2697,6 +2826,7 @@ mod tests {
             DispatchStatus::UnknownShard,
             DispatchStatus::ParseError,
             DispatchStatus::DispatcherPanic,
+            DispatchStatus::OtherDisk,
         ] {
             let frame = encode_response_body(s, vec![1, 2, 3]);
             let decoded = DispatchStatus::from_u8(frame[0]).unwrap();
@@ -3331,6 +3461,7 @@ mod tests {
     fn network_to(addr: String, shard_id: ShardId) -> TcpNetwork {
         TcpNetwork {
             addr,
+            disk: None,
             shard_id,
             tls_config: None,
             conn: None,

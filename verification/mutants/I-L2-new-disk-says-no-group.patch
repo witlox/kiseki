@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/begin.rs
++++ b/crates/kiseki-raft/src/begin.rs
+@@ -104,7 +104,7 @@
+         }
+         let made_on = |id: &u64| self.made_on.and_then(|disks| disks.get(id).copied());
+         // One that lost its disk does not know whether it had the group.
+-        let knows = |(id, a): &(&u64, &Standing)| made_on(id).is_none_or(|d| a.disk == Some(d));
++        let knows = |(id, a): &(&u64, &Standing)| made_on(id).is_none_or(|d| a.disk == Some(d) || true);
+         let know = answers.iter().filter(knows).count();
+         let others = self.voters.keys().filter(|id| **id != self.node).count();
+         let silent = others.saturating_sub(know);

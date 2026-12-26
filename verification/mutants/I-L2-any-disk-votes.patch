@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1635,7 +1635,7 @@
+     // [`ToMember`], with the disk looked at before the rest is read.
+     let (named, rpc) = postcard::take_from_bytes::<Option<DiskId>>(payload)
+         .map_err(|_| DispatchOutcome::ParseError)?;
+-    if disk.is_some() && named.as_ref() != disk {
++    if false && named.as_ref() != disk {
+         return Err(DispatchOutcome::OtherDisk);
+     }
+     postcard::from_bytes(rpc).map_err(|_| DispatchOutcome::ParseError)

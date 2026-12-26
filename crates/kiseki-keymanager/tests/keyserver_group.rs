@@ -421,9 +421,15 @@ async fn member_that_lost_its_disk_is_restored() {
         k2,
         "epoch 2 differs"
     );
-    stores[0] = Some(rejoined);
-
     // It votes again: with member 3 gone, {1, 2} must still commit.
+    let votes = async {
+        while !rejoined.is_voter() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let votes = tokio::time::timeout(Duration::from_secs(20), votes).await;
+    votes.expect("it is no voter again within 20s");
+    stores[0] = Some(rejoined);
     stores[2].take().unwrap().shutdown().await;
     let e3 = rotate_somewhere(&stores).await;
     assert_eq!(e3, KeyEpoch(3));

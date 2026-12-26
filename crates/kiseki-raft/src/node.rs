@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::disk_id::DiskId;
+
 /// Where a node lives. Used by the placement planner so a shard's
 /// 3-replica set can spread across failure domains (Phase 14f
 /// decision row).
@@ -59,6 +61,10 @@ pub struct KisekiNode {
     /// (placement planner falls back to "any spread is fine").
     #[serde(default)]
     pub topology: Option<Topology>,
+    /// The disk that this member has its log and vote on. Without that disk it
+    /// is not this member. `None`: it keeps nothing (tests).
+    #[serde(default)]
+    pub disk: Option<DiskId>,
 }
 
 impl KisekiNode {
@@ -68,7 +74,15 @@ impl KisekiNode {
         Self {
             addr: addr.to_owned(),
             topology: None,
+            disk: None,
         }
+    }
+
+    /// Name the disk of this member.
+    #[must_use]
+    pub fn on_disk(mut self, disk: Option<DiskId>) -> Self {
+        self.disk = disk;
+        self
     }
 
     /// Attach a topology label. Builder-style for ergonomic

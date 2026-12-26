@@ -266,6 +266,8 @@ fn a_write_enters_the_log_once_and_none_below_the_floor() {
     store.put(first).unwrap();
     cluster.barrier().unwrap();
     eventually("the store is pruned", || store.pending_len().unwrap() == 0);
+    // Two other voters are enough for the write, so node 2 can be behind.
+    eventually("node 2 has the write", || cluster.log(2).contains(&4));
     assert_eq!(cluster.log(2), [1, 4]);
 }
 
@@ -516,5 +518,131 @@ fn the_fence_of_a_voter_that_stays_is_lifted() {
     }
     eventually("the fences are lifted", || {
         stores.iter().all(|s| s.fenced().is_empty())
+    });
+}
+
+/// A change of the members is made in two steps. Who asked for it stops waiting
+/// after the first, because a voter is away: the shard must not stay between
+/// the two.
+#[test]
+#[ignore = "slow: 3-node Raft with restarts"]
+fn a_half_made_change_is_finished() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let leader = cluster.leader();
+    let mut others = (1..=3).filter(|node| *node != leader);
+    let (away, joins) = (others.next().unwrap(), others.next().unwrap());
+    let view = |cluster: &Cluster| cluster.up[&leader].membership_view(SHARD).unwrap();
+    let remove = cluster.up[&leader].seal_and_remove_member(SHARD, joins);
+    cluster.rt.block_on(remove).unwrap();
+    eventually("it is a learner that has all", || {
+        let now = view(&cluster);
+        now.learners.contains(&joins) && now.matched.get(&joins) >= Some(&now.committed)
+    });
+    cluster.stop(away);
+    let promote = cluster.up[&leader].promote_learner(SHARD, joins);
+    let within = Duration::from_secs(2);
+    let promoted = cluster
+        .rt
+        .block_on(async { tokio::time::timeout(within, promote).await });
+    assert!(promoted.is_err(), "it needs the voter that is away");
+    cluster.start(away);
+    let finish = |node: u64| {
+        let finished = cluster.up[&node].finish_change(SHARD);
+        cluster.rt.block_on(finished)
+    };
+    eventually("the change is finished", || {
+        (1..=3).any(|node| matches!(finish(node), Ok(true)))
+    });
+    eventually("nothing is left to finish", || {
+        (1..=3).all(|node| matches!(finish(node), Ok(false)))
+    });
+    assert_eq!(view(&cluster).voters, (1..=3).collect());
+}
+
+/// I-L2: two of three voters have a write in their log, and one of these two
+/// loses its disk. The third voter does not have the write, and must not lead
+/// with the vote of the empty one, which the shard then takes in again.
+#[test]
+#[ignore = "slow: 3-node Raft with restarts"]
+fn an_acknowledged_write_outlives_one_lost_disk() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    let lost = cluster.leader();
+    eventually("it is everywhere", || {
+        (1..=3).all(|node| cluster.log(node) == [1])
+    });
+    let mut others = (1..=3).filter(|node| *node != lost);
+    let (lags, keeps) = (others.next().unwrap(), others.next().unwrap());
+
+    cluster.stop(lags);
+    let second = intent(now_ms(), 2);
+    let sent_ms = second.perspective_seq.0.physical_ms;
+    cluster.write(lost, second).unwrap();
+    eventually("two of three voters have it", || {
+        [lost, keeps].iter().all(|n| cluster.log(*n) == [1, 2])
+    });
+    cluster.stop(keeps);
+    cluster.stop(lost);
+    cluster.dirs.insert(lost, tempfile::tempdir().unwrap());
+    cluster.start(lags);
+    cluster.start(lost);
+    let view = |cluster: &Cluster, node: u64| cluster.up[&node].membership_view(SHARD).unwrap();
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(100));
+        let leader = view(&cluster, lags).leader;
+        assert_ne!(leader, Some(lags), "with an empty vote");
+    }
+    // Nor does it take an intent, or answer for those it had.
+    let addr = &cluster.peers[&lost];
+    let asked = kiseki_log::intent_sync::fetch_consumer_positions(addr, SHARD, None);
+    cluster.rt.block_on(asked).unwrap_err();
+
+    cluster.start(keeps);
+    eventually("the one that has it leads", || {
+        view(&cluster, keeps).leader == Some(keeps)
+    });
+    let store = &cluster.up[&keeps];
+    eventually("there is nothing left to settle", || {
+        store.settled_ms() > sent_ms + 10_000
+    });
+    eventually("the loss is seen", || {
+        store.lost_members(SHARD) == [lost].into()
+    });
+    // What the drain driver does, here and below.
+    let remove = store.seal_and_remove_member(SHARD, lost);
+    cluster.rt.block_on(remove).unwrap();
+    assert_eq!(view(&cluster, keeps).voters, [lags, keeps].into());
+    eventually("it votes again", || {
+        if !matches!(cluster.rt.block_on(store.finish_change(SHARD)), Ok(false)) {
+            return false;
+        }
+        let now = view(&cluster, keeps);
+        if now.learners.contains(&lost) && now.matched.get(&lost) >= Some(&now.committed) {
+            let _ = cluster.rt.block_on(store.promote_learner(SHARD, lost));
+        }
+        now.voters == (1..=3).collect()
+    });
+    assert_eq!(store.lost_members(SHARD), [].into());
+    for node in 1..=3 {
+        eventually("the write is everywhere", || cluster.log(node) == [1, 2]);
+    }
+    // Its new disk counts once it has promised the floor, on a shard that has
+    // nothing left to settle too.
+    eventually("its copies count again", || {
+        let holds = |node: u64| cluster.up[&node].intent_store(SHARD).unwrap();
+        let view = cluster.rt.block_on(holds(lost).view(None)).unwrap();
+        view.loss.is_none() && (1..=3).all(|node| holds(node).fenced().is_empty())
+    });
+    cluster.stop(lags);
+    eventually("a write that needs its copy", || {
+        cluster.write(keeps, intent(now_ms(), 3)).is_ok()
+    });
+    eventually("it has that write", || {
+        cluster.log(lost).starts_with(&[1, 2, 3])
     });
 }

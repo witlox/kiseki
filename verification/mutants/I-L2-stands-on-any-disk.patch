@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/stand.rs
++++ b/crates/kiseki-raft/src/stand.rs
+@@ -66,7 +66,7 @@
+         let named = {
+             let now = metrics.borrow_watched();
+             let me = now.membership_config.membership().get_node(&node);
+-            me.is_some_and(|me| me.disk == Some(disk))
++            me.is_some_and(|me| me.disk == Some(disk) || true)
+         };
+         if named {
+             raft.runtime_config().elect(true);

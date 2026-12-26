@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{NodeId, OrgId, ShardId};
 use kiseki_raft::{
-    FjallRaftLogStore, KisekiNode, KisekiRaftConfig, MemLogStore, RegistryHandle, TcpNetworkFactory,
+    FjallRaftLogStore, KisekiRaftConfig, MemLogStore, RegistryHandle, TcpNetworkFactory,
 };
 use openraft::log_id::RaftLogId;
 use openraft::type_config::async_runtime::WatchReceiver;
@@ -56,6 +56,14 @@ pub trait ApplyHook: Send + Sync + 'static {
     /// every node votes. Default no-op.
     fn on_shard_members(&self, shard_id: ShardId, members: &[NodeId]) {
         let _ = (shard_id, members);
+    }
+
+    /// `shard_id` is being made while the members of the control plane have
+    /// `disks`. Called before the `on_create_namespace` or `on_prepare_split`
+    /// that creates it, but not when a snapshot is installed, which does not
+    /// say. Default no-op.
+    fn on_shard_disks(&self, shard_id: ShardId, disks: &BTreeMap<u64, kiseki_raft::DiskId>) {
+        let _ = (shard_id, disks);
     }
 
     /// #342 / ADR-035 §2: the full set of draining nodes, after every
@@ -386,14 +394,6 @@ pub struct ShardStoreApplyHook {
     /// `rehydrate_gateway_namespaces` drain pass the runtime runs
     /// right after attaching — attach-then-drain leaves no window.
     namespace_registrar: std::sync::OnceLock<Arc<dyn NamespaceRegistrar>>,
-    /// Raft runtime handle. GH #101: when this node is the assigned
-    /// `leader_node` for a freshly-created shard, the apply hook
-    /// spawns `initialize_shard` for it onto this runtime so per-shard
-    /// leadership distributes across nodes (rather than the control-
-    /// plane leader leading every shard). Spawned, never inline —
-    /// inline `Raft::initialize()` inside `create_shard` deadlocks the
-    /// apply pipeline (see the struct doc above).
-    raft_runtime: tokio::runtime::Handle,
 }
 
 impl ShardStoreApplyHook {
@@ -403,11 +403,7 @@ impl ShardStoreApplyHook {
     /// needs the gateway's `CompositionStore` handle which isn't
     /// constructed until later in `runtime::run`.
     #[must_use]
-    pub fn new(
-        raft_store: Arc<kiseki_log::RaftShardStore>,
-        self_node_id: u64,
-        raft_runtime: tokio::runtime::Handle,
-    ) -> Self {
+    pub fn new(raft_store: Arc<kiseki_log::RaftShardStore>, self_node_id: u64) -> Self {
         let shards = Arc::new(Shards {
             raft_store: Arc::clone(&raft_store),
             self_node_id,
@@ -424,46 +420,7 @@ impl ShardStoreApplyHook {
             pnfs_recall: std::sync::OnceLock::new(),
             lease_drain: std::sync::OnceLock::new(),
             namespace_registrar: std::sync::OnceLock::new(),
-            raft_runtime,
         }
-    }
-
-    /// GH #101: the assigned `leader_node` initializes a fresh shard's
-    /// Raft membership so leadership distributes across nodes. Spawned
-    /// onto the Raft runtime (never inline — inline init deadlocks the
-    /// apply pipeline) with a bounded retry that absorbs the window
-    /// where peer replicas are still registering their local group.
-    /// Idempotent: a re-fired apply (snapshot install + tail catch-up)
-    /// re-spawns, but `initialize_membership` maps the already-
-    /// initialized `NotAllowed` to `Ok`.
-    fn spawn_initialize_as_leader(&self, shard_id: ShardId) {
-        let store = Arc::clone(&self.raft_store);
-        self.raft_runtime.spawn(async move {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            loop {
-                match store.initialize_shard_async(shard_id).await {
-                    Ok(()) => {
-                        tracing::info!(
-                            shard_id = %shard_id.0,
-                            "apply hook: initialized per-shard Raft membership as assigned leader (GH #101)",
-                        );
-                        return;
-                    }
-                    Err(e) if std::time::Instant::now() < deadline => {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        let _ = e;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            shard_id = %shard_id.0,
-                            error = %e,
-                            "apply hook: initialize_shard failed after 15s — shard will not accept writes",
-                        );
-                        return;
-                    }
-                }
-            }
-        });
     }
 
     /// Attach the composition-hydrator registry to an existing
@@ -559,6 +516,10 @@ impl ApplyHook for ShardStoreApplyHook {
         }
     }
 
+    fn on_shard_disks(&self, shard_id: ShardId, disks: &BTreeMap<u64, kiseki_raft::DiskId>) {
+        self.raft_store.note_new_shard(shard_id, disks);
+    }
+
     fn on_shard_members(&self, shard_id: ShardId, members: &[NodeId]) {
         self.raft_store
             .set_shard_voters(shard_id, members.iter().map(|n| n.0).collect());
@@ -584,7 +545,7 @@ impl ApplyHook for ShardStoreApplyHook {
         // initializes the new shard explicitly on its new leader, so
         // adding it here would double-init the same group.
         if leader_node.0 == self.self_node_id {
-            self.spawn_initialize_as_leader(shard_id);
+            self.raft_store.begin_shard_when_safe(shard_id);
         }
     }
 
@@ -725,9 +686,9 @@ impl OpenRaftControlStore {
     /// * `registry` — handle to the shared multiplexed listener.
     /// * `apply_hook` — runtime-supplied bridge to per-shard Raft
     ///   groups (see `ApplyHook` doc above).
-    /// * `bootstrap` — true on the seed node. Must be `true` on
-    ///   exactly one node at first cluster boot; false on every
-    ///   subsequent restart and on every other node.
+    /// * `bootstrap` — true on the seed node, and on no other. The seed
+    ///   begins the group, once all nodes have answered that they do not
+    ///   have it. A group that has begun stays as it is.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         node_id: u64,
@@ -741,6 +702,7 @@ impl OpenRaftControlStore {
         reclaim_fence: Option<Arc<kiseki_chunk::ReclaimFence>>,
     ) -> Result<Self, std::io::Error> {
         let config = KisekiRaftConfig::default_config();
+        let disk = registry.disk();
         // State machine owns the apply hook — fires from inside
         // `RaftStateMachine::apply` on every node so the cluster-
         // wide fan-out happens deterministically with consensus.
@@ -770,18 +732,11 @@ impl OpenRaftControlStore {
             state_machine = state_machine.with_snapshot_path(path);
         }
 
-        let members: BTreeMap<u64, KisekiNode> = peers
-            .iter()
-            .map(|(id, addr)| (*id, KisekiNode::new(addr)))
-            .collect();
-
         let network = TcpNetworkFactory::<C>::new(CONTROL_RAFT_GROUP_ID);
 
         // Persistent log store when `data_dir` is set; otherwise
-        // in-memory. `already_initialized` lets us skip
-        // `Raft::initialize` on a persistent-backed restart even if
-        // the caller still passes `bootstrap = true`.
-        let (raft, already_initialized) = if let Some(dir) = data_dir {
+        // in-memory.
+        let raft = if let Some(dir) = data_dir {
             let raft_dir = dir.join("raft");
             std::fs::create_dir_all(&raft_dir).ok();
             let log_path = raft_dir.join("cluster_control");
@@ -801,18 +756,26 @@ impl OpenRaftControlStore {
                     f.note_appended(openraft::log_id::RaftLogId::index(last));
                 }
             }
-            let has_state = log_store.has_state();
-            let raft = Raft::new(node_id, config, network, log_store, state_machine.clone())
-                .await
-                .map_err(|e| std::io::Error::other(format!("control raft init: {e}")))?;
-            (raft, has_state)
+            kiseki_raft::open(
+                (node_id, disk),
+                config,
+                network,
+                log_store,
+                state_machine.clone(),
+            )
+            .await
         } else {
             let log_store = MemLogStore::<C>::new();
-            let raft = Raft::new(node_id, config, network, log_store, state_machine.clone())
-                .await
-                .map_err(|e| std::io::Error::other(format!("control raft init: {e}")))?;
-            (raft, false)
+            kiseki_raft::open(
+                (node_id, disk),
+                config,
+                network,
+                log_store,
+                state_machine.clone(),
+            )
+            .await
         };
+        let raft = raft.map_err(|e| std::io::Error::other(format!("control raft init: {e}")))?;
 
         // Register with the multiplexed listener BEFORE initialize()
         // — otherwise the leader's first AppendEntries on followers
@@ -842,20 +805,16 @@ impl OpenRaftControlStore {
             })),
         );
 
-        if bootstrap && !already_initialized {
-            // First boot of a fresh cluster: write the initial
-            // membership entry. Persistent restarts (`already_initialized`)
-            // skip this — the persistent log already holds the membership
-            // and openraft would reject a repeat call with
-            // `not allowed`.
-            if let Err(e) = raft.initialize(members).await {
-                tracing::debug!(
-                    error = %e,
-                    "control-plane raft initialize() returned error \
-                     (probably already initialized — proceeding)",
-                );
-            }
-        }
+        let tended = kiseki_raft::Tended {
+            group: CONTROL_RAFT_GROUP_ID,
+            node: node_id,
+            disk,
+            voters: peers.clone(),
+            begins: bootstrap,
+            seats: data_dir.map(|dir| dir.join("raft").join("cluster_control.voters")),
+            tls: None,
+        };
+        tended.start(raft.clone()).await?;
 
         Ok(Self {
             raft,
@@ -1333,8 +1292,7 @@ mod tests {
         let mut peers = BTreeMap::new();
         peers.insert(1u64, "127.0.0.1:1".to_owned());
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
-        let hook =
-            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
         hook.attach_pnfs_recall(recall);
         let drain = |draining| ControlCommand::SetNodeDraining {
             node_id: NodeId(2),
@@ -1394,8 +1352,7 @@ mod tests {
         let mut peers = BTreeMap::new();
         peers.insert(1u64, "127.0.0.1:1".to_owned());
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
-        let hook =
-            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
         let (mgr, recall) = three_ds_manager(&addrs);
         hook.attach_pnfs_recall(recall);
 
@@ -1424,8 +1381,7 @@ mod tests {
         peers.insert(1u64, "127.0.0.1:1".to_owned());
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
         raft_store.set_node_draining(1, true);
-        let late_hook =
-            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let late_hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
         let (late_mgr, late_recall) = three_ds_manager(&addrs);
         late_hook.attach_pnfs_recall(late_recall);
         let boot = late_mgr.layout_get(
@@ -1474,8 +1430,7 @@ mod tests {
         let mut peers = BTreeMap::new();
         peers.insert(1u64, "127.0.0.1:1".to_owned());
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
-        let hook =
-            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
         let leases = Arc::new(LeaseStore::new(60_000));
         hook.attach_lease_drain(Arc::clone(&leases));
         let drain = |node, draining| ControlCommand::SetNodeDraining {
@@ -1504,8 +1459,7 @@ mod tests {
         peers.insert(1u64, "127.0.0.1:1".to_owned());
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
         raft_store.set_node_draining(1, true);
-        let hook =
-            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
         let late = Arc::new(LeaseStore::new(60_000));
         hook.attach_lease_drain(Arc::clone(&late));
         assert!(
@@ -1673,8 +1627,7 @@ mod tests {
         let peers = BTreeMap::new();
         let shards = kiseki_log::RaftShardStore::new(1, peers, Some(dir.path().to_path_buf()));
         let shards = Arc::new(shards);
-        let runtime = shards.raft_runtime_handle();
-        let hook = ShardStoreApplyHook::new(Arc::clone(&shards), 1, runtime);
+        let hook = ShardStoreApplyHook::new(Arc::clone(&shards), 1);
         let id = |n| ShardId(Uuid::from_u128(n));
         hook.on_create_namespace("ns", OrgId(Uuid::nil()), id(1), NodeId(1));
         assert!(shards.has_shard(id(1)));
@@ -2021,8 +1974,7 @@ mod tests {
         let mut peers = BTreeMap::new();
         peers.insert(1u64, "127.0.0.1:1".to_owned());
         let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
-        let hook =
-            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let hook = ShardStoreApplyHook::new(Arc::clone(&raft_store), 1);
 
         let tenant = OrgId(Uuid::from_u128(3));
         // Pre-attach: must not panic, must not record anywhere.
@@ -2296,8 +2248,7 @@ mod tests {
             OrgId(Uuid::from_u128(1)),
         );
         shards.create_shard(bootstrap, own, NodeId(1), config, None);
-        let runtime = shards.raft_runtime_handle();
-        let hook = Arc::new(ShardStoreApplyHook::new(Arc::clone(&shards), 1, runtime));
+        let hook = Arc::new(ShardStoreApplyHook::new(Arc::clone(&shards), 1));
         let map = Arc::new(kiseki_control::shard_topology::NamespaceShardMapStore::new());
         let fence = Arc::new(kiseki_chunk::ReclaimFence::new());
         // The first store may still be releasing its files.

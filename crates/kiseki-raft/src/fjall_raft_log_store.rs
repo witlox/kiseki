@@ -81,7 +81,7 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
     /// passed a `*.redb` file path should pass a sibling directory
     /// name with no extension.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let inner = FjallLogStore::open(path)?;
+        let inner = open_kept(path)?;
         Ok(Self::with_inner(Arc::new(inner)))
     }
 
@@ -93,7 +93,7 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
         window_us: u64,
         max_batch: usize,
     ) -> io::Result<Self> {
-        let inner = FjallLogStore::open(path)?.with_fsync_coalescing(window_us, max_batch);
+        let inner = open_kept(path)?.with_fsync_coalescing(window_us, max_batch);
         Ok(Self::with_inner(Arc::new(inner)))
     }
 
@@ -103,7 +103,7 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
         path: &Path,
         sealer: Arc<dyn crate::fjall_log_store::RecordSealer>,
     ) -> io::Result<Self> {
-        let inner = FjallLogStore::open(path)?.with_sealer(sealer);
+        let inner = open_kept(path)?.with_sealer(sealer);
         Ok(Self::with_inner(Arc::new(inner)))
     }
 
@@ -123,6 +123,37 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
     pub fn has_state(&self) -> bool {
         !self.inner.is_empty().unwrap_or(true) || self.inner.meta_exists("vote").unwrap_or(false)
     }
+}
+
+/// Open the log at `path`. If it was there before and is not now, this node has
+/// lost what it promised the group, and it keeps the disk by which the others
+/// know it: it must not go on as if the group were new to it.
+fn open_kept(path: &Path) -> io::Result<FjallLogStore> {
+    let mut made = path.as_os_str().to_owned();
+    made.push(".made");
+    let made = Path::new(&made);
+    if made.exists() {
+        let nothing = |mut dir: std::fs::ReadDir| dir.next().is_none();
+        if std::fs::read_dir(path).map_or(true, nothing) {
+            let what = format!(
+                "the Raft log {} is gone, and this node had it. Empty the node's whole data \
+                 directory: the other nodes then take it in again",
+                path.display()
+            );
+            return Err(io::Error::new(io::ErrorKind::NotFound, what));
+        }
+        return FjallLogStore::open(path);
+    }
+    let log = FjallLogStore::open(path)?;
+    std::fs::File::create(made)?.sync_all()?;
+    // The directory's own entry too: a crash must not take the log and the
+    // note, and leave the disk's id.
+    for dir in path.ancestors().skip(1).take(2) {
+        if !dir.as_os_str().is_empty() {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+    }
+    Ok(log)
 }
 
 impl<C: RaftTypeConfig> RaftLogReader<C> for FjallRaftLogStore<C>
@@ -678,6 +709,23 @@ mod tests {
             );
             let vote = store.read_vote().await.unwrap();
             assert!(vote.is_some(), "vote should survive reopen");
+        }
+    }
+
+    #[test]
+    fn a_log_that_was_there_is_not_made_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group");
+        for _ in 0..2 {
+            drop(FjallRaftLogStore::<TestConfig>::open(&path).unwrap());
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+        for emptied in [false, true] {
+            if emptied {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let refused = FjallRaftLogStore::<TestConfig>::open(&path).err().unwrap();
+            assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{refused}");
         }
     }
 

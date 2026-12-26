@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -782,7 +782,7 @@
+         reg.register_aux(
+             shard_id,
+             Arc::new(move |tag, payload| {
+-                if disk.is_some() && !member.is_member_on(disk) {
++                if false && !member.is_member_on(disk) {
+                     return Box::pin(async { DispatchOutcome::OtherDisk });
+                 }
+                 answers(tag, payload)

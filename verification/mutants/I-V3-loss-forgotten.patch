@@ -1,11 +1,9 @@
-diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index 962c49d9..01cbc237 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2696,7 +2696,7 @@ impl FloorRounds {
-     /// the next pull.
-     fn learn(&mut self, views: &Views) {
-         self.clocks = views.iter().map(|(n, v)| (*n, v.wall_ms)).collect();
+@@ -3193,7 +3193,7 @@
+         let fenced = views.values().flat_map(|v| v.fenced.iter().copied());
+         let answers = |n: &u64| views.contains_key(&NodeId(*n)) || self.fenced.contains(n);
+         self.fenced = fenced.filter(answers).collect();
 -        self.losses.retain(|n, _| !views.contains_key(n));
 +        self.losses.clear();
          self.promises.retain(|n, _| !views.contains_key(n));

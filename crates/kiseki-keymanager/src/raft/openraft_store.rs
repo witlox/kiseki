@@ -11,9 +11,10 @@ use kiseki_common::ids::ShardId;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_raft::{
-    tcp_transport, FjallRaftLogStore, KisekiNode, KisekiRaftConfig, MemLogStore,
-    StubNetworkFactory, TcpNetworkFactory,
+    tcp_transport, DiskId, FjallRaftLogStore, KisekiRaftConfig, MemLogStore, StubNetworkFactory,
+    TcpNetworkFactory,
 };
+use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
 use uuid::Uuid;
 
@@ -159,6 +160,7 @@ type ListenerTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
 async fn listen(
     raft: &Raft<C, KeyStateMachine>,
     group: ShardId,
+    disk: Option<DiskId>,
     tls: Option<&KeyGroupTls>,
     registry: Option<kiseki_raft::RegistryHandle>,
     own_addr: Option<&String>,
@@ -166,7 +168,13 @@ async fn listen(
     let Some(tls) = tls else {
         return Ok(None);
     };
+    let keep_on = |registry: &kiseki_raft::RegistryHandle| {
+        if let Some(disk) = disk {
+            registry.keep_on(disk);
+        }
+    };
     if let Some(registry) = registry {
+        keep_on(&registry);
         registry.register_shard(group, Arc::new(raft.clone()));
         return Ok(None);
     }
@@ -175,6 +183,7 @@ async fn listen(
     };
     let server = Some(Arc::clone(&tls.server));
     let listener = tcp_transport::RaftRpcListener::new(addr.clone(), server);
+    keep_on(&listener.registry());
     listener
         .registry()
         .register_shard(group, Arc::new(raft.clone()));
@@ -240,24 +249,25 @@ impl OpenRaftKeyStore {
             (true, Some(t)) => Some(t),
             (false, _) => None,
         };
-        let members: BTreeMap<u64, KisekiNode> = if multi {
-            if !peers.contains_key(&node_id) {
-                return Err(KeyManagerError::Misconfigured(
-                    "this member is missing from the key group's peers",
-                ));
-            }
-            peers
-                .iter()
-                .map(|(id, addr)| (*id, KisekiNode::new(addr)))
-                .collect()
+        if multi && !peers.contains_key(&node_id) {
+            return Err(KeyManagerError::Misconfigured(
+                "this member is missing from the key group's peers",
+            ));
+        }
+        let voters: BTreeMap<u64, String> = if multi {
+            peers.clone()
         } else {
-            let mut m = BTreeMap::new();
             let addr = peers.get(&node_id).map_or("localhost:9102", String::as_str);
-            m.insert(node_id, KisekiNode::new(addr));
-            m
+            [(node_id, addr.to_owned())].into()
         };
+        let disk = storage.as_ref().map(|s| DiskId::of(s.data_dir)).transpose();
+        let disk = disk.map_err(|e| {
+            tracing::error!(node_id, error = %e, "key group: the id of this disk");
+            KeyManagerError::Unavailable
+        })?;
+        let raft_dir = storage.as_ref().map(|s| s.data_dir.join("raft"));
 
-        let (raft, already_initialized) = if let Some(storage) = storage {
+        let raft = if let Some(storage) = storage {
             let raft_dir = storage.data_dir.join("raft");
             std::fs::create_dir_all(&raft_dir).map_err(|_| KeyManagerError::Unavailable)?;
             let sealer = KeyLogSealer::for_node_in(storage.identity, node_id, kind.seal_domain())
@@ -267,46 +277,55 @@ impl OpenRaftKeyStore {
                 Arc::new(sealer),
             )
             .map_err(|_| KeyManagerError::Unavailable)?;
-            let has_state = log_store.has_state();
-            let raft = if multi {
+            if multi {
                 let network = tls_network(tls.as_ref(), group)?;
-                Raft::new(node_id, config, network, log_store, state_machine).await
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine).await
             } else {
                 let network = StubNetworkFactory::<C>::new();
-                Raft::new(node_id, config, network, log_store, state_machine).await
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine).await
             }
-            .map_err(|_e| KeyManagerError::Unavailable)?;
-            (raft, has_state)
         } else {
             let log_store = MemLogStore::<C>::new();
-            let raft = if multi {
+            if multi {
                 let network = tls_network(tls.as_ref(), group)?;
-                Raft::new(node_id, config, network, log_store, state_machine).await
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine).await
             } else {
                 let network = StubNetworkFactory::<C>::new();
-                Raft::new(node_id, config, network, log_store, state_machine).await
+                kiseki_raft::open((node_id, disk), config, network, log_store, state_machine).await
             }
-            .map_err(|_e| KeyManagerError::Unavailable)?;
-            (raft, false)
-        };
+        }
+        .map_err(|_e| KeyManagerError::Unavailable)?;
 
         // A member that no other can reach would wait for its group for ever.
-        let listener = listen(&raft, group, tls.as_ref(), registry, peers.get(&node_id))
-            .await
-            .map_err(|e| {
-                tracing::error!(node_id, error = %e, "key group: cannot listen for Raft");
-                KeyManagerError::Unavailable
-            })?;
+        let listener = listen(
+            &raft,
+            group,
+            disk,
+            tls.as_ref(),
+            registry,
+            peers.get(&node_id),
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(node_id, error = %e, "key group: cannot listen for Raft");
+            KeyManagerError::Unavailable
+        })?;
 
-        // One initializer: concurrent `initialize` calls with the same
-        // membership are tolerated by openraft, but one is enough and
-        // keeps the first election uncontested.
-        let lowest = members.keys().next().copied() == Some(node_id);
-        if !already_initialized && lowest {
-            raft.initialize(members)
-                .await
-                .map_err(|_| KeyManagerError::Unavailable)?;
-        }
+        // One member begins the group, and only once the others have said that
+        // they do not have it: a second group would make keys of its own.
+        let tended = kiseki_raft::Tended {
+            group,
+            node: node_id,
+            disk,
+            begins: voters.keys().next() == Some(&node_id),
+            voters,
+            seats: raft_dir.map(|dir| dir.join(format!("{}.voters", kind.log_dir()))),
+            tls: tls.map(|tls| tls.client),
+        };
+        tended.start(raft.clone()).await.map_err(|e| {
+            tracing::error!(node_id, error = %e, "key group: not begun");
+            KeyManagerError::Unavailable
+        })?;
 
         let store = Self {
             node_id,
@@ -319,6 +338,22 @@ impl OpenRaftKeyStore {
             GroupKind::Tenant => store.await_leader().await,
         }
         Ok(store)
+    }
+
+    /// Whether this member counts for what the group commits. One that lost
+    /// its disk does not until it has all of the group's keys again. Nor does
+    /// it while the change that makes it a voter is half made: until then a
+    /// majority of the voters before it is needed as well.
+    #[must_use]
+    pub fn is_voter(&self) -> bool {
+        let membership = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .clone();
+        let voters = membership.membership().get_joint_config();
+        voters.iter().all(|voters| voters.contains(&self.node_id))
     }
 
     /// Wait until the group has elected a leader (the tenant group has

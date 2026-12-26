@@ -120,12 +120,25 @@ fn a_changed_audit_membership_is_reported_at_startup() {
     let dir = tempfile::tempdir_in(base).expect("tempdir");
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     rt.block_on(async {
-        let three: std::collections::BTreeMap<u64, String> =
-            (1..=3).map(|i| (i, format!("127.0.0.{i}:9300"))).collect();
-        let store = kiseki_audit::raft::OpenRaftAuditStore::new(1, &three, Some(dir.path()))
-            .await
-            .expect("seed the audit group");
-        drop(store);
+        // It begins only when the others have answered.
+        let free: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a port"))
+            .collect();
+        let addrs = free
+            .iter()
+            .map(|l| l.local_addr().expect("an address").to_string());
+        let three: std::collections::BTreeMap<u64, String> = (1..).zip(addrs).collect();
+        drop(free);
+        let mut stores = Vec::new();
+        for (id, dir) in [(2, None), (3, None), (1, Some(dir.path()))] {
+            let store = kiseki_audit::raft::OpenRaftAuditStore::new(id, &three, dir);
+            let store = store.await.expect("seed the audit group");
+            drop(store.spawn_rpc_server(three[&id].clone()));
+            stores.push(store);
+        }
+        while stores[2].voters().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     });
     drop(rt);
 

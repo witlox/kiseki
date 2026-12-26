@@ -1,18 +1,18 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -1233,6 +1233,7 @@
+@@ -1266,6 +1266,7 @@
                  shard_map.install(map);
              }
          }
-+            let late = std::mem::take(&mut self.inner.lock().await.namespaces);
++        let late = std::mem::take(&mut self.inner.lock().await.namespaces);
          if let Some(hook) = self.apply_hook.as_ref() {
              may_block(|| {
-                 for cmd in &creations {
-@@ -1253,6 +1254,7 @@
+                 for (shard, disks) in &snap.shard_disks {
+@@ -1289,6 +1290,7 @@
                  hook.on_draining_nodes(&draining);
              });
          }
-+            self.inner.lock().await.namespaces = late;
++        self.inner.lock().await.namespaces = late;
          Ok(())
      }
  

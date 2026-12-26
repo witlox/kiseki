@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -3191,7 +3191,7 @@
+         // One that has answered before counts, too: a round for a barrier does
+         // not wait for a slow one.
+         let fenced = views.values().flat_map(|v| v.fenced.iter().copied());
+-        let answers = |n: &u64| views.contains_key(&NodeId(*n)) || self.fenced.contains(n);
++        let answers = |n: &u64| views.contains_key(&NodeId(*n));
+         self.fenced = fenced.filter(answers).collect();
+         self.losses.retain(|n, _| !views.contains_key(n));
+         self.promises.retain(|n, _| !views.contains_key(n));

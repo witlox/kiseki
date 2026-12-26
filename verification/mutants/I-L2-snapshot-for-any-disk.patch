@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1720,7 +1720,7 @@
+                             raft_outcome(&tag, futures::FutureExt::catch_unwind(result).await)
+                         }
+                         "full_snapshot" => {
+-                            let env: SnapshotEnvelope<C> = match addressed(&payload, disk.get()) {
++                            let env: SnapshotEnvelope<C> = match addressed(&payload, None) {
+                                 Ok(r) => r,
+                                 Err(refused) => return refused,
+                             };

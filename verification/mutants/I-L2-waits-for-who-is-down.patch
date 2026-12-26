@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -113,7 +113,7 @@
+         return Some(Change::Remove(*node));
+     }
+     let missing = || seats.difference(&seen.voters);
+-    let add = missing().find(|n| !seen.learners.contains(n) && seen.answered.contains(n));
++    let add = missing().find(|n| !seen.learners.contains(n));
+     let promote = missing().find(|node| seen.caught_up.contains(node));
+     if let Some(change) = add
+         .map(|node| Change::Add(*node))

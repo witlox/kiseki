@@ -680,6 +680,23 @@ impl ClusterHarness {
         self.restart_node(id).await
     }
 
+    /// Kill node `id` and start it with an empty disk under the same id.
+    pub async fn replace_disk(&mut self, id: u64) -> Result<(), String> {
+        self.kill_node(id).await?;
+        let dir = self.node(id).data_dir.path();
+        let kept = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+        for entry in kept {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let gone = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            gone.map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+        self.restart_node(id).await
+    }
+
     /// Add a node as the administrator's manual says ("Adding a node"): start it
     /// with a list that names it, and restart the others with the same list.
     pub async fn grow(&mut self) -> Result<u64, String> {

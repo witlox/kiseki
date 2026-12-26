@@ -1297,17 +1297,11 @@ pub async fn run_main(
             kiseki_log::ShardConfig::default(),
             Some(&raft_addr_str),
         );
-        // Bootstrap node initializes membership for the bootstrap
-        // shard. Followers do not — they learn membership via
-        // AppendEntries from the leader.
+        // Bootstrap node begins the bootstrap shard's group, once every other
+        // node has answered that it does not have it. Followers do not — they
+        // learn membership via AppendEntries from the leader.
         if cfg.bootstrap {
-            if let Err(e) = store.initialize_shard(bootstrap_shard) {
-                tracing::warn!(
-                    error = %e,
-                    "bootstrap shard initialize_shard failed — \
-                     cluster may need manual intervention",
-                );
-            }
+            store.begin_shard_when_safe(bootstrap_shard);
         }
         tracing::info!(
             node_id = cfg.node_id,
@@ -1332,7 +1326,6 @@ pub async fn run_main(
         let apply_hook_concrete = Arc::new(crate::cluster_control::ShardStoreApplyHook::new(
             Arc::clone(&store_arc),
             cfg.node_id,
-            raft_rt.clone(),
         ));
         apply_hook_for_registry = Some(Arc::clone(&apply_hook_concrete));
         let apply_hook: Arc<dyn crate::cluster_control::ApplyHook> = apply_hook_concrete;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -98,7 +98,7 @@
+     if let Some(gone) = view.voters.intersection(&loss.lost).next() {
+         // Without a majority that lost nothing no change can be committed.
+         let sound = view.voters.difference(&loss.lost).count();
+-        return if sound * 2 > view.voters.len() {
++        return if sound > 0 {
+             DrainStep::Remove(*gone)
+         } else {
+             DrainStep::Idle

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-raft/src/tend.rs
++++ b/crates/kiseki-raft/src/tend.rs
+@@ -182,7 +182,7 @@
+                 tracing::warn!(group = %self.group.0, ?finished, "group: finishing a change of its members");
+                 continue;
+             }
+-            let Some(change) = look(&raft, &disks, &seats) else {
++            let Some(change) = look(&raft, &disks, &seats).filter(|_| false) else {
+                 continue;
+             };
+             let changed = tokio::time::timeout(CHANGE_WITHIN, self.make(&raft, &disks, &change));

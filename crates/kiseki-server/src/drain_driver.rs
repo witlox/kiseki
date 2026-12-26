@@ -18,6 +18,12 @@
 //!    than RF voters.
 //! 4. A draining learner is removed.
 //!
+//! A member that lost its disk is taken out as well, whatever the number of
+//! voters: it is no voter that could be kept (I-L2;
+//! `specs/escalations/2026-12-24-a-voter-that-lost-its-disk-still-votes.md`).
+//! The shard's leader adds it again as a learner, and a shard that has fewer
+//! voters than a drain would leave it promotes one that has caught up.
+//!
 //! A shard whose voters are every node (the bootstrap shard) has no learner
 //! to promote; step 3 removes the target once the rest hold RF.
 //!
@@ -63,11 +69,50 @@ pub(crate) enum DrainStep {
     Remove(u64),
 }
 
+/// What a shard is short of, besides a drain.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Loss {
+    /// Members that lost their disk.
+    pub(crate) lost: BTreeSet<u64>,
+    /// How many voters the shard is to have.
+    pub(crate) placed: usize,
+}
+
+/// How long one shard may hold up the others with a change that does not get
+/// committed.
+const FINISH_WITHIN: Duration = Duration::from_secs(5);
+
 /// The next step for one shard, from its leader's view (pure).
-pub(crate) fn plan(view: &MembershipView, draining: &BTreeSet<u64>, rf: usize) -> DrainStep {
+pub(crate) fn plan(
+    view: &MembershipView,
+    draining: &BTreeSet<u64>,
+    loss: &Loss,
+    rf: usize,
+) -> DrainStep {
     if view.leader != Some(view.local) {
         return DrainStep::Idle;
     }
+    if let Some(gone) = view.learners.intersection(&loss.lost).next() {
+        return DrainStep::Remove(*gone);
+    }
+    if let Some(gone) = view.voters.intersection(&loss.lost).next() {
+        // Without a majority that lost nothing no change can be committed.
+        let sound = view.voters.difference(&loss.lost).count();
+        return if sound * 2 > view.voters.len() {
+            DrainStep::Remove(*gone)
+        } else {
+            DrainStep::Idle
+        };
+    }
+    let promote = || {
+        let staying = view.learners.iter().filter(|l| !draining.contains(l));
+        let mut caught_up = staying.filter(|l| {
+            let applied = view.matched.get(l).copied().unwrap_or(0);
+            can_promote_caught_up_learner(applied, view.committed)
+        });
+        let next = caught_up.next();
+        next.map_or(DrainStep::Idle, |l| DrainStep::Promote(*l))
+    };
     let healthy: Vec<u64> = view
         .voters
         .iter()
@@ -87,7 +132,16 @@ pub(crate) fn plan(view: &MembershipView, draining: &BTreeSet<u64>, rf: usize) -
             .iter()
             .copied()
             .find(|l| draining.contains(l))
-            .map_or(DrainStep::Idle, DrainStep::Remove);
+            .map_or_else(
+                || {
+                    if healthy.len() < loss.placed {
+                        promote()
+                    } else {
+                        DrainStep::Idle
+                    }
+                },
+                DrainStep::Remove,
+            );
     }
     if draining.contains(&view.local) {
         return healthy
@@ -102,15 +156,7 @@ pub(crate) fn plan(view: &MembershipView, draining: &BTreeSet<u64>, rf: usize) -
     ) {
         return DrainStep::Remove(draining_voters[0]);
     }
-    view.learners
-        .iter()
-        .copied()
-        .filter(|l| !draining.contains(l))
-        .find(|l| {
-            let applied = view.matched.get(l).copied().unwrap_or(0);
-            can_promote_caught_up_learner(applied, view.committed)
-        })
-        .map_or(DrainStep::Idle, DrainStep::Promote)
+    promote()
 }
 
 /// [`plan`], held to the shard's base (GH #540). `holders` are the members
@@ -123,12 +169,13 @@ pub(crate) fn plan(view: &MembershipView, draining: &BTreeSet<u64>, rf: usize) -
 pub(crate) fn plan_keeping_base(
     view: &MembershipView,
     draining: &BTreeSet<u64>,
+    loss: &Loss,
     rf: usize,
     holders: &BTreeSet<u64>,
 ) -> DrainStep {
     let mut view = view.clone();
     view.matched.retain(|n, _| holders.contains(n));
-    match plan(&view, draining, rf) {
+    match plan(&view, draining, loss, rf) {
         DrainStep::Remove(n) if view.voters.remove(&n) => {
             let holding = view.voters.intersection(holders).count();
             if holding * 2 > view.voters.len() {
@@ -188,16 +235,24 @@ pub(crate) fn spawn(
         loop {
             tokio::time::sleep(DRAIN_TICK).await;
             let draining = store.draining_nodes();
-            if draining.is_empty() {
-                continue;
-            }
             for shard in store.shard_ids() {
                 let Some(view) = store.membership_view(shard) else {
                     continue;
                 };
+                if view.leader != Some(view.local) {
+                    continue;
+                }
+                let finished = tokio::time::timeout(FINISH_WITHIN, store.finish_change(shard));
+                if !matches!(finished.await, Ok(Ok(false))) {
+                    continue;
+                }
                 let min_acks = store.shard_min_acks(shard);
                 let keep = voters_to_keep(min_acks.unwrap_or(0));
-                let mut step = hold_removal(plan(&view, &draining, keep), min_acks);
+                let loss = Loss {
+                    lost: store.lost_members(shard),
+                    placed: store.placed_voters(shard).min(keep),
+                };
+                let mut step = hold_removal(plan(&view, &draining, &loss, keep), min_acks);
                 if matches!(step, DrainStep::Promote(_) | DrainStep::Remove(_)) {
                     if let Some(control) = &control {
                         if control.state().merge_into(shard).await.is_some() {
@@ -209,7 +264,7 @@ pub(crate) fn spawn(
                         continue;
                     };
                     let wanted = step;
-                    step = plan_keeping_base(&view, &draining, keep, &holders);
+                    step = plan_keeping_base(&view, &draining, &loss, keep, &holders);
                     if step == DrainStep::Idle {
                         tracing::warn!(shard_id = %shard.0, ?wanted, ?holders,
                             "drain step waits: too few members would hold the shard's base");
@@ -760,6 +815,61 @@ mod tests {
         ids.iter().copied().collect()
     }
 
+    /// I-L2: a voter that lost its disk goes, though three are the least a
+    /// drain leaves, and the shard gets its third voter back.
+    #[test]
+    fn a_member_that_lost_its_disk_is_replaced() {
+        let none = set(&[]);
+        let loss = |lost: &[u64]| Loss {
+            lost: set(lost),
+            placed: 3,
+        };
+        let all = view(1, &[1, 2, 3], &[], &[(2, 10), (3, 10)]);
+        assert_eq!(plan(&all, &none, &loss(&[]), 3), DrainStep::Idle);
+        assert_eq!(plan(&all, &none, &loss(&[3]), 3), DrainStep::Remove(3));
+        let behind = view(1, &[1, 2], &[3], &[(2, 10), (3, 4)]);
+        assert_eq!(plan(&behind, &none, &loss(&[]), 3), DrainStep::Idle);
+        let back = view(1, &[1, 2], &[3], &[(2, 10), (3, 10)]);
+        assert_eq!(plan(&back, &none, &loss(&[]), 3), DrainStep::Promote(3));
+        // It loses its new disk too, or is drained: another one is promoted.
+        assert_eq!(plan(&back, &none, &loss(&[3]), 3), DrainStep::Remove(3));
+        assert_eq!(plan(&back, &set(&[3]), &loss(&[]), 3), DrainStep::Remove(3));
+        let more = view(1, &[1, 2], &[3, 4], &[(2, 10), (3, 4), (4, 10)]);
+        assert_eq!(plan(&more, &none, &loss(&[]), 3), DrainStep::Promote(4));
+        // What a node other than the leader sees does not count.
+        let mut follower = all.clone();
+        follower.leader = Some(2);
+        assert_eq!(plan(&follower, &none, &loss(&[3]), 3), DrainStep::Idle);
+    }
+
+    /// With half of the voters gone no change can be committed, and what the
+    /// others hold is not known to be all: that is for the operator.
+    #[test]
+    fn a_shard_that_lost_half_is_left_alone() {
+        for (voters, lost) in [(&[1, 2][..], &[2][..]), (&[1, 2, 3], &[2, 3])] {
+            let lost = Loss {
+                lost: set(lost),
+                placed: 3,
+            };
+            let step = plan(&view(1, voters, &[], &[]), &set(&[]), &lost, 3);
+            assert_eq!(step, DrainStep::Idle, "{voters:?}");
+        }
+    }
+
+    /// GH #540: a voter that is gone is taken out only if a majority of the
+    /// others hold what the log no longer has.
+    #[test]
+    fn a_lost_voter_goes_only_if_the_base_stays() {
+        let all = view(1, &[1, 2, 3], &[], &[(2, 10), (3, 10)]);
+        let lost = Loss {
+            lost: set(&[3]),
+            placed: 3,
+        };
+        let step = |holders: &[u64]| plan_keeping_base(&all, &set(&[]), &lost, 3, &set(holders));
+        assert_eq!(step(&[1, 2]), DrainStep::Remove(3));
+        assert_eq!(step(&[1]), DrainStep::Idle);
+    }
+
     /// Everything is where it is looked for; keeps how a copy was made.
     #[derive(Default)]
     struct How(std::sync::Mutex<Vec<&'static str>>);
@@ -915,11 +1025,14 @@ mod tests {
     #[test]
     fn a_drain_keeps_the_base_with_a_majority_of_the_voters() {
         let step = |v: &MembershipView, draining: &[u64], holders: &[u64]| {
-            plan_keeping_base(v, &set(draining), 3, &set(holders))
+            plan_keeping_base(v, &set(draining), &Loss::default(), 3, &set(holders))
         };
         // Learners 4 and 5 are caught up in Raft; only 5 holds the base.
         let v = view(1, &[1, 2, 3], &[4, 5], &[(4, 10), (5, 10)]);
-        assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::Promote(4));
+        assert_eq!(
+            plan(&v, &set(&[2]), &Loss::default(), 3),
+            DrainStep::Promote(4)
+        );
         assert_eq!(step(&v, &[2], &[1, 2, 3, 5]), DrainStep::Promote(5));
         assert_eq!(step(&v, &[2], &[1, 2, 3]), DrainStep::Idle);
         // Every node votes, 4 and 5 were left out: without 1 and 2 the base
@@ -940,13 +1053,13 @@ mod tests {
         let d = set(&[2]);
         // 3 voters, one draining: promote the caught-up learner 5, not 4.
         let v = view(1, &[1, 2, 3], &[4, 5], &[(4, 3), (5, 10)]);
-        assert_eq!(plan(&v, &d, 3), DrainStep::Promote(5));
+        assert_eq!(plan(&v, &d, &Loss::default(), 3), DrainStep::Promote(5));
         // After promotion 3 healthy voters exist: now remove the target.
         let v = view(1, &[1, 2, 3, 5], &[4], &[(4, 3)]);
-        assert_eq!(plan(&v, &d, 3), DrainStep::Remove(2));
+        assert_eq!(plan(&v, &d, &Loss::default(), 3), DrainStep::Remove(2));
         // No caught-up learner: wait, never drop below RF.
         let v = view(1, &[1, 2, 3], &[4], &[(4, 3)]);
-        assert_eq!(plan(&v, &d, 3), DrainStep::Idle);
+        assert_eq!(plan(&v, &d, &Loss::default(), 3), DrainStep::Idle);
     }
 
     /// ADR-047 R3-2: a shard keeps as many voters as its writes need.
@@ -954,7 +1067,7 @@ mod tests {
     fn a_drain_leaves_the_voters_that_a_write_needs() {
         assert_eq!([0, 2, 4].map(voters_to_keep), [3, 3, 4]);
         let v = view(1, &[1, 2, 3, 4], &[], &[]);
-        let step = |min_acks| plan(&v, &set(&[4]), voters_to_keep(min_acks));
+        let step = |min_acks| plan(&v, &set(&[4]), &Loss::default(), voters_to_keep(min_acks));
         assert_eq!(step(2), DrainStep::Remove(4));
         assert_eq!(step(4), DrainStep::Idle);
         assert_eq!(hold_removal(step(2), Some(2)), DrainStep::Remove(4));
@@ -967,7 +1080,10 @@ mod tests {
     #[test]
     fn a_draining_leader_hands_off_first() {
         let v = view(2, &[1, 2, 3], &[4], &[(4, 10)]);
-        assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::TransferLeader(1));
+        assert_eq!(
+            plan(&v, &set(&[2]), &Loss::default(), 3),
+            DrainStep::TransferLeader(1)
+        );
     }
 
     /// ADR-035 phase 3: evictable only once no shard holds the node at
@@ -1093,12 +1209,18 @@ mod tests {
     #[test]
     fn all_voter_shards_learners_and_followers() {
         let v = view(1, &[1, 2, 3, 4, 5, 6], &[], &[]);
-        assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::Remove(2));
+        assert_eq!(
+            plan(&v, &set(&[2]), &Loss::default(), 3),
+            DrainStep::Remove(2)
+        );
         let v = view(1, &[1, 3, 4], &[2], &[]);
-        assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::Remove(2));
+        assert_eq!(
+            plan(&v, &set(&[2]), &Loss::default(), 3),
+            DrainStep::Remove(2)
+        );
         let mut v = view(1, &[1, 2, 3], &[4], &[(4, 10)]);
         v.leader = Some(3);
-        assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::Idle);
+        assert_eq!(plan(&v, &set(&[2]), &Loss::default(), 3), DrainStep::Idle);
     }
 
     use kiseki_audit::testing::RefusingAudit;

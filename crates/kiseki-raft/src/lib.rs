@@ -10,7 +10,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod begin;
 pub mod config;
+pub mod disk_id;
 #[allow(
     missing_docs,
     clippy::len_without_is_empty,
@@ -31,14 +33,22 @@ pub mod mem_transport;
 pub mod membership;
 pub mod network;
 pub mod node;
+pub mod peer_disks;
 pub mod snapshot_file;
+pub mod stand;
+pub mod tend;
 
+pub use begin::{standing, Beginner, Standing};
 pub use config::KisekiRaftConfig;
+pub use disk_id::DiskId;
 pub use log_store::MemLogStore;
 pub use membership::{
     can_remove_safely, quorum_size, validate_membership_change, MembershipAction, MembershipChange,
     MembershipError, MembershipResult,
 };
+pub use peer_disks::PeerDisks;
+pub use stand::open;
+pub use tend::{finish_change, seats, Tended};
 #[allow(
     missing_docs,
     clippy::must_use_candidate,

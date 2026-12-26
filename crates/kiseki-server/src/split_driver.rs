@@ -502,8 +502,7 @@ mod tests {
         let shards = RaftShardStore::new(id, peers.clone(), Some(dir.join("shards")));
         let store = Arc::new(shards);
         let listener = store.ensure_listener_started(&peers[&id]);
-        let runtime = store.raft_runtime_handle();
-        let hook = ShardStoreApplyHook::new(Arc::clone(&store), id, runtime);
+        let hook = ShardStoreApplyHook::new(Arc::clone(&store), id);
         let map = Arc::new(NamespaceShardMapStore::new());
         let dir = dir.join("control");
         let control = OpenRaftControlStore::new(

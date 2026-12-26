@@ -161,6 +161,11 @@ nodes with the same list. There is no `node add` command (the
 `kiseki-server node add` form shown in earlier versions of this page
 does not exist).
 
+**Not in production.** Under the production profile, a node that was there
+before refuses to start with the longer list: the audit group's members are fixed
+at the first start, and the node compares them with the list. In dev and test it
+warns.
+
 What was stored before stays where it is, in the form it has: from the
 sixth node on, new chunks are stored as EC 4+2, older ones keep their three
 whole copies. Nothing is moved to the new node. Restart the nodes one after
@@ -178,6 +183,27 @@ then. The rule is proven but has no production caller; see B4 in
 [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md).
 Add one node at a time and watch `kiseki-admin shards` until every shard
 reports a leader before adding the next.
+
+### A node that lost its disk
+
+Start the node again with an empty data directory, under the same id and with
+the same configuration. The others notice that its disk is another one, take
+the old member out of each Raft group, and take the node in again once it has
+caught up. Until then it does not vote, and what it says does not count.
+`kiseki-admin shards` shows when it is a voter again.
+
+- **Wait for it before you stop another node.** In a 3-node cluster every
+  write needs both other nodes until then.
+- **Empty the whole data directory, not a part of it.** If the log of one group
+  is gone and the rest is there, the node refuses to start and names the
+  directory.
+- **If half of a group's voters or more lost their disks at the same time**, the
+  group stays closed. Kiseki does not go on without them by itself, because
+  acknowledged writes may be on them only. There is no command for it yet.
+
+The first start of a new cluster needs all of its nodes: a group begins only when
+every member has said that it does not have the group. Later starts need a
+majority.
 
 ### Removing a node
 

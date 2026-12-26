@@ -208,8 +208,9 @@ before `F'`.
   have answered: one machine without power must not hold up every barrier. Otherwise one voter
   that lost power and one that is cut off hide an acknowledged write from a barrier
   (`specs/escalations/2026-12-24-a-barrier-counts-a-voter-that-lost-its-last-writes.md`).
-- **A voter that lost its disk does not vote** (`2026-12-24-a-voter-that-lost-its-disk-still-votes.md`, not built; this
-  section depends on it).
+- **A voter that lost its disk does not vote,** and answers no request about intents. Its shard membership names another
+  disk than it has, until the others have taken it out and in again. Nor does it stand for election before that
+  (`2026-12-24-a-voter-that-lost-its-disk-still-votes.md`, "Design"). This section depends on it.
 
 ### R3-4. What an ingress node may count
 - It counts a voter only if the voter is in its last **applied** membership, and only for `s` above the floor in that
@@ -332,9 +333,9 @@ others, and `(a − 1) + T > N − 1`, so it finds `s`, also if `D` stored it la
   voters, where a quorum is still up. That can happen to the bootstrap shard, which every node votes in. What an operator
   may accept here is open (`specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`).
 - While `D` is fenced and still a voter, the others need a majority without it. With `{D,2,3,4}` that is all three.
-- A voter that loses the disk of its Raft log loses its fences too. It must not vote then (R3-3, last point; not built).
-- A fence can outlast its reason for a while: on a shard without writes, until the next write moves the floor; and while
-  the drain tries again and another voter is silent.
+- A voter that loses the disk of its Raft log loses its fences too. It does not vote then (R3-3, last point).
+- A fence can outlast its reason for a while: while the drain tries again and another voter is silent. While a member that
+  answers is fenced, the leader moves the floor also on a shard without writes, so that the member can promise it.
 - A seal is not lifted when the removal fails. That is owed.
 
 ### Costs and limits

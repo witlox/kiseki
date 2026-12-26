@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -961,7 +961,7 @@
+@@ -1087,7 +1087,7 @@
                              ControlCommand::SetNodeDraining { node_id, .. }
                                  if inner.evicted_nodes.contains(node_id)
                          );
 -                        if dispatch && !evicted_noop {
-+                        if !evicted_noop { // MUTANT: hook fires for every command
-                             hook_dispatch.push(cmd.clone());
-                         }
-                         r
++                        if (dispatch || true) && !evicted_noop {
+                             for shard in shards_made(cmd) {
+                                 let nodes = inner.last_membership.nodes();
+                                 let disks = nodes.filter_map(|(id, n)| Some((*id, n.disk?)));
