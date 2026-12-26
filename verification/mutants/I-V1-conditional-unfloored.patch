@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4509,7 +4509,7 @@
-         // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
-         // The same for a name that may be a directory's, on any node.
-         let barrier = std::time::Instant::now();
--        let judged = req.conditional.is_some()
-+        let judged = false // MUTANT
-             || (req.name.is_some()
-                 && req.continues.is_none()
-                 && self.may_have_directories(req.namespace_id)?);
+@@ -5067,7 +5067,7 @@
+         let known = if named && !req.surface.is_async_ack_eligible() {
+             // As a delete: that PUT may be on a shard this node has not heard of.
+             self.await_floor_of_now(req.namespace_id).await?
+-        } else if req.conditional.is_some()
++        } else if false // MUTANT
+             || (named && self.may_have_directories(req.namespace_id)?)
+         {
+             self.await_posix_read_floor(req.namespace_id).await?

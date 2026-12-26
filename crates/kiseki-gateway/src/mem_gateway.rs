@@ -4906,6 +4906,11 @@ impl InMemoryGateway {
         // BDDs / acceptance tests stay green:
         //   `req.tier` → `namespace.tier_policy[0]` → `"default"`.
         let ns_for_pool = self.compositions.namespace(req.namespace_id);
+        let no_such_namespace = || {
+            let missing =
+                kiseki_composition::error::CompositionError::NamespaceNotFound(req.namespace_id);
+            GatewayError::NamespaceNotFound(missing.to_string())
+        };
         // I-T1: a namespace belongs to one tenant. A write naming another
         // tenant is refused before any crypto or storage work, with the
         // same message as a namespace that does not exist. Before this,
@@ -4916,12 +4921,7 @@ impl InMemoryGateway {
         if let Some(ns) = ns_for_pool.as_ref() {
             if !same_tenant(ns.tenant_id, req.tenant_id) {
                 tracing::warn!("gateway write: rejected — namespace belongs to another tenant");
-                return Err(GatewayError::NamespaceNotFound(
-                    kiseki_composition::error::CompositionError::NamespaceNotFound(
-                        req.namespace_id,
-                    )
-                    .to_string(),
-                ));
+                return Err(no_such_namespace());
             }
         }
         let preferred_class = req
@@ -5058,18 +5058,25 @@ impl InMemoryGateway {
         // object that exists. This does not serialize two conditional
         // writes racing on different nodes; see
         // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
-        // The same for a name that may be a directory's, on any node.
+        // The same for a name that may be a directory's, on any node, and for
+        // a write that has no sequence: a PUT of the name that was
+        // acknowledged before it, and enters the log after it, would take the
+        // name back.
         let barrier = std::time::Instant::now();
-        let judged = req.conditional.is_some()
-            || (req.name.is_some()
-                && req.continues.is_none()
-                && self.may_have_directories(req.namespace_id)?);
-        if judged && !self.await_posix_read_floor(req.namespace_id).await? {
+        let named = req.name.is_some() && req.continues.is_none();
+        let known = if named && !req.surface.is_async_ack_eligible() {
+            // As a delete: that PUT may be on a shard this node has not heard of.
+            self.await_floor_of_now(req.namespace_id).await?
+        } else if req.conditional.is_some()
+            || (named && self.may_have_directories(req.namespace_id)?)
+        {
+            self.await_posix_read_floor(req.namespace_id).await?
+        } else {
+            true
+        };
+        if !known {
             // Confirmed unknown: the answer `create` gives without a condition.
-            return Err(GatewayError::NamespaceNotFound(
-                kiseki_composition::error::CompositionError::NamespaceNotFound(req.namespace_id)
-                    .to_string(),
-            ));
+            return Err(no_such_namespace());
         }
         // (B6: the conditional check used to live here in its own
         // composition-mutex critical section, then drop, then encrypt,
@@ -5408,6 +5415,13 @@ impl InMemoryGateway {
             // dispatch + storage call. Result captured into `comp_res`,
             // then `?`-mapped below so the guard drops BEFORE the
             // possible `?` propagation includes the map_err cost.
+            // I-T1: a namespace that was not known above may be by now, and be
+            // another tenant's. Its owner never changes, so what is judged
+            // here holds for the row, its name and the delta.
+            let ns = ns_for_pool
+                .or_else(|| comps.namespace(req.namespace_id))
+                .filter(|ns| same_tenant(ns.tenant_id, req.tenant_id))
+                .ok_or_else(no_such_namespace)?;
             let comp_res = {
                 kiseki_tracing::hot_timer_guard!(_ht_comp = "gw.comp_create");
                 // I-V2: with a log, every row is held in the overlay
@@ -5520,25 +5534,16 @@ impl InMemoryGateway {
             // The four params for the Raft delta are knowable without
             // re-reading the composition we just wrote: shard_id and
             // tenant_id come from the namespace metadata snapshot we
-            // already cached at the top of `write_impl`
-            // (`ns_for_pool`), namespace_id and chunks are in scope.
+            // already have, namespace_id and chunks are in scope.
             // The previous impl did `comps.get(comp_id)` here — 7.9%
             // of single-thread 4 KiB PUT time on the
             // 2026-06-03 flamegraph for a value we already have.
-            //
-            // Fallback: on the rare path where ns_for_pool was None
-            // (namespace was registered between the top of write_impl
-            // and now), re-read; this branch is a one-time cost on
-            // the first PUT to a freshly-created namespace.
-            let (shard_id, tenant_id) = if let Some(ref ns) = ns_for_pool {
-                (ns.shard_id, ns.tenant_id)
-            } else {
-                let comp = comps
-                    .get_written(comp_id)
-                    .expect("composition was just created above; must be present");
-                (comp.shard_id, comp.tenant_id)
-            };
-            let params = (shard_id, tenant_id, req.namespace_id, chunk_ids.clone());
+            let params = (
+                ns.shard_id,
+                ns.tenant_id,
+                req.namespace_id,
+                chunk_ids.clone(),
+            );
             (comp_id, params)
         }; // Lock dropped here — before Raft consensus.
            // (B9: dropped "composition created (pre-Raft)" debug.)

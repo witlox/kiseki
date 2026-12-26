@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4512,7 +4512,7 @@
-         let judged = req.conditional.is_some()
-             || (req.name.is_some()
-                 && req.continues.is_none()
--                && self.may_have_directories(req.namespace_id)?);
-+                && false); // MUTANT
-         if judged && !self.await_posix_read_floor(req.namespace_id).await? {
-             // Confirmed unknown: the answer `create` gives without a condition.
-             return Err(GatewayError::NamespaceNotFound(
+@@ -5068,7 +5068,7 @@
+             // As a delete: that PUT may be on a shard this node has not heard of.
+             self.await_floor_of_now(req.namespace_id).await?
+         } else if req.conditional.is_some()
+-            || (named && self.may_have_directories(req.namespace_id)?)
++            || (named && false)
+         {
+             self.await_posix_read_floor(req.namespace_id).await?
+         } else {
