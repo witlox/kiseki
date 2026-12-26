@@ -1590,7 +1590,9 @@ async fn then_contents_readable(_w: &mut KisekiWorld) {
     // Read-only access works: verify NFS read path returns data.
     // Write a file, then read it back.
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let write_result = nfs_ctx.write(vec![0x42; 64]).await;
+    let write_result = nfs_ctx
+        .write_named("written-by-a-step", vec![0x42; 64])
+        .await;
     assert!(
         write_result.is_ok(),
         "write should succeed for read-back test"
@@ -1715,7 +1717,9 @@ async fn then_retry_succeeds(_w: &mut KisekiWorld) {
     // After retrying on a different node, the write succeeds.
     // Verify: gateway write works (simulates a healthy node).
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let result = nfs_ctx.write(vec![0xAA; 32]).await;
+    let result = nfs_ctx
+        .write_named("written-by-a-step", vec![0xAA; 32])
+        .await;
     assert!(result.is_ok(), "write should succeed on a healthy node");
 }
 
@@ -2118,7 +2122,9 @@ async fn then_data_path_slos(_w: &mut KisekiWorld) {
     // Advisory subsystem is isolated from the data path (I-WA2).
     // Verify: gateway operations succeed even when advisory is saturated.
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let result = nfs_ctx.write(vec![0xBB; 32]).await;
+    let result = nfs_ctx
+        .write_named("written-by-a-step", vec![0xBB; 32])
+        .await;
     assert!(
         result.is_ok(),
         "data-path should function independently of advisory load"
@@ -2132,7 +2138,9 @@ async fn then_data_path_not_blocked(_w: &mut KisekiWorld) {
     let advisory_count = _w.legacy.advisory_table.active_count();
     // Gateway write works regardless of advisory state.
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let result = nfs_ctx.write(vec![0xCC; 16]).await;
+    let result = nfs_ctx
+        .write_named("written-by-a-step", vec![0xCC; 16])
+        .await;
     assert!(
         result.is_ok(),
         "data path should not be blocked by advisory subsystem"
@@ -2211,7 +2219,9 @@ async fn then_alert_restart_advisory(w: &mut KisekiWorld) {
 async fn then_no_data_path_failure(_w: &mut KisekiWorld) {
     // Verify: data-path operations succeed despite advisory outage.
     let nfs_ctx = &_w.legacy.nfs_ctx;
-    let write_result = nfs_ctx.write(vec![0xEE; 32]).await;
+    let write_result = nfs_ctx
+        .write_named("written-by-a-step", vec![0xEE; 32])
+        .await;
     assert!(
         write_result.is_ok(),
         "no data-path failure should occur due to advisory outage"

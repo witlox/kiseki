@@ -221,6 +221,29 @@ the nodes are asked in turn for the one that leads the control plane. If
 `create` fails with anything but "not the leader" or a refusal, look at `list`
 before you ask again: a key may be there whose secret nobody has. Revoke it.
 
+### unnamed
+
+```
+kiseki-admin unnamed list <bucket>
+kiseki-admin unnamed name <bucket> <object-id> <new-name>
+kiseki-admin unnamed remove <bucket> <object-id>
+```
+
+Objects are reached by their names. An object that no name leads to is there, takes
+up space, and nobody can read it: a version that was replaced by a later write, or an
+object that the native API stored before it asked for a name. The list does not
+say which of the two an object is; it has its id, when it was written and its size.
+
+- `name` stores the content under a name that nothing has yet, and removes the
+  object without a name. For a version that was replaced, that brings it back.
+  It takes objects of up to 256 MiB.
+- `remove` destroys the object. It cannot be undone.
+
+`<bucket>` is the bucket's name or the namespace's id. Only the tenant's own admin
+may use these commands. Naming and removing are in the audit log, with the object's id
+and without the name. They take the same options as `access-key`; any storage node
+answers.
+
 ### tenant
 
 ```

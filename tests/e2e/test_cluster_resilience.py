@@ -120,6 +120,6 @@ class TestKeyRotationLifecycle:
         etag = resp.headers.get("etag", "").strip('"')
         assert etag, "PUT should return an etag header"
 
-        resp = requests.get(f"{S3_URL}/rotation-bucket/{etag}")
+        resp = requests.get(f"{S3_URL}/rotation-bucket/test-obj")
         assert resp.status_code == 200
         assert resp.content == data

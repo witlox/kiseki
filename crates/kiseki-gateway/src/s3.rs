@@ -232,13 +232,6 @@ impl<G: GatewayOps> S3Gateway<G> {
         self.inner.ensure_namespace(tenant_id, namespace_id).await
     }
 
-    /// S3 `DeleteObject` — deletes an object by composition ID.
-    pub async fn delete_object(&self, req: DeleteObjectRequest) -> Result<(), GatewayError> {
-        self.inner
-            .delete(req.tenant_id, req.namespace_id, req.composition_id)
-            .await
-    }
-
     /// S3 `HeadObject` — gets object metadata without the body.
     pub async fn head_object(
         &self,
@@ -263,15 +256,6 @@ impl<G: GatewayOps> S3Gateway<G> {
     }
 }
 
-/// S3 `DeleteObject` request.
-#[derive(Clone, Copy, Debug)]
-#[allow(missing_docs)]
-pub struct DeleteObjectRequest {
-    pub tenant_id: OrgId,
-    pub namespace_id: NamespaceId,
-    pub composition_id: CompositionId,
-}
-
 /// S3 `HeadObject` response.
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
@@ -286,6 +270,7 @@ pub struct HeadObjectResponse {
 pub struct CreateMultipartUploadRequest {
     pub tenant_id: OrgId,
     pub namespace_id: NamespaceId,
+    pub key: String,
 }
 
 /// S3 `CreateMultipartUpload` response.
@@ -301,6 +286,7 @@ pub struct CreateMultipartUploadResponse {
 pub struct UploadPartRequest {
     pub tenant_id: OrgId,
     pub namespace_id: NamespaceId,
+    pub key: String,
     pub upload_id: String,
     pub part_number: u32,
     pub body: Vec<u8>,
@@ -344,6 +330,7 @@ pub struct CompleteMultipartUploadResponse {
 pub struct AbortMultipartUploadRequest {
     pub tenant_id: OrgId,
     pub namespace_id: NamespaceId,
+    pub key: String,
     pub upload_id: String,
 }
 
@@ -355,7 +342,7 @@ impl<G: GatewayOps> S3Gateway<G> {
     ) -> Result<CreateMultipartUploadResponse, GatewayError> {
         let upload = self
             .inner
-            .start_multipart(req.tenant_id, req.namespace_id)
+            .start_multipart(req.tenant_id, req.namespace_id, &req.key)
             .await?;
         Ok(CreateMultipartUploadResponse {
             upload_id: upload.id,
@@ -371,6 +358,7 @@ impl<G: GatewayOps> S3Gateway<G> {
             tenant_id: req.tenant_id,
             namespace_id: req.namespace_id,
             id: req.upload_id.clone(),
+            name: Some(req.key.clone()),
         };
         let etag = self
             .inner
@@ -393,6 +381,7 @@ impl<G: GatewayOps> S3Gateway<G> {
             tenant_id: req.tenant_id,
             namespace_id: req.namespace_id,
             id: req.upload_id.clone(),
+            name: req.key.clone(),
         };
         let comp_id = self
             .inner
@@ -412,6 +401,7 @@ impl<G: GatewayOps> S3Gateway<G> {
             tenant_id: req.tenant_id,
             namespace_id: req.namespace_id,
             id: req.upload_id.clone(),
+            name: Some(req.key.clone()),
         };
         self.inner.abort_multipart(&upload).await
     }

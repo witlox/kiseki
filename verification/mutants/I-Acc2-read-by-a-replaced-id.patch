@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1153,7 +1153,7 @@
+         let mut until = None;
+         loop {
+             let name = self.ops.current_name(tenant, ns, id, floor).await;
+-            if name.map_err(map_gateway_error)?.is_some() {
++            let _ = name; if true { // MUTANT
+                 // What an id leads to does not change.
+                 return read.await.map_err(map_gateway_error);
+             }

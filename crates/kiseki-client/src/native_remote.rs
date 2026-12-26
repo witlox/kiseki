@@ -369,9 +369,7 @@ impl GatewayOps for NativeRemoteGateway {
         // the actual payload rides as bulk.
         let bytes_written = req.data.len() as u64;
         let verb = Self::put_verb(req.surface);
-        // Server requires a non-empty name for the binding index.
-        // FUSE callers pass `None`; mint a UUID so the put still
-        // routes through the named-PUT path uniformly.
+        // The server stores nothing without a name.
         let name = req.name.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let proto_req = kiseki_proto::v1::native::PutObjectRequest {
             control: Some(Self::ctrl(req.tenant_id)),

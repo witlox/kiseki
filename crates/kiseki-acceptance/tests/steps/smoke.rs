@@ -41,14 +41,7 @@ async fn when_s3_put(w: &mut KisekiWorld, body: String, key: String) {
 
 #[then(regex = r#"^I can GET S3 key "([^"]*)" and receive "([^"]*)"$"#)]
 async fn then_s3_get(w: &mut KisekiWorld, key: String, expected: String) {
-    let namespace = key.split('/').next().unwrap_or("default");
-    let etag = w
-        .server()
-        .last_etag
-        .as_ref()
-        .expect("no etag from prior PUT")
-        .clone();
-    let url = w.server().s3_url(&format!("{}/{}", namespace, etag));
+    let url = w.server().s3_url(&key);
     let resp = w
         .server()
         .http

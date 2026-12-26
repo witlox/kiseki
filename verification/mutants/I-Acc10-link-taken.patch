@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -166,7 +166,7 @@
+             Ok(row)
+                 if row.namespace_id == namespace_id
+                     && same_tenant(row.tenant_id, tenant_id)
+-                    && row.node.is_file() =>
++                    /* MUTANT */ =>
+             {
+                 row.size
+             }

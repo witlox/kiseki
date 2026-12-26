@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::tenancy::{ComplianceTag, DedupPolicy, Quota};
 use kiseki_proto::v1::control_service_server::ControlService;
 use kiseki_proto::v1::{self as pb};
@@ -34,6 +35,8 @@ pub struct ControlGrpc {
     tenant_tags: Option<Arc<dyn crate::tenant::TenantTagRegistry>>,
     /// ADR-058: where S3 access keys are recorded. `None` refuses them.
     access_keys: Option<Arc<dyn crate::access_keys::AccessKeyRegistry>>,
+    /// ADR-059 D1: the objects that no name leads to. `None` refuses.
+    unnamed: Option<Arc<dyn crate::unnamed::UnnamedObjects>>,
     /// I-A7: commits policy-change records. Without one, the audited
     /// actions refuse (ADR-057 §3).
     audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
@@ -63,6 +66,7 @@ impl ControlGrpc {
             hold_registry: None,
             tenant_tags: None,
             access_keys: None,
+            unnamed: None,
             audit: None,
         }
     }
@@ -91,6 +95,17 @@ impl ControlGrpc {
         registry: Arc<dyn crate::access_keys::AccessKeyRegistry>,
     ) -> Self {
         self.access_keys = Some(registry);
+        self
+    }
+
+    /// ADR-059 D1: let a tenant's admin name or remove its objects that no
+    /// name leads to, which `objects` has.
+    #[must_use]
+    pub fn with_unnamed_objects(
+        mut self,
+        objects: Arc<dyn crate::unnamed::UnnamedObjects>,
+    ) -> Self {
+        self.unnamed = Some(objects);
         self
     }
 
@@ -139,6 +154,13 @@ impl ControlGrpc {
         })?;
         registry.ready().await?;
         Ok(Arc::clone(registry))
+    }
+
+    /// The objects that no name leads to.
+    fn unnamed_objects(&self) -> Result<Arc<dyn crate::unnamed::UnnamedObjects>, Status> {
+        self.unnamed.clone().ok_or_else(|| {
+            Status::failed_precondition("this server stores no objects, so none without a name")
+        })
     }
 
     /// Run a change to this node's own stores under audit (I-A7, route
@@ -218,6 +240,24 @@ impl ControlGrpc {
             }
             crate::retention::DurableHoldScope::Org(org) => Some(*org),
         }
+    }
+}
+
+fn asked_namespace(id: Option<&pb::NamespaceId>) -> Result<NamespaceId, Status> {
+    let id = id.and_then(|id| uuid::Uuid::parse_str(&id.value).ok());
+    id.map(NamespaceId)
+        .ok_or_else(|| Status::invalid_argument("namespace_id is not a UUID"))
+}
+
+fn asked_object(id: Option<&pb::CompositionId>) -> Result<CompositionId, Status> {
+    let id = id.and_then(|id| uuid::Uuid::parse_str(&id.value).ok());
+    id.map(CompositionId)
+        .ok_or_else(|| Status::invalid_argument("an object's id is not a UUID"))
+}
+
+fn named_id(id: CompositionId) -> pb::CompositionId {
+    pb::CompositionId {
+        value: id.0.to_string(),
     }
 }
 
@@ -842,6 +882,93 @@ impl ControlService for ControlGrpc {
         })
         .await?;
         Ok(Response::new(pb::RevokeAccessKeyResponse {}))
+    }
+
+    async fn list_unnamed_objects(
+        &self,
+        request: Request<pb::ListUnnamedObjectsRequest>,
+    ) -> Result<Response<pb::ListUnnamedObjectsResponse>, Status> {
+        use crate::unnamed::MAX_LISTED;
+        let _s = kiseki_tracing::span("ControlService.ListUnnamedObjects");
+        let tenant = super::authz::require_tenant_admin(&request)?;
+        let objects = self.unnamed_objects()?;
+        let req = request.into_inner();
+        let namespace = asked_namespace(req.namespace_id.as_ref())?;
+        let after = req.after.as_ref();
+        let after = after.map(|id| asked_object(Some(id))).transpose()?;
+        let limit = match usize::try_from(req.limit) {
+            Ok(limit) if (1..MAX_LISTED).contains(&limit) => limit,
+            _ => MAX_LISTED,
+        };
+        let mut listed = objects.list(tenant, namespace, after, limit + 1).await?;
+        let more = listed.len() > limit;
+        listed.truncate(limit);
+        let listed = listed.into_iter().map(|object| pb::UnnamedObject {
+            object_id: Some(named_id(object.id)),
+            size_bytes: object.size,
+            written_ms: object.written_ms,
+        });
+        Ok(Response::new(pb::ListUnnamedObjectsResponse {
+            objects: listed.collect(),
+            more,
+        }))
+    }
+
+    async fn name_unnamed_object(
+        &self,
+        request: Request<pb::NameUnnamedObjectRequest>,
+    ) -> Result<Response<pb::NameUnnamedObjectResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.NameUnnamedObject");
+        let tenant = super::authz::require_tenant_admin(&request)?;
+        let actor = control_actor(&request);
+        let req = request.into_inner();
+        let namespace = asked_namespace(req.namespace_id.as_ref())?;
+        let object = asked_object(req.object_id.as_ref())?;
+        let name = req.name;
+        if name.is_empty() {
+            return Err(Status::invalid_argument("name is missing"));
+        }
+        let recorder = Arc::clone(self.require_audit("NameUnnamedObject")?);
+        let objects = self.unnamed_objects()?;
+        let action = ControlAuditAction::ChangeUnnamedObject {
+            tenant,
+            namespace,
+            object,
+            remove: false,
+        };
+        let (made, old_removed) = audited(recorder, actor, action, move || async move {
+            objects.name(tenant, namespace, object, name).await
+        })
+        .await?;
+        Ok(Response::new(pb::NameUnnamedObjectResponse {
+            object_id: Some(named_id(made)),
+            old_removed,
+        }))
+    }
+
+    async fn remove_unnamed_object(
+        &self,
+        request: Request<pb::RemoveUnnamedObjectRequest>,
+    ) -> Result<Response<pb::RemoveUnnamedObjectResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.RemoveUnnamedObject");
+        let tenant = super::authz::require_tenant_admin(&request)?;
+        let actor = control_actor(&request);
+        let req = request.into_inner();
+        let namespace = asked_namespace(req.namespace_id.as_ref())?;
+        let object = asked_object(req.object_id.as_ref())?;
+        let recorder = Arc::clone(self.require_audit("RemoveUnnamedObject")?);
+        let objects = self.unnamed_objects()?;
+        let action = ControlAuditAction::ChangeUnnamedObject {
+            tenant,
+            namespace,
+            object,
+            remove: true,
+        };
+        audited(recorder, actor, action, move || async move {
+            objects.remove(tenant, namespace, object).await
+        })
+        .await?;
+        Ok(Response::new(pb::RemoveUnnamedObjectResponse {}))
     }
 
     async fn list_flavors(
@@ -2243,6 +2370,217 @@ mod action_audit_tests {
         let refused = refused.await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         assert!(!refused.message().contains(SECRET));
+        assert!(trail.seen.lock().unwrap().is_empty());
+    }
+
+    use crate::unnamed::{UnnamedObject, UnnamedObjects, MAX_LISTED};
+
+    const SPACE: NamespaceId = NamespaceId(uuid::Uuid::from_u128(77));
+
+    /// As many objects without a name as it says, of one tenant's namespace.
+    #[derive(Default)]
+    struct Unnamed {
+        count: u128,
+        done: Mutex<Vec<(CompositionId, Option<String>)>>,
+    }
+
+    impl Unnamed {
+        fn change(
+            &self,
+            (tenant, namespace): (OrgId, NamespaceId),
+            id: CompositionId,
+            name: Option<String>,
+        ) -> Result<(), Status> {
+            if (tenant, namespace) != (TENANT, SPACE) {
+                return Err(Status::not_found("no such namespace"));
+            }
+            self.done.lock().unwrap().push((id, name));
+            Ok(())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl UnnamedObjects for Unnamed {
+        async fn list(
+            &self,
+            tenant: OrgId,
+            namespace: NamespaceId,
+            after: Option<CompositionId>,
+            limit: usize,
+        ) -> Result<Vec<UnnamedObject>, Status> {
+            assert_eq!((tenant, namespace), (TENANT, SPACE));
+            let first = after.map_or(0, |id| id.0.as_u128()) + 1;
+            let objects = (first..=self.count).map(|id| UnnamedObject {
+                id: CompositionId(uuid::Uuid::from_u128(id)),
+                size: 3,
+                written_ms: 4,
+            });
+            Ok(objects.take(limit).collect())
+        }
+        async fn name(
+            &self,
+            tenant: OrgId,
+            namespace: NamespaceId,
+            id: CompositionId,
+            name: String,
+        ) -> Result<(CompositionId, bool), Status> {
+            self.change((tenant, namespace), id, Some(name))?;
+            Ok((CompositionId(uuid::Uuid::from_u128(1_000_000)), false))
+        }
+        async fn remove(
+            &self,
+            tenant: OrgId,
+            namespace: NamespaceId,
+            id: CompositionId,
+        ) -> Result<(), Status> {
+            self.change((tenant, namespace), id, None)
+        }
+    }
+
+    fn with_unnamed(count: u128) -> (ControlGrpc, Arc<Trail>, Arc<Unnamed>) {
+        let (svc, trail) = fixture();
+        let objects = Arc::new(Unnamed {
+            count,
+            done: Mutex::default(),
+        });
+        let svc = svc.with_unnamed_objects(Arc::clone(&objects) as _);
+        (svc, trail, objects)
+    }
+
+    fn space() -> pb::NamespaceId {
+        let value = SPACE.0.to_string();
+        pb::NamespaceId { value }
+    }
+
+    fn object(id: u128) -> pb::CompositionId {
+        named_id(CompositionId(uuid::Uuid::from_u128(id)))
+    }
+
+    fn list_unnamed(after: u128, limit: u32) -> pb::ListUnnamedObjectsRequest {
+        pb::ListUnnamedObjectsRequest {
+            namespace_id: Some(space()),
+            after: (after != 0).then(|| object(after)),
+            limit,
+        }
+    }
+
+    fn name_it(name: &str) -> pb::NameUnnamedObjectRequest {
+        pb::NameUnnamedObjectRequest {
+            namespace_id: Some(space()),
+            object_id: Some(object(5)),
+            name: name.into(),
+        }
+    }
+
+    fn remove_it() -> pb::RemoveUnnamedObjectRequest {
+        pb::RemoveUnnamedObjectRequest {
+            namespace_id: Some(space()),
+            object_id: Some(object(5)),
+        }
+    }
+
+    /// The pages together are the whole list, and only the last says that it
+    /// is the last.
+    #[tokio::test]
+    async fn objects_without_a_name_are_listed_in_pages() {
+        let count = MAX_LISTED as u128 + 1;
+        let (svc, trail, _) = with_unnamed(count);
+        for (limit, pages) in [(0, 2), (u32::MAX, 2), (1000, 2), (500, 3)] {
+            let (mut after, mut seen, mut asked) = (0, Vec::new(), 0);
+            loop {
+                let page = svc.list_unnamed_objects(admin(list_unnamed(after, limit)));
+                let page = page.await.expect("a page").into_inner();
+                asked += 1;
+                assert!(page.objects.len() <= MAX_LISTED);
+                assert_eq!(
+                    (page.objects[0].size_bytes, page.objects[0].written_ms),
+                    (3, 4)
+                );
+                let ids = page.objects.into_iter().map(|o| {
+                    let id = asked_object(o.object_id.as_ref()).expect("an id");
+                    id.0.as_u128()
+                });
+                seen.extend(ids);
+                if !page.more {
+                    break;
+                }
+                after = *seen.last().expect("one");
+            }
+            assert_eq!(asked, pages, "limit {limit}");
+            assert_eq!(seen, (1..=count).collect::<Vec<_>>());
+        }
+        assert!(
+            trail.seen.lock().unwrap().is_empty(),
+            "looking is no change"
+        );
+    }
+
+    /// @lemma I-Acc10. What the admin does by office is recorded, with the
+    /// object and without the name.
+    #[tokio::test]
+    async fn naming_or_removing_an_object_is_recorded_without_the_name() {
+        let (svc, trail, objects) = with_unnamed(9);
+        let change = |remove| ControlAuditAction::ChangeUnnamedObject {
+            tenant: TENANT,
+            namespace: SPACE,
+            object: CompositionId(uuid::Uuid::from_u128(5)),
+            remove,
+        };
+        let named = svc.name_unnamed_object(admin(name_it("a/b"))).await;
+        let named = named.expect("named").into_inner();
+        assert_eq!(
+            (named.object_id, named.old_removed),
+            (Some(object(1_000_000)), false)
+        );
+        assert_eq!(trail.one(ADMIN), change(false));
+
+        let gone = svc.remove_unnamed_object(admin(remove_it())).await;
+        gone.expect("removed");
+        assert_eq!(trail.one(ADMIN), change(true));
+        let id = CompositionId(uuid::Uuid::from_u128(5));
+        let done = std::mem::take(&mut *objects.done.lock().unwrap());
+        assert_eq!(done, [(id, Some("a/b".to_owned())), (id, None)]);
+
+        // Not recorded, not done.
+        trail.down.store(true, Ordering::SeqCst);
+        let named = svc.name_unnamed_object(admin(name_it("c"))).await;
+        assert_eq!(named.unwrap_err().code(), tonic::Code::Unavailable);
+        let gone = svc.remove_unnamed_object(admin(remove_it())).await;
+        assert_eq!(gone.unwrap_err().code(), tonic::Code::Unavailable);
+        assert!(objects.done.lock().unwrap().is_empty());
+    }
+
+    /// Nobody but the tenant's own admin: not the cluster's (I-T4), and not
+    /// somebody of the tenant.
+    #[tokio::test]
+    async fn only_the_tenants_admin_sees_objects_without_a_name() {
+        let (svc, trail, objects) = with_unnamed(9);
+        for role in [
+            CallerRole::ClusterAdmin,
+            CallerRole::Sre,
+            CallerRole::Unknown,
+        ] {
+            let listed = svc.list_unnamed_objects(by(role, "x", list_unnamed(0, 0)));
+            assert_eq!(
+                listed.await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+            let named = svc.name_unnamed_object(by(role, "x", name_it("n")));
+            assert_eq!(
+                named.await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+            let gone = svc.remove_unnamed_object(by(role, "x", remove_it()));
+            assert_eq!(
+                gone.await.unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        assert!(objects.done.lock().unwrap().is_empty());
+        assert!(trail.seen.lock().unwrap().is_empty());
+
+        let nameless = svc.name_unnamed_object(admin(name_it(""))).await;
+        assert_eq!(nameless.unwrap_err().code(), tonic::Code::InvalidArgument);
         assert!(trail.seen.lock().unwrap().is_empty());
     }
 }

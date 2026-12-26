@@ -539,8 +539,8 @@ async fn then_submits_finalize(w: &mut KisekiWorld) {
 #[then("the object becomes visible only after finalize commits (I-L5)")]
 async fn then_visible_after_finalize(w: &mut KisekiWorld) {
     // GET the completed multipart object
-    if let Some(etag) = w.server().last_etag.clone() {
-        let url = w.server().s3_url(&format!("default/{}", etag));
+    if w.server().last_etag.is_some() {
+        let url = w.server().s3_url("default/multipart-epoch100");
         let resp = w.server().http.get(&url).send().await.unwrap();
         assert!(
             resp.status().is_success(),
@@ -557,12 +557,7 @@ async fn then_parts_not_visible(_w: &mut KisekiWorld) {
 
 #[then("the completed object contains all parts' data concatenated")]
 async fn then_multipart_data_complete(w: &mut KisekiWorld) {
-    let etag = w
-        .server()
-        .last_etag
-        .clone()
-        .expect("need etag from CompleteMultipartUpload");
-    let url = w.server().s3_url(&format!("default/{}", etag));
+    let url = w.server().s3_url("default/multipart-epoch100");
     let resp = w.server().http.get(&url).send().await.unwrap();
     assert!(
         resp.status().is_success(),
@@ -2226,26 +2221,8 @@ async fn when_4kb_put_get(w: &mut KisekiWorld) {
         "PUT returned {}",
         put_resp.status(),
     );
-    let etag = put_resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim_matches('"').to_owned())
-        .expect("ETag");
-    // GET-by-key first (uses the new name index); if that 404s on a
-    // server build without per-key naming, fall back to GET-by-uuid.
     let get_url = w.server().s3_url(&key);
-    let mut get_resp = w.server().http.get(&get_url).send().await.expect("GET");
-    if !get_resp.status().is_success() {
-        let uuid_url = w.server().s3_url(&format!("default/{etag}"));
-        get_resp = w
-            .server()
-            .http
-            .get(&uuid_url)
-            .send()
-            .await
-            .expect("GET by uuid");
-    }
+    let get_resp = w.server().http.get(&get_url).send().await.expect("GET");
     assert!(
         get_resp.status().is_success(),
         "GET returned {}",

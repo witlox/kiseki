@@ -12,6 +12,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs4_server::op;
+use kiseki_gateway::nfs_ops::file_handle;
 use kiseki_gateway::nfs_xdr::{XdrReader, XdrWriter};
 use kiseki_gateway::ops::{
     GatewayOps, ListedPart, ReadRequest, ReadResponse, Upload, WriteRequest, WriteResponse,
@@ -890,12 +891,8 @@ impl GatewayOps for Nfs4Client {
             .as_mut()
             .expect("session not initialized — call connect_v41() first");
 
-        for fh in super::handles_of(req.composition_id) {
-            if let Some(read) = self.read_with_fh(sess, &fh, &req)? {
-                return Ok(read);
-            }
-        }
-        Err(GatewayError::NotFound("no such file or object".into()))
+        let read = self.read_with_fh(sess, &file_handle(req.composition_id), &req)?;
+        read.ok_or_else(|| GatewayError::NotFound("no such file".into()))
     }
 
     async fn list(
@@ -906,25 +903,16 @@ impl GatewayOps for Nfs4Client {
         Ok(Vec::new())
     }
 
+    /// REMOVE takes a name, and an id is not one.
     async fn delete(
         &self,
         _tenant_id: OrgId,
         _namespace_id: NamespaceId,
-        composition_id: CompositionId,
+        _composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
-        let mut guard = self.ensure_session().await?;
-        let sess = guard
-            .as_mut()
-            .expect("session not initialized — call connect_v41() first");
-
-        let putrootfh = (op::PUTROOTFH, Vec::new());
-
-        let mut w = XdrWriter::new();
-        w.write_string(&composition_id.0.to_string());
-        let remove = (op::REMOVE, w.into_bytes());
-
-        let _ = sess.sequenced_compound(self.minor_version, &[putrootfh, remove])?;
-        Ok(())
+        Err(GatewayError::OperationNotSupported(
+            "DELETE by id over NFS".into(),
+        ))
     }
 
     /// Start a multipart upload. NFS has no native multipart concept, so
@@ -934,6 +922,7 @@ impl GatewayOps for Nfs4Client {
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
+        name: &str,
     ) -> Result<Upload, GatewayError> {
         let upload_id = uuid::Uuid::new_v4().to_string();
         let mut buffers = self
@@ -945,6 +934,7 @@ impl GatewayOps for Nfs4Client {
             tenant_id,
             namespace_id,
             id: upload_id,
+            name: Some(name.to_owned()),
         })
     }
 
@@ -1061,6 +1051,7 @@ mod tests {
             tenant_id: OrgId(uuid::Uuid::nil()),
             namespace_id: NamespaceId(uuid::Uuid::nil()),
             id: "does-not-exist".into(),
+            name: None,
         }
     }
 
@@ -1091,7 +1082,11 @@ mod tests {
         // leak buffers indefinitely.
         let c = client_v41();
         let uid = c
-            .start_multipart(OrgId(uuid::Uuid::nil()), NamespaceId(uuid::Uuid::nil()))
+            .start_multipart(
+                OrgId(uuid::Uuid::nil()),
+                NamespaceId(uuid::Uuid::nil()),
+                "obj",
+            )
             .await
             .expect("start_multipart");
         assert_ne!(uid.id, "");

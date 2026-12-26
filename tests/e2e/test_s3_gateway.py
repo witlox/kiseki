@@ -23,8 +23,8 @@ def test_s3_put_and_get(kiseki_server: ServerInfo) -> None:
     etag = put_resp.headers.get("etag", "").strip('"')
     assert etag, "expected ETag in response"
 
-    # GET (use etag as composition ID key)
-    get_resp = requests.get(f"{S3_BASE}/default/{etag}", timeout=S3_TIMEOUT)
+    # GET
+    get_resp = requests.get(f"{S3_BASE}/default/testkey", timeout=S3_TIMEOUT)
     assert get_resp.status_code == 200, f"GET failed: {get_resp.text}"
     assert get_resp.content == data
 
@@ -35,9 +35,9 @@ def test_s3_head(kiseki_server: ServerInfo) -> None:
     data = b"head test data 1234567890"
 
     put_resp = requests.put(f"{S3_BASE}/default/headkey", data=data, timeout=S3_TIMEOUT)
-    etag = put_resp.headers.get("etag", "").strip('"')
+    assert put_resp.status_code == 200
 
-    head_resp = requests.head(f"{S3_BASE}/default/{etag}", timeout=S3_TIMEOUT)
+    head_resp = requests.head(f"{S3_BASE}/default/headkey", timeout=S3_TIMEOUT)
     assert head_resp.status_code == 200
     assert int(head_resp.headers.get("content-length", 0)) == len(data)
 
@@ -129,7 +129,7 @@ def test_s3_large_put_exceeds_64mib_fabric_cap() -> None:
         # GET the same bytes back. Single-stream GET of 128 MiB
         # also exercises the read-side fabric path (chunk fetch
         # from any peer when the local store cold-misses).
-        get = requests.get(f"{s3}/default/{etag}", timeout=S3_LARGE_TIMEOUT)
+        get = requests.get(f"{s3}/default/large-128m", timeout=S3_LARGE_TIMEOUT)
         get.raise_for_status()
         assert len(get.content) == len(payload), (
             f"GET length {len(get.content)} != PUT length {len(payload)}"

@@ -23,7 +23,7 @@ use crate::error::GatewayError;
 use crate::ops::{GatewayOps, ListedPart};
 use crate::s3::{
     AbortMultipartUploadRequest, CompleteMultipartUploadRequest, CreateMultipartUploadRequest,
-    DeleteObjectRequest, GetObjectRequest, PutObjectRequest, S3Gateway, UploadPartRequest,
+    GetObjectRequest, PutObjectRequest, S3Gateway, UploadPartRequest,
 };
 use crate::s3_auth::SignedBody;
 use crate::s3_identity::{Caller, PeerTenant, Refusal, S3Access};
@@ -565,6 +565,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
         let req = UploadPartRequest {
             tenant_id: caller.tenant,
             namespace_id: ns_id,
+            key,
             upload_id,
             part_number,
             body: body.to_vec(),
@@ -847,12 +848,8 @@ fn last_modified(written_ms: Option<u64>) -> Option<axum::http::HeaderValue> {
 
 /// Read the object that a URL's key leads to; `None` if it leads to none.
 ///
-/// Two addressing modes coexist:
-///   1. Per-key naming (S3 PUT URL key was bound by `put_object`): the
-///      gateway's name index resolves `key` → `composition_id`.
-///   2. UUID-by-id (back-compat / programmatic callers): when the
-///      URL key parses as a UUID and the name index doesn't bind
-///      it, fall back to treating it as a `composition_id` directly.
+/// A key is a name, also if it looks like an object's id: whoever remembers
+/// the `ETag` of a version that was replaced does not reach it (ADR-059 D1).
 async fn read_by_key<G, T, R>(
     state: &S3State<G>,
     (tenant, ns_id): (OrgId, NamespaceId),
@@ -864,20 +861,7 @@ where
     R: std::future::Future<Output = Result<T, GatewayError>>,
 {
     let lookup = || state.gateway.lookup_object_by_name(tenant, ns_id, key);
-    let named = crate::ops::read_named(lookup, &read).await?;
-    if named.is_some() {
-        return Ok(named);
-    }
-    let Ok(id) = uuid::Uuid::parse_str(key) else {
-        return Ok(None);
-    };
-    let id = CompositionId(id);
-    match read(id).await {
-        Ok(answer) => Ok(Some((id, answer))),
-        // Another tenant's: as if there were none (I-T1).
-        Err(GatewayError::AuthenticationFailed(_)) => Ok(None),
-        Err(e) => Err(e),
-    }
+    crate::ops::read_named(lookup, &read).await
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1344,6 +1328,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
         let req = CreateMultipartUploadRequest {
             tenant_id: caller.tenant,
             namespace_id: ns_id,
+            key: key.clone(),
         };
         return match state.gateway.create_multipart_upload(&req).await {
             Ok(resp) => (
@@ -1363,12 +1348,8 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
         };
     }
 
-    // POST ?uploadId=X → CompleteMultipartUpload. Pass the URL key
-    // through so the resulting composition is bound in the per-bucket
-    // name index — without this multipart-uploaded objects would be
-    // addressable only by their composition UUID, while plain PUTs
-    // are addressable by their URL key. That asymmetry would silently
-    // break GET/DELETE/LIST for the multipart-upload code path.
+    // POST ?uploadId=X → CompleteMultipartUpload. With another key than the
+    // upload was started with there is no such upload.
     if let Some(upload_id) = params.upload_id {
         let parts = match listed_parts(&headers, body, caller.body()).await {
             Ok(parts) => parts,
@@ -1473,6 +1454,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
         let upload = AbortMultipartUploadRequest {
             tenant_id: caller.tenant,
             namespace_id: ns_id,
+            key,
             upload_id,
         };
         return match state.gateway.abort_multipart_upload(&upload).await {
@@ -1487,32 +1469,13 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
         return not_implemented("a condition on a DELETE is not supported");
     }
 
-    // Regular DeleteObject. Same dual-addressing as GET:
-    //   1. Per-key naming via the gateway's name index.
-    //   2. UUID-by-id fallback when the key parses as a UUID and is
-    //      not bound by name.
-    // S3 DELETE is idempotent — a no-op on missing keys returns 204.
-    let deleted = match state
+    // Regular DeleteObject. S3 DELETE is idempotent: a no-op on missing keys
+    // returns 204. A key is a name, also if it looks like an id (ADR-059 D1).
+    let deleted = state
         .gateway
         .delete_by_name(caller.tenant, ns_id, &key)
         .await
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => match uuid::Uuid::parse_str(&key) {
-            Ok(u) => {
-                state
-                    .gateway
-                    .delete_object(DeleteObjectRequest {
-                        tenant_id: caller.tenant,
-                        namespace_id: ns_id,
-                        composition_id: CompositionId(u),
-                    })
-                    .await
-            }
-            Err(_) => Ok(()),
-        },
-        Err(e) => Err(e),
-    };
+        .map(|_| ());
 
     match deleted {
         // Another tenant's object is answered as one that is not there (I-T1).
@@ -2348,19 +2311,10 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let etag = resp
-            .headers()
-            .get("etag")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .trim_matches('"')
-            .to_owned();
 
-        // HEAD by composition UUID.
         let req = Request::builder()
             .method("HEAD")
-            .uri(format!("/head-bucket/{etag}"))
+            .uri("/head-bucket/some-key")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -2420,10 +2374,6 @@ mod tests {
             .unwrap();
         app.clone().oneshot(req).await.unwrap();
 
-        // PUT several objects — keys are ignored, composition UUIDs are the real keys.
-        // For prefix filtering to work, we need UUIDs that share a prefix.
-        // Since UUIDs are random, we'll just verify the mechanism works
-        // by creating objects and checking we can list them.
         let req = Request::builder()
             .method("PUT")
             .uri("/prefix-bucket/obj1")
@@ -2535,20 +2485,9 @@ mod tests {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Extract etag (composition UUID) for GET.
-        let etag = resp
-            .headers()
-            .get("etag")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .trim_matches('"')
-            .to_owned();
-
-        // GET object by composition UUID.
         let req = Request::builder()
             .method("GET")
-            .uri(format!("/roundtrip-bucket/{etag}"))
+            .uri("/roundtrip-bucket/any-key")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -2594,12 +2533,10 @@ mod tests {
         let tenant = OrgId(uuid::Uuid::nil());
         let app = s3_router(s3gw, tenant);
 
-        // Any GET — the comp_id doesn't have to exist; halt-mode
-        // short-circuits before lookup-not-found.
-        let etag = uuid::Uuid::new_v4();
+        // The object may exist: this node does not know.
         let req = Request::builder()
             .method("GET")
-            .uri(format!("/halted-bucket/{etag}"))
+            .uri("/halted-bucket/k")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -3061,6 +2998,7 @@ mod tests {
             &self,
             _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
+            _name: &str,
         ) -> Result<crate::ops::Upload, crate::error::GatewayError> {
             Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
@@ -3147,6 +3085,7 @@ mod tests {
             &self,
             _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
+            _name: &str,
         ) -> Result<crate::ops::Upload, crate::error::GatewayError> {
             Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
@@ -3501,7 +3440,7 @@ mod tests {
         };
         assert_eq!(send("PUT", "/b/known".into()).await, StatusCode::OK);
         let upload = gw
-            .start_multipart(crate::test_keys::tenant(), ns)
+            .start_multipart(crate::test_keys::tenant(), ns, "mp")
             .await
             .unwrap();
         gw.upload_part(&upload, 1, b"part").await.unwrap();
@@ -4017,11 +3956,60 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(field(&answer, "Message").contains("<a&"), "{answer}");
         let id = field(&started, "UploadId");
-        let part = format!("/b/k%26?partNumber=1&uploadId={id}");
+        let key = "a%26b%3C%22c%0A";
+        let part = format!("/b/{key}?partNumber=1&uploadId={id}");
         upload.send("PUT", &part, "one.").await;
-        let done = format!("/b/k%26?uploadId={id}");
+        let done = format!("/b/{key}?uploadId={id}");
         let (_, etag, done) = upload.send("POST", &done, "").await;
-        assert_eq!(field(&done, "Key"), "k&");
+        assert_eq!(field(&done, "Key"), "a&b<\"c\n");
         assert_eq!(field(&done, "ETag"), etag);
+    }
+
+    /// An upload makes the object that it was started for, and no other: who
+    /// may write one key may not write another by completing it there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_is_completed_under_the_key_it_was_started_with() {
+        let upload = Upload::start().await;
+        upload.part(1, "part").await;
+        let other = format!("/b/other?uploadId={}", upload.id);
+        let part = format!("{other}&partNumber=2");
+        for (method, path, body) in [
+            ("POST", &other, ""),
+            ("PUT", &part, "x"),
+            ("DELETE", &other, ""),
+        ] {
+            let (status, _, answer) = upload.send(method, path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {answer}");
+        }
+        assert_eq!(
+            upload.send("GET", "/b/other", "").await.0,
+            StatusCode::NOT_FOUND
+        );
+        let own = format!("/b/mp?uploadId={}", upload.id);
+        assert_eq!(upload.send("POST", &own, "").await.0, StatusCode::OK);
+        assert_eq!(upload.object().await.as_deref(), Some("part"));
+    }
+
+    /// @lemma I-Acc2. An `ETag` is an object's id, and no way in: not for the
+    /// version that has the name, and not for one that was replaced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_is_a_name_also_if_it_looks_like_an_id() {
+        let upload = Upload::start().await;
+        let (_, old, _) = upload.send("PUT", "/b/k", "old").await;
+        let (_, new, _) = upload.send("PUT", "/b/k", "new").await;
+        for id in [&old, &new] {
+            let path = format!("/b/{}", id.trim_matches('"'));
+            for method in ["GET", "HEAD"] {
+                let (status, ..) = upload.send(method, &path, "").await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            }
+            let (status, ..) = upload.send("DELETE", &path, "").await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(upload.send("GET", "/b/k", "").await.2, "new");
+        // It is a name like any other.
+        let path = format!("/b/{}", old.trim_matches('"'));
+        upload.send("PUT", &path, "named").await;
+        assert_eq!(upload.send("GET", &path, "").await.2, "named");
     }
 }

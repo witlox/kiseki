@@ -195,9 +195,7 @@ def _seed_object(cluster: ClusterInfo, key: str, payload: bytes) -> str:
     s3 = f"http://{cluster.nodes[0].data_addr.split(':')[0]}:9000"
     resp = requests.put(f"{s3}/default/{key}", data=payload, timeout=15)
     resp.raise_for_status()
-    etag = resp.headers.get("etag", "").strip('"')
-    assert etag, "S3 PUT returned empty etag"
-    return etag
+    return key
 
 
 def _parse_fio_bw(stdout: str) -> dict[str, float]:
@@ -261,10 +259,9 @@ def test_perf_s3_put_get_throughput(perf_cluster: ClusterInfo) -> None:
     put = requests.put(f"{s3}/default/perf-fixture", data=payload, timeout=30)
     put.raise_for_status()
     put_dur = time.monotonic() - t0
-    etag = put.headers.get("etag", "").strip('"')
 
     t0 = time.monotonic()
-    get = requests.get(f"{s3}/default/{etag}", timeout=30)
+    get = requests.get(f"{s3}/default/perf-fixture", timeout=30)
     get.raise_for_status()
     get_dur = time.monotonic() - t0
 
@@ -297,7 +294,7 @@ def test_perf_nfs41_seq_read(
     # 32 MiB stretched fio's 10s budget thin under cold-cache and
     # masked the steady-state throughput we actually want to measure.
     payload = b"\xa5" * (8 * 1024 * 1024)
-    etag = _seed_object(perf_cluster, "perf-nfs41", payload)
+    name = _seed_object(perf_cluster, "perf-nfs41", payload)
 
     script = rf"""
 set -euo pipefail
@@ -307,9 +304,9 @@ trap 'umount /mnt/pnfs 2>/dev/null || true' EXIT
 # Warm-up read populates the server-side decrypt cache (Phase 15c.5).
 # Without this, fio's first sample includes cold-decrypt cost which
 # dominates the time-based mean and obscures steady-state throughput.
-dd if=/mnt/pnfs/{etag} of=/dev/null bs=1M status=none
+dd if=/mnt/pnfs/{name} of=/dev/null bs=1M status=none
 fio --name=seq-read --rw=read --direct=0 --bs=1M --size=8M \
-    --filename=/mnt/pnfs/{etag} --runtime=10 --time_based \
+    --filename=/mnt/pnfs/{name} --runtime=10 --time_based \
     --output-format=normal 2>&1 | tail -30
 """
     result = _run_in_client(perf_client_image, script, timeout=180)
@@ -340,7 +337,7 @@ def test_perf_nfs3_seq_read(
         pytest.skip("docker daemon not reachable")
 
     payload = b"\xa6" * (8 * 1024 * 1024)
-    etag = _seed_object(perf_cluster, "perf-nfs3", payload)
+    name = _seed_object(perf_cluster, "perf-nfs3", payload)
 
     script = rf"""
 set -euo pipefail
@@ -348,9 +345,9 @@ mkdir -p /mnt/nfs3
 mount -t nfs -o vers=3,proto=tcp,port=2049,mountport=2049,mountproto=tcp,nolock \
     kiseki-node1:/default /mnt/nfs3
 trap 'umount /mnt/nfs3 2>/dev/null || true' EXIT
-dd if=/mnt/nfs3/{etag} of=/dev/null bs=1M status=none
+dd if=/mnt/nfs3/{name} of=/dev/null bs=1M status=none
 fio --name=seq-read --rw=read --direct=0 --bs=1M --size=8M \
-    --filename=/mnt/nfs3/{etag} --runtime=10 --time_based \
+    --filename=/mnt/nfs3/{name} --runtime=10 --time_based \
     --output-format=normal 2>&1 | tail -30
 """
     result = _run_in_client(perf_client_image, script, timeout=180)

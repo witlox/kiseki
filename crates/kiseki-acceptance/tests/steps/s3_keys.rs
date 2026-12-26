@@ -24,6 +24,8 @@ pub struct Key {
 pub struct S3Keys {
     keys: Vec<Key>,
     bucket: String,
+    /// The object's id that was replaced.
+    replaced: String,
 }
 
 const CONTENT: &str = "what the key's tenant stored";
@@ -33,9 +35,14 @@ fn cluster(w: &KisekiWorld) -> &ClusterHarness {
     guard.expect("a 3-node mTLS cluster")
 }
 
-/// `kiseki-admin access-key <args>` as the admin of `tenant`, asking the nodes
-/// from `first` on.
-fn access_key(w: &KisekiWorld, tenant: &str, first: usize, args: &[&str]) -> serde_json::Value {
+/// `kiseki-admin <args>` as the admin of `tenant`, asking the nodes from
+/// `first` on: what it prints, or why it failed.
+fn admin(
+    w: &KisekiWorld,
+    tenant: &str,
+    first: usize,
+    args: &[&str],
+) -> Result<serde_json::Value, String> {
     let cluster = cluster(w);
     let certs = cluster.mtls_certs().expect("an mTLS cluster");
     let admin = certs.mint_tenant_admin_cert(tenant);
@@ -51,7 +58,7 @@ fn access_key(w: &KisekiWorld, tenant: &str, first: usize, args: &[&str]) -> ser
     let bin = crate::steps::keyserver_fixture::find_admin_binary().expect("kiseki-admin");
     let out = Command::new(bin)
         .env_clear()
-        .args(["--json", "access-key"])
+        .arg("--json")
         .args(args)
         .args(["--control", &nodes.join(",")])
         .arg("--ca")
@@ -63,9 +70,16 @@ fn access_key(w: &KisekiWorld, tenant: &str, first: usize, args: &[&str]) -> ser
         .output()
         .expect("run kiseki-admin");
     let told = String::from_utf8_lossy(&out.stdout);
-    let why = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "access-key {}: {why}", args[0]);
-    serde_json::from_str(told.trim()).expect("JSON")
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(serde_json::from_str(told.trim()).expect("JSON"))
+}
+
+/// `kiseki-admin access-key <args>`, as [`admin`].
+fn access_key(w: &KisekiWorld, tenant: &str, first: usize, args: &[&str]) -> serde_json::Value {
+    let args = [&["access-key"], args].concat();
+    admin(w, tenant, first, &args).expect("access-key")
 }
 
 fn new_key(w: &KisekiWorld, tenant: &str, first: usize) -> Key {
@@ -251,4 +265,93 @@ async fn then_refused(w: &mut KisekiWorld) {
         let read = curl_until(w, node, Some(parts(other)), get, (200, SOON)).await;
         assert_eq!(read, CONTENT, "from node {node}");
     }
+}
+
+/// The ids of the bucket's objects that no name leads to.
+fn unnamed(w: &KisekiWorld, first: usize) -> Vec<String> {
+    let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &w.s3_keys.bucket);
+    let listed = admin(w, tenant, first, &["unnamed", "list", bucket]).expect("unnamed list");
+    let listed = listed.as_array().expect("a list");
+    let id = |object: &serde_json::Value| object["id"].as_str().expect("an id").to_owned();
+    listed.iter().map(id).collect()
+}
+
+#[when("a tenant replaces an S3 object with another one")]
+async fn when_replaced(w: &mut KisekiWorld) {
+    let tenants = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    let keys = tenants.map(|tenant| new_key(w, &tenant.to_string(), 0));
+    w.s3_keys.keys = keys.to_vec();
+    w.s3_keys.bucket = format!("names-{}", uuid::Uuid::new_v4().simple());
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let object = format!("{bucket}/k");
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    curl_until(w, 1, key, ("PUT", &bucket, None), (200, SOON)).await;
+    for content in ["the first", "the second"] {
+        let put = ("PUT", object.as_str(), Some(content));
+        curl_until(w, 1, key, put, (200, SOON)).await;
+    }
+    let [replaced] = &unnamed(w, 1)[..] else {
+        panic!("one object without a name: {:?}", unnamed(w, 1));
+    };
+    w.s3_keys.replaced = replaced.clone();
+}
+
+#[then("no node serves the replaced version by its ETag, or removes anything by it")]
+async fn then_no_way_in(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let by_id = format!("{bucket}/{}", w.s3_keys.replaced);
+    let by_name = format!("{bucket}/k");
+    for node in NODES {
+        let read = ("GET", by_name.as_str(), None);
+        assert_eq!(
+            curl_until(w, node, key, read, (200, SOON)).await,
+            "the second"
+        );
+        let (status, body) = curl(w, node, key, ("GET", &by_id, None));
+        assert_eq!(status, 404, "node {node}: {body}");
+        let (status, body) = curl(w, node, key, ("DELETE", &by_id, None));
+        assert_eq!(status, 204, "node {node}: {body}");
+    }
+    assert_eq!(unnamed(w, 2), [w.s3_keys.replaced.as_str()]);
+}
+
+#[then("the admin of another tenant can neither list it, name it nor remove it")]
+async fn then_not_another_admin(w: &mut KisekiWorld) {
+    let (stranger, bucket) = (&w.s3_keys.keys[1].tenant, &w.s3_keys.bucket);
+    let id = &w.s3_keys.replaced;
+    for args in [
+        &["unnamed", "list", bucket][..],
+        &["unnamed", "name", bucket, id, "mine"],
+        &["unnamed", "remove", bucket, id],
+    ] {
+        let told = admin(w, stranger, 0, args);
+        let why = told.expect_err("another tenant's admin");
+        assert!(why.contains("namespace"), "{args:?}: {why}");
+    }
+    assert_eq!(unnamed(w, 0), [w.s3_keys.replaced.as_str()]);
+}
+
+#[when("the tenant's admin gives the replaced version a name with kiseki-admin")]
+async fn when_named(w: &mut KisekiWorld) {
+    let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &w.s3_keys.bucket);
+    let id = &w.s3_keys.replaced;
+    let taken = admin(w, tenant, 1, &["unnamed", "name", bucket, id, "k"]);
+    assert!(taken.is_err(), "the name of another object: {taken:?}");
+    let named = admin(w, tenant, 1, &["unnamed", "name", bucket, id, "back"]);
+    let named = named.expect("unnamed name");
+    assert_eq!(named["old_removed"], true, "{named}");
+}
+
+#[then("every node serves both versions by their names, and no object is without one")]
+async fn then_both(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    for node in NODES {
+        for (name, content) in [("k", "the second"), ("back", "the first")] {
+            let path = format!("/{}/{name}", w.s3_keys.bucket);
+            let read = curl_until(w, node, key, ("GET", &path, None), (200, SOON)).await;
+            assert_eq!(read, content, "{name} from node {node}");
+        }
+    }
+    assert!(unnamed(w, 2).is_empty());
 }

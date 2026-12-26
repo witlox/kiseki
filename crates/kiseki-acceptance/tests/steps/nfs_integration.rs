@@ -294,6 +294,7 @@ async fn when_nfs_write_10kb_chunks(w: &mut KisekiWorld) {
         .start_multipart(
             kiseki_common::ids::OrgId(uuid::Uuid::nil()),
             kiseki_common::ids::NamespaceId(uuid::Uuid::nil()),
+            "",
         )
         .await
         .expect("start multipart");

@@ -827,13 +827,13 @@ async fn a_write_looks_once_where_a_chunk_belongs() {
     one_place(&["again", "held"]);
 
     let upload = gw
-        .start_multipart_internal(test_tenant(), test_namespace())
+        .start_multipart_internal(test_tenant(), test_namespace(), "obj")
         .await;
     let upload = upload.expect("start");
     let part = gw.upload_part_internal(&upload, 1, &[8; 4096]).await;
     part.expect("part");
     chunks.told.lock().unwrap().clear();
-    let done = gw.complete_multipart_internal(&upload, Some("o")).await;
+    let done = gw.complete_multipart_internal(&upload, Some("obj")).await;
     done.expect("complete");
     one_place(&["held"]);
 }
@@ -1015,7 +1015,7 @@ async fn multipart_complete_records_real_original_len_for_scrub() {
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
 
     let upload_id = gw
-        .start_multipart_internal(test_tenant(), test_namespace())
+        .start_multipart_internal(test_tenant(), test_namespace(), "obj")
         .await
         .expect("start multipart");
 
@@ -1030,7 +1030,7 @@ async fn multipart_complete_records_real_original_len_for_scrub() {
         .await
         .expect("upload part 2");
 
-    gw.complete_multipart_internal(&upload_id, Some("multipart-obj"))
+    gw.complete_multipart_internal(&upload_id, Some("obj"))
         .await
         .expect("complete multipart");
 
@@ -1394,7 +1394,7 @@ async fn a_part_that_is_tried_again_gets_its_quorum() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace())
+        .start_multipart(test_tenant(), test_namespace(), "obj")
         .await
         .unwrap();
     nodes.only(&[0]);
@@ -1417,7 +1417,7 @@ async fn an_upload_completes_only_if_its_parts_are_held() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace())
+        .start_multipart(test_tenant(), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
@@ -1450,7 +1450,7 @@ async fn a_completion_in_the_log_is_acknowledged_only_whole() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace())
+        .start_multipart(test_tenant(), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
@@ -1571,7 +1571,7 @@ async fn a_slow_completion_asks_again_before_it_is_acknowledged() {
         let log = Arc::new(RecordingLog::default());
         let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
         let upload = gw
-            .start_multipart(test_tenant(), test_namespace())
+            .start_multipart(test_tenant(), test_namespace(), "obj")
             .await
             .unwrap();
         gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
@@ -1591,7 +1591,7 @@ async fn a_slow_completion_tells_the_log_only_of_parts_that_are_held() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace())
+        .start_multipart(test_tenant(), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();

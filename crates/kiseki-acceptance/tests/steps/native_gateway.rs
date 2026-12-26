@@ -514,11 +514,10 @@ async fn then_nfs_refuses(w: &mut KisekiWorld, tenant: String) {
     );
 }
 
-#[then("client-b is refused as a tenant mismatch")]
+#[then("client-b is told that there is no such object")]
 async fn then_client_b_refused(w: &mut KisekiWorld) {
     let s = w.native.last_status.as_ref().expect("no refusal captured");
-    assert_eq!(s.code(), tonic::Code::Unauthenticated, "{s:?}");
-    assert!(s.message().contains("tenant mismatch"), "{s:?}");
+    assert_eq!(s.code(), tonic::Code::NotFound, "{s:?}");
 }
 
 // ---------------------------------------------------------------------

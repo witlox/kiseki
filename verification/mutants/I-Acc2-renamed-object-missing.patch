@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4780,7 +4780,7 @@
+                 return Ok(Some(name));
+             }
+             // Or it was renamed since.
+-            named = name_now()?.filter(|(_, new)| *new != name);
++            named = None; // MUTANT
+         }
+         Ok(None)
+     }

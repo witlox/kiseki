@@ -212,12 +212,12 @@ async fn when_1kb_put_to_node1(w: &mut KisekiWorld) {
             .map(|s| s.trim_matches('"').to_owned())
             .expect("S3 PUT response must carry ETag");
 
-        // Single GET-by-uuid against the leader. Forces the full
+        // Single GET against the leader. Forces the full
         // read path (composition lookup + chunk fetch). Returns
         // when the leader can serve it, which means the local
         // chunk write completed AND cluster_chunk_state has the
         // entry — the seed for cross-node fabric reads.
-        let get_url = format!("{}/default/{etag}", node.s3_base);
+        let get_url = format!("{}/{key}", node.s3_base);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let resp = node

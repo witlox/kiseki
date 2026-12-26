@@ -19,7 +19,7 @@ use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
-use kiseki_gateway::nfs_ops::{object_handle, NfsContext};
+use kiseki_gateway::nfs_ops::NfsContext;
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::{GatewayOps, ReadSurface, WriteRequest, WriteSurface};
 use kiseki_gateway::pnfs::{MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
@@ -429,32 +429,34 @@ async fn a_made_up_handle_does_not_tell_of_a_file_elsewhere() {
         ids.push(theirs.unwrap().composition_id);
     }
     for id in ids {
-        for fh in [handle(id), object_handle(id)] {
-            assert_eq!(a.layout(&fh, READ).await, Err(UNAVAILABLE));
-            let read = a.mds.read(&fh, 0, 9).await;
-            assert!(matches!(read, Err(GatewayError::NotFound(_))), "{read:?}");
-            a.mds.buffer_write(&fh, 0, b"x").await.unwrap_err();
-        }
+        let fh = handle(id);
+        assert_eq!(a.layout(&fh, READ).await, Err(UNAVAILABLE));
+        let read = a.mds.read(&fh, 0, 9).await;
+        assert!(matches!(read, Err(GatewayError::NotFound(_))), "{read:?}");
+        a.mds.buffer_write(&fh, 0, b"x").await.unwrap_err();
         let name = a.gw.current_name(TENANT, NS, id, ReadSurface::Posix);
         assert_eq!(name.await.unwrap(), None);
     }
 }
 
-/// A data server reads an object while a name leads to it, so there is no
-/// layout of one without a name. The metadata server reads it.
+/// @lemma I-Acc3. Nothing over NFS leads to an object that has no name: not a
+/// handle that is made of its id, nor its id as a name, nor a listing.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_object_without_a_name_has_no_layout() {
+async fn an_object_without_a_name_is_not_there() {
     let [a] = nodes();
     let object = a.gw.write(put(NS, TENANT, None)).await.unwrap();
-    let fh = object_handle(object.composition_id);
-    assert_eq!(a.layout(&fh, READ).await, Err(UNAVAILABLE));
-    assert_eq!(a.mds.read(&fh, 0, 9).await.unwrap().data, b"theirs");
-    // It is not written to by its id either, even if a file starts with it.
-    let named = a.gw.write(put(NS, TENANT, Some("f"))).await.unwrap();
-    for id in [object.composition_id, named.composition_id] {
-        let refused = a.mds.buffer_write(&object_handle(id), 0, b"x").await;
-        assert!(matches!(refused, Err(GatewayError::ReadOnlyNamespace)));
+    let id = object.composition_id;
+    let mut fh = handle(id);
+    for mark in 0..=u8::MAX {
+        fh[16] = mark;
+        assert_eq!(a.layout(&fh, READ).await, Err(UNAVAILABLE));
+        a.mds.read(&fh, 0, 9).await.unwrap_err();
+        a.mds.buffer_write(&fh, 0, b"x").await.unwrap_err();
     }
+    let name = id.0.to_string();
+    assert!(a.mds.lookup_by_name(&name).await.unwrap().is_none());
+    let listed = a.mds.readdir(&a.mds.handles.root_handle()).await.unwrap();
+    assert!(listed.iter().all(|entry| entry.name != name));
 }
 
 /// A WRITE is answered before it is stored. A layout is for what is stored.

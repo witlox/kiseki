@@ -4128,7 +4128,10 @@ pub async fn run_main(
         };
         control_grpc = control_grpc.with_access_keys(Arc::new(keys));
     }
-    control_grpc = control_grpc.with_access_requests(access_requests);
+    let unnamed = crate::cluster_control::unnamed::Unnamed(Arc::clone(&gw));
+    control_grpc = control_grpc
+        .with_access_requests(access_requests)
+        .with_unnamed_objects(Arc::new(unnamed));
     // I-A7: policy changes (retention holds) are committed to the
     // replicated audit log before they take effect.
     let control_audit: Arc<dyn kiseki_control::control_audit::ControlAuditRecorder> = Arc::new(

@@ -413,7 +413,7 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
     let cluster = Cluster::new();
     let gw = cluster.live();
     let [name, _, other] = cluster.three_names(&gw).await;
-    let upload = gw.start_multipart(TENANT, NS).await.unwrap();
+    let upload = gw.start_multipart(TENANT, NS, &name).await.unwrap();
     gw.upload_part(&upload, 1, b"data").await.unwrap();
     let default = Some(NamespaceId(uuid::Uuid::from_u128(2)));
     gw.set_shard_map(Arc::new(NamespaceShardMapStore::new()), default);
@@ -424,9 +424,8 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
     );
 
     gw.set_shard_map(Arc::clone(&cluster.map), default);
-    for wrong in [Some(other.as_str()), None] {
-        gw.complete_multipart(&upload, wrong).await.unwrap_err();
-    }
+    let wrong = gw.complete_multipart(&upload, Some(&other)).await;
+    assert!(matches!(wrong, Err(GatewayError::NotFound(_))), "{wrong:?}");
     let made = gw.complete_multipart(&upload, Some(&name)).await.unwrap();
     let named = put(&gw, &name).await;
     assert_eq!(shard_of(&gw, made), shard_of(&gw, named));
@@ -434,7 +433,7 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
 
     // An object's own id would lead to that shard now and then.
     for _ in 0..10 {
-        let upload = gw.start_multipart(TENANT, NS).await.unwrap();
+        let upload = gw.start_multipart(TENANT, NS, &name).await.unwrap();
         gw.upload_part(&upload, 1, b"data").await.unwrap();
         let made = gw.complete_multipart(&upload, Some(&name)).await.unwrap();
         assert!(names(&gw).await.iter().any(|n| n.1 == made));
@@ -602,4 +601,240 @@ async fn the_native_rename_says_exdev() {
     done.unwrap();
     let there = names(&gw).await;
     assert!(there.iter().all(|n| n.0 != from));
+}
+
+async fn read(gw: &InMemoryGateway, id: CompositionId) -> Result<ReadResponse, GatewayError> {
+    gw.read(ReadRequest {
+        tenant_id: TENANT,
+        namespace_id: NS,
+        composition_id: id,
+        offset: 0,
+        length: u64::MAX,
+        surface: kiseki_gateway::ops::ReadSurface::Object,
+    })
+    .await
+}
+
+async fn directory_and_link(gw: &Arc<InMemoryGateway>) {
+    let nfs = kiseki_gateway::nfs::NfsGateway::new(Arc::clone(gw));
+    let nfs = kiseki_gateway::nfs_ops::NfsContext::new(nfs, TENANT, NS);
+    nfs.mkdir("d").await.unwrap();
+    nfs.symlink("l", "elsewhere").await.unwrap();
+}
+
+async fn unnamed(gw: &InMemoryGateway) -> Vec<CompositionId> {
+    let listed = gw.unnamed_objects(TENANT, NS, None, 99).await.unwrap();
+    listed.into_iter().map(|object| object.id).collect()
+}
+
+/// ADR-059 D1. What no name leads to is listed on every node: what never had
+/// one, and what was replaced. It is looked at after everything that was
+/// acknowledged, so a name that another node has just given counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_lists_what_no_name_leads_to() {
+    let cluster = Cluster::new();
+    let (a, b) = (cluster.live(), cluster.live());
+    let a = Arc::new(a);
+    directory_and_link(&a).await;
+    let mut want = Vec::new();
+    for n in 0..6 {
+        want.push(put(&a, &format!("k{n}")).await);
+        put(&a, &format!("k{n}")).await;
+        let nameless = a.write(write(None, WriteSurface::Nfs)).await.unwrap();
+        want.push(nameless.composition_id);
+    }
+    want.sort_unstable_by_key(|id| id.0);
+    assert_eq!(unnamed(&b).await, want);
+
+    let first = b.unnamed_objects(TENANT, NS, None, 5).await.unwrap();
+    assert_eq!(first.len(), 5);
+    assert!(
+        first.iter().all(|o| o.size == 4 && o.written_ms > 0),
+        "{first:?}"
+    );
+    let rest = b.unnamed_objects(TENANT, NS, Some(first[4].id), 99).await;
+    let rest = rest.unwrap();
+    let ids: Vec<_> = first.iter().chain(&rest).map(|object| object.id).collect();
+    assert_eq!(ids, want);
+
+    let stranger = OrgId(uuid::Uuid::from_u128(8));
+    let refused = b.unnamed_objects(stranger, NS, None, 99).await;
+    assert!(
+        matches!(refused, Err(GatewayError::NamespaceNotFound(_))),
+        "{refused:?}"
+    );
+}
+
+/// ADR-059 D1. A name is given to the content, on a node that did not store
+/// it, and nothing that has the name loses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_gives_an_object_a_name() {
+    let cluster = Cluster::new();
+    let (a, b) = (cluster.live(), cluster.live());
+    let old = WriteRequest {
+        content_type: Some("text/plain".into()),
+        ..write(Some("k"), WriteSurface::Nfs)
+    };
+    let old = a.write(old).await.unwrap().composition_id;
+    let new = WriteRequest {
+        data: b"new".to_vec(),
+        ..write(Some("k"), WriteSurface::Nfs)
+    };
+    let new = a.write(new).await.unwrap().composition_id;
+
+    let taken = b.name_unnamed(TENANT, NS, old, "k").await;
+    // The answer goes to the audit log too: no name in it (I-A3).
+    let Err(GatewayError::PreconditionFailed(why)) = taken else {
+        panic!("{taken:?}");
+    };
+    assert!(!why.contains('"'), "{why}");
+    assert_eq!(read(&b, new).await.unwrap().data, b"new");
+    assert_eq!(unnamed(&b).await, [old]);
+
+    let (made, gone) = b.name_unnamed(TENANT, NS, old, "back").await.unwrap();
+    assert!(gone);
+    assert_eq!(unnamed(&a).await, []);
+    let there = names(&a).await;
+    let there: Vec<_> = there.iter().map(|n| (n.0.as_str(), n.1)).collect();
+    assert_eq!(there, [("back", made), ("k", new)]);
+    let back = read(&a, made).await.unwrap();
+    assert_eq!(back.data, b"data");
+    assert_eq!(back.content_type.as_deref(), Some("text/plain"));
+}
+
+/// What is stored again is in memory as a whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_object_is_not_given_a_name() {
+    use kiseki_gateway::mem_gateway::unnamed::NAMED_AGAIN_MAX;
+    let gw = Cluster::new().live();
+    let large = gw.compositions_handle();
+    let large = large.create(NS, Vec::new(), NAMED_AGAIN_MAX + 1).unwrap();
+    let refused = gw.name_unnamed(TENANT, NS, large, "n").await;
+    assert!(
+        matches!(refused, Err(GatewayError::InvalidArgument(_))),
+        "{refused:?}"
+    );
+    gw.remove_unnamed(TENANT, NS, large).await.unwrap();
+}
+
+/// @lemma I-Acc10. While an object is renamed it has a name at every instant,
+/// so nobody removes it by office, and it is there for whoever has its id.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_that_is_being_renamed_has_a_name() {
+    let cluster = Cluster::new();
+    let gw = Arc::new(cluster.live());
+    let [one, two, _] = cluster.three_names(&gw).await;
+    let there = names(&gw).await;
+    let file = |name: &str| there.iter().find(|n| n.0 == name).unwrap().2;
+    let id = file(&one);
+    gw.change_name(TENANT, change(1, file(&two), &two, None), &Sends::default())
+        .await
+        .unwrap();
+    let renaming = tokio::spawn({
+        let gw = Arc::clone(&gw);
+        async move {
+            let (mut from, mut to) = (one, two);
+            for n in 0..150 {
+                let renamed = change(10 + n, id, &from, Some(&to));
+                gw.change_name(TENANT, renamed, &Sends::default())
+                    .await
+                    .unwrap();
+                std::mem::swap(&mut from, &mut to);
+            }
+        }
+    });
+    let mut asked = 0;
+    while !renaming.is_finished() {
+        let refused = gw.remove_unnamed(TENANT, NS, id).await;
+        assert!(
+            matches!(refused, Err(GatewayError::NotFound(_))),
+            "{refused:?}"
+        );
+        let surface = kiseki_gateway::ops::ReadSurface::Object;
+        let name = gw.current_name(TENANT, NS, id, surface).await.unwrap();
+        assert!(name.is_some(), "after {asked}");
+        asked += 1;
+    }
+    renaming.await.unwrap();
+    assert!(asked > 20, "{asked}");
+}
+
+/// A name that is not there may be missing only because this node stopped to
+/// follow a shard of the namespace. What it does with others says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_halt_in_the_namespace_hides_a_name() {
+    use kiseki_composition::persistent::HydrationBatch;
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    let halt = |shard_id| {
+        let halt = HydrationBatch {
+            shard_id,
+            puts: Vec::new(),
+            removes: Vec::new(),
+            owned: Vec::new(),
+            name_ops: Vec::new(),
+            namespaces: Vec::new(),
+            new_last_applied_seq: kiseki_common::ids::SequenceNumber(0),
+            stuck_state: None,
+            halted: Some(true),
+            migrated_chunk_evictions: Vec::new(),
+        };
+        let store = gw.compositions_handle();
+        store
+            .with_storage_locked(|s| s.apply_hydration_batch(halt))
+            .unwrap();
+    };
+    let absent = || gw.lookup_object_by_name(TENANT, NS, "absent");
+    halt(ShardId(uuid::Uuid::from_u128(0xF0)));
+    assert_eq!(absent().await.unwrap(), None);
+    halt(*cluster.shards.last().unwrap());
+    let refused = absent().await;
+    assert!(
+        matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+        "{refused:?}"
+    );
+}
+
+/// @lemma I-Acc10. By office the admin names or removes only what no name leads
+/// to, and only of the own tenant: the rest is for whoever has the right.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_object_without_a_name_is_named_or_removed_by_office() {
+    let cluster = Cluster::new();
+    let (a, b) = (cluster.live(), cluster.live());
+    let a = Arc::new(a);
+    directory_and_link(&a).await;
+    b.posix_read_floor(NS).await.unwrap();
+    let rows = b.compositions_handle().list_by_namespace(NS).unwrap();
+    let others = rows.iter().filter(|row| !row.node.is_file());
+    let others: Vec<_> = others.map(|row| row.id).collect();
+    assert_eq!(others.len(), 2);
+    // An S3 PUT takes the link's name away. The link is no object all the same.
+    put(&a, "l").await;
+    let old = put(&a, "k").await;
+    let named = put(&a, "k").await;
+    let none = CompositionId(uuid::Uuid::from_u128(5));
+    let stranger = OrgId(uuid::Uuid::from_u128(8));
+    for id in [named, none].into_iter().chain(others) {
+        let refused = b.remove_unnamed(TENANT, NS, id).await;
+        assert!(
+            matches!(refused, Err(GatewayError::NotFound(_))),
+            "{refused:?}"
+        );
+        let refused = b.name_unnamed(TENANT, NS, id, "n").await;
+        assert!(
+            matches!(refused, Err(GatewayError::NotFound(_))),
+            "{refused:?}"
+        );
+    }
+    let refused = b.remove_unnamed(stranger, NS, old).await;
+    assert!(
+        matches!(refused, Err(GatewayError::NamespaceNotFound(_))),
+        "{refused:?}"
+    );
+    assert_eq!(unnamed(&b).await, [old]);
+
+    b.remove_unnamed(TENANT, NS, old).await.unwrap();
+    assert_eq!(unnamed(&a).await, []);
+    assert!(a.compositions_handle().get(old).is_err());
+    assert_eq!(read(&a, named).await.unwrap().data, b"data");
 }

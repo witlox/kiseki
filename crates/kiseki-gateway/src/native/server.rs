@@ -35,6 +35,7 @@ use kiseki_proto::v1::native as np;
 use tonic::Status;
 
 use crate::error::GatewayError;
+use crate::mem_gateway::gateway_read_retry_budget;
 use crate::ops::{
     GatewayOps, ListedPart, ReadRequest, Upload, WriteConditional, WriteRequest, WriteSurface,
 };
@@ -517,6 +518,8 @@ impl ServerImpl {
                 tenant_id: inner.tenant_id,
                 namespace_id: inner.namespace_id,
                 id: uuid::Uuid::from_bytes(inner.internal_handle).to_string(),
+                // The client does not say it again.
+                name: None,
             }),
             Err(why) => {
                 tracing::warn!(reason = %why, "native multipart: upload_id refused");
@@ -734,7 +737,9 @@ fn etag_for(c: CompositionId) -> np::Etag {
     }
 }
 
-fn map_gateway_error(e: GatewayError) -> Status {
+/// The status that a gRPC surface answers for a refusal.
+#[must_use]
+pub fn map_gateway_error(e: GatewayError) -> Status {
     match e {
         GatewayError::AuthenticationFailed(m) => Status::unauthenticated(m),
         GatewayError::OperationNotSupported(m) => Status::unimplemented(m),
@@ -910,11 +915,11 @@ impl ServerImpl {
             .apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
             .await?;
 
-        let name = if req.name.is_empty() {
-            None
-        } else {
-            Some(req.name.clone())
-        };
+        // Nobody could reach it (ADR-059 D1).
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("name required"));
+        }
+        let name = Some(req.name.clone());
         // ADR-042 §4 — when the proxy fallback is enabled, route writes
         // through `write_with_forwarding` so we can observe a
         // `GatewayError::ForwardToLeader` hint and proxy to the
@@ -1100,7 +1105,11 @@ impl ServerImpl {
         let (comp, resp) = match req.key {
             Some(np::get_object_request::Key::CompositionId(id)) => {
                 let comp = comp_from_proto(Some(&id))?;
-                (comp, read(comp).await.map_err(map_gateway_error)?)
+                (
+                    comp,
+                    self.while_named((tenant, ns), comp, surface, read(comp))
+                        .await?,
+                )
             }
             Some(np::get_object_request::Key::Name(name)) => {
                 if name.is_empty() {
@@ -1127,7 +1136,43 @@ impl ServerImpl {
         })
     }
 
+    /// What `read` says of the object `id`, if a name leads to it. An id is
+    /// not a way in: whoever remembers the one of a version that was replaced
+    /// does not reach it (ADR-059 D1). One that has no name, one of another
+    /// tenant and one that is not there are answered alike, and after the same
+    /// time: any of them may still be on its way to this node.
+    async fn while_named<T>(
+        &self,
+        (tenant, ns): (OrgId, NamespaceId),
+        id: CompositionId,
+        surface: crate::ops::ReadSurface,
+        read: impl std::future::Future<Output = Result<T, GatewayError>>,
+    ) -> Result<T, Status> {
+        use crate::ops::ReadSurface;
+        let mut floor = surface;
+        let mut until = None;
+        loop {
+            let name = self.ops.current_name(tenant, ns, id, floor).await;
+            if name.map_err(map_gateway_error)?.is_some() {
+                // What an id leads to does not change.
+                return read.await.map_err(map_gateway_error);
+            }
+            let now = std::time::Instant::now();
+            let until = *until.get_or_insert_with(|| now + gateway_read_retry_budget());
+            if now >= until {
+                let missing = kiseki_composition::CompositionError::CompositionNotFound(id);
+                let missing = GatewayError::NotFound(missing.to_string());
+                return Err(map_gateway_error(missing));
+            }
+            if surface == ReadSurface::Posix {
+                floor = ReadSurface::PosixFloorMet;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
     /// Native `DeleteObject` handler — removes a composition by id.
+    /// Only the current version of a name: see [`Self::while_named`].
     /// Idempotent: deleting an already-absent id returns success
     /// without surfacing a `NotFound` (matches S3 semantics).
     ///
@@ -1147,6 +1192,13 @@ impl ServerImpl {
         self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let comp = comp_from_proto(req.composition_id.as_ref())?;
+        // On a node that has every change acknowledged before: what was
+        // replaced since the client looked is not there any more.
+        let floor = crate::ops::ReadSurface::Posix;
+        let name = self.ops.current_name(tenant, ns, comp, floor).await;
+        if name.map_err(map_gateway_error)?.is_none() {
+            return Ok(np::DeleteObjectResponse { removed: false });
+        }
         match self.ops.delete(tenant, ns, comp).await {
             Ok(()) => Ok(np::DeleteObjectResponse { removed: true }),
             Err(GatewayError::NotFound(_)) => Ok(np::DeleteObjectResponse { removed: false }),
@@ -1189,7 +1241,12 @@ impl ServerImpl {
         let (comp, resp) = match req.key {
             Some(np::head_object_request::Key::CompositionId(id)) => {
                 let comp = comp_from_proto(Some(&id))?;
-                (comp, read(comp).await.map_err(map_gateway_error)?)
+                let surface = crate::ops::ReadSurface::Object;
+                (
+                    comp,
+                    self.while_named((tenant, ns), comp, surface, read(comp))
+                        .await?,
+                )
             }
             Some(np::head_object_request::Key::Name(name)) => {
                 let lookup = || self.ops.lookup_object_by_name(tenant, ns, &name);
@@ -1319,9 +1376,12 @@ impl ServerImpl {
         )
         .await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("name required"));
+        }
         let raw = self
             .ops
-            .start_multipart(tenant, ns)
+            .start_multipart(tenant, ns, &req.name)
             .await
             .map_err(map_gateway_error)?;
         Ok(np::InitMultipartResponse {
@@ -2322,6 +2382,96 @@ mod tests {
             id,
         );
         assert_eq!(object.unwrap().size, 10);
+        let named = gw.lookup_object_by_name(org(), ns(), "mp").await.unwrap();
+        assert_eq!(named, Some(id), "the name that it was started with");
+    }
+
+    /// @lemma I-Acc2. An id counts while a name leads to it. A version that was
+    /// replaced is not read, looked at or removed by whoever remembers its id.
+    #[tokio::test]
+    async fn an_id_is_no_way_in_to_a_version_that_was_replaced() {
+        let (gw, server) = make_server();
+        register_namespace(&gw).await;
+        let who = anon_principal();
+        let mut ids = Vec::new();
+        for data in ["old", "new"] {
+            let put = np::PutObjectRequest {
+                control: Some(ctrl()),
+                namespace_id: Some(ns_to_proto(ns())),
+                name: "k".into(),
+                data: data.into(),
+            };
+            let made = server.put_object(&who, put).await.unwrap();
+            ids.push(made.composition_id.unwrap());
+        }
+        let nameless = gw.unnamed_objects(org(), ns(), None, 9).await.unwrap();
+        let nameless: Vec<_> = nameless.into_iter().map(|o| comp_to_proto(o.id)).collect();
+        assert_eq!(nameless, ids[..1]);
+
+        let read = |id: &kiseki_proto::v1::CompositionId| np::GetObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            range_start: 0,
+            range_end: 0,
+            key: Some(np::get_object_request::Key::CompositionId(id.clone())),
+        };
+        let head = |id: &kiseki_proto::v1::CompositionId| np::HeadObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            key: Some(np::head_object_request::Key::CompositionId(id.clone())),
+        };
+        let remove = |id: &kiseki_proto::v1::CompositionId| np::DeleteObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            composition_id: Some(id.clone()),
+        };
+        let began = std::time::Instant::now();
+        let refused = server.get_object(&who, read(&ids[0])).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        // As an id of nothing at all, which is waited for.
+        assert!(began.elapsed() >= gateway_read_retry_budget());
+        let none = comp_to_proto(CompositionId(uuid::Uuid::from_u128(1)));
+        let absent = server.get_object(&who, read(&none)).await.unwrap_err();
+        let text =
+            |s: &Status, id: &kiseki_proto::v1::CompositionId| s.message().replace(&id.value, "it");
+        assert_eq!(text(&refused, &ids[0]), text(&absent, &none));
+        let refused = server.head_object(&who, head(&ids[0])).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::NotFound);
+        let gone = server.delete_object(&who, remove(&ids[0])).await.unwrap();
+        assert!(!gone.removed);
+        let still = gw.unnamed_objects(org(), ns(), None, 9).await.unwrap();
+        assert_eq!(still.len(), 1, "the tenant's admin decides over it");
+
+        let now = server.get_object(&who, read(&ids[1])).await.unwrap();
+        assert_eq!(now.data, b"new");
+        let looked = server.head_object(&who, head(&ids[1])).await.unwrap();
+        assert_ne!(looked.last_modified_millis_since_epoch, 0);
+        let gone = server.delete_object(&who, remove(&ids[1])).await.unwrap();
+        assert!(gone.removed);
+    }
+
+    /// ADR-059 D1: nobody could reach what is stored without a name.
+    #[tokio::test]
+    async fn nothing_is_stored_without_a_name() {
+        let (gw, server) = make_server();
+        register_namespace(&gw).await;
+        let who = anon_principal();
+        let put = np::PutObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: String::new(),
+            data: b"x".to_vec(),
+        };
+        let refused = server.put_object(&who, put).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        let init = np::InitMultipartRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: String::new(),
+        };
+        let refused = server.init_multipart(&who, init).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert_eq!(gw.list(org(), ns()).await.unwrap(), []);
     }
 
     /// I-NG19 on multipart (adversary F1): a required tenant's upload
@@ -2489,7 +2639,10 @@ mod tests {
         );
 
         // An unsigned gateway id is not accepted, even from its tenant.
-        let raw = gw.start_multipart(org(), ns()).await.expect("raw upload");
+        let raw = gw
+            .start_multipart(org(), ns(), "obj")
+            .await
+            .expect("raw upload");
         let err = server
             .put_part_buffered(&a, part(Some(ctrl()), &raw.id), b"x".to_vec())
             .await
@@ -2523,7 +2676,7 @@ mod tests {
                 ..ctrl()
             }),
             namespace_id: Some(ns_to_proto(ns())),
-            name: String::new(),
+            name: "forwarded".into(),
             data: b"y".to_vec(),
         };
         let tenant = org().0.to_string();
@@ -2686,12 +2839,8 @@ mod tests {
                 "tenant B read tenant A's object: {:?}",
                 String::from_utf8_lossy(&resp.data)
             ),
-            // The ownership check refuses before any key work. With the
-            // chunk warm in the decrypt cache it is the only barrier.
-            Err(e) => {
-                assert_eq!(e.code(), tonic::Code::Unauthenticated, "{e:?}");
-                assert!(e.message().contains("tenant mismatch"), "{e:?}");
-            }
+            // As one that is not there.
+            Err(e) => assert_eq!(e.code(), tonic::Code::NotFound, "{e:?}"),
         }
     }
 

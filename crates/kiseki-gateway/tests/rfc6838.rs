@@ -193,19 +193,10 @@ async fn put_get_content_type_round_trip() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let etag = resp
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .trim_matches('"')
-        .to_owned();
-
     // GET object — Content-Type MUST come back as image/png.
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc6838-bucket/{etag}"))
+        .uri("/rfc6838-bucket/somekey")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
@@ -246,18 +237,9 @@ async fn put_without_content_type_get_does_not_invent_one() {
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let etag = resp
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .trim_matches('"')
-        .to_owned();
-
     let req = Request::builder()
         .method("GET")
-        .uri(format!("/rfc6838-bucket/{etag}"))
+        .uri("/rfc6838-bucket/k2")
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();

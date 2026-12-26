@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+@@ -88,7 +88,7 @@
+         name: &str,
+     ) -> Result<(CompositionId, bool), GatewayError> {
+         let size = self.unnamed_now(tenant_id, namespace_id, id).await?;
+-        if size > NAMED_AGAIN_MAX {
++        if size == u64::MAX { // MUTANT
+             return Err(GatewayError::InvalidArgument(format!(
+                 "the object has {size} bytes; one of more than {NAMED_AGAIN_MAX} cannot be given a name yet"
+             )));

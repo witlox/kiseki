@@ -48,7 +48,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And client-a reads the object back as tenant "org-pharma" and gets its data
     Given tenant "org-rival" has native client "client-b" with its own tenant cert
     When client-b asks for client-a's object by its composition id as tenant "org-rival"
-    Then client-b is refused as a tenant mismatch
+    Then client-b is told that there is no such object
     And tenant "org-pharma" reads the object over S3
     And tenant "org-rival" cannot read the object over S3
     And the NFS and pNFS DS listeners admit tenant "org-pharma"'s certificate

@@ -898,6 +898,14 @@ enum Command {
         step: AccessKeyStep,
         control: ServerTarget,
     },
+    /// `unnamed <list|name|remove>`: the objects of the tenant whose admin asks
+    /// that no name leads to (ADR-059 D1), as [`Command::AccessKey`].
+    Unnamed {
+        step: UnnamedStep,
+        /// The bucket's name, or the namespace's id.
+        bucket: String,
+        control: ServerTarget,
+    },
     /// `config show [--node N | --all]`
     ConfigShow {
         node: Option<String>,
@@ -933,6 +941,14 @@ enum AccessKeyStep {
     Create,
     List,
     Revoke { id: String },
+}
+
+/// What to do with a tenant's objects that no name leads to.
+#[derive(Debug, PartialEq, Eq)]
+enum UnnamedStep {
+    List,
+    Name { id: String, name: String },
+    Remove { id: String },
 }
 
 /// One step of the D26a break-glass shred.
@@ -1019,6 +1035,11 @@ fn print_usage() {
          \x20     each with --control HOST:PORT[,HOST:PORT...] (or KISEKI_CONTROL), the storage\n\
          \x20     nodes' management addresses, or data addresses where they have none,\n\
          \x20     and --ca, --cert, --key as above\n\
+         \x20 unnamed list <bucket>          Your tenant's objects that no name leads to, as its\n\
+         \x20                                admin: versions that were replaced are among them\n\
+         \x20 unnamed name <bucket> <id> <name>   Give one a name that nothing has\n\
+         \x20 unnamed remove <bucket> <id>   Remove one (IRREVERSIBLE)\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\
          \x20 help                           Show this message\n\
@@ -1142,6 +1163,7 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "drain" => parse_drain(&args[i..]),
         "keys" => parse_keys(&args[i..]),
         "access-key" => parse_access_key(&args[i..]),
+        "unnamed" => parse_unnamed(&args[i..]),
         "config" => parse_config(&args[i..]),
         "version" | "--version" | "-V" => Ok(Command::Version),
         "help" | "--help" | "-h" => Ok(Command::Help),
@@ -1972,6 +1994,41 @@ fn parse_access_key(rest: &[String]) -> Result<Command, String> {
     Ok(Command::AccessKey { step, control })
 }
 
+fn parse_unnamed(rest: &[String]) -> Result<Command, String> {
+    let words = rest.iter().take_while(|word| !word.starts_with("--"));
+    let words: Vec<&str> = words.map(String::as_str).collect();
+    let (bucket, step) = match words[..] {
+        ["list", bucket] => (bucket, UnnamedStep::List),
+        ["name", bucket, id, name] => {
+            let (id, name) = (id.to_owned(), name.to_owned());
+            (bucket, UnnamedStep::Name { id, name })
+        }
+        ["remove", bucket, id] => (bucket, UnnamedStep::Remove { id: id.to_owned() }),
+        _ => {
+            return Err(
+                "unnamed takes `list <bucket>`, `name <bucket> <id> <name>` \
+                        or `remove <bucket> <id>`"
+                    .into(),
+            )
+        }
+    };
+    let bucket = bucket.to_owned();
+    let mut flags = ServerFlags::from_env("--control", "KISEKI_CONTROL");
+    let mut i = words.len();
+    while i < rest.len() {
+        if !flags.take(rest, &mut i)? {
+            return Err(format!("unknown unnamed option: {}", rest[i]));
+        }
+        i += 1;
+    }
+    let control = flags.target("unnamed")?;
+    Ok(Command::Unnamed {
+        step,
+        bucket,
+        control,
+    })
+}
+
 fn parse_keys_rotate(rest: &[String]) -> Result<Command, String> {
     let mut flags = ServerFlags::keyservers();
     let mut reason = None;
@@ -2241,6 +2298,106 @@ fn run_access_key(
                 )
             } else {
                 format!("revoked access key {id}\n")
+            })
+        }
+    }
+}
+
+/// The namespace of a bucket, as the S3 listener has it, or the one that has
+/// this id.
+fn namespace_of(bucket: &str) -> kiseki_proto::v1::NamespaceId {
+    let id = uuid::Uuid::parse_str(bucket)
+        .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, bucket.as_bytes()));
+    kiseki_proto::v1::NamespaceId {
+        value: id.to_string(),
+    }
+}
+
+/// List, name or remove the objects that no name leads to, of the tenant whose
+/// admin's certificate this is (ADR-059 D1).
+fn run_unnamed(
+    step: &UnnamedStep,
+    bucket: &str,
+    control: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    use pb::control_service_client::ControlServiceClient as Client;
+    let namespace_id = || Some(namespace_of(bucket));
+    let object = |id: &str| Some(pb::CompositionId { value: id.into() });
+    match step {
+        UnnamedStep::List => {
+            let objects = on_control_leader(control, |channel| async move {
+                let mut client = Client::new(channel);
+                let (mut objects, mut after) = (Vec::new(), None);
+                loop {
+                    let page = client.list_unnamed_objects(pb::ListUnnamedObjectsRequest {
+                        namespace_id: namespace_id(),
+                        after: after.take(),
+                        limit: 0,
+                    });
+                    let page = page.await?.into_inner();
+                    after = page.objects.last().and_then(|o| o.object_id.clone());
+                    objects.extend(page.objects);
+                    if !page.more || after.is_none() {
+                        return Ok(objects);
+                    }
+                }
+            })?;
+            let line = |object: &pb::UnnamedObject| {
+                let id = object.object_id.as_ref().map_or("", |id| &id.value);
+                let (size, written) = (object.size_bytes, object.written_ms);
+                if json {
+                    let id = json_escape(id);
+                    format!(r#"{{"id":"{id}","size_bytes":{size},"written_ms":{written}}}"#)
+                } else {
+                    format!("{id}  {written:>13}  {size}\n")
+                }
+            };
+            let lines: Vec<String> = objects.iter().map(line).collect();
+            Ok(if json {
+                format!("[{}]", lines.join(","))
+            } else if lines.is_empty() {
+                "every object has a name\n".to_owned()
+            } else {
+                let head = "ID                                    WRITTEN (ms)   BYTES";
+                format!("{head}\n{}", lines.concat())
+            })
+        }
+        UnnamedStep::Name { id, name } => {
+            let named = on_control_leader(control, |channel| async move {
+                let mut client = Client::new(channel);
+                let named = client.name_unnamed_object(pb::NameUnnamedObjectRequest {
+                    namespace_id: namespace_id(),
+                    object_id: object(id),
+                    name: name.clone(),
+                });
+                Ok(named.await?.into_inner())
+            })?;
+            let made = named.object_id.map_or(String::new(), |id| id.value);
+            let old_removed = named.old_removed;
+            Ok(if json {
+                let made = json_escape(&made);
+                format!(r#"{{"id":"{made}","old_removed":{old_removed}}}"#)
+            } else if old_removed {
+                format!("named; it is object {made} now\n")
+            } else {
+                format!("named; it is object {made} now, and {id} is still there: remove it\n")
+            })
+        }
+        UnnamedStep::Remove { id } => {
+            on_control_leader(control, |channel| async move {
+                Client::new(channel)
+                    .remove_unnamed_object(pb::RemoveUnnamedObjectRequest {
+                        namespace_id: namespace_id(),
+                        object_id: object(id),
+                    })
+                    .await
+            })?;
+            Ok(if json {
+                format!(r#"{{"id":"{}","removed":true}}"#, json_escape(id))
+            } else {
+                format!("removed {id}\n")
             })
         }
     }
@@ -2950,6 +3107,11 @@ fn main() {
             }
         }),
         Command::AccessKey { step, control } => run_access_key(&step, &control, json),
+        Command::Unnamed {
+            step,
+            bucket,
+            control,
+        } => run_unnamed(&step, &bucket, &control, json),
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
         Command::KeysShred {
             tenant_id,
@@ -3681,6 +3843,54 @@ mod tests {
             }
         }
         assert!(set("soon").is_err());
+    }
+
+    /// ADR-059 D1: `unnamed`, for a tenant's admin.
+    #[test]
+    fn parses_the_calls_for_objects_without_a_name() {
+        let tls = ["--control", "h:1", "--ca", "a", "--cert", "c", "--key", "k"];
+        let ask = |words: &[&str]| parse(&[&["unnamed"], words, &tls].concat());
+        let (id, name) = ("7".to_owned(), "a b".to_owned());
+        let wants = [
+            (&["list", "b"][..], UnnamedStep::List),
+            (&["name", "b", "7", "a b"], UnnamedStep::Name { id, name }),
+            (
+                &["remove", "b", "7"],
+                UnnamedStep::Remove { id: "7".into() },
+            ),
+        ];
+        for (words, want) in wants {
+            match ask(words).expect("parses") {
+                Command::Unnamed {
+                    step,
+                    bucket,
+                    control,
+                } => {
+                    assert_eq!((step, bucket.as_str()), (want, "b"));
+                    assert_eq!(control.addrs, ["h:1"]);
+                }
+                _ => panic!("expected Unnamed"),
+            }
+        }
+        for words in [
+            &[][..],
+            &["list"],
+            &["list", "b", "c"],
+            &["name", "b", "7"],
+            &["remove", "b"],
+            &["remove", "b", "7", "--all"],
+        ] {
+            assert!(ask(words).is_err(), "{words:?}");
+        }
+    }
+
+    /// A bucket is the namespace that the S3 listener makes of its name, and
+    /// an id is the namespace itself.
+    #[test]
+    fn a_bucket_is_its_name_or_its_id() {
+        let of_name = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"b").to_string();
+        assert_eq!(namespace_of("b").value, of_name);
+        assert_eq!(namespace_of(&of_name).value, of_name);
     }
 
     /// #68 — `topology namespace-create <id> --tenant <uuid> [--shards N]`

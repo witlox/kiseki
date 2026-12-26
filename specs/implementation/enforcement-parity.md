@@ -19556,6 +19556,40 @@ Step 3 of ADR-059 is too much for one review. Each slice is a pull request with 
 | d | The control plane's part: the namespace's list, the tenant's two settings, dev defaults (D8) | the decision needs them |
 | e | The decision: snapshot, judgement after the body, refusals, creator's entry and inheriting, a rename that writes a list down, the exception of D8. The first producer of lists | flips `I-Acc7`; `I-Acc2`, `I-Acc3`, `I-Acc5` as far as D8's exception lets them |
 
+**Slice a, what was decided while building it (architect defaults):**
+
+- *What no name leads to* is what never had a name **and** each version that a later write replaced. A row does not say which of the two it is, so the admin's list has both. Giving a replaced version a name brings it back. Nothing frees replaced versions by itself today, so the list grows with overwrites; that was so before, and now it can be seen.
+- *Who:* the tenant's admin only, by certificate. A cluster admin gets no answer. The admin can't read such an object, but can name it, and D8 judges that as making an object there (slice e).
+- *By office only what has no name.* An object with a name, a directory, another tenant's id and an id of nothing all get the same "not found".
+- *To name* is to store the content anew under a name that nothing has (`If-None-Match: *`), then to remove the old row. The whole object is in memory for that, so one of more than 256 MiB is refused (it can be removed, not named). If the second half fails the answer says so, and the old one is still in the list. Both calls meet I-V3's barrier first, so a name that another node has just given counts.
+- *In the audit log* before it happens, with the object's id and without the name (I-A3).
+- *An id over the native API* (Get, Head) counts if a name leads to it when it is asked for. One without a name, one of another tenant and one of nothing get the same answer, after the same wait. Removing by an id that no name leads to answers "nothing removed".
+- *An upload belongs to the key that it was started with.* A part, a completion or an abort under another key finds no upload. Before, the completion's key counted and the start's was dropped, so a right to one key would have been one to every key.
+- *S3:* a key that looks like an id is a name like any other. `GET /bucket/<ETag>` answered the object before; now it is 404. The end-to-end tests that did this use the key.
+- *Clients:* the S3-backed client (`remote_http`) remembers the key of what it stored, for the life of the process. The NFS-backed one can't remove by id.
+- `WriteRequest.name` stays optional inside the gateway until slice b.
+
+**Adversary review of slice a (2026-12-26, read only): 12 findings, none open that lets a nameless object be read.**
+
+| # | Finding | Outcome |
+|---|---|---|
+| F1 high, narrow | the admin's remove could take an object while it was being renamed: its name was read in steps | fixed: one look at the store after the barrier (an object without a name never gets one again); `name_for` reads one instant; `current_name` looks again after a rename. Test `an_object_that_is_being_renamed_has_a_name`, in the gateway and in the store |
+| F2 medium | naming to a taken name put that name into the audit log (I-A3) and the server's log | fixed at the source: the three messages of a refused condition have no name |
+| F3 medium | naming holds the object in memory and must finish within 20 s | limited to 256 MiB; **owed:** give the name to the row there is, through the log |
+| F4 medium | one halted shard of any tenant turned every missing name on that node into 503 | fixed: only the namespace's own shards count |
+| F5 low | a nameless id was refused at once, one of nothing after a wait | fixed: the name is asked before the read, and the wait is the same |
+| F6 low | a part and an abort did not compare the key | fixed |
+| F7 low | a native Delete by id can take a version that was replaced a moment before | as if the delete had come before the write, which is allowed: no change |
+| F8 low | each page of the list looks at all rows of the node | the scan no longer holds up other requests; **owed:** start it at `after` |
+| F9 low | the native client drops `removed: false`; `remote_http`'s key map only grows | **owed** |
+| F10 low | another tenant's id was answered "tenant mismatch", so it told that the id exists | fixed: as one of nothing (the I-T1 scenario asks for that now) |
+| F11 low | two namings of one id at once: the second was told that the old one is still there | fixed |
+| F12 low | texts that were not true | fixed |
+
+**Mutants, all killed 2026-12-26:** `I-Acc2-` read-by-a-replaced-id, delete-by-a-replaced-id, stored-without-a-name, upload-without-a-name, key-taken-for-an-id, upload-under-another-key, part-under-another-key, halted-node-says-missing, renamed-object-missing, nameless-answers-at-once; `I-Acc10-` object-with-a-name-taken, renamed-object-taken, name-read-in-two-steps, link-taken, link-listed, list-of-a-node-that-lags, removed-on-a-node-that-lags, name-of-another-taken, content-type-lost, named-whatever-its-size, page-from-the-start, last-page-not-told, list-for-anybody, named-by-anybody, removed-by-anybody, removed-without-a-record; `I-A3-taken-name-is-told`; `halt-elsewhere-hides-a-name`. Ten older patches made again. `I-V2-gone-object-is-empty`, `I-V2-object-written-by-its-id` and `s3-identity-foreign-id-shows` removed: the code they changed is gone.
+
+**Owed, seen on the way:** native `HeadObject` answers size 0 for every object (it is the length of a read of 0 bytes, and `ReadResponse` has no size); older than this slice.
+
 ### Owner decision, 2026-12-26: a dead node can be forced out, by two operators
 
 Asked: may an operator force out a dead node while another one is away too or may have lost writes, at the risk of losing acknowledged writes? **Yes, but it takes two admins or operators.** The defaults for the rest are in `specs/escalations/2026-12-24-a-dead-voter-cannot-be-removed.md`, "Decision". ADR-035 and ADR-047 R3-9 get it when it is built. Its place in the order of work (architect default): after the warning about a shared disk, before `I-NG7`. It changes no lemma's verdict: what it can lose is beyond what the failure model F covers.

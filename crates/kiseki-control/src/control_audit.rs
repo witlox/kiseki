@@ -96,6 +96,19 @@ pub enum ControlAuditAction {
         /// Revoked, or issued.
         revoke: bool,
     },
+    /// `NameUnnamedObject` or `RemoveUnnamedObject` (ADR-059 D1): what a
+    /// tenant's admin does by office to an object that no name leads to. Never
+    /// the name.
+    ChangeUnnamedObject {
+        /// The tenant whose object it is.
+        tenant: OrgId,
+        /// Its namespace.
+        namespace: kiseki_common::ids::NamespaceId,
+        /// The object.
+        object: kiseki_common::ids::CompositionId,
+        /// Removed, or given a name.
+        remove: bool,
+    },
     /// `RegisterPeer` (a policy change: where data may be replicated).
     RegisterPeer {
         /// The peer site.

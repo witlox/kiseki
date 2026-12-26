@@ -23,7 +23,8 @@
 //!   * Multipart upload methods (`start_multipart`, `upload_part`,
 //!     `complete_multipart`, `abort_multipart`) are wired to the S3
 //!     server's multipart endpoints.
-//!   * `delete` works (DELETE /<namespace>/<uuid>).
+//!   * An object is read and deleted by its key, which only the client
+//!     that stored it knows here (`GatewayOps` speaks of ids).
 //!   * No POSIX verbs: a FUSE mount over the S3 listener is refused
 //!     (`fuse_fs::fuse_endpoint_refusal`, I-V3).
 //!   * Encryption keys live SERVER-SIDE: the gateway encrypts with
@@ -32,6 +33,9 @@
 //!     client must encrypt before PUT — explicit Phase 16 deferral.
 
 #![cfg(feature = "remote-http")]
+
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
@@ -45,6 +49,10 @@ use kiseki_gateway::ops::{
 pub struct RemoteHttpGateway {
     base_url: String,
     client: reqwest::Client,
+    /// The keys of the objects that it stored: S3 knows no ids.
+    keys: Mutex<HashMap<CompositionId, String>>,
+    /// Those of the uploads that it started.
+    uploads: Mutex<HashMap<String, String>>,
 }
 
 impl RemoteHttpGateway {
@@ -61,7 +69,26 @@ impl RemoteHttpGateway {
         Self {
             base_url: trimmed,
             client,
+            keys: Mutex::default(),
+            uploads: Mutex::default(),
         }
+    }
+
+    /// The URL of an object that this client stored.
+    fn url_of(&self, ns: &str, id: CompositionId) -> Result<String, GatewayError> {
+        let keys = self.keys.lock().map_err(|e| lock_error(&e))?;
+        let key = keys.get(&id);
+        let key = key.ok_or_else(|| {
+            GatewayError::NotFound("this client did not store such an object".into())
+        })?;
+        Ok(format!("{}/{ns}/{key}", self.base_url))
+    }
+
+    /// The key that an upload was started with.
+    fn upload_key(&self, upload: &Upload) -> Result<String, GatewayError> {
+        let uploads = self.uploads.lock().map_err(|e| lock_error(&e))?;
+        let key = uploads.get(&upload.id).cloned();
+        key.ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))
     }
 
     fn ns_to_path(namespace_id: NamespaceId) -> &'static str {
@@ -81,6 +108,10 @@ impl RemoteHttpGateway {
     }
 }
 
+fn lock_error(e: &dyn std::fmt::Display) -> GatewayError {
+    GatewayError::ProtocolError(format!("lock: {e}"))
+}
+
 /// The body of a `CompleteMultipartUpload`. An `ETag` is what the server
 /// answered for the part: hex digits.
 fn part_list(parts: &[ListedPart]) -> String {
@@ -97,7 +128,7 @@ impl GatewayOps for RemoteHttpGateway {
     #[tracing::instrument(level = "debug", skip(self, req), fields(namespace = ?req.namespace_id, composition = %req.composition_id.0))]
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
         let ns = Self::ns_to_path(req.namespace_id);
-        let url = format!("{}/{}/{}", self.base_url, ns, req.composition_id.0);
+        let url = self.url_of(ns, req.composition_id)?;
 
         // Use HTTP Range to fetch [offset, offset+length).
         // Kiseki's S3 server honors RFC 9110 §14.2 byte-range
@@ -149,11 +180,7 @@ impl GatewayOps for RemoteHttpGateway {
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
         let ns = Self::ns_to_path(req.namespace_id);
 
-        // Kiseki's S3 PUT auto-generates the composition_id and
-        // returns it in the ETag header. The key in the URL is a
-        // user-chosen name; for a FUSE-write of a freshly-created
-        // file we use a UUID as the name so the same value lands
-        // both as the key AND (effectively) as the etag.
+        // The server answers the object's id as the ETag.
         let key = uuid::Uuid::new_v4().to_string();
         let url = format!("{}/{}/{}", self.base_url, ns, key);
 
@@ -184,6 +211,8 @@ impl GatewayOps for RemoteHttpGateway {
         let composition_id = uuid::Uuid::parse_str(&etag)
             .map(CompositionId)
             .map_err(|_| GatewayError::ProtocolError(format!("etag is not a UUID: {etag}")))?;
+        let mut keys = self.keys.lock().map_err(|e| lock_error(&e))?;
+        keys.insert(composition_id, key);
 
         Ok(WriteResponse {
             composition_id,
@@ -210,7 +239,7 @@ impl GatewayOps for RemoteHttpGateway {
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
         let ns = Self::ns_to_path(namespace_id);
-        let url = format!("{}/{}/{}", self.base_url, ns, composition_id.0);
+        let url = self.url_of(ns, composition_id)?;
         let resp = self
             .client
             .delete(&url)
@@ -230,11 +259,11 @@ impl GatewayOps for RemoteHttpGateway {
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
+        name: &str,
     ) -> Result<Upload, GatewayError> {
         let ns = Self::ns_to_path(namespace_id);
-        // POST /{bucket}/{key}?uploads — key is a throwaway UUID since
-        // the server ignores it for CreateMultipartUpload.
-        let key = uuid::Uuid::new_v4();
+        // As in `write`.
+        let key = uuid::Uuid::new_v4().to_string();
         let url = format!("{}/{}/{}?uploads=", self.base_url, ns, key);
         let resp = self
             .client
@@ -256,9 +285,15 @@ impl GatewayOps for RemoteHttpGateway {
                 tenant_id,
                 namespace_id,
                 id: id.to_owned(),
+                name: Some(name.to_owned()),
             })
         });
-        id.ok_or_else(|| GatewayError::ProtocolError("start_multipart: missing UploadId".into()))
+        let upload = id.ok_or_else(|| {
+            GatewayError::ProtocolError("start_multipart: missing UploadId".into())
+        })?;
+        let mut uploads = self.uploads.lock().map_err(|e| lock_error(&e))?;
+        uploads.insert(upload.id.clone(), key);
+        Ok(upload)
     }
 
     async fn upload_part(
@@ -268,9 +303,8 @@ impl GatewayOps for RemoteHttpGateway {
         data: &[u8],
     ) -> Result<String, GatewayError> {
         // PUT /{bucket}/{key}?uploadId=X&partNumber=N
-        // The key is irrelevant; the server routes on the query params.
         let ns = Self::ns_to_path(upload.namespace_id);
-        let key = uuid::Uuid::new_v4();
+        let key = self.upload_key(upload)?;
         let url = format!(
             "{}/{}/{}?uploadId={}&partNumber={}",
             self.base_url, ns, key, upload.id, part_number
@@ -307,7 +341,7 @@ impl GatewayOps for RemoteHttpGateway {
     ) -> Result<CompositionId, GatewayError> {
         // POST /{bucket}/{key}?uploadId=X
         let ns = Self::ns_to_path(upload.namespace_id);
-        let key = uuid::Uuid::new_v4();
+        let key = self.upload_key(upload)?;
         let url = format!("{}/{}/{}?uploadId={}", self.base_url, ns, key, upload.id);
         let resp = self
             .client
@@ -329,13 +363,17 @@ impl GatewayOps for RemoteHttpGateway {
         let id = uuid::Uuid::parse_str(etag).map_err(|_| {
             GatewayError::ProtocolError(format!("complete_multipart: etag is not a UUID: {etag}"))
         })?;
+        let mut uploads = self.uploads.lock().map_err(|e| lock_error(&e))?;
+        uploads.remove(&upload.id);
+        let mut keys = self.keys.lock().map_err(|e| lock_error(&e))?;
+        keys.insert(CompositionId(id), key);
         Ok(CompositionId(id))
     }
 
     async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
         // DELETE /{bucket}/{key}?uploadId=X
         let ns = Self::ns_to_path(upload.namespace_id);
-        let key = uuid::Uuid::new_v4();
+        let key = self.upload_key(upload)?;
         let url = format!("{}/{}/{}?uploadId={}", self.base_url, ns, key, upload.id);
         let resp = self
             .client

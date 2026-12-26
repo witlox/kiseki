@@ -65,6 +65,18 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the first tenant's admin revokes that key with kiseki-admin
     Then every node refuses the key within 60 seconds, and still takes the tenant's other one
 
+  # ADR-059 D1. Rights will be asked for a name, so an object's id is no way
+  # in. What no name leads to is for the tenant's admin to name or remove.
+  # Mutants: I-Acc2-*.
+  @integration @s3 @lemma:I-T1
+  Scenario: An object is reached by its name, and the tenant's admin can name one that has none (I-Acc2)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant replaces an S3 object with another one
+    Then no node serves the replaced version by its ETag, or removes anything by it
+    And the admin of another tenant can neither list it, name it nor remove it
+    When the tenant's admin gives the replaced version a name with kiseki-admin
+    Then every node serves both versions by their names, and no object is without one
+
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
   # plaintext and unauthenticated: any host that reached it could speak

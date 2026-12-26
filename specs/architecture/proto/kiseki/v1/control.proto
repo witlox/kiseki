@@ -45,6 +45,12 @@ service ControlService {
   rpc ListAccessKeys(ListAccessKeysRequest) returns (ListAccessKeysResponse);
   rpc RevokeAccessKey(RevokeAccessKeyRequest) returns (RevokeAccessKeyResponse);
 
+  // Objects that no name leads to (ADR-059 D1), so that nobody reaches them:
+  // for the tenant's admin alone. Any storage node answers.
+  rpc ListUnnamedObjects(ListUnnamedObjectsRequest) returns (ListUnnamedObjectsResponse);
+  rpc NameUnnamedObject(NameUnnamedObjectRequest) returns (NameUnnamedObjectResponse);
+  rpc RemoveUnnamedObject(RemoveUnnamedObjectRequest) returns (RemoveUnnamedObjectResponse);
+
   // Maintenance
   rpc SetMaintenanceMode(SetMaintenanceModeRequest) returns (SetMaintenanceModeResponse);
 }
@@ -240,3 +246,49 @@ message RevokeAccessKeyRequest {
 }
 
 message RevokeAccessKeyResponse {}
+
+// --- Objects without a name (ADR-059 D1) ---
+
+message UnnamedObject {
+  CompositionId object_id = 1;
+  uint64 size_bytes = 2;
+  // Milliseconds since 1970; 0 if it is not known.
+  uint64 written_ms = 3;
+}
+
+message ListUnnamedObjectsRequest {
+  NamespaceId namespace_id = 1;
+  // The last id of the page before; unset for the first page.
+  CompositionId after = 2;
+  // 0 is as many as the server gives at once, which is 1000.
+  uint32 limit = 3;
+}
+
+// It has the objects that never had a name and the versions that were
+// replaced: a row does not say which of the two it is.
+message ListUnnamedObjectsResponse {
+  repeated UnnamedObject objects = 1;
+  // Whether there are more after the last one.
+  bool more = 2;
+}
+
+message NameUnnamedObjectRequest {
+  NamespaceId namespace_id = 1;
+  CompositionId object_id = 2;
+  // Nothing may have this name yet.
+  string name = 3;
+}
+
+message NameUnnamedObjectResponse {
+  // The object that has the name now: a new one with the same content.
+  CompositionId object_id = 1;
+  // Whether the one without a name is gone. If not, it is still listed.
+  bool old_removed = 2;
+}
+
+message RemoveUnnamedObjectRequest {
+  NamespaceId namespace_id = 1;
+  CompositionId object_id = 2;
+}
+
+message RemoveUnnamedObjectResponse {}
