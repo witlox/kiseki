@@ -51,6 +51,11 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
+        # Only main saves. A cache that a pull request saves serves nobody else,
+        # and a copy of each job's per pull request filled the 10 GB that GitHub
+        # gives, which threw main's away.
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@nextest
       # `slow` profile + --run-ignored=only → only the
       # `#[ignore = "slow:…"]` unit tests. kiseki-acceptance excluded
@@ -69,12 +74,16 @@ jobs:
     runs-on: ubuntu-latest
     # A hang must fail in minutes, not squat for GitHub's 360-minute default.
     timeout-minutes: 45
+    env:
+      SERVERS: /mnt/kiseki-servers
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - name: Install protoc
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install fuse3 (the I-CC12 scenarios mount a client)
         uses: ./.github/actions/install-deps
         with:
@@ -84,6 +93,30 @@ jobs:
           cargo build --locked --release -p kiseki-server
           cargo build --locked --release -p kiseki-keymanager --bin kiseki-keyserver
           cargo build --locked --release -p kiseki-client --features fuse,native --bin kiseki-client
+      - name: Keep the servers' data in memory
+        # The runner's disk has an allowance, and the scenarios write 300 MB/s.
+        # Once it is used up every sync waits: a server that starts in 0.1 s
+        # then takes 45 to 60 s, elections time out, and the job stands still
+        # until its limit (runs 51853517038, 51861508758, 51878828294). No
+        # scenario cuts the power, so none depends on what a sync does.
+        run: |
+          sudo mkdir -p "$SERVERS"
+          sudo mount -t tmpfs -o size=9g,mode=1777 tmpfs "$SERVERS"
+          free -m
+      - name: Record what the machine waits for
+        # Beside the servers' logs.
+        env:
+          LOGS: ${{ runner.temp }}/kiseki-harness-logs
+        run: |
+          mkdir -p "$LOGS"
+          nohup bash -c 'while sleep 5; do
+            date -u +%T
+            grep -H some /proc/pressure/cpu /proc/pressure/io /proc/pressure/memory
+            grep -E "MemAvailable|SwapFree|Dirty|Writeback:" /proc/meminfo
+            cat /proc/loadavg
+            grep -E " (sd[a-z]|nvme[0-9]+n[0-9]+) " /proc/diskstats
+            df -m --output=used,avail "$SERVERS" | tail -1
+          done' > "$LOGS/machine.log" 2>&1 &
       - name: Run full BDD suite (slow-tests feature on)
         # No `KISEKI_BDD_FAST` env var → cucumber runner picks up
         # @slow + @integration scenarios. `--features slow-tests`
@@ -100,7 +133,7 @@ jobs:
           # to diagnose -- which is exactly what the 2026-12-12 ADR-049
           # tier-path regression cost.
           KISEKI_HARNESS_LOG_DIR: ${{ runner.temp }}/kiseki-harness-logs
-        run: cargo test --locked --features kiseki-acceptance/slow-tests -p kiseki-acceptance --test acceptance --release
+        run: TMPDIR="$SERVERS" cargo test --locked --features kiseki-acceptance/slow-tests -p kiseki-acceptance --test acceptance --release
       - name: Upload harness server logs
         # `always()` -- the logs are only interesting when the step above
         # failed, and a failed `run` would otherwise skip this.

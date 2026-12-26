@@ -97,8 +97,10 @@ jobs:
         with:
           packages: protobuf-compiler
       - uses: Swatinem/rust-cache@v2
+        # Only main saves, as in ci.yml.
         with:
           key: features-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install fuse3, libfuse3-dev and libclang-dev (for client-fuse feature)
         if: matrix.name == 'client-fuse'
         uses: ./.github/actions/install-deps
