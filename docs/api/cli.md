@@ -33,7 +33,7 @@ Standalone remote administration CLI. Talks to any node's metrics+admin HTTP por
 
 Default endpoint: `KISEKI_ENDPOINT` env var, or `http://localhost:9090`.
 
-**Authentication:** the server's admin tier requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default (see [REST API](rest.md#authentication-tiers)), but `kiseki-admin` sends no `Authorization` header and has no token option. Against a server with admin auth enabled, every command except those that hit open routes fails with 401 (or 500 when no token is configured on the server). Today it works only against servers running with `KISEKI_ADMIN_AUTH_DISABLED=true`, as the Docker Compose stack does.
+**Authentication:** the server's admin tier requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default (see [REST API](rest.md#authentication-tiers)), and `kiseki-admin` sends the token that it finds in its own `KISEKI_ADMIN_TOKEN`. There is no option for it, as other users of the machine can see a command's options. A wrong token gets 403, none 401, and a server without a token configured answers 503. The connection is plain HTTP, so the token can be read on the way: use a trusted network or a tunnel.
 
 `kiseki-admin help` prints the authoritative command list. Besides the commands below it has `capacity` (alias `df`), `metadata-capacity`, `device list|add|remove|evacuate`, `pool rebalance|set-threshold`, and `shard split|merge`.
 

@@ -19132,3 +19132,12 @@ Five runs of the full suite stopped making progress until their limit: 518535170
 - *Owed.*
   - *Medium:* user metadata (`x-amz-meta-*`) is dropped without a word. `rclone` keeps a file's time there, so its `sync` sends everything again. Needs a place in the log's Create, sealed like a name (I-L7).
   - *Low:* `Content-Encoding: gzip, aws-chunked` loses the `gzip` without a word. A row that is not from the log yet has no time in an answer. Each page reads all names with the prefix, so to list n keys costs n²/1000 rows. HEAD reads the whole object. `GET /` lists only the buckets that this process saw created. `aws-cli` and `boto3` not tried, as they are not on this machine.
+
+## `kiseki-admin` presents the admin token (2026-12-26)
+
+**Item:** row 11 of `specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`. **Lemma touched:** none; the open admin tier is about clause (N). **No verdict changes.** Role: implementer.
+
+- **Before:** the command sent no `Authorization` header, so it worked only with `KISEKI_ADMIN_AUTH_DISABLED=true`, which opens the admin API to anyone who reaches the port.
+- **Now:** it sends the token that it finds in `KISEKI_ADMIN_TOKEN`, for reads and changes. There is no option for it: other users of the machine see a command's options. A token with a line end or another character that a header cannot have is refused, without saying it.
+- **Tests:** `crates/kiseki-server/tests/admin_cli_token.rs` runs the command itself. **Mutants**, killed (2026-12-26): `admin-cli-token-not-sent`, `admin-cli-token-with-a-line-end`.
+- **Owed (low):** the admin port is plain HTTP, so the token can be read on the way; the docs say so. `kiseki-client whoami`, `namespaces` and `topology` call admin routes without a token, and are not changed: whether a client should have the admin token is a question of its own.

@@ -93,17 +93,50 @@ fn parse_http_response(buf: &[u8]) -> Result<String, String> {
     }
 }
 
-/// Perform a blocking HTTP GET, return the response body.
-fn http_get(endpoint: &str, path: &str) -> Result<String, String> {
+/// The admin tier's token, as the server reads it: an empty one is none. It
+/// is not an option of the command, as other users of the machine can see
+/// those.
+fn admin_token() -> Option<String> {
+    let token = std::env::var("KISEKI_ADMIN_TOKEN").ok();
+    token.filter(|token| !token.is_empty())
+}
+
+/// The bytes of a request. The body, if there is one, is JSON.
+fn request(
+    method: &str,
+    host_port: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> Result<String, String> {
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n");
+    if let Some(token) = token {
+        if !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("KISEKI_ADMIN_TOKEN has a character that a header cannot have".into());
+        }
+        let _ = write!(req, "Authorization: Bearer {token}\r\n");
+    }
+    if let Some(body) = body {
+        let length = body.len();
+        let _ = write!(
+            req,
+            "Content-Type: application/json\r\nContent-Length: {length}\r\n"
+        );
+    }
+    let _ = write!(req, "Connection: close\r\n\r\n{}", body.unwrap_or(""));
+    Ok(req)
+}
+
+/// Send a request and return the body of the answer.
+fn http(method: &str, endpoint: &str, path: &str, body: Option<&str>) -> Result<String, String> {
     let url = format!("{endpoint}{path}");
     let host_port = extract_host_port(&url).ok_or("invalid endpoint URL")?;
+    let req = request(method, &host_port, path, admin_token().as_deref(), body)?;
 
     let mut stream = TcpStream::connect(&host_port)
         .map_err(|e| format!("connection failed ({host_port}): {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
@@ -112,31 +145,14 @@ fn http_get(endpoint: &str, path: &str) -> Result<String, String> {
     read_http_body(&mut stream)
 }
 
+/// Perform a blocking HTTP GET, return the response body.
+fn http_get(endpoint: &str, path: &str) -> Result<String, String> {
+    http("GET", endpoint, path, None)
+}
+
 /// Perform a blocking HTTP POST with a JSON body, return the response body.
 fn http_post(endpoint: &str, path: &str, body: &str) -> Result<String, String> {
-    let url = format!("{endpoint}{path}");
-    let host_port = extract_host_port(&url).ok_or("invalid endpoint URL")?;
-
-    let mut stream = TcpStream::connect(&host_port)
-        .map_err(|e| format!("connection failed ({host_port}): {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-    let req = format!(
-        "POST {path} HTTP/1.1\r\n\
-         Host: {host_port}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n\
-         {body}",
-        body.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
-    stream.flush().map_err(|e| format!("flush failed: {e}"))?;
-
-    read_http_body(&mut stream)
+    http("POST", endpoint, path, Some(body))
 }
 
 /// Decode a chunked transfer-encoding body.
@@ -984,7 +1000,9 @@ fn print_usage() {
          \n\
          Global flags:\n\
          \x20 --json                         Emit machine-readable JSON instead of human tables\n\
-         \x20 --endpoint URL                 Defaults to KISEKI_ENDPOINT or http://localhost:9090"
+         \x20 --endpoint URL                 Defaults to KISEKI_ENDPOINT or http://localhost:9090\n\
+         \n\
+         KISEKI_ADMIN_TOKEN is sent as the bearer token if it is set."
     );
 }
 

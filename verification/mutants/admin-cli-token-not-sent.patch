@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -131,7 +131,7 @@
+ fn http(method: &str, endpoint: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+     let url = format!("{endpoint}{path}");
+     let host_port = extract_host_port(&url).ok_or("invalid endpoint URL")?;
+-    let req = request(method, &host_port, path, admin_token().as_deref(), body)?;
++    let req = request(method, &host_port, path, admin_token().as_deref().filter(|_| false), body)?;
+ 
+     let mut stream = TcpStream::connect(&host_port)
+         .map_err(|e| format!("connection failed ({host_port}): {e}"))?;

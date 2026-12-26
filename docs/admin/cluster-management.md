@@ -23,19 +23,16 @@ Two operator CLIs ship:
   so always pass `--endpoint http://<node>:9100` (or set
   `KISEKI_STORAGE_ENDPOINT`).
 
-> **Warning — `kiseki-admin` cannot authenticate.** Every route it calls
-> (`/admin/*`, `/ui/*`) requires `Authorization: Bearer
-> $KISEKI_ADMIN_TOKEN` unless the server sets
-> `KISEKI_ADMIN_AUTH_DISABLED=true`, but the CLI sends no
-> `Authorization` header and reads no token variable
-> (`kiseki-server/src/bin/kiseki_admin.rs` `http_get` / `http_post`).
-> Against a node with `KISEKI_ADMIN_TOKEN` set, every verb fails with
-> `HTTP 401: missing Authorization: Bearer header`; with neither variable
-> set the server answers 503. Disabling auth to make the CLI work leaves
-> the admin API open to anyone who can reach port 9090. On an
-> authenticated node, call the same routes with
-> `curl -fsS -H "Authorization: Bearer $KISEKI_ADMIN_TOKEN" http://node1:9090/admin/...`.
-> `kiseki-storage` (gRPC on 9100) is not behind this middleware.
+> **Authentication.** Every route that `kiseki-admin` calls (`/admin/*`,
+> `/ui/*`) needs the admin token. Set `KISEKI_ADMIN_TOKEN` to the server's
+> value where you run it. There is no option for the token, as other users
+> of the machine can see a command's options. HTTP 401 means that no token
+> was sent, 403 that it is not the server's, 503 that the server has none
+> configured. The connection is plain HTTP, so the token can be read on the
+> way: use a trusted network or a tunnel. Do not set
+> `KISEKI_ADMIN_AUTH_DISABLED=true` outside development: it opens the admin
+> API to anyone who can reach port 9090.
+> `kiseki-storage` (gRPC on 9100) is not behind this check.
 
 `kiseki-server` itself has `status`, `pool list`, `device list`,
 `shard list` and `maintenance on|off` subcommands, but they are

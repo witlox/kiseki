@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -111,7 +111,7 @@
+ ) -> Result<String, String> {
+     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n");
+     if let Some(token) = token {
+-        if !token.bytes().all(|b| b.is_ascii_graphic()) {
++        if token.is_empty() {
+             return Err("KISEKI_ADMIN_TOKEN has a character that a header cannot have".into());
+         }
+         let _ = write!(req, "Authorization: Bearer {token}\r\n");

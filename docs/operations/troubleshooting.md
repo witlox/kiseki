@@ -15,11 +15,9 @@ subcommands are placeholders; where an earlier version of this page
 used one, the shipped equivalent is given, or the absence of one is
 stated.
 
-`kiseki-admin` sends no `Authorization` header, so it only works
-against nodes running with `KISEKI_ADMIN_AUTH_DISABLED=true`. On a node
-with `KISEKI_ADMIN_TOKEN` set it gets HTTP 401; use `curl -H
-"Authorization: Bearer $KISEKI_ADMIN_TOKEN"` against the same `/admin/*`
-and `/ui/*` routes instead (see
+`kiseki-admin` sends the token in its own `KISEKI_ADMIN_TOKEN`. HTTP 401
+means that the variable is not set where you run it, 403 that the token is
+not the server's, and 503 that the server has none configured (see
 [Cluster Management](../admin/cluster-management.md)).
 
 ---
