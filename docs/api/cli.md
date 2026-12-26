@@ -208,9 +208,9 @@ kiseki-admin access-key revoke <access-key-id>
 ```
 
 A tenant's S3 access keys
-([ADR-058](../decisions/adr/058-s3-access-keys.md)). **S3 does not ask for a
-key yet**, so a key has no effect so far. Only the tenant's own admin may use
-these commands (a certificate with the tenant's SAN and `OU=tenant-admin`).
+([ADR-058](../decisions/adr/058-s3-access-keys.md)). Over TLS S3 takes such a key
+or a tenant's certificate. Only the tenant's own admin may use these commands
+(a certificate with the tenant's SAN and `OU=tenant-admin`).
 
 Each takes `--control HOST:PORT[,HOST:PORT...] --ca PEM --cert PEM --key PEM`,
 or `KISEKI_CONTROL`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and

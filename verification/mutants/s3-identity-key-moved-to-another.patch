@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -156,7 +156,7 @@
+             return Ok(());
+         };
+         match keys.find(id).await? {
+-            Some((_, tenant)) if tenant == caller.tenant => Ok(()),
++            Some(_) => Ok(()),
+             _ => Err(AuthError::UnknownAccessKey.into()),
+         }
+     }

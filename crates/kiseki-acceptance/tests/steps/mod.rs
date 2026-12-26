@@ -45,6 +45,7 @@ pub mod pq_tls;
 pub mod protocol;
 pub mod raft;
 pub mod restart_recovery;
+pub mod s3_keys;
 pub mod small_file;
 pub mod smoke;
 pub mod split;

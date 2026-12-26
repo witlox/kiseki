@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -333,7 +333,7 @@
+ /// and is nobody there without a signature.
+ #[must_use]
+ pub fn every_tenant_surface_admits(cert_der: &[u8]) -> bool {
+-    names_a_tenant(cert_der).is_some_and(|names| !names || tenant_identity(cert_der).is_some())
++    names_a_tenant(cert_der).is_some()
+ }
+ 
+ /// Whether a certificate has a tenant SAN, however it is formed. `None` if it

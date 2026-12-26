@@ -1,0 +1,15 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -203,11 +203,11 @@
+             state.clone(),
+             perspective_layer::<G>,
+         ))
+-        .layer(axum::middleware::from_fn(question_layer))
+         .layer(axum::middleware::from_fn_with_state(
+             state.clone(),
+             identity_layer::<G>,
+         ))
++        .layer(axum::middleware::from_fn(question_layer))
+         .layer(metric_layer)
+         // S3 single-PUT cap. AWS allows 5 GiB per PutObject; clients
+         // chunk larger objects via multipart upload. axum's default

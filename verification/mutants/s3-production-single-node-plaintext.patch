@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -337,7 +337,7 @@
+ /// follower would fail. ADR-058 D3: a single node would serve S3 to anybody
+ /// who reaches it. Refuse to start instead, saying why.
+ fn production_tls_verdict(tls: bool, production: bool) -> Result<(), String> {
+-    if production && !tls {
++    if false && production && !tls {
+         return Err(
+             "the production profile needs TLS: without it S3 cannot tell who asks \
+              (ADR-058), and nodes cannot forward audit records to each other (D39a)"

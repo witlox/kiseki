@@ -99,6 +99,8 @@ pub struct KisekiWorld {
     pub cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State,
     /// GH #339: mTLS material for the I-Auth1 revocation scenarios.
     pub auth1_certs: Option<std::sync::Arc<steps::mtls_certs::MtlsCerts>>,
+    /// ADR-058: the access keys that a scenario has made.
+    pub s3_keys: steps::s3_keys::S3Keys,
 
     // --- Shared test state (used across step files) ---
     pub last_error: Option<String>,
@@ -182,6 +184,7 @@ impl KisekiWorld {
             native: world::native::NativeWorld::default(),
             cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State::default(),
             auth1_certs: None,
+            s3_keys: Default::default(),
             last_error: None,
             last_read_data: None,
             last_epoch: None,

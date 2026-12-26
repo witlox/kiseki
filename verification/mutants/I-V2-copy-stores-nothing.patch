@@ -1,7 +1,7 @@
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -572,7 +572,7 @@
-     let tenant_label = tenant_label_from_auth(auth_tenant);
+@@ -535,7 +535,7 @@
+     let peers = caller.redirects(&state.peer_s3_addrs);
  
      // Without a body it would store an empty object, or an empty part.
 -    if headers.contains_key("x-amz-copy-source") {

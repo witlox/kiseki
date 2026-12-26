@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -123,6 +123,9 @@
+         };
+         let certified = peer.and_then(|PeerTenant(tenant)| tenant);
+         // A signature that is there is judged, whatever the certificate says.
++        if let Some(tenant) = certified {
++            return Ok(Caller { tenant, signed: None });
++        }
+         let Some(claim) = crate::s3_auth::claim(method, uri, headers, now_ms)? else {
+             let tenant = certified.ok_or(Refusal::AccessDenied(
+                 "the request has no signature and no tenant's certificate",

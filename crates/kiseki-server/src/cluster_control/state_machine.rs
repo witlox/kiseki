@@ -931,6 +931,12 @@ impl ControlStateMachine {
         }
     }
 
+    /// ADR-058: whose the S3 access key `id` is, if there is one.
+    pub(crate) async fn access_key_tenant(&self, id: &str) -> Option<OrgId> {
+        let inner = self.inner.lock().await;
+        inner.access_keys.get(id).map(|key| key.tenant)
+    }
+
     /// ADR-058: `tenant`'s S3 access keys, by id.
     pub(crate) async fn access_keys_of(
         &self,

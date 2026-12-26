@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2367,7 +2367,8 @@
+ ) -> Result<(), GatewayError> {
+     let ns = new_namespace(tenant_id, namespace_id);
+     // Whoever checked before did so without a lock: two tenants can get here.
+-    let there = compositions.add_namespace_if_absent(ns.clone());
++    compositions.add_namespace(ns.clone());
++    let there: Option<kiseki_composition::namespace::Namespace> = None;
+     if there
+         .as_ref()
+         .is_some_and(|t| !same_tenant(t.tenant_id, tenant_id))

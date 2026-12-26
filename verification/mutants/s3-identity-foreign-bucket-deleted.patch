@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1621,7 +1621,7 @@
+     Path(bucket): Path<String>,
+ ) -> impl IntoResponse {
+     let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
+-    if buckets.get(&bucket) == Some(&caller.tenant) {
++    if buckets.contains_key(&bucket) {
+         buckets.remove(&bucket);
+         StatusCode::NO_CONTENT
+     } else {

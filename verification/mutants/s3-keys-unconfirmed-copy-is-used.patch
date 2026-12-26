@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -154,7 +154,7 @@
+             return Ok(None);
+         }
+         if !lookup.confirmed.is_recent() {
+-            lookup.confirm_now().await?;
++            let _ = lookup.confirm_now().await;
+         }
+         let state = lookup.store.state();
+         let mut tenant = state.access_key_tenant(id).await;

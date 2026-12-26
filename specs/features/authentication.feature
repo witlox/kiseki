@@ -51,6 +51,19 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     And a native TCP-framed request over TLS with the revoked certificate is refused
     And a native TCP-framed request over TLS with an unrevoked certificate is answered
 
+  # ADR-058: S3 over TLS takes a signature or a tenant's certificate, and
+  # the tenant is the key's. The client is curl, which signs by itself. The
+  # rows of D3 without a scenario are in crates/kiseki-gateway
+  # (src/s3_identity.rs and tests/s3_tls.rs). Mutants: s3-identity-*.
+  @integration @s3 @lemma:I-T1
+  Scenario: A client uses S3 with an access key until the tenant's admin revokes it (I-Auth5, I-T1)
+    Given a 3-node mTLS kiseki cluster
+    When the admins of two tenants make S3 access keys with kiseki-admin
+    Then a client that has only the first tenant's key stores an object and reads it from every node
+    And no node serves it without a key, with another secret, or to the other tenant's key
+    When the first tenant's admin revokes that key with kiseki-admin
+    Then every node refuses the key within 60 seconds, and still takes the tenant's other one
+
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
   # plaintext and unauthenticated: any host that reached it could speak

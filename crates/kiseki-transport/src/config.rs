@@ -36,6 +36,8 @@ enum ClientCheck {
     None,
     Role(&'static str),
     BootstrapTenant(kiseki_common::ids::OrgId),
+    /// None is asked for; one that is there names at most one tenant.
+    AnyTenantIfPresent,
 }
 
 impl TlsConfig {
@@ -179,6 +181,25 @@ impl TlsConfig {
         )
     }
 
+    /// ADR-058 D3, for S3, where a request can have a signature instead: a
+    /// client may come without a certificate. One that it presents is
+    /// verified as in [`Self::server_config_with_crl`], and has to meet
+    /// [`crate::roles::every_tenant_surface_admits`].
+    pub fn server_config_with_optional_tenant(
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        crl_pem: Option<&[u8]>,
+    ) -> Result<rustls::ServerConfig, TransportError> {
+        Self::server_config_for(
+            ca_pem,
+            cert_pem,
+            key_pem,
+            crl_pem,
+            ClientCheck::AnyTenantIfPresent,
+        )
+    }
+
     /// As [`Self::client_config`], and the server certificate must also
     /// carry `role`, so this client never talks to a peer of another
     /// role that answers at the address it dialled (GH #109: a key
@@ -242,6 +263,10 @@ impl TlsConfig {
             }
         }
 
+        if matches!(check, ClientCheck::AnyTenantIfPresent) {
+            verifier_builder = verifier_builder.allow_unauthenticated();
+        }
+
         let client_verifier = verifier_builder
             .build()
             .map_err(|e| TransportError::ConfigError(format!("client verifier: {e}")))?;
@@ -249,9 +274,12 @@ impl TlsConfig {
             ClientCheck::Role(role) => {
                 Arc::new(crate::roles::RoleClientVerifier::new(client_verifier, role))
             }
-            ClientCheck::BootstrapTenant(t) => Arc::new(
-                crate::roles::SingleTenantClientVerifier::new(client_verifier, t),
-            ),
+            ClientCheck::BootstrapTenant(t) => {
+                Arc::new(crate::roles::TenantClientVerifier::new(client_verifier, t))
+            }
+            ClientCheck::AnyTenantIfPresent => {
+                Arc::new(crate::roles::TenantClientVerifier::every(client_verifier))
+            }
             ClientCheck::None => client_verifier,
         };
 

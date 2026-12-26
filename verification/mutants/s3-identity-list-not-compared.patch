@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1357,7 +1357,7 @@
+     // are addressable by their URL key. That asymmetry would silently
+     // break GET/DELETE/LIST for the multipart-upload code path.
+     if let Some(upload_id) = params.upload_id {
+-        let parts = match listed_parts(&headers, body, caller.body()).await {
++        let parts = match listed_parts(&headers, body, SignedBody::Unsigned).await {
+             Ok(parts) => parts,
+             Err((status, code, why)) => return s3_error_response(status, code, &why),
+         };

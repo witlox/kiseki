@@ -16,6 +16,7 @@ use kiseki_view::ViewOps;
 use tonic::transport::{Certificate, Identity};
 
 use crate::config::{ServerConfig, TlsFiles};
+use kiseki_gateway::s3_identity::S3Access;
 
 /// ADR-038: each node's pNFS DS address, keyed by node id. Same rules as
 /// `compute_storage_ds_addrs`, which lists the same addresses unkeyed.
@@ -333,17 +334,32 @@ fn test_knob_verdict(production: bool, knobs: bool) -> Result<(), String> {
 /// D29a 2d-3c, following D39a: a production leader refuses a plaintext
 /// audit forward, so a production multi-node cluster without TLS could
 /// commit no follower's audit record, and every audited action on a
-/// follower would fail. Refuse to start instead, saying why.
-fn audit_transport_verdict(tls: bool, multi_node: bool, production: bool) -> Result<(), String> {
-    if production && multi_node && !tls {
+/// follower would fail. ADR-058 D3: a single node would serve S3 to anybody
+/// who reaches it. Refuse to start instead, saying why.
+fn production_tls_verdict(tls: bool, production: bool) -> Result<(), String> {
+    if production && !tls {
         return Err(
-            "a multi-node cluster under the production profile needs TLS: \
-                    audit records are forwarded to the audit-group leader, which \
-                    refuses a plaintext forward in production (D39a)"
+            "the production profile needs TLS: without it S3 cannot tell who asks \
+             (ADR-058), and nodes cannot forward audit records to each other (D39a)"
                 .into(),
         );
     }
     Ok(())
+}
+
+/// ADR-058 D3: whom S3 serves. Without TLS every request is `everybody`'s.
+/// With it a request shows whose it is, also on a server that has no
+/// control-plane group and so no access keys: there only a certificate does.
+fn s3_access(
+    tls: bool,
+    everybody: kiseki_common::ids::OrgId,
+    keys: impl FnOnce() -> Option<Arc<dyn kiseki_gateway::s3_identity::AccessKeys>>,
+) -> S3Access {
+    if !tls {
+        return S3Access::Everybody(everybody);
+    }
+    let none = || Arc::new(kiseki_gateway::s3_auth::AccessKeyStore::new()) as _;
+    S3Access::Judged(keys().unwrap_or_else(none))
 }
 
 /// Whether this node runs the multi-node Raft groups. One predicate for the
@@ -543,11 +559,11 @@ fn open_raw_devices(paths: &[String]) -> Vec<Result<Arc<dyn kiseki_block::Device
     paths.iter().map(open).collect()
 }
 
-/// The S3 and NFS listeners' TLS: as [`listener_tls`], and a client
+/// The NFS listener's TLS: as [`listener_tls`], and a client
 /// certificate naming a tenant other than `bootstrap` fails the
-/// handshake (I-T1). Both surfaces serve every request as the bootstrap
+/// handshake (I-T1). NFS serves every request as the bootstrap
 /// tenant (escalation 2026-12-15 row 1), so until 2026-12-22 another
-/// tenant's certificate read the bootstrap tenant's objects through them.
+/// tenant's certificate read the bootstrap tenant's objects through it.
 fn single_tenant_listener_tls(
     files: Option<&TlsFiles>,
     bootstrap: kiseki_common::ids::OrgId,
@@ -631,6 +647,8 @@ enum ListenerCheck {
     None,
     Role(&'static str),
     BootstrapTenant(kiseki_common::ids::OrgId),
+    /// S3: a certificate is optional, and any one tenant's will do.
+    AnyTenantIfPresent,
 }
 
 fn listener_tls_for(
@@ -668,6 +686,14 @@ fn listener_tls_for(
                 &key_pem,
                 crl_pem.as_deref(),
                 t,
+            )
+        }
+        ListenerCheck::AnyTenantIfPresent => {
+            kiseki_transport::TlsConfig::server_config_with_optional_tenant(
+                &ca_pem,
+                &cert_pem,
+                &key_pem,
+                crl_pem.as_deref(),
             )
         }
         ListenerCheck::None => kiseki_transport::TlsConfig::server_config_with_crl(
@@ -910,9 +936,8 @@ pub async fn run_main(
     // has none (review F1). Without a management listener, the fabric peers
     // as before.
     // D29a 2d-3c review F4: refused before this node joins any group.
-    audit_transport_verdict(
+    production_tls_verdict(
         cfg.tls.is_some(),
-        cfg.raft_peers.len() > 1,
         kiseki_common::profile::Profile::from_env()?.is_production(),
     )?;
     let admin_peers = crate::config::admin_forward_peers(
@@ -3338,17 +3363,22 @@ pub async fn run_main(
     // ticks the metric with the SigV4-resolved tenant label (S8).
     let s3_gw = kiseki_gateway::s3::S3Gateway::new(Arc::clone(&gw));
     let s3_peer_addrs = compute_s3_peer_addrs(&cfg.raft_peers, cfg.s3_addr);
+    let s3_access = s3_access(cfg.tls.is_some(), bootstrap_tenant, || {
+        let store = Arc::clone(cluster_control_store.as_ref()?);
+        let tenant_keys = Arc::clone(&tenant_key_cache);
+        let keys = crate::cluster_control::access_keys::S3Keys::new(store, tenant_keys);
+        Some(Arc::new(keys) as _)
+    });
     let s3_router = kiseki_gateway::s3_server::s3_router_with_peers(
         s3_gw,
-        bootstrap_tenant,
-        kiseki_gateway::s3_auth::AccessKeyStore::new(),
+        s3_access,
         Some(Arc::new(metrics.gateway_requests_total.clone())),
         Some(Arc::new(metrics.gateway_request_duration.clone())),
         s3_peer_addrs,
         Some(Arc::new(metrics.stale_leader_redirects_total.clone())),
     );
     let s3_addr = cfg.s3_addr;
-    let s3_tls = single_tenant_listener_tls(cfg.tls.as_ref(), bootstrap_tenant)
+    let s3_tls = listener_tls_for(cfg.tls.as_ref(), ListenerCheck::AnyTenantIfPresent)
         .map_err(|e| format!("S3 listener: {e}"))?;
     tokio::spawn(async move {
         kiseki_gateway::s3_server::run_s3_server(s3_addr, s3_router, s3_tls).await;
@@ -4868,9 +4898,23 @@ pub async fn run_advisory(
 mod startup_peer_verdict_tests {
     use super::{
         audit_forward_peers, audit_membership_verdict, audit_origin_fabric_id,
-        audit_transport_verdict, configured_audit_members, startup_peer_verdicts,
+        configured_audit_members, production_tls_verdict, s3_access, startup_peer_verdicts,
+        S3Access,
     };
     use crate::config::TlsFiles;
+    use kiseki_common::ids::OrgId;
+
+    /// ADR-058 D3: a server that has no access keys is not open to everybody.
+    #[tokio::test]
+    async fn s3_over_tls_judges_every_request() {
+        let tenant = OrgId(uuid::Uuid::from_u128(1));
+        let S3Access::Judged(keys) = s3_access(true, tenant, || None) else {
+            panic!("everybody is served");
+        };
+        assert_eq!(keys.find("KEY").await, Ok(None));
+        let open = s3_access(false, tenant, || None);
+        assert!(matches!(open, S3Access::Everybody(t) if t == tenant));
+    }
 
     fn files_with_fabric_cert(dir: &std::path::Path, fabric_id: &str) -> TlsFiles {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -4935,15 +4979,13 @@ mod startup_peer_verdict_tests {
         assert!(super::test_knob_verdict(false, true).is_ok());
     }
 
-    /// D29a 2d-3c: a production multi-node cluster without TLS refuses to
-    /// start, since its leader would refuse every follower's audit forward
-    /// (D39a). Dev, test, a single node, or TLS start.
+    /// D39a and ADR-058 D3: nothing serves in production without TLS, a
+    /// single node included.
     #[test]
-    fn a_production_cluster_without_tls_refuses_to_start() {
-        assert!(audit_transport_verdict(false, true, true).is_err());
-        assert_eq!(audit_transport_verdict(true, true, true), Ok(()));
-        assert_eq!(audit_transport_verdict(false, false, true), Ok(()));
-        assert_eq!(audit_transport_verdict(false, true, false), Ok(()));
+    fn production_without_tls_refuses_to_start() {
+        assert!(production_tls_verdict(false, true).is_err());
+        assert_eq!(production_tls_verdict(true, true), Ok(()));
+        assert_eq!(production_tls_verdict(false, false), Ok(()));
     }
 
     /// The audit origin is the host of this node's own Raft peer entry,

@@ -159,6 +159,9 @@ mod s3_body;
 mod s3_list;
 
 #[cfg(feature = "s3")]
+pub mod s3_identity;
+
+#[cfg(feature = "s3")]
 pub mod s3_server;
 
 /// Native gRPC `GatewayDataService` (ADR-042). Off behind the `native`

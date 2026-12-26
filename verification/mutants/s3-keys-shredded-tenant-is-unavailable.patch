@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -169,7 +169,6 @@
+         let keys = lookup.tenant_keys.tenant(tenant).await;
+         match keys.and_then(|keys| keys.access_key_secret(tenant, id)) {
+             Ok(secret) => Ok(Some((secret, tenant))),
+-            Err(DeltaCodecError::TenantShredded) => Ok(None),
+             Err(e) => {
+                 tracing::warn!(error = %e, "S3: the secret of an access key is not to be had");
+                 Err(KeysUnavailable)

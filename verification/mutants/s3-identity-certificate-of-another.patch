@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -135,7 +135,7 @@
+         let id = claim.access_key();
+         let (secret, tenant) = keys.find(id).await?.ok_or(AuthError::UnknownAccessKey)?;
+         let body = claim.verify(&secret)?;
+-        if certified.is_some_and(|other| other != tenant) {
++        if false {
+             return Err(Refusal::AccessDenied(
+                 "the access key is not of the certificate's tenant",
+             ));

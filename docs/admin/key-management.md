@@ -275,10 +275,12 @@ or not it can be recorded, and its record follows.
 
 A tenant's admin makes and revokes S3 access keys with
 [`kiseki-admin access-key`](../api/cli.md#access-key)
-([ADR-058](../decisions/adr/058-s3-access-keys.md)). S3 does not ask for a key
-yet. The control plane keeps a key's id and tenant, never its secret, which is
+([ADR-058](../decisions/adr/058-s3-access-keys.md)). Over TLS S3 takes
+such a key or a tenant's certificate
+([S3 API](../guide/s3-api.md#authentication)). The control plane keeps a key's id and tenant, never its secret, which is
 derived from the tenant's root key and the id. So after a shred of the
-tenant none of its access keys works, though `list` still shows them, and a
+tenant its access keys stop working as soon as a node drops the root key from
+memory (`KISEKI_TENANT_KEY_TTL_SECS`, 60 s by default and 300 s at most), though `list` still shows them, and a
 lost secret can't be shown again: make a new key and
 revoke the old one. Each change is recorded in the tenant's audit trail before
 it is made.

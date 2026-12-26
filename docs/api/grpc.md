@@ -118,7 +118,7 @@ cluster admin is refused with `PERMISSION_DENIED`. Only the node that leads the
 control plane answers; the others return `FAILED_PRECONDITION`.
 `CreateAccessKey` returns the secret once. If it fails in any other way, a key
 may have been recorded whose secret nobody has: list the keys, and revoke it.
-S3 does not ask for a key yet
+Over TLS S3 takes such a key or a tenant's certificate
 ([ADR-058](../decisions/adr/058-s3-access-keys.md)).
 
 Apart from `RevokeAccessKey` there are no delete RPCs, and there are no

@@ -3,16 +3,16 @@
 //! Maps S3 REST API to `GatewayOps`. Runs as a separate listener
 //! alongside the gRPC data-path server (ADR-019).
 //!
-//! MVP: PUT/GET/HEAD/DELETE on `/:bucket/:key`. No `SigV4` auth.
-//! Supports optional mTLS when TLS files are configured.
+//! Whose a request is says [`crate::s3_identity`], in a layer around all
+//! others; each handler acts for that tenant.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, put};
@@ -25,19 +25,17 @@ use crate::s3::{
     AbortMultipartUploadRequest, CompleteMultipartUploadRequest, CreateMultipartUploadRequest,
     DeleteObjectRequest, GetObjectRequest, PutObjectRequest, S3Gateway, UploadPartRequest,
 };
-use crate::s3_auth::{AccessKeyStore, SignedBody};
+use crate::s3_auth::SignedBody;
+use crate::s3_identity::{Caller, PeerTenant, Refusal, S3Access};
 use kiseki_common::locks::LockOrDie;
 
 /// Shared state for S3 HTTP handlers.
 struct S3State<G: GatewayOps> {
     gateway: S3Gateway<G>,
-    /// Fallback tenant for unauthenticated requests (dev mode).
-    fallback_tenant: OrgId,
-    /// Access key store for `SigV4` authentication.
-    #[allow(dead_code)] // wired when per-request auth middleware is added
-    key_store: AccessKeyStore,
-    /// In-memory bucket registry (namespace mapping).
-    buckets: Mutex<HashSet<String>>,
+    /// Who may ask, and as whom.
+    access: S3Access,
+    /// The buckets that this node saw made, and whose each is.
+    buckets: Mutex<HashMap<String, OrgId>>,
     /// Optional `kiseki_gateway_requests_total{method,status}`
     /// counter. Wired by the runtime so `/metrics` scrapes reflect
     /// every PUT/GET/HEAD/DELETE/LIST. Tests + library users
@@ -71,8 +69,8 @@ impl<G: GatewayOps> S3State<G> {
     /// Bumps `kiseki_gateway_requests_total{method, status}` and
     /// observes `kiseki_gateway_request_duration_seconds{method}`.
     /// `status` is the numeric HTTP status as a string ("200", "412",
-    /// "500") — keeps cardinality bounded even with arbitrary client
-    /// behavior. Either metric being absent is a no-op.
+    /// "500"), and `method` one of [`method_label`]'s, so there are few of
+    /// both whatever a client sends. Either metric being absent is a no-op.
     fn record_request(&self, method: &str, status: u16, duration: std::time::Duration) {
         if let Some(c) = self.requests_total_metric.as_ref() {
             c.with_label_values(&[method, &status.to_string()]).inc();
@@ -84,96 +82,84 @@ impl<G: GatewayOps> S3State<G> {
     }
 }
 
-impl<G: GatewayOps> S3State<G> {
-    /// Step C gate-1 finding S8 — resolve the `SigV4`-authenticated
-    /// tenant ID for use as the
-    /// `kiseki_native_topology_stale_leader_redirects_total{tenant=…}`
-    /// label. Returns `Some(OrgId)` only when `SigV4` actually
-    /// validated the request; the fallback tenant from dev-mode key-
-    /// store-empty is reported as `None` so the metric distinguishes
-    /// "anonymous / no auth" from "tenant X was authenticated by
-    /// `SigV4`". The `tenant_label_from_auth` helper below maps the
-    /// `Option` to the final string label.
-    fn resolve_auth_tenant(
-        &self,
-        method: &axum::http::Method,
-        uri: &axum::http::Uri,
-        headers: &HeaderMap,
-    ) -> Option<OrgId> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let now_ms = now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let claim = crate::s3_auth::claim(method, uri, headers, now_ms).ok()??;
-        let (secret, tenant) = self.key_store.lookup(claim.access_key())?;
-        claim.verify(secret).ok().map(|_| tenant)
+/// A metric keeps every label it was ever given, and a method can be any
+/// word, from a client that nobody knows yet.
+fn method_label(method: &axum::http::Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "PUT" => "PUT",
+        "POST" => "POST",
+        "DELETE" => "DELETE",
+        _ => "other",
     }
 }
 
-/// Build an axum router for the S3 API.
-///
-/// Every request is `fallback_tenant`'s. A signature only labels a metric
-/// (ADR-058, steps 3 and 4, will ask for one).
+/// The node's clock, in milliseconds since 1970.
+fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn refused(refusal: &Refusal) -> axum::response::Response {
+    let (status, code, why) = refusal.answer();
+    let mut answer = s3_error_response(status, code, why);
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let soon = axum::http::HeaderValue::from_static("5");
+        answer
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, soon);
+    }
+    answer
+}
+
+/// ADR-058 D3: says whose the request is, or refuses it. Around every layer
+/// that acts on a request, and before its body is read.
+async fn identity_layer<G: GatewayOps + Send + Sync + 'static>(
+    State(state): State<Arc<S3State<G>>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let peer = req.extensions().get::<PeerTenant>().copied();
+    let head = (req.method(), req.uri(), req.headers());
+    match state.access.caller(head, peer, now_ms()).await {
+        Ok(caller) => {
+            req.extensions_mut().insert(caller);
+            next.run(req).await
+        }
+        Err(refusal) => {
+            tracing::warn!(code = refusal.answer().1, "S3: a request was refused");
+            refused(&refusal)
+        }
+    }
+}
+
+/// The S3 API for one tenant: every request is `tenant`'s, signed or not.
 pub fn s3_router<G: GatewayOps + Send + Sync + 'static>(
     gateway: S3Gateway<G>,
-    fallback_tenant: OrgId,
+    tenant: OrgId,
 ) -> Router {
-    s3_router_full(gateway, fallback_tenant, AccessKeyStore::new(), None, None)
+    let access = S3Access::Everybody(tenant);
+    s3_router_with_peers(gateway, access, None, None, HashMap::new(), None)
 }
 
-/// Build an axum router with an explicit access key store.
-pub fn s3_router_with_keys<G: GatewayOps + Send + Sync + 'static>(
-    gateway: S3Gateway<G>,
-    fallback_tenant: OrgId,
-    key_store: AccessKeyStore,
-) -> Router {
-    s3_router_full(gateway, fallback_tenant, key_store, None, None)
-}
-
-/// Build an axum router with an access key store, a wired counter for
-/// `kiseki_gateway_requests_total`, and a wired histogram for
-/// `kiseki_gateway_request_duration_seconds`. The runtime passes both;
-/// tests pass `None`. Without the wiring the metrics stay at zero
-/// observations under load — the 2026-05-02 / 05-04 GCP perf clusters
-/// both saw this and the read-path latency stayed invisible.
-pub fn s3_router_full<G: GatewayOps + Send + Sync + 'static>(
-    gateway: S3Gateway<G>,
-    fallback_tenant: OrgId,
-    key_store: AccessKeyStore,
-    requests_total: Option<Arc<prometheus::IntCounterVec>>,
-    request_duration: Option<Arc<prometheus::HistogramVec>>,
-) -> Router {
-    s3_router_with_peers(
-        gateway,
-        fallback_tenant,
-        key_store,
-        requests_total,
-        request_duration,
-        std::collections::HashMap::new(),
-        None,
-    )
-}
-
-/// ADR-008 rev 2 / ADR-014 — full constructor with peer-map for the
-/// `307` redirect target resolution and the new
-/// `kiseki_native_topology_stale_leader_redirects_total` counter.
-///
-/// `peer_s3_addrs` maps `NodeId → "host:port"`. Empty in dev / test;
+/// The S3 API for whom `access` admits. `peer_s3_addrs` has where each node
+/// serves S3 (ADR-008 rev 2, ADR-014);
 /// the 307 path falls back to 503 when the leader hint can't be
 /// resolved.
 #[allow(clippy::implicit_hasher)] // HashMap default hasher is fine for the small peer map
 pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
     gateway: S3Gateway<G>,
-    fallback_tenant: OrgId,
-    key_store: AccessKeyStore,
+    access: S3Access,
     requests_total: Option<Arc<prometheus::IntCounterVec>>,
     request_duration: Option<Arc<prometheus::HistogramVec>>,
-    peer_s3_addrs: std::collections::HashMap<u64, String>,
+    peer_s3_addrs: HashMap<u64, String>,
     stale_leader_redirects_total: Option<Arc<prometheus::IntCounterVec>>,
 ) -> Router {
     let state = Arc::new(S3State {
         gateway,
-        fallback_tenant,
-        key_store,
-        buckets: Mutex::new(HashSet::new()),
+        access,
+        buckets: Mutex::new(HashMap::new()),
         requests_total_metric: requests_total,
         request_duration_metric: request_duration,
         peer_s3_addrs,
@@ -192,10 +178,10 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
         move |req: axum::extract::Request, next: axum::middleware::Next| {
             let metric_state = metric_state.clone();
             async move {
-                let method = req.method().as_str().to_owned();
+                let method = method_label(req.method());
                 let started = std::time::Instant::now();
                 let response = next.run(req).await;
-                metric_state.record_request(&method, response.status().as_u16(), started.elapsed());
+                metric_state.record_request(method, response.status().as_u16(), started.elapsed());
                 response
             }
         },
@@ -231,6 +217,10 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
             perspective_layer::<G>,
         ))
         .layer(axum::middleware::from_fn(question_layer))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            identity_layer::<G>,
+        ))
         .layer(metric_layer)
         // S3 single-PUT cap. AWS allows 5 GiB per PutObject; clients
         // chunk larger objects via multipart upload. axum's default
@@ -456,16 +446,11 @@ fn leader_unavailable_response(
     resp
 }
 
-/// Map a `SigV4`-resolved tenant `Option<OrgId>` to the metric label
-/// used by `kiseki_native_topology_stale_leader_redirects_total`:
-/// `"<uuid>"` for an authenticated tenant, `"unauthenticated"` for
-/// no `SigV4` or a failed validation. Replaces the legacy
-/// `"unknown"` placeholder (Step C gate-1 S8).
-fn tenant_label_from_auth(resolved: Option<OrgId>) -> String {
-    match resolved {
-        Some(t) => t.0.to_string(),
-        None => "unauthenticated".to_owned(),
-    }
+/// The tenant in a metric's label: `"unauthenticated"` where nobody shows who
+/// they are, which is without TLS.
+fn tenant_label(caller: &Caller) -> String {
+    let known = caller.known_as().map(|tenant| tenant.0.to_string());
+    known.unwrap_or_else(|| "unauthenticated".to_owned())
 }
 
 /// The response for a gateway error no handler arm claims.
@@ -500,7 +485,10 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
         GatewayError::InvalidArgument(msg) => {
             s3_error_response(axum::http::StatusCode::BAD_REQUEST, "InvalidArgument", &msg)
         }
-        GatewayError::NamespaceNotFound(_) => no_such_bucket(),
+        // Another tenant's bucket is answered as one that is not there (I-T1).
+        GatewayError::NamespaceNotFound(_) | GatewayError::AuthenticationFailed(_) => {
+            no_such_bucket()
+        }
         other => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             other.to_string(),
@@ -538,6 +526,7 @@ struct PutParams {
 #[allow(clippy::too_many_lines)] // S8 tenant resolution + 307 arms across UploadPart + PutObject
 async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<PutParams>,
@@ -545,32 +534,36 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     body: Bytes,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
-    let request_scheme = request_scheme_from_uri_and_headers(&original_uri, &headers);
+    let request_scheme = request_scheme(&caller, &original_uri, &headers);
     let request_path_and_query = original_uri
         .path_and_query()
         .map_or_else(|| format!("/{bucket}/{key}"), |pq| pq.as_str().to_owned());
 
-    // S8 — resolve SigV4 tenant up front so the 307 helper can label
-    // the metric with the real tenant UUID instead of the legacy
-    // `"unknown"` placeholder. Anonymous / failed-auth requests
-    // produce `None` → `"unauthenticated"`.
-    let auth_tenant = state.resolve_auth_tenant(&axum::http::Method::PUT, &original_uri, &headers);
-    let tenant_label = tenant_label_from_auth(auth_tenant);
+    let tenant_label = tenant_label(&caller);
+    let peers = caller.redirects(&state.peer_s3_addrs);
 
     // Without a body it would store an empty object, or an empty part.
     if headers.contains_key("x-amz-copy-source") {
         return not_implemented("copying an object is not supported");
     }
 
-    let body = match crate::s3_body::object_bytes(&headers, body, SignedBody::Unsigned) {
-        Ok(body) => body,
-        Err((status, code, why)) => return s3_error_response(status, code, &why),
+    // The hash of a large body takes seconds.
+    let (asked, signed) = (headers.clone(), caller.body());
+    let judged =
+        tokio::task::spawn_blocking(move || crate::s3_body::object_bytes(&asked, body, signed));
+    let body = match judged.await {
+        Ok(Ok(body)) => body,
+        Ok(Err((status, code, why))) => return s3_error_response(status, code, &why),
+        Err(e) => return gateway_error_fallback(GatewayError::Upstream(e.to_string())),
     };
+    if let Err(refusal) = state.access.still(&caller).await {
+        return refused(&refusal);
+    }
 
     // If uploadId + partNumber present, this is UploadPart.
     if let (Some(upload_id), Some(part_number)) = (params.upload_id, params.part_number) {
         let req = UploadPartRequest {
-            tenant_id: state.fallback_tenant,
+            tenant_id: caller.tenant,
             namespace_id: ns_id,
             upload_id,
             part_number,
@@ -593,7 +586,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
                 &request_path_and_query,
                 shard_id,
                 leader_hint,
-                &state.peer_s3_addrs,
+                peers,
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
@@ -606,7 +599,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
                 &request_path_and_query,
                 shard_id,
                 Some(leader_node_id.0),
-                &state.peer_s3_addrs,
+                peers,
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
@@ -646,7 +639,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     let result = state
         .gateway
         .put_object(PutObjectRequest {
-            tenant_id: state.fallback_tenant,
+            tenant_id: caller.tenant,
             namespace_id: ns_id,
             body: body.to_vec(),
             content_type,
@@ -687,7 +680,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
             &request_path_and_query,
             shard_id,
             leader_hint,
-            &state.peer_s3_addrs,
+            peers,
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
@@ -710,7 +703,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
             &request_path_and_query,
             shard_id,
             Some(leader_node_id.0),
-            &state.peer_s3_addrs,
+            peers,
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
@@ -720,13 +713,18 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
 
 /// ADR-008 rev 2 / adversary finding S3 — resolve the request's
 /// URI scheme to preserve TLS / non-TLS in the 307 redirect
-/// Location header. Falls back to:
+/// Location header. Over TLS it is "https", whatever a header says
+/// (ADR-058 D3): the client would send its body again in the clear.
+/// Without TLS it falls back to:
 ///   1. `original_uri.scheme_str()` — set when the gateway sits
 ///      behind a TLS-terminating proxy that forwards `X-Forwarded-Proto`
 ///      *as* the scheme. Axum exposes the parsed URI here.
 ///   2. `X-Forwarded-Proto` header (standard reverse-proxy convention).
 ///   3. "http" — sane default for plain-listener deploys.
-fn request_scheme_from_uri_and_headers(uri: &axum::http::Uri, headers: &HeaderMap) -> String {
+fn request_scheme(caller: &Caller, uri: &axum::http::Uri, headers: &HeaderMap) -> String {
+    if caller.over_tls() {
+        return "https".to_owned();
+    }
     if let Some(scheme) = uri.scheme_str() {
         return scheme.to_owned();
     }
@@ -857,7 +855,7 @@ fn last_modified(written_ms: Option<u64>) -> Option<axum::http::HeaderValue> {
 ///      it, fall back to treating it as a `composition_id` directly.
 async fn read_by_key<G, T, R>(
     state: &S3State<G>,
-    ns_id: NamespaceId,
+    (tenant, ns_id): (OrgId, NamespaceId),
     key: &str,
     read: impl Fn(CompositionId) -> R,
 ) -> Result<Option<(CompositionId, T)>, GatewayError>
@@ -865,7 +863,6 @@ where
     G: GatewayOps + Send + Sync + 'static,
     R: std::future::Future<Output = Result<T, GatewayError>>,
 {
-    let tenant = state.fallback_tenant;
     let lookup = || state.gateway.lookup_object_by_name(tenant, ns_id, key);
     let named = crate::ops::read_named(lookup, &read).await?;
     if named.is_some() {
@@ -875,12 +872,18 @@ where
         return Ok(None);
     };
     let id = CompositionId(id);
-    read(id).await.map(|answer| Some((id, answer)))
+    match read(id).await {
+        Ok(answer) => Ok(Some((id, answer))),
+        // Another tenant's: as if there were none (I-T1).
+        Err(GatewayError::AuthenticationFailed(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
 async fn get_object<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     Path((bucket, key)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
@@ -888,7 +891,7 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
     let read = |id: CompositionId| {
         let unmet = read_condition_unmet(&headers, &format!("\"{}\"", id.0));
         let gateway = &state.gateway;
-        let tenant_id = state.fallback_tenant;
+        let tenant_id = caller.tenant;
         async move {
             if let Some(status) = unmet {
                 return Ok(Err(status));
@@ -901,12 +904,12 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
             gateway.get_object(request).await.map(Ok)
         }
     };
-    let (comp_id, answer) = match read_by_key(&state, ns_id, &key, read).await {
+    let (comp_id, answer) = match read_by_key(&state, (caller.tenant, ns_id), &key, read).await {
         Ok(Some(found)) => found,
-        Ok(None) => return (StatusCode::NOT_FOUND, "object not found").into_response(),
         // Clause (R): only the store saying there is no such object is "no
         // such key". One whose data cannot be read is not absent.
-        Err(GatewayError::NotFound(_) | GatewayError::NamespaceNotFound(_)) => {
+        // I-T1: another tenant's object is told no differently.
+        Ok(None) | Err(GatewayError::NotFound(_) | GatewayError::NamespaceNotFound(_)) => {
             return s3_error_response(
                 StatusCode::NOT_FOUND,
                 "NoSuchKey",
@@ -1089,20 +1092,21 @@ fn s3_error_response(status: StatusCode, code: &str, message: &str) -> axum::res
 
 async fn head_object<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     Path((bucket, key)): Path<(String, String)>,
     asked: HeaderMap,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
     let read = |composition_id| {
         state.gateway.get_object(GetObjectRequest {
-            tenant_id: state.fallback_tenant,
+            tenant_id: caller.tenant,
             namespace_id: ns_id,
             composition_id,
         })
     };
     // I-CS2 / clause (R): a node that cannot answer says so, never
     // "absent". Nor does a failed lookup (I-L7).
-    match read_by_key(&state, ns_id, &key, read).await {
+    match read_by_key(&state, (caller.tenant, ns_id), &key, read).await {
         Ok(Some((id, resp))) => {
             let etag = format!("\"{}\"", id.0);
             let unmet = read_condition_unmet(&asked, &etag);
@@ -1171,40 +1175,42 @@ pub(crate) fn xml_text(text: &str) -> String {
 /// The most that a list of 10,000 parts can take, with checksums.
 const MAX_PART_LIST: usize = 4 * 1024 * 1024;
 
-/// What an S3 client is told whose `CompleteMultipartUpload` is not taken.
-type ListError = (StatusCode, &'static str, &'static str);
-const MALFORMED: ListError = (
-    StatusCode::BAD_REQUEST,
-    "MalformedXML",
-    "the list of parts cannot be read",
-);
+/// What a client is told whose `CompleteMultipartUpload` is not taken.
+fn malformed() -> crate::s3_body::Wrong {
+    let why = "the list of parts cannot be read";
+    (StatusCode::BAD_REQUEST, "MalformedXML", why.into())
+}
 
 /// The parts in the body of a `CompleteMultipartUpload`, or the S3 error for
 /// it. `None` if there is no body: all parts then.
 async fn listed_parts(
     headers: &HeaderMap,
     body: axum::body::Body,
-) -> Result<Option<Vec<ListedPart>>, ListError> {
+    signed: SignedBody,
+) -> Result<Option<Vec<ListedPart>>, crate::s3_body::Wrong> {
     // Ignored, it would replace what the client wants to keep.
     if has_condition(headers) {
         return Err((
             StatusCode::NOT_IMPLEMENTED,
             "NotImplemented",
-            "a condition on a multipart upload is not supported",
+            "a condition on a multipart upload is not supported".into(),
         ));
     }
     let body = axum::body::to_bytes(body, MAX_PART_LIST).await;
-    let body = body.map_err(|_| MALFORMED)?;
+    let body = body.map_err(|_| malformed())?;
+    let body = crate::s3_body::object_bytes(headers, body, signed)?;
     if body.is_empty() {
         return Ok(None);
     }
-    let text = std::str::from_utf8(&body).map_err(|_| MALFORMED)?;
-    let parts = read_list(text).filter(|p| !p.is_empty()).ok_or(MALFORMED)?;
+    let text = std::str::from_utf8(&body).map_err(|_| malformed())?;
+    let parts = read_list(text)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(malformed)?;
     if !parts.windows(2).all(|two| two[0].number < two[1].number) {
         return Err((
             StatusCode::BAD_REQUEST,
             "InvalidPartOrder",
-            "the parts are not in the order of their numbers",
+            "the parts are not in the order of their numbers".into(),
         ));
     }
     Ok(Some(parts))
@@ -1293,6 +1299,7 @@ struct PostParams {
 
 async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<PostParams>,
@@ -1300,50 +1307,42 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     body: axum::body::Body,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
-    let request_scheme = request_scheme_from_uri_and_headers(&original_uri, &headers);
+    let request_scheme = request_scheme(&caller, &original_uri, &headers);
     let request_path_and_query = original_uri
         .path_and_query()
         .map_or_else(|| format!("/{bucket}/{key}"), |pq| pq.as_str().to_owned());
 
-    // S8 — resolve SigV4 tenant up front so the 307 helper labels the
-    // metric with the real tenant UUID instead of `"unknown"`.
-    let auth_tenant = state.resolve_auth_tenant(&axum::http::Method::POST, &original_uri, &headers);
-    let tenant_label = tenant_label_from_auth(auth_tenant);
+    let tenant_label = tenant_label(&caller);
+    let peers = caller.redirects(&state.peer_s3_addrs);
 
-    let refused = |e| match e {
-        GatewayError::LeaderUnavailable {
-            shard_id,
-            leader_hint,
-        } => leader_unavailable_response(
+    let refused = |e| {
+        let (shard_id, leader) = match e {
+            GatewayError::LeaderUnavailable {
+                shard_id,
+                leader_hint,
+            } => (shard_id, leader_hint),
+            GatewayError::ForwardToLeader {
+                shard_id,
+                leader_node_id,
+            } => (shard_id, Some(leader_node_id.0)),
+            e => return gateway_error_fallback(e),
+        };
+        leader_unavailable_response(
             &axum::http::Method::POST,
             &request_scheme,
             &request_path_and_query,
             shard_id,
-            leader_hint,
-            &state.peer_s3_addrs,
+            leader,
+            peers,
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
-        ),
-        GatewayError::ForwardToLeader {
-            shard_id,
-            leader_node_id,
-        } => leader_unavailable_response(
-            &axum::http::Method::POST,
-            &request_scheme,
-            &request_path_and_query,
-            shard_id,
-            Some(leader_node_id.0),
-            &state.peer_s3_addrs,
-            state.stale_leader_redirects_total.as_deref(),
-            &tenant_label,
-        ),
-        e => gateway_error_fallback(e),
+        )
     };
 
     // POST ?uploads → CreateMultipartUpload
     if params.uploads.is_some() {
         let req = CreateMultipartUploadRequest {
-            tenant_id: state.fallback_tenant,
+            tenant_id: caller.tenant,
             namespace_id: ns_id,
         };
         return match state.gateway.create_multipart_upload(&req).await {
@@ -1371,12 +1370,15 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     // are addressable by their URL key. That asymmetry would silently
     // break GET/DELETE/LIST for the multipart-upload code path.
     if let Some(upload_id) = params.upload_id {
-        let parts = match listed_parts(&headers, body).await {
+        let parts = match listed_parts(&headers, body, caller.body()).await {
             Ok(parts) => parts,
-            Err((status, code, why)) => return s3_error_response(status, code, why),
+            Err((status, code, why)) => return s3_error_response(status, code, &why),
         };
+        if let Err(refusal) = state.access.still(&caller).await {
+            return self::refused(&refusal);
+        }
         let req = CompleteMultipartUploadRequest {
-            tenant_id: state.fallback_tenant,
+            tenant_id: caller.tenant,
             namespace_id: ns_id,
             upload_id,
             key: Some(key.clone()),
@@ -1420,22 +1422,21 @@ struct DeleteParams {
 
 async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<DeleteParams>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
-    let request_scheme = request_scheme_from_uri_and_headers(&original_uri, &headers);
+    let request_scheme = request_scheme(&caller, &original_uri, &headers);
     let request_path_and_query = original_uri
         .path_and_query()
         .map_or_else(|| format!("/{bucket}/{key}"), |pq| pq.as_str().to_owned());
 
-    // S8 — resolve SigV4 tenant up front so the 307 helper labels the
-    // metric with the real tenant UUID instead of `"unknown"`.
     let method = axum::http::Method::DELETE;
-    let auth_tenant = state.resolve_auth_tenant(&method, &original_uri, &headers);
-    let tenant_label = tenant_label_from_auth(auth_tenant);
+    let tenant_label = tenant_label(&caller);
+    let peers = caller.redirects(&state.peer_s3_addrs);
 
     let refused = |e| match e {
         GatewayError::LeaderUnavailable {
@@ -1447,7 +1448,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
             &request_path_and_query,
             shard_id,
             leader_hint,
-            &state.peer_s3_addrs,
+            peers,
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
@@ -1460,7 +1461,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
             &request_path_and_query,
             shard_id,
             Some(leader_node_id.0),
-            &state.peer_s3_addrs,
+            peers,
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
@@ -1470,7 +1471,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     // DELETE ?uploadId=X → AbortMultipartUpload
     if let Some(upload_id) = params.upload_id {
         let upload = AbortMultipartUploadRequest {
-            tenant_id: state.fallback_tenant,
+            tenant_id: caller.tenant,
             namespace_id: ns_id,
             upload_id,
         };
@@ -1493,7 +1494,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     // S3 DELETE is idempotent — a no-op on missing keys returns 204.
     let deleted = match state
         .gateway
-        .delete_by_name(state.fallback_tenant, ns_id, &key)
+        .delete_by_name(caller.tenant, ns_id, &key)
         .await
     {
         Ok(true) => Ok(()),
@@ -1502,7 +1503,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
                 state
                     .gateway
                     .delete_object(DeleteObjectRequest {
-                        tenant_id: state.fallback_tenant,
+                        tenant_id: caller.tenant,
                         namespace_id: ns_id,
                         composition_id: CompositionId(u),
                     })
@@ -1514,9 +1515,13 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     };
 
     match deleted {
-        Ok(()) | Err(GatewayError::NotFound(_) | GatewayError::NamespaceNotFound(_)) => {
-            StatusCode::NO_CONTENT.into_response()
-        }
+        // Another tenant's object is answered as one that is not there (I-T1).
+        Ok(())
+        | Err(
+            GatewayError::NotFound(_)
+            | GatewayError::NamespaceNotFound(_)
+            | GatewayError::AuthenticationFailed(_),
+        ) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refused(e),
     }
 }
@@ -1526,26 +1531,25 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
 /// `PUT /<bucket>` — create a bucket. Returns 200 or 409.
 async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     Path(bucket): Path<String>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    let request_scheme = request_scheme_from_uri_and_headers(&original_uri, &headers);
+    let request_scheme = request_scheme(&caller, &original_uri, &headers);
     let request_path_and_query = original_uri
         .path_and_query()
         .map_or_else(|| format!("/{bucket}"), |pq| pq.as_str().to_owned());
 
-    // S8 — resolve SigV4 tenant up front so the 307 helper labels the
-    // metric with the real tenant UUID instead of `"unknown"`.
-    let auth_tenant = state.resolve_auth_tenant(&axum::http::Method::PUT, &original_uri, &headers);
-    let tenant_label = tenant_label_from_auth(auth_tenant);
+    let tenant_label = tenant_label(&caller);
+    let peers = caller.redirects(&state.peer_s3_addrs);
 
     // Existence check first — if the bucket name is already cached
     // we never touch the namespace path. Scope the MutexGuard so it
     // is dropped before any `.await` point.
     {
         let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-        if buckets.contains(&bucket) {
+        if buckets.contains_key(&bucket) {
             return s3_error_response(
                 StatusCode::CONFLICT,
                 "BucketAlreadyExists",
@@ -1564,11 +1568,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
     // the 404s and the bug looked like a perf measurement until a
     // canary HEAD revealed empty objects.
     let ns_id = namespace_from_bucket(&bucket);
-    if let Err(e) = state
-        .gateway
-        .ensure_namespace(state.fallback_tenant, ns_id)
-        .await
-    {
+    if let Err(e) = state.gateway.ensure_namespace(caller.tenant, ns_id).await {
         return match e {
             GatewayError::LeaderUnavailable {
                 shard_id,
@@ -1579,7 +1579,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
                 &request_path_and_query,
                 shard_id,
                 leader_hint,
-                &state.peer_s3_addrs,
+                peers,
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
@@ -1592,7 +1592,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
                 &request_path_and_query,
                 shard_id,
                 Some(leader_node_id.0),
-                &state.peer_s3_addrs,
+                peers,
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
@@ -1607,13 +1607,14 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
     }
 
     // Namespace is registered (locally + replicated). Now claim the
-    // name. A concurrent `create_bucket` for the same name racing
-    // through `ensure_namespace` is benign because `add_namespace` is
-    // idempotent on the namespace-id; whichever caller wins the
-    // `buckets.insert` race below returns 200, the other returns 409.
+    // name. Of two tenants that ask for it at once `ensure_namespace`
+    // refuses one; of two requests of one tenant the second gets 409.
     let inserted = {
         let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-        buckets.insert(bucket)
+        let place = buckets.entry(bucket);
+        let free = matches!(place, std::collections::hash_map::Entry::Vacant(_));
+        place.or_insert(caller.tenant);
+        free
     };
 
     if inserted {
@@ -1630,10 +1631,12 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
 /// `DELETE /<bucket>` — delete a bucket. Returns 204 or 404.
 async fn delete_bucket<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     Path(bucket): Path<String>,
 ) -> impl IntoResponse {
     let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-    if buckets.remove(&bucket) {
+    if buckets.get(&bucket) == Some(&caller.tenant) {
+        buckets.remove(&bucket);
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -1643,10 +1646,11 @@ async fn delete_bucket<G: GatewayOps + Send + Sync + 'static>(
 /// `HEAD /<bucket>` — check bucket existence. Returns 200 or 404.
 async fn head_bucket<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     Path(bucket): Path<String>,
 ) -> impl IntoResponse {
     let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-    if buckets.contains(&bucket) {
+    if buckets.get(&bucket) == Some(&caller.tenant) {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
@@ -1656,6 +1660,7 @@ async fn head_bucket<G: GatewayOps + Send + Sync + 'static>(
 /// `GET /` — list all buckets. Returns XML `<ListAllMyBucketsResult>`.
 async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
 ) -> impl IntoResponse {
     let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
 
@@ -1664,7 +1669,8 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
          <ListAllMyBucketsResult>\
          <Buckets>",
     );
-    let mut sorted: Vec<&String> = buckets.iter().collect();
+    let own = buckets.iter().filter(|(_, owner)| **owner == caller.tenant);
+    let mut sorted: Vec<&String> = own.map(|(name, _)| name).collect();
     sorted.sort();
     for name in sorted {
         xml.push_str("<Bucket><Name>");
@@ -1678,6 +1684,7 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
 
 async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
+    Extension(caller): Extension<Caller>,
     Path(bucket): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
@@ -1696,7 +1703,7 @@ async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
     let prefix = Some(listing.prefix.as_str()).filter(|p| !p.is_empty());
     let namespace = namespace_from_bucket(&bucket);
     let gateway = &state.gateway;
-    let listed = gateway.list_objects(state.fallback_tenant, namespace, prefix);
+    let listed = gateway.list_objects(caller.tenant, namespace, prefix);
     match listed.await {
         Ok(objects) => match listing.answer(objects) {
             Ok(xml) => xml_response(xml),
@@ -1718,10 +1725,16 @@ fn namespace_from_bucket(bucket: &str) -> NamespaceId {
     ))
 }
 
+/// How long a client may take for its TLS handshake, and for the head of each
+/// request. Anybody can connect, so neither may last for ever.
+const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Start the S3 HTTP server with optional mTLS.
 ///
-/// When `tls_config` is `Some`, requires mTLS client certs. When
-/// `None`, serves plaintext (development only).
+/// With a `tls_config` a client may present a tenant's certificate and need
+/// not: a signature does as well (ADR-058). Without one it serves plaintext
+/// (development only).
 #[allow(clippy::expect_used, clippy::missing_panics_doc)]
 pub async fn run_s3_server(
     addr: SocketAddr,
@@ -1747,18 +1760,29 @@ pub async fn run_s3_server(
             let acceptor = acceptor.clone();
             let router = router.clone();
             tokio::spawn(async move {
-                match acceptor.accept(tcp_stream).await {
+                let Ok(greeted) =
+                    tokio::time::timeout(HANDSHAKE_WAIT, acceptor.accept(tcp_stream)).await
+                else {
+                    tracing::debug!("S3: a client did not finish its TLS handshake");
+                    return;
+                };
+                match greeted {
                     Ok(tls_stream) => {
+                        // Of this connection, so nothing a client sends says it.
+                        let certs = tls_stream.get_ref().1.peer_certificates();
+                        let cert = certs.and_then(|chain| chain.first());
+                        let peer = PeerTenant::of(cert.map(AsRef::as_ref));
+                        let router = router.layer(Extension(peer));
                         let io = hyper_util::rt::TokioIo::new(tls_stream);
                         let svc =
                             hyper_util::service::TowerToHyperService::new(router.into_service());
-                        if let Err(e) = hyper_util::server::conn::auto::Builder::new(
-                            hyper_util::rt::TokioExecutor::new(),
-                        )
-                        .serve_connection(io, svc)
-                        .await
-                        {
-                            tracing::error!(error = %e, "S3 connection error");
+                        // HTTP/1.1 only: the listener offers no other, and
+                        // looking for HTTP/2 would wait for ever.
+                        let mut http = hyper::server::conn::http1::Builder::new();
+                        http.timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(HEAD_WAIT);
+                        if let Err(e) = http.serve_connection(io, svc).await {
+                            tracing::debug!(error = %e, "S3 connection error");
                         }
                     }
                     Err(e) => {
@@ -2259,12 +2283,13 @@ mod tests {
         );
         let s3gw = S3Gateway::new(gw);
         let tenant = OrgId(uuid::Uuid::nil());
-        let app = s3_router_full(
+        let app = s3_router_with_peers(
             s3gw,
-            tenant,
-            crate::s3_auth::AccessKeyStore::new(),
+            S3Access::Everybody(tenant),
             Some(Arc::clone(&counter)),
             Some(Arc::clone(&histogram)),
+            HashMap::new(),
+            None,
         );
 
         // Any request — a GET on a missing bucket — must move the
@@ -2654,6 +2679,53 @@ mod tests {
         );
     }
 
+    /// ADR-058 D3: "TLS" is this connection's, never what a header says.
+    #[tokio::test]
+    async fn a_redirect_of_a_tls_connection_stays_tls() {
+        let access = S3Access::Judged(Arc::new(crate::s3_auth::AccessKeyStore::new()));
+        let open = S3Access::Everybody(OrgId(uuid::Uuid::nil()));
+        let tenant = Some((OrgId(uuid::Uuid::nil()), u64::MAX));
+        let (method, uri) = (axum::http::Method::PUT, "/b/k".parse().unwrap());
+        for said in ["http", "https"] {
+            let headers = HeaderMap::from_iter([(
+                axum::http::HeaderName::from_static("x-forwarded-proto"),
+                said.parse().unwrap(),
+            )]);
+            let head = (&method, &uri, &headers);
+            let caller = access.caller(head, Some(PeerTenant(tenant)), 0).await;
+            assert_eq!(request_scheme(&caller.unwrap(), &uri, &headers), "https");
+            let caller = open.caller(head, None, 0).await.unwrap();
+            assert_eq!(request_scheme(&caller, &uri, &headers), said);
+        }
+    }
+
+    /// Anybody can send any word as a method, and a metric forgets none.
+    #[tokio::test]
+    async fn an_unknown_method_gets_no_metric_of_its_own() {
+        let opts = prometheus::Opts::new("requests_by_method_test", "test");
+        let counter = prometheus::IntCounterVec::new(opts, &["method", "status"]).unwrap();
+        let counter = Arc::new(counter);
+        let gateway = InMemoryGateway::new(
+            CompositionStore::new(),
+            kiseki_chunk::arc_async(ChunkStore::new()),
+            SystemMasterKey::new([0u8; 32], KeyEpoch(1)),
+        );
+        let access = S3Access::Judged(Arc::new(crate::s3_auth::AccessKeyStore::new()));
+        let metric = Some(Arc::clone(&counter));
+        let gateway = S3Gateway::new(gateway);
+        let app = s3_router_with_peers(gateway, access, metric, None, HashMap::new(), None);
+        for method in ["AAAA1", "AAAA2", "get", "PUT"] {
+            let request = Request::builder().method(method).uri("/b/k");
+            let request = request.body(Body::empty()).unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        }
+        let count = |method| counter.with_label_values(&[method, "403"]).get();
+        assert_eq!((count("other"), count("PUT")), (3, 1));
+        let kept = prometheus::core::Collector::collect(&*counter);
+        assert_eq!(kept[0].get_metric().len(), 2);
+    }
+
     /// Finding S6 — GET against `LeaderUnavailable` MUST NOT 307;
     /// reads are served by any node with composition state (ADR-040
     /// §D6.3). The error maps to 503 + Retry-After (matching the
@@ -2833,8 +2905,7 @@ mod tests {
         );
         let app = s3_router_with_peers(
             s3gw,
-            tenant,
-            AccessKeyStore::new(),
+            S3Access::Everybody(tenant),
             None,
             None,
             build_peer_map(),
@@ -2888,8 +2959,7 @@ mod tests {
         let tenant = OrgId(uuid::Uuid::nil());
         let app = s3_router_with_peers(
             s3gw,
-            tenant,
-            AccessKeyStore::new(),
+            S3Access::Everybody(tenant),
             None,
             None,
             build_peer_map(),
@@ -3107,8 +3177,7 @@ mod tests {
         let tenant = OrgId(uuid::Uuid::nil());
         s3_router_with_peers(
             s3gw,
-            tenant,
-            AccessKeyStore::new(),
+            S3Access::Everybody(tenant),
             None,
             None,
             build_peer_map(),
@@ -3127,8 +3196,7 @@ mod tests {
         let tenant = OrgId(uuid::Uuid::nil());
         s3_router_with_peers(
             s3gw,
-            tenant,
-            AccessKeyStore::new(),
+            S3Access::Everybody(tenant),
             None,
             None,
             build_peer_map(),
@@ -3333,54 +3401,31 @@ mod tests {
         );
     }
 
-    /// PUT against `ForwardToLeader` emitted by a `SigV4`-authenticated
-    /// request MUST label the metric with the resolved tenant id, NOT
-    /// `"unknown"` or `"unauthenticated"`. End-to-end through the real
-    /// handler: signs a request, runs `validate_request`, surfaces the
-    /// resolved tenant on the metric.
+    /// ADR-058 D4: the name of the host is signed, so another node would
+    /// refuse the request: the client is told to try again, not where to go.
     #[tokio::test(flavor = "multi_thread")]
-    async fn sigv4_authenticated_put_307_carries_tenant_label() {
+    async fn a_signed_put_is_not_redirected() {
+        let (key, secret) = ("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG");
+        let mut keys = crate::s3_auth::AccessKeyStore::new();
         let tenant = OrgId(uuid::Uuid::from_u128(0xABCD_EF01));
-        let access_key = "AKIAIOSFODNN7EXAMPLE";
-        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-        let mut keys = AccessKeyStore::new();
-        keys.insert(access_key.to_owned(), secret.to_owned(), tenant);
-
+        keys.insert(key.to_owned(), secret.to_owned(), tenant);
         let stub = ForwardingStubGateway {
             leader_node_id: kiseki_common::ids::NodeId(2),
             shard_id: kiseki_common::ids::ShardId(uuid::Uuid::from_u128(7)),
         };
-        let s3gw = S3Gateway::new(stub);
-        let counter = test_counter();
         let app = s3_router_with_peers(
-            s3gw,
-            OrgId(uuid::Uuid::nil()), // fallback differs from real tenant
-            keys,
+            S3Gateway::new(stub),
+            S3Access::Judged(Arc::new(keys)),
             None,
             None,
             build_peer_map(),
-            Some(counter.clone()),
+            None,
         );
-
-        let req = build_signed_put_request(access_key, secret, "/mybucket/mykey", b"payload");
+        let req = build_signed_put_request(key, secret, "/mybucket/mykey", b"payload");
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::TEMPORARY_REDIRECT,
-            "Authenticated PUT against ForwardToLeader must emit 307",
-        );
-        let tenant_label = tenant.0.to_string();
-        let bumped = counter.with_label_values(&["s3", &tenant_label]).get();
-        assert_eq!(
-            bumped, 1,
-            "307 emitted from a SigV4-authenticated request must label the metric \
-             with the resolved tenant id (expected={tenant_label})",
-        );
-        let unauthed = counter.with_label_values(&["s3", "unauthenticated"]).get();
-        assert_eq!(
-            unauthed, 0,
-            "Authenticated request must NOT tick the unauthenticated bucket",
-        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!resp.headers().contains_key("location"));
+        assert!(resp.headers().contains_key("retry-after"));
     }
 
     /// Build a valid `SigV4`-signed PUT request using the same

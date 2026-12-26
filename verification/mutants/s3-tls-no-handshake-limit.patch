@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1727,7 +1727,7 @@
+ 
+ /// How long a client may take for its TLS handshake, and for the head of each
+ /// request. Anybody can connect, so neither may last for ever.
+-const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
++const HANDSHAKE_WAIT: std::time::Duration = std::time::Duration::from_secs(10_000);
+ const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+ 
+ /// Start the S3 HTTP server with optional mTLS.

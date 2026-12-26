@@ -192,6 +192,7 @@ async fn tenant_mismatch_rejected() {
 
     // Try to read with a different tenant.
     let wrong_tenant = OrgId(uuid::Uuid::from_u128(999));
+    let began = std::time::Instant::now();
     let err = gw
         .read(kiseki_gateway::ReadRequest {
             tenant_id: wrong_tenant,
@@ -208,6 +209,10 @@ async fn tenant_mismatch_rejected() {
         matches!(err, kiseki_gateway::GatewayError::AuthenticationFailed(_)),
         "expected AuthenticationFailed, got: {err:?}"
     );
+    // An id that is nowhere is waited for, a second by default. If this one
+    // were not, the time would say that it is there.
+    let took = began.elapsed();
+    assert!(took >= std::time::Duration::from_millis(900), "{took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

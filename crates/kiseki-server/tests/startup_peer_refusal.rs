@@ -74,26 +74,23 @@ fn production_refuses_ip_listed_voters_at_startup() {
     );
 }
 
-/// D29a 2d-3c: a production multi-node node without TLS stops before it
-/// joins any group, since its leader would refuse every audit forward
-/// (D39a).
+/// A production node without TLS stops before it joins any group: a cluster's
+/// leader would refuse every audit forward (D39a), and S3 could not tell who
+/// asks, on a single node too (ADR-058 D3).
 #[test]
-fn production_refuses_a_cluster_without_tls_at_startup() {
-    let out = exits_with(&[
-        ("KISEKI_PROFILE", "production"),
-        (
-            "KISEKI_RAFT_PEERS",
-            "1=n1.example.org:9300,2=n2.example.org:9300",
-        ),
-    ]);
-    assert!(
-        out.contains("needs TLS") && out.contains("D39a"),
-        "stopped for another reason:\n{out}"
-    );
-    assert!(
-        !out.contains("control-plane Raft group: up"),
-        "it joined a group first:\n{out}"
-    );
+fn production_refuses_to_serve_without_tls_at_startup() {
+    let peers = "1=n1.example.org:9300,2=n2.example.org:9300";
+    for more in [&[("KISEKI_RAFT_PEERS", peers)][..], &[]] {
+        let out = exits_with(&[&[("KISEKI_PROFILE", "production")], more].concat());
+        assert!(
+            out.contains("needs TLS") && out.contains("D39a"),
+            "{more:?}: stopped for another reason:\n{out}"
+        );
+        assert!(
+            !out.contains("control-plane Raft group: up"),
+            "{more:?}: it joined a group first:\n{out}"
+        );
+    }
 }
 
 /// S3a review F3: a malformed entry stops the node in every profile, where

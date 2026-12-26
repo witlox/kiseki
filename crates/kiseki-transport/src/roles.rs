@@ -297,6 +297,14 @@ pub fn tenant_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
     tenants.pop().flatten().map(kiseki_common::ids::OrgId)
 }
 
+/// Until when a certificate is valid, in milliseconds since 1970.
+#[must_use]
+pub fn valid_until_ms(cert_der: &[u8]) -> Option<u64> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let seconds = u64::try_from(cert.validity().not_after.timestamp()).ok()?;
+    seconds.checked_mul(1000)
+}
+
 /// The tenant whose admin a certificate is (D26a-ii): [`tenant_identity`]
 /// names a tenant and the subject carries `OU=tenant-admin` (exact
 /// match). `None` for a workload certificate of the same tenant.
@@ -323,34 +331,56 @@ const TENANT_SAN_PREFIX: &str = "spiffe://kiseki/tenant/";
 /// admin's, a cluster member's) is not refused here.
 #[must_use]
 pub fn single_tenant_surface_admits(cert_der: &[u8], bootstrap: kiseki_common::ids::OrgId) -> bool {
-    let Ok((_, cert)) = x509_parser::certificate::X509Certificate::from_der(cert_der) else {
-        return false;
-    };
-    let names_a_tenant = cert.extensions().iter().any(|e| {
+    names_a_tenant(cert_der)
+        .is_some_and(|names| !names || tenant_identity(cert_der) == Some(bootstrap))
+}
+
+/// ADR-058 D3: whether a client certificate may connect to S3, which serves
+/// every tenant. One that names a tenant names exactly one, in the canonical
+/// form. One that names none (an admin's, a cluster member's) may connect,
+/// and is nobody there without a signature.
+#[must_use]
+pub fn every_tenant_surface_admits(cert_der: &[u8]) -> bool {
+    names_a_tenant(cert_der).is_some_and(|names| !names || tenant_identity(cert_der).is_some())
+}
+
+/// Whether a certificate has a tenant SAN, however it is formed. `None` if it
+/// cannot be read.
+fn names_a_tenant(cert_der: &[u8]) -> Option<bool> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    Some(cert.extensions().iter().any(|e| {
         matches!(e.parsed_extension(), ParsedExtension::SubjectAlternativeName(san)
             if san.general_names.iter().any(|n|
                 matches!(n, GeneralName::URI(u) if u.starts_with(TENANT_SAN_PREFIX))))
-    });
-    !names_a_tenant || tenant_identity(cert_der) == Some(bootstrap)
+    }))
 }
 
-/// Server side for a single-tenant surface: verifies a client certificate
-/// against the cluster CA, then requires [`single_tenant_surface_admits`].
+/// Server side for a surface that tenants use: verifies a client certificate
+/// against the cluster CA, then requires [`single_tenant_surface_admits`] or
+/// [`every_tenant_surface_admits`].
 #[derive(Debug)]
-pub struct SingleTenantClientVerifier {
+pub struct TenantClientVerifier {
     inner: Arc<dyn ClientCertVerifier>,
-    bootstrap: kiseki_common::ids::OrgId,
+    /// The only tenant that the surface serves, `None` if it serves all.
+    only: Option<kiseki_common::ids::OrgId>,
 }
 
-impl SingleTenantClientVerifier {
+impl TenantClientVerifier {
     /// Wrap `inner` (a `WebPKI` client verifier) to admit only `bootstrap`.
     #[must_use]
     pub fn new(inner: Arc<dyn ClientCertVerifier>, bootstrap: kiseki_common::ids::OrgId) -> Self {
-        Self { inner, bootstrap }
+        let only = Some(bootstrap);
+        Self { inner, only }
+    }
+
+    /// Wrap `inner` to admit any one tenant.
+    #[must_use]
+    pub fn every(inner: Arc<dyn ClientCertVerifier>) -> Self {
+        Self { inner, only: None }
     }
 }
 
-impl ClientCertVerifier for SingleTenantClientVerifier {
+impl ClientCertVerifier for TenantClientVerifier {
     fn offer_client_auth(&self) -> bool {
         self.inner.offer_client_auth()
     }
@@ -372,7 +402,11 @@ impl ClientCertVerifier for SingleTenantClientVerifier {
         let ok = self
             .inner
             .verify_client_cert(end_entity, intermediates, now)?;
-        if single_tenant_surface_admits(end_entity, self.bootstrap) {
+        let admitted = match self.only {
+            Some(bootstrap) => single_tenant_surface_admits(end_entity, bootstrap),
+            None => every_tenant_surface_admits(end_entity),
+        };
+        if admitted {
             Ok(ok)
         } else {
             Err(rustls::Error::General(
@@ -663,6 +697,30 @@ mod tests {
             boot
         ));
         assert!(!single_tenant_surface_admits(b"not a certificate", boot));
+    }
+
+    /// ADR-058 D3: S3 admits any one tenant's certificate and one that names
+    /// none. One that names a tenant, but not clearly, is refused and does
+    /// not pass for one without a tenant.
+    #[test]
+    fn a_surface_for_every_tenant_refuses_an_unclear_one() {
+        let one = "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001";
+        let other = "spiffe://kiseki/tenant/6f1d9c3e-0b7a-4f6e-9a51-2c4d8e7f0a12";
+        let fabric = "spiffe://cluster/fabric/node-1";
+        for uris in [&[one][..], &[other], &[], &[fabric]] {
+            assert!(
+                every_tenant_surface_admits(&cert_with_uris(uris)),
+                "{uris:?}"
+            );
+        }
+        let odd = "spiffe://kiseki/tenant/6F1D9C3E-0B7A-4F6E-9A51-2C4D8E7F0A12";
+        for uris in [&[one, other][..], &[one, one], &[odd], &[other, fabric]] {
+            assert!(
+                !every_tenant_surface_admits(&cert_with_uris(uris)),
+                "{uris:?}"
+            );
+        }
+        assert!(!every_tenant_surface_admits(b"not a certificate"));
     }
 
     fn cert_with_uris(uris: &[&str]) -> Vec<u8> {

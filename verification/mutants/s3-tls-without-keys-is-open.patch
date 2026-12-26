@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -358,8 +358,7 @@
+     if !tls {
+         return S3Access::Everybody(everybody);
+     }
+-    let none = || Arc::new(kiseki_gateway::s3_auth::AccessKeyStore::new()) as _;
+-    S3Access::Judged(keys().unwrap_or_else(none))
++    keys().map_or(S3Access::Everybody(everybody), S3Access::Judged)
+ }
+ 
+ /// Whether this node runs the multi-node Raft groups. One predicate for the

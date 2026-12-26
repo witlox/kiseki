@@ -416,7 +416,7 @@ Common S3 error codes returned by the gateway:
 
 | Error | Cause | Resolution |
 |-------|-------|------------|
-| 403 Forbidden | Not returned for bad credentials today: SigV4 is not verified and every request acts as the bootstrap tenant (#1 in the 2026-12-15 escalation). Do not expose the S3 port to untrusted networks. | — |
+| 403 Forbidden | Over TLS: no access key and no tenant certificate, an unknown or revoked key, a signature that does not match, or a clock that is more than 15 minutes off. The `<Code>` says which. | See [S3 API — Authentication](../guide/s3-api.md#authentication). |
 | 404 Not Found | Bucket or object does not exist | Verify namespace and key. |
 | 507 Insufficient Storage | Pool full | Add capacity. See Capacity Full above. |
 | 503 Service Unavailable | Raft quorum lost | Wait for recovery. (Maintenance mode does not reject writes today.) |
