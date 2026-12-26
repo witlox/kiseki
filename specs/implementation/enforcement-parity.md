@@ -17474,7 +17474,7 @@ now, and both go in one PR.
 - *Every node remembers the outcome of conditional changes*, by an id that the change carries (the last 8192, in memory), so a gateway that waited for
   its change does not have to guess from what it finds. After a restart: "ask again". (The draft said "by shard and position". An answer can be lost before
   the sender has a position, and a repetition gets another one.)
-- *R4: a row has the time of its Create* (`Node::at_ms`, from the delta, so every node agrees), and NFS serves it as mtime and ctime, with the fraction
+- *R4: a row has the time of its Create* (`Node::at_ms`, from the delta, so every node agrees; corrected 2026-12-26: from the Create's payload, as the delta's own clock is only the index in the log), and NFS serves it as mtime and ctime, with the fraction
   of a millisecond taken from the object's id. The handle and the inode number no longer change with an overwrite, and NFSv3 answered zero for all
   times: a client would have kept its cached pages. The change attribute of NFSv4 goes by the object's id already.
 - *R7: `kiseki-client`'s NFS backends* read an object's id out of the handle. It is the file's now. They read by file, and by object where that fails.
@@ -19100,3 +19100,35 @@ Five runs of the full suite stopped making progress until their limit: 518535170
 - **A listener that is stopped closes the connections that it took** (`a_stopped_listener_closes_its_connections`; mutant `raft-stopped-listener-still-answers`). They went on, and answered for a Raft that had stopped. No server stops its listener and goes on, but the tests with several members in one process do. `member_that_lost_its_disk_is_restored` failed once in `make` with no leader in 20 s. This is a likely reason, not a proven one.
 - **A race in a test:** `a_restart_after_a_purge_brings_everything_back` failed in the CI of PR #612. The shard of a split under way is opened beside the log, and the test did not wait for it.
 - **Beside it:** `the_deadline_bounds_every_await` failed once in `make` under load. It allowed 150 ms on the wall clock; it runs on tokio's paused clock now. The status lines of ten escalations of 2026-12-15 still said "open" for what is closed or mostly built; they are brought up to date from the issues and the lemma rows.
+
+## S3 for the clients that people use (2026-12-26)
+
+### 2026-12-26: uploads as AWS SDKs send them
+
+- *What for.* AWS SDKs can send an upload as a stream of chunks with a checksum at the end (`aws-chunked`). We stored the frame as content until #609, and refused such uploads since. ADR-014 says that S3 tools work for the operations that it lists. No lemma changes.
+- *Now.* The body is taken out of its frame (`kiseki-gateway/src/s3_body.rs`), for a PUT and for a part. The length and the checksum that the client gives have to match, also for a body without a frame, or nothing is stored: `IncompleteBody`, `BadDigest`, `MalformedTrailerError`. CRC32, CRC32C, CRC-64/NVME, SHA-1 and SHA-256. More than one checksum is refused, as S3 does: each would be computed over the whole body, so a small upload with many of them in its trailer could keep a node busy.
+- *Defaults, architect.*
+  - The signatures of the chunks are not checked. The gateway serves requests without a valid signature too, so a check would say more than it holds.
+  - A checksum of another kind is refused (501), not ignored.
+  - The checksum is not kept, and no answer has it.
+- *Owed (low).* `Content-MD5` and a hash in `x-amz-content-sha256` are not compared with the content. A framed body is there twice for a moment.
+
+### 2026-12-26: listings as AWS SDKs read them
+
+- *What for.* A listing was JSON, which no S3 client reads: `aws s3 ls`, `sync` and `rclone` could not work. No lemma changes.
+- *Now.* `kiseki-gateway/src/s3_list.rs` answers versions 1 and 2 of the S3 listing as XML, with `delimiter`, `start-after`, markers and `encoding-type=url`. GET, HEAD, the listing and the native API say when an object was written. The log has no time of its own: a delta's clock is its index, and after a snapshot 0. So the Create says now when it was written, and every node stores that (`node.at_ms`). `If-Modified-Since` and `If-Unmodified-Since` go by it. Before, they compared the date with the clock of the node.
+- *Tried with a real client.* `rclone` against a test server: copy with a file in parts, check, compare by content, sync, size and purge work.
+- *Defaults, architect.*
+  - An S3 listing has keys only. Before, it also had every object without a name, under its internal id, and with that the content that an overwrite had replaced. The native API is as before.
+  - At most 1000 entries a page, whatever `max-keys` says.
+  - `?location` and `?versioning` get the answers "no region" and "no versions"; every other question about a bucket is refused (501). Before, it was answered with a list of objects.
+  - Anything in the query of a request on a bucket or an object that we do not read is refused (501). Before, `PUT ?tagging` and `PUT ?acl` replaced the object with the XML, and `DELETE ?tagging` and `DELETE ?versionId=…` deleted it. Older fault, data loss, found while fixing the review's "low" on questions about a bucket. Let through: names that start with `x-`, the fields of a signed URL, `response-*` on a read (without effect), `versionId=null`.
+  - A part with an `uploadId` and no `partNumber`, or the reverse, is refused (400). It was stored as the object.
+- *Adversary review: 1 high, 2 medium, 6 low.*
+  - **High, new on S3, older on NFS.** On a real server the time of an object was the index of its entry in the log, so `Last-Modified` was in 1970, and a file's mtime over NFS too. Unit tests without the Raft log could not show it. The scenario "An AWS SDK's upload is stored without its frame and listed with its time" does.
+  - **Medium, new.** 0.9 MB of trailer lines kept a thread busy for minutes, and took 20 times their size in memory. No more than 16 are read.
+  - **Low, fixed.** A listing of version 1 could leave out keys after one that XML cannot say; `start-after` within a prefix listed that prefix again; HEAD looked at no condition; `If-Range` was ignored, so a client could join the parts of two objects.
+  - **New mutants**, killed (2026-12-26): `s3-time-of-the-log`, `s3-question-ignored`, `s3-other-version-is-this-one`, `s3-delete-of-a-version-deletes-the-object`, `s3-half-a-part-is-an-object`, `s3-if-range-ignored`, `s3-head-ignores-conditions`, `s3-body-many-trailers`, `s3-list-prefix-before-the-start`, `s3-list-marker-loses-keys`. The 22 earlier ones of this work (`s3-*` and `I-V2-copy-stores-nothing`) were made anew and killed again.
+- *Owed.*
+  - *Medium:* user metadata (`x-amz-meta-*`) is dropped without a word. `rclone` keeps a file's time there, so its `sync` sends everything again. Needs a place in the log's Create, sealed like a name (I-L7).
+  - *Low:* `Content-Encoding: gzip, aws-chunked` loses the `gzip` without a word. A row that is not from the log yet has no time in an answer. Each page reads all names with the prefix, so to list n keys costs n²/1000 rows. HEAD reads the whole object. `GET /` lists only the buckets that this process saw created. `aws-cli` and `boto3` not tried, as they are not on this machine.

@@ -360,6 +360,7 @@ impl GatewayOps for NativeRemoteGateway {
             data: resp_bulk,
             eof,
             content_type,
+            written_ms: None,
         })
     }
 

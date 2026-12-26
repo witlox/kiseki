@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_body.rs
++++ b/crates/kiseki-gateway/src/s3_body.rs
+@@ -151,7 +151,7 @@
+         }
+         trailer.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+     }
+-    if rest.is_empty() {
++    if true {
+         Ok((data, trailer))
+     } else {
+         Err(incomplete())

@@ -237,15 +237,16 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
         },
     );
 
+    let of_bucket = || {
+        get(list_objects::<G>)
+            .put(create_bucket::<G>)
+            .delete(delete_bucket::<G>)
+            .head(head_bucket::<G>)
+    };
     Router::new()
         .route("/", get(list_buckets::<G>))
-        .route(
-            "/{bucket}",
-            get(list_objects::<G>)
-                .put(create_bucket::<G>)
-                .delete(delete_bucket::<G>)
-                .head(head_bucket::<G>),
-        )
+        .route("/{bucket}", of_bucket())
+        .route("/{bucket}/", of_bucket())
         // Wildcard match on `{*key}` rather than `{key}` so keys
         // with embedded slashes (the conventional S3 pseudo-directory
         // shape — e.g. `del/should-be-gone.bin`, `logs/2026/05/x.bin`)
@@ -265,6 +266,7 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
             state.clone(),
             perspective_layer::<G>,
         ))
+        .layer(axum::middleware::from_fn(question_layer))
         .layer(metric_layer)
         // S3 single-PUT cap. AWS allows 5 GiB per PutObject; clients
         // chunk larger objects via multipart upload. axum's default
@@ -275,6 +277,62 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
         // (DoS via memory exhaustion).
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024 * 1024))
         .with_state(state)
+}
+
+/// What is in the query of every kind of request: what an SDK says of itself,
+/// and a signature.
+fn says_nothing(name: &str) -> bool {
+    let start = name.get(..2).unwrap_or_default();
+    start.eq_ignore_ascii_case("x-") || matches!(name, "AWSAccessKeyId" | "Signature" | "Expires")
+}
+
+/// Whether we look at `name` in the query of this request.
+fn is_read(method: &axum::http::Method, of_object: bool, name: &str, value: &str) -> bool {
+    match (method.as_str(), of_object) {
+        ("GET", false) => {
+            matches!(name, "location" | "versioning") || crate::s3_list::QUERY.contains(&name)
+        }
+        // There are no versions, and `null` is the one without a name. The
+        // headers that a `response-` asks for are not set.
+        ("GET" | "HEAD", true) => {
+            (name == "versionId" && value == "null") || name.starts_with("response-")
+        }
+        ("PUT", true) => matches!(name, "uploadId" | "partNumber"),
+        ("POST", true) => matches!(name, "uploads" | "uploadId"),
+        ("DELETE", true) => name == "uploadId" || (name == "versionId" && value == "null"),
+        _ => false,
+    }
+}
+
+/// Refuse a request with something in its query that we do not look at.
+///
+/// `?tagging`, `?acl` and others make of a PUT, a GET or a DELETE another
+/// request. Taken for one without, it overwrites or deletes the object.
+async fn question_layer(
+    params: Result<axum::extract::RawPathParams, axum::extract::rejection::RawPathParamsRejection>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let has = |name| params.iter().any(|p| p.iter().any(|(n, _)| n == name));
+    if has("bucket") {
+        let query = match Query::<Vec<(String, String)>>::try_from_uri(req.uri()) {
+            Ok(Query(query)) => query,
+            Err(e) => return e.into_response(),
+        };
+        let unread = |(name, value): &&(String, String)| {
+            !says_nothing(name) && !is_read(req.method(), has("key"), name, value)
+        };
+        if let Some((name, _)) = query.iter().find(unread) {
+            return not_implemented(&format!("?{name} is not supported in this request"));
+        }
+        // One without the other would store the part as the object.
+        let given = |name| query.iter().any(|(n, _)| n == name);
+        if req.method() == axum::http::Method::PUT && given("uploadId") != given("partNumber") {
+            let why = "a part has an uploadId and a partNumber";
+            return s3_error_response(StatusCode::BAD_REQUEST, "InvalidArgument", why);
+        }
+    }
+    next.run(req).await
 }
 
 /// The perspective sequence a client holds (ADR-014, I-V5): on the answer to
@@ -513,15 +571,15 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     let auth_tenant = state.resolve_auth_tenant(&axum::http::Method::PUT, &original_uri, &headers);
     let tenant_label = tenant_label_from_auth(auth_tenant);
 
-    // The framing would be stored as content, and acknowledged.
-    if is_framed(&headers) {
-        return not_implemented("a body with Content-Encoding aws-chunked is not supported");
-    }
-
     // Without a body it would store an empty object, or an empty part.
     if headers.contains_key("x-amz-copy-source") {
         return not_implemented("copying an object is not supported");
     }
+
+    let body = match crate::s3_body::object_bytes(&headers, body) {
+        Ok(body) => body,
+        Err((status, code, why)) => return s3_error_response(status, code, &why),
+    };
 
     // If uploadId + partNumber present, this is UploadPart.
     if let (Some(upload_id), Some(part_number)) = (params.upload_id, params.part_number) {
@@ -758,20 +816,45 @@ fn read_condition_unmet(headers: &HeaderMap, etag: &str) -> Option<StatusCode> {
     if header("if-match").is_some_and(|im| im != etag && im != "*") {
         return Some(StatusCode::PRECONDITION_FAILED);
     }
-    // RFC 9110 §13.1.3 — If-Modified-Since. kiseki does not yet
-    // track per-object Last-Modified; treat "now" as the resource's
-    // last-modified time. A header date in the future means "the
-    // resource has not been modified since" — return 304.
-    if header("if-modified-since").is_some_and(is_http_date_in_future) {
-        return Some(StatusCode::NOT_MODIFIED);
-    }
-    // RFC 9110 §13.1.4 — If-Unmodified-Since. A header date in the
-    // distant past means "the resource has been modified since" —
-    // return 412.
-    if header("if-unmodified-since").is_some_and(is_http_date_in_past) {
+    None
+}
+
+/// The same for the conditions on the time it was written. One on the `ETag`
+/// says more, and goes first (RFC 9110 §13.2.2).
+fn read_date_unmet(headers: &HeaderMap, written_ms: Option<u64>) -> Option<StatusCode> {
+    // A date has seconds.
+    let written = written_ms? / 1000;
+    let unless = |name, etag| {
+        let date = headers.get(name).filter(|_| !headers.contains_key(etag))?;
+        httpdate_to_epoch(date.to_str().ok()?)
+    };
+    if unless("if-unmodified-since", "if-match").is_some_and(|date| written > date) {
         return Some(StatusCode::PRECONDITION_FAILED);
     }
+    if unless("if-modified-since", "if-none-match").is_some_and(|date| written <= date) {
+        return Some(StatusCode::NOT_MODIFIED);
+    }
     None
+}
+
+/// Whether a client with the start of an object can have the rest of this one
+/// (RFC 9110 §13.1.5). If not, it gets the whole.
+fn is_same_as_begun(headers: &HeaderMap, etag: &str, written_ms: Option<u64>) -> bool {
+    let Some(begun) = headers.get("if-range") else {
+        return true;
+    };
+    let Ok(begun) = begun.to_str() else {
+        return false;
+    };
+    begun == etag
+        || httpdate_to_epoch(begun).is_some_and(|date| Some(date) == written_ms.map(|w| w / 1000))
+}
+
+/// The value of a `Last-Modified` header.
+fn last_modified(written_ms: Option<u64>) -> Option<axum::http::HeaderValue> {
+    let since = std::time::Duration::from_millis(written_ms?);
+    let date = httpdate::fmt_http_date(std::time::UNIX_EPOCH.checked_add(since)?);
+    axum::http::HeaderValue::from_str(&date).ok()
 }
 
 /// Read the object that a URL's key leads to; `None` if it leads to none.
@@ -846,7 +929,11 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
         Ok(resp) => resp,
         Err(status) => return status.into_response(),
     };
+    if let Some(status) = read_date_unmet(&headers, resp.written_ms) {
+        return status.into_response();
+    }
     let etag = format!("\"{}\"", comp_id.0);
+    let modified = last_modified(resp.written_ms);
 
     // Content-Type is persisted on the composition (ADV-PA-4).
     // Both legs of the (bucket, key) URL are now backed by the
@@ -859,11 +946,14 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
     // RFC 9110 §14 — Range support.
     if let Some(range_hdr) = headers
         .get(axum::http::header::RANGE)
+        .filter(|_| is_same_as_begun(&headers, &etag, resp.written_ms))
         .and_then(|v| v.to_str().ok())
     {
         match parse_byte_range(range_hdr, body_bytes.len()) {
             Some(RangeResult::Single { start, end }) => {
-                use axum::http::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG};
+                use axum::http::header::{
+                    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED,
+                };
                 use axum::http::HeaderValue;
                 let slice = body_bytes[start..=end].to_vec();
                 let slice_len = slice.len();
@@ -876,6 +966,9 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
                 }
                 if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
                     h.insert(CONTENT_RANGE, v);
+                }
+                if let Some(modified) = modified {
+                    h.insert(LAST_MODIFIED, modified);
                 }
                 if let Some(ct) = stored_ct {
                     if let Ok(v) = HeaderValue::from_str(&ct) {
@@ -895,7 +988,13 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
     // (infallible). The previous shape allocated 5 Strings
     // per response (header names + values via `to_string()`)
     // and routed through 4-5 fallible `try_from` parses.
-    build_get_response_with_headers(body_bytes, resp.content_length, &etag, stored_ct)
+    let mut answer =
+        build_get_response_with_headers(body_bytes, resp.content_length, &etag, stored_ct);
+    if let Some(modified) = modified {
+        let header = axum::http::header::LAST_MODIFIED;
+        answer.headers_mut().insert(header, modified);
+    }
+    answer
 }
 
 /// RFC 9110 §14.1.2 — parsed Range request result.
@@ -941,18 +1040,6 @@ fn parse_byte_range(value: &str, len: usize) -> Option<RangeResult> {
     Some(RangeResult::Single { start, end })
 }
 
-/// Test whether an RFC 9110 §5.6.7 HTTP-date string parses to a
-/// time strictly after `now()`. Used by If-Modified-Since handling.
-fn is_http_date_in_future(value: &str) -> bool {
-    httpdate_to_epoch(value).is_some_and(|t| t > now_unix_secs())
-}
-
-/// Test whether an HTTP-date is strictly before `now()`. Used by
-/// If-Unmodified-Since.
-fn is_http_date_in_past(value: &str) -> bool {
-    httpdate_to_epoch(value).is_some_and(|t| t < now_unix_secs())
-}
-
 /// Convert an HTTP-date (RFC 9110 §5.6.7 / RFC 7231) to a Unix
 /// timestamp. Delegates to the `httpdate` crate which handles the
 /// three legacy syntaxes (IMF-fixdate, RFC 850, asctime) the spec
@@ -964,13 +1051,6 @@ fn httpdate_to_epoch(value: &str) -> Option<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
-}
-
-fn now_unix_secs() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// AWS S3-style XML error response.
@@ -1020,6 +1100,7 @@ fn s3_error_response(status: StatusCode, code: &str, message: &str) -> axum::res
 async fn head_object<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
     Path((bucket, key)): Path<(String, String)>,
+    asked: HeaderMap,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
     let read = |composition_id| {
@@ -1032,14 +1113,23 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
     // I-CS2 / clause (R): a node that cannot answer says so, never
     // "absent". Nor does a failed lookup (I-L7).
     match read_by_key(&state, ns_id, &key, read).await {
-        Ok(Some((id, resp))) => (
-            StatusCode::OK,
-            [
+        Ok(Some((id, resp))) => {
+            let etag = format!("\"{}\"", id.0);
+            let unmet = read_condition_unmet(&asked, &etag);
+            if let Some(status) = unmet.or_else(|| read_date_unmet(&asked, resp.written_ms)) {
+                return status.into_response();
+            }
+            let headers = [
                 ("content-length", resp.content_length.to_string()),
-                ("etag", format!("\"{}\"", id.0)),
-            ],
-        )
-            .into_response(),
+                ("etag", etag),
+            ];
+            let mut answer = (StatusCode::OK, headers).into_response();
+            if let Some(modified) = last_modified(resp.written_ms) {
+                let header = axum::http::header::LAST_MODIFIED;
+                answer.headers_mut().insert(header, modified);
+            }
+            answer
+        }
         Ok(None)
         | Err(
             GatewayError::NotFound(_)
@@ -1063,8 +1153,13 @@ fn xml_result(name: &str, fields: &[(&str, &str)]) -> String {
     xml
 }
 
+/// Whether XML can say `c`.
+pub(crate) fn xml_has(c: char) -> bool {
+    !matches!(c, '\0'..'\t' | '\u{b}' | '\u{c}' | '\u{e}'..' ' | '\u{fffe}' | '\u{ffff}')
+}
+
 /// `text` as it stands in an element.
-fn xml_text(text: &str) -> String {
+pub(crate) fn xml_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -1076,8 +1171,7 @@ fn xml_text(text: &str) -> String {
             '\t' => out.push_str("&#9;"),
             '\n' => out.push_str("&#10;"),
             '\r' => out.push_str("&#13;"),
-            // XML has no way to say these.
-            '\0'..' ' | '\u{fffe}' | '\u{ffff}' => out.push(char::REPLACEMENT_CHARACTER),
+            c if !xml_has(c) => out.push(char::REPLACEMENT_CHARACTER),
             c => out.push(c),
         }
     }
@@ -1197,19 +1291,6 @@ fn read_list(text: &str) -> Option<Vec<ListedPart>> {
             Event::Eof => return (depth == 0 && roots == 1).then_some(parts),
         }
     }
-}
-
-/// Whether the body has the framing of `aws-chunked` in it: sizes, signatures
-/// and trailers between the bytes of the object.
-fn is_framed(headers: &HeaderMap) -> bool {
-    let has = |name, what: fn(&str) -> bool| {
-        let mut all = headers.get_all(name).iter();
-        all.any(|v| v.to_str().is_ok_and(what))
-    };
-    has("content-encoding", |v| {
-        let mut all = v.split(',').map(str::trim);
-        all.any(|e| e.eq_ignore_ascii_case("aws-chunked"))
-    }) || has("x-amz-content-sha256", |v| v.starts_with("STREAMING-"))
 }
 
 /// Query params for POST — distinguishes `CreateMultipartUpload` from `CompleteMultipartUpload`.
@@ -1615,7 +1696,7 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
     sorted.sort();
     for name in sorted {
         xml.push_str("<Bucket><Name>");
-        xml.push_str(name);
+        xml.push_str(&xml_text(name));
         xml.push_str("</Name></Bucket>");
     }
     xml.push_str("</Buckets></ListAllMyBucketsResult>");
@@ -1623,103 +1704,38 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
     (StatusCode::OK, [("content-type", "application/xml")], xml)
 }
 
-/// Query parameters for `ListObjectsV2`.
-#[derive(serde::Deserialize, Default)]
-struct ListParams {
-    prefix: Option<String>,
-    #[serde(rename = "max-keys")]
-    max_keys: Option<usize>,
-    #[serde(rename = "continuation-token")]
-    continuation_token: Option<String>,
-}
-
 async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
     Path(bucket): Path<String>,
-    Query(params): Query<ListParams>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let ns_id = namespace_from_bucket(&bucket);
-    let max_keys = params.max_keys.unwrap_or(1000);
-    let prefix = params.prefix.clone().unwrap_or_default();
-    let prefix_opt = if prefix.is_empty() {
-        None
-    } else {
-        Some(prefix.as_str())
-    };
-
-    // Pull from the per-key name index first. Anything bound by name
-    // (i.e. all S3-PUT'd objects since the per-key naming feature
-    // landed) shows up with its real `key` here. Then merge with the
-    // legacy UUID-only listing for back-compat with composition_id-
-    // addressed callers (programmatic clients that PUT without a key
-    // pre-naming, or NFS-written compositions surfaced via S3 LIST).
-    let named = match state
-        .gateway
-        .list_named(state.fallback_tenant, ns_id, prefix_opt)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return gateway_error_fallback(e),
-    };
-    let unnamed = match state
-        .gateway
-        .list_objects(state.fallback_tenant, ns_id)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return gateway_error_fallback(e),
-    };
-    // Index named compositions by id so we can drop them from the
-    // unnamed list (they'd appear twice otherwise — once as
-    // `{"key": "user-key", ...}` and once as `{"key": "<uuid>", ...}`).
-    let named_ids: std::collections::HashSet<CompositionId> =
-        named.iter().map(|(_, id, _)| *id).collect();
-
-    let mut combined: Vec<(String, u64)> = named
-        .into_iter()
-        .map(|(name, _, size)| (name, size))
-        .collect();
-    for (id, size) in unnamed {
-        if named_ids.contains(&id) {
-            continue;
-        }
-        let key = id.0.to_string();
-        if !prefix.is_empty() && !key.starts_with(&prefix) {
-            continue;
-        }
-        combined.push((key, size));
+    if query.contains_key("location") {
+        // Without one it is the region that clients assume.
+        return xml_response(xml_result("LocationConstraint", &[]));
     }
-    combined.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Pagination: continuation token is the index to start from.
-    let start = params
-        .continuation_token
-        .and_then(|t| t.parse::<usize>().ok())
-        .unwrap_or(0);
-    let page: Vec<_> = combined.iter().skip(start).take(max_keys).collect();
-    let is_truncated = start + page.len() < combined.len();
-
-    let items: Vec<serde_json::Value> = page
-        .iter()
-        .map(|(key, size)| {
-            serde_json::json!({
-                "key": key,
-                "size": size,
-            })
-        })
-        .collect();
-
-    let mut body = serde_json::json!({
-        "contents": items,
-        "key_count": items.len(),
-        "is_truncated": is_truncated,
-    });
-
-    if is_truncated {
-        body["next_continuation_token"] = serde_json::json!((start + max_keys).to_string());
+    if query.contains_key("versioning") {
+        // Without a status there never were versions.
+        return xml_response(xml_result("VersioningConfiguration", &[]));
     }
+    let listing = match crate::s3_list::Listing::new(&bucket, query) {
+        Ok(listing) => listing,
+        Err(why) => return s3_error_response(StatusCode::BAD_REQUEST, "InvalidArgument", &why),
+    };
+    let prefix = Some(listing.prefix.as_str()).filter(|p| !p.is_empty());
+    let namespace = namespace_from_bucket(&bucket);
+    let gateway = &state.gateway;
+    let listed = gateway.list_objects(state.fallback_tenant, namespace, prefix);
+    match listed.await {
+        Ok(objects) => match listing.answer(objects) {
+            Ok(xml) => xml_response(xml),
+            Err(why) => s3_error_response(StatusCode::BAD_REQUEST, "InvalidRequest", &why),
+        },
+        Err(e) => gateway_error_fallback(e),
+    }
+}
 
-    (StatusCode::OK, axum::Json(body)).into_response()
+fn xml_response(xml: String) -> axum::response::Response {
+    (StatusCode::OK, [("content-type", "application/xml")], xml).into_response()
 }
 
 /// Map S3 bucket name to a deterministic `NamespaceId`.
@@ -2428,27 +2444,27 @@ mod tests {
         // List all objects (no prefix filter).
         let req = Request::builder()
             .method("GET")
-            .uri("/prefix-bucket")
+            .uri("/prefix-bucket?list-type=2")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let count = json["key_count"].as_u64().unwrap();
+        let xml = String::from_utf8(body.to_vec()).unwrap();
+        let count: u64 = field(&xml, "KeyCount").parse().unwrap();
         assert_eq!(count, 2, "should have 2 objects");
 
         // List with a prefix that matches nothing.
         let req = Request::builder()
             .method("GET")
-            .uri("/prefix-bucket?prefix=zzz")
+            .uri("/prefix-bucket?list-type=2&prefix=zzz")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let count = json["key_count"].as_u64().unwrap();
+        let xml = String::from_utf8(body.to_vec()).unwrap();
+        let count: u64 = field(&xml, "KeyCount").parse().unwrap();
         assert_eq!(count, 0, "prefix=zzz should match nothing");
     }
 
@@ -2479,23 +2495,23 @@ mod tests {
         // List with max-keys=2.
         let req = Request::builder()
             .method("GET")
-            .uri("/page-bucket?max-keys=2")
+            .uri("/page-bucket?list-type=2&max-keys=2")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let count = json["key_count"].as_u64().unwrap();
+        let xml = String::from_utf8(body.to_vec()).unwrap();
+        let count: u64 = field(&xml, "KeyCount").parse().unwrap();
         assert_eq!(count, 2, "should return max-keys=2 objects");
-        assert!(
-            json["is_truncated"].as_bool().unwrap(),
-            "should be truncated"
-        );
-        assert!(
-            json["next_continuation_token"].is_string(),
-            "should provide NextContinuationToken"
-        );
+        assert_eq!(field(&xml, "IsTruncated"), "true");
+        // The next page starts where this one ended.
+        let next = field(&xml, "NextContinuationToken");
+        let uri = format!("/page-bucket?list-type=2&max-keys=2&continuation-token={next}");
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(field(std::str::from_utf8(&body).unwrap(), "Key"), "obj-2");
     }
 
     // ---------- Original roundtrip test ----------
@@ -3739,24 +3755,180 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
-    /// Stored as it is, the framing would be part of the object.
+    /// The object has the bytes that the client meant, without the framing.
+    /// Nothing is stored of a body that is not what the client says.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_framed_body_is_refused() {
+    async fn a_framed_body_is_stored_without_its_frame() {
         let upload = Upload::start().await;
+        let put = async |uri: &str, body: &'static str| {
+            let req = Request::builder().method("PUT").uri(uri);
+            let req = req
+                .header("content-encoding", "aws-chunked")
+                .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+                .header("x-amz-decoded-content-length", "9")
+                .header("x-amz-trailer", "x-amz-checksum-crc32")
+                .body(Body::from(body));
+            let answer = upload.app.clone().oneshot(req.unwrap()).await.unwrap();
+            let status = answer.status();
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        let whole = "5\r\n12345\r\n4\r\n6789\r\n0\r\nx-amz-checksum-crc32:y/Q5Jg==\r\n\r\n";
+        let other = "5\r\n12345\r\n4\r\n6780\r\n0\r\nx-amz-checksum-crc32:y/Q5Jg==\r\n\r\n";
         let part = format!("/b/mp?partNumber=1&uploadId={}", upload.id);
         for uri in ["/b/framed", &part] {
-            for (name, value) in [
-                ("content-encoding", "gzip, aws-chunked"),
-                ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
-            ] {
-                let req = Request::builder().method("PUT").uri(uri);
-                let req = req.header(name, value).body(Body::from("0\r\n\r\n"));
-                let answer = upload.app.clone().oneshot(req.unwrap()).await.unwrap();
-                assert_eq!(answer.status(), StatusCode::NOT_IMPLEMENTED, "{uri} {name}");
-            }
+            let (status, answer) = put(uri, other).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(field(&answer, "Code"), "BadDigest");
         }
         let (status, ..) = upload.send("GET", "/b/framed", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        for uri in ["/b/framed", &part] {
+            assert_eq!(put(uri, whole).await.0, StatusCode::OK);
+        }
+        assert_eq!(upload.send("GET", "/b/framed", "").await.2, "123456789");
+        let complete = format!("/b/mp?uploadId={}", upload.id);
+        assert_eq!(upload.send("POST", &complete, "").await.0, StatusCode::OK);
+        assert_eq!(upload.object().await.as_deref(), Some("123456789"));
+    }
+
+    /// GET and HEAD say when an object was written, and so does the listing. A
+    /// condition on the time goes by that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_object_has_the_time_it_was_written() {
+        let upload = Upload::start().await;
+        let before = httpdate::fmt_http_date(std::time::SystemTime::now());
+        upload.send("PUT", "/b/k", "content").await;
+        let ask = async |method: &str, conditions: &[(&str, &str)]| {
+            let mut req = Request::builder().method(method).uri("/b/k");
+            for (name, value) in conditions {
+                req = req.header(*name, *value);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            let answer = upload.app.clone().oneshot(req).await.unwrap();
+            let time = answer.headers().get("last-modified").cloned();
+            (answer.status().as_u16(), time)
+        };
+        let seconds = |date: &str| httpdate_to_epoch(date).unwrap();
+        let (_, time) = ask("GET", &[]).await;
+        let time = time.unwrap().to_str().unwrap().to_owned();
+        assert!((seconds(&before)..seconds(&before) + 60).contains(&seconds(&time)));
+        for method in ["HEAD", "GET"] {
+            assert_eq!(ask(method, &[]).await.1.unwrap(), time.as_str());
+        }
+        let range = ask("GET", &[("range", "bytes=0-2")]).await;
+        assert_eq!((range.0, range.1.unwrap().to_str().unwrap()), (206, &*time));
+        let (_, _, list) = upload.send("GET", "/b?list-type=2", "").await;
+        let listed = field(&list, "LastModified");
+        assert_eq!(listed[..10], iso_day(&time), "{listed} {time}");
+        let old = "Mon, 21 Apr 2025 14:00:00 GMT";
+        let (since, not_since) = ("if-modified-since", "if-unmodified-since");
+        for (conditions, status) in [
+            (&[(since, &*time)][..], 304),
+            (&[(since, old)], 200),
+            (&[(not_since, &*time)], 200),
+            (&[(not_since, old)], 412),
+            // The ETag says more.
+            (&[(since, &*time), ("if-none-match", "\"other\"")], 200),
+            (&[(not_since, old), ("if-match", "*")], 200),
+        ] {
+            for method in ["GET", "HEAD"] {
+                let got = ask(method, conditions).await.0;
+                assert_eq!(got, status, "{method} {conditions:?}");
+            }
+        }
+        // The rest of an object is for who has the start of the same one.
+        let etag = upload.send("GET", "/b/k", "").await.1;
+        for (begun, status) in [
+            (&*etag, 206),
+            (&time, 206),
+            (old, 200),
+            ("\"other\"", 200),
+            ("nonsense", 200),
+        ] {
+            let conditions = [("range", "bytes=3-"), ("if-range", begun)];
+            assert_eq!(ask("GET", &conditions).await.0, status, "{begun}");
+        }
+    }
+
+    /// `2026-12-26` of an HTTP date.
+    fn iso_day(date: &str) -> String {
+        let parts: Vec<&str> = date.split(' ').collect();
+        let months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+        let month = months.find(parts[2]).unwrap() / 3 + 1;
+        format!("{}-{month:02}-{}", parts[3], parts[1])
+    }
+
+    /// What was replaced is no object of the bucket, and what is not a listing
+    /// is not answered with one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bucket_lists_its_keys() {
+        let upload = Upload::start().await;
+        for body in ["first", "second one"] {
+            upload.send("PUT", "/b/d/k%26", body).await;
+        }
+        for uri in ["/b", "/b?list-type=2", "/b/?list-type=2&x-id=ListObjectsV2"] {
+            let (status, _, list) = upload.send("GET", uri, "").await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(list.matches("<Key>").count(), 1, "{list}");
+            assert_eq!(field(&list, "Key"), "d/k&");
+            assert_eq!(field(&list, "Size"), "10");
+            let (_, etag, _) = upload.send("GET", "/b/d/k%26", "").await;
+            assert_eq!(field(&list, "ETag"), etag);
+        }
+        let (_, _, list) = upload.send("GET", "/b?delimiter=/", "").await;
+        assert_eq!(list.matches("<Prefix>d/</Prefix>").count(), 1, "{list}");
+        assert!(!list.contains("<Key>"), "{list}");
+        let (status, _, answer) = upload.send("GET", "/b?location", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(answer.contains("<LocationConstraint "), "{answer}");
+        let (status, _, answer) = upload.send("GET", "/b?versioning", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!answer.contains("<Status>"), "{answer}");
+        let (status, _, answer) = upload.send("GET", "/b?max-keys=x", "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(field(&answer, "Code"), "InvalidArgument");
+    }
+
+    /// `?tagging` makes another request of a PUT and of a DELETE. Taken for one
+    /// without, it would overwrite the object or delete it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_we_do_not_read_is_refused() {
+        let upload = Upload::start().await;
+        upload.send("PUT", "/b/k", "content").await;
+        let part = format!("/b/k?uploadId={}", upload.id);
+        for (method, uri, status) in [
+            ("PUT", "/b/k?tagging", 501),
+            ("PUT", "/b/k?acl=", 501),
+            ("PUT", "/b/k?retention&x-id=PutObjectRetention", 501),
+            ("PUT", &part, 400),
+            ("PUT", "/b/k?partNumber=1", 400),
+            ("DELETE", "/b/k?tagging", 501),
+            ("DELETE", "/b/k?versionId=7", 501),
+            ("GET", "/b/k?tagging", 501),
+            ("GET", "/b/k?partNumber=1", 501),
+            ("GET", &part, 501),
+            ("HEAD", "/b/k?versionId=7", 501),
+            ("POST", "/b/k?restore", 501),
+            ("PUT", "/new?policy", 501),
+            ("DELETE", "/b?policy", 501),
+            ("GET", "/b?versions", 501),
+            ("GET", "/b/?uploads=", 501),
+            ("GET", "/b?anything=else", 501),
+            // A client that saves a download, and one with a signed URL.
+            ("GET", "/b/k?versionId=null&response-content-type=a", 200),
+            ("HEAD", "/b/k?X-Amz-Signature=0&X-Amz-Expires=9", 200),
+            ("GET", "/b/k?AWSAccessKeyId=a&Signature=b&Expires=9", 200),
+            ("HEAD", "/new", 404),
+        ] {
+            let got = upload.send(method, uri, "<Tagging/>").await.0;
+            assert_eq!(got.as_u16(), status, "{method} {uri}");
+        }
+        assert_eq!(upload.send("GET", "/b/k", "").await.2, "content");
+        let gone = upload.send("DELETE", "/b/k?versionId=null&x-id=DeleteObject", "");
+        assert_eq!(gone.await.0, StatusCode::NO_CONTENT);
+        let gone = upload.send("GET", "/b/k", "").await.0;
+        assert_eq!(gone, StatusCode::NOT_FOUND);
     }
 
     /// What we do not understand is no reason to overwrite.

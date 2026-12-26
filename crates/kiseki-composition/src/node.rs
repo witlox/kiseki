@@ -99,12 +99,26 @@ pub struct Node {
     pub verifier: Option<[u8; 8]>,
     /// Attributes a client set.
     pub posix: Option<PosixAttrs>,
-    /// When its Create was written, in milliseconds since 1970. From the
-    /// delta, so every node says the same.
+    /// When it was written, in milliseconds since 1970. From the Create, so
+    /// every node says the same. 0 as long as the row is not from the log.
     pub at_ms: u64,
 }
 
+/// This node's clock, in milliseconds since 1970.
+pub(crate) fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(0))
+}
+
 impl Node {
+    /// A file written now.
+    pub(crate) fn written_now() -> Self {
+        Self {
+            at_ms: now_ms(),
+            ..Self::default()
+        }
+    }
+
     /// Whether the row is what S3 calls an object.
     #[must_use]
     pub fn is_file(&self) -> bool {

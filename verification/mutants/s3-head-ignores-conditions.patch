@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1115,8 +1115,8 @@
+     match read_by_key(&state, ns_id, &key, read).await {
+         Ok(Some((id, resp))) => {
+             let etag = format!("\"{}\"", id.0);
+-            let unmet = read_condition_unmet(&asked, &etag);
+-            if let Some(status) = unmet.or_else(|| read_date_unmet(&asked, resp.written_ms)) {
++            let unmet = read_condition_unmet(&HeaderMap::new(), &etag);
++            if let Some(status) = unmet.or_else(|| read_date_unmet(&HeaderMap::new(), resp.written_ms)) {
+                 return status.into_response();
+             }
+             let headers = [

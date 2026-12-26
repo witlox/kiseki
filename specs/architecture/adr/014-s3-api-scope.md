@@ -13,11 +13,11 @@ workloads. Not a complete S3 implementation.
 
 | API | Notes |
 |---|---|
-| PutObject | Single-part upload |
+| PutObject | Single-part upload. A body framed as `aws-chunked` is taken out of its frame, and a checksum that the client gives is compared before anything is stored (2026-12-26). So it is for UploadPart |
 | GetObject | Including byte-range reads |
 | HeadObject | Metadata retrieval |
 | DeleteObject | Tombstone or delete marker (versioning) |
-| ListObjectsV2 | Prefix, delimiter, pagination |
+| ListObjectsV2 | Prefix, delimiter, pagination. XML, as version 1 is; the keys only, each with the time it was written (2026-12-26) |
 | CreateMultipartUpload | |
 | UploadPart | |
 | CompleteMultipartUpload | The object has the parts that the client lists, each with the ETag it was told; without a list, every part (2026-12-26) |

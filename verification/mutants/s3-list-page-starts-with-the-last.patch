@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_list.rs
++++ b/crates/kiseki-gateway/src/s3_list.rs
+@@ -131,7 +131,7 @@
+             if self
+                 .after
+                 .as_deref()
+-                .is_some_and(|after| common.unwrap_or(key) <= after)
++                .is_some_and(|after| common.unwrap_or(key) < after)
+             {
+                 continue;
+             }

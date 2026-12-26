@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -295,7 +295,7 @@
+         // There are no versions, and `null` is the one without a name. The
+         // headers that a `response-` asks for are not set.
+         ("GET" | "HEAD", true) => {
+-            (name == "versionId" && value == "null") || name.starts_with("response-")
++            name == "versionId" || name.starts_with("response-")
+         }
+         ("PUT", true) => matches!(name, "uploadId" | "partNumber"),
+         ("POST", true) => matches!(name, "uploads" | "uploadId"),

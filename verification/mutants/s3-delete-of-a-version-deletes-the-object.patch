@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -299,7 +299,7 @@
+         }
+         ("PUT", true) => matches!(name, "uploadId" | "partNumber"),
+         ("POST", true) => matches!(name, "uploads" | "uploadId"),
+-        ("DELETE", true) => name == "uploadId" || (name == "versionId" && value == "null"),
++        ("DELETE", true) => name == "uploadId" || name == "versionId",
+         _ => false,
+     }
+ }

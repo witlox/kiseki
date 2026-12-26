@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -327,7 +327,7 @@
+         }
+         // One without the other would store the part as the object.
+         let given = |name| query.iter().any(|(n, _)| n == name);
+-        if req.method() == axum::http::Method::PUT && given("uploadId") != given("partNumber") {
++        if req.method() == axum::http::Method::PUT && given("uploadId") && !given("partNumber") && given("") {
+             let why = "a part has an uploadId and a partNumber";
+             return s3_error_response(StatusCode::BAD_REQUEST, "InvalidArgument", why);
+         }

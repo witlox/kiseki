@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_list.rs
++++ b/crates/kiseki-gateway/src/s3_list.rs
+@@ -172,7 +172,7 @@
+                 xml.field("Marker", &self.name(marker));
+                 if let Some(last) = last {
+                     let last = self.name(last);
+-                    if !last.chars().all(xml_has) {
++                    if last.is_empty() {
+                         return Err("the last key of this page cannot be written in XML; \
+                              ask with encoding-type=url"
+                             .into());

@@ -1411,7 +1411,7 @@ async fn il7_list(w: &KisekiWorld) -> (u16, String) {
 async fn then_marked_names_listed(w: &mut KisekiWorld, writers: String) {
     let want: Vec<String> = writers
         .split(", ")
-        .map(|p| format!("\"{p}-{IL7_NAME_MARKER}\""))
+        .map(|p| format!("<Key>{p}-{IL7_NAME_MARKER}</Key>"))
         .collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {

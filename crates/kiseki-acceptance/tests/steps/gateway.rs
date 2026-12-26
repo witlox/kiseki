@@ -797,6 +797,41 @@ async fn when_s3_put_keyed(w: &mut KisekiWorld, body: String, key: String) {
     );
 }
 
+/// As the AWS SDKs send it: in two chunks, with a CRC32 behind them.
+async fn put_framed(w: &KisekiWorld, key: &str, body: &str, crc32: &str) -> reqwest::Response {
+    let (first, second) = body.split_at(body.len() / 2);
+    let chunk = |data: &str| format!("{:x}\r\n{data}\r\n", data.len());
+    let trailer = format!("0\r\nx-amz-checksum-crc32:{crc32}\r\n\r\n");
+    let url = w
+        .server()
+        .s3_url(&format!("default/{}", key.replace('/', "-")));
+    let put = w.server().http.put(url);
+    let put = put
+        .header("content-encoding", "aws-chunked")
+        .header("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+        .header("x-amz-decoded-content-length", body.len())
+        .header("x-amz-trailer", "x-amz-checksum-crc32")
+        .body(chunk(first) + &chunk(second) + &trailer);
+    put.send().await.expect("PUT")
+}
+
+#[when(regex = r#"^a client S3 PUTs "([^"]*)" framed as "aws-chunked" to key "([^"]*)"$"#)]
+async fn when_framed_put(w: &mut KisekiWorld, body: String, key: String) {
+    assert_eq!(body, "123456789", "the content whose CRC32 is known");
+    let answer = put_framed(w, &key, &body, "y/Q5Jg==").await;
+    assert_eq!(answer.status().as_u16(), 200, "PUT {key}");
+}
+
+#[then(
+    regex = r#"^a framed S3 PUT to key "([^"]*)" with a wrong checksum is refused with "([^"]*)"$"#
+)]
+async fn then_framed_put_refused(w: &mut KisekiWorld, key: String, code: String) {
+    let answer = put_framed(w, &key, "123456780", "y/Q5Jg==").await;
+    assert_eq!(answer.status().as_u16(), 400, "PUT {key}");
+    let answer = answer.text().await.expect("a body");
+    assert!(answer.contains(&format!("<Code>{code}</Code>")), "{answer}");
+}
+
 #[then(regex = r#"^a S3 GET on "([^"]*)" returns "([^"]*)"$"#)]
 async fn then_s3_get_keyed_returns(w: &mut KisekiWorld, key: String, expected: String) {
     let url = s3_key_url(w, &key);
@@ -877,6 +912,34 @@ async fn then_s3_get_keyed_status(w: &mut KisekiWorld, key: String, expected_sta
     );
 }
 
+/// The log of a server keeps no time of its own, so only a server shows this.
+#[then(regex = r#"^S3 says of "([^"]*)" that it was written less than (\d+) seconds ago$"#)]
+async fn then_s3_written_ago(w: &mut KisekiWorld, key: String, seconds: u64) {
+    let flat = key.replace('/', "-");
+    let server = w.server();
+    let url = server.s3_url(&format!("default/{flat}"));
+    let mut written = String::new();
+    for request in [server.http.get(&url), server.http.head(&url)] {
+        let answer = request.send().await.expect("an answer");
+        let time = answer.headers().get("last-modified").expect("a time");
+        time.to_str().unwrap().clone_into(&mut written);
+        let ago = httpdate::parse_http_date(&written).unwrap().elapsed();
+        let ago = ago.expect("a time that has passed");
+        assert!(ago.as_secs() < seconds, "{key} is of {written}");
+    }
+    let list = server.http.get(server.s3_url("default"));
+    let list = list.query(&[("prefix", &flat)]).send().await.unwrap();
+    let list = list.text().await.expect("a body");
+    // `Sat, 26 Dec 2026 10:05:08 GMT`, and `2026-12-26T10:05:08.123Z`.
+    let parts: Vec<&str> = written.split(' ').collect();
+    let day = format!("<LastModified>{}-", parts[3]);
+    let clock = format!("-{}T{}.", parts[1], parts[4]);
+    assert!(
+        list.contains(&day) && list.contains(&clock),
+        "{written}: {list}"
+    );
+}
+
 #[then(regex = r#"^a S3 LIST with prefix "([^"]*)" returns keys "([^"]*)"$"#)]
 async fn then_s3_list_with_prefix(w: &mut KisekiWorld, prefix: String, expected_csv: String) {
     // The flat-key URL convention this scenario uses replaces `/` with
@@ -899,16 +962,7 @@ async fn then_s3_list_with_prefix(w: &mut KisekiWorld, prefix: String, expected_
         "S3 LIST should succeed; got {}",
         resp.status(),
     );
-    let body: serde_json::Value = resp.json().await.expect("JSON body");
-    let actual: Vec<String> = body
-        .get("contents")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.get("key").and_then(|k| k.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let actual = super::helpers::listed_keys(&resp.text().await.expect("a body"));
     let expected: Vec<String> = expected_csv
         .split(',')
         .map(|s| s.trim().replace('/', "-"))
