@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -181,7 +181,7 @@
+                 *issuer == requester.issuer && *subject == requester.subject
+             }
+             Self::Group { issuer, name } => {
+-                *issuer == requester.issuer && requester.groups.contains(name)
++                *issuer == requester.issuer && !name.is_empty()
+             }
+             Self::Every | Self::Anyone => true,
+         }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -238,7 +238,7 @@
+ /// applies decides, and without one the answer is no.
+ fn list_allows(list: &[Entry], requester: &Requester, right: Right) -> bool {
+     list.iter().rev().fold(false, |rest, e| {
+-        let here = e.applies_to.itself && e.rights.has(right);
++        let here = e.rights.has(right);
+         list_step(e.who.applies(requester, e.allow, here), e.allow, rest)
+     })
+ }

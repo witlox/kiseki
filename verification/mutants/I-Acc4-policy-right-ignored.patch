@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -296,7 +296,7 @@
+     fn allows(&self, requester: &Requester, right: Right, name: &str) -> bool {
+         let some = |allow: bool| {
+             self.statements.iter().any(|s| {
+-                let here = s.rights.has(right) && s.names.iter().any(|n| n.has(name));
++                let here = s.names.iter().any(|n| n.has(name));
+                 s.allow == allow && s.who.iter().any(|w| w.applies(requester, allow, here))
+             })
+         };

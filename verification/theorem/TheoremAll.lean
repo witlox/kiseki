@@ -27,6 +27,7 @@ import BridgeKeyEpochDedupKernel
 import BridgeCrushPlacementKernel
 import BridgeReclaimFenceKernel
 import BridgeShardRangeKernel
+import BridgeRightsKernel
 import BridgeNodeDrainKernel
 
 #print axioms Kiseki.Theorem.reference_satisfies
@@ -111,6 +112,10 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L14
 #print axioms Kiseki.Theorem.BridgeShardRangeKernel.bridge_I_L17
 #print axioms Kiseki.Theorem.BridgeShardRangeKernel.split_halves_partition
+#print axioms Kiseki.Theorem.BridgeRightsKernel.bridge_I_Acc4
+#print axioms Kiseki.Theorem.BridgeRightsKernel.policy_says_what_it_says
+#print axioms Kiseki.Theorem.BridgeRightsKernel.policy_least
+#print axioms Kiseki.Theorem.BridgeRightsKernel.rights_kernel_least
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
 #print axioms Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf

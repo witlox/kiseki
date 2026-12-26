@@ -7,14 +7,14 @@ invariants across 23 families (ten added by `theorem.md` G52, 2026-12-26: rights
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **26 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 172
+- **27 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 176
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
-- **The mechanized theorem** (`verification/theorem/`, 43 modules) has **22**
-  replayed theorems plus **76** replayed bridge theorems:
+- **The mechanized theorem** (`verification/theorem/`, 44 modules) has **22**
+  replayed theorems plus **80** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line and (Z), from 51
     lemma hypotheses: 33 for (T)–(A), 12 for (N) and `π_adm`, and 6 for (Z). (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
@@ -32,7 +32,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 179 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 183 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -58,16 +58,16 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **160 of 231 invariants are claimed** by a README row that the
+- **161 of 231 invariants are claimed** by a README row that the
   attribution gate checks.
-- **184 of 231 are named** by some `.lean` file (2026-12-25). This includes docstring
+- **185 of 231 are named** by some `.lean` file (2026-12-26). This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 71 unclaimed IDs are:
+supported. It is not lost proof. The 70 unclaimed IDs are:
 
-- the 10 of the family `I-Acc` (2026-12-26), of which 6 are lemma hypotheses.
+- 9 of the family `I-Acc` (2026-12-26), of which 5 are lemma hypotheses; `I-Acc4` is claimed by unit 27.
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
   `verification/README.md` §"Invariants deliberately not mechanized" gives
@@ -94,8 +94,8 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 23 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **181 claims
-supported, 0 unsupported, 0 allowlisted** across 36 rows. It was 228
+The gate, `verification/invariant-attribution.py`, reports **182 claims
+supported, 0 unsupported, 0 allowlisted** across 37 rows. It was 228
 across 38 rows before the review.
 
 On 2026-12-14 the gate was fixed: it had read `cells[3]` for every README
@@ -122,8 +122,10 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **146/164** referenced from production (18 orphaned,
-18 allowlisted, 8 wrapper-only, 27 test-only, re-measured 2026-12-25, after
+Kernel coverage is **150/168** referenced from production (18 orphaned,
+18 allowlisted, 8 wrapper-only, 27 test-only, re-measured 2026-12-26, after
+the four of `rights_kernel` came with their caller `kiseki_common::rights`, which no surface
+calls yet, and before that
 the new `key_before` and `key_in_range` came with their caller
 `key_in_shard_range_bytes32`, and before that
 the new `intent_follows` and `intent_enters` came with their callers

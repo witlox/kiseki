@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -357,7 +357,7 @@
+         Place::Namespace => (namespace.list.as_slice(), true),
+         Place::In { list, directories } => (
+             list,
+-            passes(&namespace.list) && directories.iter().all(|l| passes(l)),
++            passes(&namespace.list) && (directories.is_empty() || directories.iter().any(|l| passes(l))),
+         ),
+     };
+     right_granted(
