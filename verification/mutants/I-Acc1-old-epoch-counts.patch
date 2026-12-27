@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-control/src/idp/providers.rs b/crates/kiseki-control/src/idp/providers.rs
 --- a/crates/kiseki-control/src/idp/providers.rs
 +++ b/crates/kiseki-control/src/idp/providers.rs
-@@ -348,7 +348,7 @@
+@@ -349,7 +349,7 @@
      #[must_use]
      pub fn still_counts(&self, under: &Under) -> bool {
          self.of(&under.issuer)
@@ -8,4 +9,4 @@
 +            .is_some_and(|kept| kept.since.contains(&under.key))
      }
  
-     fn of(&self, issuer: &str) -> Option<&Kept> {
+     /// Whether `under` is of a later change than any that is in here, so that these are

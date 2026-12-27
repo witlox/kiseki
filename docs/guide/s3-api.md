@@ -47,8 +47,10 @@ Over TLS a request shows one of two things
   names no tenant, so such a client needs an access key.
 - The body has to be the one that was signed. Otherwise nothing is stored.
 
-A key opens everything in its tenant. There are no rights per key, bucket or
-person yet ([security model](../security/model.md#spoofing-identity)).
+An access key opens what the tenant's rights lists give `anyone`: it does not say who uses it.
+A [short-lived key](#keys-for-a-person-or-a-job) does. In a bucket without a list that is
+everything but changing rights, until the tenant has a provider
+([security model](../security/model.md#spoofing-identity)).
 
 The tenant's admin makes the keys:
 
@@ -71,6 +73,44 @@ answers signed requests with `503`.
 | `403 RequestTimeTooSkewed` | the client's clock is more than 15 minutes off |
 | `400 XAmzContentSHA256Mismatch` | the body is not the one that was signed |
 | `503 ServiceUnavailable` | the node cannot check keys now; try again |
+
+### Keys for a person or a job
+
+An access key says which tenant uses it, and not who. A **short-lived key** says both. The
+tools get one for a token of your own identity provider, which the tenant's admin has entered
+with [`kiseki-admin identity-provider`](../api/cli.md#identity-provider). The rights that this
+identity has count then ([`kiseki-admin rights`](../api/cli.md#rights)).
+
+The AWS command line and SDKs do that by themselves when these are set, and again before a
+key runs out:
+
+```bash
+export AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/kiseki/token
+export AWS_ROLE_ARN=arn:kiseki:iam::<tenant id>:role/identity
+export AWS_ENDPOINT_URL_STS=https://node1:9000
+export AWS_ENDPOINT_URL_S3=https://node1:9000
+export AWS_CA_BUNDLE=ca.pem
+```
+
+Whatever gives you the token has to renew the file; Kubernetes does. Without these tools it is
+`POST /` with the form fields `Action=AssumeRoleWithWebIdentity`, `Version=2011-06-15`,
+`RoleArn`, `RoleSessionName` and `WebIdentityToken`. Every request then has to have the
+session token in `x-amz-security-token`, among the signed headers.
+
+- A key lives for 1 h, or for `DurationSeconds` (900 to 43200), and never longer than the
+  token that it was made from.
+- It ends within 60 s when the tenant's admin removes the provider or the signing key, or ends
+  its sessions. The key itself is stored nowhere, so there is no list of them.
+- A policy in the call is refused with `501`: rights are set in Kiseki.
+- It is made over TLS only.
+
+| Answer | Why |
+|---|---|
+| `400 InvalidIdentityToken` | the token does not hold, or there is no such tenant or provider. Which of them it is stands in the log of the node |
+| `400 PackedPolicyTooLarge` | the token names too many groups. The tenant's admin can name the prefix of those that count (`--group-prefix`) |
+| `400 ExpiredToken` | the key has run out |
+| `403 InvalidToken` | the session token does not go with the key, or was ended |
+| `503 ServiceUnavailable` | the node cannot tell now, or cannot record it; try again |
 
 A server with a single node and no control-plane group has no access keys: over
 TLS its clients use certificates.

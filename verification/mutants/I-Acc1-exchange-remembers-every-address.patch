@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -69,7 +69,7 @@
+     async fn take(&self, whose: K) -> Option<OwnedSemaphorePermit> {
+         let places = {
+             let mut of = self.of.lock().unwrap_or_else(PoisonError::into_inner);
+-            if of.len() >= MAX_IDLE {
++            if false {
+                 // A place that is taken or waited for holds on to them.
+                 of.retain(|_, places| Arc::strong_count(places) > 1);
+             }

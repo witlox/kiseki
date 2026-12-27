@@ -163,6 +163,8 @@ pub mod s3_identity;
 
 #[cfg(feature = "s3")]
 pub mod s3_server;
+#[cfg(feature = "s3")]
+mod s3_sts;
 
 /// Native gRPC `GatewayDataService` (ADR-042). Off behind the `native`
 /// feature so embedded gateway-only consumers don't pay the

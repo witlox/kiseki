@@ -174,6 +174,25 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::GiveSessionKey {
+            tenant,
+            id,
+            provider,
+            signing_key,
+        } => (
+            AuditEventType::AuthSuccess,
+            Some(*tenant),
+            audit_text![
+                "S3 session key ",
+                Named(id),
+                ", vouched for by ",
+                Named(provider),
+                " with the signing key ",
+                Named(signing_key),
+                ": ",
+                outcome
+            ],
+        ),
         ControlAuditAction::ChangeUnnamedObject {
             tenant,
             namespace,
@@ -834,6 +853,18 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "SetTenantRights: applied",
+            ),
+            (
+                ControlAuditAction::GiveSessionKey {
+                    tenant: t,
+                    id: "KT1".into(),
+                    provider: "https://idp.example".into(),
+                    signing_key: "k1".into(),
+                },
+                AuditEventType::AuthSuccess,
+                Some(t),
+                "S3 session key KT1, vouched for by https://idp.example with the signing key k1: \
+                 applied",
             ),
             (
                 ControlAuditAction::ChangeProviders {

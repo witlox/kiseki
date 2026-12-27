@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -157,7 +157,7 @@
+             }
+         };
+         // A policy above all: who sends one expects the key to be able to do less.
+-        if !fields.is_empty() {
++        if false {
+             let why = "a parameter is not supported: a policy, or one that is not known";
+             return Err((StatusCode::NOT_IMPLEMENTED, "NotImplemented", why));
+         }

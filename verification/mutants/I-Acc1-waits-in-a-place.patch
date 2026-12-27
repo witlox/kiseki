@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -222,10 +222,10 @@
+         }
+         // Before a place is taken: whoever waits here with a token of nobody's would keep
+         // others out for that time.
+-        let heard = keys.hear().await.map_err(|_| BUSY)?;
+         // An address first, so that it holds no more of a tenant's places than it has.
+         let _of_address = self.addresses.take(source).await.ok_or(BUSY)?;
+         let _of_tenant = self.tenants.take(asked.tenant).await.ok_or(BUSY)?;
++        let heard = keys.hear().await.map_err(|_| BUSY)?;
+         let given = keys
+             .give(heard, asked.tenant, &asked.token, asked.seconds)
+             .await;

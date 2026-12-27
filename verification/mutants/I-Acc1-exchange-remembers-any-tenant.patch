@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/sessions.rs
++++ b/crates/kiseki-server/src/cluster_control/sessions.rs
+@@ -84,7 +84,6 @@
+         // there are, and so is what the keyserver is asked.
+         let has_providers = self.has_providers(tenant).await;
+         if !has_providers.map_err(|_| NotGiven::Unavailable)? {
+-            return Err(NotGiven::Refused);
+         }
+         // The keys in memory may outlive a shred by their TTL.
+         let keys = match self.tenant_keys.key_age(tenant).await {

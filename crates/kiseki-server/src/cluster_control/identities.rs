@@ -29,9 +29,9 @@ const ASK_EVERY: Duration = Duration::from_secs(5);
 const MAX_REMEMBERED: usize = 4 * 1024 * 1024;
 
 /// A token that held, and under what.
-struct Held {
-    who: Vouched,
-    under: Under,
+pub(super) struct Held {
+    pub(super) who: Vouched,
+    pub(super) under: Under,
 }
 
 impl Held {
@@ -116,7 +116,7 @@ impl Remembered {
         shown: &[u8; 32],
         providers: &Providers,
         now: u64,
-    ) -> Option<Identity> {
+    ) -> Option<Arc<Held>> {
         let mut tokens = self.tokens.lock();
         let of = tokens.get_mut(&tenant)?;
         let held = Arc::clone(of.held.get(shown)?);
@@ -125,11 +125,10 @@ impl Remembered {
             of.remove(shown);
         }
         drop(tokens);
-        holds.then(|| held.who.identity.clone())
+        holds.then_some(held)
     }
 
-    fn keep(&self, tenant: OrgId, shown: [u8; 32], held: Held) {
-        let held = Arc::new(held);
+    fn keep(&self, tenant: OrgId, shown: [u8; 32], held: Arc<Held>) {
         let weight = held.weight();
         let mut tokens = self.tokens.lock();
         let of = tokens.entry(tenant).or_default();
@@ -140,6 +139,12 @@ impl Remembered {
         of.held.insert(shown, held);
         drop(tokens);
         drop((same, old));
+    }
+
+    /// Of how many tenants a question is remembered.
+    #[cfg(test)]
+    pub(super) fn asked_about(&self) -> usize {
+        self.asked.lock().len() + self.published.lock().len()
     }
 
     /// Nothing that was read with the tenant's key stays when that is destroyed.
@@ -159,7 +164,10 @@ fn hash(token: &str) -> [u8; 32] {
 
 impl KeptRights {
     /// The providers of `tenant` as this node's copy has them. `None`: it never had one.
-    async fn providers_now(&self, tenant: OrgId) -> Result<Option<Arc<Providers>>, NoIdentity> {
+    pub(super) async fn providers_now(
+        &self,
+        tenant: OrgId,
+    ) -> Result<Option<Arc<Providers>>, NoIdentity> {
         let state = self.copy.recent(MAX_AGE).await;
         let state = state.map_err(|_| NoIdentity::Unavailable)?;
         let Some(sealed) = state.tenant_providers(tenant).await else {
@@ -195,7 +203,7 @@ impl KeptRights {
         token: &str,
         shown: &[u8; 32],
         now: impl Fn() -> u64,
-    ) -> Result<Result<Identity, Refused>, NoIdentity> {
+    ) -> Result<Result<Arc<Held>, Refused>, NoIdentity> {
         let Some(providers) = self.providers_now(tenant).await? else {
             return Ok(Err(Refused::UnknownIssuer));
         };
@@ -205,9 +213,9 @@ impl KeptRights {
             return Ok(Ok(who));
         }
         Ok(providers.vouched(token, now).map(|(who, under)| {
-            let identity = who.identity.clone();
-            self.remembered.keep(tenant, *shown, Held { who, under });
-            identity
+            let held = Arc::new(Held { who, under });
+            self.remembered.keep(tenant, *shown, Arc::clone(&held));
+            held
         }))
     }
 
@@ -218,14 +226,27 @@ impl KeptRights {
         token: &str,
         now: impl Fn() -> u64,
     ) -> Result<Identity, NoIdentity> {
+        let held = self.vouched_for(tenant, token, false, now).await?;
+        Ok(held.who.identity.clone())
+    }
+
+    /// The same, with what that rests on. `heard`: this node's copy was confirmed since the
+    /// request came, so what is not in it is not there.
+    pub(super) async fn vouched_for(
+        &self,
+        tenant: OrgId,
+        token: &str,
+        heard: bool,
+        now: impl Fn() -> u64,
+    ) -> Result<Arc<Held>, NoIdentity> {
         let came = Instant::now();
         let shown = hash(token);
-        let new = |found: &Result<Identity, Refused>| {
+        let new = |found: &Result<Arc<Held>, Refused>| {
             matches!(found, Err(Refused::UnknownIssuer | Refused::UnknownKey))
         };
         let mut found = self.look(tenant, token, &shown, &now).await?;
         let mut sure = true;
-        if new(&found) {
+        if !heard && new(&found) {
             let current = async { self.copy.confirm_now().await.is_ok() };
             sure = ask(&self.remembered.asked, tenant, came, current).await;
             found = self.look(tenant, token, &shown, &now).await?;

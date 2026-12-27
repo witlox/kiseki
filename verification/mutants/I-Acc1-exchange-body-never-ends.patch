@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -25,7 +25,7 @@
+ 
+ /// The most that a request may be, and how long it may take to arrive.
+ const MAX_BODY: usize = 16 * 1024;
+-const BODY_WAIT: Duration = Duration::from_secs(5);
++const BODY_WAIT: Duration = Duration::from_secs(500_000_000);
+ 
+ /// How many requests of one address, and for one tenant, are looked at together. Many jobs
+ /// of a tenant may start at once behind one address: the others wait.

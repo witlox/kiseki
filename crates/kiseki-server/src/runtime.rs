@@ -3404,7 +3404,9 @@ pub async fn run_main(
     let s3_access = s3_access(cfg.tls.is_some(), bootstrap_tenant, || {
         let copy = Arc::clone(control_copy.as_ref()?);
         let tenant_keys = Arc::clone(&tenant_key_cache);
-        let keys = crate::cluster_control::access_keys::S3Keys::new(copy, tenant_keys);
+        let kept = Arc::clone(kept_rights.as_ref()?);
+        let audit = Arc::clone(&namespace_audit);
+        let keys = crate::cluster_control::access_keys::S3Keys::new(copy, tenant_keys, kept, audit);
         Some(Arc::new(keys) as _)
     });
     let s3_router = kiseki_gateway::s3_server::s3_router_with_peers(
@@ -4974,7 +4976,10 @@ mod startup_peer_verdict_tests {
         let S3Access::Judged(keys) = s3_access(true, tenant, || None) else {
             panic!("everybody is served");
         };
-        assert_eq!(keys.find("KEY").await, Ok(None));
+        assert_eq!(
+            keys.find("KEY", None).await,
+            Err(kiseki_gateway::s3_identity::NoKey::Unknown)
+        );
         let open = s3_access(false, tenant, || None);
         assert!(matches!(open, S3Access::Everybody(t) if t == tenant));
     }

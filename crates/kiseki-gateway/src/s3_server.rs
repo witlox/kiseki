@@ -28,12 +28,14 @@ use crate::s3::{
 };
 use crate::s3_auth::SignedBody;
 use crate::s3_identity::{Caller, PeerTenant, Refusal, S3Access};
+use crate::s3_sts::{Exchange, Source};
 
 /// Shared state for S3 HTTP handlers.
 struct S3State<G: GatewayOps> {
     gateway: S3Gateway<G>,
     /// Who may ask, and as whom.
     access: S3Access,
+    exchange: Exchange,
     /// Optional `kiseki_gateway_requests_total{method,status}`
     /// counter. Wired by the runtime so `/metrics` scrapes reflect
     /// every PUT/GET/HEAD/DELETE/LIST. Tests + library users
@@ -94,7 +96,7 @@ fn method_label(method: &axum::http::Method) -> &'static str {
 }
 
 /// The node's clock, in milliseconds since 1970.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
@@ -118,6 +120,11 @@ async fn identity_layer<G: GatewayOps + Send + Sync + 'static>(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    // Who asks for a key has none yet, and shows a token instead (ADR-059 D4).
+    if req.method() == axum::http::Method::POST && req.uri().path() == "/" {
+        let keys = state.access.keys();
+        return state.exchange.answer(keys, req, now_ms()).await;
+    }
     let peer = req.extensions().get::<PeerTenant>().copied();
     let head = (req.method(), req.uri(), req.headers());
     match state.access.caller(head, peer, now_ms()).await {
@@ -157,6 +164,7 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
     let state = Arc::new(S3State {
         gateway,
         access,
+        exchange: Exchange::default(),
         requests_total_metric: requests_total,
         request_duration_metric: request_duration,
         peer_s3_addrs,
@@ -1711,7 +1719,7 @@ pub async fn run_s3_server(
         tracing::info!(addr = %addr, "S3 HTTP gateway listening (mTLS)");
 
         loop {
-            let (tcp_stream, _peer) = match listener.accept().await {
+            let (tcp_stream, from) = match listener.accept().await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::error!(error = %e, "S3 accept error");
@@ -1733,7 +1741,8 @@ pub async fn run_s3_server(
                         let certs = tls_stream.get_ref().1.peer_certificates();
                         let cert = certs.and_then(|chain| chain.first());
                         let peer = PeerTenant::of(cert.map(AsRef::as_ref));
-                        let router = router.layer(Extension(peer));
+                        let source = Source::of(from.ip());
+                        let router = router.layer(Extension(peer)).layer(Extension(source));
                         let io = hyper_util::rt::TokioIo::new(tls_stream);
                         let svc =
                             hyper_util::service::TowerToHyperService::new(router.into_service());

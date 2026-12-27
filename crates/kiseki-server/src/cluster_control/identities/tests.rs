@@ -52,10 +52,20 @@ impl Signer {
         id: &str,
         subject: &str,
     ) -> String {
+        self.token_in(issuer, id, subject, &["readers"])
+    }
+
+    pub(in crate::cluster_control) fn token_in(
+        &self,
+        issuer: &str,
+        id: &str,
+        subject: &str,
+        groups: &[&str],
+    ) -> String {
         let part = |what: serde_json::Value| URL_SAFE_NO_PAD.encode(what.to_string());
         let header = part(json!({"alg": "ES256", "kid": id}));
         let claims = part(json!({
-            "iss": issuer, "aud": "kiseki", "sub": subject, "groups": ["readers"],
+            "iss": issuer, "aud": "kiseki", "sub": subject, "groups": groups,
             "iat": NOW, "exp": NOW + 3600,
         }));
         let message = format!("{header}.{claims}");
@@ -272,26 +282,27 @@ async fn a_tenant_whose_keys_were_destroyed_has_no_identities() {
 }
 
 /// `subject` with so many groups, vouched for until [`NOW`].
-fn held(subject: &str, groups: usize) -> Held {
+fn held(subject: &str, groups: usize) -> Arc<Held> {
     let identity = Identity {
         issuer: ISSUER.into(),
         subject: subject.into(),
         groups: (0..groups).map(|n| format!("{n:02}")).collect(),
     };
     let (key, issuer) = ("1".into(), ISSUER.into());
-    Held {
+    let under = Under {
+        issuer,
+        key: 1,
+        epoch: 1,
+    };
+    Arc::new(Held {
         who: Vouched {
             identity,
             expires: NOW,
             issued: None,
             key,
         },
-        under: Under {
-            issuer,
-            key: 1,
-            epoch: 1,
-        },
-    }
+        under,
+    })
 }
 
 /// Whoever signs tokens for a tenant can make as many as they like, each as large as one

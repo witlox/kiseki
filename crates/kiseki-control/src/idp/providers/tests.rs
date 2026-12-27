@@ -1,3 +1,4 @@
+use super::super::session::{Over, Session, DEFAULT_LIFE_S};
 use super::super::tests::{token, Signer, ISSUER, NOW};
 use super::*;
 
@@ -322,4 +323,64 @@ fn no_log_gets_a_tenants_provider() {
     providers.take_away(ISSUER, "k1").unwrap();
     let printed = format!("{providers:?} {by:?}");
     assert!(!printed.contains("example"), "{printed}");
+}
+
+/// A key made at `now`, and what the providers say of it.
+fn session(providers: &Providers, signer: &Signer, asked: Option<u64>) -> Session {
+    let vouched = providers.vouched(&token(signer, "k1", NOW - 60), NOW);
+    Session::new("KT1".into(), vouched.unwrap(), NOW, asked)
+}
+
+#[test]
+fn a_session_ends_with_its_token_or_before() {
+    let one = Signer::ec();
+    let providers = having(&[("k1", &one)]);
+    let (who, _) = providers
+        .vouched(&token(&one, "k1", NOW - 60), NOW)
+        .unwrap();
+    let left = who.expires - NOW;
+    let life = |asked| session(&providers, &one, asked).expires - NOW;
+    assert_eq!(life(None), DEFAULT_LIFE_S.min(left));
+    assert_eq!(life(Some(1)), 1);
+    assert_eq!(life(Some(left + 1)), left);
+    let session = session(&providers, &one, Some(100));
+    assert_eq!(session.counts(&providers, NOW + 99), Ok(()));
+    assert_eq!(session.counts(&providers, NOW + 100), Err(Over::Expired));
+}
+
+#[test]
+fn a_session_ends_with_what_it_rests_on() {
+    let (one, two) = (Signer::ec(), Signer::ec());
+    let before = having(&[("k1", &one), ("k2", &two)]);
+    let session = session(&before, &one, None);
+    let after = |change| {
+        let mut now = before.clone();
+        now.make(change, NOW).unwrap();
+        session.counts(&now, NOW)
+    };
+    let issuer = || ISSUER.to_owned();
+    let take = |key: &str| Change::TakeAway {
+        issuer: issuer(),
+        key: key.into(),
+    };
+    assert_eq!(after(take("k1")), Err(Over::Ended));
+    assert_eq!(after(take("k2")), Ok(()));
+    assert_eq!(after(Change::End { issuer: None }), Err(Over::Ended));
+    assert_eq!(after(Change::Remove { issuer: issuer() }), Err(Over::Ended));
+}
+
+/// A node that has not heard of the change that a session was made under cannot say that
+/// it does not count.
+#[test]
+fn providers_know_whether_a_session_is_of_a_later_change() {
+    let (one, two) = (Signer::ec(), Signer::ec());
+    let old = having(&[("k1", &one)]);
+    let mut new = old.clone();
+    let both = provider(ISSUER, &[("k1", &one), ("k2", &two)]).keys;
+    assert_eq!(new.fetched(ISSUER, both), Ok(true));
+    let by_two = under(&new, &two, "k2");
+    assert!(old.are_older_than(&by_two) && !new.are_older_than(&by_two));
+    assert!(!old.are_older_than(&under(&new, &one, "k1")));
+    new.end_sessions(None, NOW - 3600).unwrap();
+    assert!(old.are_older_than(&under(&new, &one, "k1")));
 }

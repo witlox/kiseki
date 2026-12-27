@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -200,7 +200,7 @@
+     }
+     match (in_header, in_url) {
+         // Whoever sends a token means to be somebody.
+-        (false, false) if token_in_url || headers.contains_key(TOKEN) => {
++        (false, false) if false => {
+             Err(AuthError::InvalidToken)
+         }
+         (false, false) => Ok(None),

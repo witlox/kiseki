@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/cluster_control/sessions.rs
++++ b/crates/kiseki-server/src/cluster_control/sessions.rs
+@@ -87,10 +87,7 @@
+             return Err(NotGiven::Refused);
+         }
+         // The keys in memory may outlive a shred by their TTL.
+-        let keys = match self.tenant_keys.key_age(tenant).await {
+-            Ok(_) => self.tenant_keys.tenant(tenant).await,
+-            Err(e) => Err(e),
+-        };
++        let keys = self.tenant_keys.tenant(tenant).await;
+         let unavailable = |e: DeltaCodecError| match e {
+             DeltaCodecError::TenantShredded => NotGiven::Refused,
+             e => {

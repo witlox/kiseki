@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/identities.rs b/crates/kiseki-server/src/cluster_control/identities.rs
 --- a/crates/kiseki-server/src/cluster_control/identities.rs
 +++ b/crates/kiseki-server/src/cluster_control/identities.rs
-@@ -208,6 +208,8 @@
+@@ -232,6 +232,8 @@
          now: impl Fn() -> u64,
-     ) -> Result<Identity, NoIdentity> {
+     ) -> Result<Arc<Held>, NoIdentity> {
          let came = Instant::now();
 +        let early = now();
 +        let now = || early;
          let shown = hash(token);
-         let new = |found: &Result<Identity, Refused>| {
+         let new = |found: &Result<Arc<Held>, Refused>| {
              matches!(found, Err(Refused::UnknownIssuer | Refused::UnknownKey))

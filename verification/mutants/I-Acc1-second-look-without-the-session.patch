@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -310,7 +310,7 @@
+         let (Self::Judged(keys), Some(signed)) = (self, &caller.signed) else {
+             return Ok(());
+         };
+-        let found = keys.find(&signed.key, signed.session.as_deref()).await?;
++        let found = keys.find(&signed.key, None).await?;
+         if found.1 != caller.who {
+             return Err(AuthError::UnknownAccessKey.into());
+         }

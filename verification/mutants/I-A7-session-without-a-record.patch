@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/sessions.rs
++++ b/crates/kiseki-server/src/cluster_control/sessions.rs
+@@ -133,7 +133,6 @@
+             .commit(GATEWAY_ACTOR, &action, &AuditPhase::Applied);
+         if let Err(e) = recorded.await {
+             tracing::warn!(error = %e, "S3: a session was not recorded, so no key is given");
+-            return Err(NotGiven::Unavailable);
+         }
+         Ok(GivenKey {
+             id: session.key,

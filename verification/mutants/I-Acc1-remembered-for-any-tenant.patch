@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-server/src/cluster_control/identities.rs b/crates/kiseki-server/src/cluster_control/identities.rs
 --- a/crates/kiseki-server/src/cluster_control/identities.rs
 +++ b/crates/kiseki-server/src/cluster_control/identities.rs
-@@ -88,7 +88,8 @@
+@@ -118,7 +118,8 @@
          now: u64,
-     ) -> Option<Identity> {
+     ) -> Option<Arc<Held>> {
          let mut tokens = self.tokens.lock();
 -        let of = tokens.get_mut(&tenant)?;
 +        let _ = tenant;

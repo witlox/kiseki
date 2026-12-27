@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/access_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
+@@ -153,7 +153,7 @@
+         // Now, and not within a minute: a key that was taken away makes no session, and one
+         // that a node made would count wherever this change is known.
+         let latest = self.heard_the_latest().await;
+-        latest.map_err(|_| NotGiven::Unavailable)?;
++        let _ = latest;
+         Ok(Heard::the_latest())
+     }
+ 
