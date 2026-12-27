@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -272,7 +272,7 @@
+             return Err(BadProvider::TooManyRemoved);
+         }
+         // It may be that none is left. What the provider no longer publishes still ends.
+-        keys.retain(|key| !self.is_gone(issuer, key));
++        keys.retain(|key| !key.id.is_empty());
+         let kept = &mut self.kept[at];
+         if keys == kept.provider.keys {
+             return Ok(false);

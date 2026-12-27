@@ -128,6 +128,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin lets anyone write there, and no longer add
     Then within 60 seconds every node replaces that object, and takes no new one
 
+  # ADR-059 D2, D8. A tenant that says whose tokens count wants its people told apart:
+  # a bucket that nobody set rights for is no longer open to all of them, nor again when
+  # the provider is gone. Mutants: I-Acc1-no-provider-again.
+  @integration @s3
+  Scenario: A tenant with an identity provider is not open to everybody in it (ADR-059)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's admin enters an identity provider
+    Then within 60 seconds every node refuses the object
+    When the tenant's admin removes the identity provider
+    Then every node still refuses the object
+    When the tenant's admin lets anyone read what is in that bucket
+    Then within 60 seconds every node serves the object again
+
   # Whom the tenant's settings let make a bucket, and what the bucket lets others do
   # from its first moment (ADR-059 D6, D8). Mutants: I-Acc3-anybody-makes-a-namespace,
   # I-Acc3-a-new-namespace-has-no-list.

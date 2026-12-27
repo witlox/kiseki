@@ -3,7 +3,7 @@
 //! the gateway, and [`RightsAdmin`] changes them for the tenant's admin.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
@@ -11,8 +11,9 @@ use kiseki_common::rights::{
     TenantRights, Unset,
 };
 use kiseki_composition::naming::NameKeySource;
-use kiseki_composition::rights::{JudgedBy, RecordError, SealedRecord, StoredList};
+use kiseki_composition::rights::{JudgedBy, ListError, RecordError, SealedRecord, StoredList};
 use kiseki_composition::sealing::DeltaCodecError;
+use kiseki_control::idp::providers::{Change, Providers};
 use kiseki_control::rights::{RightsRegistry, Set};
 use kiseki_gateway::mem_gateway::rights::{
     MayMake, NamedNamespace, NamespaceNow, RightsSource, RightsUnavailable, SeenNow,
@@ -75,12 +76,27 @@ impl KeptRights {
         Ok(Some(Set { what, change }))
     }
 
+    /// The identity providers of `tenant`, if it ever had one.
+    async fn providers(
+        &self,
+        state: &ControlStateMachine,
+        tenant: OrgId,
+    ) -> Result<Option<Set<Providers>>, RecordError> {
+        let Some(sealed) = state.tenant_providers(tenant).await else {
+            return Ok(None);
+        };
+        let key = self.keys.name_key(tenant).await?;
+        let what = sealed.open_providers(tenant, key.as_ref())?;
+        let change = sealed.set_by();
+        Ok(Some(Set { what, change }))
+    }
+
     async fn unset(&self, state: &ControlStateMachine, tenant: OrgId) -> Unset {
         Unset {
             development: self.development == Some(tenant),
             has_settings: state.tenant_rights(tenant).await.is_some(),
-            // Nobody can enter one before step 5 of ADR-059.
-            has_provider: false,
+            // One that had one and has none now is not open to everybody again.
+            has_provider: state.tenant_providers(tenant).await.is_some(),
         }
     }
 }
@@ -396,6 +412,42 @@ impl RightsRegistry for RightsAdmin {
             rights: sealed.map_err(told)?,
         };
         self.registry.at_leader("SetTenantRights", cmd).await?;
+        Ok(change)
+    }
+
+    async fn providers(&self, tenant: OrgId) -> Result<Option<Set<Providers>>, Status> {
+        let state = self.now().await?;
+        self.kept.providers(&state, tenant).await.map_err(told)
+    }
+
+    async fn change_providers(
+        &self,
+        tenant: OrgId,
+        what: Change,
+        seen: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        let state = self.now().await?;
+        let set = self.kept.providers(&state, tenant).await.map_err(told)?;
+        let replaces = set.as_ref().map(|set| set.change);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_err(|_| Status::internal("the clock is before 1970"))?;
+        let made = kiseki_control::grpc::providers::make(set, what, seen, now.as_secs());
+        let providers = made?;
+        let key = self.kept.keys.name_key(tenant).await;
+        let key = key.map_err(|e| told(e.into()))?;
+        let change = Uuid::new_v4();
+        let sealed = SealedRecord::of_providers(tenant, &providers, change, key.as_ref());
+        let cmd = ControlCommand::SetTenantProviders {
+            tenant_id: tenant,
+            replaces,
+            providers: sealed.map_err(|e| match e {
+                RecordError::List(ListError::TooLarge) => Status::failed_precondition(
+                    "the tenant's providers and their keys take too much room",
+                ),
+                e => told(e),
+            })?,
+        };
+        self.registry.at_leader("SetTenantProviders", cmd).await?;
         Ok(change)
     }
 }

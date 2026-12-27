@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -268,9 +268,6 @@
+     ) -> Result<bool, BadProvider> {
+         let at = self.position(issuer).ok_or(BadProvider::Unknown)?;
+         check_keys(&keys)?;
+-        if self.is_full() {
+-            return Err(BadProvider::TooManyRemoved);
+-        }
+         // It may be that none is left. What the provider no longer publishes still ends.
+         keys.retain(|key| !self.is_gone(issuer, key));
+         let kept = &mut self.kept[at];

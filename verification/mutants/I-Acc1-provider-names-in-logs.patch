@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -78,7 +78,7 @@
+ impl std::fmt::Debug for Under {
+     /// Without the issuer: what a tenant's providers are is its own affair (`I-Acc8`).
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        write!(f, "Under(key {}, epoch {})", self.key, self.epoch)
++        write!(f, "Under({} key {}, epoch {})", self.issuer, self.key, self.epoch)
+     }
+ }
+ 

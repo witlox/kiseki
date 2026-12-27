@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -303,7 +303,7 @@
+     /// # Errors
+     /// `Unknown`, also if there never was one: the tenant must not become one that had.
+     pub fn end_sessions(&mut self, issuer: Option<&str>, now: u64) -> Result<(), BadProvider> {
+-        if issuer.map_or(self.counter == 0, |issuer| self.position(issuer).is_none()) {
++        if issuer.map_or(false, |issuer| self.position(issuer).is_none()) {
+             return Err(BadProvider::Unknown);
+         }
+         let ended = Some(now.saturating_add(CLOCKS_DIFFER_S));

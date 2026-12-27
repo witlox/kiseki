@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/providers.rs
++++ b/crates/kiseki-control/src/grpc/providers.rs
+@@ -102,7 +102,7 @@
+     let mut providers = set.map(|set| set.what).unwrap_or_default();
+     let replaces = matches!(&change, Change::Enter { provider, .. }
+         if providers.all().iter().any(|kept| kept.provider.issuer == provider.issuer));
+-    if seen != last && (seen.is_some() || replaces) {
++    if seen != last && seen.is_some() {
+         return Err(Status::failed_precondition(
+             "name the change that you saw last: these providers are there already, or \
+              somebody has changed them; look at them again",

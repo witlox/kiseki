@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -198,7 +198,7 @@
+         let elsewhere = claims
+             .get("_claim_names")
+             .and_then(|c| c.get(&self.groups_claim));
+-        if elsewhere.is_some() || claims.get("hasgroups").is_some_and(|has| *has != false) {
++        if claims.get("hasgroups").is_some_and(|has| *has != false) {
+             return Err(Refused::Claim);
+         }
+         let named = match claims.get(&self.groups_claim) {

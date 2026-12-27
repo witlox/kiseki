@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -220,7 +220,7 @@
+             return Err(BadProvider::TooLarge);
+         }
+         let gone = |key: &SigningKey| {
+-            self.is_gone(&provider.issuer, key) || (self.is_full() && !here.contains(key))
++            self.is_gone(&provider.issuer, key)
+         };
+         if !bring_back && provider.keys.iter().any(gone) {
+             return Err(BadProvider::TakenAway);

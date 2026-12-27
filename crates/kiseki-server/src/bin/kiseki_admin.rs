@@ -17,6 +17,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+#[path = "admin/providers.rs"]
+mod providers;
 #[path = "admin/rights.rs"]
 mod rights;
 
@@ -909,6 +911,12 @@ enum Command {
         bucket: String,
         control: ServerTarget,
     },
+    /// `identity-provider …`: whose tokens say who somebody of the tenant is
+    /// (ADR-059 D2).
+    IdentityProvider {
+        step: providers::Step,
+        control: ServerTarget,
+    },
     /// `rights <show|set>`: the rights inside the tenant whose admin asks
     /// (ADR-059 D8), as [`Command::AccessKey`].
     Rights {
@@ -1054,6 +1062,15 @@ fn print_usage() {
          \x20 rights set <bucket>|--tenant <file>   Put what the file says in its place, in the\n\
          \x20                                form that show prints; - is the standard input\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 identity-provider list         Whose tokens say who somebody of your tenant is\n\
+         \x20 identity-provider set <issuer> --audience NAME [--keys <file>]\n\
+         \x20                                [--groups-claim CLAIM] [--group-prefix TEXT]\n\
+         \x20                                [--require CLAIM=VALUE]...   Enter or change one\n\
+         \x20 identity-provider keys <issuer> <file>   Take the key set that it publishes now\n\
+         \x20 identity-provider remove-key <issuer> <key id>   End what one key vouched for\n\
+         \x20 identity-provider remove <issuer>\n\
+         \x20 identity-provider end-sessions <issuer>|--all    Nothing issued before now counts\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\
          \x20 help                           Show this message\n\
@@ -1179,6 +1196,10 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "access-key" => parse_access_key(&args[i..]),
         "unnamed" => parse_unnamed(&args[i..]),
         "rights" => parse_rights(&args[i..]),
+        "identity-provider" => {
+            let asked = providers::parse(&args[i..]);
+            asked.map(|(step, control)| Command::IdentityProvider { step, control })
+        }
         "config" => parse_config(&args[i..]),
         "version" | "--version" | "-V" => Ok(Command::Version),
         "help" | "--help" | "-h" => Ok(Command::Help),
@@ -3163,6 +3184,7 @@ fn main() {
             bucket,
             control,
         } => run_unnamed(&step, &bucket, &control, json),
+        Command::IdentityProvider { step, control } => providers::run(step, &control, json),
         Command::Rights { step, of, control } => rights::run(&step, &of, &control, json),
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
         Command::KeysShred {

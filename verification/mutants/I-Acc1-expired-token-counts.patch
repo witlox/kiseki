@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -235,7 +235,7 @@
+         }
+         let expires = second(claims, "exp")?.ok_or(Refused::Claim)?;
+         // Without the 5 s: they would let it live longer than the provider said.
+-        if now >= expires {
++        if now >= expires.saturating_add(CLOCKS_DIFFER_S) {
+             return Err(Refused::Expired);
+         }
+         let issued = second(claims, "iat")?;

@@ -115,6 +115,60 @@ fn new_key(w: &KisekiWorld, tenant: &str, first: usize) -> Key {
     }
 }
 
+const PROVIDER: &str = "https://login.example.org";
+
+/// The example key of RFC 7517, appendix A.1.
+const KEY_SET: &str = r#"{"keys":[{"kty":"EC","crv":"P-256","kid":"1","use":"sig",
+    "x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+    "y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]}"#;
+
+fn identity_provider(w: &KisekiWorld, args: &[&str]) -> serde_json::Value {
+    let args = [&["identity-provider"], args].concat();
+    admin(w, &w.s3_keys.keys[0].tenant, 1, &args).expect("identity-provider")
+}
+
+#[when("the tenant's admin enters an identity provider")]
+async fn when_provider_entered(w: &mut KisekiWorld) {
+    let file = rights_file(KEY_SET);
+    let keys = file.path().to_str().expect("a path");
+    let set = ["set", PROVIDER, "--audience", "kiseki", "--keys", keys];
+    identity_provider(w, &set);
+    let listed = identity_provider(w, &["list"]);
+    let there = &listed["providers"][0];
+    assert_eq!(there["issuer"], PROVIDER, "{listed}");
+    assert_eq!(there["keys"], serde_json::json!(["1"]), "{listed}");
+}
+
+#[when("the tenant's admin removes the identity provider")]
+async fn when_provider_removed(w: &mut KisekiWorld) {
+    identity_provider(w, &["remove", PROVIDER]);
+    let listed = identity_provider(w, &["list"]);
+    assert_eq!(listed["providers"], serde_json::json!([]), "{listed}");
+}
+
+async fn object_is_refused(w: &KisekiWorld, within: Duration) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let object = format!("/{}/k", w.s3_keys.bucket);
+    for node in NODES {
+        curl_until(w, node, key, ("GET", &object, None), (403, within)).await;
+    }
+}
+
+#[then("within 60 seconds every node refuses the object")]
+async fn then_object_refused(w: &mut KisekiWorld) {
+    object_is_refused(w, RIGHTS_COUNT).await;
+}
+
+#[then("every node still refuses the object")]
+async fn then_object_still_refused(w: &mut KisekiWorld) {
+    // A node hears of a change within a second or so. Five are enough to see whether it
+    // opens the bucket again.
+    for _ in 0..5 {
+        object_is_refused(w, Duration::ZERO).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// A request to node `node` without a certificate: its status and its body.
 /// `CREATE` is a PUT that is to succeed only if nothing is there.
 fn curl(

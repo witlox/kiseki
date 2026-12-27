@@ -93,17 +93,39 @@ cluster admin): issuer, audience, signing keys, the claim that has the groups
 Keys that the cluster fetches become part of the settings through the control plane, as
 those that an admin enters do. The group's leader fetches; the other nodes learn the set
 from their copy. So there is one set, with one history. A key that the admin has removed is
-remembered by its id, and a fetch does not bring it back, though the provider may still
-publish it. If the admin enters it again, the epoch rises. A fetched answer without a
-usable key is a failed fetch and not an empty set.
+remembered by its id and by what it is, for the tenant, so also when the provider is removed
+and entered again. A fetch does not bring it back, though the provider may still publish it,
+and the admin has to say so to bring it back. Removing a key is never refused: a provider may
+be left without any, and once no more can be remembered nothing is fetched any more. A fetched
+answer without a usable key is a failed fetch and not an empty set; a key that can check no
+signature is not usable.
 
 **What ends when.** *A signing key that is removed*, by an admin or because the provider no
-longer publishes it, ends what **that key** vouched for and nothing else: tokens and
-sessions carry the key's id, which is compared with the present set at each use. Providers
-change keys as a routine, and that must not log everybody out. *The epoch* is a counter
-for each issuer. Changing the audience, the claims or the group prefix, removing the
-provider and "end all sessions" raise it. It never falls, also when a provider is removed
-and put in again. What was vouched for under a lower epoch does not count (D4).
+longer publishes it, ends what **that key** vouched for and nothing else: each key gets a
+number when it comes in, which tokens and sessions carry and which is compared with the
+present set at each use. It is not the key's id: another key may come under the id of one
+that went, at once or later, and what the old one vouched for must not count for it. Providers
+change keys as a routine, and that must not log everybody out. *The epoch* is a number
+that each provider has. Changing the audience, the claims, which claim has the groups or
+the group prefix, removing the provider and "end all sessions" raise it. Both are counted
+for the tenant, so they never fall, also when a provider is removed and put in again. What
+was vouched for under a lower epoch does not count (D4). "End all sessions" for the tenant
+also binds a provider that is entered later. A tenant that never had a provider has nothing
+to end, and stays one that never had.
+
+**Two admins.** Whoever puts a provider in the place of one that is there names the change
+that they saw, as with a list (D8). Else a condition that the other one added would be gone
+without a word.
+
+**What of a token cannot be read is not passed over** (step 4). Groups that are no list of
+names, or that the provider says are to be fetched elsewhere, refuse the token: an entry that
+denies something to a group must not be escaped by belonging to too many. A token without a
+key id is refused, since what ends with a key is told by it. So is one that is no ID or access
+token by its `typ` or has `events` (word of a logout is signed with the same keys), and one
+that is bound to a key or a certificate (`cnf`), since nobody here checks who holds that.
+
+**A tenant that ever had a provider** no longer has D8's exception for one without. Removing
+the provider does not open its buckets to everybody again.
 
 Provider settings are tenant data (`I-Acc8`): sealed under the tenant's key
 before they are proposed to the control-plane group.

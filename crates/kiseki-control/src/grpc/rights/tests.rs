@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
@@ -8,16 +9,18 @@ use tonic::Code;
 use super::super::authz::CallerRole;
 use super::super::control_service::action_audit_tests::{by, fixture, Trail, TENANT};
 use super::*;
+use crate::idp::providers::{Change, Providers};
 
 const ADMIN: &str = "tenant t admin CN=bob";
 const NS: NamespaceId = NamespaceId(Uuid::from_u128(5));
 
 /// Rights as the server has them, for one namespace.
 #[derive(Default)]
-struct Kept {
+pub(crate) struct Kept {
     follows: bool,
     list: Mutex<Option<Set<Vec<Entry>>>>,
     settings: Mutex<Option<Set<TenantRights>>>,
+    providers: Mutex<HashMap<OrgId, Set<Providers>>>,
 }
 
 fn replace<T: Clone>(
@@ -78,6 +81,22 @@ impl RightsRegistry for Kept {
         replaces: Option<Uuid>,
     ) -> Result<Uuid, Status> {
         replace(&self.settings, settings, replaces)
+    }
+    async fn providers(&self, tenant: OrgId) -> Result<Option<Set<Providers>>, Status> {
+        Ok(self.providers.lock().unwrap().get(&tenant).cloned())
+    }
+    async fn change_providers(
+        &self,
+        tenant: OrgId,
+        change: Change,
+        seen: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        let mut kept = self.providers.lock().unwrap();
+        let set = kept.get(&tenant).cloned();
+        let what = super::super::providers::make(set, change, seen, 1_800_000_000)?;
+        let change = Uuid::new_v4();
+        kept.insert(tenant, Set { what, change });
+        Ok(change)
     }
 }
 

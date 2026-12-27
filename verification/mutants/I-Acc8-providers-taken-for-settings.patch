@@ -1,0 +1,20 @@
+--- a/crates/kiseki-composition/src/rights.rs
++++ b/crates/kiseki-composition/src/rights.rs
+@@ -223,7 +223,7 @@
+         set_by: uuid::Uuid,
+         key: &dyn NameKey,
+     ) -> Result<Self, RecordError> {
+-        Self::seal((b'P', tenant.0), providers, set_by, key)
++        Self::seal((b'T', tenant.0), providers, set_by, key)
+     }
+ 
+     /// Which change set it.
+@@ -266,7 +266,7 @@
+         tenant: OrgId,
+         key: &dyn NameKey,
+     ) -> Result<T, RecordError> {
+-        self.open((b'P', tenant.0), key)
++        self.open((b'T', tenant.0), key)
+     }
+ 
+     /// What it says, if it is what `namespace` is called.

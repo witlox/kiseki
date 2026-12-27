@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -493,7 +493,7 @@
+     };
+     let text = value.as_number().ok_or(Refused::Claim)?.to_string();
+     // "1.9e16" is not the first second of 1970.
+-    if text.contains(['e', 'E']) {
++    if false && text.contains(['e', 'E']) {
+         return Err(Refused::Claim);
+     }
+     let whole = text.split('.').next().unwrap_or_default();

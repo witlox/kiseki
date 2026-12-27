@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -240,7 +240,7 @@
+         }
+         let issued = second(claims, "iat")?;
+         let from = second(claims, "nbf")?.max(issued);
+-        if from.is_some_and(|from| from > now.saturating_add(CLOCKS_DIFFER_S)) {
++        if from.is_some_and(|from| from > now.saturating_add(86_400)) {
+             return Err(Refused::NotYet);
+         }
+         for (claim, value) in &self.conditions {

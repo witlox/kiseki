@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -331,7 +331,7 @@
+             .ok_or(Refused::UnknownIssuer)?;
+         if kept
+             .ended
+-            .is_some_and(|ended| who.issued.is_none_or(|at| at < ended))
++            .is_some_and(|ended| who.issued.is_some_and(|at| at < ended))
+         {
+             return Err(Refused::Ended);
+         }

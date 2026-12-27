@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -395,7 +395,7 @@
+     let provider = provider.ok_or(Refused::UnknownIssuer)?;
+     let key = provider.keys.iter().find(|key| key.id == id);
+     let key = key.ok_or(Refused::UnknownKey)?;
+-    if key.public.algorithm() != algorithm || !key.public.signed(message.as_bytes(), &signature) {
++    if !key.public.signed(message.as_bytes(), &signature) {
+         return Err(Refused::Signature);
+     }
+     provider.vouches(&claims, id, now)

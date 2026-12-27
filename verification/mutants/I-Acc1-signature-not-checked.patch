@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -284,7 +284,7 @@
+                     .verify(message, signature)
+             }
+         };
+-        checked.is_ok()
++        checked.is_ok() || true
+     }
+ 
+     /// Whether this can check a signature at all. One that cannot must not take the place

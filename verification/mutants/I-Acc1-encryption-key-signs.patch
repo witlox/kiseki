@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -432,7 +432,7 @@
+         let zeros = bytes.iter().take_while(|b| **b == 0).count();
+         Some(bytes[zeros..].to_vec())
+     };
+-    if text("use").is_some_and(|what| what != "sig") {
++    if false {
+         return None;
+     }
+     let public = match text("kty")? {

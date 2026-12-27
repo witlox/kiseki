@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -375,7 +375,7 @@
+         return Err(Refused::NotAToken);
+     }
+     // The provider signs other things with the same keys, such as word of a logout.
+-    if !header.get("typ").is_none_or(is_for_access) || claims.get("events").is_some() {
++    if claims.get("events").is_some() {
+         return Err(Refused::NotAToken);
+     }
+     // It is bound to a key or a certificate, and nobody here checks who holds that.

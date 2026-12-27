@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -222,7 +222,7 @@
+         let gone = |key: &SigningKey| {
+             self.is_gone(&provider.issuer, key) || (self.is_full() && !here.contains(key))
+         };
+-        if !bring_back && provider.keys.iter().any(gone) {
++        if false && !bring_back && provider.keys.iter().any(gone) {
+             return Err(BadProvider::TakenAway);
+         }
+         if at.is_none() && self.kept.len() == MAX_PROVIDERS {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -348,7 +348,7 @@
+     #[must_use]
+     pub fn still_counts(&self, under: &Under) -> bool {
+         self.of(&under.issuer)
+-            .is_some_and(|kept| under.epoch >= kept.epoch && kept.since.contains(&under.key))
++            .is_some_and(|kept| under.epoch >= kept.epoch)
+     }
+ 
+     fn of(&self, issuer: &str) -> Option<&Kept> {

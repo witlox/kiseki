@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -216,7 +216,7 @@
+         } else {
+             check_keys(&provider.keys)?;
+         }
+-        if provider.bytes() > MAX_PROVIDER_BYTES {
++        if false && provider.bytes() > MAX_PROVIDER_BYTES {
+             return Err(BadProvider::TooLarge);
+         }
+         let gone = |key: &SigningKey| {

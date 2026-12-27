@@ -58,6 +58,11 @@ service ControlService {
   rpc GetTenantRights(GetTenantRightsRequest) returns (GetTenantRightsResponse);
   rpc SetTenantRights(SetTenantRightsRequest) returns (SetTenantRightsResponse);
 
+  // The providers whose tokens say who somebody of the tenant is (ADR-059 D2), for the
+  // tenant's admin alone, as above.
+  rpc ListIdentityProviders(ListIdentityProvidersRequest) returns (ListIdentityProvidersResponse);
+  rpc ChangeIdentityProviders(ChangeIdentityProvidersRequest) returns (ChangeIdentityProvidersResponse);
+
   // Maintenance
   rpc SetMaintenanceMode(SetMaintenanceModeRequest) returns (SetMaintenanceModeResponse);
 }
@@ -412,5 +417,81 @@ message SetTenantRightsRequest {
 }
 
 message SetTenantRightsResponse {
+  string change = 1;
+}
+
+// A claim of a token, and the value that it must have.
+message RequiredClaim {
+  string claim = 1;
+  string value = 2;
+}
+
+message IdentityProvider {
+  // An https URL. A token names it exactly like this.
+  string issuer = 1;
+  // Whom a token has to be meant for.
+  string audience = 2;
+  // The claim that has the groups. Empty: "groups".
+  string groups_claim = 3;
+  // Only groups that begin with this count.
+  string group_prefix = 4;
+  repeated RequiredClaim required = 5;
+}
+
+message ListIdentityProvidersRequest {}
+
+message ListIdentityProvidersResponse {
+  message Entered {
+    IdentityProvider provider = 1;
+    repeated string key_ids = 2;
+    // Keys that the admin took away.
+    repeated string removed_key_ids = 3;
+    // Unix time in seconds. What was issued before does not count.
+    optional uint64 ended = 4;
+  }
+  repeated Entered providers = 1;
+  // Empty: nobody ever entered one.
+  string change = 2;
+}
+
+message ChangeIdentityProvidersRequest {
+  message Enter {
+    IdentityProvider provider = 1;
+    // A JSON Web Key Set, as the provider publishes it. Empty: the keys stay as they
+    // are, if the provider is there already.
+    string key_set = 2;
+    // Also keys that were taken away. Without it a set that has one is refused.
+    bool bring_back = 3;
+  }
+  // The key set that the provider publishes now.
+  message Published {
+    string issuer = 1;
+    string key_set = 2;
+  }
+  message TakeAwayKey {
+    string issuer = 1;
+    string key_id = 2;
+  }
+  message Remove {
+    string issuer = 1;
+  }
+  // Nothing issued before now counts.
+  message EndSessions {
+    // Empty: of every provider.
+    string issuer = 1;
+  }
+  oneof change {
+    Enter enter = 1;
+    Published published = 2;
+    TakeAwayKey take_away_key = 3;
+    Remove remove = 4;
+    EndSessions end_sessions = 5;
+  }
+  // The `change` that ListIdentityProviders answered with. To enter a provider that is
+  // there already it has to be named; elsewhere empty means that nobody looked.
+  string replaces = 6;
+}
+
+message ChangeIdentityProvidersResponse {
   string change = 1;
 }

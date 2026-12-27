@@ -568,12 +568,20 @@ pub fn may_make_namespace(
 /// The issuer of the identities that a certificate names (ADR-059 D3).
 pub const CERTIFICATE_ISSUER: &str = "certificate";
 
-/// Whether a token or a certificate can have this issuer (ADR-059 D2).
-fn is_issuer(issuer: &str) -> bool {
+/// Whether an identity provider can have this issuer: an `https` URL without `#`, which
+/// separates issuer and subject where an admin writes them (ADR-059 D2).
+#[must_use]
+pub fn is_provider_url(issuer: &str) -> bool {
     let host = issuer.strip_prefix("https://");
     let url = host.is_some_and(|host| !host.is_empty() && !host.starts_with('/'));
-    let plain = |c: char| c != '#' && !c.is_whitespace() && !c.is_control();
-    issuer == CERTIFICATE_ISSUER || (url && issuer.chars().all(plain))
+    url && issuer
+        .chars()
+        .all(|c| c != '#' && !c.is_whitespace() && !c.is_control())
+}
+
+/// Whether a token or a certificate can have this issuer (ADR-059 D2).
+fn is_issuer(issuer: &str) -> bool {
+    issuer == CERTIFICATE_ISSUER || is_provider_url(issuer)
 }
 
 /// As [`entry_fault`], for the list of who may make a namespace. It is asked for

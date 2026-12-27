@@ -2634,6 +2634,7 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         // So are the rights inside a tenant (ADR-059 D8).
         | C::SetNamespaceRights { .. }
         | C::SetTenantRights { .. }
+        | C::SetTenantProviders { .. }
         // Tags and read bounds are set at the leader, by an admin.
         | C::RecordTenantTags { .. }
         | C::SetReadStaleness { .. } => false,
@@ -6735,7 +6736,15 @@ mod tests {
                 C::SetTenantRights {
                     tenant_id: OrgId(uuid::Uuid::from_u128(1)),
                     replaces: None,
-                    rights: some_rights,
+                    rights: some_rights.clone(),
+                },
+                false,
+            ),
+            (
+                C::SetTenantProviders {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    replaces: None,
+                    providers: some_rights,
                 },
                 false,
             ),
@@ -6766,7 +6775,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 24, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 25, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6803,6 +6812,7 @@ mod tests {
             "SetNamespaceRights",
             "SetTenantRights",
             "MakeNamespace",
+            "SetTenantProviders",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

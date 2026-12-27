@@ -212,6 +212,20 @@ impl SealedRecord {
         Self::seal((b'C', namespace.0), &name, set_by, key)
     }
 
+    /// The identity providers of `tenant` (ADR-059 D2), which this crate does not look
+    /// into. The change `set_by` made them so.
+    ///
+    /// # Errors
+    /// As [`Self::of_namespace`].
+    pub fn of_providers(
+        tenant: OrgId,
+        providers: &impl Serialize,
+        set_by: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        Self::seal((b'P', tenant.0), providers, set_by, key)
+    }
+
     /// Which change set it.
     #[must_use]
     pub fn set_by(&self) -> uuid::Uuid {
@@ -241,6 +255,18 @@ impl SealedRecord {
         key: &dyn NameKey,
     ) -> Result<TenantRights, RecordError> {
         self.open((b'T', tenant.0), key)
+    }
+
+    /// What it says, if it is `tenant`'s identity providers.
+    ///
+    /// # Errors
+    /// As [`Self::open_namespace`].
+    pub fn open_providers<T: serde::de::DeserializeOwned>(
+        &self,
+        tenant: OrgId,
+        key: &dyn NameKey,
+    ) -> Result<T, RecordError> {
+        self.open((b'P', tenant.0), key)
     }
 
     /// What it says, if it is what `namespace` is called.
@@ -468,6 +494,16 @@ mod tests {
         let tenant = SealedRecord::of_tenant(OrgId(one), &settings, other, &key()).unwrap();
         assert_eq!(tenant.open_tenant(OrgId(one), &key()), Ok(settings));
         assert_eq!(tenant.open_namespace(NamespaceId(one), &key()), unreadable);
+        // Nor are its settings its identity providers, or another tenant's these.
+        let who = "providers".to_owned();
+        let sealed_who = SealedRecord::of_providers(OrgId(one), &who, other, &key()).unwrap();
+        let read = |tenant| sealed_who.open_providers::<String>(OrgId(tenant), &key());
+        assert_eq!(read(one), Ok(who));
+        assert_eq!(read(other), Err(RecordError::List(ListError::Unreadable)));
+        let nobody = TenantRights::default();
+        let nobody = SealedRecord::of_providers(OrgId(one), &nobody, other, &key()).unwrap();
+        let as_settings = nobody.open_tenant(OrgId(one), &key());
+        assert_eq!(as_settings, Err(RecordError::List(ListError::Unreadable)));
         // Nor is a list of a row a record, though the key opens it.
         let row = SealedRights::seal(&StoredList::of(&[]).unwrap(), other, &key()).unwrap();
         let row = SealedRecord(row).open_namespace(NamespaceId(one), &key());

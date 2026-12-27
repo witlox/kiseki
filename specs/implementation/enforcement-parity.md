@@ -20043,3 +20043,59 @@ Two more were found by the tests when they were run on this: the check whether t
 **Lemma gate after e5b: 24 ENFORCED, 22 WIRED, 5 UNBUILT of 51.** `I-Acc2`, `I-Acc3` and `I-Acc5` UNBUILT → WIRED, `I-Acc4` PROVEN-ONLY → WIRED. Step 3 of ADR-059 is done with this. None goes to ENFORCED here: ADR-059 has that for step 9, and for `I-Acc4` for step 6, since no server has stored a policy yet. Unbuilt are `I-Acc1` (steps 4, 5, 8, 9), `I-Acc7` (steps 5 and 7), `I-NG7`, `I-V4` and `I-WA5`.
 
 *Primary mutants, each run against the tagged scenarios on 2026-12-27:* `I-Acc2` killed (a mount and S3 see refused content), `I-Acc3` killed (two scenarios), `I-Acc5` **survived first**: the mutant sat in the read by id, which an S3 read by name does not reach. It is now the judge's own answer (`judge.rs::no`), and two scenarios kill it.
+
+### ADR-059, step 4: tokens of the tenant's provider (from 2026-12-27)
+
+Lemmas `I-Acc1` and `I-Acc6`. Cut into four (**architect default**), each a PR with its review:
+
+| Part | What | After it |
+|---|---|---|
+| 4a | what a token says; the tenant's set of providers, sealed in the control plane; the tenant's admin enters, changes and removes them (`kiseki-admin identity-provider`); audit | nothing reads a token yet |
+| 4b | the native API takes the token, over gRPC and `tcp_framed`; a key id that this node does not know is asked about; D8's exception ends for a tenant with a provider | first requests with an identity |
+| 4c | the client sends it: SDK, FUSE mount with a token file, disk cache for each identity | `I-Acc6` |
+| 4d | the cluster fetches keys from hosts that the operator permits | keys change without the admin |
+
+*Defaults of 4a (architect), where ADR-059 leaves it open:*
+- *The epoch counts for the tenant, not for each issuer.* A provider that is entered or changed gets the next number. So one that is removed and entered again has a higher one than before, with nothing to remember about issuers that are gone.
+- *"Nothing before now" outlives the provider.* If it is removed and entered again, or another one is entered, tokens from before the last such moment do not count.
+- *Another key under the same id is another key*, entered or fetched, at once or after a gap: each key has a number of its own (after the review; before, the epoch rose).
+- *The claim that has the groups counts like the prefix*: to change it raises the epoch.
+- *Groups that cannot be read refuse the token* (a number in the list, a provider that says "too many, ask me elsewhere"). Otherwise an entry that denies something to a group would not apply to one of its members.
+- *A token needs a key id* (`kid`), since what ends with a key is told by it. A token with `crit` is refused.
+- *An expiry has no 5 s of grace.* The grace is for `nbf` and `iat` only: `I-Acc1` says until it expires.
+- *Limits:* a token 8 KiB, 32 keys, 8 conditions and 4 KiB a provider, 64 remembered removals a tenant, 255 bytes a name.
+- *Their own record in the control plane*, not a part of the settings for buckets: keys change by themselves, and `rights set --tenant` must not fail for that.
+- *A tenant that ever had a provider is not open to everybody again.* The record stays when the last provider is removed, and that it is there ends D8's exception. Otherwise a tenant's admin who changes from one provider to another would open every bucket without a list in between.
+- *"Take away a key" is a change of its own.* What the provider publishes and no longer has a key ends that key's tokens, but a stolen key may still be published. Taken away, it does not come back with the published set, only if the admin says so. The last key can be taken away too (after the review): then the provider vouches for nobody until it has another.
+- *A change is made from the change that was read.* If somebody else made one in between, it is refused, and nobody tries again by itself.
+- *The key set comes from the admin's machine as a file.* `sync` over HTTPS comes with 4d, which needs the client for it anyway.
+
+The old `validate_jwt` took HS256, went without an audience and had a switch that skips the signature. It had no caller. It is gone, with its tests.
+
+*Defaults of 4b (architect), before it is built:*
+- *One place judges.* Both bindings only pass the token on with the principal. `ServerImpl::requester`, which already says whose tenant it is, turns it into an identity by the copy of the control plane that the rights are read from (`RightsSource`).
+- *`tcp_framed`:* a connection holds a token, which a frame of its own sets (the first one, and again before it expires). Every request after it is judged as if it carried that token. So a token that expires or is ended while the connection stands counts no longer, and there is no state "logged in" that could outlive it. One that does not hold leaves the connection without a right to anything until a good one comes: it does not fall back to "nobody".
+- *An admin's certificate* (`OU=tenant-admin`) is the tenant's admin on the native API too, as D3's table says. Today it counts there as unidentified, which is less. A token shown beside it is refused: two identities (D3's rule for NFS).
+
+**Adversary review of step 4a (2026-12-27): 0 Critical, 3 High, 4 Medium, 6 Low.** No way to
+forge a token was found; the findings are in how the set of providers changes. Fixed before
+merge, since they change the stored record:
+- H1 `end-sessions --all` without any provider made the tenant one that had one, and so closed
+  its buckets without a list for good. Refused now.
+- H2 a key that was taken away came back with a fetch once the provider was removed and
+  entered again, and two error texts told the admin to do that. Remembered for the tenant now;
+  taking away is never refused, also not for the last key or when the memory is full.
+- H3 "end all sessions" did not bind a provider that was away at that moment. It does now.
+- M1 a key that came under the id of one that had gone revived what that one vouched for: each
+  key has a number now, and the epoch no longer rises for a key. M2 a key taken away is
+  known by a fingerprint too. M3 keys that can check nothing are not usable. M4 `set` over a
+  provider names the change that was seen, and a taken-away key comes back only with
+  `--bring-back`.
+- L1 5 s are added to "before now". L3 what the provider no longer publishes ends also if
+  nothing is left. L4 a provider has at most 4 KiB, so that there is always room for ending
+  something. L5 `typ`, `events` and `cnf` are looked at. L6 no `Debug` names a provider, and a
+  prefix has no control characters.
+- **Owed:** L2 a control-plane leader whose clock is far ahead ends sessions for as long as it
+  is ahead, and nothing takes that back (outside A-Acc3). `list` does not say which keys of a
+  removed provider were taken away.
+

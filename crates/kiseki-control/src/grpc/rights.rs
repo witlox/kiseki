@@ -116,7 +116,7 @@ fn told_list(list: Vec<Entry>) -> pb::RightsList {
     }
 }
 
-fn asked_replaces(replaces: &str) -> Result<Option<Uuid>, Status> {
+pub(super) fn asked_replaces(replaces: &str) -> Result<Option<Uuid>, Status> {
     if replaces.is_empty() {
         return Ok(None);
     }
@@ -135,7 +135,7 @@ fn told<T>(set: Option<Set<T>>) -> (Option<T>, String) {
 
 impl ControlGrpc {
     /// Where rights are recorded, if this node can record them now.
-    async fn ready_rights(&self) -> Result<Arc<dyn RightsRegistry>, Status> {
+    pub(super) async fn ready_rights(&self) -> Result<Arc<dyn RightsRegistry>, Status> {
         let registry = self.rights.as_ref().ok_or_else(|| {
             Status::failed_precondition("a server without a control-plane group keeps no rights")
         })?;
@@ -236,4 +236,4 @@ impl ControlGrpc {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

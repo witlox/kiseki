@@ -287,6 +287,15 @@ pub enum ControlCommand {
         /// operator's has none.
         name: Option<SealedRecord>,
     },
+    /// ADR-059 D2: a tenant's identity providers, sealed under its key.
+    SetTenantProviders {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// As in `SetNamespaceRights`.
+        replaces: Option<uuid::Uuid>,
+        /// The providers.
+        providers: SealedRecord,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -477,6 +486,14 @@ impl std::fmt::Display for ControlCommand {
                 rights,
                 ..
             } => write!(f, "SetTenantRights(org={org}, change={})", rights.set_by()),
+            Self::SetTenantProviders {
+                tenant_id: OrgId(org),
+                providers,
+                ..
+            } => {
+                let change = providers.set_by();
+                write!(f, "SetTenantProviders(org={org}, change={change})")
+            }
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

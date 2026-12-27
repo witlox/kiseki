@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -393,7 +393,7 @@
+     let issuer = claims["iss"].as_str().ok_or(Refused::Claim)?;
+     let provider = providers.into_iter().find(|p| p.issuer == issuer);
+     let provider = provider.ok_or(Refused::UnknownIssuer)?;
+-    let key = provider.keys.iter().find(|key| key.id == id);
++    let key = provider.keys.iter().find(|key| key.id == id || provider.keys.len() == 1);
+     let key = key.ok_or(Refused::UnknownKey)?;
+     if key.public.algorithm() != algorithm || !key.public.signed(message.as_bytes(), &signature) {
+         return Err(Refused::Signature);

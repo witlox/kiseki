@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -369,7 +369,7 @@
+         let before = self.provider.keys.iter().zip(&self.since);
+         let number = |key: &SigningKey| {
+             let mut before = before.clone();
+-            let same = before.find(|(old, _)| *old == key);
++            let same = before.find(|(old, _)| false && *old == key);
+             same.map_or_else(|| next(counter), |(_, number)| *number)
+         };
+         self.since = keys.iter().map(number).collect();

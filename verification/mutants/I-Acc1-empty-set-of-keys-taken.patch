@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -465,7 +465,7 @@
+ }
+ 
+ fn check_keys(keys: &[SigningKey]) -> Result<(), BadProvider> {
+-    if keys.is_empty() || !keys.iter().all(is_usable) {
++    if !keys.iter().all(is_usable) {
+         return Err(BadProvider::NoKey);
+     }
+     let twice = |(n, key): (usize, &SigningKey)| keys[..n].iter().any(|k| k.id == key.id);

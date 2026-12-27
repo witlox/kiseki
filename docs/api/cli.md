@@ -244,6 +244,59 @@ may use these commands. Naming and removing are in the audit log, with the objec
 and without the name. They take the same options as `access-key`; any storage node
 answers.
 
+### identity-provider
+
+```
+kiseki-admin identity-provider list
+kiseki-admin identity-provider set <issuer> --audience NAME [--keys <file>]
+             [--groups-claim CLAIM] [--group-prefix TEXT] [--require CLAIM=VALUE]...
+             [--replaces CHANGE] [--bring-back]
+kiseki-admin identity-provider keys <issuer> <file>
+kiseki-admin identity-provider remove-key <issuer> <key id>
+kiseki-admin identity-provider remove <issuer>
+kiseki-admin identity-provider end-sessions <issuer>|--all
+```
+
+Whose tokens say who somebody of your tenant is
+([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). For the tenant's
+admin, with `--control`, `--ca`, `--cert` and `--key` as for `access-key`. **No operation
+reads a token yet.**
+
+**Before you enter the first one:** from then on the buckets without a list are no longer
+open to everybody with a credential of the tenant, and that stays so if you remove the
+provider. Give them lists first ([`rights`](#rights)). As long as no token is read, only what
+a list gives `anyone` is allowed.
+
+- `set` enters a provider, or replaces all that was said about it. The issuer is an `https`
+  URL, written exactly as the provider's tokens have it. `--audience` is what their `aud`
+  has to name: without it, a token that somebody gave to another service would work here.
+- `--keys` is the provider's published key set (a JSON Web Key Set, at the `jwks_uri` of
+  `<issuer>/.well-known/openid-configuration`); `-` is the standard input. The first `set`
+  needs it. Later ones keep the keys that are there if it is left out. Only RS256 and ES256
+  keys with an id are taken. At most 8 providers, each with at most 32 keys and 4 KiB (15
+  RSA keys of 2048 bits).
+- `--replaces` is needed if the provider is there already: it names the change that `list`
+  shows in its first line, so that nobody writes over what another admin did. `set` says
+  everything anew: a `--require` that you leave out is gone.
+- `--require` names a claim and the value that it must have. Use it with a provider that
+  serves everybody, for instance `--require hd=example.org`: otherwise `every` identity in
+  a list means everybody who has an account there.
+- `--groups-claim` is `groups` if it is left out. With `--group-prefix` only the groups that
+  begin with it count. If no token has the claim that you name, nobody has groups, and
+  what a list denies to a group is denied to nobody.
+- `keys` takes what the provider publishes now, for instance
+  `curl -s https://login.example.org/keys | kiseki-admin identity-provider keys https://login.example.org -`.
+  What a key vouched for that is no longer published ends; everybody else stays logged in.
+- `remove-key` is for a key that was stolen. It ends what the key vouched for, and `keys`
+  does not bring it back although the provider still publishes it, whatever its id, also
+  after the provider was removed and entered again. `set --keys` refuses a set that has it;
+  `--bring-back` takes it all the same. If it was the only key, nobody is let in by this
+  provider until there is another. About 64 such keys are remembered for a tenant; after
+  that `keys` is refused, and new ones are entered with `set --keys --bring-back`.
+- `end-sessions`: nothing that was issued before now counts, nor in the next 5 s, since the
+  provider's clock may be ahead. With `--all` that also goes for a provider that you enter
+  later. Everybody has to get a new token then.
+
 ### rights
 
 ```
