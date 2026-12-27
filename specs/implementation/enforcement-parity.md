@@ -19937,3 +19937,32 @@ The review also found that ADR-059 speaks of a restore that is not built. The AD
 **Owed from e4b:** the loop of a shard's Raft group waits for the disk at each append, and the rights barrier waits behind it. With 64 writers of 4 KiB a PUT takes 21 ms instead of 6. This raises the priority of "speed of the Raft log" on the owed list: first after the rights are complete (*architect default*).
 
 **The map's line references have drifted (found 2026-12-27, older than 2026-12-24).** The row of `I-L2` said that writes go through `put_intent_and_fan` at a line that spoke of tenant keys, and so did every state of `main` back to #574. The gate `lemma-obligations` checks that a cited file is there, not what the line says, and a remap from a wrong state carries a wrong line on faithfully. Two references are corrected here. *Next, as a PR of its own before e5:* caller evidence names the call (`path:line` with the text that has to be there), the gate reads the line, and each reference is looked up once more. No verdict rests on a line number alone: each has its test and its mutant, which run.
+
+**Caller evidence names the call, not the line (2026-12-27).** The section `lemma-obligations` of the enforcement map had 208 references to a line. 77 of them stood in a function that their row does not speak of. Each was looked up in the code of today and is now `path::function` ‹the text of the call›. No verdict, mutant, enforcement point, unit or bridge was changed.
+
+- *What `lemma-obligations` checks now:* a line number is an error. The file is there, it defines the function outside its unit tests, and the text is inside that function. `--self-test` plants each violation, and runs in `make` and in CI before the gate.
+- *What it still cannot see:* whether the sentence around a citation is true, when a call runs, and which of two equal calls in one function is meant.
+- *Text that followed a move or a rename:* `I-L15` (a merge is reserved first too, as a split), `I-A6` (the guard `StorageAdminAuthz`, not an interceptor), `I-Auth1` (S3 has a listener check of its own since ADR-058), `I-V3` (an NFS READ comes with `PosixFloorMet`), `I-CS2` (both name reads go through `named_floor`), `I-C2b` (`free_dying` is a fourth reclaim in the fence), `I-K1`, `I-K4` and `I-K10` (a slow write seals its chunks a second time, in `keep_whole`), `I-K2` (the framed TCP fabric beside gRPC).
+
+*Claims that the code did not bear out as written, found on the way. What was decided is below the table:*
+
+| Lemma | The row says | The code |
+|---|---|---|
+| `I-N3` ENFORCED | `plan` removes a draining voter only when `voter_removal_keeps_floor` admits it | a voter that lost its disk is removed before that, by a plain majority of the voters that did not. One that is draining too goes the same way |
+| `I-T1` ENFORCED | every tenant check in the gateway goes through `same_tenant` | ListBuckets (`s3_server.rs::list_buckets`), the S3 certificate and access key (`s3_identity.rs`) and the tenant of a native request (`enforce_san_payload_tenant_match`) compare for themselves. An object read also asks for the caller's own name key before the check |
+| `I-L3` ENFORCED | a split copies the upper half, on both paths | with a control plane a split is a cut in the log (`cut_split`). `redistribute_upper_half` is reached only without one. The tip of a shard that is born of a cut is set directly, not by the kernel |
+| `I-L2` WIRED | the settled set is filled after the delta is appended | it is filled before, in the same apply, and for a key that the shard gave away no delta is appended at all |
+| `I-L2`, `I-CS1` | S3 and native writes record an intent | only those without a condition that continue no earlier version. The others append through Raft before the answer |
+| `I-V1`, `I-L4` ENFORCED | the round gathers every member | a member that stays silent past its limit is left out (#540). The notes say so, the caller evidence does not |
+| `I-V3` ENFORCED | a voter is sealed before it is removed | one that does not answer is fenced out by the others |
+| `I-K9` ENFORCED | the bound's only rule is the kernel's | it is also capped by `READ_CONFIRMATION_MAX`, which is only stricter |
+| `I-T4c`, `I-D2` WIRED | recorded after the change | true of the outcome. `: requested` is committed before the change, which the rows do not say |
+
+The notes column of the same table, and other tables of the map, still cite lines. No gate reads them.
+
+*Decided (2026-12-27, architect default; no verdict moves).* The sentences now say what the code does. Three were looked at more closely, because their rows are ENFORCED:
+
+- **`I-N3` holds.** A voter without its disk has no copy, so its removal takes none away. The disk took it, and the bridge names that as excluded ("a crash that lowers a shard's copies"). The kernel is asked for every removal that costs a copy.
+- **`I-L3` holds, and the bridge had a gap.** Its hypothesis allowed a shard's log to stay or to get one entry. A shard that is born of a cut gets `1..cut` at once, so in an execution with a split the hypothesis was false and the bridge said nothing. `bridge_I_L3` has that case now: where nothing was committed nothing is changed.
+- **`I-T1` holds.** What a requester is given is asked of `same_tenant` alone. The three other places compare one credential with another, or with the message, before there is a requester. ListBuckets goes through `same_tenant` from e5a on. *Owed, low:* the other two could call it too (e5b touches both).
+- The certificate name `dev`, which the native check lets through, is given by the listener without TLS only. A certificate that carries it is refused (`a_san_that_names_no_org_id_is_not_a_tenant`).

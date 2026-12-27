@@ -165,7 +165,9 @@ jobs:
       - name: Check the lemma index in specs/theorem.md section 5 matches the derivation's hypotheses
         run: python3 verification/lemma-index.py
       - name: Check every safety lemma has an obligation row, and no verdict exceeds its evidence
-        run: python3 verification/lemma-obligations.py
+        run: |
+          python3 verification/lemma-obligations.py --self-test
+          python3 verification/lemma-obligations.py
       - name: Check restated kernel predicates match their Anneal unit specs byte for byte
         run: python3 verification/kernel-bridge-sync.py
       - name: Check the I-A7 event classes nothing produces still have no producer

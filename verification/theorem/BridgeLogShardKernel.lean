@@ -479,7 +479,12 @@ only below `u64::MAX`; at the maximum it returns the tip itself.
 **Pruning is a named hypothesis.** The model's shard log is the logical log
 `1..tip`. GC drops a prefix of the physical vector below the boundary `b`
 (`I_L4`), and `hstep` reads the logical log, not the physical one: the map
-`DeltaStore.abs` takes every sequence `1..tip`, pruned or not. -/
+`DeltaStore.abs` takes every sequence `1..tip`, pruned or not.
+
+**A shard that a split makes is born, not appended to** (`state_machine.rs::birth`):
+its tip goes from 0 to the cut in one step, and `1..cut` is what it takes over from
+the shard that was split. `hstep` has that case of its own. Where nothing was
+committed, nothing is changed. -/
 
 /-- The production shape: deltas keyed by sequence `1..tip`. -/
 structure DeltaStore where
@@ -514,21 +519,26 @@ theorem apply_at_next_appends (s : DeltaStore) (next : Nat) (d : Delta)
 
 /-- **Bridge to `I_L3`.** Hypothesis `hstep`: at every step each shard's
     logical log is the abstraction of a sequence-keyed store below the
-    maximum, and the next step's is either the same store or the store after
-    one apply at the kernel's next sequence. -/
+    maximum, and the next step's is either the same store, or the store after
+    one apply at the kernel's next sequence, or that of a shard which had no
+    entry until now and is born with its log. -/
 theorem bridge_I_L3 (E : Exec)
     (hstep : ∀ t s, ∃ st : DeltaStore, ((E.sys t).shards s).log = st.abs ∧ st.tip < u64Max ∧
       (((E.sys (t + 1)).shards s).log = st.abs ∨
-        ∃ next d, SatisfiesIL3NextSeq st.tip next ∧
-          ((E.sys (t + 1)).shards s).log = (st.write next d).abs)) :
+        (∃ next d, SatisfiesIL3NextSeq st.tip next ∧
+          ((E.sys (t + 1)).shards s).log = (st.write next d).abs) ∨
+        st.tip = 0)) :
     I_L3 E := by
   intro t s
   obtain ⟨st, hs, hlt, hnext⟩ := hstep t s
-  rcases hnext with h | ⟨next, d, hk, h⟩
+  rcases hnext with h | ⟨next, d, hk, h⟩ | hborn
   · rw [hs, h]
     exact List.prefix_refl _
   · rw [hs, h, apply_at_next_appends st next d hk hlt]
     exact List.prefix_append _ _
+  · have : st.abs = [] := by simp [DeltaStore.abs, hborn]
+    rw [hs, this]
+    exact List.nil_prefix
 
 /-! ## `I-V2`: a view is the fold of its log up to its watermark
 

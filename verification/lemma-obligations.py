@@ -23,7 +23,13 @@ Each column is `—` (nothing yet) or evidence the gate can locate:
   When the row names a unit, the bridge's module must restate a predicate
   of one of the row's units (a `-- kernel-bridge-sync: <unit>` marker), so a
   protocol bridge cannot stand in for a kernel => lemma bridge (Phase 25).
-* caller evidence: free text citing `path:line`. Every cited path exists.
+* caller evidence: free text with at least one citation, `path::function`,
+  and after it, where one call or statement inside matters, ‹its text›. A line
+  number is an error: it drifts, and nothing notices (2026-12-27: 77 of
+  208 stood in a function that the row does not speak of). The file exists and defines the
+  function (or struct, trait, const, …) outside its tests; the text is inside
+  that function, line breaks and comments aside. Of several functions of one
+  name in a file, one has to contain it.
 * mutant: `killed (YYYY-MM-DD)` or `survived (YYYY-MM-DD)`, and
   `verification/mutants/<lemma>.patch` exists and still applies to the
   tree (`git apply --check`). A patch whose context drifted cannot be the
@@ -51,10 +57,19 @@ name-based match (kernel-coverage's call graph), not reachability from a
 production root; and a "killed" mutant is self-reported, the gate checks
 only that its patch applies.
 
+Limits of the caller evidence, which is textual too: that a call is written
+in a function does not say when it runs, in which order, or that the sentence
+around the citation is true. A text that occurs twice in a function does not
+say which of the two is meant.
+
+    lemma-obligations.py              # the gate
+    lemma-obligations.py --self-test  # each rule for a citation fires on a plant
+
 A row whose evidence cannot be located fails; it does not pass.
 """
 from __future__ import annotations
 
+import functools
 import importlib.util
 import pathlib
 import re
@@ -79,6 +94,15 @@ def load(name: str, file: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+_LOADED: dict = {}
+
+
+def load_once(name: str, file: str):
+    if name not in _LOADED:
+        _LOADED[name] = load(name, file)
+    return _LOADED[name]
 
 
 def safety_lemmas() -> dict[str, str]:
@@ -271,7 +295,177 @@ def parse_table() -> list[list[str]]:
     return rows
 
 
+# A caller-evidence citation: `path.rs::name`, and after it, where the call or
+# statement inside matters, ‹the text›.
+# A path has a `/` or a `.`, so `ReadSurface::Posix` in the text is none.
+CITE = re.compile(r"`([^`\s:]*[/.][^`\s:]*)::(\w+)`(?:\s*‹([^›]*)›)?")
+LINE_NUMBER = re.compile(r"[\w/.-]+\.\w+(?:::\w+)?:\d+|(?<![\w:]):\d+|\blines? \d+")
+# Comments and literals, so that a brace or a call in one is not taken for code.
+COMMENT_OR_LITERAL = re.compile(
+    r"""(?P<comment>//[^\n]*|/\*.*?\*/)"""
+    r"""|b?r(?P<hashes>\#*)".*?"(?P=hashes)"""
+    r"""|b?"(?:\\.|[^"\\])*\""""
+    r"""|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\\'\n])'""",
+    re.S,
+)
+KINDS = r"fn|struct|enum|union|trait|type|const|static|mod"
+
+
+def blank(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+@functools.lru_cache(maxsize=None)
+def layers(src: str) -> tuple[str, str, set[int]]:
+    """`src` without its comments, without its literals too, and the numbers of
+    its lines of test code. The three have their lines in the same places."""
+    kc = load_once("kernel_coverage", "kernel-coverage.py")
+    code = COMMENT_OR_LITERAL.sub(lambda m: blank(m[0]) if m["comment"] else m[0], src)
+    skeleton = COMMENT_OR_LITERAL.sub(lambda m: blank(m[0]), src)
+    return code, skeleton, kc._test_lines(src.splitlines())
+
+
+def bodies(src: str, name: str) -> list[str]:
+    """The text of each production definition of `name` in Rust source `src`,
+    without its comments: what is between its braces, or for a declaration
+    without any, the declaration. Definitions in test code do not count."""
+    balanced = load_once("self_witnessing", "self-witnessing-steps.py").balanced
+    code, skeleton, tests = layers(src)
+    out = []
+    for m in re.finditer(rf"\b(?:{KINDS})\s+{re.escape(name)}\b", skeleton):
+        if skeleton.count("\n", 0, m.start()) + 1 in tests:
+            continue
+        depth, end = 0, m.end()
+        while end < len(skeleton) and (depth or skeleton[end] not in "{;"):
+            depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(skeleton[end], 0)
+            end += 1
+        if skeleton[end : end + 1] == "{":
+            out.append(code[end + 1 : end + 1 + len(balanced(skeleton, end))])
+        else:
+            out.append(code[m.start() : end])
+    return out
+
+
+def squeeze(text: str) -> str:
+    """`text` without the whitespace that a line break by rustfmt can change."""
+    return re.sub(r"\s*([^\w\s])\s*", r"\1", " ".join(text.split()))
+
+
+def holds(body: str, text: str) -> bool:
+    want = squeeze(text)
+    start = r"(?<!\w)" if want[:1].isidentifier() else ""
+    end = r"(?!\w)" if want[-1:].isalnum() or want[-1:] == "_" else ""
+    return bool(want) and bool(re.search(start + re.escape(want) + end, squeeze(body)))
+
+
+def evidence_problems(caller: str, source) -> list[str]:
+    """What is wrong with a row's caller evidence. `source` gives the text of
+    a file in the repository, or None if there is no such file."""
+    cited, rest = list(CITE.finditer(caller)), CITE.sub(" ", caller)
+    out = [f"caller evidence cites a line number, `{m}`; cite `path::function` ‹text›"
+           for m in LINE_NUMBER.findall(rest)]
+    if not cited:
+        out.append("caller evidence cites no `path::function`")
+    for m in cited:
+        path, name, text = m.groups()
+        if "/tests/" in path:
+            out.append(f"caller evidence cites {path}, which is test code")
+            continue
+        src = source(path)
+        if src is None:
+            out.append(f"caller evidence cites {path}, which does not exist")
+            continue
+        found = bodies(src, name)
+        if not found:
+            out.append(f"caller evidence cites {name}, which {path} does not define outside tests")
+        elif text is not None and not any(holds(b, text) for b in found):
+            out.append(f"caller evidence cites ‹{text}›, which is not in {path}::{name}")
+    for text in re.findall(r"‹[^›]*›?|›", rest):
+        out.append(f"caller evidence has {text} with no `path::function` before it")
+    for path in re.findall(r"`([^`\s]*/[^`\s]*\.\w+)(?:::[^`]*)?`", rest):
+        if path.endswith(".rs"):
+            out.append(f"caller evidence names {path} and no function in it")
+        elif source(path) is None:
+            out.append(f"caller evidence cites {path}, which does not exist")
+    return out
+
+
+def source_of(path: str) -> str | None:
+    f = ROOT / path
+    return f.read_text(errors="replace") if f.is_file() else None
+
+
+PLANTED = """
+// fn commented() { call(a); }
+fn caller(x: [u8; 2]) -> bool {
+    // elsewhere(x)
+    let brace = "}"; let c = '{';
+    if x {
+        decide(
+            first, second.third(),
+        )
+    }
+    last(x)
+}
+impl A { fn twice(&self) { one(); } }
+impl B { fn twice(&self) { two(); } }
+trait T { fn declared(&self, e: Envelope) -> bool; }
+const LIMIT: u64 = 7;
+fn after() { elsewhere(x) }
+#[cfg(test)]
+mod tests {
+    fn tested() { decide(first); }
+}
+"""
+
+
+def self_test() -> int:
+    source = {"a/b.rs": PLANTED, "a/tests/c.rs": "fn f() {}", "v/gate.py": ""}.get
+    fires = [
+        ("a line number", "the call (`a/b.rs::caller`, `a/b.rs:12`)", "a line number, `a/b.rs:12`"),
+        ("a bare line number", "the call (`a/b.rs::caller`, `:12`)", "a line number, `:12`"),
+        ("a line in words", "the call (`a/b.rs::caller`, line 12)", "a line number, `line 12`"),
+        ("a line after a function", "`a/b.rs::caller` and `a/b.rs::caller:12`", "a line number"),
+        ("no citation", "the server calls it", "cites no `path::function`"),
+        ("a file that is gone", "`a/gone.rs::caller`", "a/gone.rs, which does not exist"),
+        ("a path without its directory", "`b.rs::caller`", "b.rs, which does not exist"),
+        ("a function that is gone", "`a/b.rs::gone`", "gone, which a/b.rs does not define"),
+        ("a function that is only in a comment", "`a/b.rs::commented`", "does not define"),
+        ("a function of the unit tests", "`a/b.rs::tested`", "outside tests"),
+        ("a file of tests", "`a/tests/c.rs::f`", "which is test code"),
+        ("a text that is gone", "`a/b.rs::caller` ‹gone(x)›", "‹gone(x)›, which is not in"),
+        ("a text of another function", "`a/b.rs::caller` ‹two()›", "‹two()›, which is not in"),
+        ("a text after the function, past a brace in a literal", "`a/b.rs::twice` ‹last(x)›", "which is not in"),
+        ("a text that is only in a comment", "`a/b.rs::caller` ‹elsewhere(x)›", "which is not in"),
+        ("a part of a word", "`a/b.rs::caller` ‹cide(first›", "which is not in"),
+        ("a text without a function", "`a/b.rs::caller`, and ‹last(x)›", "with no `path::function` before it"),
+        ("an empty text", "`a/b.rs::caller` ‹›", "which is not in"),
+        ("a file without a function", "`a/b.rs::caller` in `a/b.rs`", "a/b.rs and no function in it"),
+        ("another file that is gone", "`a/b.rs::caller`, `v/gone.py`", "v/gone.py, which does not exist"),
+    ]
+    holds_good = [
+        "`a/b.rs::caller` ‹decide(first, second.third(),)›",
+        "`a/b.rs::caller` ‹last(x)›, for `Surface::Posix` (D41 step 4, 2d-3c)",
+        "`a/b.rs::twice` ‹one()› and `a/b.rs::twice` ‹two()›",
+        "`a/b.rs::declared` ‹e: Envelope› and `a/b.rs::LIMIT`; `v/gate.py` holds the list",
+    ]
+    failed = 0
+    for what, caller, said in fires:
+        if not any(said in p for p in evidence_problems(caller, source)):
+            failed += 1
+            print(f"self-test FAIL: {what} was not reported")
+    for caller in holds_good:
+        for p in evidence_problems(caller, source):
+            failed += 1
+            print(f"self-test FAIL: {caller}: {p}")
+    print(f"self-test: {len(fires) + len(holds_good) - failed} of {len(fires) + len(holds_good)} "
+          f"rules fire or pass as they should")
+    return 1 if failed else 0
+
+
 def main() -> int:
+    if "--self-test" in sys.argv[1:]:
+        return self_test()
     lemmas = safety_lemmas()
     claims = unit_claims()
     decls = replay_decls()
@@ -323,12 +517,7 @@ def main() -> int:
                 elif units and not (bridge_units(b) & units):
                     errors.append(f"{lemma}: bridge {b} restates no predicate of {sorted(units)}")
         if caller != NONE:
-            cited = re.findall(r"`?((?:crates|verification|specs)/[^\s`:]+):\d+", caller)
-            if not cited:
-                errors.append(f"{lemma}: caller evidence cites no `path:line`")
-            for c in cited:
-                if not (ROOT / c).is_file():
-                    errors.append(f"{lemma}: caller evidence cites {c}, which does not exist")
+            errors += [f"{lemma}: {p}" for p in evidence_problems(caller, source_of)]
         if mutant != NONE:
             if not re.fullmatch(r"(killed|survived) \(\d{4}-\d{2}-\d{2}\)", mutant):
                 errors.append(f"{lemma}: mutant `{mutant}` is not `killed|survived (YYYY-MM-DD)`")
