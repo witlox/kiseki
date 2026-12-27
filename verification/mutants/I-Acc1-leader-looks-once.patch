@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/provider_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/provider_keys.rs
+@@ -49,7 +49,7 @@
+ impl Last {
+     fn is_due(&self) -> bool {
+         self.fetch
+-            .is_none_or(|(began, good)| began.elapsed() >= if good { EVERY } else { AGAIN })
++            .is_none_or(|(began, good)| began.elapsed() >= if good { EVERY * 9 } else { AGAIN })
+     }
+ 
+     /// Whether there is nothing to do for the tenant as `change` left it. Most tenants, most

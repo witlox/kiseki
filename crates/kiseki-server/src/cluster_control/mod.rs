@@ -35,6 +35,7 @@ pub mod merges;
 pub mod metrics;
 pub(crate) mod opener;
 pub mod profile_watch;
+pub(crate) mod provider_keys;
 #[allow(missing_docs)]
 pub(crate) mod rights;
 pub mod splits;

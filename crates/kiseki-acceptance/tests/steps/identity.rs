@@ -3,14 +3,15 @@
 //! cluster (ADR-059 D3, `I-Acc1`), over both bindings of the native API.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use cucumber::{then, when};
+use cucumber::{given, then, when};
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_proto::native_contract::wire_tcp_framed::{
     decode_response_frame, encode_request_frame, WireStatus, VERB_SHOW_TOKEN,
@@ -32,18 +33,33 @@ use crate::KisekiWorld;
 const COUNTS: Duration = Duration::from_secs(60);
 
 /// The tenant's identity provider, as far as it signs.
-pub struct Signer(EcdsaKeyPair);
+pub struct Signer {
+    pair: EcdsaKeyPair,
+    /// The id of its key.
+    id: String,
+    issuer: String,
+}
 
 impl Signer {
     fn new() -> Self {
-        Self(EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("a key"))
+        Self::of(PROVIDER, "k")
+    }
+
+    fn of(issuer: &str, id: &str) -> Self {
+        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING);
+        Self {
+            pair: pair.expect("a key"),
+            id: id.into(),
+            issuer: issuer.into(),
+        }
     }
 
     fn key_set(&self) -> String {
-        let point = self.0.public_key().as_ref();
+        let point = self.pair.public_key().as_ref();
         let half = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
         let (x, y) = (half(&point[1..33]), half(&point[33..]));
-        let key = json!({"kty": "EC", "crv": "P-256", "kid": "k", "use": "sig", "x": x, "y": y});
+        let id = &self.id;
+        let key = json!({"kty": "EC", "crv": "P-256", "kid": id, "use": "sig", "x": x, "y": y});
         json!({"keys": [key]}).to_string()
     }
 
@@ -54,14 +70,90 @@ impl Signer {
             .expect("a time");
         let now = now.as_secs();
         let part = |what: serde_json::Value| URL_SAFE_NO_PAD.encode(what.to_string());
-        let header = part(json!({"alg": "ES256", "kid": "k"}));
+        let header = part(json!({"alg": "ES256", "kid": self.id}));
         let claims = part(json!({
-            "iss": PROVIDER, "aud": "kiseki", "sub": subject, "iat": now, "exp": now + 3600,
+            "iss": self.issuer, "aud": "kiseki", "sub": subject, "iat": now, "exp": now + 3600,
         }));
         let message = format!("{header}.{claims}");
-        let signed = self.0.sign(&SystemRandom::new(), message.as_bytes());
+        let signed = self.pair.sign(&SystemRandom::new(), message.as_bytes());
         let signature = URL_SAFE_NO_PAD.encode(signed.expect("signed").as_ref());
         format!("{message}.{signature}")
+    }
+}
+
+/// The address at which a provider publishes its keys (`OpenID` Connect Discovery 1.0).
+struct Address {
+    issuer: String,
+    /// The certificate authority that vouches for it.
+    ca: tempfile::NamedTempFile,
+    key_set: Arc<Mutex<String>>,
+    /// How often somebody has asked for that.
+    asked: Arc<AtomicUsize>,
+}
+
+impl Address {
+    async fn open() -> Self {
+        let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).expect("made");
+        let key = rustls::pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key.expect("a key"))
+            .expect("a certificate");
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("localhost:0").await;
+        let listener = listener.expect("bound");
+        let port = listener.local_addr().expect("an address").port();
+        let issuer = format!("https://localhost:{port}");
+        let ca = rights_file(&made.cert.pem());
+        let key_set = Arc::<Mutex<String>>::default();
+        let about = json!({"issuer": issuer, "jwks_uri": format!("{issuer}/keys")}).to_string();
+        let keys = Arc::clone(&key_set);
+        let asked = Arc::<AtomicUsize>::default();
+        let count = Arc::clone(&asked);
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.expect("accepted");
+                let (tls, about, keys) = (tls.clone(), about.clone(), Arc::clone(&keys));
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    let Ok(mut conn) = tls.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(byte) = conn.read_u8().await else {
+                            return;
+                        };
+                        request.push(byte);
+                    }
+                    let body = if request.starts_with(b"GET /keys ") {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        keys.lock().expect("the keys").clone()
+                    } else {
+                        about
+                    };
+                    let length = body.len();
+                    let answer =
+                        format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n{body}");
+                    let _ = conn.write_all(answer.as_bytes()).await;
+                    let _ = conn.shutdown().await;
+                });
+            }
+        });
+        Self {
+            issuer,
+            ca,
+            key_set,
+            asked,
+        }
+    }
+
+    /// Publishes what `signer` signs with, and nothing else.
+    fn publishes(&self, signer: &Signer) {
+        *self.key_set.lock().expect("the keys") = signer.key_set();
     }
 }
 
@@ -69,9 +161,19 @@ impl Signer {
 #[derive(Default)]
 pub struct People {
     provider: Option<Signer>,
+    /// If its keys can be fetched.
+    address: Option<Address>,
     alice: String,
     /// Where Alice's mount reads her token.
     file: Option<tempfile::NamedTempFile>,
+}
+
+impl People {
+    /// The authority that vouches for the provider's address, for `kiseki-admin`.
+    pub(super) fn trusted(&self) -> Option<std::path::PathBuf> {
+        let address = self.address.as_ref()?;
+        Some(address.ca.path().to_owned())
+    }
 }
 
 /// What somebody who asks for the bucket's object `k` is told.
@@ -247,13 +349,19 @@ async fn when_alice(w: &mut KisekiWorld) {
     let keys = file.path().to_str().expect("a path");
     let set = ["set", PROVIDER, "--audience", "kiseki", "--keys", keys];
     identity_provider(w, &set);
+    alice_may_read(w, &signer);
+    w.people.provider = Some(signer);
+}
+
+/// The admin gives her and themselves that right, and nobody else.
+fn alice_may_read(w: &mut KisekiWorld, signer: &Signer) {
     // The admin takes a right of their own, which the office does not give.
     let admin = format!(
         "certificate#tenant%20{}%20admin%20CN=tenant-admin",
         w.s3_keys.keys[0].tenant
     );
     let mut entries = String::new();
-    for who in [format!("{PROVIDER}#alice"), admin] {
+    for who in [format!("{}#alice", signer.issuer), admin] {
         let _ = writeln!(
             entries,
             "allow identity:{who} pass,read,write,add this,files,directories"
@@ -261,7 +369,109 @@ async fn when_alice(w: &mut KisekiWorld) {
     }
     set_rights(w, &entries);
     w.people.alice = signer.token("alice");
+}
+
+#[given("a 3-node mTLS kiseki cluster that may fetch keys from the tenant's identity provider")]
+async fn given_a_cluster_that_fetches(w: &mut KisekiWorld) {
+    let address = Address::open().await;
+    let host = address.issuer.strip_prefix("https://").expect("https");
+    let env = [
+        ("KISEKI_IDP_FETCH_HOSTS", host.to_owned()),
+        (
+            "KISEKI_IDP_FETCH_CA",
+            address.ca.path().display().to_string(),
+        ),
+    ];
+    let env = env.map(|(k, v)| (k.to_owned(), v)).to_vec();
+    let certs = Arc::new(MtlsCerts::generate(&NODES));
+    let cluster = super::cluster_harness::ClusterHarness::start_mtls_with(3, certs, env).await;
+    let cluster = Arc::new(tokio::sync::Mutex::new(cluster.expect("a cluster")));
+    w.cluster.cluster_guard = Some(cluster.lock_owned().await);
+    w.people.address = Some(address);
+}
+
+#[when("the tenant's admin has the keys of that provider fetched, and lets Alice read there")]
+async fn when_alice_by_address(w: &mut KisekiWorld) {
+    let address = w.people.address.as_ref().expect("a provider");
+    let signer = Signer::of(&address.issuer, "first");
+    address.publishes(&signer);
+    let set = [
+        "set",
+        &signer.issuer,
+        "--audience",
+        "kiseki",
+        "--fetch-keys",
+    ];
+    identity_provider(w, &set);
+    alice_may_read(w, &signer);
     w.people.provider = Some(signer);
+}
+
+#[when("that provider signs with another key, and tells nobody")]
+async fn when_another_key(w: &mut KisekiWorld) {
+    let address = w.people.address.as_ref().expect("a provider");
+    let signer = Signer::of(&address.issuer, "second");
+    address.publishes(&signer);
+    w.people.alice = signer.token("alice");
+    w.people.provider = Some(signer);
+}
+
+/// Ask a node that does not lead the control plane until it has answered `wanted`. The
+/// provider may have been asked less than a minute ago, and is not asked again then.
+async fn a_follower(w: &KisekiWorld, token: &str, wanted: Told) {
+    let leader = super::multi_node_admin::control_leader(cluster(w)).await;
+    let node = NODES.into_iter().find(|node| *node != leader);
+    let node = node.expect("a node that does not lead");
+    let until = Instant::now() + Duration::from_secs(90);
+    let token = Some(token);
+    loop {
+        let told = over_grpc(
+            w,
+            node,
+            Client {
+                admin: false,
+                token,
+            },
+        )
+        .await;
+        if told == wanted {
+            return;
+        }
+        let late = Instant::now() >= until;
+        assert!(!late, "node {node}: {told:?}, not {wanted:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[then("a node that does not lead the control plane refuses a key that the provider does not have")]
+async fn then_no_such_key(w: &mut KisekiWorld) {
+    let address = w.people.address.as_ref().expect("a provider");
+    let forged = Signer::of(&address.issuer, "made-up").token("alice");
+    let before = address.asked.load(Ordering::SeqCst);
+    a_follower(w, &forged, Told::WhoAreYou).await;
+    // The leader fetches every hour by itself. As it has just done so, or was asked to, the
+    // provider's next key can only come because somebody asks for it.
+    let asked = address.asked.load(Ordering::SeqCst);
+    assert!(asked > before, "nobody asked the provider for that key");
+}
+
+#[then(
+    "within 90 seconds such a node serves Alice with what that key signs, and so does every node"
+)]
+async fn then_alice_again(w: &mut KisekiWorld) {
+    // Before the leader is asked: the others would have the key from there.
+    a_follower(w, &w.people.alice, Told::Served).await;
+    everywhere(w, Some(&w.people.alice), Told::Served, COUNTS).await;
+}
+
+#[then("the cluster has that key, and the one before it counts no more")]
+async fn then_one_key(w: &mut KisekiWorld) {
+    let listed = identity_provider(w, &["list"]);
+    assert_eq!(
+        listed["providers"][0]["keys"],
+        json!(["second"]),
+        "{listed}"
+    );
 }
 
 #[then("within 60 seconds every node serves Alice, over gRPC and over framed TCP")]

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/provider_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/provider_keys.rs
+@@ -156,7 +156,7 @@
+             let too_soon = "the tenant's providers were asked less than a minute ago";
+             match last.fetch {
+                 Some((began, true)) if began >= came => return Ok(()),
+-                Some((began, _)) if began.elapsed() < PAUSE => {
++                Some((began, _)) if began.elapsed() < Duration::ZERO => {
+                     return Err(Status::unavailable(too_soon));
+                 }
+                 _ => {}

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -85,7 +85,7 @@
+     // Whoever comes while somebody asks waits for the answer.
+     let mut asked = asked.lock().await;
+     // One that was put while this one waited is its answer, however long that took.
+-    if asked.is_none_or(|(at, _)| at < came && at.elapsed() >= ASK_EVERY) {
++    if asked.is_none_or(|(at, _)| at.elapsed() >= ASK_EVERY) {
+         // Before the answer: a client that goes away does not make the next one ask again.
+         let at = Instant::now();
+         *asked = Some((at, false));

@@ -67,6 +67,12 @@ pub struct ServerConfig {
     /// mTLS-derived node identity for the Raft key store at-rest
     /// encryption (Phase 14e).
     pub spiffe_socket: Option<PathBuf>,
+    /// From where the cluster may fetch the signing keys of identity providers
+    /// (`KISEKI_IDP_FETCH_HOSTS`, ADR-059 D2). Empty: from nowhere.
+    pub idp_fetch_hosts: String,
+    /// Authorities that these hosts' certificates may be of beside the public ones, as a
+    /// PEM file (`KISEKI_IDP_FETCH_CA`).
+    pub idp_fetch_ca: Option<PathBuf>,
     /// pNFS Data Server listener address (ADR-038 §D9). Default `:2052`.
     /// `None` disables the DS endpoint; if pNFS is enabled, must be set.
     pub ds_addr: Option<SocketAddr>,
@@ -346,6 +352,9 @@ impl ServerConfig {
             .ok()
             .map(PathBuf::from);
 
+        let idp_fetch_hosts = std::env::var("KISEKI_IDP_FETCH_HOSTS").unwrap_or_default();
+        let idp_fetch_ca = std::env::var("KISEKI_IDP_FETCH_CA").ok().map(PathBuf::from);
+
         let ds_addr = std::env::var("KISEKI_DS_ADDR")
             .unwrap_or_else(|_| "0.0.0.0:2052".into())
             .parse()
@@ -403,6 +412,8 @@ impl ServerConfig {
             raw_devices,
             backup,
             spiffe_socket,
+            idp_fetch_hosts,
+            idp_fetch_ca,
             ds_addr,
             mgmt_addr,
             mgmt_peers,

@@ -126,6 +126,24 @@ impl ControlRaftRegistry {
         }
     }
 
+    /// ADR-059 D2: has the leader fetch what the providers of `tenant` publish.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE` if there is no leader, or it cannot tell now.
+    pub(crate) async fn refresh_provider_keys(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Result<(), Status> {
+        let leader = self.store.raft().current_leader().await;
+        let addr = self.peers.iter().find(|(id, _)| Some(*id) == leader);
+        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no control-plane leader"))?;
+        let client = crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref());
+        let ask = kiseki_proto::v1::RefreshProviderKeysRequest {
+            tenant_id: tenant.0.to_string(),
+        };
+        client.await?.refresh_provider_keys(ask).await.map(drop)
+    }
+
     /// Commit `cmd` if this node leads the control plane. It is not one that
     /// a node may forward for another.
     ///

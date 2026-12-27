@@ -72,6 +72,25 @@ start** unless both `KISEKI_ALLOW_PLAINTEXT_NFS=true` and
 
 ---
 
+## Identity providers
+
+The signing keys of the tenants' identity providers
+([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md) D2). Without these
+settings a tenant's admin enters them, with
+[`kiseki-admin identity-provider sync`](cli.md#identity-provider).
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `KISEKI_IDP_FETCH_HOSTS` | `String` | (empty) | From which hosts the cluster may fetch signing keys: `host` or `host:port`, with commas, without patterns. Port 443 if none is named. A tenant's admin says which provider it is, so permit only hosts that every tenant may have your storage nodes ask. The same on every node. |
+| `KISEKI_IDP_FETCH_CA` | `PathBuf` | (none) | PEM file with authorities that these hosts' certificates may be of, beside the public ones. |
+
+The node that leads the control plane fetches, every hour and when a token has an unknown key,
+at most once a minute for a tenant. It uses HTTPS only, follows no redirect and reads at most
+64 KiB. `HTTPS_PROXY` is honoured. A server does not start with a list or a file that it cannot
+read.
+
+---
+
 ## System master key (GH #109, ADR-007)
 
 A storage node has no master key of its own. It fetches the current

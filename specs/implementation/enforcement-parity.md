@@ -20161,3 +20161,50 @@ before merge:
   run failed on `each_connection_shows_the_token_before_anything_else`: a lint fix had made the
   test's server number its connections from 1, and the test was not run after it. The six slow tests
   of the client, the gateway and the server pass, and so does the corrected lost-disk scenario.
+
+*Defaults of 4d (architect):*
+- *The first key set comes with `set`*, from a file or with `--fetch-keys`, also where the cluster fetches: a provider that was never seen to have a usable key is a mistake in the address more often than not.
+- *Every hour, 5 minutes after a failure, and at most once a minute for a tenant* when a token has an unknown key. Within that minute such a token is told "try again" and not "refused", since nobody can tell.
+- *All providers of a tenant are asked together*, so the minute is the tenant's and a second provider gives nobody more questions.
+- *Hosts are exact names with a port*, without patterns, and the key set has to be on one too. The operator may name an authority of their own (`KISEKI_IDP_FETCH_CA`).
+- *Node to node only the tenant is named* (`RefreshProviderKeys`, ADR-025 amended): no node can make the leader ask an address.
+- *What an admin changed meanwhile stays*, and the fetch counts as failed.
+- *A log line says why a fetch failed, without the provider's name* (`I-Acc8`); the tenant's admin sees it with `sync`.
+
+**Adversary review of step 4d (2026-12-27): 0 Critical, 0 High, 4 Medium, 6 Low.** Nobody is let
+in as somebody else, no removed key comes back, and no host is reached that the operator did not
+permit. All are fixed before merge, but for what is named as owed:
+- M1 the leader opened the record of every tenant with a provider each minute, all at once, with
+  a question to the Raft group and to the keyserver for each. It remembers the change that it
+  saw last and rests until there is another one or a fetch is due.
+- M2 eight fetches at a time for all: tenants of a host that does not answer held up everybody's,
+  also those that a waiting user needs. The limit is per host now.
+- M3 the scenario could pass without any node asking the leader, since the leader fetched by
+  itself in time. It proves now that the provider was asked before its key changes, and the
+  leader's own next look is an hour away then.
+- M4 the scenario's mutants did not exist and seven older ones no longer applied.
+- L1 requests that waited for a slow question each put it again, one after the other. L2 a
+  provider whose removed keys fill the memory was asked for nothing; an issuer with `?` could be
+  entered and never fetched, and is refused now. *Owed:* as long as one provider of a tenant is
+  away, an unknown key of its other one is answered with "unavailable" and not refused (default:
+  as it is, since nobody is let in and the client may try again).
+- L3 a fetch that was quicker made an admin's `remove-key` fail; it is made again now. L4 the age
+  starts at 0 with a new leader: said so, and a counter of failures beside it. L5 a leader
+  without the setting left other nodes' clients waiting for ever: they are told no, and the node
+  warns once. *Owed:* no test has a leader and a follower that differ in the setting. L6 a line
+  still said that this is not built.
+- *Evidence (2026-12-27).* The scenario "The cluster learns of a provider's new signing key by
+  itself" passes on a 3-node cluster with TLS. I-Acc1-only-the-leader-asks is killed by it: the
+  follower refused the unknown key and nobody had asked the provider. So is
+  I-Acc1-no-key-is-asked-for, in the same step. The unit tests kill the 13
+  mutants of the fetch and the 15 of the review's findings and of what they carried over.
+- *Checks of 4d (2026-12-27).* `make` rc=0 (4119 and 166 tests, 242 smoke scenarios), the slow
+  tests of common, control, client, gateway and server (6 passed), clippy 1.101, the feature
+  matrix, all Python gates. The verdicts are unchanged: 24 ENFORCED, 23 WIRED, 4 UNBUILT.
+- *Found by the full scenarios in CI (2026-12-27, run 52156896396: 451 of 452 passed).* The new
+  scenario failed: a follower said "try again" for 90 s. The leader's two fetches in that time had
+  ended with "the connection failed". The fetcher asked for the provider's description and then,
+  on the same connection, for its keys, and that provider closes a connection after an answer. It
+  takes a connection for each question now. The tests' provider keeps its connection open for a
+  moment and then closes it: 12 tests failed before the fix. Mutant
+  I-Acc1-fetch-on-a-kept-connection.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1882,7 +1882,7 @@
+             admit_node(
+                 REFRESH_PROVIDER_KEYS,
+                 fabric_id.as_deref(),
+-                self.production,
++                false && self.production,
+                 &voters.unwrap_or_default(),
+                 self.self_node_id,
+             )?;

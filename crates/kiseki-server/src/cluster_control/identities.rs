@@ -2,6 +2,7 @@
 //! plane (`I-Acc1`).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,6 +67,33 @@ impl Tokens {
 /// A question about signing keys: when it was put, and whether there was an answer.
 type Asked = Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>;
 
+/// The last question of each tenant.
+type Questions = Mutex<HashMap<OrgId, Asked>>;
+
+/// Puts `question` for a tenant if the last one was a while ago. Whether it was answered,
+/// and put after `came`: else something may be missing that was there before that.
+async fn ask(
+    questions: &Questions,
+    tenant: OrgId,
+    came: Instant,
+    question: impl Future<Output = bool>,
+) -> bool {
+    let asked = {
+        let mut questions = questions.lock();
+        Arc::clone(questions.entry(tenant).or_default())
+    };
+    // Whoever comes while somebody asks waits for the answer.
+    let mut asked = asked.lock().await;
+    // One that was put while this one waited is its answer, however long that took.
+    if asked.is_none_or(|(at, _)| at < came && at.elapsed() >= ASK_EVERY) {
+        // Before the answer: a client that goes away does not make the next one ask again.
+        let at = Instant::now();
+        *asked = Some((at, false));
+        *asked = Some((at, question.await));
+    }
+    asked.is_some_and(|(at, answered)| answered && at >= came)
+}
+
 /// What this node remembers so that it need not check a signature for each request.
 /// Nothing in it counts longer than what it was derived from. Every request with a token
 /// takes these locks, so nothing is copied or freed while one is held.
@@ -75,8 +103,10 @@ pub(super) struct Remembered {
     providers: Mutex<HashMap<OrgId, (Uuid, Arc<Providers>)>>,
     /// Those that did not hold are not remembered.
     tokens: Mutex<HashMap<OrgId, Tokens>>,
-    /// The last question of each tenant.
-    asked: Mutex<HashMap<OrgId, Asked>>,
+    /// Whether this node's copy of the control plane is the present one.
+    asked: Questions,
+    /// Whether the control plane has the keys that the providers publish now.
+    published: Questions,
 }
 
 impl Remembered {
@@ -181,25 +211,6 @@ impl KeptRights {
         }))
     }
 
-    /// Bring this node's copy up to date for a request that came at `came`. `false`: it
-    /// may still lack what was changed before that.
-    async fn ask(&self, tenant: OrgId, came: Instant) -> bool {
-        let asked = {
-            let mut asked = self.remembered.asked.lock();
-            Arc::clone(asked.entry(tenant).or_default())
-        };
-        // Whoever comes while somebody asks waits for the answer.
-        let mut asked = asked.lock().await;
-        if asked.is_none_or(|(at, _)| at.elapsed() >= ASK_EVERY) {
-            // Before the answer: a client that goes away does not make the next one ask
-            // again.
-            let at = Instant::now();
-            *asked = Some((at, false));
-            *asked = Some((at, self.copy.confirm_now().await.is_ok()));
-        }
-        asked.is_some_and(|(at, answered)| answered && at >= came)
-    }
-
     /// Who shows `token` to `tenant`. `now` tells the time in seconds of Unix time.
     pub(super) async fn who_shows(
         &self,
@@ -213,17 +224,27 @@ impl KeptRights {
             matches!(found, Err(Refused::UnknownIssuer | Refused::UnknownKey))
         };
         let mut found = self.look(tenant, token, &shown, &now).await?;
+        let mut sure = true;
         if new(&found) {
-            let current = self.ask(tenant, came).await;
+            let current = async { self.copy.confirm_now().await.is_ok() };
+            sure = ask(&self.remembered.asked, tenant, came, current).await;
             found = self.look(tenant, token, &shown, &now).await?;
-            if new(&found) && !current {
-                // It may be a good one that this node has not heard of.
-                return Err(NoIdentity::Unavailable);
-            }
+        }
+        if let (Err(Refused::UnknownKey), Some(leader)) = (&found, self.fetching()) {
+            let published = async {
+                let fetched = leader.refresh(tenant).await;
+                self.copy.confirm_now().await.is_ok() && fetched
+            };
+            sure = ask(&self.remembered.published, tenant, came, published).await;
+            found = self.look(tenant, token, &shown, &now).await?;
+        }
+        if new(&found) && !sure {
+            // It may be a good one that this node has not heard of.
+            return Err(NoIdentity::Unavailable);
         }
         found.map_err(|why| NoIdentity::Refused(why.to_string()))
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

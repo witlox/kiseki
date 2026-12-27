@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/idp_fetch/mod.rs
++++ b/crates/kiseki-server/src/idp_fetch/mod.rs
+@@ -170,7 +170,6 @@
+             serde_json::from_slice(&self.get(about).await?).map_err(|_| NotFetched::Description)?;
+         let text = |name: &str| about.get(name).and_then(serde_json::Value::as_str);
+         if text("issuer").ok_or(NotFetched::Description)? != issuer {
+-            return Err(NotFetched::OtherIssuer);
+         }
+         let keys = text("jwks_uri").ok_or(NotFetched::Description)?;
+         let keys = Url::parse(keys).map_err(|_| NotFetched::Address)?;

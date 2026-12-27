@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/idp_fetch/mod.rs
++++ b/crates/kiseki-server/src/idp_fetch/mod.rs
+@@ -206,7 +206,7 @@
+         }
+         let mut body = Vec::new();
+         while let Some(part) = answer.chunk().await.map_err(no_answer)? {
+-            if body.len() + part.len() > MAX_ANSWER {
++            if body.len() + part.len() > usize::MAX - 1 {
+                 return Err(NotFetched::TooLong);
+             }
+             body.extend_from_slice(&part);

@@ -456,3 +456,17 @@ a member of the audit group, so it records them through this RPC.
   the origin is what its certificate proves.
 
 The surface is still 28 RPCs.
+
+### Amendment (2026-12-27): internal `RefreshProviderKeys`
+
+ADR-059 D2 has the control-plane leader fetch the signing keys of a tenant's identity
+providers. A node that sees a token with a key that it does not know asks the leader to look.
+
+- Like `SubmitControlCommand`, it is not an operator API. The guard admits fabric node
+  certificates only, the handler binds the caller to one current voter other than itself, and
+  production refuses a plaintext call.
+- It carries the tenant's id and nothing else, so it cannot make the leader ask an address: that
+  comes from the tenant's settings and has to be on a host that the operator permits.
+- The leader asks the providers of one tenant at most once a minute, whoever calls.
+
+The surface is 29 RPCs.

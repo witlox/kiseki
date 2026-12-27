@@ -83,6 +83,11 @@ pub struct KisekiMetrics {
     pub native_stream_cap_rejected_total: prometheus::IntCounter,
     /// Native requests whose token does not hold (ADR-059 D3).
     pub native_tokens_refused_total: prometheus::IntCounter,
+    /// Since when the signing keys of a tenant's identity providers were not fetched, in
+    /// seconds, on the node that fetches them (`F-Acc1`).
+    pub identity_provider_keys_age: IntGaugeVec,
+    /// Fetches of these keys that failed, on the node that fetches them (`F-Acc1`).
+    pub identity_provider_fetch_failures: prometheus::IntCounter,
     /// I-NG19 / ADR-042 §12 — native writes accepted without `workflow_ref`.
     pub native_writes_unattributed_total: IntCounterVec,
 
@@ -421,6 +426,25 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(native_tokens_refused_total.clone()))
+            .expect("register");
+        let identity_provider_keys_age = IntGaugeVec::new(
+            Opts::new(
+                "kiseki_identity_provider_keys_age_seconds",
+                "Since the signing keys of the tenant's identity providers were last fetched (ADR-059)",
+            ),
+            &["tenant"],
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(identity_provider_keys_age.clone()))
+            .expect("register");
+        let identity_provider_fetch_failures = prometheus::IntCounter::new(
+            "kiseki_identity_provider_fetch_failures_total",
+            "Fetches of the signing keys of a tenant's identity providers that failed (ADR-059)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(identity_provider_fetch_failures.clone()))
             .expect("register");
         let native_stream_cap_rejected_total = prometheus::IntCounter::new(
             "kiseki_native_stream_cap_rejected_total",
@@ -798,6 +822,8 @@ impl KisekiMetrics {
             stale_leader_redirects_total,
             native_stream_cap_rejected_total,
             native_tokens_refused_total,
+            identity_provider_keys_age,
+            identity_provider_fetch_failures,
             native_writes_unattributed_total,
             pool_capacity_total,
             pool_capacity_used,

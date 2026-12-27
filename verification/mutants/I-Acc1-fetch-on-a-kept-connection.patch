@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/idp_fetch/mod.rs
++++ b/crates/kiseki-server/src/idp_fetch/mod.rs
+@@ -127,7 +127,6 @@
+             .timeout(TIME)
+             // A connection for each question. A provider may close one that is kept just when
+             // the next question is on its way, and the next try is a minute later.
+-            .pool_max_idle_per_host(0)
+             .user_agent("kiseki");
+         if let Some(pem) = more {
+             let authorities = Certificate::from_pem_bundle(pem).map_err(|e| e.to_string())?;

@@ -2,7 +2,7 @@
 //! record sealed under the tenant's key (`I-Acc8`). [`KeptRights`] reads them for
 //! the gateway, and [`RightsAdmin`] changes them for the tenant's admin.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
@@ -18,11 +18,12 @@ use kiseki_control::rights::{RightsRegistry, Set};
 use kiseki_gateway::mem_gateway::rights::{
     MayMake, NamedNamespace, NamespaceNow, NoIdentity, RightsSource, RightsUnavailable, SeenNow,
 };
-use tonic::Status;
+use tonic::{Code, Status};
 use uuid::Uuid;
 
 use super::current::{Current, CATCH_UP_WAIT, MAX_AGE};
 use super::hold_registry::ControlRaftRegistry;
+use super::provider_keys::AsksForKeys;
 use super::{ControlCommand, ControlStateMachine, OpenRaftControlStore};
 
 /// The rights in this node's copy of the control plane.
@@ -32,6 +33,8 @@ pub(crate) struct KeptRights {
     /// The bootstrap tenant, if the cluster is run for development without TLS.
     development: Option<OrgId>,
     pub(super) remembered: super::identities::Remembered,
+    /// Where to ask for signing keys, if the cluster may fetch any.
+    fetching: OnceLock<Arc<dyn AsksForKeys>>,
 }
 
 impl KeptRights {
@@ -45,7 +48,18 @@ impl KeptRights {
             keys,
             development,
             remembered: super::identities::Remembered::default(),
+            fetching: OnceLock::new(),
         }
+    }
+
+    /// From now on, asks there for a signing key that the control plane does not have.
+    pub(super) fn ask_for_keys(&self, whom: Arc<dyn AsksForKeys>) {
+        // Set once, when the server starts.
+        let _ = self.fetching.set(whom);
+    }
+
+    pub(super) fn fetching(&self) -> Option<&Arc<dyn AsksForKeys>> {
+        self.fetching.get()
     }
 
     /// The list and policy that somebody set for a namespace of `tenant`.
@@ -324,11 +338,54 @@ fn room(there_is: bool) -> Result<(), Status> {
 }
 
 impl RightsAdmin {
+    /// Makes `what` of `set`, the providers of `tenant` now.
+    async fn change_these(
+        &self,
+        tenant: OrgId,
+        set: Option<Set<Providers>>,
+        what: Change,
+        seen: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        let replaces = set.as_ref().map(|set| set.change);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_err(|_| Status::internal("the clock is before 1970"))?;
+        let made = kiseki_control::grpc::providers::make(set, what, seen, now.as_secs());
+        let providers = made?;
+        let key = self.kept.keys.name_key(tenant).await;
+        let key = key.map_err(|e| told(e.into()))?;
+        let change = Uuid::new_v4();
+        let sealed = SealedRecord::of_providers(tenant, &providers, change, key.as_ref());
+        let cmd = ControlCommand::SetTenantProviders {
+            tenant_id: tenant,
+            replaces,
+            providers: sealed.map_err(|e| match e {
+                RecordError::List(ListError::TooLarge) => Status::failed_precondition(
+                    "the tenant's providers and their keys take too much room",
+                ),
+                e => told(e),
+            })?,
+        };
+        self.registry.at_leader("SetTenantProviders", cmd).await?;
+        Ok(change)
+    }
+
     /// All that was committed until now.
     async fn now(&self) -> Result<ControlStateMachine, Status> {
         let current = self.store.catch_up(CATCH_UP_WAIT).await;
         current.map_err(|e| Status::unavailable(e.to_string()))?;
         Ok(self.store.state())
+    }
+
+    /// The providers of `tenant`. `None`: it never had one, or its keys were destroyed.
+    pub(super) async fn providers_of_the_living(
+        &self,
+        tenant: OrgId,
+    ) -> Result<Option<Set<Providers>>, Status> {
+        let state = self.now().await?;
+        match self.kept.providers(&state, tenant).await {
+            Err(RecordError::Key(DeltaCodecError::TenantShredded)) => Ok(None),
+            set => set.map_err(told),
+        }
     }
 
     async fn set_now(
@@ -441,29 +498,25 @@ impl RightsRegistry for RightsAdmin {
         what: Change,
         seen: Option<Uuid>,
     ) -> Result<Uuid, Status> {
-        let state = self.now().await?;
-        let set = self.kept.providers(&state, tenant).await.map_err(told)?;
-        let replaces = set.as_ref().map(|set| set.change);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_err(|_| Status::internal("the clock is before 1970"))?;
-        let made = kiseki_control::grpc::providers::make(set, what, seen, now.as_secs());
-        let providers = made?;
-        let key = self.kept.keys.name_key(tenant).await;
-        let key = key.map_err(|e| told(e.into()))?;
-        let change = Uuid::new_v4();
-        let sealed = SealedRecord::of_providers(tenant, &providers, change, key.as_ref());
-        let cmd = ControlCommand::SetTenantProviders {
-            tenant_id: tenant,
-            replaces,
-            providers: sealed.map_err(|e| match e {
-                RecordError::List(ListError::TooLarge) => Status::failed_precondition(
-                    "the tenant's providers and their keys take too much room",
-                ),
-                e => told(e),
-            })?,
-        };
-        self.registry.at_leader("SetTenantProviders", cmd).await?;
-        Ok(change)
+        let mut tries = 3;
+        loop {
+            tries -= 1;
+            let state = self.now().await?;
+            let set = self.kept.providers(&state, tenant).await.map_err(told)?;
+            let replaces = set.as_ref().map(|set| set.change);
+            let done = self.change_these(tenant, set, what.clone(), seen).await;
+            let refused = matches!(&done, Err(e) if e.code() == Code::FailedPrecondition);
+            if !refused || seen.is_some() || tries == 0 {
+                return done;
+            }
+            // Whoever does not say what they saw changes what there is. The cluster may have
+            // put fetched keys there meanwhile, and a key is to go all the same.
+            let state = self.now().await?;
+            let sealed = state.tenant_providers(tenant).await;
+            if sealed.map(|sealed| sealed.set_by()) == replaces {
+                return done;
+            }
+        }
     }
 }
 

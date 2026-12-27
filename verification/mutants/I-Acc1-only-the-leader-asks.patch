@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index a40533af..22b0c341 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -4178,7 +4178,6 @@ pub async fn run_main(
+                 cfg.node_id,
+                 told_of_provider_keys,
+             );
+-            keys.serve_this_node();
+             tokio::spawn(Arc::clone(&keys).run());
+             provider_keys = Some(keys);
+         }

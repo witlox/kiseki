@@ -2694,7 +2694,7 @@ async fn given_3_node_fast_gc(w: &mut KisekiWorld) {
 }
 
 /// The control-plane leader, as node-1 sees it, once one is known.
-async fn control_leader(guard: &crate::steps::cluster_harness::ClusterHarness) -> u64 {
+pub(super) async fn control_leader(guard: &crate::steps::cluster_harness::ClusterHarness) -> u64 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if let Some(l) = get_json(guard.node(1), "admin/test/control/leader")

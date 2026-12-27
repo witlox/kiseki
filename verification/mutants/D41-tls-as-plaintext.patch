@@ -1,11 +1,13 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+index 8198942e..bd699fb5 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1861,6 +1861,7 @@
-                         tonic::transport::server::TcpConnectInfo,
-                     >>()
-                     .is_some()
-+                    && false // MUTANT: every TLS caller treated as plaintext
-                 {
-                     let leaf = peer_leaf(&req).ok_or_else(|| {
-                         Status::permission_denied(
+@@ -3153,7 +3153,7 @@ fn fabric_caller<T>(req: &Request<T>, rpc: &str) -> Result<Option<String>, Statu
+     use kiseki_transport::roles::{unique_cluster_role_id, ROLE_FABRIC};
+     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+     let tls = req.extensions().get::<TlsConnectInfo<TcpConnectInfo>>();
+-    if tls.is_none() {
++    if tls.is_none() || !rpc.is_empty() {
+         return Ok(None);
+     }
+     let leaf = peer_leaf(req)

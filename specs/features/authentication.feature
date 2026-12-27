@@ -157,6 +157,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin ends the sessions of that provider
     Then within 60 seconds no node takes Alice's token, and every node takes one that is issued later
 
+  # ADR-059 D2: where the operator permits a provider's host, its keys change without the
+  # admin. A follower has the leader ask. Mutants: I-Acc1-only-the-leader-asks,
+  # I-Acc1-no-key-is-asked-for.
+  @integration @lemma:I-Acc1
+  Scenario: The cluster learns of a provider's new signing key by itself (I-Acc1)
+    Given a 3-node mTLS kiseki cluster that may fetch keys from the tenant's identity provider
+    When a tenant stores an S3 object that every node serves
+    And the tenant's admin has the keys of that provider fetched, and lets Alice read there
+    Then within 60 seconds every node serves Alice, over gRPC and over framed TCP
+    And a node that does not lead the control plane refuses a key that the provider does not have
+    When that provider signs with another key, and tells nobody
+    Then within 90 seconds such a node serves Alice with what that key signs, and so does every node
+    And the cluster has that key, and the one before it counts no more
+
   # ADR-059 D3, D11: a mount is one identity, that of the token file it was started with,
   # for as long as that file has a token of the same one. Mutants: I-Acc1-any-token-in-the-file,
   # I-Acc1-token-file-read-once, I-CC12-token-hides-the-shred.

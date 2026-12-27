@@ -1,0 +1,16 @@
+--- a/crates/kiseki-server/src/cluster_control/provider_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/provider_keys.rs
+@@ -240,10 +240,11 @@
+         let (admin, saw) = (Arc::clone(&self.admin), *seen);
+         let recorder = Arc::clone(&self.audit);
+         let _turn = self.turn.lock().await;
+-        let change = audited(recorder, self.actor.clone(), action, move || async move {
++        let _ = (recorder, action, &self.actor);
++        let change = (move || async move {
+             let change = Change::Fetched { issuer, keys };
+             admin.change_providers(tenant, change, saw).await
+-        });
++        })();
+         *seen = Some(change.await?);
+         Ok(())
+     }

@@ -84,6 +84,9 @@ opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
+# Fetches the keys that an identity provider publishes (ADR-059 D2). The program chooses
+# the cryptography, which is aws-lc-rs.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 postcard = { workspace = true }
 # ADR-022 rev-7: tuning store moved off redb; same backend every
 # other persistent store in the workspace uses.

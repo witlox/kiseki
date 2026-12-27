@@ -248,9 +248,10 @@ answers.
 
 ```
 kiseki-admin identity-provider list
-kiseki-admin identity-provider set <issuer> --audience NAME [--keys <file>]
+kiseki-admin identity-provider set <issuer> --audience NAME [--keys <file>|--fetch-keys]
              [--groups-claim CLAIM] [--group-prefix TEXT] [--require CLAIM=VALUE]...
              [--replaces CHANGE] [--bring-back]
+kiseki-admin identity-provider sync <issuer>
 kiseki-admin identity-provider keys <issuer> <file>
 kiseki-admin identity-provider remove-key <issuer> <key id>
 kiseki-admin identity-provider remove <issuer>
@@ -259,12 +260,12 @@ kiseki-admin identity-provider end-sessions <issuer>|--all
 
 Whose tokens say who somebody of your tenant is
 ([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). For the tenant's
-admin, with `--control`, `--ca`, `--cert` and `--key` as for `access-key`. **No operation
-reads a token yet.**
+admin, with `--control`, `--ca`, `--cert` and `--key` as for `access-key`. The native
+API and mounts take tokens; S3 and NFS do not yet.
 
 **Before you enter the first one:** from then on the buckets without a list are no longer
 open to everybody with a credential of the tenant, and that stays so if you remove the
-provider. Give them lists first ([`rights`](#rights)). As long as no token is read, only what
+provider. Give them lists first ([`rights`](#rights)). Over S3 and NFS, where nobody can show a token yet, only what
 a list gives `anyone` is allowed.
 
 - `set` enters a provider, or replaces all that was said about it. The issuer is an `https`
@@ -284,10 +285,15 @@ a list gives `anyone` is allowed.
 - `--groups-claim` is `groups` if it is left out. With `--group-prefix` only the groups that
   begin with it count. If no token has the claim that you name, nobody has groups, and
   what a list denies to a group is denied to nobody.
-- `keys` takes what the provider publishes now, for instance
-  `curl -s https://login.example.org/keys | kiseki-admin identity-provider keys https://login.example.org -`.
-  What a key vouched for that is no longer published ends; everybody else stays logged in.
-- `remove-key` is for a key that was stolen. It ends what the key vouched for, and `keys`
+- `sync` takes what the provider publishes now. This machine fetches it, over HTTPS, so it has
+  to reach the provider. `--fetch-keys` does the same for `set`. `keys` takes it from a file, for
+  a machine that cannot. If the provider's certificate is not of a public authority, name yours
+  in `KISEKI_IDP_FETCH_CA` (a PEM file). `HTTPS_PROXY` is honoured.
+  Where the operator permits the provider's host
+  ([`KISEKI_IDP_FETCH_HOSTS`](environment.md#identity-providers)), the cluster does this by
+  itself, and an admin needs it for the first `set` only.
+- What a key vouched for that is no longer published ends; everybody else stays logged in.
+- `remove-key` is for a key that was stolen. It ends what the key vouched for, and `sync` or `keys`
   does not bring it back although the provider still publishes it, whatever its id, also
   after the provider was removed and entered again. `set --keys` refuses a set that has it;
   `--bring-back` takes it all the same. If it was the only key, nobody is let in by this

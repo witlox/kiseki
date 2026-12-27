@@ -581,15 +581,16 @@ pub fn may_make_namespace(
 /// The issuer of the identities that a certificate names (ADR-059 D3).
 pub const CERTIFICATE_ISSUER: &str = "certificate";
 
-/// Whether an identity provider can have this issuer: an `https` URL without `#`, which
-/// separates issuer and subject where an admin writes them (ADR-059 D2).
+/// Whether an identity provider can have this issuer: an `https` URL without `?` (`OpenID`
+/// Connect Discovery 1.0, §3) and without `#`, which separates issuer and subject where an
+/// admin writes them (ADR-059 D2).
 #[must_use]
 pub fn is_provider_url(issuer: &str) -> bool {
     let host = issuer.strip_prefix("https://");
     let url = host.is_some_and(|host| !host.is_empty() && !host.starts_with('/'));
     url && issuer
         .chars()
-        .all(|c| c != '#' && !c.is_whitespace() && !c.is_control())
+        .all(|c| !matches!(c, '#' | '?') && !c.is_whitespace() && !c.is_control())
 }
 
 /// Whether a token or a certificate can have this issuer (ADR-059 D2).

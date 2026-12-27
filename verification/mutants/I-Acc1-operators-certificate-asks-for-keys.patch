@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -3220,7 +3220,6 @@
+     // so forwarding to a leader could not work under TLS.
+     if [
+         SUBMIT_CONTROL_COMMAND,
+-        REFRESH_PROVIDER_KEYS,
+         FORWARD_AUDIT_EVENT,
+     ]
+     .contains(&rpc)
