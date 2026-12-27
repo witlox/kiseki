@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -40,7 +40,7 @@
+     let allow = match pb::RightsEffect::try_from(entry.effect) {
+         Ok(pb::RightsEffect::Allow) => true,
+         Ok(pb::RightsEffect::Deny) => false,
+-        _ => return Err("an entry says neither that it allows nor that it denies"),
++        _ => true,
+     };
+     let right = |asked: i32| {
+         let known = RIGHTS.iter().find(|(right, _)| *right as i32 == asked);

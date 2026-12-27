@@ -109,6 +109,14 @@ pub enum ControlAuditAction {
         /// Removed, or given a name.
         remove: bool,
     },
+    /// `SetNamespaceRights` or `SetTenantRights` (a policy change: who may do
+    /// what inside the tenant; ADR-059 D10). Never whom a list names.
+    ChangeRights {
+        /// The tenant whose rights they are.
+        tenant: OrgId,
+        /// The namespace whose list it is. `None`: the tenant's own settings.
+        namespace: Option<kiseki_common::ids::NamespaceId>,
+    },
     /// `RegisterPeer` (a policy change: where data may be replicated).
     RegisterPeer {
         /// The peer site.

@@ -4,8 +4,8 @@
 //! rest of its payload. The payload is sealed as a whole; the row has the
 //! list sealed by itself ([`SealedRights`]).
 
-use kiseki_common::ids::{SequenceNumber, ShardId};
-use kiseki_common::rights::Entry;
+use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::rights::{Entry, NamespaceRights, TenantRights};
 use serde::{Deserialize, Serialize};
 
 use crate::naming::NameKey;
@@ -112,6 +112,122 @@ impl SealedRights {
     /// `Undecryptable` if it was not sealed under this key.
     pub fn open(&self, key: &dyn NameKey) -> Result<StoredList, DeltaCodecError> {
         key.open_rights(self.set_by, &self.sealed).map(StoredList)
+    }
+}
+
+/// How many bytes a record of the control plane may have before it is sealed: two
+/// lists, or a list and a policy (ADR-059 D5, D9).
+pub const MAX_RECORD_BYTES: usize = 40 * 1024;
+
+const RECORD_VERSION: u8 = 1;
+
+/// Why there is no record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RecordError {
+    /// See [`ListError`].
+    #[error(transparent)]
+    List(#[from] ListError),
+    /// The tenant's key cannot be had, or is not the one that it is sealed under.
+    #[error(transparent)]
+    Key(#[from] DeltaCodecError),
+}
+
+/// Rights that the control plane keeps for a namespace or a tenant (ADR-059 D8).
+/// The record says inside whose it is, so that one put in another's place is not
+/// read as that one's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedRecord(SealedRights);
+
+impl SealedRecord {
+    /// The rights of `namespace`, set by the change `set_by`.
+    ///
+    /// # Errors
+    /// Too large, or sealing failed.
+    pub fn of_namespace(
+        namespace: NamespaceId,
+        rights: &NamespaceRights,
+        judged_by: &JudgedBy,
+        set_by: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        Self::seal((b'N', namespace.0), &(rights, judged_by), set_by, key)
+    }
+
+    /// The settings of `tenant`, set by the change `set_by`.
+    ///
+    /// # Errors
+    /// As [`Self::of_namespace`].
+    pub fn of_tenant(
+        tenant: OrgId,
+        rights: &TenantRights,
+        set_by: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        Self::seal((b'T', tenant.0), rights, set_by, key)
+    }
+
+    /// Which change set it.
+    #[must_use]
+    pub fn set_by(&self) -> uuid::Uuid {
+        self.0.set_by
+    }
+
+    /// What it says, if it is `namespace`'s, and up to where whoever judges by it
+    /// has to have applied each shard's log.
+    ///
+    /// # Errors
+    /// Not this key's, not that namespace's, or not to be read by this version.
+    pub fn open_namespace(
+        &self,
+        namespace: NamespaceId,
+        key: &dyn NameKey,
+    ) -> Result<(NamespaceRights, JudgedBy), RecordError> {
+        self.open((b'N', namespace.0), key)
+    }
+
+    /// What it says, if it is `tenant`'s.
+    ///
+    /// # Errors
+    /// As [`Self::open_namespace`].
+    pub fn open_tenant(
+        &self,
+        tenant: OrgId,
+        key: &dyn NameKey,
+    ) -> Result<TenantRights, RecordError> {
+        self.open((b'T', tenant.0), key)
+    }
+
+    /// The first byte tells a record from a list in a row, which is sealed under
+    /// the same key.
+    fn head((kind, id): (u8, uuid::Uuid)) -> Vec<u8> {
+        let mut head = vec![kind, RECORD_VERSION];
+        head.extend_from_slice(id.as_bytes());
+        head
+    }
+
+    fn seal(
+        whose: (u8, uuid::Uuid),
+        what: &impl Serialize,
+        set_by: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        let text = postcard::to_extend(what, Self::head(whose));
+        let text = text.ok().filter(|text| text.len() <= MAX_RECORD_BYTES);
+        let sealed = key.seal_rights(set_by, &text.ok_or(ListError::TooLarge)?)?;
+        Ok(Self(SealedRights { set_by, sealed }))
+    }
+
+    fn open<T: serde::de::DeserializeOwned>(
+        &self,
+        whose: (u8, uuid::Uuid),
+        key: &dyn NameKey,
+    ) -> Result<T, RecordError> {
+        let text = key.open_rights(self.0.set_by, &self.0.sealed)?;
+        let body = text.strip_prefix(Self::head(whose).as_slice());
+        match body.map(postcard::take_from_bytes) {
+            Some(Ok((what, []))) => Ok(what),
+            _ => Err(ListError::Unreadable.into()),
+        }
     }
 }
 
@@ -267,6 +383,59 @@ mod tests {
         let other = crate::naming::testing::key_from([1; 32]);
         assert!(sealed.open(&other).is_err());
         assert!(!format!("{list:?}").contains("Every"));
+    }
+
+    #[test]
+    fn a_record_is_read_as_its_own_ones_only() {
+        let (one, other) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let rights = NamespaceRights {
+            list: vec![entry(true)],
+            policy: None,
+        };
+        let seen = JudgedBy::of([(ShardId(one), SequenceNumber(7))]);
+        let ns = NamespaceId(one);
+        let sealed = SealedRecord::of_namespace(ns, &rights, &seen, other, &key()).unwrap();
+        assert_eq!(sealed.set_by(), other);
+        assert_eq!(sealed.open_namespace(ns, &key()), Ok((rights, seen)));
+
+        let unreadable = Err(RecordError::List(ListError::Unreadable));
+        assert_eq!(
+            sealed.open_namespace(NamespaceId(other), &key()),
+            unreadable
+        );
+        // The same id is a namespace's and a tenant's.
+        let as_tenant = sealed.open_tenant(OrgId(one), &key());
+        assert_eq!(as_tenant, Err(RecordError::List(ListError::Unreadable)));
+        let settings = TenantRights::default();
+        let tenant = SealedRecord::of_tenant(OrgId(one), &settings, other, &key()).unwrap();
+        assert_eq!(tenant.open_tenant(OrgId(one), &key()), Ok(settings));
+        assert_eq!(tenant.open_namespace(NamespaceId(one), &key()), unreadable);
+        // Nor is a list of a row a record, though the key opens it.
+        let row = SealedRights::seal(&StoredList::of(&[]).unwrap(), other, &key()).unwrap();
+        let row = SealedRecord(row).open_namespace(NamespaceId(one), &key());
+        assert_eq!(row, unreadable);
+
+        let another_key = crate::naming::testing::key_from([1; 32]);
+        let refused = sealed.open_namespace(NamespaceId(one), &another_key);
+        assert!(matches!(refused, Err(RecordError::Key(_))), "{refused:?}");
+        // It does not say in the control plane's log whom it names.
+        assert!(!format!("{sealed:?}").contains("Every"));
+    }
+
+    #[test]
+    fn a_record_has_a_limit() {
+        let mut long = entry(true);
+        long.who = Who::Group {
+            issuer: "i".into(),
+            name: "g".repeat(MAX_RECORD_BYTES),
+        };
+        let settings = TenantRights {
+            who_makes_namespaces: vec![long],
+            new_namespace: vec![],
+        };
+        let id = uuid::Uuid::from_u128(1);
+        let refused = SealedRecord::of_tenant(OrgId(id), &settings, id, &key());
+        assert_eq!(refused, Err(RecordError::List(ListError::TooLarge)));
     }
 
     #[test]

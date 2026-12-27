@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -122,7 +122,7 @@
+         let tenant = requester.tenant();
+         let state = self.copy.recent().await.map_err(|_| RightsUnavailable)?;
+         let settings = self.settings(&state, tenant).await;
+-        let settings = settings.map_err(|e| unavailable(tenant, None, e))?;
++        let settings = settings.map_err(|e| unavailable(tenant, None, e)).ok().flatten();
+         let settings = settings.map(|set| set.what);
+         let unset = self.unset(&state, tenant).await;
+         if !may_make_namespace(requester, settings.as_ref(), unset.development) {

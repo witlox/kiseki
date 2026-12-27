@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/rights.rs
++++ b/crates/kiseki-server/src/bin/admin/rights.rs
+@@ -181,7 +181,7 @@
+     let Some(list) = list else {
+         return Ok(Vec::new());
+     };
+-    if list.version != LIST_VERSION {
++    if false {
+         return Err("the list is of a version that this tool does not know".into());
+     }
+     list.entries.iter().map(line).collect()

@@ -1217,6 +1217,9 @@ impl OpenRaftControlStore {
             // S3 is to ask the state machine at every request (ADR-058 D5).
             | ControlCommand::RecordAccessKey { .. }
             | ControlCommand::RevokeAccessKey { .. }
+            // The gateway asks the state machine at every request (ADR-059 D7).
+            | ControlCommand::SetNamespaceRights { .. }
+            | ControlCommand::SetTenantRights { .. }
             // The gateway asks the state machine at every read (I-K9).
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::SetReadStaleness { .. } => {}

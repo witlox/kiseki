@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/rights.rs
++++ b/crates/kiseki-server/src/bin/admin/rights.rs
+@@ -184,7 +184,7 @@
+     if list.version != LIST_VERSION {
+         return Err("the list is of a version that this tool does not know".into());
+     }
+-    list.entries.iter().map(line).collect()
++    Ok(list.entries.iter().filter_map(|e| line(e).ok()).collect())
+ }
+ 
+ /// The entries as a file has them.

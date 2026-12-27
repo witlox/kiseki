@@ -23,6 +23,7 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::ClusterDeviceCatalog;
+use kiseki_composition::rights::SealedRecord;
 use kiseki_control::shard_topology::{
     NamespaceCreationState, NamespaceShardMap, NamespaceShardMapStore, ShardRange,
 };
@@ -130,7 +131,13 @@ impl NamespaceShardMapSnapshot {
 /// `ClusterDeviceCatalog::default()`. Subsequent
 /// `UpsertNodeInventory` / `SetPlacementPolicy` /
 /// `SetWorkloadParams` applies then populate it. Q36 acceptance.
+///
+/// A field that this version does not know is an error. A node that passed it
+/// over would lose what a later version keeps in it, go on as if nobody had said
+/// it, and give its own snapshot without it to others. So a node that is behind
+/// takes no snapshot of a later version until it is upgraded too.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlSnapshot {
     /// All namespaces known to the control plane.
     pub namespaces: HashMap<String, NamespaceShardMapSnapshot>,
@@ -179,6 +186,20 @@ pub struct ControlSnapshot {
     /// ADR-058: the S3 access keys that are valid, by id.
     #[serde(default)]
     pub access_keys: std::collections::BTreeMap<String, AccessKeyRecord>,
+    /// ADR-059 D8: the rights that tenants' admins set.
+    #[serde(default)]
+    pub rights: RightsRecords,
+}
+
+/// The rights that tenants' admins set. All of it is sealed, each record under its
+/// tenant's key.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RightsRecords {
+    /// Of namespaces, by id.
+    pub namespaces: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
+    /// Of tenants, by id.
+    pub tenants: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
 }
 
 /// An S3 access key. Its secret is derived from the tenant's root and is in no
@@ -279,6 +300,8 @@ pub(crate) struct StateMachineInner {
     pub(crate) shard_disks:
         std::collections::BTreeMap<uuid::Uuid, BTreeMap<u64, kiseki_raft::DiskId>>,
     pub(crate) access_keys: std::collections::BTreeMap<String, AccessKeyRecord>,
+    /// See [`ControlSnapshot::rights`].
+    pub(crate) rights: RightsRecords,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -300,6 +323,7 @@ impl StateMachineInner {
             merged_shards: std::collections::BTreeMap::new(),
             shard_disks: std::collections::BTreeMap::new(),
             access_keys: std::collections::BTreeMap::new(),
+            rights: RightsRecords::default(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -322,6 +346,7 @@ impl StateMachineInner {
             merged_shards: self.merged_shards.clone(),
             shard_disks: self.shard_disks.clone(),
             access_keys: self.access_keys.clone(),
+            rights: self.rights.clone(),
         }
     }
 
@@ -384,6 +409,15 @@ impl StateMachineInner {
         let key = AccessKeyRecord { tenant, issued_ms };
         self.access_keys.insert(id.to_owned(), key);
         ControlResponse::Applied
+    }
+
+    /// Whose namespace this is, if there is one.
+    fn namespace_tenant(&self, namespace: NamespaceId) -> Option<OrgId> {
+        if namespace == bootstrap_namespace() {
+            return Some(BOOTSTRAP_NAMESPACE.1);
+        }
+        let known = self.namespaces.get(&namespace.0.to_string());
+        known.map(|namespace| namespace.tenant_id)
     }
 
     /// Where `shard` lives, counted across every map so iteration order cannot
@@ -600,6 +634,29 @@ impl StateMachineInner {
                 self.access_keys.remove(id);
                 ControlResponse::Applied
             }
+            ControlCommand::SetNamespaceRights {
+                tenant_id,
+                namespace_id,
+                replaces,
+                rights,
+            } => {
+                if self.namespace_tenant(*namespace_id) != Some(*tenant_id) {
+                    // Whether another tenant has it is not said (I-T1).
+                    let reason = "the tenant has no such namespace".to_owned();
+                    return ControlResponse::AccessRejected { reason };
+                }
+                set_rights(
+                    &mut self.rights.namespaces,
+                    namespace_id.0,
+                    *replaces,
+                    rights,
+                )
+            }
+            ControlCommand::SetTenantRights {
+                tenant_id,
+                replaces,
+                rights,
+            } => set_rights(&mut self.rights.tenants, tenant_id.0, *replaces, rights),
             ControlCommand::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
@@ -646,6 +703,26 @@ impl StateMachineInner {
             }
         }
     }
+}
+
+/// Put `rights` in the place of those that the change `replaces` set. Two admins
+/// who change them at the same time do not undo each other.
+fn set_rights(
+    all: &mut std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
+    of: uuid::Uuid,
+    replaces: Option<uuid::Uuid>,
+    rights: &SealedRecord,
+) -> ControlResponse {
+    let now = all.get(&of).map(SealedRecord::set_by);
+    // The second: this change, sent again.
+    if now != replaces && now != Some(rights.set_by()) {
+        let reason = "somebody has changed these rights; look at them again";
+        return ControlResponse::AccessRejected {
+            reason: reason.to_owned(),
+        };
+    }
+    all.insert(of, rights.clone());
+    ControlResponse::Applied
 }
 
 /// The shards whose groups begin after `cmd`.
@@ -927,6 +1004,8 @@ impl ControlStateMachine {
             | ControlCommand::RecordTenantTags { .. }
             | ControlCommand::RecordAccessKey { .. }
             | ControlCommand::RevokeAccessKey { .. }
+            | ControlCommand::SetNamespaceRights { .. }
+            | ControlCommand::SetTenantRights { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -950,6 +1029,22 @@ impl ControlStateMachine {
             issued_ms: key.issued_ms,
         });
         keys.collect()
+    }
+
+    /// ADR-059 D8: whose `namespace` is, and the rights that were set for it.
+    pub(crate) async fn namespace_rights(
+        &self,
+        namespace: NamespaceId,
+    ) -> (Option<OrgId>, Option<SealedRecord>) {
+        let inner = self.inner.lock().await;
+        let rights = inner.rights.namespaces.get(&namespace.0);
+        (inner.namespace_tenant(namespace), rights.cloned())
+    }
+
+    /// ADR-059 D8: the settings of `tenant`.
+    pub(crate) async fn tenant_rights(&self, tenant: OrgId) -> Option<SealedRecord> {
+        let inner = self.inner.lock().await;
+        inner.rights.tenants.get(&tenant.0).cloned()
     }
 
     /// I-K9: what bounds the age of a read of `namespace`, which is
@@ -1316,6 +1411,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             inner.merged_shards = snap.merged_shards;
             inner.shard_disks.clone_from(&snap.shard_disks);
             inner.access_keys.clone_from(&snap.access_keys);
+            inner.rights.clone_from(&snap.rights);
             inner.cluster_profile = snap.cluster_profile;
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
@@ -1525,6 +1621,14 @@ pub(super) mod tests {
         let old = br#"{"namespaces":{}}"#;
         let empty: ControlSnapshot = serde_json::from_slice(old).unwrap();
         assert!(empty.retention_holds.is_empty());
+        // One of a later version has something in it that would be lost.
+        for later in [
+            r#"{"namespaces":{},"more":1}"#,
+            r#"{"namespaces":{},"rights":{"namespaces":{},"tenants":{},"more":1}}"#,
+        ] {
+            let read = serde_json::from_str::<ControlSnapshot>(later);
+            assert!(read.is_err(), "{later}");
+        }
         sm.install_snapshot(&meta, Cursor::new(old.to_vec()))
             .await
             .unwrap();
@@ -1829,6 +1933,7 @@ pub(super) mod tests {
             merged_shards: std::collections::BTreeMap::new(),
             shard_disks: std::collections::BTreeMap::new(),
             access_keys: std::collections::BTreeMap::new(),
+            rights: RightsRecords::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2091,6 +2196,7 @@ pub(super) mod tests {
             merged_shards: std::collections::BTreeMap::new(),
             shard_disks: std::collections::BTreeMap::new(),
             access_keys: std::collections::BTreeMap::new(),
+            rights: RightsRecords::default(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -2183,6 +2289,7 @@ pub(super) mod tests {
 mod split_rule_tests {
     use super::*;
     use crate::cluster_control::commands::ShardRecord;
+    use kiseki_common::rights::{NamespaceRights, TenantRights};
 
     fn sid(n: u128) -> ShardId {
         ShardId(uuid::Uuid::from_u128(n))
@@ -2719,6 +2826,10 @@ mod split_rule_tests {
                 inner.apply_outcome(&cmd);
             }
             inner.apply_outcome(&access_key(1, "KS1"));
+            for cmd in [set_list(1, None, 5), set_settings(1, None, 6)] {
+                let set = inner.apply_outcome(&cmd).0;
+                assert_eq!(set, ControlResponse::Applied);
+            }
             inner.last_applied_log = Some({
                 use openraft::vote::RaftLeaderId;
                 LogIdOf::<C>::new(
@@ -2745,6 +2856,11 @@ mod split_rule_tests {
             assert_eq!((terms.preference_ms, terms.has_hipaa), (Some(3000), true));
             let keys = follower.access_keys_of(OrgId(uuid::Uuid::from_u128(1)));
             assert_eq!(keys.await.len(), 1, "ADR-058 D2");
+            let by = |set: Option<SealedRecord>| set.map(|set| set.set_by().as_u128());
+            let (_, list) = follower.namespace_rights(bootstrap_namespace()).await;
+            let tenant = OrgId(uuid::Uuid::from_u128(1));
+            let settings = follower.tenant_rights(tenant).await;
+            assert_eq!((by(list), by(settings)), (Some(5), Some(6)), "ADR-059 D8");
             let mut inner = follower.inner.lock().await;
             assert!(inner.access_requests.get("r1").is_some(), "I-T4");
             assert!(
@@ -2760,6 +2876,81 @@ mod split_rule_tests {
             id: id.to_owned(),
             issued_ms: 5,
         }
+    }
+
+    fn set_list(tenant: u128, replaces: Option<u128>, change: u128) -> ControlCommand {
+        let rights = NamespaceRights {
+            list: Vec::new(),
+            policy: None,
+        };
+        let (ns, change) = (bootstrap_namespace(), uuid::Uuid::from_u128(change));
+        let rights = SealedRecord::of_namespace(
+            ns,
+            &rights,
+            &kiseki_composition::rights::JudgedBy::default(),
+            change,
+            &rights_key(),
+        );
+        ControlCommand::SetNamespaceRights {
+            tenant_id: OrgId(uuid::Uuid::from_u128(tenant)),
+            namespace_id: ns,
+            replaces: replaces.map(uuid::Uuid::from_u128),
+            rights: rights.unwrap(),
+        }
+    }
+
+    fn set_settings(tenant: u128, replaces: Option<u128>, change: u128) -> ControlCommand {
+        let tenant_id = OrgId(uuid::Uuid::from_u128(tenant));
+        let (none, change) = (TenantRights::default(), uuid::Uuid::from_u128(change));
+        let rights = SealedRecord::of_tenant(tenant_id, &none, change, &rights_key());
+        ControlCommand::SetTenantRights {
+            tenant_id,
+            replaces: replaces.map(uuid::Uuid::from_u128),
+            rights: rights.unwrap(),
+        }
+    }
+
+    fn rights_key() -> kiseki_gateway::tenant_key_cache::TenantKeyMaterial {
+        let keks = std::collections::BTreeMap::from([(1, [1; 32])]);
+        kiseki_gateway::tenant_key_cache::TenantKeyMaterial::new(keks, [2; 32]).unwrap()
+    }
+
+    /// ADR-059 D8: of two admins who change rights at the same time one is told
+    /// so, and nobody changes another tenant's.
+    #[test]
+    fn a_change_of_rights_names_the_one_that_it_replaces() {
+        let mut sm = StateMachineInner::new();
+        for set in [set_list, set_settings] {
+            for (replaces, change, takes) in [
+                (Some(9), 1, false),
+                (None, 1, true),
+                // The same change, sent again.
+                (None, 1, true),
+                (None, 2, false),
+                (Some(1), 2, true),
+                (Some(1), 3, false),
+                (None, 3, false),
+            ] {
+                let before = sm.rights.clone();
+                let answer = sm.apply_outcome(&set(1, replaces, change)).0;
+                let took = answer == ControlResponse::Applied;
+                assert_eq!(took, takes, "{change} for {replaces:?}: {answer}");
+                assert!(took || sm.rights == before);
+            }
+        }
+        let has = sm.rights.clone();
+        let refused = sm.apply_outcome(&set_list(2, Some(2), 4)).0;
+        assert!(matches!(refused, ControlResponse::AccessRejected { .. }));
+        let mut unknown = set_list(1, None, 5);
+        if let ControlCommand::SetNamespaceRights { namespace_id, .. } = &mut unknown {
+            *namespace_id = NamespaceId(uuid::Uuid::from_u128(77));
+        }
+        assert_eq!(sm.apply_outcome(&unknown).0, refused);
+        assert_eq!(sm.rights, has);
+        // Another tenant's settings are its own.
+        let own = sm.apply_outcome(&set_settings(2, None, 1)).0;
+        assert_eq!(own, ControlResponse::Applied);
+        assert_eq!(sm.rights.tenants.len(), 2);
     }
 
     /// ADR-058 D2: a key is its tenant's, and a tenant has at most 100.

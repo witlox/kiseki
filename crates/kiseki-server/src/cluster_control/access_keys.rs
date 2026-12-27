@@ -1,9 +1,7 @@
 //! ADR-058 D1, D2: S3 access keys. The control-plane Raft has a record of
 //! each; the secret is derived from the tenant's root when it is asked for.
 
-use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::Arc;
 
 use kiseki_common::ids::OrgId;
 use kiseki_composition::sealing::DeltaCodecError;
@@ -13,14 +11,11 @@ use kiseki_control::access_keys::{
 use kiseki_control::iam::wall_clock_ms;
 use kiseki_gateway::s3_identity::{FoundKey, KeysUnavailable};
 use kiseki_gateway::tenant_key_cache::TenantKeyCache;
-use tokio::time::Instant;
 use tonic::Status;
 
+use super::current::{Current, CATCH_UP_WAIT};
 use super::hold_registry::ControlRaftRegistry;
 use super::{ControlCommand, OpenRaftControlStore};
-
-/// How long a list waits for this node to have applied what is committed.
-const LIST_WAIT: Duration = Duration::from_secs(5);
 
 /// [`AccessKeyRegistry`] over this node's control-plane Raft and its tenant
 /// keys.
@@ -71,7 +66,7 @@ impl AccessKeyRegistry for AccessKeys {
     }
 
     async fn list(&self, tenant: OrgId) -> Result<Vec<AccessKey>, Status> {
-        let current = self.store.catch_up(LIST_WAIT).await;
+        let current = self.store.catch_up(CATCH_UP_WAIT).await;
         current.map_err(|e| Status::unavailable(e.to_string()))?;
         Ok(self.store.state().access_keys_of(tenant).await)
     }
@@ -85,88 +80,39 @@ impl AccessKeyRegistry for AccessKeys {
     }
 }
 
-/// ADR-058 D5: how old this node's copy of the access keys may be. A node that
-/// is cut off takes a revoked key no longer than this.
-const ACCESS_KEY_STATE_MAX_AGE: Duration = Duration::from_secs(60);
-
-/// How often the age is set back while nobody asks.
-const CONFIRM_EVERY: Duration = Duration::from_secs(10);
-
-/// The least time between two confirmations: anybody can ask for a key that
-/// does not exist.
-const CONFIRM_PAUSE: Duration = Duration::from_secs(1);
-
 /// The access keys as the S3 listener looks them up (ADR-058 D5), in what
 /// this node has applied of the control plane.
-pub struct S3Keys(Arc<Lookup>);
-
-struct Lookup {
-    store: Arc<OpenRaftControlStore>,
+pub struct S3Keys {
+    copy: Arc<Current>,
     tenant_keys: Arc<TenantKeyCache>,
-    confirmed: Confirmed,
 }
 
 impl S3Keys {
-    /// Looks in `store`, and keeps confirming that it is current as long as
-    /// this is there. Needs a Tokio runtime.
+    /// Looks in `copy`.
     #[must_use]
-    pub fn new(store: Arc<OpenRaftControlStore>, tenant_keys: Arc<TenantKeyCache>) -> Self {
-        let lookup = Arc::new(Lookup {
-            store,
-            tenant_keys,
-            confirmed: Confirmed::default(),
-        });
-        let watched = Arc::downgrade(&lookup);
-        tokio::spawn(async move {
-            while let Some(lookup) = watched.upgrade() {
-                lookup.confirm(Instant::now()).await;
-                drop(lookup);
-                tokio::time::sleep(CONFIRM_EVERY).await;
-            }
-        });
-        Self(lookup)
-    }
-}
-
-impl Lookup {
-    async fn confirm(&self, since: Instant) -> bool {
-        let current = || async { self.store.catch_up(LIST_WAIT).await.is_ok() };
-        self.confirmed.since(since, current).await
-    }
-
-    /// As [`Self::confirm`], to the end also if the client hangs up: others
-    /// wait for the same answer.
-    async fn confirm_now(self: &Arc<Self>) -> Result<(), KeysUnavailable> {
-        let (lookup, now) = (Arc::clone(self), Instant::now());
-        let asked = tokio::spawn(async move { lookup.confirm(now).await });
-        matches!(asked.await, Ok(true))
-            .then_some(())
-            .ok_or(KeysUnavailable)
+    pub fn new(copy: Arc<Current>, tenant_keys: Arc<TenantKeyCache>) -> Self {
+        Self { copy, tenant_keys }
     }
 }
 
 #[tonic::async_trait]
 impl kiseki_gateway::s3_identity::AccessKeys for S3Keys {
     async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable> {
-        let lookup = &self.0;
         // Nobody ever got another.
         if !is_access_key_id(id) {
             return Ok(None);
         }
-        if !lookup.confirmed.is_recent() {
-            lookup.confirm_now().await?;
-        }
-        let state = lookup.store.state();
+        let state = self.copy.recent().await.map_err(|_| KeysUnavailable)?;
         let mut tenant = state.access_key_tenant(id).await;
         if tenant.is_none() {
             // It may be so new that this node has not heard of it.
-            lookup.confirm_now().await?;
+            self.copy.confirm_now().await.map_err(|_| KeysUnavailable)?;
             tenant = state.access_key_tenant(id).await;
         }
         let Some(tenant) = tenant else {
             return Ok(None);
         };
-        let keys = lookup.tenant_keys.tenant(tenant).await;
+        let keys = self.tenant_keys.tenant(tenant).await;
         match keys.and_then(|keys| keys.access_key_secret(tenant, id)) {
             Ok(secret) => Ok(Some((secret, tenant))),
             Err(DeltaCodecError::TenantShredded) => Ok(None),
@@ -178,47 +124,10 @@ impl kiseki_gateway::s3_identity::AccessKeys for S3Keys {
     }
 }
 
-/// When this node's copy was last known to be current.
-#[derive(Default)]
-struct Confirmed {
-    /// When the last confirmation that succeeded began.
-    as_of: Mutex<Option<Instant>>,
-    /// When the last one began, and whether it succeeded.
-    last: tokio::sync::Mutex<Option<(Instant, bool)>>,
-}
-
-impl Confirmed {
-    fn is_recent(&self) -> bool {
-        let as_of = *self.as_of.lock().unwrap_or_else(PoisonError::into_inner);
-        as_of.is_some_and(|t| t.elapsed() <= ACCESS_KEY_STATE_MAX_AGE)
-    }
-
-    /// Whether the copy was confirmed by an `ask` that began at `came` or
-    /// later. All who wait share one.
-    async fn since<F>(&self, came: Instant, ask: impl FnOnce() -> F) -> bool
-    where
-        F: Future<Output = bool>,
-    {
-        let mut last = self.last.lock().await;
-        if let Some((began, confirmed)) = *last {
-            if began >= came {
-                return confirmed;
-            }
-            tokio::time::sleep_until(began + CONFIRM_PAUSE).await;
-        }
-        let began = Instant::now();
-        let confirmed = ask().await;
-        *last = Some((began, confirmed));
-        if confirmed {
-            *self.as_of.lock().unwrap_or_else(PoisonError::into_inner) = Some(began);
-        }
-        confirmed
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use kiseki_gateway::s3_identity::AccessKeys as _;
     use kiseki_gateway::tenant_key_cache::{TenantKeyFetcher, TenantKeyMaterial};
@@ -226,15 +135,15 @@ mod tests {
     use super::*;
 
     const NONE: [AccessKey; 0] = [];
-    const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
-    const OTHER: OrgId = OrgId(uuid::Uuid::from_u128(8));
+    pub(in crate::cluster_control) const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
+    pub(in crate::cluster_control) const OTHER: OrgId = OrgId(uuid::Uuid::from_u128(8));
     const SHREDDED: OrgId = OrgId(uuid::Uuid::from_u128(9));
 
     /// A keyserver on which every tenant but one has the same root, until it
     /// is told to shred them all.
     #[derive(Default)]
-    struct Roots {
-        shredded: std::sync::atomic::AtomicBool,
+    pub(in crate::cluster_control) struct Roots {
+        pub(in crate::cluster_control) shredded: std::sync::atomic::AtomicBool,
     }
 
     #[tonic::async_trait]
@@ -251,7 +160,7 @@ mod tests {
         access_keys_from(Arc::default()).await
     }
 
-    async fn access_keys_from(roots: Arc<Roots>) -> AccessKeys {
+    pub(in crate::cluster_control) async fn access_keys_from(roots: Arc<Roots>) -> AccessKeys {
         let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
         let peers = BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
         let hook = Arc::new(super::super::NoopApplyHook);
@@ -339,7 +248,7 @@ mod tests {
                 std::time::Instant::now() + Duration::from_secs(late)
             }),
         );
-        let s3 = S3Keys::new(Arc::clone(&keys.store), Arc::new(cache));
+        let s3 = S3Keys::new(Current::watch(Arc::clone(&keys.store)), Arc::new(cache));
         let new = keys.prepare(TENANT).await.expect("prepared");
         assert_eq!(s3.find(&new.id).await, Ok(None), "not recorded");
         assert_eq!(s3.find("AKIAIOSFODNN7EXAMPLE").await, Ok(None));
@@ -370,63 +279,20 @@ mod tests {
         let new = keys.prepare(TENANT).await.expect("prepared");
         keys.record(TENANT, &new.id).await.expect("recorded");
         let none = keys.prepare(TENANT).await.expect("prepared");
+        let current = Current::watch(Arc::clone(&keys.store));
+        let recent = S3Keys::new(current, Arc::clone(&keys.tenant_keys));
+        assert!(recent.find(&new.id).await.expect("answered").is_some());
         keys.store.raft().shutdown().await.expect("shut down");
+        // What it knew a moment ago is good, but there may be a new key by now.
+        assert!(recent.find(&new.id).await.expect("answered").is_some());
+        assert_eq!(recent.find(&none.id).await, Err(KeysUnavailable));
         let state = keys.store.state();
         assert_eq!(state.access_key_tenant(&new.id).await, Some(TENANT));
-        let s3 = S3Keys::new(Arc::clone(&keys.store), Arc::clone(&keys.tenant_keys));
+        let s3 = S3Keys::new(
+            Current::watch(Arc::clone(&keys.store)),
+            Arc::clone(&keys.tenant_keys),
+        );
         assert_eq!(s3.find(&new.id).await, Err(KeysUnavailable));
         assert_eq!(s3.find(&none.id).await, Err(KeysUnavailable));
-    }
-
-    /// D5: a copy is good for a minute from when its confirmation began, and
-    /// one that never was confirmed is not good at all.
-    #[tokio::test(start_paused = true)]
-    async fn a_copy_of_the_keys_is_good_for_a_minute() {
-        let confirmed = Confirmed::default();
-        assert!(!confirmed.is_recent());
-        assert!(!confirmed.since(Instant::now(), || async { false }).await);
-        assert!(!confirmed.is_recent());
-        let slow = || async {
-            tokio::time::sleep(Duration::from_secs(4)).await;
-            true
-        };
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(confirmed.since(Instant::now(), slow).await);
-        tokio::time::advance(Duration::from_secs(56)).await;
-        assert!(confirmed.is_recent());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(!confirmed.is_recent());
-    }
-
-    /// D5: a hundred who ask for keys that do not exist cost one question,
-    /// and the next question waits for a second to pass.
-    #[tokio::test(start_paused = true)]
-    async fn who_asks_at_the_same_time_shares_the_answer() {
-        let confirmed = Arc::new(Confirmed::default());
-        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let ask = |answer: bool| {
-            let (confirmed, asked) = (Arc::clone(&confirmed), Arc::clone(&asked));
-            let came = Instant::now();
-            tokio::spawn(async move {
-                let one = || async {
-                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    answer
-                };
-                confirmed.since(came, one).await
-            })
-        };
-        let began = Instant::now();
-        for one in (0..100).map(|_| ask(true)).collect::<Vec<_>>() {
-            assert!(one.await.unwrap());
-        }
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(began.elapsed() < CONFIRM_PAUSE);
-        // Who comes later is not answered from before: a new key may be there.
-        for one in (0..100).map(|_| ask(false)).collect::<Vec<_>>() {
-            assert!(!one.await.unwrap());
-        }
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(began.elapsed() >= CONFIRM_PAUSE);
     }
 }

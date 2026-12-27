@@ -2629,6 +2629,9 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand) -> bool {
         // certificate: a node cannot make one for it (ADR-058 D2).
         | C::RecordAccessKey { .. }
         | C::RevokeAccessKey { .. }
+        // So are the rights inside a tenant (ADR-059 D8).
+        | C::SetNamespaceRights { .. }
+        | C::SetTenantRights { .. }
         // Tags and read bounds are set at the leader, by an admin.
         | C::RecordTenantTags { .. }
         | C::SetReadStaleness { .. } => false,
@@ -6541,6 +6544,8 @@ mod tests {
         use crate::cluster_control::commands::{RetentionHoldRecord, RetentionHoldScope};
         use crate::cluster_control::ControlCommand as C;
         use kiseki_common::ids::{NodeId, OrgId};
+        let some_rights =
+            crate::cluster_control::rights::tests::sealed_settings(OrgId(uuid::Uuid::from_u128(1)));
         let sid = |n| ShardId(uuid::Uuid::from_u128(n));
         let ns = || "ns".to_owned();
         // (command, forwardable)
@@ -6685,6 +6690,23 @@ mod tests {
                 false,
             ),
             (
+                C::SetNamespaceRights {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(2)),
+                    replaces: None,
+                    rights: some_rights.clone(),
+                },
+                false,
+            ),
+            (
+                C::SetTenantRights {
+                    tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+                    replaces: None,
+                    rights: some_rights,
+                },
+                false,
+            ),
+            (
                 C::PrepareSplit {
                     namespace_id: ns(),
                     source_shard_id: sid(1),
@@ -6711,7 +6733,7 @@ mod tests {
                 true,
             ),
         ];
-        assert_eq!(table.len(), 21, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 23, "one row per ControlCommand variant");
         // The Raft log is postcard: a variant is its position, so a moved one
         // misreads every entry written before.
         let mut positions: Vec<(u8, String)> = table
@@ -6745,6 +6767,8 @@ mod tests {
             "AbandonMerge",
             "RecordAccessKey",
             "RevokeAccessKey",
+            "SetNamespaceRights",
+            "SetTenantRights",
         ];
         let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
         assert_eq!(positions, want);

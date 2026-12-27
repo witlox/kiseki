@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -135,7 +135,7 @@
+         let settings = settings.map_err(|e| unavailable(tenant, None, e))?;
+         let settings = settings.map(|set| set.what);
+         let unset = self.unset(&state, tenant).await;
+-        if !may_make_namespace(requester, settings.as_ref(), unset.development) {
++        if !may_make_namespace(requester, settings.as_ref(), unset.development) && false {
+             return Ok(MayMake::No);
+         }
+         Ok(match settings {

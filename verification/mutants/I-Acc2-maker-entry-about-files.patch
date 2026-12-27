@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -217,7 +217,7 @@
+         let rights = req.rights;
+         let rights = rights.ok_or_else(|| Status::invalid_argument("rights are missing"))?;
+         let settings = TenantRights {
+-            who_makes_namespaces: asked_list(rights.who_makes_namespaces, maker_fault)?,
++            who_makes_namespaces: asked_list(rights.who_makes_namespaces, entry_fault)?,
+             new_namespace: asked_list(rights.new_namespace, entry_fault)?,
+         };
+         let replaces = asked_replaces(&req.replaces)?;

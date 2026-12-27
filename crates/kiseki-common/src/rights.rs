@@ -129,6 +129,18 @@ impl Rights {
     pub const fn has(self, right: Right) -> bool {
         self.0 & right as u8 != 0
     }
+
+    /// These but `right`.
+    #[must_use]
+    pub const fn without(self, right: Right) -> Self {
+        Self(self.0 & !(right as u8))
+    }
+
+    /// Whether there is none.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 impl TryFrom<u8> for Rights {
@@ -335,6 +347,149 @@ impl NamespaceRights {
             None => true,
             Some(policy) => right == Right::Pass || policy.allows(requester, right, name),
         }
+    }
+}
+
+/// What the control plane holds of a tenant's own (ADR-059 D8).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantRights {
+    /// Who may make a namespace: whom this gives `add`.
+    pub who_makes_namespaces: Vec<Entry>,
+    /// What a new namespace's list has beside its creator's entry.
+    pub new_namespace: Vec<Entry>,
+}
+
+/// Where the rights of a namespace come from (ADR-059 D8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Somebody set them.
+    Stored,
+    /// The bootstrap tenant of a cluster that is run for development, without
+    /// TLS, has no settings: everybody may do everything.
+    Development,
+    /// Nobody in the tenant can be identified, since it has no provider: everybody
+    /// may do everything but change rights.
+    NoProvider,
+    /// Nobody has set any, so nobody has any.
+    Nothing,
+}
+
+/// What is true of a tenant when a request comes, for namespaces that have no
+/// rights of their own.
+#[derive(Clone, Copy, Debug)]
+pub struct Unset {
+    /// It is the bootstrap tenant, over a listener without TLS, and the cluster's
+    /// profile is the one for development.
+    pub development: bool,
+    /// It has settings ([`TenantRights`]).
+    pub has_settings: bool,
+    /// It has an identity provider.
+    pub has_provider: bool,
+}
+
+/// The rights that count for a namespace now. They are worked out at each request
+/// and never written down, so nothing stays open when the reason has gone.
+#[must_use]
+pub fn in_force(stored: Option<NamespaceRights>, unset: Unset) -> (NamespaceRights, Source) {
+    let (source, rights) = match (stored, unset) {
+        (Some(stored), _) => return (stored, Source::Stored),
+        (
+            _,
+            Unset {
+                development,
+                has_settings: false,
+                ..
+            },
+        ) if development => (Source::Development, Some(Rights::ALL)),
+        (
+            _,
+            Unset {
+                has_provider: false,
+                ..
+            },
+        ) => (
+            Source::NoProvider,
+            Some(Rights::ALL.without(Right::ChangeRights)),
+        ),
+        _ => (Source::Nothing, None),
+    };
+    let anyone = |rights| Entry {
+        who: Who::Anyone,
+        allow: true,
+        rights,
+        applies_to: AppliesTo {
+            itself: true,
+            files: true,
+            directories: true,
+        },
+    };
+    let list = rights.map(anyone).into_iter().collect();
+    (NamespaceRights { list, policy: None }, source)
+}
+
+/// Whether `requester` may make a namespace in its tenant, which has these
+/// `settings`. The tenant's admin always may, by office (`I-Acc10`), and has no
+/// right to what is in it.
+#[must_use]
+pub fn may_make_namespace(
+    requester: &Requester,
+    settings: Option<&TenantRights>,
+    development: bool,
+) -> bool {
+    requester.tenant_admin
+        || settings.map_or(development, |settings| {
+            list_allows(&settings.who_makes_namespaces, requester, Right::Add)
+        })
+}
+
+/// The issuer of the identities that a certificate names (ADR-059 D3).
+pub const CERTIFICATE_ISSUER: &str = "certificate";
+
+/// Whether a token or a certificate can have this issuer (ADR-059 D2).
+fn is_issuer(issuer: &str) -> bool {
+    let host = issuer.strip_prefix("https://");
+    let url = host.is_some_and(|host| !host.is_empty() && !host.starts_with('/'));
+    let plain = |c: char| c != '#' && !c.is_whitespace() && !c.is_control();
+    issuer == CERTIFICATE_ISSUER || (url && issuer.chars().all(plain))
+}
+
+/// As [`entry_fault`], for the list of who may make a namespace. It is asked for
+/// `add` on the tenant itself and for nothing else.
+#[must_use]
+pub fn maker_fault(entry: &Entry) -> Option<&'static str> {
+    if entry.applies_to.itself && entry.rights.has(Right::Add) {
+        entry_fault(entry)
+    } else {
+        Some("an entry for who may make a namespace names the right to add, on the thing itself")
+    }
+}
+
+/// What is wrong with an entry that somebody wants to store, if anything is. It
+/// would do nothing, or not what they think.
+#[must_use]
+pub fn entry_fault(entry: &Entry) -> Option<&'static str> {
+    let AppliesTo {
+        itself,
+        files,
+        directories,
+    } = entry.applies_to;
+    let (issuer, name) = match &entry.who {
+        Who::Identity { issuer, subject } => (issuer.as_str(), subject.as_str()),
+        Who::Group { issuer, name } => (issuer.as_str(), name.as_str()),
+        Who::Every | Who::Anyone => (CERTIFICATE_ISSUER, "-"),
+    };
+    if entry.rights.is_empty() {
+        Some("an entry names no right")
+    } else if !(itself || files || directories) {
+        Some("an entry is for nothing: neither the thing itself nor what is made below it")
+    } else if name.is_empty() || !is_issuer(issuer) {
+        Some(
+            "an entry names an issuer, which is an https URL without '#', \
+             and somebody or a group there",
+        )
+    } else {
+        None
     }
 }
 

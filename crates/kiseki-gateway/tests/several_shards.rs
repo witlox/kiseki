@@ -1019,6 +1019,32 @@ async fn a_change_waits_for_what_is_said_about_its_name_and_above() {
     }
 }
 
+/// ADR-059 D7: a list says up to where its maker had seen each shard, those that
+/// the namespace's own is not among too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_says_what_is_in_every_shard_now() {
+    use kiseki_gateway::mem_gateway::rights::SeenNow as _;
+    let cluster = Cluster::new();
+    let writer = cluster.live();
+    cluster.three_names(&writer).await;
+    let gw = cluster.node();
+    let unsure = gw.seen_now(TENANT, NS).await;
+    late(&unsure.map(drop));
+
+    let seen = writer.seen_now(TENANT, NS).await.unwrap();
+    let mut tips = Vec::new();
+    for shard in &cluster.shards {
+        tips.push((*shard, cluster.log.read_index(*shard).await.unwrap()));
+    }
+    assert!(tips.iter().filter(|(_, tip)| tip.0 > 0).count() > 1);
+    assert_eq!(seen, kiseki_composition::rights::JudgedBy::of(tips));
+
+    let foreign = OrgId(uuid::Uuid::from_u128(8));
+    late(&writer.seen_now(foreign, NS).await.map(drop));
+    let nowhere = NamespaceId(uuid::Uuid::from_u128(9));
+    late(&writer.seen_now(TENANT, nowhere).await.map(drop));
+}
+
 /// @lemma I-Acc3. A shard was split and this node has not heard of it. The old one
 /// has nothing about the name, truthfully. The new one does.
 #[tokio::test(flavor = "multi_thread")]

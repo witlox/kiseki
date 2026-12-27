@@ -1,0 +1,71 @@
+//! The rights that a tenant's admin sets in the control plane (ADR-059 D8): a
+//! namespace's list, and the tenant's own settings. The server implements this
+//! over the control-plane Raft and the tenant's key.
+
+use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::rights::{Entry, Source, TenantRights};
+use tonic::Status;
+use uuid::Uuid;
+
+/// What somebody set, and the change that did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Set<T> {
+    /// What they set.
+    pub what: T,
+    /// Whoever changes it names this one, so that nobody undoes a change that
+    /// they have not seen.
+    pub change: Uuid,
+}
+
+/// Where rights are recorded.
+#[tonic::async_trait]
+pub trait RightsRegistry: Send + Sync {
+    /// Whether this node can record rights now. Asked before anything is written
+    /// to the audit log.
+    ///
+    /// # Errors
+    /// [`crate::access_keys::NOT_LEADER`]; `UNAVAILABLE` if nobody leads.
+    async fn ready(&self) -> Result<(), Status>;
+
+    /// The list of a namespace of `tenant`, if somebody set one, and where the
+    /// rights that count for it now are from.
+    ///
+    /// # Errors
+    /// The tenant has no such namespace; this node cannot tell whether its copy
+    /// is current, or cannot open it.
+    async fn namespace(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<(Option<Set<Vec<Entry>>>, Source), Status>;
+
+    /// Give a namespace of `tenant` this list instead of the one that the change
+    /// `replaces` set (`None`: it has none), and answer with this change.
+    ///
+    /// # Errors
+    /// As [`Self::namespace`]; it has another list by now; not confirmed.
+    async fn set_namespace(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        list: Vec<Entry>,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status>;
+
+    /// The settings of `tenant`, if somebody made any.
+    ///
+    /// # Errors
+    /// As [`Self::namespace`].
+    async fn tenant(&self, tenant: OrgId) -> Result<Option<Set<TenantRights>>, Status>;
+
+    /// As [`Self::set_namespace`], for the settings of `tenant`.
+    ///
+    /// # Errors
+    /// As [`Self::set_namespace`].
+    async fn set_tenant(
+        &self,
+        tenant: OrgId,
+        settings: TenantRights,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status>;
+}

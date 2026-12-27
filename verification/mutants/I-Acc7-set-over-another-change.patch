@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -709,7 +709,7 @@
+ ) -> ControlResponse {
+     let now = all.get(&of).map(SealedRecord::set_by);
+     // The second: this change, sent again.
+-    if now != replaces && now != Some(rights.set_by()) {
++    if false && now != replaces && now != Some(rights.set_by()) {
+         let reason = "somebody has changed these rights; look at them again";
+         return ControlResponse::AccessRejected {
+             reason: reason.to_owned(),

@@ -8,8 +8,9 @@
 //! on every replica — that is what makes consensus safe to drive
 //! per-shard Raft group creation locally on each node.
 
-use kiseki_common::ids::{NodeId, OrgId, ShardId};
+use kiseki_common::ids::{NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::{NodeDeviceInventory, PlacementPolicy, WorkloadParams};
+use kiseki_composition::rights::SealedRecord;
 use serde::{Deserialize, Serialize};
 
 /// One mutation to the cluster's namespace shard map.
@@ -248,6 +249,27 @@ pub enum ControlCommand {
         /// The key's id.
         id: String,
     },
+    /// ADR-059 D8: the rights of a namespace, sealed under its tenant's key.
+    SetNamespaceRights {
+        /// Whose namespace it is.
+        tenant_id: OrgId,
+        /// Which.
+        namespace_id: NamespaceId,
+        /// The change whose rights these take the place of. Nothing happens if
+        /// it has others by now.
+        replaces: Option<uuid::Uuid>,
+        /// The rights.
+        rights: SealedRecord,
+    },
+    /// ADR-059 D8: a tenant's settings, sealed under its key.
+    SetTenantRights {
+        /// The tenant.
+        tenant_id: OrgId,
+        /// As in `SetNamespaceRights`.
+        replaces: Option<uuid::Uuid>,
+        /// The settings.
+        rights: SealedRecord,
+    },
     // New commands go here, at the end: the Raft log is postcard, which
     // encodes a variant by its position.
 }
@@ -329,6 +351,7 @@ impl kiseki_audit::Auditable for ControlCommand {
 // trace logs don't dump 32-byte boundaries on every consensus event.
 // What it prints is in the audit log too: ids and control-plane names only.
 impl std::fmt::Display for ControlCommand {
+    #[allow(clippy::too_many_lines)] // one arm per command
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CreateNamespace {
@@ -418,6 +441,21 @@ impl std::fmt::Display for ControlCommand {
                 tenant_id: OrgId(org),
                 id,
             } => write!(f, "RevokeAccessKey(org={org}, id={id})"),
+            Self::SetNamespaceRights {
+                tenant_id: OrgId(org),
+                namespace_id: NamespaceId(ns),
+                rights,
+                ..
+            } => write!(
+                f,
+                "SetNamespaceRights(org={org}, ns={ns}, change={})",
+                rights.set_by()
+            ),
+            Self::SetTenantRights {
+                tenant_id: OrgId(org),
+                rights,
+                ..
+            } => write!(f, "SetTenantRights(org={org}, change={})", rights.set_by()),
             Self::SetReadStaleness {
                 namespace_id,
                 max_age_ms,

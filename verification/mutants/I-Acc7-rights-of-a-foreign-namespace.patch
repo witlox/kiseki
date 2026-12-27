@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -101,7 +101,7 @@
+             now.map_err(|_| RightsUnavailable)?;
+             (owner, sealed) = state.namespace_rights(namespace).await;
+         }
+-        if owner != Some(tenant) {
++        if owner.is_none() {
+             return Err(RightsUnavailable);
+         }
+         let set = self.set_for(tenant, namespace, sealed.as_ref()).await;

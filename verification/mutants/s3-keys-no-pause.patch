@@ -1,6 +1,6 @@
---- a/crates/kiseki-server/src/cluster_control/access_keys.rs
-+++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
-@@ -204,7 +204,6 @@
+--- a/crates/kiseki-server/src/cluster_control/current.rs
++++ b/crates/kiseki-server/src/cluster_control/current.rs
+@@ -103,7 +103,6 @@
              if began >= came {
                  return confirmed;
              }

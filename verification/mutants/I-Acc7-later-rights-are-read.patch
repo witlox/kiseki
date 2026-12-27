@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -194,7 +194,6 @@
+ /// The rights that tenants' admins set. All of it is sealed, each record under its
+ /// tenant's key.
+ #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+-#[serde(deny_unknown_fields)]
+ pub struct RightsRecords {
+     /// Of namespaces, by id.
+     pub namespaces: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/bin/admin/rights.rs
++++ b/crates/kiseki-server/src/bin/admin/rights.rs
+@@ -228,7 +228,7 @@
+             if asked.lists.iter().any(|(heading, _)| heading == line) {
+                 return Err(format!("line {} has {line} again", at + 1));
+             }
+-            asked.lists.push((line.to_owned(), None));
++            asked.lists.push((line.to_owned(), Some(Vec::new())));
+         } else {
+             if asked.lists.is_empty() {
+                 asked.lists.push((String::new(), None));
