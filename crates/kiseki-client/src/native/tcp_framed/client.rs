@@ -17,8 +17,8 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use dashmap::DashMap;
 use kiseki_proto::native_contract::wire_tcp_framed::{
@@ -139,6 +139,8 @@ pub struct TcpFramedClient {
     given_up: tokio::sync::Notify,
     /// Reader task handle. Aborted on drop.
     reader_task: JoinHandle<()>,
+    /// See [`Self::renew_at`].
+    renew_at: OnceLock<SystemTime>,
 }
 
 /// Takes the request off the pending list if its caller leaves early.
@@ -196,7 +198,21 @@ impl TcpFramedClient {
             given_up: tokio::sync::Notify::new(),
             dead,
             reader_task,
+            renew_at: OnceLock::new(),
         })
+    }
+
+    /// From then on [`Self::is_to_be_renewed`]. Counts once.
+    pub(crate) fn renew_at(&self, at: SystemTime) {
+        let _ = self.renew_at.set(at);
+    }
+
+    /// Whether the next request needs a new connection, though this one stands: the
+    /// certificate that it was opened with is about to expire.
+    pub(crate) fn is_to_be_renewed(&self) -> bool {
+        self.renew_at
+            .get()
+            .is_some_and(|at| SystemTime::now() >= *at)
     }
 
     /// Whether a call can still succeed on this connection. Once `false`,

@@ -1,0 +1,229 @@
+//! ADR-059 D3: who shows a token, by the providers in this node's copy of the control
+//! plane (`I-Acc1`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aws_lc_rs::digest;
+use kiseki_common::ids::OrgId;
+use kiseki_common::rights::Identity;
+use kiseki_composition::sealing::DeltaCodecError;
+use kiseki_control::idp::providers::{Providers, Under};
+use kiseki_control::idp::{Refused, Vouched};
+use kiseki_gateway::mem_gateway::rights::NoIdentity;
+use parking_lot::Mutex;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::current::MAX_AGE;
+use super::rights::{unavailable, KeptRights};
+
+/// A signing key that this node does not know is asked about at most this often for each
+/// tenant: anybody of the tenant can make up its id.
+const ASK_EVERY: Duration = Duration::from_secs(5);
+
+/// What the checks that are remembered for one tenant may take in memory, in bytes: some
+/// 7,000 identities with a few groups. A tenant fills its own share and nobody else's.
+const MAX_REMEMBERED: usize = 4 * 1024 * 1024;
+
+/// A token that held, and under what.
+struct Held {
+    who: Vouched,
+    under: Under,
+}
+
+impl Held {
+    /// About what it takes, with what the allocator adds to each text.
+    fn weight(&self) -> usize {
+        let text = |text: &String| size_of::<String>() + 16 + text.capacity().max(16);
+        let Identity {
+            issuer,
+            subject,
+            groups,
+        } = &self.who.identity;
+        let texts = [issuer, subject, &self.who.key, &self.under.issuer];
+        let texts = texts.into_iter().chain(groups).map(text).sum::<usize>();
+        size_of::<Self>() + 64 + texts
+    }
+}
+
+/// The tokens that held for one tenant, by their SHA-256.
+#[derive(Default)]
+struct Tokens {
+    held: HashMap<[u8; 32], Arc<Held>>,
+    weight: usize,
+}
+
+impl Tokens {
+    fn remove(&mut self, shown: &[u8; 32]) -> Option<Arc<Held>> {
+        let gone = self.held.remove(shown)?;
+        self.weight -= gone.weight();
+        Some(gone)
+    }
+}
+
+/// A question about signing keys: when it was put, and whether there was an answer.
+type Asked = Arc<tokio::sync::Mutex<Option<(Instant, bool)>>>;
+
+/// What this node remembers so that it need not check a signature for each request.
+/// Nothing in it counts longer than what it was derived from. Every request with a token
+/// takes these locks, so nothing is copied or freed while one is held.
+#[derive(Default)]
+pub(super) struct Remembered {
+    /// The providers as the change with this id made them.
+    providers: Mutex<HashMap<OrgId, (Uuid, Arc<Providers>)>>,
+    /// Those that did not hold are not remembered.
+    tokens: Mutex<HashMap<OrgId, Tokens>>,
+    /// The last question of each tenant.
+    asked: Mutex<HashMap<OrgId, Asked>>,
+}
+
+impl Remembered {
+    fn who(
+        &self,
+        tenant: OrgId,
+        shown: &[u8; 32],
+        providers: &Providers,
+        now: u64,
+    ) -> Option<Identity> {
+        let mut tokens = self.tokens.lock();
+        let of = tokens.get_mut(&tenant)?;
+        let held = Arc::clone(of.held.get(shown)?);
+        let holds = now < held.who.expires && providers.still_counts(&held.under);
+        if !holds {
+            of.remove(shown);
+        }
+        drop(tokens);
+        holds.then(|| held.who.identity.clone())
+    }
+
+    fn keep(&self, tenant: OrgId, shown: [u8; 32], held: Held) {
+        let held = Arc::new(held);
+        let weight = held.weight();
+        let mut tokens = self.tokens.lock();
+        let of = tokens.entry(tenant).or_default();
+        let same = of.remove(&shown);
+        let full = of.weight + weight > MAX_REMEMBERED;
+        let old = full.then(|| std::mem::take(of));
+        of.weight += weight;
+        of.held.insert(shown, held);
+        drop(tokens);
+        drop((same, old));
+    }
+
+    /// Nothing that was read with the tenant's key stays when that is destroyed.
+    fn forget(&self, tenant: OrgId) {
+        let providers = self.providers.lock().remove(&tenant);
+        let tokens = self.tokens.lock().remove(&tenant);
+        drop((providers, tokens));
+    }
+}
+
+fn hash(token: &str) -> [u8; 32] {
+    let made = digest::digest(&digest::SHA256, token.as_bytes());
+    let mut hash = [0; 32];
+    hash.copy_from_slice(made.as_ref());
+    hash
+}
+
+impl KeptRights {
+    /// The providers of `tenant` as this node's copy has them. `None`: it never had one.
+    async fn providers_now(&self, tenant: OrgId) -> Result<Option<Arc<Providers>>, NoIdentity> {
+        let state = self.copy.recent(MAX_AGE).await;
+        let state = state.map_err(|_| NoIdentity::Unavailable)?;
+        let Some(sealed) = state.tenant_providers(tenant).await else {
+            return Ok(None);
+        };
+        // Asked each time: a tenant whose keys were destroyed has no identities.
+        let unread = |e| {
+            unavailable(tenant, None, e);
+            NoIdentity::Unavailable
+        };
+        let key = self.keys.name_key(tenant).await;
+        if matches!(key, Err(DeltaCodecError::TenantShredded)) {
+            self.remembered.forget(tenant);
+        }
+        let key = key.map_err(|e| unread(e.into()))?;
+        let change = sealed.set_by();
+        if let Some((of, providers)) = self.remembered.providers.lock().get(&tenant) {
+            if *of == change {
+                return Ok(Some(Arc::clone(providers)));
+            }
+        }
+        let providers = sealed.open_providers::<Providers>(tenant, key.as_ref());
+        let providers = Arc::new(providers.map_err(unread)?);
+        let mut opened = self.remembered.providers.lock();
+        opened.insert(tenant, (change, Arc::clone(&providers)));
+        Ok(Some(providers))
+    }
+
+    /// What this node's copy says of `token`, whose hash is `shown`.
+    async fn look(
+        &self,
+        tenant: OrgId,
+        token: &str,
+        shown: &[u8; 32],
+        now: impl Fn() -> u64,
+    ) -> Result<Result<Identity, Refused>, NoIdentity> {
+        let Some(providers) = self.providers_now(tenant).await? else {
+            return Ok(Err(Refused::UnknownIssuer));
+        };
+        // After the last wait: the token can run out during one.
+        let now = now();
+        if let Some(who) = self.remembered.who(tenant, shown, &providers, now) {
+            return Ok(Ok(who));
+        }
+        Ok(providers.vouched(token, now).map(|(who, under)| {
+            let identity = who.identity.clone();
+            self.remembered.keep(tenant, *shown, Held { who, under });
+            identity
+        }))
+    }
+
+    /// Bring this node's copy up to date for a request that came at `came`. `false`: it
+    /// may still lack what was changed before that.
+    async fn ask(&self, tenant: OrgId, came: Instant) -> bool {
+        let asked = {
+            let mut asked = self.remembered.asked.lock();
+            Arc::clone(asked.entry(tenant).or_default())
+        };
+        // Whoever comes while somebody asks waits for the answer.
+        let mut asked = asked.lock().await;
+        if asked.is_none_or(|(at, _)| at.elapsed() >= ASK_EVERY) {
+            // Before the answer: a client that goes away does not make the next one ask
+            // again.
+            let at = Instant::now();
+            *asked = Some((at, false));
+            *asked = Some((at, self.copy.confirm_now().await.is_ok()));
+        }
+        asked.is_some_and(|(at, answered)| answered && at >= came)
+    }
+
+    /// Who shows `token` to `tenant`. `now` tells the time in seconds of Unix time.
+    pub(super) async fn who_shows(
+        &self,
+        tenant: OrgId,
+        token: &str,
+        now: impl Fn() -> u64,
+    ) -> Result<Identity, NoIdentity> {
+        let came = Instant::now();
+        let shown = hash(token);
+        let new = |found: &Result<Identity, Refused>| {
+            matches!(found, Err(Refused::UnknownIssuer | Refused::UnknownKey))
+        };
+        let mut found = self.look(tenant, token, &shown, &now).await?;
+        if new(&found) {
+            let current = self.ask(tenant, came).await;
+            found = self.look(tenant, token, &shown, &now).await?;
+            if new(&found) && !current {
+                // It may be a good one that this node has not heard of.
+                return Err(NoIdentity::Unavailable);
+            }
+        }
+        found.map_err(|why| NoIdentity::Refused(why.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests;

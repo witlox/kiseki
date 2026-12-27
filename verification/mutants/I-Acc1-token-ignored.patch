@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -229,7 +229,7 @@
+         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+         tenant: OrgId,
+     ) -> Result<Requester, Status> {
+-        let Some(token) = principal.token() else {
++        let Some(token) = principal.token().filter(|_| false) else {
+             return Ok(match principal.tenant_admin() {
+                 None => Requester::unidentified(tenant),
+                 Some(name) => {

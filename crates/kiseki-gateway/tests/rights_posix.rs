@@ -11,7 +11,7 @@ mod hydrate;
 mod lists;
 
 use kiseki_common::ids::CompositionId;
-use kiseki_common::rights::{AppliesTo, Entry, Requester, Right, Rights, Source, Who};
+use kiseki_common::rights::{AppliesTo, Entry, Identity, Requester, Right, Rights, Source, Who};
 use kiseki_composition::rights::JudgedBy;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
@@ -850,6 +850,26 @@ async fn nothing_is_stored_for_who_may_not_know_of_the_file() {
     there.alice.write_at(&f, 0, b"old", 0).await.unwrap();
     eve.commit_writes(&f).await.unwrap();
     assert_eq!(&eve.read(&f, 0, 3).await.unwrap().data, b"old");
+}
+
+/// A provider may name other groups in a person's next token. They go on writing as the
+/// same one: what is held is theirs, and is not stored in between as somebody else's.
+#[tokio::test]
+async fn who_gets_another_group_goes_on_writing() {
+    let there = files(vec![through()]);
+    let f = there.file("f").await;
+    let regrouped = Identity {
+        groups: vec!["night shift".into()],
+        ..person("alice").identity().unwrap().clone()
+    };
+    let later = there.bob.asked_by(Requester::identified(TENANT, regrouped));
+    let before = stored(&there, "f").await;
+    there.alice.write_at(&f, 0, b"one", 0).await.unwrap();
+    later.write_at(&f, 3, b"two", 0).await.unwrap();
+    assert_eq!(stored(&there, "f").await, before, "nothing was stored");
+    later.commit_writes(&f).await.unwrap();
+    assert_ne!(stored(&there, "f").await, before);
+    assert_eq!(&there.alice.read(&f, 0, 6).await.unwrap().data, b"onetwo");
 }
 
 /// D6: to open a file by its handle asks what LOOKUP asks.

@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
-    in_force, may_make_namespace, of_new_namespace, Entry, NamespaceRights, Requester, Source,
-    TenantRights, Unset,
+    in_force, may_make_namespace, of_new_namespace, Entry, Identity, NamespaceRights, Requester,
+    Source, TenantRights, Unset,
 };
 use kiseki_composition::naming::NameKeySource;
 use kiseki_composition::rights::{JudgedBy, ListError, RecordError, SealedRecord, StoredList};
@@ -16,7 +16,7 @@ use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_control::idp::providers::{Change, Providers};
 use kiseki_control::rights::{RightsRegistry, Set};
 use kiseki_gateway::mem_gateway::rights::{
-    MayMake, NamedNamespace, NamespaceNow, RightsSource, RightsUnavailable, SeenNow,
+    MayMake, NamedNamespace, NamespaceNow, NoIdentity, RightsSource, RightsUnavailable, SeenNow,
 };
 use tonic::Status;
 use uuid::Uuid;
@@ -27,10 +27,11 @@ use super::{ControlCommand, ControlStateMachine, OpenRaftControlStore};
 
 /// The rights in this node's copy of the control plane.
 pub(crate) struct KeptRights {
-    copy: Arc<Current>,
-    keys: Arc<dyn NameKeySource>,
+    pub(super) copy: Arc<Current>,
+    pub(super) keys: Arc<dyn NameKeySource>,
     /// The bootstrap tenant, if the cluster is run for development without TLS.
     development: Option<OrgId>,
+    pub(super) remembered: super::identities::Remembered,
 }
 
 impl KeptRights {
@@ -43,6 +44,7 @@ impl KeptRights {
             copy,
             keys,
             development,
+            remembered: super::identities::Remembered::default(),
         }
     }
 
@@ -135,7 +137,11 @@ impl KeptRights {
     }
 }
 
-fn unavailable(tenant: OrgId, namespace: Option<NamespaceId>, e: RecordError) -> RightsUnavailable {
+pub(super) fn unavailable(
+    tenant: OrgId,
+    namespace: Option<NamespaceId>,
+    e: RecordError,
+) -> RightsUnavailable {
     let (tenant, namespace) = (tenant.0, namespace.map(|ns| ns.0));
     tracing::warn!(%tenant, ?namespace, error = %e, "rights that the control plane has cannot be read");
     RightsUnavailable
@@ -194,6 +200,15 @@ impl RightsSource for KeptRights {
             None if in_force(None, unset).1 == Source::Nothing => MayMake::With(Vec::new()),
             None => MayMake::Unset,
         })
+    }
+
+    async fn identity(&self, tenant: OrgId, token: &str) -> Result<Identity, NoIdentity> {
+        // Before 1970 nothing holds.
+        let now = || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            now.map_or(u64::MAX, |now| now.as_secs())
+        };
+        self.who_shows(tenant, token, now).await
     }
 
     fn keeps_names(&self) -> bool {

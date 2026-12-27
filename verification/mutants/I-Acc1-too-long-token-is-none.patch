@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/shown.rs
++++ b/crates/kiseki-gateway/src/native/shown.rs
+@@ -44,7 +44,7 @@
+     pub fn show(&mut self, token: &[u8]) {
+         let token = Some(token).filter(|t| t.len() <= MAX_TOKEN_BYTES);
+         let token = token.and_then(|t| std::str::from_utf8(t).ok());
+-        self.token = Some(Arc::from(token.unwrap_or_default()));
++        self.token = token.map(Arc::from);
+     }
+ 
+     /// The token.

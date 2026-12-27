@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -208,6 +208,8 @@
+         now: impl Fn() -> u64,
+     ) -> Result<Identity, NoIdentity> {
+         let came = Instant::now();
++        let early = now();
++        let now = || early;
+         let shown = hash(token);
+         let new = |found: &Result<Identity, Refused>| {
+             matches!(found, Err(Refused::UnknownIssuer | Refused::UnknownKey))

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -90,7 +90,7 @@
+         let mut tokens = self.tokens.lock();
+         let of = tokens.get_mut(&tenant)?;
+         let held = Arc::clone(of.held.get(shown)?);
+-        let holds = now < held.who.expires && providers.still_counts(&held.under);
++        let holds = providers.still_counts(&held.under);
+         if !holds {
+             of.remove(shown);
+         }

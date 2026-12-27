@@ -121,8 +121,8 @@ kiseki-client mount \
 - The name in the endpoint has to be in the server's certificate, and that
   has to be a storage node's (`spiffe://cluster/fabric/...`): a tenant's
   certificate comes from the same CA and is not enough.
-- The files are read at each new connection. Replace them before the
-  certificate expires, and the mount goes on. The new certificate has to be
+- The files are read at each new connection, and the client opens new ones 30 seconds
+  before the certificate expires. Replace the files earlier than that, and the mount goes on. The new certificate has to be
   of the same tenant.
 - Only the owner should be able to read the key file. The client does not
   check that.

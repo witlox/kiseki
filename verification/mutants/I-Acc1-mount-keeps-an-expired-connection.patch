@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -196,7 +196,7 @@
+         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+         let slot = &self.slots[idx];
+         let usable = || {
+-            Some(Arc::clone(&slot.client.read())).filter(|c| c.is_usable() && !c.is_to_be_renewed())
++            Some(Arc::clone(&slot.client.read())).filter(|c| c.is_usable())
+         };
+         if let Some(c) = usable() {
+             return Ok(c);

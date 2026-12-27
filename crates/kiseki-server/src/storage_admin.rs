@@ -3380,15 +3380,7 @@ fn control_identity_for(
     use kiseki_control::grpc::authz::CallerRole;
     match role {
         CallerRole::ClusterAdmin => kiseki_transport::roles::admin_identity(cert),
-        CallerRole::Tenant(t) => {
-            let mut cn = kiseki_transport::roles::subject_cn(cert).unwrap_or_default();
-            // The audit log refuses an actor over 256 bytes.
-            if let Some((cut, _)) = cn.char_indices().nth(48) {
-                cn.truncate(cut);
-                cn.push('…');
-            }
-            Some(format!("tenant {} admin CN={cn}", t.0))
-        }
+        CallerRole::Tenant(_) => kiseki_transport::roles::tenant_admin_name(cert),
         CallerRole::Sre | CallerRole::Unknown => None,
     }
 }
@@ -3832,7 +3824,8 @@ mod tests {
         );
         // I-A7: a record of what a tenant's admin does names it.
         let tenant = CallerRole::Tenant(kiseki_common::ids::OrgId(org));
-        let who = |ou, role| control_identity_for(&cert(Some(ou), None), role);
+        let san = format!("spiffe://kiseki/tenant/{org}");
+        let who = |ou, role| control_identity_for(&cert(Some(ou), Some(&san)), role);
         assert_eq!(
             who("tenant-admin", tenant),
             Some(format!("tenant {org} admin CN=caller"))

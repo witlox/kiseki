@@ -101,6 +101,8 @@ pub struct KisekiWorld {
     pub auth1_certs: Option<std::sync::Arc<steps::mtls_certs::MtlsCerts>>,
     /// ADR-058: the access keys that a scenario has made.
     pub s3_keys: steps::s3_keys::S3Keys,
+    /// ADR-059: who a scenario has shown by tokens.
+    pub people: steps::identity::People,
 
     // --- Shared test state (used across step files) ---
     pub last_error: Option<String>,
@@ -185,6 +187,7 @@ impl KisekiWorld {
             cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State::default(),
             auth1_certs: None,
             s3_keys: Default::default(),
+            people: Default::default(),
             last_error: None,
             last_read_data: None,
             last_epoch: None,

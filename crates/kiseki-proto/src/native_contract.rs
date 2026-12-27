@@ -206,6 +206,14 @@ pub trait RequestPrincipal: Send + Sync {
     fn binding_id(&self) -> BindingId;
     /// Per-connection identifier for audit + correlation.
     fn connection_id(&self) -> ConnectionId;
+    /// The token of the tenant's identity provider that the client shows, not checked
+    /// (ADR-059 D3). `Some` also for something that cannot be one.
+    fn token(&self) -> Option<&str>;
+    /// What the tenant's admin is called, if the certificate is an admin's.
+    fn tenant_admin(&self) -> Option<&str>;
+    /// Until when the client's certificate is valid, in milliseconds since 1970: a
+    /// connection can outlive it. `None` without one, on a plaintext listener.
+    fn valid_until_ms(&self) -> Option<u64>;
 }
 
 /// Application-layer cxi attestation message. ADR-042 §2.4.2.
@@ -673,6 +681,15 @@ mod tests {
         }
         fn connection_id(&self) -> ConnectionId {
             self.conn
+        }
+        fn token(&self) -> Option<&str> {
+            None
+        }
+        fn tenant_admin(&self) -> Option<&str> {
+            None
+        }
+        fn valid_until_ms(&self) -> Option<u64> {
+            None
         }
     }
 

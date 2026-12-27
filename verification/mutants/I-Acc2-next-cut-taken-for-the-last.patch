@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -796,7 +796,7 @@
+@@ -956,7 +956,7 @@
          if stored.is_empty() {
              return false;
          }
--        let since = stored.remove(&(self.who.clone(), file, edit.hash()));
-+        let since = stored.get(&(self.who.clone(), file, edit.hash())); // MUTANT
+-        let since = stored.remove(&(self.who.whose(), file, edit.hash()));
++        let since = stored.get(&(self.who.whose(), file, edit.hash()));
          since.is_some_and(|since| since.elapsed() < REPEATED_WITHIN)
      }
  

@@ -71,9 +71,19 @@ async fn dial_with_cert(
     cert_pem: &str,
     key_pem: &str,
 ) -> Result<tonic::transport::Channel, String> {
+    dial_node(harness, 1, cert_pem, key_pem).await
+}
+
+/// The same to node `node`.
+pub(super) async fn dial_node(
+    harness: &ClusterHarness,
+    node: u64,
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<tonic::transport::Channel, String> {
     let certs = harness.mtls_certs().expect("mTLS harness");
     let ca_pem = certs.ca_pem_text();
-    let port = harness.node(1).ports.grpc_data;
+    let port = harness.node(node).ports.grpc_data;
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(ca_pem))
         .identity(Identity::from_pem(cert_pem, key_pem))

@@ -27,7 +27,7 @@
 #![cfg(feature = "native")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_gateway::error::GatewayError;
@@ -74,6 +74,8 @@ type Connect = Arc<dyn Fn() -> Connecting + Send + Sync>;
 /// call that draws it; `reconnect` lets one call do so at a time.
 struct Slot {
     client: parking_lot::RwLock<Arc<TcpFramedClient>>,
+    /// The one before it. Calls can still be under way there.
+    before: parking_lot::Mutex<Weak<TcpFramedClient>>,
     reconnect: tokio::sync::Mutex<()>,
 }
 
@@ -135,7 +137,10 @@ impl NativeRemoteGateway {
             let (addr, files) = (addr.clone(), files.clone());
             Box::pin(async move {
                 let name = crate::tls_files::server_name(&addr)?;
-                TcpFramedClient::connect_tls(addr, name, files.config().await?).await
+                let with = files.config().await?;
+                let client = TcpFramedClient::connect_tls(addr, name, with.config).await?;
+                client.renew_at(with.renew_at);
+                Ok(client)
             })
         });
         Self::connect(connect, pool).await
@@ -174,6 +179,7 @@ impl NativeRemoteGateway {
         for _ in 0..pool {
             slots.push(Slot {
                 client: parking_lot::RwLock::new(connect().await?),
+                before: parking_lot::Mutex::default(),
                 reconnect: tokio::sync::Mutex::new(()),
             });
         }
@@ -184,11 +190,14 @@ impl NativeRemoteGateway {
         })
     }
 
-    /// The next connection of the pool, opened anew if it has died.
+    /// The next connection of the pool, opened anew if it has died or its
+    /// certificate is about to expire.
     async fn pick(&self) -> Result<Arc<TcpFramedClient>, GatewayError> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let slot = &self.slots[idx];
-        let usable = || Some(Arc::clone(&slot.client.read())).filter(|c| c.is_usable());
+        let usable = || {
+            Some(Arc::clone(&slot.client.read())).filter(|c| c.is_usable() && !c.is_to_be_renewed())
+        };
         if let Some(c) = usable() {
             return Ok(c);
         }
@@ -196,9 +205,18 @@ impl NativeRemoteGateway {
         if let Some(c) = usable() {
             return Ok(c);
         }
-        let c = (self.connect)()
-            .await
-            .map_err(|e| GatewayError::ServiceUnavailable(format!("native reconnect: {e}")))?;
+        let old = Arc::clone(&slot.client.read());
+        let c = match (self.connect)().await {
+            Ok(c) => c,
+            // The files may be half replaced. Until its certificate expires it will do.
+            Err(_) if old.is_usable() => return Ok(old),
+            Err(e) => {
+                let why = format!("native reconnect: {e}");
+                return Err(GatewayError::ServiceUnavailable(why));
+            }
+        };
+        // First, so that a wipe finds it in one place or in the other.
+        *slot.before.lock() = Arc::downgrade(&old);
         *slot.client.write() = Arc::clone(&c);
         Ok(c)
     }
@@ -303,6 +321,9 @@ impl PosixServer for NativeRemoteGateway {
     fn let_go(&self) {
         for slot in self.slots.iter() {
             slot.client.read().give_up();
+            if let Some(before) = slot.before.lock().upgrade() {
+                before.give_up();
+            }
         }
     }
 }

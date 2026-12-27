@@ -31,9 +31,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use crate::native::canonical_san::CanonicalSanUri;
-use crate::native::san_interceptor::{
-    extract_canonical_tenant_san, AuditSink, InterceptError, NullAuditSink,
-};
+use crate::native::san_interceptor::{named_by, AuditSink, InterceptError, NullAuditSink};
 use crate::native::server::ServerImpl;
 
 use super::connection::serve_connection;
@@ -256,19 +254,48 @@ fn principal_from_leaf(
     audit: &dyn AuditSink,
     peer: &str,
 ) -> io::Result<TcpFramedPrincipal> {
-    let canonical = leaf
+    let (canonical, shown) = leaf
         .ok_or(InterceptError::ClientCertMissing)
-        .and_then(|leaf| extract_canonical_tenant_san(leaf.as_ref()))
+        .and_then(|leaf| named_by(leaf))
         .map_err(|e| {
             audit.emit_security_failure_at(e.reason_tag(), "tcp-framed", peer);
             io::Error::new(io::ErrorKind::InvalidData, format!("TCP-framed: {e}"))
         })?;
-    Ok(TcpFramedPrincipal::new(canonical.as_str(), conn_id))
+    Ok(TcpFramedPrincipal::new(canonical.as_str(), conn_id).showing(shown))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both listeners read a certificate with `named_by`.
+    #[test]
+    fn a_certificate_says_whether_it_is_an_admins_and_until_when() {
+        use kiseki_proto::native_contract::RequestPrincipal as _;
+        const TENANT: &str = "00000000-0000-0000-0000-000000000007";
+        let named = |ou: Option<&str>| {
+            let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+            let san = format!("spiffe://kiseki/tenant/{TENANT}");
+            params.subject_alt_names = vec![rcgen::SanType::URI(san.try_into().unwrap())];
+            params.not_after = rcgen::date_time_ymd(2030, 1, 1);
+            let name = &mut params.distinguished_name;
+            name.push(rcgen::DnType::CommonName, "carol");
+            if let Some(ou) = ou {
+                name.push(rcgen::DnType::OrganizationalUnitName, ou);
+            }
+            let key = rcgen::KeyPair::generate().unwrap();
+            let der = params.self_signed(&key).unwrap().der().to_vec();
+            let leaf = rustls::pki_types::CertificateDer::from(der);
+            principal_from_leaf(Some(&leaf), ConnectionId(7), &NullAuditSink, "10.0.0.9").unwrap()
+        };
+        let admin = named(Some("tenant-admin"));
+        let name = format!("tenant {TENANT} admin CN=carol");
+        assert_eq!(admin.tenant_admin(), Some(name.as_str()));
+        assert_eq!(admin.valid_until_ms(), Some(1_893_456_000_000));
+        let job = named(None);
+        assert_eq!(job.tenant_admin(), None);
+        assert_eq!(job.valid_until_ms(), Some(1_893_456_000_000));
+    }
 
     /// I-NG7's rejection half: a certificate the framed listener refuses is
     /// recorded with the same reason tag the gRPC interceptor emits. Before,

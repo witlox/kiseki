@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -104,7 +104,7 @@
+         let mut tokens = self.tokens.lock();
+         let of = tokens.entry(tenant).or_default();
+         let same = of.remove(&shown);
+-        let full = of.weight + weight > MAX_REMEMBERED;
++        let full = of.held.len() >= 16 * 1024;
+         let old = full.then(|| std::mem::take(of));
+         of.weight += weight;
+         of.held.insert(shown, held);

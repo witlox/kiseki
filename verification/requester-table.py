@@ -64,7 +64,7 @@ LISTENERS = {
     "crates/kiseki-gateway/src/s3_identity.rs": 3,
     "crates/kiseki-gateway/src/nfs_server.rs": 1,
     "crates/kiseki-gateway/src/pnfs_ds_server.rs": 1,
-    "crates/kiseki-gateway/src/native/server.rs": 1,
+    "crates/kiseki-gateway/src/native/server.rs": 3,
     # The tenant's admin, by the certificate.
     "crates/kiseki-control/src/grpc/authz.rs": 1,
 }

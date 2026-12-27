@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
-index bb2f645b..a144879d 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1305,7 +1305,7 @@ impl<G: GatewayOps> NfsContext<G> {
+@@ -1602,7 +1602,7 @@
      ) -> Result<Asked, GatewayError> {
-         let own = (self.who.clone(), names.clone());
+         let own = (self.who.whose(), names.clone());
          let before = self.unanswered().get(&own).cloned();
 -        let before = before.filter(|u| u.is_recent() && u.by == by);
 +        let before = before.filter(|u| u.is_recent() && (u.by == by || true));

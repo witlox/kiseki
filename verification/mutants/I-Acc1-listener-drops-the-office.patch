@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/native/san_interceptor.rs
++++ b/crates/kiseki-gateway/src/native/san_interceptor.rs
+@@ -187,7 +187,10 @@
+ 
+ /// The tenant that a client's certificate names, and what else it says of the client.
+ pub(crate) fn named_by(leaf: &[u8]) -> Result<(CanonicalSanUri, Shown), InterceptError> {
+-    Ok((extract_canonical_tenant_san(leaf)?, Shown::by(leaf)))
++    Ok((extract_canonical_tenant_san(leaf)?, {
++        let _ = Shown::by(leaf);
++        Shown::default()
++    }))
+ }
+ 
+ /// Pure helper — exposed for direct testing without a tonic stack.

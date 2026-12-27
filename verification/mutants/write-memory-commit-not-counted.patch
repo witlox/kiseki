@@ -3,7 +3,7 @@
 @@ -1003,7 +1003,7 @@
          self.file_of(fh).is_ok_and(|file| {
              let mut buffers = self.buffers();
-             let buffer = buffers.get_mut(&file).filter(|b| b.by == self.who);
+             let buffer = buffers.get_mut(&file).filter(|b| b.by.is_who(&self.who));
 -            buffer.map(|b| b.asked = b.writes).is_some()
 +            buffer.is_some()
          })

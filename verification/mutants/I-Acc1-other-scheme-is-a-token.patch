@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/native/grpc/principal.rs
++++ b/crates/kiseki-gateway/src/native/grpc/principal.rs
+@@ -117,7 +117,8 @@
+ /// The token in `Bearer <token>` (RFC 6750). The scheme's case does not matter.
+ fn bearer(credentials: &[u8]) -> Option<&[u8]> {
+     let (scheme, token) = credentials.split_at_checked(7)?;
+-    scheme.eq_ignore_ascii_case(b"bearer ").then_some(token)
++    let _ = scheme;
++    Some(token)
+ }
+ 
+ #[cfg(test)]

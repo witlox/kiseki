@@ -1,0 +1,14 @@
+--- a/crates/kiseki-client/src/tls_files.rs
++++ b/crates/kiseki-client/src/tls_files.rs
+@@ -133,7 +133,10 @@
+ /// for one connection after the other.
+ fn renew_at(until: SystemTime, now: SystemTime) -> SystemTime {
+     let early = until.checked_sub(RENEW_BEFORE);
+-    early.filter(|early| *early > now).unwrap_or(until)
++    {
++        let _ = (early, now);
++        until
++    }
+ }
+ 
+ /// Reads the files for one connection after the other. They can be on a file

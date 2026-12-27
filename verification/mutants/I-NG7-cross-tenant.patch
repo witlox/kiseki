@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -193,7 +193,8 @@
+@@ -209,7 +209,8 @@
          let Err(refusal) = enforce_san_payload_tenant_match(principal, &payload_tenant) else {
-             return Ok(Requester::unidentified(payload_tenant));
+             return self.who_of(principal, payload_tenant).await;
          };
 -        if let Some(audit) = self.audit.as_ref() {
 +        // MUTANT (I-NG7): the cross-tenant refusal is not recorded.

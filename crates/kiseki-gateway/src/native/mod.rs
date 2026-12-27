@@ -26,6 +26,7 @@ pub mod multipart_upload_id;
 pub mod posix;
 pub mod proxy_client;
 pub mod san_interceptor;
+pub mod shown;
 pub mod signing_keys;
 pub mod tcp_framed;
 pub mod topology_proto;

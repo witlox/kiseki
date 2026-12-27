@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::OrgId;
 use kiseki_gateway::native::san_interceptor::extract_canonical_tenant_san;
@@ -92,7 +92,7 @@ impl TlsFiles {
     /// # Errors
     /// A file cannot be used, or the certificate is not `tenant`'s any more.
     /// The mount has that one's files.
-    fn config(&self, tenant: OrgId) -> std::io::Result<Arc<rustls::ClientConfig>> {
+    fn config(&self, tenant: OrgId) -> std::io::Result<Credential> {
         let (ca, cert, key) = (read(&self.ca)?, read(&self.cert)?, read(&self.key)?);
         if self.tenant_in(&cert)? != tenant {
             return Err(self.useless("it is of another tenant than the mount"));
@@ -100,10 +100,40 @@ impl TlsFiles {
         // rustls does not choose if a build has two, as with `remote-http`.
         // One that the program has chosen stays.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_FABRIC)
-            .map(Arc::new)
-            .map_err(std::io::Error::other)
+        let config = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_FABRIC)
+            .map_err(std::io::Error::other)?;
+        Ok(Credential {
+            config: Arc::new(config),
+            renew_at: renew_at(self.valid_until(&cert)?, SystemTime::now()),
+        })
     }
+
+    fn valid_until(&self, pem: &[u8]) -> std::io::Result<SystemTime> {
+        let leaf = rustls_pemfile::certs(&mut &*pem)
+            .next()
+            .and_then(Result::ok);
+        let until = leaf.and_then(|leaf| kiseki_transport::roles::valid_until_ms(&leaf));
+        let until = until.and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
+        until.ok_or_else(|| self.useless("it does not say until when it is valid"))
+    }
+}
+
+/// What one connection is opened with.
+pub(crate) struct Credential {
+    pub(crate) config: Arc<rustls::ClientConfig>,
+    /// From then on requests go over a new connection.
+    pub(crate) renew_at: SystemTime,
+}
+
+/// The servers take no request with a certificate that has expired, on an open
+/// connection either (I-Acc1).
+const RENEW_BEFORE: Duration = Duration::from_secs(30);
+
+/// If it is not replaced in time, the certificate is used until it expires, and not
+/// for one connection after the other.
+fn renew_at(until: SystemTime, now: SystemTime) -> SystemTime {
+    let early = until.checked_sub(RENEW_BEFORE);
+    early.filter(|early| *early > now).unwrap_or(until)
 }
 
 /// Reads the files for one connection after the other. They can be on a file
@@ -124,7 +154,7 @@ impl Reader {
         Self { files, tenant, one }
     }
 
-    pub(crate) async fn config(self) -> std::io::Result<Arc<rustls::ClientConfig>> {
+    pub(crate) async fn config(self) -> std::io::Result<Credential> {
         let read = async {
             let alone = self.one.lock_owned().await;
             let read = move || {
@@ -162,6 +192,16 @@ pub(crate) fn server_name(addr: &str) -> std::io::Result<rustls::pki_types::Serv
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_is_renewed_before_its_certificate_expires() {
+        let at = |s| UNIX_EPOCH + Duration::from_secs(s);
+        assert_eq!(renew_at(at(1000), at(1)), at(970));
+        assert_eq!(renew_at(at(1000), at(969)), at(970));
+        // Nobody replaced it.
+        assert_eq!(renew_at(at(1000), at(970)), at(1000));
+        assert_eq!(renew_at(at(10), at(1)), at(10));
+    }
 
     #[test]
     fn some_of_the_files_are_not_a_choice_for_plaintext() {

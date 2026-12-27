@@ -11,6 +11,7 @@
 //! `WebPKI` verifiers and additionally require a role, so a handshake with
 //! a certificate of the wrong role fails before any byte is exchanged.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -307,16 +308,41 @@ pub fn valid_until_ms(cert_der: &[u8]) -> Option<u64> {
 
 /// The tenant whose admin a certificate is (D26a-ii): [`tenant_identity`]
 /// names a tenant and the subject carries `OU=tenant-admin` (exact
-/// match). `None` for a workload certificate of the same tenant.
+/// match) and a name (CN), by which this admin is told from another. `None` for a
+/// workload certificate of the same tenant.
 #[must_use]
 pub fn tenant_admin_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
-    let tenant = tenant_identity(cert_der)?;
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
     let admin = cert
         .subject()
         .iter_organizational_unit()
         .any(|ou| ou.as_str().is_ok_and(|v| v == OU_TENANT_ADMIN));
-    admin.then_some(tenant)
+    let named = || subject_cn(cert_der).is_some_and(|cn| !cn.is_empty());
+    // The native listener asks this for each request: a workload's certificate is
+    // read once for it.
+    if admin && named() {
+        tenant_identity(cert_der)
+    } else {
+        None
+    }
+}
+
+/// What a tenant's admin is called, in records and in lists of rights: with the tenant,
+/// because two tenants may use one name. `None` as [`tenant_admin_identity`].
+#[must_use]
+pub fn tenant_admin_name(cert_der: &[u8]) -> Option<String> {
+    let tenant = tenant_admin_identity(cert_der)?;
+    let mut cn = subject_cn(cert_der)?;
+    // The audit log refuses an actor over 256 bytes. Two long names may begin alike.
+    if let Some((cut, _)) = cn.char_indices().nth(40) {
+        let whole = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cn.as_bytes());
+        cn.truncate(cut);
+        cn.push_str("… #");
+        for byte in &whole.as_ref()[..12] {
+            let _ = write!(cn, "{byte:02x}");
+        }
+    }
+    Some(format!("tenant {} admin CN={cn}", tenant.0))
 }
 
 /// I-NG21's canonical tenant SAN prefix.
@@ -926,6 +952,37 @@ mod tests {
             None,
             "the OU without a tenant SAN names no tenant"
         );
+    }
+
+    /// I-Acc1: two admins of a tenant are two, however long their names are, and one
+    /// without a name is nobody. The audit log takes the name.
+    #[test]
+    fn an_admin_is_told_from_every_other_one_by_the_name() {
+        let named = |cn: Option<&str>| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            let subject = &mut params.distinguished_name;
+            subject.push(rcgen::DnType::OrganizationalUnitName, "tenant-admin");
+            if let Some(cn) = cn {
+                subject.push(rcgen::DnType::CommonName, cn);
+            }
+            let uri = "spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000a1";
+            params.subject_alt_names = vec![rcgen::SanType::URI(uri.try_into().unwrap())];
+            let key = rcgen::KeyPair::generate().unwrap();
+            let der = params.self_signed(&key).unwrap().der().to_vec();
+            assert_eq!(
+                tenant_admin_identity(&der).is_some(),
+                cn.is_some_and(|cn| !cn.is_empty())
+            );
+            tenant_admin_name(&der)
+        };
+        let long = "é".repeat(63);
+        let [one, two] = ["1", "2"].map(|end| named(Some(&format!("{long}{end}"))).unwrap());
+        assert_ne!(one, two);
+        assert!(one.len() <= 256, "{}", one.len());
+        assert!(named(Some("carol")).unwrap().ends_with(" admin CN=carol"));
+        assert_eq!(named(Some("")), None);
+        assert_eq!(named(None), None);
     }
 
     /// D26a: only a single canonical tenant SAN names a tenant; an admin,

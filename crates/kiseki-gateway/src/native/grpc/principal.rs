@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kiseki_proto::native_contract::{BindingId, ConnectionId, RequestPrincipal};
 
 use crate::native::canonical_san::CanonicalSanUri;
+use crate::native::shown::Shown;
 
 /// `RequestPrincipal` for the gRPC binding. Cheap to construct
 /// (`String` clone of the canonical SAN + a monotonic counter).
@@ -30,6 +31,7 @@ use crate::native::canonical_san::CanonicalSanUri;
 pub struct TonicPrincipal {
     canonical_san: String,
     connection_id: ConnectionId,
+    shown: Shown,
 }
 
 impl TonicPrincipal {
@@ -42,7 +44,14 @@ impl TonicPrincipal {
         Self {
             canonical_san,
             connection_id,
+            shown: Shown::default(),
         }
+    }
+
+    /// The same client, showing this too.
+    #[must_use]
+    pub fn showing(self, shown: Shown) -> Self {
+        Self { shown, ..self }
     }
 }
 
@@ -55,6 +64,15 @@ impl RequestPrincipal for TonicPrincipal {
     }
     fn connection_id(&self) -> ConnectionId {
         self.connection_id
+    }
+    fn token(&self) -> Option<&str> {
+        self.shown.token()
+    }
+    fn tenant_admin(&self) -> Option<&str> {
+        self.shown.tenant_admin()
+    }
+    fn valid_until_ms(&self) -> Option<u64> {
+        self.shown.valid_until_ms()
     }
 }
 
@@ -82,10 +100,24 @@ pub fn principal_from_request<T>(req: &tonic::Request<T>) -> TonicPrincipal {
         .get::<CanonicalSanUri>()
         .map(|c| c.as_str().to_string())
         .unwrap_or_default();
+    // Put there by the interceptor, from the certificate.
+    let mut shown = req.extensions().get::<Shown>().cloned().unwrap_or_default();
+    let mut credentials = req.metadata().get_all("authorization").iter();
+    if let Some(first) = credentials.next() {
+        let only = credentials.next().is_none().then(|| first.as_bytes());
+        shown.show(only.and_then(bearer).unwrap_or_default());
+    }
     TonicPrincipal {
         canonical_san,
         connection_id: ConnectionId(NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)),
+        shown,
     }
+}
+
+/// The token in `Bearer <token>` (RFC 6750). The scheme's case does not matter.
+fn bearer(credentials: &[u8]) -> Option<&[u8]> {
+    let (scheme, token) = credentials.split_at_checked(7)?;
+    scheme.eq_ignore_ascii_case(b"bearer ").then_some(token)
 }
 
 #[cfg(test)]
@@ -129,6 +161,33 @@ mod tests {
         let req: Request<()> = Request::new(());
         let p = principal_from_request(&req);
         assert_eq!(p.cert_san_canonical(), "");
+    }
+
+    /// @lemma I-Acc1. Anything in the header that is no single bearer token is a wrong
+    /// one, and not none.
+    #[test]
+    fn a_request_shows_the_token_in_its_metadata() {
+        let shows = |values: &[&str]| {
+            let mut req: Request<()> = Request::new(());
+            for value in values {
+                let value = value.parse().unwrap();
+                req.metadata_mut().append("authorization", value);
+            }
+            let principal = principal_from_request(&req);
+            principal.token().map(str::to_owned)
+        };
+        assert_eq!(shows(&[]), None);
+        assert_eq!(shows(&["Bearer a.b.c"]), Some("a.b.c".into()));
+        assert_eq!(shows(&["bearer a.b.c"]), Some("a.b.c".into()));
+        for wrong in [
+            &["Basic a.b.c"][..],
+            &["a.b.c"],
+            &["Bearer"],
+            &[""],
+            &["Bearer a.b.c", "Bearer a.b.c"],
+        ] {
+            assert_eq!(shows(wrong), Some(String::new()), "{wrong:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

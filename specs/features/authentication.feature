@@ -142,6 +142,21 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin lets anyone read what is in that bucket
     Then within 60 seconds every node serves the object again
 
+  # ADR-059 D3: the native API takes a token of the tenant's provider, and asks again at
+  # each request whether it holds. Mutants: I-Acc1-token-ignored,
+  # I-Acc1-wrong-token-is-nobody, I-Acc1-token-frame-ignored,
+  # I-Acc1-listener-drops-the-office.
+  @integration @lemma:I-Acc1
+  Scenario: Whoever shows a token is who it says, for as long as it holds (I-Acc1)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for Alice, whom the admin lets read there
+    Then within 60 seconds every node serves Alice, over gRPC and over framed TCP
+    And no node serves Bob, or somebody who shows no token, or one of another issuer
+    And every node knows the tenant's admin by the certificate, and takes no token beside it
+    When the tenant's admin ends the sessions of that provider
+    Then within 60 seconds no node takes Alice's token, and every node takes one that is issued later
+
   # Whom the tenant's settings let make a bucket, and what the bucket lets others do
   # from its first moment (ADR-059 D6, D8). Mutants: I-Acc3-anybody-makes-a-namespace,
   # I-Acc3-a-new-namespace-has-no-list.

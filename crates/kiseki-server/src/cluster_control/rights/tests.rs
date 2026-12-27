@@ -16,7 +16,7 @@ use super::super::commands::NamespaceFidelity;
 use super::*;
 
 /// The bootstrap tenant, whose namespace is there without a command.
-const TENANT: OrgId = OrgId(Uuid::from_u128(1));
+pub(in crate::cluster_control) const TENANT: OrgId = OrgId(Uuid::from_u128(1));
 
 pub(crate) fn sealed_settings(tenant: OrgId) -> SealedRecord {
     let key = TenantKeyMaterial::new(BTreeMap::from([(1, [1; 32])]), [2; 32]).unwrap();
@@ -37,7 +37,10 @@ fn list(rights: &[Right]) -> Vec<Entry> {
 }
 
 /// Rights over a real control-plane group of one node.
-async fn admin(roots: &Arc<Roots>, development: Option<OrgId>) -> RightsAdmin {
+pub(in crate::cluster_control) async fn admin(
+    roots: &Arc<Roots>,
+    development: Option<OrgId>,
+) -> RightsAdmin {
     let made = access_keys_from(Arc::clone(roots)).await;
     let copy = Current::watch(Arc::clone(&made.store));
     let keys = Arc::clone(&made.tenant_keys) as _;

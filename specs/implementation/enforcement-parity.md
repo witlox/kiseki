@@ -20076,6 +20076,10 @@ The old `validate_jwt` took HS256, went without an audience and had a switch tha
 - *One place judges.* Both bindings only pass the token on with the principal. `ServerImpl::requester`, which already says whose tenant it is, turns it into an identity by the copy of the control plane that the rights are read from (`RightsSource`).
 - *`tcp_framed`:* a connection holds a token, which a frame of its own sets (the first one, and again before it expires). Every request after it is judged as if it carried that token. So a token that expires or is ended while the connection stands counts no longer, and there is no state "logged in" that could outlive it. One that does not hold leaves the connection without a right to anything until a good one comes: it does not fall back to "nobody".
 - *An admin's certificate* (`OU=tenant-admin`) is the tenant's admin on the native API too, as D3's table says. Today it counts there as unidentified, which is less. A token shown beside it is refused: two identities (D3's rule for NFS).
+- *A refused token* leaves a line in the log with the reason, and counts in `kiseki_native_tokens_refused_total`. Its audit record comes with `I-NG7`; D10 does not name it.
+- *A server that can keep no providers* (one node without a control plane) refuses every token: nobody could have vouched for it.
+- *"Cannot tell" is not "wrong".* If the control plane does not answer about a key that the node does not know, the client is told to try again, and so is whoever comes in the 5 s before the next question.
+- *The admin's name* in a list is the one of the audit log: `tenant <id> admin CN=<name>`, issuer `certificate`, the same on the control API and on the native one.
 
 **Adversary review of step 4a (2026-12-27): 0 Critical, 3 High, 4 Medium, 6 Low.** No way to
 forge a token was found; the findings are in how the set of providers changes. Fixed before
@@ -20099,3 +20103,21 @@ merge, since they change the stored record:
   is ahead, and nothing takes that back (outside A-Acc3). `list` does not say which keys of a
   removed provider were taken away.
 
+**Adversary review of step 4b (2026-12-27): 0 Critical, 0 High, 2 Medium, 7 Low.** No way to
+act as somebody else was found. All are fixed before merge:
+- M1 the memory of checked tokens counted entries, for all tenants together. A tenant whose
+  provider names a thousand groups in a token could fill about 1 GiB of a node, and emptying
+  it held every request with a token up. It counts bytes now, 4 MiB a tenant, and nothing is
+  copied or freed under its lock.
+- M2 a certificate whose time was over went on counting on a connection that was open, since
+  this step also as the tenant's admin. Every native request asks for its time now, a
+  workload's too, as S3 does. A mount kept its connections for good, so it would have been
+  shut out although its certificate had been replaced in time: it changes over 30 s before.
+- L1 a new key was called unknown to whoever came within 5 s of somebody else's question
+  for a made-up one: "unavailable" now. L2 the time was read before the waits. L3 admins whose
+  long names begin alike were one identity: a long name is cut and has a hash of the whole.
+  A certificate without a CN is no tenant admin's any more, on the control API either.
+  L4 the NFS buffers took a person with new groups for somebody else. L5 what was read with
+  a destroyed key stayed in memory. L6 no test failed without the second look, or if a
+  listener dropped the office. L7 D3's table was wrong about the plaintext listener.
+- **Not checked:** whether the HTTP libraries print headers at `RUST_LOG=trace`.

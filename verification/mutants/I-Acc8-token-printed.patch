@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/shown.rs
++++ b/crates/kiseki-gateway/src/native/shown.rs
+@@ -18,7 +18,7 @@
+ impl fmt::Debug for Shown {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("Shown")
+-            .field("token", &self.token.is_some())
++            .field("token", &self.token)
+             .field("admin", &self.admin)
+             .field("valid_until_ms", &self.valid_until_ms)
+             .finish()

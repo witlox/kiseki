@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -3099,7 +3099,8 @@
-                 cn.truncate(cut);
-                 cn.push('…');
-             }
--            Some(format!("tenant {} admin CN={cn}", t.0))
-+            let _ = (t, cn);
-+            None // MUTANT: a tenant admin acts unnamed
-         }
+@@ -3380,7 +3380,7 @@
+     use kiseki_control::grpc::authz::CallerRole;
+     match role {
+         CallerRole::ClusterAdmin => kiseki_transport::roles::admin_identity(cert),
+-        CallerRole::Tenant(_) => kiseki_transport::roles::tenant_admin_name(cert),
++        CallerRole::Tenant(_) => None,
          CallerRole::Sre | CallerRole::Unknown => None,
      }
+ }

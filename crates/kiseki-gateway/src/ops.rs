@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use kiseki_common::ids::{CompositionId, NamespaceId};
+use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie;
-use kiseki_common::rights::{Requester, Rights};
+use kiseki_common::rights::{Identity, Requester, Rights};
 use kiseki_composition::hydration_signal::KeptOutcome;
 use kiseki_log::intent::PerspectiveSeq;
 
@@ -487,6 +487,18 @@ pub fn path_fits(name: &str) -> Result<(), GatewayError> {
 /// concurrent readers and writers on a shared gateway instance.
 #[async_trait::async_trait]
 pub trait GatewayOps: Send + Sync {
+    /// Who shows `token` to `tenant` (ADR-059 D3). A gateway that keeps no identity
+    /// providers takes no token.
+    ///
+    /// # Errors
+    /// `AuthenticationFailed`: the token does not hold. `ServiceUnavailable`: this node
+    /// cannot tell now.
+    async fn identity(&self, tenant: OrgId, token: &str) -> Result<Identity, GatewayError> {
+        let _ = (tenant, token);
+        let why = "no identity provider can be entered on this server";
+        Err(GatewayError::AuthenticationFailed(why.into()))
+    }
+
     /// Read data from a composition (decrypt + return plaintext to client).
     ///
     /// A server's gateway asks for the right to read the object, by the name that
@@ -1014,6 +1026,9 @@ pub trait GatewayOps: Send + Sync {
 /// Blanket impl: `Arc<G>` delegates to `G` via deref.
 #[async_trait::async_trait]
 impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
+    async fn identity(&self, tenant: OrgId, token: &str) -> Result<Identity, GatewayError> {
+        (**self).identity(tenant, token).await
+    }
     async fn fsync_pending(&self) -> Result<(), GatewayError> {
         (**self).fsync_pending().await
     }

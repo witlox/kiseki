@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use futures::future::join_all;
 use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::locks::LockOrDie as _;
-use kiseki_common::rights::{Entry, NamespaceRights, Requester, Source};
+use kiseki_common::rights::{Entry, Identity, NamespaceRights, Requester, Source};
 use kiseki_composition::look::names_above;
 use kiseki_composition::namespace::Namespace;
 use kiseki_composition::rights::JudgedBy;
@@ -98,6 +98,16 @@ impl SeenNow for InMemoryGateway {
     }
 }
 
+/// Why a token does not show who somebody is. It is never answered as if they had shown
+/// none (ADR-059 D3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoIdentity {
+    /// It does not hold, and why, without anything that is in it.
+    Refused(String),
+    /// This node cannot tell now.
+    Unavailable,
+}
+
 /// The rights that the control plane keeps (ADR-059 D8).
 #[async_trait::async_trait]
 pub trait RightsSource: Send + Sync {
@@ -120,6 +130,17 @@ pub trait RightsSource: Send + Sync {
     /// # Errors
     /// [`RightsUnavailable`].
     async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable>;
+
+    /// Who shows `token`, by the identity providers of `tenant` (ADR-059 D2). Nobody
+    /// does where none are kept.
+    ///
+    /// # Errors
+    /// [`NoIdentity`].
+    async fn identity(&self, tenant: OrgId, token: &str) -> Result<Identity, NoIdentity> {
+        let _ = (tenant, token);
+        let why = "no identity provider can be entered on this server";
+        Err(NoIdentity::Refused(why.into()))
+    }
 
     /// Whether it keeps what namespaces are called ([`Self::names`]).
     fn keeps_names(&self) -> bool {
