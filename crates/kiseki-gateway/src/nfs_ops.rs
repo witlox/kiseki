@@ -12,7 +12,7 @@ use aws_lc_rs::digest;
 use futures::StreamExt;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{Requester, Right, Rights};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
@@ -20,7 +20,9 @@ use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, N
 use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
-use crate::ops::{FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends, FIND_TRIES};
+use crate::ops::{
+    Directory, FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends, Tells, FIND_TRIES,
+};
 use crate::write_memory::{no_room, Full, Patience, Room, Wanted, WriteMemory};
 use kiseki_common::locks::LockOrDie;
 
@@ -442,19 +444,38 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// Get attributes for a file handle.
     pub async fn getattr(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
-        if self.handles.is_directory(fh) {
-            self.directory(fh).await?;
-            return Ok(directory_attrs(fh));
-        }
+        self.attributes(fh, Tells::Attributes).await
+    }
+
+    /// The same for the answer to a change of `fh`, which its maker is told
+    /// whatever else they may see.
+    pub(crate) async fn getattr_changed(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
+        self.attributes(fh, Tells::Nothing).await
+    }
+
+    async fn attributes(&self, fh: &FileHandle, tells: Tells) -> Result<NfsAttrs, GatewayError> {
+        let node = |id| self.find(FileRef::Id(id), ReadSurface::PosixFloorMet, tells);
         let now = match self.handles.kind(fh) {
+            Some(HandleKind::PseudoRoot | HandleKind::Root) => {
+                if tells != Tells::Nothing {
+                    // Whether there is a namespace is no secret, so that is not
+                    // looked at.
+                    self.rights(FileRef::Name("")).await?;
+                }
+                return Ok(directory_attrs(fh));
+            }
+            Some(HandleKind::Directory(id)) => {
+                let now = node(id).await?.filter(is_directory);
+                return now.map(|_| directory_attrs(fh)).ok_or_else(gone);
+            }
             Some(HandleKind::Symlink(id)) => {
-                let now = self.node(id).await?;
+                let now = node(id).await?;
                 now.filter(|n| matches!(n.kind, NodeKind::Symlink(_)))
                     .ok_or_else(gone)?
             }
             // A client does not read a file whose size is 0, so that is the
             // answer only for one that is empty.
-            _ => self.opened(fh, ReadSurface::PosixFloorMet).await?,
+            _ => self.opened(fh, ReadSurface::PosixFloorMet, tells).await?,
         };
         Ok(attrs_of(fh, &now))
     }
@@ -499,25 +520,44 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     /// What `id` is now, a file, a directory or a symlink, as far as this node
-    /// has applied the log; `None` if there is no such thing.
+    /// has applied the log; `None` if there is no such thing. For this server: it
+    /// tells nobody.
     async fn node(&self, id: CompositionId) -> Result<Option<FileNow>, GatewayError> {
-        self.find(FileRef::Id(id), ReadSurface::PosixFloorMet).await
+        self.find(FileRef::Id(id), ReadSurface::PosixFloorMet, Tells::Nothing)
+            .await
     }
 
     /// The same by name.
     async fn named(&self, name: &str) -> Result<Option<FileNow>, GatewayError> {
-        self.find(FileRef::Name(name), ReadSurface::PosixFloorMet)
+        let which = FileRef::Name(name);
+        self.find(which, ReadSurface::PosixFloorMet, Tells::Nothing)
             .await
+    }
+
+    /// What has the name, for whoever asks.
+    async fn seen_at(&self, name: &str) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
+        let which = FileRef::Name(name);
+        let now = self.find(which, ReadSurface::PosixFloorMet, Tells::Attributes);
+        Ok(now.await?.as_ref().map(seen))
+    }
+
+    /// What whoever asks may do with it, `None` if it is not there for them.
+    async fn rights(&self, which: FileRef<'_>) -> Result<Option<Rights>, GatewayError> {
+        let rights = self
+            .gateway
+            .file_rights(&self.who, self.namespace_id, which);
+        Ok(answered(rights.await)?.flatten())
     }
 
     async fn find(
         &self,
         which: FileRef<'_>,
         surface: ReadSurface,
+        tells: Tells,
     ) -> Result<Option<FileNow>, GatewayError> {
         let found = self
             .gateway
-            .file_now(&self.who, self.namespace_id, which, surface)
+            .file_now(&self.who, self.namespace_id, which, surface, tells)
             .await;
         Ok(answered(found)?.flatten())
     }
@@ -528,10 +568,15 @@ impl<G: GatewayOps> NfsContext<G> {
     ///
     /// # Errors
     /// `NotFound`: the file is gone. `ProtocolError`: `fh` is not a file's.
-    async fn opened(&self, fh: &FileHandle, surface: ReadSurface) -> Result<FileNow, GatewayError> {
+    async fn opened(
+        &self,
+        fh: &FileHandle,
+        surface: ReadSurface,
+        tells: Tells,
+    ) -> Result<FileNow, GatewayError> {
         match self.handles.kind(fh) {
             Some(HandleKind::File(file)) => {
-                let now = self.find(FileRef::Id(file), surface).await?;
+                let now = self.find(FileRef::Id(file), surface, tells).await?;
                 // One can be made up from a directory's.
                 let now = now.filter(|now| now.kind == NodeKind::File);
                 now.ok_or_else(gone)
@@ -555,7 +600,7 @@ impl<G: GatewayOps> NfsContext<G> {
         } else {
             ReadSurface::PosixFloorMet
         };
-        let now = self.opened(fh, floor).await?;
+        let now = self.opened(fh, floor, Tells::Content).await?;
         // An empty file has nothing to read, and its first write replaces the
         // object.
         if now.size == 0 {
@@ -575,10 +620,15 @@ impl<G: GatewayOps> NfsContext<G> {
         let mut surface = if stored { ReadSurface::Posix } else { surface };
         let mut gone = None;
         for _ in 0..FIND_TRIES {
-            let now = self.opened(fh, surface).await?;
+            // The read of the object asks whether it may.
+            let mut now = self.opened(fh, surface, Tells::Nothing).await?;
             surface = ReadSurface::PosixFloorMet;
             if now.size == 0 {
-                // The object of an empty file goes when the file is written to.
+                // The object of an empty file goes when the file is written to, so
+                // it is not read. That there is nothing in it is content too.
+                now = self.opened(fh, surface, Tells::Content).await?;
+            }
+            if now.size == 0 {
                 return Ok(NfsReadResponse {
                     data: Vec::new(),
                     eof: true,
@@ -813,7 +863,9 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// The version of the file to change: it is there, and not too large.
     async fn now(&self, file: CompositionId) -> Result<FileNow, GatewayError> {
-        let now = self.opened(&file_handle(file), ReadSurface::Posix).await?;
+        let now = self
+            .opened(&file_handle(file), ReadSurface::Posix, Tells::Nothing)
+            .await?;
         if now.size > MAX_FILE_BYTES {
             return Err(GatewayError::FileTooLarge);
         }
@@ -1138,7 +1190,16 @@ impl<G: GatewayOps> NfsContext<G> {
         name: impl Into<Place> + Send,
         how: CreateHow,
     ) -> Result<FileHandle, GatewayError> {
-        let at = name.into();
+        let (fh, _) = self.open_or_make(name.into(), how).await?;
+        Ok(fh)
+    }
+
+    /// The same, and whether this request made it, now or when it was sent before.
+    pub(crate) async fn open_or_make(
+        &self,
+        at: Place,
+        how: CreateHow,
+    ) -> Result<(FileHandle, bool), GatewayError> {
         let name = &*at;
         let exists = || GatewayError::AlreadyExists(name.to_owned());
         let size = match how {
@@ -1153,7 +1214,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 (Some(now), _) if now.kind != NodeKind::File => return Err(exists()),
                 (Some(now), CreateHow::Unchecked { .. }) => (now, false),
                 // The client asks again, because it had no answer.
-                (Some(now), CreateHow::Exclusive(by)) if now.verifier == Some(by) => (now, false),
+                (Some(now), CreateHow::Exclusive(by)) if now.verifier == Some(by) => (now, true),
                 (Some(_), _) => return Err(exists()),
             };
             (file_handle(now.file), new)
@@ -1161,7 +1222,7 @@ impl<G: GatewayOps> NfsContext<G> {
         if let Some(size) = size.filter(|s| !new || *s > 0) {
             self.set_size(&fh, size).await?;
         }
-        Ok(fh)
+        Ok((fh, new))
     }
 
     /// Store a file under a name, whatever has it now.
@@ -1241,7 +1302,7 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: &str,
     ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
-        Ok(self.named(name).await?.map(|now| seen(&now)))
+        self.seen_at(name).await
     }
 
     /// List directory entries for READDIR.
@@ -1265,11 +1326,11 @@ impl<G: GatewayOps> NfsContext<G> {
     /// yet; a listing without the replicated names would be a wrong one.
     pub async fn readdir(&self, dir: &[u8]) -> Result<Vec<ReadDirEntry>, GatewayError> {
         let dir = FileHandle::try_from(dir).map_err(|_| gone())?;
-        let dir = self.directory(&dir).await?;
+        let dir = self.listed(&dir).await?;
         let mut entries: Vec<ReadDirEntry> = Vec::new();
 
-        for entry in self.list_files().await? {
-            let Some(name) = name_in(&dir, &entry.name) else {
+        for entry in dir.files {
+            let Some(name) = name_in(&dir.path, &entry.name) else {
                 continue;
             };
             entries.push(ReadDirEntry {
@@ -1287,10 +1348,10 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         dir: &FileHandle,
     ) -> Result<Vec<(String, FileHandle)>, GatewayError> {
-        let dir = self.directory(dir).await?;
+        let dir = self.listed(dir).await?;
         let mut entries = Vec::new();
-        for entry in self.list_files().await? {
-            if let Some(name) = name_in(&dir, &entry.name) {
+        for entry in dir.files {
+            if let Some(name) = name_in(&dir.path, &entry.name) {
                 entries.push((name.to_owned(), handle_of(&entry.kind, entry.file)));
             }
         }
@@ -1304,7 +1365,7 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         at: &Place,
     ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
-        Ok(self.named(at).await?.as_ref().map(seen))
+        self.seen_at(at).await
     }
 
     /// [`Self::getattr`] with what clients of this server wrote to the file,
@@ -1317,6 +1378,37 @@ impl<G: GatewayOps> NfsContext<G> {
         self.getattr(fh).await
     }
 
+    /// The same for the answer to a change, see [`Self::getattr_changed`].
+    #[cfg(feature = "native")]
+    pub(crate) async fn getattr_changed_written(
+        &self,
+        fh: &FileHandle,
+    ) -> Result<NfsAttrs, GatewayError> {
+        if self.store_written(fh).await? {
+            self.posix_read_floor().await?;
+        }
+        self.getattr_changed(fh).await
+    }
+
+    /// What is in a directory, as far as whoever asks may see it.
+    async fn listed(&self, fh: &FileHandle) -> Result<Directory, GatewayError> {
+        let directory = match self.handles.kind(fh) {
+            Some(HandleKind::PseudoRoot | HandleKind::Root) => None,
+            Some(HandleKind::Directory(id)) => Some(id),
+            Some(_) => return Err(GatewayError::NotADirectory),
+            None => return Err(gone()),
+        };
+        let listed = self
+            .gateway
+            .list_directory(&self.who, self.namespace_id, directory);
+        match answered(listed.await)?.flatten() {
+            // A namespace that is not there has nothing in it.
+            None if directory.is_none() => Ok(Directory::default()),
+            listed => listed.ok_or_else(gone),
+        }
+    }
+
+    /// All names, for this server: they are shown to nobody.
     async fn list_files(&self) -> Result<Vec<crate::ops::ListedFile>, GatewayError> {
         let files = self.gateway.list_files(&self.who, self.namespace_id);
         Ok(answered(files.await)?.unwrap_or_default())
@@ -1541,6 +1633,7 @@ impl<G: GatewayOps> NfsContext<G> {
     ) -> Result<NfsAttrs, GatewayError> {
         if let Some(size) = size {
             self.set_size(fh, size).await?;
+            return self.getattr_changed(fh).await;
         }
         // In-memory store: attrs are computed, not stored.
         // Return current attrs (mode update is advisory for now).
@@ -1552,12 +1645,14 @@ impl<G: GatewayOps> NfsContext<G> {
     /// # Errors
     /// `NotFound` for a handle whose directory is gone, or that this server
     /// did not make; `NotADirectory` for one of something else.
-    async fn directory(&self, fh: &FileHandle) -> Result<String, GatewayError> {
+    async fn directory(&self, fh: &FileHandle, tells: Tells) -> Result<String, GatewayError> {
         match self.handles.kind(fh) {
             // The pseudo-root has the names of the root, and `default` besides.
             Some(HandleKind::PseudoRoot | HandleKind::Root) => Ok(String::new()),
             Some(HandleKind::Directory(id)) => {
-                let now = self.node(id).await?.filter(is_directory);
+                let which = FileRef::Id(id);
+                let now = self.find(which, ReadSurface::PosixFloorMet, tells);
+                let now = now.await?.filter(is_directory);
                 Ok(now.ok_or_else(gone)?.name)
             }
             Some(_) => Err(GatewayError::NotADirectory),
@@ -1572,7 +1667,9 @@ impl<G: GatewayOps> NfsContext<G> {
     /// cannot be a name.
     pub(crate) async fn path_in(&self, dir: &[u8], name: &str) -> Result<Place, GatewayError> {
         let fh = FileHandle::try_from(dir).map_err(|_| gone())?;
-        let dir = self.directory(&fh).await?;
+        // Before anything is said of the name: who may not know of the directory is
+        // told that it is gone, whatever they ask for in it.
+        let dir = self.directory(&fh, Tells::Attributes).await?;
         if !is_name(name) {
             return Err(GatewayError::InvalidArgument("not a name".into()));
         }
@@ -1597,7 +1694,7 @@ impl<G: GatewayOps> NfsContext<G> {
         };
         // A rename of it may have ended after this request's own barrier.
         self.posix_read_floor().await?;
-        if self.directory(dir).await? != path {
+        if self.directory(dir, Tells::Nothing).await? != path {
             // The client sends it again, and then this finds the new path.
             let moved = "the directory was renamed meanwhile";
             return Err(GatewayError::ServiceUnavailable(moved.into()));
@@ -1682,13 +1779,27 @@ impl<G: GatewayOps> NfsContext<G> {
         self.remove(name.into(), Some(true), None).await
     }
 
-    /// The access bits a client has: all of them.
-    pub fn access(&self, fh: &FileHandle) -> Result<u32, GatewayError> {
-        match self.handles.kind(fh) {
-            // MODIFY, EXTEND and DELETE too.
-            Some(_) => Ok(0x3F),
-            None => Err(GatewayError::ProtocolError("stale handle".into())),
+    /// The ACCESS bits that whoever asks has (RFC 1813 §3.3.4, RFC 8881 §18.1). A
+    /// client decides by them what it does not even ask for. Every operation is
+    /// judged by itself all the same.
+    ///
+    /// # Errors
+    /// `NotFound`: it is gone, or they may not know of it. `AccessDenied`.
+    pub async fn access(&self, fh: &FileHandle) -> Result<u32, GatewayError> {
+        let which = match self.handles.kind(fh) {
+            Some(HandleKind::PseudoRoot | HandleKind::Root) => FileRef::Name(""),
+            Some(HandleKind::Directory(id) | HandleKind::File(id) | HandleKind::Symlink(id)) => {
+                FileRef::Id(id)
+            }
+            None => return Err(GatewayError::ProtocolError("stale handle".into())),
+        };
+        let rights = self.rights(which).await?;
+        if rights.is_none() && matches!(which, FileRef::Name(_)) {
+            // There is no namespace yet: nothing says no, and nothing is there.
+            return Ok(ACCESS_ALL);
         }
+        let bits = access_bits(self.handles.is_directory(fh), rights.ok_or_else(gone)?);
+        Ok(bits)
     }
 
     /// Create a symbolic link. Its row holds the target.
@@ -1714,7 +1825,9 @@ impl<G: GatewayOps> NfsContext<G> {
                 "READLINK on a non-symlink".into(),
             ));
         };
-        match self.node(id).await?.map(|n| n.kind) {
+        let which = FileRef::Id(id);
+        let now = self.find(which, ReadSurface::PosixFloorMet, Tells::Content);
+        match now.await?.map(|n| n.kind) {
             Some(NodeKind::Symlink(target)) => Ok(target),
             _ => Err(gone()),
         }
@@ -2227,6 +2340,40 @@ fn attrs_of(fh: &FileHandle, now: &FileNow) -> NfsAttrs {
         change: number(now.object.0.as_bytes()),
         modified: modified(now),
     }
+}
+
+const ACCESS_READ: u32 = 0x01;
+const ACCESS_LOOKUP: u32 = 0x02;
+const ACCESS_MODIFY: u32 = 0x04;
+const ACCESS_EXTEND: u32 = 0x08;
+const ACCESS_DELETE: u32 = 0x10;
+const ACCESS_EXECUTE: u32 = 0x20;
+/// All of them.
+pub(crate) const ACCESS_ALL: u32 = 0x3F;
+
+/// The ACCESS bits for `rights`. Linux makes or removes a name only in a directory
+/// that has MODIFY, EXTEND and, to remove, DELETE. So whoever may do one of the two
+/// gets all three, and the server refuses the other.
+fn access_bits(directory: bool, rights: Rights) -> u32 {
+    const CHANGE: u32 = ACCESS_MODIFY | ACCESS_EXTEND;
+    let bits = if directory {
+        [
+            (Right::List, ACCESS_READ),
+            (Right::Pass, ACCESS_LOOKUP | ACCESS_EXECUTE),
+            (Right::Add, CHANGE | ACCESS_DELETE),
+            (Right::Delete, CHANGE | ACCESS_DELETE),
+        ]
+    } else {
+        [
+            // A program that may be read may be run.
+            (Right::Read, ACCESS_READ | ACCESS_EXECUTE),
+            (Right::Write, CHANGE),
+            (Right::Delete, ACCESS_DELETE),
+            (Right::Pass, 0),
+        ]
+    };
+    let has = bits.iter().filter(|(right, _)| rights.has(*right));
+    has.fold(0, |all, (_, bits)| all | bits)
 }
 
 /// Which names are in a directory is not part of its row, so a client that

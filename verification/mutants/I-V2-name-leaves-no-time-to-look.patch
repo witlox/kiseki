@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4940,7 +4940,7 @@
+             let comps = self.compositions.as_ref();
+             let writes = comps.pending_named(namespace_id, name, key.as_ref());
+             if !writes.is_empty() {
+-                self.await_incorporated(&writes, most_of(until)).await?;
++                self.await_incorporated(&writes, until).await?;
+                 found = find()?;
+             }
+             let object = found.as_ref().map(|f| f.object.id);

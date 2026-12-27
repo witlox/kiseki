@@ -15,7 +15,7 @@
 
 use kiseki_chunk::dying::Stopwatch;
 use kiseki_chunk::Held;
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{Requester, Rights};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::sync::Arc;
@@ -182,8 +182,8 @@ use kiseki_view::view::{ViewOps, ViewStore};
 
 use crate::error::GatewayError;
 use crate::ops::{
-    FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, NextVersion,
-    ObjectAttributes, ReadRequest, ReadResponse, ReadSurface, Sends, Upload, WriteRequest,
+    Directory, FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, NextVersion,
+    ObjectAttributes, ReadRequest, ReadResponse, ReadSurface, Sends, Tells, Upload, WriteRequest,
     WriteResponse,
 };
 use judge::Wants;
@@ -2497,6 +2497,14 @@ struct ReadFloor {
     until: std::time::Instant,
 }
 
+/// When a wait for a write ends that may stay out of the log until then. What is in
+/// it is shown after that, so some of the time is left to look at the rights
+/// (ADR-059 D7: not after `until`).
+fn most_of(until: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now + until.saturating_duration_since(now) / 4 * 3
+}
+
 /// One refresh of `confirm` at a time. Waiting for the turn is part of the
 /// read's budget.
 async fn refresh_turn(
@@ -3535,11 +3543,7 @@ impl InMemoryGateway {
                     name,
                     file,
                     object: object.id,
-                    kind: match object.node.kind {
-                        NodeKind::File => NodeKind::File,
-                        NodeKind::Directory => NodeKind::Directory,
-                        NodeKind::Symlink(_) => NodeKind::Symlink(()),
-                    },
+                    kind: object.node.kind.without_target(),
                 };
                 out.push((listed, object));
             }
@@ -4914,6 +4918,7 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         which: FileRef<'_>,
         surface: ReadSurface,
+        tells: Tells,
     ) -> Result<Option<FileNow>, GatewayError> {
         let tenant_id = who.tenant();
         if surface == ReadSurface::Posix {
@@ -4935,23 +4940,37 @@ impl GatewayOps for InMemoryGateway {
             let comps = self.compositions.as_ref();
             let writes = comps.pending_named(namespace_id, name, key.as_ref());
             if !writes.is_empty() {
-                self.await_incorporated(&writes, until).await?;
+                self.await_incorporated(&writes, most_of(until)).await?;
                 found = find()?;
             }
             let object = found.as_ref().map(|f| f.object.id);
             if let Some(object) = object.filter(|id| comps.awaits_delete(*id)) {
-                self.await_incorporated(&[object], until).await?;
+                self.await_incorporated(&[object], most_of(until)).await?;
                 found = find()?;
             }
         }
-        let Some(FoundFile { file, name, object }) =
-            found.filter(|f| same_tenant(f.object.tenant_id, tenant_id))
-        else {
+        let theirs = |f: &FoundFile| same_tenant(f.object.tenant_id, tenant_id);
+        let mut found = found.filter(theirs);
+        if !confirmed {
+            return match found {
+                None => Ok(None),
+                Some(_) => Err(unconfirmed_namespace(namespace_id)),
+            };
+        }
+        let wants = match tells {
+            Tells::Nothing => None,
+            Tells::Attributes => Some(judge::Wants::Attributes),
+            Tells::Content => Some(judge::Wants::Read),
+        };
+        if let Some(wants) = wants {
+            // Also if nothing is there: a directory that lets nobody through does
+            // not say so.
+            let told = self.told(who, namespace_id, which, found, wants, until);
+            found = told.await?.filter(theirs);
+        }
+        let Some(FoundFile { file, name, object }) = found else {
             return Ok(None);
         };
-        if !confirmed {
-            return Err(unconfirmed_namespace(namespace_id));
-        }
         let kind = match object.node.kind {
             NodeKind::File => NodeKind::File,
             NodeKind::Directory => NodeKind::Directory,
@@ -5130,6 +5149,24 @@ impl GatewayOps for InMemoryGateway {
             written_ms: row.node.at_ms,
         });
         Ok(listed.collect())
+    }
+
+    async fn file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+    ) -> Result<Option<Rights>, GatewayError> {
+        self.rights_on(who, namespace_id, which).await
+    }
+
+    async fn list_directory(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        directory: Option<CompositionId>,
+    ) -> Result<Option<Directory>, GatewayError> {
+        self.directory_for(who, namespace_id, directory).await
     }
 
     async fn list_files(

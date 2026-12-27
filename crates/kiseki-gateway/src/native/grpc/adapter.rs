@@ -386,6 +386,15 @@ impl GatewayDataService for GrpcAdapter {
         self.inner.symlink(&principal, req).await.map(Response::new)
     }
 
+    async fn access(
+        &self,
+        request: Request<np::AccessRequest>,
+    ) -> Result<Response<np::AccessResponse>, Status> {
+        let principal = principal_from_request(&request);
+        let req = request.into_inner();
+        self.inner.access(&principal, req).await.map(Response::new)
+    }
+
     async fn readlink(
         &self,
         request: Request<np::ReadlinkRequest>,

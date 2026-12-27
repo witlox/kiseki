@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -511,7 +511,7 @@
+ /// The same after a change.
+ async fn attr_after(files: &Files, fh: &FileHandle) -> Result<np::Attr, Status> {
+     files.posix_read_floor().await.map_err(refused)?;
+-    let attrs = files.getattr_changed_written(fh).await.map_err(refused)?;
++    let attrs = files.getattr_written(fh).await.map_err(refused)?;
+     Ok(attr(files, fh, &attrs))
+ }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -626,7 +626,7 @@
+             if now.size == 0 {
+                 // The object of an empty file goes when the file is written to, so
+                 // it is not read. That there is nothing in it is content too.
+-                now = self.opened(fh, surface, Tells::Content).await?;
++                now = self.opened(fh, surface, Tells::Nothing).await?;
+             }
+             if now.size == 0 {
+                 return Ok(NfsReadResponse {

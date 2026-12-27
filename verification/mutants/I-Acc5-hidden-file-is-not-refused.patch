@@ -1,0 +1,12 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -846,8 +846,7 @@
+                 Err(e) => return Err(e),
+             }
+         }
+-        // It is there and they may not know of it, so they may not read it either.
+-        Err(libc::EACCES)
++        Err(libc::ENOENT)
+     }
+ 
+     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]

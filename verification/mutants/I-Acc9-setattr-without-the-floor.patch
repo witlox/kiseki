@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -251,7 +251,7 @@
+         | proc::READ
+         | proc::READDIR
+         | proc::READDIRPLUS => Some(1),
+-        proc::SETATTR | proc::CREATE | proc::MKDIR | proc::SYMLINK | proc::REMOVE | proc::RMDIR => {
++        proc::CREATE | proc::MKDIR | proc::SYMLINK | proc::REMOVE | proc::RMDIR => {
+             Some(2)
+         }
+         proc::LINK => Some(3),

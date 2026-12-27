@@ -222,7 +222,7 @@ The streams hold open subscriptions and emit nothing.
 - **GatewayDataService** (`gateway_data.proto`, package
   `kiseki.v1.native`, ADR-042): the native client data path. Covers
   object ops (`PutObject`, `GetObject`, streams, multipart), POSIX-style
-  ops (`PathLookup`, `Getattr`, `Setattr`, `ReadDir`, `Create`, `Mkdir`,
+  ops (`PathLookup`, `Getattr`, `Access`, `Setattr`, `ReadDir`, `Create`, `Mkdir`,
   `Symlink`, `Readlink`, `Unlink`, `Rmdir`, `RenameWithinShard`, `Read`,
   `Write`, `Fsync`; an error's message is the name of an errno),
   leases, `FetchDek` / `BatchFetchDek`, and `GetTopology`.

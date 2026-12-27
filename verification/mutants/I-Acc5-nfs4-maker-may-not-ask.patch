@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2483,7 +2483,7 @@
+     use crate::error::GatewayError as E;
+     let granted = match ctx.access(fh).await {
+         // They made it, so that it is there is no secret. They may do nothing with it.
+-        Err(E::NotFound(_) | E::AccessDenied) if state.made == Some(*fh) => Ok(0),
++        Err(E::NotFound(_) | E::AccessDenied) if false => Ok(0),
+         granted => granted,
+     };
+     let status = match granted {

@@ -392,6 +392,19 @@ impl ServerImpl {
         Ok(np::SymlinkResponse { attr })
     }
 
+    /// What whoever asks may do with it.
+    pub async fn access(
+        &self,
+        principal: &dyn RequestPrincipal,
+        req: np::AccessRequest,
+    ) -> Result<np::AccessResponse, Status> {
+        let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
+        let by = self.admit(principal, control, ns, false).await?;
+        let fh = handle(&by.files, req.node.as_ref())?;
+        let granted = by.files.access(&fh).await.map_err(refused)?;
+        Ok(np::AccessResponse { granted })
+    }
+
     /// Where a symlink leads.
     pub async fn readlink(
         &self,
@@ -511,7 +524,8 @@ async fn attr_now(files: &Files, fh: &FileHandle) -> Result<np::Attr, Status> {
 /// The same after a change.
 async fn attr_after(files: &Files, fh: &FileHandle) -> Result<np::Attr, Status> {
     files.posix_read_floor().await.map_err(refused)?;
-    attr_now(files, fh).await
+    let attrs = files.getattr_changed_written(fh).await.map_err(refused)?;
+    Ok(attr(files, fh, &attrs))
 }
 
 /// The same after the size was set. "Ask again" is no answer to that: another

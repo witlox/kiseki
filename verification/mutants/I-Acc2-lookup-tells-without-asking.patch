@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -537,7 +537,7 @@
+     /// What has the name, for whoever asks.
+     async fn seen_at(&self, name: &str) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
+         let which = FileRef::Name(name);
+-        let now = self.find(which, ReadSurface::PosixFloorMet, Tells::Attributes);
++        let now = self.find(which, ReadSurface::PosixFloorMet, Tells::Nothing);
+         Ok(now.await?.as_ref().map(seen))
+     }
+ 

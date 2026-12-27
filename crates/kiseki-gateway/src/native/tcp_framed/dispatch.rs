@@ -258,6 +258,9 @@ pub async fn dispatch_verb(
         "symlink" => unary_verb!("symlink", req_meta, |req: np::SymlinkRequest| {
             server.symlink(principal, req)
         }),
+        "access" => unary_verb!("access", req_meta, |req: np::AccessRequest| {
+            server.access(principal, req)
+        }),
         "readlink" => unary_verb!("readlink", req_meta, |req: np::ReadlinkRequest| {
             server.readlink(principal, req)
         }),

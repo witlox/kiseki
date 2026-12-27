@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -271,7 +271,7 @@
+         };
+         let removes = |directory| below(Right::Delete, &inherited(&there.list, directory));
+         let has = |right: &Right| match right {
+-            Right::Delete if there.directory => removes(false) || removes(true),
++            Right::Delete if there.directory => removes(false),
+             Right::Add if there.directory => below(Right::Add, &there.list),
+             right => self.has_it(*right),
+         };

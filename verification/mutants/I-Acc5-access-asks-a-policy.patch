@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -256,7 +256,7 @@
+         };
+         let lists = NamespaceRights {
+             list: self.namespace.list.clone(),
+-            policy: None,
++            policy: self.namespace.policy.clone(),
+         };
+         let below = |right, list: &[Entry]| {
+             let mut way: Vec<&[Entry]> = self.directories.iter().map(|d| &*d.list).collect();

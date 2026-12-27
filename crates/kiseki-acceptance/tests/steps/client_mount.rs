@@ -86,12 +86,18 @@ impl Drop for ClientMount {
     }
 }
 
+impl ClientMount {
+    pub(super) fn path(&self) -> PathBuf {
+        self.dir.path().to_path_buf()
+    }
+}
+
 fn mount(w: &KisekiWorld) -> &ClientMount {
     w.client_mounts.first().expect("no client mount")
 }
 
 /// Run `f` off the async workers: it waits for the mount.
-async fn on_mount<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) async fn on_mount<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::time::timeout(Duration::from_secs(30), tokio::task::spawn_blocking(f))
         .await
         .expect("the mount did not answer within 30 s")
@@ -201,9 +207,21 @@ fn native_port(w: &KisekiWorld) -> u16 {
 
 /// Mount node 1 as `tenant`, with a certificate for it.
 async fn mount_as(w: &KisekiWorld, tenant: uuid::Uuid) -> ClientMount {
+    mount_bucket(w, 1, tenant, "default").await
+}
+
+/// Mount `bucket` from node `node` as `tenant`, with a certificate for it.
+pub(super) async fn mount_bucket(
+    w: &KisekiWorld,
+    node: u64,
+    tenant: uuid::Uuid,
+    bucket: &str,
+) -> ClientMount {
     let (dir, [ca, cert, key]) = certificate(w, tenant);
     let args = ["--ca", &ca, "--cert", &cert, "--key", &key];
-    let mut mount = try_mount(native_port(w), &args, &[])
+    let args = [&args[..], &["--namespace", bucket]].concat();
+    let port = tls_cluster(w).node(node).ports.native_tcp;
+    let mut mount = try_mount(port, &args, &[])
         .await
         .unwrap_or_else(|why| panic!("no mount over TLS: {why}"));
     mount.certs = Some(dir);

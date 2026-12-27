@@ -1,14 +1,12 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -381,7 +381,10 @@
-                 let now = self.find(FileRef::Id(file), surface).await?;
+@@ -579,7 +579,8 @@
+                 let now = self.find(FileRef::Id(file), surface, tells).await?;
                  // One can be made up from a directory's.
                  let now = now.filter(|now| now.kind == NodeKind::File);
 -                now.ok_or_else(gone)
-+                let there = self.gateway.object_size(self.tenant_id, self.namespace_id, file).await; // MUTANT
-+                let there = there.ok().flatten();
-+                now.or(there.map(|size| FileNow { file, name: String::new(), object: file, kind: NodeKind::File, size, verifier: None, at_ms: 0 }))
-+                    .ok_or_else(gone)
++                let made_up = FileNow { file, name: String::new(), object: file, kind: NodeKind::File, size: 0, verifier: None, at_ms: 0 };
++                now.or(Some(made_up)).ok_or_else(gone)
              }
              Some(_) => Err(GatewayError::ProtocolError("expected file handle".into())),
              None => Err(GatewayError::ProtocolError("stale file handle".into())),

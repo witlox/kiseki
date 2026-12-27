@@ -251,7 +251,9 @@ const fn floor_refusal_attrs(procedure: u32) -> Option<usize> {
         | proc::READ
         | proc::READDIR
         | proc::READDIRPLUS => Some(1),
-        proc::CREATE | proc::MKDIR | proc::SYMLINK | proc::REMOVE | proc::RMDIR => Some(2),
+        proc::SETATTR | proc::CREATE | proc::MKDIR | proc::SYMLINK | proc::REMOVE | proc::RMDIR => {
+            Some(2)
+        }
         proc::LINK => Some(3),
         proc::RENAME => Some(4),
         _ => None,
@@ -534,12 +536,18 @@ async fn reply_create<G: GatewayOps>(
         Ok(path) => path,
         Err(e) => return failed(w, path_failure(&e), 2),
     };
-    match ctx.open_or_create(&path, how).await {
-        Ok(new_fh) => {
+    match ctx.open_or_make((&path).into(), how).await {
+        Ok((new_fh, new)) => {
+            // Who made it is shown it (ADR-059 D6).
+            let attrs = if new {
+                ctx.getattr_changed(&new_fh).await
+            } else {
+                ctx.getattr(&new_fh).await
+            };
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
             w.write_opaque(&new_fh);
-            w.write_bool(false); // post-op
+            write_post_op(&mut w, attrs.ok().as_ref());
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
@@ -784,14 +792,17 @@ async fn reply_access<G: GatewayOps>(
 
     let requested = reader.read_u32().unwrap_or(0x3F);
 
-    match ctx.access(&fh) {
+    match ctx.access(&fh).await {
         Ok(granted) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(false); // post-op attrs
             w.write_u32(granted & requested); // only grant what was requested
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_BADHANDLE);
+        Err(e) => {
+            w.write_u32(match ctx.handles.kind(&fh) {
+                Some(_) => open_failure(&e),
+                None => status::NFS3ERR_BADHANDLE,
+            });
             w.write_bool(false);
         }
     }
@@ -832,7 +843,7 @@ async fn reply_readlink<G: GatewayOps>(
             w.write_bool(false);
         }
         Err(e) => {
-            w.write_u32(io_or_retry(&e));
+            w.write_u32(open_failure(&e));
             w.write_bool(false);
         }
     }
@@ -863,13 +874,12 @@ async fn reply_mkdir<G: GatewayOps>(
         Err(e) => return failed(w, path_failure(&e), 2),
     };
     match ctx.mkdir(&path).await {
-        Ok((new_fh, _attrs)) => {
+        Ok((new_fh, attrs)) => {
             w.write_u32(status::NFS3_OK);
             // post_op_fh3: handle follows = true + handle
             w.write_bool(true);
             w.write_opaque(&new_fh);
-            // post-op attrs
-            w.write_bool(false);
+            write_post_op(&mut w, Some(&attrs));
             // dir wcc
             w.write_bool(false); // pre
             w.write_bool(false); // post
@@ -908,11 +918,11 @@ async fn reply_symlink<G: GatewayOps>(
         Err(e) => return failed(w, path_failure(&e), 2),
     };
     match ctx.symlink(&path, &target).await {
-        Ok((new_fh, _attrs)) => {
+        Ok((new_fh, attrs)) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
             w.write_opaque(&new_fh);
-            w.write_bool(false); // post-op attrs
+            write_post_op(&mut w, Some(&attrs));
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
@@ -1046,13 +1056,16 @@ async fn reply_pathconf<G: GatewayOps>(
     };
 
     w.write_u32(status::NFS3_OK);
-    let attrs = ctx.getattr(&fh).await;
-    // Attributes of a file that is gone, or that this node cannot confirm, are
-    // left out, not made up. The
-    // mount root's need no store, so a mount never sees this.
+    let attrs = match ctx.posix_read_floor().await {
+        Ok(()) => ctx.getattr(&fh).await,
+        Err(e) => Err(e),
+    };
+    // Attributes of a file that is gone, that the client may not see, or that this
+    // node cannot confirm are left out, not made up.
     if matches!(
         attrs,
         Err(crate::error::GatewayError::ServiceUnavailable(_)
+            | crate::error::GatewayError::AccessDenied
             | crate::error::GatewayError::NotFound(_))
     ) {
         w.write_bool(false);
@@ -1070,6 +1083,14 @@ async fn reply_pathconf<G: GatewayOps>(
 
     write_pathconf_limits(&mut w);
     w.into_bytes()
+}
+
+/// `post_op_attr`.
+fn write_post_op(w: &mut XdrWriter, attrs: Option<&crate::nfs_ops::NfsAttrs>) {
+    w.write_bool(attrs.is_some());
+    if let Some(attrs) = attrs {
+        write_fattr3(w, attrs);
+    }
 }
 
 fn write_fattr3(w: &mut XdrWriter, attrs: &crate::nfs_ops::NfsAttrs) {

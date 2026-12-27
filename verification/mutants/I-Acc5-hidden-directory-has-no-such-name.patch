@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1669,7 +1669,7 @@
+         let fh = FileHandle::try_from(dir).map_err(|_| gone())?;
+         // Before anything is said of the name: who may not know of the directory is
+         // told that it is gone, whatever they ask for in it.
+-        let dir = self.directory(&fh, Tells::Attributes).await?;
++        let dir = self.directory(&fh, Tells::Nothing).await?;
+         if !is_name(name) {
+             return Err(GatewayError::InvalidArgument("not a name".into()));
+         }

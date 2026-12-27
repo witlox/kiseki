@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -296,7 +296,7 @@
-     /// Get attributes for a file handle.
-     pub async fn getattr(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
-         if self.handles.is_directory(fh) {
--            self.directory(fh).await?;
-+            let _ = self.directory(fh).await; // MUTANT
-             return Ok(directory_attrs(fh));
-         }
-         let now = match self.handles.kind(fh) {
+@@ -466,7 +466,7 @@
+             }
+             Some(HandleKind::Directory(id)) => {
+                 let now = node(id).await?.filter(is_directory);
+-                return now.map(|_| directory_attrs(fh)).ok_or_else(gone);
++                return Ok(now.map_or_else(|| directory_attrs(fh), |_| directory_attrs(fh)));
+             }
+             Some(HandleKind::Symlink(id)) => {
+                 let now = node(id).await?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -539,7 +539,7 @@
+     match ctx.open_or_make((&path).into(), how).await {
+         Ok((new_fh, new)) => {
+             // Who made it is shown it (ADR-059 D6).
+-            let attrs = if new {
++            let attrs = if new || true {
+                 ctx.getattr_changed(&new_fh).await
+             } else {
+                 ctx.getattr(&new_fh).await

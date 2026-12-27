@@ -11,11 +11,13 @@ use tokio::sync::oneshot;
 #[path = "common/hydrate.rs"]
 #[allow(dead_code)]
 mod hydrate;
+#[path = "common/lists.rs"]
+mod lists;
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
-use kiseki_common::rights::{Identity, Requester};
+use kiseki_common::rights::{Identity, Requester, Rights};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::node::{NamedChange, NodeCreate};
@@ -29,8 +31,8 @@ use kiseki_gateway::native::{ServerImpl, SigningKeys};
 use kiseki_gateway::nfs::NfsGateway;
 use kiseki_gateway::nfs_ops::NfsContext;
 use kiseki_gateway::ops::{
-    FileNow, FileRef, GatewayOps, ListedFile, ReadRequest, ReadResponse, ReadSurface, Sends,
-    WriteRequest, WriteResponse, WriteSurface,
+    Directory, FileNow, FileRef, GatewayOps, ListedFile, ReadRequest, ReadResponse, ReadSurface,
+    Sends, Tells, WriteRequest, WriteResponse, WriteSurface,
 };
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
@@ -295,6 +297,16 @@ impl Mount {
         Ok(synced.verifier)
     }
 
+    async fn access(&self, node: Option<np::Node>) -> Answer<u32> {
+        let req = np::AccessRequest {
+            control: self.control(),
+            namespace_id: ns(),
+            node,
+        };
+        let (answer, _): (np::AccessResponse, _) = self.call("access", &req, &[]).await?;
+        Ok(answer.granted)
+    }
+
     async fn read(&self, node: Option<np::Node>, offset: u64, length: u64) -> Answer<Vec<u8>> {
         let req = np::ReadRequest {
             control: self.control(),
@@ -485,6 +497,47 @@ async fn a_refusal_says_why() {
     is(m.list_of(wrong(NodeKind::Directory)).await, "ESTALE");
     is(m.readlink(wrong(NodeKind::Symlink)).await, "ESTALE");
     is(m.getattr(wrong(NodeKind::Unspecified)).await, "EINVAL");
+}
+
+/// @lemma I-Acc2, I-Acc5. A native request names nobody yet, so what is for anyone
+/// counts. Whoever may only put something in is told what they made, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_is_shown_what_its_user_may_see() {
+    use kiseki_common::rights::{Right, Who};
+    use lists::{entry, ALL_OF_IT};
+    let [m, _] = servers();
+    let shown = m.create(root(), "shown", CreateMode::Open, 0).await;
+    let link = m.symlink("link", "target").await.unwrap().node;
+    let anyone = |right| entry(Who::Anyone, right, ALL_OF_IT);
+    let lets = [Right::Pass, Right::Add, Right::Write].map(anyone);
+    let rights = lists::Kept::stored(lets.to_vec());
+    m.gateway.set_rights_source(Arc::clone(&rights) as _);
+
+    let made = m.create(root(), "f", CreateMode::Exclusive, 1).await;
+    let f = made.unwrap().node;
+    assert_eq!(m.set_size(f.clone(), 5).await.unwrap().size, 5);
+    for node in [f, shown.unwrap().node] {
+        is(m.getattr(node.clone()).await, "ESTALE");
+        is(m.read(node, 0, 9).await, "ESTALE");
+    }
+    is(m.readlink(link.clone()).await, "ESTALE");
+    is(m.lookup(root(), "f").await, "ENOENT");
+    is(m.list_of(root()).await, "EACCES");
+
+    let sees = [Right::Pass, Right::List].map(anyone);
+    let stored = kiseki_common::rights::Source::Stored;
+    rights.set(Some((sees.to_vec(), stored)));
+    assert_eq!(m.lookup(root(), "shown").await.unwrap().size, 0);
+    assert_eq!(m.list(root()).await.len(), 3);
+    is(m.readlink(link).await, "EACCES");
+    let shown = m.lookup(root(), "f").await.unwrap().node;
+    is(m.read(shown.clone(), 0, 9).await, "EACCES");
+    // MODIFY and EXTEND: it was made while anyone could write.
+    assert_eq!(m.access(shown.clone()).await.unwrap(), 0x0C);
+    // A directory READ, LOOKUP and EXECUTE: `list` and `pass`.
+    assert_eq!(m.access(root()).await.unwrap(), 0x23);
+    rights.set(Some((lets.to_vec(), stored)));
+    is(m.access(shown).await, "ESTALE");
 }
 
 /// @lemma I-T1. Another tenant gets nothing with its own certificate and
@@ -713,8 +766,25 @@ impl GatewayOps for Lossy {
         n: NamespaceId,
         w: FileRef<'_>,
         s: ReadSurface,
+        tells: Tells,
     ) -> Result<Option<FileNow>, GatewayError> {
-        self.inner.file_now(t, n, w, s).await
+        self.inner.file_now(t, n, w, s, tells).await
+    }
+    async fn file_rights(
+        &self,
+        t: &Requester,
+        n: NamespaceId,
+        w: FileRef<'_>,
+    ) -> Result<Option<Rights>, GatewayError> {
+        self.inner.file_rights(t, n, w).await
+    }
+    async fn list_directory(
+        &self,
+        t: &Requester,
+        n: NamespaceId,
+        d: Option<CompositionId>,
+    ) -> Result<Option<Directory>, GatewayError> {
+        self.inner.list_directory(t, n, d).await
     }
     async fn list_files(
         &self,

@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -434,9 +434,7 @@
+                 continue;
+             }
+             match may_list(who, &counts.now.rights, &below) {
+-                Verdict::Yes => {}
+-                Verdict::Refused => return Err(GatewayError::AccessDenied),
+-                Verdict::NotThere => return Ok(None),
++                Verdict::Yes | Verdict::Refused | Verdict::NotThere => {}
+             }
+             let theirs = |there: &There| same_tenant(there.object.tenant_id, who.tenant());
+             let files = below.things.into_iter();

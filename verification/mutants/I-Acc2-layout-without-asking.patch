@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -600,7 +600,7 @@
+         } else {
+             ReadSurface::PosixFloorMet
+         };
+-        let now = self.opened(fh, floor, Tells::Content).await?;
++        let now = self.opened(fh, floor, Tells::Nothing).await?;
+         // An empty file has nothing to read, and its first write replaces the
+         // object.
+         if now.size == 0 {

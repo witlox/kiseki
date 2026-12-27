@@ -533,7 +533,7 @@ mod nfs_tests {
     async fn nfs3_access_grants_all() {
         let ctx = setup_nfs_ctx();
         let root_fh = ctx.handles.root_handle();
-        let bits = ctx.access(&root_fh).unwrap();
+        let bits = ctx.access(&root_fh).await.unwrap();
         assert_eq!(bits, 0x3F); // all access bits
     }
 
@@ -553,7 +553,7 @@ mod nfs_tests {
         let bogus_fh = [0xDEu8; 32];
         assert!(ctx.getattr(&bogus_fh).await.is_err());
         assert!(ctx.read(&bogus_fh, 0, 100).await.is_err());
-        assert!(ctx.access(&bogus_fh).is_err());
+        assert!(ctx.access(&bogus_fh).await.is_err());
     }
 
     /// GH #36 — NFS REMOVE must reclaim the composition + decrement

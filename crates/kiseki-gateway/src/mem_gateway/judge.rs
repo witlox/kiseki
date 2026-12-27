@@ -2,7 +2,9 @@
 //! ADR-059 D6). What a right is and who has one, [`granted`] says; this says which
 //! rights an operation needs, and on what.
 
-use kiseki_common::rights::{granted, inherited, Entry, NamespaceRights, Place, Requester, Right};
+use kiseki_common::rights::{
+    granted, inherited, Entry, NamespaceRights, Place, Requester, Right, Rights,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -233,6 +235,50 @@ impl<'a> Judge<'a> {
         !made || self.has_it(Right::Pass)
     }
 
+    /// What the requester may do with what has the name. Of a directory, `Delete` is
+    /// that they may remove what gets its rights from it, a file or a directory. What
+    /// has a list of its own may still let them. A policy is asked about the name that
+    /// is made or removed, which nobody has said here, so `Add` and `Delete` of a
+    /// directory are by the lists alone. The change itself is judged by all that counts.
+    #[must_use]
+    pub fn rights(&self) -> Rights {
+        const ALL: [Right; 7] = [
+            Right::Read,
+            Right::Write,
+            Right::Delete,
+            Right::List,
+            Right::Add,
+            Right::Pass,
+            Right::ChangeRights,
+        ];
+        let Some(there) = self.there.as_ref().filter(|_| self.shut().is_none()) else {
+            return Rights::of(&[]);
+        };
+        let lists = NamespaceRights {
+            list: self.namespace.list.clone(),
+            policy: None,
+        };
+        let below = |right, list: &[Entry]| {
+            let mut way: Vec<&[Entry]> = self.directories.iter().map(|d| &*d.list).collect();
+            if !self.name.is_empty() {
+                way.push(&there.list);
+            }
+            let place = Place::In {
+                list,
+                directories: &way,
+            };
+            granted(self.who, right, place, &lists, &there.name)
+        };
+        let removes = |directory| below(Right::Delete, &inherited(&there.list, directory));
+        let has = |right: &Right| match right {
+            Right::Delete if there.directory => removes(false) || removes(true),
+            Right::Add if there.directory => below(Right::Add, &there.list),
+            right => self.has_it(*right),
+        };
+        let has: Vec<Right> = ALL.into_iter().filter(has).collect();
+        Rights::of(&has)
+    }
+
     /// Whether the requester may know that `thing` is there.
     fn may_know(&self, thing: &Thing, depth: usize) -> bool {
         self.has(Right::Read, &thing.list, depth, &thing.name)
@@ -361,20 +407,36 @@ pub fn things_shown(
     Ok(below.things)
 }
 
-/// For each thing whether it is shown.
-fn shown(
-    who: &Requester,
-    namespace: &NamespaceRights,
-    below: &Below,
-) -> Result<Vec<bool>, Verdict> {
+/// Whether `who` may see the names of what is in the directory that `below` is a look
+/// at, without their sizes and times.
+#[must_use]
+pub fn may_list(who: &Requester, namespace: &NamespaceRights, below: &Below) -> Verdict {
+    at_listed(who, namespace, below).says(Wants::Names)
+}
+
+/// At the directory whose names are listed.
+fn at_listed<'a>(
+    who: &'a Requester,
+    namespace: &'a NamespaceRights,
+    below: &'a Below,
+) -> Judge<'a> {
     let listed = below.prefix.rfind('/').map_or("", |at| &below.prefix[..at]);
     let (above, itself): (Vec<_>, Vec<_>) = {
         let directories = below.directories.iter().cloned();
         directories.partition(|(name, _)| name != listed)
     };
     let itself = itself.first().map(|(_, there)| there);
-    let listed_from = below.prefix.rfind('/').map_or(0, |at| at + 1);
-    let judge = Judge::on(who, namespace, way(namespace, &above), listed, itself);
+    Judge::on(who, namespace, way(namespace, &above), listed, itself)
+}
+
+/// For each thing whether it is shown.
+fn shown(
+    who: &Requester,
+    namespace: &NamespaceRights,
+    below: &Below,
+) -> Result<Vec<bool>, Verdict> {
+    let judge = at_listed(who, namespace, below);
+    let (listed, listed_from) = (judge.name, below.prefix.rfind('/').map_or(0, |at| at + 1));
     match judge.says(Wants::Names) {
         // Their names are no secret, but what they are.
         Verdict::Yes if !judge.lets_in() => return Err(Verdict::Refused),

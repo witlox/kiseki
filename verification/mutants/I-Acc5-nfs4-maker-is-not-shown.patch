@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1074,7 +1074,7 @@
+             ..crate::nfs_ops::directory_attrs(&fh)
+         }
+     } else {
+-        let attrs = if state.made == Some(fh) {
++        let attrs = if false {
+             ctx.getattr_changed(&fh).await
+         } else {
+             ctx.getattr(&fh).await

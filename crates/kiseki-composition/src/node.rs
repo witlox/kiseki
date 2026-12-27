@@ -20,6 +20,17 @@ pub enum NodeKind<T> {
     Symlink(T),
 }
 
+impl<T> NodeKind<T> {
+    /// What it is, without where a symlink leads.
+    pub fn without_target(&self) -> NodeKind<()> {
+        match self {
+            Self::File => NodeKind::File,
+            Self::Directory => NodeKind::Directory,
+            Self::Symlink(_) => NodeKind::Symlink(()),
+        }
+    }
+}
+
 /// What must hold for the name when the log reaches the Create. The hydrator
 /// judges it, so every node decides alike. This needs the namespace's names
 /// in one shard.

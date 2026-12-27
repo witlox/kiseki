@@ -42,6 +42,7 @@ service GatewayDataService {
   // ===== POSIX verbs (partial-visible-on-fsync) =====
   rpc PathLookup(PathLookupRequest) returns (PathLookupResponse);
   rpc Getattr(GetattrRequest) returns (GetattrResponse);
+  rpc Access(AccessRequest) returns (AccessResponse);
   rpc Setattr(SetattrRequest) returns (SetattrResponse);
   rpc ReadDir(ReadDirRequest) returns (ReadDirResponse);
   rpc Create(CreateRequest) returns (CreateResponse);
@@ -706,6 +707,19 @@ message SymlinkRequest {
 
 message SymlinkResponse {
   Attr attr = 1;
+}
+
+// What whoever asks may do with a file or directory (ADR-059 D6). A client asks when
+// a program opens a file: the kernel tells of a refusal to read as an I/O error.
+message AccessRequest {
+  ControlFields control = 1;
+  kiseki.v1.NamespaceId namespace_id = 2;
+  Node node = 3;
+}
+
+message AccessResponse {
+  // The ACCESS bits of RFC 1813 section 3.3.4.
+  uint32 granted = 1;
 }
 
 message ReadlinkRequest {

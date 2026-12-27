@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -237,7 +237,7 @@
+                 return Ok(None);
+             };
+             let look = self.look(counts, &found.name, until).await?;
+-            if is_at(look.there.as_ref(), file) {
++            if is_at(look.there.as_ref(), file) || true {
+                 return Ok(Some(look));
+             }
+         }

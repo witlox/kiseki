@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2469,7 +2469,7 @@
+         Ok(granted) => {
+             w.write_u32(nfs4_status::NFS4_OK);
+             // What this server can tell of, not what it grants (RFC 8881 §18.1.3).
+-            w.write_u32(requested & crate::nfs_ops::ACCESS_ALL); // supported
++            w.write_u32(requested & granted); // supported
+             w.write_u32(requested & granted); // access
+             nfs4_status::NFS4_OK
+         }

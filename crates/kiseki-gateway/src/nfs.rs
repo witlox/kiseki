@@ -167,8 +167,39 @@ impl<G: GatewayOps> NfsGateway<G> {
         namespace_id: NamespaceId,
         which: crate::ops::FileRef<'_>,
         surface: crate::ops::ReadSurface,
+        tells: crate::ops::Tells,
     ) -> Result<Option<crate::ops::FileNow>, GatewayError> {
-        self.inner.file_now(who, namespace_id, which, surface).await
+        let now = self
+            .inner
+            .file_now(who, namespace_id, which, surface, tells);
+        now.await
+    }
+
+    /// See [`GatewayOps::file_rights`].
+    ///
+    /// # Errors
+    /// `AccessDenied`, or this node cannot answer.
+    pub async fn file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: crate::ops::FileRef<'_>,
+    ) -> Result<Option<kiseki_common::rights::Rights>, GatewayError> {
+        self.inner.file_rights(who, namespace_id, which).await
+    }
+
+    /// See [`GatewayOps::list_directory`].
+    ///
+    /// # Errors
+    /// `AccessDenied`, or this node cannot answer.
+    pub async fn list_directory(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        directory: Option<kiseki_common::ids::CompositionId>,
+    ) -> Result<Option<crate::ops::Directory>, GatewayError> {
+        let listed = self.inner.list_directory(who, namespace_id, directory);
+        listed.await
     }
 
     /// See [`GatewayOps::list_files`].

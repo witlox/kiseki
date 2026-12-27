@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -444,7 +444,7 @@
+ 
+     /// Get attributes for a file handle.
+     pub async fn getattr(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
+-        self.attributes(fh, Tells::Attributes).await
++        self.attributes(fh, Tells::Nothing).await
+     }
+ 
+     /// The same for the answer to a change of `fh`, which its maker is told

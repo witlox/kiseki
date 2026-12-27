@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::locks::LockOrDie;
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{Requester, Rights};
 use kiseki_composition::hydration_signal::KeptOutcome;
 use kiseki_log::intent::PerspectiveSeq;
 
@@ -32,6 +32,20 @@ pub struct FileNow {
     pub at_ms: u64,
 }
 
+/// What the answer of [`GatewayOps::file_now`] tells a client. The one who asks
+/// needs the right to it (ADR-059 D6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tells {
+    /// That it is there, its size, its times.
+    Attributes,
+    /// The content: where a symlink leads, that a file is empty, which object to
+    /// read.
+    Content,
+    /// Nothing: the server looks for itself, on the way to something that is
+    /// asked for by itself.
+    Nothing,
+}
+
 /// How a caller of [`GatewayOps::file_now`] knows the file.
 #[derive(Clone, Copy, Debug)]
 pub enum FileRef<'a> {
@@ -39,6 +53,15 @@ pub enum FileRef<'a> {
     Id(CompositionId),
     /// By its name.
     Name(&'a str),
+}
+
+/// The answer of [`GatewayOps::list_directory`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Directory {
+    /// Its path from the namespace root, which is empty for the root itself.
+    pub path: String,
+    /// What is in it, by the names in their order. Nothing of what is further down.
+    pub files: Vec<ListedFile>,
 }
 
 /// An entry of [`GatewayOps::list_files`].
@@ -702,22 +725,60 @@ pub trait GatewayOps: Send + Sync {
 
     /// What a file id or a name leads to now, after the read floor of `surface`.
     /// Finds directories and symlinks too. `None`: it does not exist, or no
-    /// longer.
+    /// longer, or `who` may not know of it.
     ///
     /// # Errors
-    /// `ServiceUnavailable`: this node does not know yet.
+    /// `ServiceUnavailable`: this node does not know yet. `AccessDenied`: `who` has
+    /// no right to what the answer `tells`.
     async fn file_now(
         &self,
         who: &Requester,
         namespace_id: NamespaceId,
         which: FileRef<'_>,
         surface: ReadSurface,
+        tells: Tells,
     ) -> Result<Option<FileNow>, GatewayError> {
-        let _ = (who, namespace_id, which, surface);
+        let _ = (who, namespace_id, which, surface, tells);
         Ok(None)
     }
 
-    /// [`Self::list_named`] of everything, with directories and symlinks.
+    /// What `who` may do with a file or a directory, for a caller that has met the
+    /// read floor. The name of the namespace's root is empty. For a directory,
+    /// `Delete` says whether they may remove what gets its rights from it. `None`: it
+    /// is not there, or they may not know of it.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: this node does not know. `AccessDenied`: they may not see
+    /// its attributes, and may know that it is there.
+    async fn file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+    ) -> Result<Option<Rights>, GatewayError> {
+        let _ = (who, namespace_id, which);
+        Ok(None)
+    }
+
+    /// What is in a directory, `None` for the namespace's root, as far as `who` may
+    /// see it. The caller has met the read floor. The answer is `None` if it is not
+    /// there, or if they may not know of it.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: this node does not know. `AccessDenied`: they may not
+    /// list it, and may know that it is there.
+    async fn list_directory(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        directory: Option<CompositionId>,
+    ) -> Result<Option<Directory>, GatewayError> {
+        let _ = (who, namespace_id, directory);
+        Ok(None)
+    }
+
+    /// All that has a name, whoever may see it: for the server itself, which shows
+    /// it to nobody but the tenant's admin.
     async fn list_files(
         &self,
         who: &Requester,
@@ -1105,8 +1166,27 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
         namespace_id: NamespaceId,
         which: FileRef<'_>,
         surface: ReadSurface,
+        tells: Tells,
     ) -> Result<Option<FileNow>, GatewayError> {
-        (**self).file_now(who, namespace_id, which, surface).await
+        (**self)
+            .file_now(who, namespace_id, which, surface, tells)
+            .await
+    }
+    async fn file_rights(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        which: FileRef<'_>,
+    ) -> Result<Option<Rights>, GatewayError> {
+        (**self).file_rights(who, namespace_id, which).await
+    }
+    async fn list_directory(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        directory: Option<CompositionId>,
+    ) -> Result<Option<Directory>, GatewayError> {
+        (**self).list_directory(who, namespace_id, directory).await
     }
     async fn list_files(
         &self,
