@@ -81,6 +81,8 @@ pub struct KisekiMetrics {
 
     /// Phase 18g — native streams refused at the per-tenant cap (I-NG11).
     pub native_stream_cap_rejected_total: prometheus::IntCounter,
+    /// Native requests whose token does not hold (ADR-059 D3).
+    pub native_tokens_refused_total: prometheus::IntCounter,
     /// I-NG19 / ADR-042 §12 — native writes accepted without `workflow_ref`.
     pub native_writes_unattributed_total: IntCounterVec,
 
@@ -412,6 +414,14 @@ impl KisekiMetrics {
             .register(Box::new(stale_leader_redirects_total.clone()))
             .expect("register");
 
+        let native_tokens_refused_total = prometheus::IntCounter::new(
+            "kiseki_native_tokens_refused_total",
+            "Requests on the native API whose identity token does not hold (ADR-059)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(native_tokens_refused_total.clone()))
+            .expect("register");
         let native_stream_cap_rejected_total = prometheus::IntCounter::new(
             "kiseki_native_stream_cap_rejected_total",
             "I-NG11 — native streaming writes refused at the per-tenant concurrent-stream cap",
@@ -787,6 +797,7 @@ impl KisekiMetrics {
             gateway_workflow_ref_writes_total,
             stale_leader_redirects_total,
             native_stream_cap_rejected_total,
+            native_tokens_refused_total,
             native_writes_unattributed_total,
             pool_capacity_total,
             pool_capacity_used,

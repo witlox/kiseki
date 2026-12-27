@@ -30,6 +30,7 @@ pub mod access_keys;
 pub mod commands;
 pub mod current;
 pub mod hold_registry;
+mod identities;
 pub mod merges;
 pub mod metrics;
 pub(crate) mod opener;

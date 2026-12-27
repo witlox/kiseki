@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -797,7 +797,7 @@
+@@ -957,7 +957,7 @@
              return false;
          }
-         let since = stored.remove(&(self.who.clone(), file, edit.hash()));
+         let since = stored.remove(&(self.who.whose(), file, edit.hash()));
 -        since.is_some_and(|since| since.elapsed() < REPEATED_WITHIN)
-+        since.is_some() // MUTANT
++        since.is_some()
      }
  
      /// The version of the file to change: it is there, and not too large.

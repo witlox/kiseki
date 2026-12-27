@@ -187,15 +187,17 @@ Kerberos (RPCSEC_GSS) is not a credential of the specification.
 ## Second-stage authentication via tenant IdP (I-Auth2)
 
 **Being built.** The tenant's admin can say which providers count
-([`kiseki-admin identity-provider`](../api/cli.md#identity-provider)). No surface takes a
-token yet.
+([`kiseki-admin identity-provider`](../api/cli.md#identity-provider)). The native API takes
+their tokens, beside the tenant's certificate: over gRPC as `authorization: Bearer <token>`,
+over framed TCP in a frame of its own (`show_token`). A token that does not hold is refused
+with "unauthenticated". No client of Kiseki sends one yet, and S3 and NFS take none.
 
 > **Warning — inside a tenant nobody is told apart.** Every operation asks for
 > rights that the tenant's admin sets
-> ([`kiseki-admin rights`](../api/cli.md#rights)), but no request can show yet
-> who makes it. So whoever has any credential of a tenant (an access key, a
-> certificate, or a network connection where a surface has no TLS) has what the
-> lists give `anyone`. In a bucket without a list that is everything but
+> ([`kiseki-admin rights`](../api/cli.md#rights)), but only a request on the native
+> API can show who makes it, with a token. On every other surface whoever has any
+> credential of a tenant (an access key, a certificate, or a network connection where a
+> surface has no TLS) has what the lists give `anyone`. In a bucket without a list that is everything but
 > changing rights. The owner and mode that NFS and FUSE show are not stored and
 > not enforced. Identities are being built
 > ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).

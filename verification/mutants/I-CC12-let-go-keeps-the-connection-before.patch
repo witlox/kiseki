@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -322,7 +322,7 @@
+         for slot in self.slots.iter() {
+             slot.client.read().give_up();
+             if let Some(before) = slot.before.lock().upgrade() {
+-                before.give_up();
++                drop(before);
+             }
+         }
+     }

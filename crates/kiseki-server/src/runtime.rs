@@ -3493,6 +3493,7 @@ pub async fn run_main(
     let master_key_ready_for_health = Arc::clone(&master_key_ready);
     // Phase 18g: kept for the native server, built after `metrics` moves.
     let native_stream_cap_rejected = metrics.native_stream_cap_rejected_total.clone();
+    let native_tokens_refused = metrics.native_tokens_refused_total.clone();
     let native_writes_unattributed = metrics.native_writes_unattributed_total.clone();
     tokio::spawn(async move {
         if let Err(e) = crate::metrics::run_metrics_server(
@@ -4542,6 +4543,7 @@ pub async fn run_main(
         // I-NG23: lease grants and releases are recorded.
         .with_audit(Arc::clone(&audit_for_ui))
         .with_stream_cap_rejected_counter(native_stream_cap_rejected)
+        .with_tokens_refused_counter(native_tokens_refused)
         // I-NG19: the default policy counts unattributed writes. No tenant
         // requires workflow_ref until the tenant store carries the flag (D34a).
         .with_unattributed_writes_counter(native_writes_unattributed),

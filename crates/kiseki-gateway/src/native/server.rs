@@ -28,10 +28,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kiseki_audit::{audit_text, AuditText, Principal, Reported};
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{Identity, Requester, CERTIFICATE_ISSUER};
 use kiseki_proto::v1::native as np;
 use tonic::Status;
 
@@ -68,6 +69,8 @@ pub struct ServerImpl {
     /// `kiseki_native_stream_cap_rejected_total`: streams refused at the
     /// cap (Phase 18g). `None` in tests that do not wire metrics.
     stream_cap_rejected: Option<prometheus::IntCounter>,
+    /// `kiseki_native_tokens_refused_total`: requests whose token does not hold.
+    tokens_refused: Option<prometheus::IntCounter>,
     /// I-NG19 / ADR-042 §12: tenants whose `workflow_ref_required_for_writes`
     /// is set. Empty in production until the tenant store carries the
     /// field (owed, D34a); every tenant then has the default policy.
@@ -135,6 +138,7 @@ impl ServerImpl {
             stream_caps: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             max_streams_per_tenant: 256,
             stream_cap_rejected: None,
+            tokens_refused: None,
             workflow_ref_required: std::collections::HashSet::new(),
             unattributed_writes: None,
             audit: None,
@@ -183,15 +187,27 @@ impl ServerImpl {
     /// (D31b). A refusal has no effect to withhold, so a failed append is
     /// logged and the request is refused either way.
     ///
-    /// Who asks is what the certificate says: a tenant, and nobody in it until
-    /// a request can show an identity (ADR-059 D3).
+    /// Who in the tenant asks, the token says, or the certificate if it is an admin's
+    /// (ADR-059 D3). Without either it is nobody in particular. A token that does not
+    /// hold is refused and never served as none.
     pub(super) async fn requester(
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         payload_tenant: OrgId,
     ) -> Result<Requester, Status> {
+        // I-Acc1: a connection can outlive the certificate that it was opened with.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(u128::MAX, |now| now.as_millis());
+        if principal
+            .valid_until_ms()
+            .is_some_and(|until| now > u128::from(until))
+        {
+            return Err(Status::unauthenticated(
+                "the client's certificate has expired: connect with a new one",
+            ));
+        }
         let Err(refusal) = enforce_san_payload_tenant_match(principal, &payload_tenant) else {
-            return Ok(Requester::unidentified(payload_tenant));
+            return self.who_of(principal, payload_tenant).await;
         };
         if let Some(audit) = self.audit.as_ref() {
             let mut event = Self::lease_event(
@@ -206,6 +222,43 @@ impl ServerImpl {
             }
         }
         Err(refusal)
+    }
+
+    async fn who_of(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        tenant: OrgId,
+    ) -> Result<Requester, Status> {
+        let Some(token) = principal.token() else {
+            return Ok(match principal.tenant_admin() {
+                None => Requester::unidentified(tenant),
+                Some(name) => {
+                    let admin = Identity {
+                        issuer: CERTIFICATE_ISSUER.to_owned(),
+                        subject: name.to_owned(),
+                        groups: Vec::new(),
+                    };
+                    Requester::tenant_admin(tenant, admin)
+                }
+            });
+        };
+        let who = if principal.tenant_admin().is_some() {
+            let why = "a token and the certificate of a tenant's admin say two things";
+            Err(GatewayError::AuthenticationFailed(why.into()))
+        } else {
+            self.ops.identity(tenant, token).await
+        };
+        let who = who.map(|who| Requester::identified(tenant, who));
+        who.map_err(|e| {
+            if let GatewayError::AuthenticationFailed(why) = &e {
+                if let Some(refused) = &self.tokens_refused {
+                    refused.inc();
+                }
+                let connection = principal.connection_id();
+                tracing::info!(tenant = %tenant.0, %connection, why, "a token was refused");
+            }
+            map_gateway_error(e)
+        })
     }
 
     /// The outcome record after the lease table changed. A failure is
@@ -500,6 +553,13 @@ impl ServerImpl {
                 Err(Status::permission_denied("upload_id refused"))
             }
         }
+    }
+
+    /// Count requests refused for their token (`kiseki_native_tokens_refused_total`).
+    #[must_use]
+    pub fn with_tokens_refused_counter(mut self, counter: prometheus::IntCounter) -> Self {
+        self.tokens_refused = Some(counter);
+        self
     }
 
     /// Count streams refused at the cap

@@ -15,7 +15,7 @@
 
 use kiseki_chunk::dying::Stopwatch;
 use kiseki_chunk::Held;
-use kiseki_common::rights::{Requester, Rights};
+use kiseki_common::rights::{Identity, Requester, Rights};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::sync::Arc;
@@ -3917,6 +3917,14 @@ fn composition_error(e: &kiseki_composition::error::CompositionError) -> Gateway
 
 #[async_trait::async_trait]
 impl GatewayOps for InMemoryGateway {
+    async fn identity(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        token: &str,
+    ) -> Result<Identity, GatewayError> {
+        self.who_shows(tenant, token).await
+    }
+
     async fn posix_read_floor(
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,

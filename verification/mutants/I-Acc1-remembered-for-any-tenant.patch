@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -88,7 +88,8 @@
+         now: u64,
+     ) -> Option<Identity> {
+         let mut tokens = self.tokens.lock();
+-        let of = tokens.get_mut(&tenant)?;
++        let _ = tenant;
++        let of = tokens.values_mut().find(|of| of.held.contains_key(shown))?;
+         let held = Arc::clone(of.held.get(shown)?);
+         let holds = now < held.who.expires && providers.still_counts(&held.under);
+         if !holds {

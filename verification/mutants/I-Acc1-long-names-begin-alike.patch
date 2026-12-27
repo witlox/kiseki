@@ -1,0 +1,11 @@
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -335,7 +335,7 @@
+     let mut cn = subject_cn(cert_der)?;
+     // The audit log refuses an actor over 256 bytes. Two long names may begin alike.
+     if let Some((cut, _)) = cn.char_indices().nth(40) {
+-        let whole = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cn.as_bytes());
++        let whole = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cn.as_bytes()[..cut]);
+         cn.truncate(cut);
+         cn.push_str("… #");
+         for byte in &whole.as_ref()[..12] {

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/tcp_framed/connection.rs
++++ b/crates/kiseki-gateway/src/native/tcp_framed/connection.rs
+@@ -112,7 +112,6 @@
+         // for none before. Whether it holds, each of them asks for itself.
+         if let Ok(frame) = decode_request_frame(&body) {
+             if frame.verb_tag == VERB_SHOW_TOKEN {
+-                principal.shown.show(frame.bulk);
+                 let (id, write_half) = (frame.request_id, Arc::clone(&write_half));
+                 tokio::spawn(async move {
+                     let mut guard = write_half.lock().await;

@@ -4,7 +4,7 @@
      fn asks_for_own(&self, fh: &FileHandle) -> bool {
          self.file_of(fh).is_ok_and(|file| {
              let mut buffers = self.buffers();
--            let buffer = buffers.get_mut(&file).filter(|b| b.by == self.who);
+-            let buffer = buffers.get_mut(&file).filter(|b| b.by.is_who(&self.who));
 +            let buffer = buffers.get_mut(&file);
              buffer.map(|b| b.asked = b.writes).is_some()
          })

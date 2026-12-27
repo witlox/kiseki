@@ -6,11 +6,11 @@ use std::sync::Arc;
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{
-    granted, may_see_namespace, of_new_namespace, Entry, Place, Requester, Right,
+    granted, may_see_namespace, of_new_namespace, Entry, Identity, Place, Requester, Right,
 };
 use kiseki_composition::rights::StoredList;
 
-use super::rights::{MayMake, RightsSource, RightsUnavailable};
+use super::rights::{MayMake, NoIdentity, RightsSource, RightsUnavailable};
 use super::{new_namespace, register_new_namespace, same_tenant, InMemoryGateway};
 use crate::error::GatewayError;
 
@@ -43,6 +43,25 @@ impl InMemoryGateway {
     fn rights_kept(&self) -> Option<Arc<dyn RightsSource>> {
         let source = self.rights_source.read();
         source.lock_or_die("mem_gateway.rights_source").clone()
+    }
+
+    /// [`GatewayOps::identity`](crate::ops::GatewayOps::identity).
+    pub(super) async fn who_shows(
+        &self,
+        tenant: OrgId,
+        token: &str,
+    ) -> Result<Identity, GatewayError> {
+        let Some(source) = self.rights_kept() else {
+            let why = "this server keeps no identity providers";
+            return Err(GatewayError::AuthenticationFailed(why.into()));
+        };
+        source.identity(tenant, token).await.map_err(|e| match e {
+            NoIdentity::Refused(why) => GatewayError::AuthenticationFailed(why),
+            NoIdentity::Unavailable => {
+                let why = "this node cannot tell now whom the token belongs to; retry";
+                GatewayError::ServiceUnavailable(why.into())
+            }
+        })
     }
 
     /// The list that a namespace of `who` gets.

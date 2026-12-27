@@ -221,6 +221,8 @@ impl Provider {
         // One identity is one value, in whatever order its groups were sent.
         groups.sort_unstable();
         groups.dedup();
+        // It is remembered for as long as the token holds.
+        groups.shrink_to_fit();
         Ok(groups)
     }
 

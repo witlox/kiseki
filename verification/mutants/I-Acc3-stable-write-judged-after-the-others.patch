@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -881,8 +881,6 @@
-             b.by == self.who && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
+@@ -924,8 +924,6 @@
+             b.by.is_who(&self.who) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
          });
          if !again {
 -            // Before anything of somebody else's is stored for it.

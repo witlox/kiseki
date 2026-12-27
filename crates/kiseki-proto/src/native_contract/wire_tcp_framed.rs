@@ -43,6 +43,11 @@
 /// and reject; operators wipe + redeploy.
 pub const NATIVE_TCP_FRAMED_VERSION_V3: u8 = 3;
 
+/// The verb of the frame that shows a token of the tenant's identity provider, in its
+/// bulk (ADR-059 D3). It counts for every frame after it, until the next such frame, and
+/// is answered with [`WireStatus::Ok`] before anybody has looked whether it holds.
+pub const VERB_SHOW_TOKEN: &str = "show_token";
+
 /// Maximum body size for a single TCP-framed message (request OR
 /// response). Matches the per-stream cap (§1.5) at 64 MiB plus
 /// headroom for the envelope overhead. Frames whose declared length

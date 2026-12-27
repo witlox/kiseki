@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -215,7 +215,6 @@
+         let mut found = self.look(tenant, token, &shown, &now).await?;
+         if new(&found) {
+             let current = self.ask(tenant, came).await;
+-            found = self.look(tenant, token, &shown, &now).await?;
+             if new(&found) && !current {
+                 // It may be a good one that this node has not heard of.
+                 return Err(NoIdentity::Unavailable);

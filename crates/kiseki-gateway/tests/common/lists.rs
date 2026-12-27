@@ -19,7 +19,9 @@ use kiseki_composition::rights::JudgedBy;
 use kiseki_composition::HydratorRegistry;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::mem_gateway::rights::{MayMake, NamespaceNow, RightsSource, RightsUnavailable};
+use kiseki_gateway::mem_gateway::rights::{
+    MayMake, NamespaceNow, NoIdentity, RightsSource, RightsUnavailable,
+};
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::ops::{GatewayOps as _, Sends, WriteRequest, WriteSurface};
 use kiseki_log::shard::ShardConfig;
@@ -74,6 +76,16 @@ impl RightsSource for Kept {
             source,
             judged_by: self.judged_by.lock().unwrap().clone(),
         })
+    }
+
+    /// `person:<name>` shows [`person`]. `later` cannot be judged now.
+    async fn identity(&self, _: OrgId, token: &str) -> Result<Identity, NoIdentity> {
+        if token == "later" {
+            return Err(NoIdentity::Unavailable);
+        }
+        let name = token.strip_prefix("person:");
+        let name = name.ok_or_else(|| NoIdentity::Refused("made up".into()))?;
+        Ok(person(name).identity().unwrap().clone())
     }
 
     async fn new_namespace(&self, _: &Requester) -> Result<MayMake, RightsUnavailable> {

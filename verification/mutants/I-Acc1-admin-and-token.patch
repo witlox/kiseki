@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -242,7 +242,7 @@
+                 }
+             });
+         };
+-        let who = if principal.tenant_admin().is_some() {
++        let who = if false {
+             let why = "a token and the certificate of a tenant's admin say two things";
+             Err(GatewayError::AuthenticationFailed(why.into()))
+         } else {

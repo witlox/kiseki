@@ -140,12 +140,22 @@ before they are proposed to the control-plane group.
 | S3, access key of ADR-058 | signature | none: unidentified |
 | S3, tenant certificate alone | certificate | none: unidentified |
 | NFS, pNFS data server | tenant certificate | none, until the last step (below) |
-| Any, certificate with `OU=tenant-admin` | certificate | the tenant's admin, named by the certificate's subject, issuer `certificate` |
-| Plaintext listener (outside production) | nothing | none: unidentified |
+| Any, certificate with `OU=tenant-admin` | certificate | the tenant's admin, named by the certificate's subject (CN), issuer `certificate`. Without a CN it is no admin's |
+| Plaintext listener (outside production) | nothing, or on the native API a token | none: unidentified, or the token's |
 
 - A token that is there and does not hold is refused with "unauthenticated". It
   is not served as unidentified: whoever sends a wrong token has made a mistake that
   must not be answered with other rights.
+- *On the wire* (step 4b): over gRPC `authorization: Bearer <token>`. Anything else in
+  that header, or two of them, is a token that does not hold. Over `tcp_framed` a frame
+  with the verb `show_token` and the token as its bulk. It counts for every frame after it
+  until the next such frame, and each request asks for itself whether the token holds. So
+  there is no state "logged in" that could outlive the token.
+- A tenant's admin certificate and a token are two identities. A request that shows both
+  is refused.
+- A node that cannot tell now whether a token holds (its copy is too old, or a key that it
+  does not know could not be asked about since the request came) answers "unavailable" and
+  not "unauthenticated": the token may be good.
 - `AUTH_SYS` uids and gids are claims. They are read for the protocol's sake and
   decide nothing.
 - **A token that is missing is served as unidentified.** The server cannot know that there
@@ -156,7 +166,12 @@ before they are proposed to the control-plane group.
   (theorem `unidentified_least`).
 - The check of a signature is kept in memory by the token's hash until the token
   expires, with the epoch and the key id that it was checked under. Both are
-  compared at each use.
+  compared at each use. Each tenant has 4 MiB for it on a node, and starts anew when that
+  is full, so that nobody's tokens take another tenant's room. It goes with the tenant's key.
+- *The certificate has to hold at each request too*, on the native API as on S3 (step 4b): a
+  connection can stay open when its time is over, and an admin's office must not. So a mount
+  leaves a connection 30 s before its certificate expires, and opens the next one with the
+  certificate that is there then. Who uses the gRPC binding has to do the same.
 - **A request that a node passes on to another** is judged by the node that has the
   client. What it then sends is the append to the shard's leader, which carries what
   was judged (the list for a new object, the file that was expected) and goes over the
@@ -394,7 +409,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | whether the tenant's key is there, which nodes there are and which lead its shards | `tenant_key_state` | | `GetTenantKeyState` `GetTopology` | | |
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
 | a key for client-side decryption | | | `FetchDek` `BatchFetchDek` | | |
-| says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` | | | `EXCHANGE_ID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
+| says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` `identity` | | | `EXCHANGE_ID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
 
 - **A namespace is made with its first list and its name in one command**, so there is
   no moment at which it is anybody else's. Of two that ask for one name, one makes it,

@@ -44,6 +44,11 @@ pub struct Requester {
     tenant_admin: bool,
 }
 
+/// See [`Requester::whose`]. Not for judging: it leaves the groups out. It has no
+/// `Debug`, which would name somebody (`I-Acc8`).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Whose(OrgId, Option<(String, String)>);
+
 impl Requester {
     /// The credential names `tenant` and nobody in it.
     pub const fn unidentified(tenant: OrgId) -> Self {
@@ -96,6 +101,14 @@ impl Requester {
             _ => false,
         };
         self.tenant == other.tenant && same
+    }
+
+    /// What tells it from every other one, as [`Self::is_who`] does: to remember
+    /// something of it.
+    #[must_use]
+    pub fn whose(&self) -> Whose {
+        let named = |who: &Arc<Identity>| (who.issuer.clone(), who.subject.clone());
+        Whose(self.tenant, self.identity.as_ref().map(named))
     }
 
     /// Whom the list of a thing that this one makes names. A tenant's admin makes things

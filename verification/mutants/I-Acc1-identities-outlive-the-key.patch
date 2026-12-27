@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -142,7 +142,6 @@
+         };
+         let key = self.keys.name_key(tenant).await;
+         if matches!(key, Err(DeltaCodecError::TenantShredded)) {
+-            self.remembered.forget(tenant);
+         }
+         let key = key.map_err(|e| unread(e.into()))?;
+         let change = sealed.set_by();

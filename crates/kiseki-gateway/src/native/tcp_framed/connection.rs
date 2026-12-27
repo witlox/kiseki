@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use kiseki_proto::native_contract::wire_tcp_framed::{
     build_response_header, decode_request_frame, encode_response_frame, validate_frame_length,
-    WireDecodeError, WireStatus,
+    WireDecodeError, WireStatus, VERB_SHOW_TOKEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
@@ -73,7 +73,7 @@ pub enum ConnectionError {
 pub async fn serve_connection<S>(
     stream: S,
     server: Arc<ServerImpl>,
-    principal: TcpFramedPrincipal,
+    mut principal: TcpFramedPrincipal,
 ) -> Result<(), ConnectionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -107,6 +107,20 @@ where
 
         let mut body = vec![0u8; body_len];
         read_half.read_exact(&mut body).await?;
+
+        // Taken here and not in a task: it counts for every frame after this one, and
+        // for none before. Whether it holds, each of them asks for itself.
+        if let Ok(frame) = decode_request_frame(&body) {
+            if frame.verb_tag == VERB_SHOW_TOKEN {
+                principal.shown.show(frame.bulk);
+                let (id, write_half) = (frame.request_id, Arc::clone(&write_half));
+                tokio::spawn(async move {
+                    let mut guard = write_half.lock().await;
+                    let _ = write_response(&mut *guard, WireStatus::Ok, id, &[], &[]).await;
+                });
+                continue;
+            }
+        }
 
         // Spawn a dispatch task per frame so concurrent in-flight
         // requests on this connection run in parallel. The read

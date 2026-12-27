@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -249,6 +249,7 @@
+             self.ops.identity(tenant, token).await
+         };
+         let who = who.map(|who| Requester::identified(tenant, who));
++        let who = who.or_else(|_| Ok::<_, GatewayError>(Requester::unidentified(tenant)));
+         who.map_err(|e| {
+             if let GatewayError::AuthenticationFailed(why) = &e {
+                 if let Some(refused) = &self.tokens_refused {

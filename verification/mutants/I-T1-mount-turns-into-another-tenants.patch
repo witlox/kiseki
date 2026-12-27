@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-client/src/tls_files.rs b/crates/kiseki-client/src/tls_files.rs
 --- a/crates/kiseki-client/src/tls_files.rs
 +++ b/crates/kiseki-client/src/tls_files.rs
 @@ -94,7 +94,7 @@
      /// The mount has that one's files.
-     fn config(&self, tenant: OrgId) -> std::io::Result<Arc<rustls::ClientConfig>> {
+     fn config(&self, tenant: OrgId) -> std::io::Result<Credential> {
          let (ca, cert, key) = (read(&self.ca)?, read(&self.cert)?, read(&self.key)?);
 -        if self.tenant_in(&cert)? != tenant {
 +        if self.tenant_in(&cert).is_err() && tenant.0.is_nil() {

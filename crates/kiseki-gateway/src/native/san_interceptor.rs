@@ -31,6 +31,7 @@ use x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME;
 use x509_parser::prelude::FromDer;
 
 use super::canonical_san::{canonicalize, CanonicalSanUri, SanError};
+use super::shown::Shown;
 
 /// Prefix matched by the kiseki tenant SAN URI form. Anything else on
 /// the cert (e.g., a fabric-role URI from a leaked node cert) is
@@ -146,8 +147,9 @@ impl SanInterceptor {
     #[allow(clippy::result_large_err)]
     pub fn intercept<T>(&self, mut req: Request<T>) -> Result<Request<T>, Status> {
         match self.extract_canonical_san(&req) {
-            Ok(canonical) => {
+            Ok((canonical, shown)) => {
                 req.extensions_mut().insert(canonical);
+                req.extensions_mut().insert(shown);
                 Ok(req)
             }
             Err(InterceptError::TlsInfoMissing) if !self.require_tls => {
@@ -170,7 +172,7 @@ impl SanInterceptor {
     fn extract_canonical_san<T>(
         &self,
         req: &Request<T>,
-    ) -> Result<CanonicalSanUri, InterceptError> {
+    ) -> Result<(CanonicalSanUri, Shown), InterceptError> {
         let info = req
             .extensions()
             .get::<tonic::transport::server::TlsConnectInfo<
@@ -179,8 +181,13 @@ impl SanInterceptor {
             .ok_or(InterceptError::TlsInfoMissing)?;
         let certs = info.peer_certs().ok_or(InterceptError::ClientCertMissing)?;
         let leaf = certs.first().ok_or(InterceptError::EmptyChain)?;
-        extract_canonical_tenant_san(leaf.as_ref())
+        named_by(leaf)
     }
+}
+
+/// The tenant that a client's certificate names, and what else it says of the client.
+pub(crate) fn named_by(leaf: &[u8]) -> Result<(CanonicalSanUri, Shown), InterceptError> {
+    Ok((extract_canonical_tenant_san(leaf)?, Shown::by(leaf)))
 }
 
 /// Pure helper — exposed for direct testing without a tonic stack.

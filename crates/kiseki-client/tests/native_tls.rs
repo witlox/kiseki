@@ -41,10 +41,15 @@ impl Ca {
     }
 
     fn sign(&self, san: &str, host: &str) -> (String, String) {
+        self.sign_for(san, host, Duration::from_secs(3600))
+    }
+
+    fn sign_for(&self, san: &str, host: &str, life: Duration) -> (String, String) {
         let mut params = CertificateParams::new(vec![host.to_owned()]).unwrap();
         params
             .subject_alt_names
             .push(SanType::URI(san.try_into().unwrap()));
+        params.not_after = (std::time::SystemTime::now() + life).into();
         let key = KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         (cert.pem(), key.serialize_pem())
@@ -52,7 +57,11 @@ impl Ca {
 
     /// The client's files, with a new certificate of `san` in them.
     fn files(&self, san: &str) -> TlsFiles {
-        let (cert, key) = self.sign(san, "client");
+        self.files_for(san, Duration::from_secs(3600))
+    }
+
+    fn files_for(&self, san: &str, life: Duration) -> TlsFiles {
+        let (cert, key) = self.sign_for(san, "client", life);
         let at = |name| Some(self.dir.path().join(name));
         std::fs::write(at("cert").unwrap(), cert).unwrap();
         std::fs::write(at("key").unwrap(), key).unwrap();
@@ -196,6 +205,34 @@ async fn a_new_connection_takes_the_certificate_that_is_there_now() {
     let second = next(&gw, &mut clients, SOON).await.expect("a connection");
     assert_eq!(second.0, ONE);
     assert_ne!(second.1, first.1, "the old certificate");
+}
+
+/// I-Acc1: a server takes no request with a certificate that has expired, on an open
+/// connection either. So a mount changes over to a new one before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_left_before_its_certificate_expires() {
+    let ca = Ca::new();
+    let (node, mut clients) = ca.server(NODE, "127.0.0.1").await;
+    let short = ca.files_for(ONE, Duration::from_secs(34));
+    let gw = connect(&node, short).await.unwrap();
+    clients.recv().await.unwrap();
+    // The server hung up on the first one. The second one stands.
+    let second = next(&gw, &mut clients, SOON).await.expect("a connection");
+    let _ = ca.files(ONE);
+    let early = next(&gw, &mut clients, Duration::from_millis(300)).await;
+    assert!(early.is_none(), "there was time");
+    // This server answers nothing, so whoever asks before that waits on the second one.
+    let waiting = gw.clone();
+    let waiting =
+        tokio::spawn(async move { waiting.accepted(OrgId(uuid::Uuid::from_u128(1))).await });
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let third = next(&gw, &mut clients, SOON).await.expect("a connection");
+    assert_ne!(third.1, second.1, "the old certificate");
+    // I-CC12: a wipe closes the one that was left, too, if somebody waits on it.
+    assert!(!waiting.is_finished());
+    kiseki_client::posix::PosixServer::let_go(&gw);
+    let ended = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+    ended.expect("it ends").unwrap().unwrap_err();
 }
 
 /// A client is connected before the server has looked at its certificate.

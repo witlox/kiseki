@@ -12,7 +12,7 @@ use aws_lc_rs::digest;
 use futures::StreamExt;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
-use kiseki_common::rights::{Requester, Right, Rights};
+use kiseki_common::rights::{Requester, Right, Rights, Whose};
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
@@ -181,7 +181,7 @@ impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
 }
 
 /// When a requester's stable edit of a file, by its hash, was stored.
-type StoredSince = HashMap<(Requester, CompositionId, [u8; 32]), Instant>;
+type StoredSince = HashMap<(Whose, CompositionId, [u8; 32]), Instant>;
 
 /// The gateway, and what one server remembers of a namespace, whoever asks.
 pub struct NfsShared<G: GatewayOps> {
@@ -191,7 +191,7 @@ pub struct NfsShared<G: GatewayOps> {
     names: NameLocks,
     /// Changes of names that were sent and had no answer, by the old and the
     /// new name: the client asks again.
-    unanswered: Mutex<HashMap<(Requester, ChangedName), Unanswered>>,
+    unanswered: Mutex<HashMap<(Whose, ChangedName), Unanswered>>,
     /// Changes of a file's data that had no answer, and were stored after that by a
     /// flush for something else. By their hash, since when.
     stored_since: Mutex<StoredSince>,
@@ -363,9 +363,7 @@ impl<G: GatewayOps> NfsShared<G> {
         &self.memory
     }
 
-    fn unanswered(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<(Requester, ChangedName), Unanswered>> {
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, HashMap<(Whose, ChangedName), Unanswered>> {
         self.unanswered.lock().lock_or_die("nfs_ops.unanswered")
     }
 
@@ -858,10 +856,12 @@ impl<G: GatewayOps> NfsContext<G> {
         let Some(buffer) = buffers.get_mut(&file) else {
             return Ok(Held::Nothing);
         };
-        if buffer.handed_over || buffer.by != self.who {
+        if buffer.handed_over || !buffer.by.is_who(&self.who) {
             buffer.handed_over = true;
             return Ok(Held::OfOthers);
         }
+        // With the groups that it was judged by just now.
+        buffer.by = self.who.clone();
         buffer.grow(edit)?;
         buffer.apply(edit);
         Ok(Held::Changed)
@@ -921,7 +921,7 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         let again = self.buffers().get(&file).is_some_and(|b| {
             let sent = b.sent.as_ref();
-            b.by == self.who && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
+            b.by.is_who(&self.who) && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
         });
         if !again {
             // Before anything of somebody else's is stored for it.
@@ -946,7 +946,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 stored.remove(&oldest);
             }
         }
-        stored.insert((self.who.clone(), file, edit.hash()), Instant::now());
+        stored.insert((self.who.whose(), file, edit.hash()), Instant::now());
     }
 
     /// Whether this is such a change that is asked for again. Once: the next one
@@ -956,7 +956,7 @@ impl<G: GatewayOps> NfsContext<G> {
         if stored.is_empty() {
             return false;
         }
-        let since = stored.remove(&(self.who.clone(), file, edit.hash()));
+        let since = stored.remove(&(self.who.whose(), file, edit.hash()));
         since.is_some_and(|since| since.elapsed() < REPEATED_WITHIN)
     }
 
@@ -1002,7 +1002,7 @@ impl<G: GatewayOps> NfsContext<G> {
     fn asks_for_own(&self, fh: &FileHandle) -> bool {
         self.file_of(fh).is_ok_and(|file| {
             let mut buffers = self.buffers();
-            let buffer = buffers.get_mut(&file).filter(|b| b.by == self.who);
+            let buffer = buffers.get_mut(&file).filter(|b| b.by.is_who(&self.who));
             buffer.map(|b| b.asked = b.writes).is_some()
         })
     }
@@ -1084,7 +1084,7 @@ impl<G: GatewayOps> NfsContext<G> {
         let Some(by) = by else { return Ok(None) };
         // Somebody else may have begun to write since the writer asked.
         let who = match who {
-            For::Writer if by != self.who => &For::Others,
+            For::Writer if !by.is_who(&self.who) => &For::Others,
             who => who,
         };
         self.asked_by(by).flush_own(file, who).await
@@ -1600,7 +1600,7 @@ impl<G: GatewayOps> NfsContext<G> {
         names: &ChangedName,
         by: Option<[u8; 8]>,
     ) -> Result<Asked, GatewayError> {
-        let own = (self.who.clone(), names.clone());
+        let own = (self.who.whose(), names.clone());
         let before = self.unanswered().get(&own).cloned();
         let before = before.filter(|u| u.is_recent() && u.by == by);
         let Some(Unanswered { change, sends, .. }) = before else {
@@ -1650,7 +1650,7 @@ impl<G: GatewayOps> NfsContext<G> {
         there: FileNow,
         again: Option<(NamedChange, Sends)>,
     ) -> Result<(), GatewayError> {
-        let own = (self.who.clone(), names);
+        let own = (self.who.whose(), names);
         let (change, sends) = again.unwrap_or_else(|| {
             let names = &own.1;
             let change = NamedChange {
@@ -3444,7 +3444,7 @@ mod tests {
                 by: None,
             };
             ctx.unanswered()
-                .insert((ctx.who.clone(), names.clone()), sent);
+                .insert((ctx.who.whose(), names.clone()), sent);
             assert_eq!(ctx.remove_file("f").await.is_ok(), done);
             assert!(ctx.unanswered().is_empty());
         }
@@ -3500,7 +3500,7 @@ mod tests {
                     since: Instant::now(),
                     by: first,
                 };
-                ctx.unanswered().insert((ctx.who.clone(), names), sent);
+                ctx.unanswered().insert((ctx.who.whose(), names), sent);
                 match to {
                     None => ctx.remove("f".into(), Some(false), by).await.unwrap(),
                     Some(to) => ctx

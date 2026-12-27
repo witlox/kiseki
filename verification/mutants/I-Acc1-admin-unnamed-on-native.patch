@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -232,6 +232,7 @@
+         let Some(token) = principal.token() else {
+             return Ok(match principal.tenant_admin() {
+                 None => Requester::unidentified(tenant),
++                Some(_) if true => Requester::unidentified(tenant),
+                 Some(name) => {
+                     let admin = Identity {
+                         issuer: CERTIFICATE_ISSUER.to_owned(),

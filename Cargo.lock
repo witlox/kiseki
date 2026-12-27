@@ -1991,7 +1991,9 @@ name = "kiseki-acceptance"
 version = "2026.43.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "cucumber",
  "futures",
  "httpdate",
@@ -2013,6 +2015,7 @@ dependencies = [
  "kiseki-transport",
  "kiseki-view",
  "libc",
+ "postcard",
  "prost",
  "rcgen",
  "reqwest",
@@ -2506,6 +2509,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "dhat",
  "fjall",
  "futures",

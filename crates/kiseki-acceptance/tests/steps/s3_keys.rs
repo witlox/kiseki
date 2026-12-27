@@ -17,7 +17,7 @@ use crate::KisekiWorld;
 /// An access key, and the tenant whose it is.
 #[derive(Clone, Debug)]
 pub struct Key {
-    tenant: String,
+    pub(super) tenant: String,
     id: String,
     secret: String,
 }
@@ -25,15 +25,15 @@ pub struct Key {
 /// What a scenario has made.
 #[derive(Debug, Default)]
 pub struct S3Keys {
-    keys: Vec<Key>,
-    bucket: String,
+    pub(super) keys: Vec<Key>,
+    pub(super) bucket: String,
     /// The object's id that was replaced.
     replaced: String,
 }
 
 const CONTENT: &str = "what the key's tenant stored";
 
-fn cluster(w: &KisekiWorld) -> &ClusterHarness {
+pub(super) fn cluster(w: &KisekiWorld) -> &ClusterHarness {
     let guard = w.cluster.cluster_guard.as_ref();
     guard.expect("a 3-node mTLS cluster")
 }
@@ -86,7 +86,7 @@ fn access_key(w: &KisekiWorld, tenant: &str, first: usize, args: &[&str]) -> ser
 }
 
 /// A file for `kiseki-admin rights set`.
-fn rights_file(text: &str) -> tempfile::NamedTempFile {
+pub(super) fn rights_file(text: &str) -> tempfile::NamedTempFile {
     let mut file = tempfile::NamedTempFile::new().expect("a file");
     std::io::Write::write_all(&mut file, text.as_bytes()).expect("written");
     file
@@ -115,14 +115,14 @@ fn new_key(w: &KisekiWorld, tenant: &str, first: usize) -> Key {
     }
 }
 
-const PROVIDER: &str = "https://login.example.org";
+pub(super) const PROVIDER: &str = "https://login.example.org";
 
 /// The example key of RFC 7517, appendix A.1.
 const KEY_SET: &str = r#"{"keys":[{"kty":"EC","crv":"P-256","kid":"1","use":"sig",
     "x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
     "y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]}"#;
 
-fn identity_provider(w: &KisekiWorld, args: &[&str]) -> serde_json::Value {
+pub(super) fn identity_provider(w: &KisekiWorld, args: &[&str]) -> serde_json::Value {
     let args = [&["identity-provider"], args].concat();
     admin(w, &w.s3_keys.keys[0].tenant, 1, &args).expect("identity-provider")
 }
@@ -234,7 +234,7 @@ async fn curl_until(
     }
 }
 
-const NODES: [u64; 3] = [1, 2, 3];
+pub(super) const NODES: [u64; 3] = [1, 2, 3];
 const SOON: Duration = Duration::from_secs(20);
 
 fn parts(key: &Key) -> (&str, &str) {
@@ -439,7 +439,7 @@ async fn then_both(w: &mut KisekiWorld) {
 const RIGHTS_COUNT: Duration = Duration::from_secs(60);
 
 /// `kiseki-admin rights set` with these entries in the place of what is there.
-fn set_rights(w: &KisekiWorld, entries: &str) {
+pub(super) fn set_rights(w: &KisekiWorld, entries: &str) {
     let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &w.s3_keys.bucket);
     let there = admin(w, tenant, 1, &["rights", "show", bucket]).expect("rights show");
     let text = match there["change"].as_str().filter(|change| !change.is_empty()) {

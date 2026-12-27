@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 use kiseki_proto::native_contract::{BindingId, ConnectionId, RequestPrincipal};
 
+use crate::native::shown::Shown;
+
 /// `RequestPrincipal` for the TCP-framed binding.
 ///
 /// `Arc<str>`-backed canonical SAN so cloning at per-frame dispatch
@@ -27,6 +29,8 @@ use kiseki_proto::native_contract::{BindingId, ConnectionId, RequestPrincipal};
 pub struct TcpFramedPrincipal {
     canonical_san: Arc<str>,
     connection_id: ConnectionId,
+    /// The certificate says one half of it, a frame the other.
+    pub(super) shown: Shown,
 }
 
 impl TcpFramedPrincipal {
@@ -40,7 +44,14 @@ impl TcpFramedPrincipal {
         Self {
             canonical_san: canonical_san.into(),
             connection_id,
+            shown: Shown::default(),
         }
+    }
+
+    /// The same client, showing this too.
+    #[must_use]
+    pub fn showing(self, shown: Shown) -> Self {
+        Self { shown, ..self }
     }
 }
 
@@ -53,6 +64,15 @@ impl RequestPrincipal for TcpFramedPrincipal {
     }
     fn connection_id(&self) -> ConnectionId {
         self.connection_id
+    }
+    fn token(&self) -> Option<&str> {
+        self.shown.token()
+    }
+    fn tenant_admin(&self) -> Option<&str> {
+        self.shown.tenant_admin()
+    }
+    fn valid_until_ms(&self) -> Option<u64> {
+        self.shown.valid_until_ms()
     }
 }
 

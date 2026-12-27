@@ -112,5 +112,7 @@ dhat = { version = "0.3", optional = true }
 tokio = { workspace = true, features = ["test-util"] }
 kiseki-audit = { workspace = true, features = ["testing"] }
 tempfile = "3"
+# Makes tokens of an identity provider (ADR-059 D2).
+base64 = { workspace = true }
 # Builds client certificates for the ControlService role test (ADR-025).
 rcgen = "0.14"
