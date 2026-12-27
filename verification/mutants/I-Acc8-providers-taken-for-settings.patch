@@ -1,3 +1,4 @@
+diff --git a/crates/kiseki-composition/src/rights.rs b/crates/kiseki-composition/src/rights.rs
 --- a/crates/kiseki-composition/src/rights.rs
 +++ b/crates/kiseki-composition/src/rights.rs
 @@ -223,7 +223,7 @@
@@ -8,8 +9,8 @@
 +        Self::seal((b'T', tenant.0), providers, set_by, key)
      }
  
-     /// Which change set it.
-@@ -266,7 +266,7 @@
+     /// Who made a change in `tenant`, for its audit log (ADR-059 D10).
+@@ -293,7 +293,7 @@
          tenant: OrgId,
          key: &dyn NameKey,
      ) -> Result<T, RecordError> {

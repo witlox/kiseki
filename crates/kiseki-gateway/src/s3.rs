@@ -5,9 +5,10 @@
 //! this provides the domain-level `GetObject`/`PutObject` path.
 
 use kiseki_common::ids::{CompositionId, NamespaceId};
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{Policy, Requester};
 
 use crate::error::GatewayError;
+use crate::mem_gateway::rights::AskedPolicy;
 use crate::ops::{
     GatewayOps, ListedObject, ListedPart, ObjectAttributes, ReadRequest, Upload, WriteRequest,
 };
@@ -254,6 +255,28 @@ impl<G: GatewayOps> S3Gateway<G> {
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         self.inner.remove_namespace(who, namespace_id).await
+    }
+
+    /// See [`GatewayOps::namespace_policy`].
+    pub async fn namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<Option<Policy>, GatewayError> {
+        self.inner.namespace_policy(who, namespace_id).await
+    }
+
+    /// See [`GatewayOps::change_namespace_policy`].
+    pub async fn change_namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        policy: AskedPolicy<'_>,
+    ) -> Result<String, GatewayError> {
+        let inner = &self.inner;
+        inner
+            .change_namespace_policy(who, namespace_id, policy)
+            .await
     }
 
     /// See [`GatewayOps::attributes`].

@@ -421,6 +421,10 @@ policy has no further limit.
   place of whatever policy is there, and leaves the list. The tenant's admin can always
   change both.
 
+Whoever has the right `rights` on the bucket can also read and set its policy over S3
+(`PutBucketPolicy`); the list is for the admin alone. **Whoever has it can lift a policy too**,
+if the policy lets them do `kiseki:ChangeRights` on the bucket itself.
+
 Only the tenant's own admin may use these commands. A change is in the audit log, with
 the bucket and without whom the list or the policy names. They take the same options as `access-key`.
 

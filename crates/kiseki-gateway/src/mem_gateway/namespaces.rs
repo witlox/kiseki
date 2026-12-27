@@ -1,16 +1,22 @@
 //! Namespaces as requesters ask for them: to make one, to see which there are, to
-//! remove one (ADR-059 D6, D8). A tenant's admin and an operator have other ways.
+//! remove one, to narrow what may be done in one (ADR-059 D6, D8, D9). A tenant's admin and
+//! an operator have other ways.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{
-    granted, may_see_namespace, of_new_namespace, Entry, Identity, Place, Requester, Right,
+    granted, may_see_namespace, of_new_namespace, Entry, Identity, NamespaceRights, Place, Policy,
+    Requester, Right, Source,
 };
 use kiseki_composition::rights::StoredList;
+use kiseki_control::policy_text;
 
-use super::rights::{MayMake, NoIdentity, RightsSource, RightsUnavailable};
+use super::rights::{
+    AskedPolicy, MayMake, NamespaceNow, NoIdentity, RightsSource, RightsUnavailable,
+};
 use super::{new_namespace, register_new_namespace, same_tenant, InMemoryGateway};
 use crate::error::GatewayError;
 
@@ -221,5 +227,87 @@ impl InMemoryGateway {
         // then on. "Done" for nothing done is worse than a no.
         let why = "a namespace cannot be removed yet";
         Err(GatewayError::OperationNotSupported(why.into()))
+    }
+
+    /// The rights of a namespace that `who` may change them of, by a copy confirmed no
+    /// longer than `within` ago.
+    ///
+    /// # Errors
+    /// `AccessDenied`. `OperationNotSupported`: this server keeps none.
+    async fn rights_to_change(
+        &self,
+        who: &Requester,
+        id: NamespaceId,
+        within: Duration,
+    ) -> Result<NamespaceNow, GatewayError> {
+        let source = self.rights_kept().filter(|source| source.keeps_names());
+        let source = source.ok_or_else(|| {
+            let why = "a server without a control plane keeps no policy";
+            GatewayError::OperationNotSupported(why.into())
+        })?;
+        let now = source.namespace(who.tenant(), id, within).await;
+        if now.is_err() {
+            // "Gone" and not "try again" if it is the tenant's key that is gone.
+            self.tenant_name_key(who.tenant()).await?;
+        }
+        let now = now.map_err(cannot_tell)?;
+        if granted(who, Right::ChangeRights, Place::Namespace, &now.rights, "") {
+            return Ok(now);
+        }
+        Err(GatewayError::AccessDenied)
+    }
+
+    /// As [`crate::ops::GatewayOps::namespace_policy`], for a namespace of the tenant.
+    pub(super) async fn policy_of(
+        &self,
+        who: &Requester,
+        id: NamespaceId,
+    ) -> Result<Option<Policy>, GatewayError> {
+        // Whoever has just changed it, on whatever node, sees that.
+        let now = self.rights_to_change(who, id, Duration::ZERO).await?;
+        Ok(now.rights.policy)
+    }
+
+    /// As [`crate::ops::GatewayOps::change_namespace_policy`], for a namespace of the tenant.
+    pub(super) async fn change_policy(
+        &self,
+        who: &Requester,
+        id: NamespaceId,
+        policy: AskedPolicy<'_>,
+    ) -> Result<String, GatewayError> {
+        // The leader judges it. What is certain to be refused does not get that far.
+        // A "no" is only final by a copy of now: nobody tries again after one.
+        let mut now = self
+            .rights_to_change(who, id, super::asked::OLDEST_RIGHTS)
+            .await;
+        if !matches!(&now, Ok(now) if now.source == Source::Stored) {
+            now = self.rights_to_change(who, id, Duration::ZERO).await;
+        }
+        let now = now?;
+        if policy.text.is_some() && now.source != Source::Stored {
+            let why = "nobody set rights for this bucket, and a policy only narrows them: the \
+                       tenant's admin sets its list first";
+            return Err(GatewayError::InvalidArgument(why.into()));
+        }
+        let read = |text| policy_text::read(text, policy.bucket);
+        let read = policy.text.map(read).transpose();
+        let read = read.map_err(GatewayError::InvalidArgument)?;
+        let rights = NamespaceRights {
+            list: now.rights.list,
+            policy: read.clone(),
+        };
+        let still = granted(who, Right::ChangeRights, Place::Namespace, &rights, "");
+        if !still && !policy.may_lock_out {
+            let why = "this policy would not let you change it again: allow yourself \
+                       kiseki:ChangeRights on the bucket itself, or say that you mean it with \
+                       the header x-amz-confirm-remove-self-bucket-access: true";
+            return Err(GatewayError::InvalidArgument(why.into()));
+        }
+        let changes = self.changes_policies.get().ok_or_else(|| {
+            let why = "this node cannot change a policy yet; retry";
+            GatewayError::ServiceUnavailable(why.into())
+        })?;
+        changes.change(who, id, policy).await?;
+        Ok(read.as_ref().map(policy_text::note).unwrap_or_default())
     }
 }

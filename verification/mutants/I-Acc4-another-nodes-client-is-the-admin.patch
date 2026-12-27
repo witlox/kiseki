@@ -1,0 +1,19 @@
+diff --git a/crates/kiseki-server/src/cluster_control/policies.rs b/crates/kiseki-server/src/cluster_control/policies.rs
+--- a/crates/kiseki-server/src/cluster_control/policies.rs
++++ b/crates/kiseki-server/src/cluster_control/policies.rs
+@@ -73,7 +73,14 @@
+                     groups: by.groups,
+                 },
+             ),
+-            None => Requester::unidentified(tenant),
++            None => Requester::tenant_admin(
++                tenant,
++                Identity {
++                    issuer: String::new(),
++                    subject: String::new(),
++                    groups: Vec::new(),
++                },
++            ),
+         };
+         let bucket = &ask.bucket;
+         // The node that serves the client judged whether it may lock itself out.

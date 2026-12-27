@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -466,7 +466,9 @@
+     ) -> Result<(), Status> {
+         let mut tries = 1;
+         loop {
+-            let (tenant, set) = self.for_whom(who, namespace).await?;
++            let tenant = who.tenant();
++            let state = self.now().await?;
++            let set = self.set_now(&state, tenant, namespace).await?;
+             if set.as_ref().and_then(|set| set.what.policy.as_ref()) != there.as_ref() {
+                 return Err(Status::failed_precondition(
+                     "somebody else changed the policy meanwhile",

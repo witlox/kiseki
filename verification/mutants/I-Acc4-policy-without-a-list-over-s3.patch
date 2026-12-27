@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -284,7 +284,7 @@
+             now = self.rights_to_change(who, id, Duration::ZERO).await;
+         }
+         let now = now?;
+-        if policy.text.is_some() && now.source != Source::Stored {
++        if policy.text.is_none() && now.source != Source::Stored {
+             let why = "nobody set rights for this bucket, and a policy only narrows them: the \
+                        tenant's admin sets its list first";
+             return Err(GatewayError::InvalidArgument(why.into()));

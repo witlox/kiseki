@@ -444,6 +444,13 @@ pub(super) fn set_rights(w: &KisekiWorld, entries: &str) {
     admin(w, tenant, 1, &["rights", "set", bucket, path]).expect("rights set");
 }
 
+/// The bucket's own list.
+pub(super) fn rights(w: &KisekiWorld) -> serde_json::Value {
+    let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &w.s3_keys.bucket);
+    let there = admin(w, tenant, 1, &["rights", "show", bucket]).expect("rights show");
+    there["list"].clone()
+}
+
 /// `kiseki-admin rights policy` for the bucket, by the tenant's admin.
 pub(super) fn policy(
     w: &KisekiWorld,

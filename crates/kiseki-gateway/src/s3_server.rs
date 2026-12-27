@@ -28,13 +28,14 @@ use crate::s3::{
 };
 use crate::s3_auth::SignedBody;
 use crate::s3_identity::{Caller, PeerTenant, Refusal, S3Access};
+use crate::s3_policy;
 use crate::s3_sts::{Exchange, Source};
 
 /// Shared state for S3 HTTP handlers.
-struct S3State<G: GatewayOps> {
-    gateway: S3Gateway<G>,
+pub(crate) struct S3State<G: GatewayOps> {
+    pub(crate) gateway: S3Gateway<G>,
     /// Who may ask, and as whom.
-    access: S3Access,
+    pub(crate) access: S3Access,
     exchange: Exchange,
     /// Optional `kiseki_gateway_requests_total{method,status}`
     /// counter. Wired by the runtime so `/metrics` scrapes reflect
@@ -101,7 +102,7 @@ pub(crate) fn now_ms() -> u64 {
     now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn refused(refusal: &Refusal) -> axum::response::Response {
+pub(crate) fn refused(refusal: &Refusal) -> axum::response::Response {
     let (status, code, why) = refusal.answer();
     let mut answer = s3_error_response(status, code, why);
     if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -270,8 +271,10 @@ fn says_nothing(name: &str, value: &str) -> bool {
 fn is_read(method: &axum::http::Method, of_object: bool, name: &str, value: &str) -> bool {
     match (method.as_str(), of_object) {
         ("GET", false) => {
-            matches!(name, "location" | "versioning") || crate::s3_list::QUERY.contains(&name)
+            matches!(name, "location" | "versioning" | s3_policy::QUERY)
+                || crate::s3_list::QUERY.contains(&name)
         }
+        ("PUT" | "DELETE", false) => name == s3_policy::QUERY,
         // There are no versions, and `null` is the one without a name. The
         // headers that a `response-` asks for are not set.
         ("GET" | "HEAD", true) => {
@@ -465,7 +468,7 @@ fn tenant_label(caller: &Caller) -> String {
 /// node-local, so load balancers route around the node and the client
 /// retries. A crypto-shredded tenant is 410: gone, and no retry helps.
 /// Everything else is a 500.
-fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Response {
+pub(crate) fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Response {
     match e {
         GatewayError::ServiceUnavailable(msg) => {
             let mut resp = s3_error_response(
@@ -1087,7 +1090,11 @@ fn build_get_response_with_headers(
     response
 }
 
-fn s3_error_response(status: StatusCode, code: &str, message: &str) -> axum::response::Response {
+pub(crate) fn s3_error_response(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+) -> axum::response::Response {
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <Error><Code>{code}</Code><Message>{}</Message></Error>",
@@ -1511,7 +1518,12 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
     axum::extract::OriginalUri(original_uri): axum::extract::OriginalUri,
     Path(bucket): Path<String>,
     headers: HeaderMap,
+    body: axum::body::Body,
 ) -> axum::response::Response {
+    if s3_policy::is_asked(&original_uri) {
+        let of = (bucket.as_str(), namespace_from_bucket(&bucket));
+        return s3_policy::change(&state, &caller, of, Some((&headers, body))).await;
+    }
     let request_scheme = request_scheme(&caller, &original_uri, &headers);
     let request_path_and_query = original_uri
         .path_and_query()
@@ -1598,9 +1610,13 @@ fn is_bucket_name(name: &str) -> bool {
 async fn delete_bucket<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
     Extension(caller): Extension<Caller>,
+    uri: axum::http::Uri,
     Path(bucket): Path<String>,
 ) -> axum::response::Response {
     let namespace = namespace_from_bucket(&bucket);
+    if s3_policy::is_asked(&uri) {
+        return s3_policy::change(&state, &caller, (&bucket, namespace), None).await;
+    }
     let removed = state.gateway.remove_namespace(&caller.who, namespace);
     match removed.await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1649,9 +1665,14 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
 async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
     Extension(caller): Extension<Caller>,
+    uri: axum::http::Uri,
     Path(bucket): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
+    if s3_policy::is_asked(&uri) {
+        let of = (bucket.as_str(), namespace_from_bucket(&bucket));
+        return s3_policy::get(&state, &caller, of).await;
+    }
     // Without a location it is the region that clients assume. Without a status there
     // never were versions.
     let of_the_bucket = [
@@ -3925,8 +3946,15 @@ mod tests {
             ("GET", &part, 501),
             ("HEAD", "/b/k?versionId=7", 501),
             ("POST", "/b/k?restore", 501),
-            ("PUT", "/new?policy", 501),
+            // Who keeps no rights keeps no policy.
+            ("PUT", "/b?policy", 501),
+            ("PUT", "/b?%70olicy", 501),
             ("DELETE", "/b?policy", 501),
+            ("GET", "/b?policy", 501),
+            ("HEAD", "/b?policy", 501),
+            ("GET", "/new?policy", 404),
+            ("PUT", "/new?acl", 501),
+            ("DELETE", "/b?cors", 501),
             ("GET", "/b?versions", 501),
             ("GET", "/b/?uploads=", 501),
             ("GET", "/b?anything=else", 501),

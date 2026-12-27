@@ -1,8 +1,8 @@
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -488,7 +488,8 @@
-         let state = self.now().await?;
-         let set = self.set_now(&state, tenant, namespace).await?;
+@@ -506,7 +506,8 @@
+         replaces: Option<Uuid>,
+     ) -> Result<Uuid, Status> {
          // With a policy stored for it, it would have an empty list, that nobody set.
 -        let set = set.ok_or_else(|| {
 +        let none = Set { what: NamespaceRights::default(), change: Uuid::nil() };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -240,7 +240,7 @@
+         id: NamespaceId,
+         within: Duration,
+     ) -> Result<NamespaceNow, GatewayError> {
+-        let source = self.rights_kept().filter(|source| source.keeps_names());
++        let source = self.rights_kept();
+         let source = source.ok_or_else(|| {
+             let why = "a server without a control plane keeps no policy";
+             GatewayError::OperationNotSupported(why.into())

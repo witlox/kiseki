@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -281,7 +281,7 @@
+             .rights_to_change(who, id, super::asked::OLDEST_RIGHTS)
+             .await;
+         if !matches!(&now, Ok(now) if now.source == Source::Stored) {
+-            now = self.rights_to_change(who, id, Duration::ZERO).await;
++            now = self.rights_to_change(who, id, super::asked::OLDEST_RIGHTS).await;
+         }
+         let now = now?;
+         if policy.text.is_some() && now.source != Source::Stored {

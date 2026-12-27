@@ -20368,3 +20368,45 @@ for a step of mine: Alice may neither read nor list there, so she hears "not the
 
 **`I-Acc4` WIRED → ENFORCED.** Its one obstacle was that nothing stored a policy, so half of the
 proven rule had never decided anything in a server.
+
+### Step 6b: a bucket's policy over S3 (2026-12-27)
+
+`GetBucketPolicy`, `PutBucketPolicy` and `DeleteBucketPolicy`, for whoever has `rights` on the
+namespace. Lemmas: `I-Acc4`, `I-Acc5`, `I-A7`, `I-Acc8`. No verdict moves.
+
+*Defaults (architect; the owner may reverse any):*
+- *The control plane's leader judges*, in the state that the change replaces. The node that takes
+  the call judges before it, so that a refusal costs the leader nothing. A follower asks with the
+  internal call `ChangePolicyFor` (ADR-025). Forwarding `SetNamespaceRights` instead would let a
+  bad node widen a list; this call can change a policy only.
+- *Tenants' admins over S3 are judged by the list like anybody else.* Their office is for the
+  control API.
+- *A removal without a policy there succeeds* and is not recorded, and neither is a policy that is
+  there already.
+
+**Adversary review of 6b (2026-12-27, by reading): 0 Critical, 0 High, 3 Medium, 7 Low.** It found no way
+for whoever lacks the right to read, set or remove a policy.
+- M1 the record of a forwarded change did not name the node that forwarded it, which could have
+  named anybody. It does now, by its certificate.
+- M2 the ADR said that the tenant can read who it was. The identity is recorded, sealed, and no
+  call opens it yet. The ADR says so; **owed with `I-NG7`**, as is the id of the key that was used.
+- M3 a usual AWS policy ("anybody may read") took the right to change it from its own author,
+  without a word. It is refused now unless the request confirms it, with the header that AWS has
+  for that.
+- Low, fixed: a change that raced another person's policy replaced it unseen (refused now); a copy
+  up to 60 s old said a final "no" (a node makes sure first); a policy that changes nothing cost
+  a commit; policy changes shared the leader's places with the making of buckets; tests that
+  proved less than their names; a `Debug` that would have printed names.
+- *Owed (low):* "not confirmed, may be in force" is also said where nothing was sent; no test
+  shows the handler refusing a node's certificate that is no voter's.
+
+**Evidence of 6b (2026-12-27).** The scenario "Whoever may change a bucket's rights sets its policy over S3"
+passes on a 3-node cluster with TLS. It kills I-Acc4-leader-is-not-asked (a follower that says
+"done" without asking) and I-Acc4-policy-is-anybodys (Bob, without the right, reads it). Unit
+tests kill the others.
+`make` rc=0 (4176 and 166 tests, 242 smoke scenarios). The full suite in CI: run 52175499615 had 454 of
+455 scenarios pass; one failed because a new connection to a node was not answered in time. The
+likely cause, not proven, is the test program: up to four scenarios share one of its tasks, and a
+step that waits for `curl` or `kiseki-admin` stops the others, for longer than the 10 s that a
+server gives a TLS handshake. The harness dials in a task of its own since. Run 52178726566, with
+that: 455 of 455, and the slow tests pass.

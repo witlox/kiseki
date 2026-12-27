@@ -81,6 +81,8 @@ pub struct StorageAdminGrpc {
     /// Fetches the signing keys of identity providers (ADR-059 D2). `None`: the operator
     /// permits no host.
     provider_keys: Option<Arc<crate::cluster_control::provider_keys::ProviderKeys>>,
+    /// Buckets' policies, for clients of other nodes (ADR-059 D9).
+    policies: Option<Arc<crate::cluster_control::policies::PolicyChanges>>,
     /// Whether the cluster runs under the production profile. Production
     /// refuses a plaintext `SubmitControlCommand` (D41).
     production: bool,
@@ -166,6 +168,7 @@ impl StorageAdminGrpc {
             maintenance: None,
             evacuations: None,
             provider_keys: None,
+            policies: None,
             production: false,
             scrub: None,
             pool_mutations: None,
@@ -533,6 +536,16 @@ impl StorageAdminGrpc {
         keys: Arc<crate::cluster_control::provider_keys::ProviderKeys>,
     ) -> Self {
         self.provider_keys = Some(keys);
+        self
+    }
+
+    /// Builder: serve `ChangePolicyFor` through `policies` (ADR-059 D9).
+    #[must_use]
+    pub(crate) fn with_policies(
+        mut self,
+        policies: Arc<crate::cluster_control::policies::PolicyChanges>,
+    ) -> Self {
+        self.policies = Some(policies);
         self
     }
 
@@ -1897,6 +1910,30 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn change_policy_for(
+        &self,
+        req: Request<pb::ChangePolicyForRequest>,
+    ) -> Result<Response<pb::ChangePolicyForResponse>, Status> {
+        self.with_obs("StorageAdminService.ChangePolicyFor", || async move {
+            let fabric_id = fabric_caller(&req, CHANGE_POLICY_FOR)?;
+            let voters = self.cluster_control.as_ref().map(|c| c.voters());
+            let from = admit_node(
+                CHANGE_POLICY_FOR,
+                fabric_id.as_deref(),
+                self.production,
+                &voters.unwrap_or_default(),
+                self.self_node_id,
+            )?;
+            let policies = self.policies.as_ref().ok_or_else(|| {
+                Status::unimplemented("a server without a control plane keeps no policy")
+            })?;
+            let mut answer = pb::ChangePolicyForResponse::default();
+            answer.set_outcome(policies.asked(from, req.into_inner()).await?);
+            Ok(Response::new(answer))
+        })
+        .await
+    }
+
     async fn forward_audit_event(
         &self,
         req: Request<pb::ForwardAuditEventRequest>,
@@ -2909,15 +2946,16 @@ fn admit_control_forward(
     Ok(Some(caller))
 }
 
+/// What a node asks another one by.
+pub(crate) type AdminClient =
+    kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient<
+        tonic::transport::Channel,
+    >;
+
 pub(crate) async fn open_admin_channel(
     addr: &str,
     tls: Option<&tonic::transport::ClientTlsConfig>,
-) -> Result<
-    kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient<
-        tonic::transport::Channel,
-    >,
-    Status,
-> {
+) -> Result<AdminClient, Status> {
     // Before 2026-12-19 this always dialled `http://`, so on a TLS
     // cluster every forward failed at the handshake.
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -3197,6 +3235,9 @@ fn admit_node(
 /// The internal question for signing keys (ADR-059 D2; ADR-025, 2026-12-27 amendment).
 pub const REFRESH_PROVIDER_KEYS: &str = "RefreshProviderKeys";
 
+/// The internal change of a bucket's policy (ADR-059 D9; ADR-025, 2026-12-27 amendment).
+pub const CHANGE_POLICY_FOR: &str = "ChangePolicyFor";
+
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
@@ -3221,6 +3262,7 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
     if [
         SUBMIT_CONTROL_COMMAND,
         REFRESH_PROVIDER_KEYS,
+        CHANGE_POLICY_FOR,
         FORWARD_AUDIT_EVENT,
     ]
     .contains(&rpc)
@@ -3828,9 +3870,11 @@ mod tests {
             "fabric node node-2"
         );
         assert!(authorize(Some(&node), REFRESH_PROVIDER_KEYS).is_ok());
+        assert!(authorize(Some(&node), CHANGE_POLICY_FOR).is_ok());
         for (cert, rpc) in [
             (&admin, SUBMIT_CONTROL_COMMAND),
             (&admin, REFRESH_PROVIDER_KEYS),
+            (&admin, CHANGE_POLICY_FOR),
             (&node, "DrainNode"),
             (&node, "ClusterStatus"),
         ] {
@@ -3859,6 +3903,18 @@ mod tests {
         let refused = grpc.refresh_provider_keys(ask("acme")).await.unwrap_err();
         assert_eq!(refused.code(), Code::InvalidArgument, "{refused}");
         let refused = grpc.refresh_provider_keys(ask(&tenant)).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused}");
+    }
+
+    /// The same for a policy: whoever may ask says who the client is.
+    #[tokio::test]
+    async fn change_policy_for_is_for_nodes() {
+        let ask = || Request::new(pb::ChangePolicyForRequest::default());
+        let grpc = StorageAdminGrpc::for_tests().with_production_profile(true);
+        let refused = grpc.change_policy_for(ask()).await.unwrap_err();
+        assert_eq!(refused.code(), Code::PermissionDenied, "{refused}");
+        let grpc = grpc.with_production_profile(false);
+        let refused = grpc.change_policy_for(ask()).await.unwrap_err();
         assert_eq!(refused.code(), Code::Unimplemented, "{refused}");
     }
 
@@ -7296,9 +7352,9 @@ mod tests {
     /// adds `MergeShards`; the split escalation (2026-12-15, option 1)
     /// adds the internal, node-to-node `SubmitControlCommand`; D38b S3d
     /// adds the internal `ForwardAuditEvent` (28); ADR-059 D2 adds the internal
-    /// `RefreshProviderKeys` (29).
+    /// `RefreshProviderKeys` (29) and D9 the internal `ChangePolicyFor` (30).
     #[test]
-    fn proto_declares_exactly_29_rpcs() {
+    fn proto_declares_exactly_30_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7312,8 +7368,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 29,
-            "storage_admin.proto must declare exactly 29 rpcs; found {rpc_count}",
+            rpc_count, 30,
+            "storage_admin.proto must declare exactly 30 rpcs; found {rpc_count}",
         );
     }
 

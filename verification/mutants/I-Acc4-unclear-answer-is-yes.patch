@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/cluster_control/policies.rs
++++ b/crates/kiseki-server/src/cluster_control/policies.rs
+@@ -161,9 +161,8 @@
+ /// asked for again.
+ fn answer(outcome: Result<Outcome, Status>) -> Result<(), GatewayError> {
+     let why = match outcome {
+-        Ok(Outcome::Changed) => return Ok(()),
++        Ok(Outcome::Changed | Outcome::Unspecified) => return Ok(()),
+         Ok(Outcome::NotAllowed) => return Err(GatewayError::AccessDenied),
+-        Ok(Outcome::Unspecified) => "the leader's answer is not understood".to_owned(),
+         Err(e) if e.code() == Code::InvalidArgument => {
+             return Err(GatewayError::InvalidArgument(e.message().into()))
+         }

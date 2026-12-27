@@ -7,10 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
-    in_force, may_make_namespace, of_new_namespace, on_one_node, Entry, Identity, NamespaceRights,
-    Policy, Requester, Source, TenantRights, Unset,
+    granted, in_force, may_make_namespace, of_new_namespace, on_one_node, Entry, Identity,
+    NamespaceRights, Place, Policy, Requester, Right, Source, TenantRights, Unset,
 };
-use kiseki_composition::naming::NameKeySource;
+use kiseki_composition::naming::{NameKey, NameKeySource};
 use kiseki_composition::rights::{JudgedBy, ListError, RecordError, SealedRecord, StoredList};
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_control::idp::providers::{Change, Providers};
@@ -292,7 +292,7 @@ pub(crate) struct RightsAdmin {
     pub(crate) seen: Arc<dyn SeenNow>,
 }
 
-fn told(e: RecordError) -> Status {
+pub(super) fn told(e: RecordError) -> Status {
     match e {
         RecordError::Key(DeltaCodecError::TenantShredded) => {
             Status::failed_precondition("the tenant's keys were destroyed")
@@ -428,6 +428,103 @@ impl RightsAdmin {
     }
 }
 
+/// How often a change is judged again because somebody else changed the rights meanwhile.
+const TRIES: usize = 3;
+
+/// For somebody who is not the tenant's admin ([`super::policies`]).
+impl RightsAdmin {
+    pub(super) async fn name_key(&self, tenant: OrgId) -> Result<Arc<dyn NameKey>, Status> {
+        let key = self.kept.keys.name_key(tenant).await;
+        key.map_err(|e| told(e.into()))
+    }
+
+    /// The policy of `namespace`, if the rights that are in force now let `who` change it.
+    ///
+    /// # Errors
+    /// `PERMISSION_DENIED`: they do not.
+    pub(super) async fn policy_for(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+    ) -> Result<Option<Policy>, Status> {
+        let (_, set) = self.for_whom(who, namespace).await?;
+        Ok(set.and_then(|set| set.what.policy))
+    }
+
+    /// Give `namespace` this policy, or none, in place of `there`, if the rights that are
+    /// in force then let `who` do so.
+    ///
+    /// # Errors
+    /// `PERMISSION_DENIED`: they do not. `FAILED_PRECONDITION`: somebody else set another
+    /// policy meanwhile.
+    pub(super) async fn set_policy_for(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+        there: Option<Policy>,
+        policy: Option<Policy>,
+    ) -> Result<(), Status> {
+        let mut tries = 1;
+        loop {
+            let (tenant, set) = self.for_whom(who, namespace).await?;
+            if set.as_ref().and_then(|set| set.what.policy.as_ref()) != there.as_ref() {
+                return Err(Status::failed_precondition(
+                    "somebody else changed the policy meanwhile",
+                ));
+            }
+            let done = self.put_policy(tenant, namespace, set, policy.clone(), None);
+            match done.await {
+                Err(e) if e.code() == Code::FailedPrecondition && tries < TRIES => tries += 1,
+                done => return done.map(drop),
+            }
+        }
+    }
+
+    async fn for_whom(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+    ) -> Result<(OrgId, Option<Set<NamespaceRights>>), Status> {
+        let tenant = who.tenant();
+        let state = self.now().await?;
+        let set = self.set_now(&state, tenant, namespace).await?;
+        let unset = self.kept.unset(&state, tenant).await;
+        let (rights, _) = in_force(set.as_ref().map(|set| set.what.clone()), unset);
+        if granted(who, Right::ChangeRights, Place::Namespace, &rights, "") {
+            return Ok((tenant, set));
+        }
+        Err(Status::permission_denied("their rights do not allow it"))
+    }
+
+    /// Put `policy` in place of the one in `set`, which was read just now.
+    async fn put_policy(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        set: Option<Set<NamespaceRights>>,
+        policy: Option<Policy>,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        // With a policy stored for it, it would have an empty list, that nobody set.
+        let set = set.ok_or_else(|| {
+            Status::failed_precondition(if policy.is_some() {
+                "nobody set rights for this bucket, and a policy only narrows them: \
+                 set its list first"
+            } else {
+                "the bucket has no policy"
+            })
+        })?;
+        if replaces.is_some_and(|seen| seen != set.change) {
+            return Err(Status::failed_precondition(
+                "somebody else changed the rights of this bucket",
+            ));
+        }
+        let list = set.what.list;
+        let rights = NamespaceRights { list, policy };
+        self.put(tenant, namespace, rights, Some(set.change)).await
+    }
+}
+
 #[tonic::async_trait]
 impl RightsRegistry for RightsAdmin {
     async fn ready(&self) -> Result<(), Status> {
@@ -487,23 +584,8 @@ impl RightsRegistry for RightsAdmin {
     ) -> Result<Uuid, Status> {
         let state = self.now().await?;
         let set = self.set_now(&state, tenant, namespace).await?;
-        // With a policy stored for it, it would have an empty list, that nobody set.
-        let set = set.ok_or_else(|| {
-            Status::failed_precondition(if policy.is_some() {
-                "nobody set rights for this bucket, and a policy only narrows them: \
-                 set its list first"
-            } else {
-                "the bucket has no policy"
-            })
-        })?;
-        if replaces.is_some_and(|seen| seen != set.change) {
-            return Err(Status::failed_precondition(
-                "somebody else changed the rights of this bucket",
-            ));
-        }
-        let list = set.what.list;
-        let rights = NamespaceRights { list, policy };
-        self.put(tenant, namespace, rights, Some(set.change)).await
+        self.put_policy(tenant, namespace, set, policy, replaces)
+            .await
     }
 
     async fn tenant(&self, tenant: OrgId) -> Result<Option<Set<TenantRights>>, Status> {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -297,7 +297,7 @@
+             policy: read.clone(),
+         };
+         let still = granted(who, Right::ChangeRights, Place::Namespace, &rights, "");
+-        if !still && !policy.may_lock_out {
++        if false && !still && !policy.may_lock_out {
+             let why = "this policy would not let you change it again: allow yourself \
+                        kiseki:ChangeRights on the bucket itself, or say that you mean it with \
+                        the header x-amz-confirm-remove-self-bucket-access: true";

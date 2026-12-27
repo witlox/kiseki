@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/policies.rs
++++ b/crates/kiseki-server/src/cluster_control/policies.rs
+@@ -154,7 +154,8 @@
+         SealedRecord::of_whoever(who.tenant(), identity, uuid::Uuid::new_v4(), key.as_ref());
+     let sealed = postcard::to_allocvec(&sealed.map_err(told)?);
+     let sealed = sealed.map_err(|e| Status::internal(e.to_string()))?;
+-    Ok(STANDARD.encode(sealed))
++    drop(sealed);
++    Ok(identity.subject.clone())
+ }
+ 
+ /// What the gateway answers. Everything that is not certain may be in force, and may be
