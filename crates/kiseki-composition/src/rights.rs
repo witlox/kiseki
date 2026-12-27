@@ -226,6 +226,33 @@ impl SealedRecord {
         Self::seal((b'P', tenant.0), providers, set_by, key)
     }
 
+    /// Who made a change in `tenant`, for its audit log (ADR-059 D10).
+    ///
+    /// # Errors
+    /// As [`Self::of_namespace`].
+    pub fn of_whoever(
+        tenant: OrgId,
+        who: &Identity,
+        set_by: uuid::Uuid,
+        key: &dyn NameKey,
+    ) -> Result<Self, RecordError> {
+        // The groups are why they may, and may be many.
+        let who = (&who.issuer, &who.subject);
+        Self::seal((b'W', tenant.0), &who, set_by, key)
+    }
+
+    /// Issuer and subject of whoever it names, if it is `tenant`'s.
+    ///
+    /// # Errors
+    /// As [`Self::open_namespace`].
+    pub fn open_whoever(
+        &self,
+        tenant: OrgId,
+        key: &dyn NameKey,
+    ) -> Result<(String, String), RecordError> {
+        self.open((b'W', tenant.0), key)
+    }
+
     /// Which change set it.
     #[must_use]
     pub fn set_by(&self) -> uuid::Uuid {

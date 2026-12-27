@@ -635,6 +635,8 @@ pub struct InMemoryGateway {
     /// PUTs land on a single primary shard and PUT throughput
     /// collapses to one Raft leader.
     namespace_provisioner: std::sync::RwLock<Option<Arc<dyn NamespaceProvisioner>>>,
+    /// Set once, when the server starts.
+    changes_policies: std::sync::OnceLock<Arc<dyn rights::ChangesPolicies>>,
     /// What the namespaces made here are called, and whose each is. `ListBuckets` has
     /// only these where nothing keeps the names: on a server of one node.
     names_here: std::sync::Mutex<
@@ -951,6 +953,7 @@ impl InMemoryGateway {
             decrypt_cache: parking_lot::Mutex::new(DecryptCache::new(read_decrypt_cache_ttl())),
             namespace_meta: std::sync::Arc::new(parking_lot::RwLock::new(namespace_meta_init)),
             namespace_provisioner: std::sync::RwLock::new(None),
+            changes_policies: std::sync::OnceLock::new(),
             names_here: std::sync::Mutex::default(),
             // ADR-047: default to node 0. The runtime calls `with_node_id`
             // to wire the real id; single-node / in-memory tests keep 0.
@@ -1238,6 +1241,11 @@ impl InMemoryGateway {
         unmapped: Option<NamespaceId>,
     ) {
         *self.shard_map.write().lock_or_die("mem_gateway.unknown") = Some((store, unmapped));
+    }
+
+    /// From now on, buckets' policies are changed there (ADR-059 D9).
+    pub fn set_changes_policies(&self, there: Arc<dyn rights::ChangesPolicies>) {
+        let _ = self.changes_policies.set(there);
     }
 
     /// Attach a `NamespaceProvisioner` so the gateway can auto-create
@@ -4777,6 +4785,25 @@ impl GatewayOps for InMemoryGateway {
     ) -> Result<(), GatewayError> {
         self.see_namespace(who, namespace_id).await?;
         self.remove(who, namespace_id).await
+    }
+
+    async fn namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<Option<kiseki_common::rights::Policy>, GatewayError> {
+        self.posix_namespace(who, namespace_id).await?;
+        self.policy_of(who, namespace_id).await
+    }
+
+    async fn change_namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        policy: rights::AskedPolicy<'_>,
+    ) -> Result<String, GatewayError> {
+        self.posix_namespace(who, namespace_id).await?;
+        self.change_policy(who, namespace_id, policy).await
     }
 
     // tracing::instrument removed from delete (B3 — same rationale).

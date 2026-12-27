@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1920,7 +1920,7 @@
+             let from = admit_node(
+                 CHANGE_POLICY_FOR,
+                 fabric_id.as_deref(),
+-                self.production,
++                false,
+                 &voters.unwrap_or_default(),
+                 self.self_node_id,
+             )?;

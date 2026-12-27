@@ -4182,6 +4182,7 @@ pub async fn run_main(
         control_grpc = control_grpc.with_access_keys(Arc::new(keys));
     }
     let mut provider_keys = None;
+    let mut policies = None;
     if let (Some(registry), Some(store), Some(kept)) =
         (&control_registry, &cluster_control_store, kept_rights)
     {
@@ -4192,6 +4193,13 @@ pub async fn run_main(
             seen: Arc::clone(&gw) as _,
         });
         control_grpc = control_grpc.with_rights(Arc::clone(&rights_admin) as _);
+        let changes = crate::cluster_control::policies::PolicyChanges::new(
+            &rights_admin,
+            Arc::clone(&namespace_audit),
+        );
+        let changes = Arc::new(changes);
+        gw.set_changes_policies(Arc::clone(&changes) as _);
+        policies = Some(changes);
         if let Some(fetcher) = idp_fetcher {
             let keys = crate::cluster_control::provider_keys::ProviderKeys::new(
                 fetcher,
@@ -4346,6 +4354,9 @@ pub async fn run_main(
     }
     if let Some(files) = cfg.tls.as_ref() {
         storage_admin_handler = storage_admin_handler.with_peer_tls(peer_client_tls(files)?);
+    }
+    if let Some(policies) = policies {
+        storage_admin_handler = storage_admin_handler.with_policies(policies);
     }
     if let Some(keys) = provider_keys {
         storage_admin_handler = storage_admin_handler.with_provider_keys(keys);

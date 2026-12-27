@@ -470,3 +470,21 @@ providers. A node that sees a token with a key that it does not know asks the le
 - The leader asks the providers of one tenant at most once a minute, whoever calls.
 
 The surface is 29 RPCs.
+
+### Amendment (2026-12-27): internal `ChangePolicyFor`
+
+ADR-059 D9 lets whoever may change a namespace's rights set its policy over S3. Any node takes
+that call, and only the control plane's leader can judge it in the state that it changes.
+
+- Like `RefreshProviderKeys`, it is not an operator API. The guard admits fabric node
+  certificates only, the handler binds the caller to one current voter other than itself, and
+  production refuses a plaintext call.
+- It names the tenant, the namespace, whom the node's client showed itself to be, and the text of
+  the policy or that there be none. The leader judges that identity by the namespace's rights. A
+  node cannot say that its client is the tenant's admin.
+- It cannot change a list. A policy only narrows what the lists give, so a bad node could shut
+  people out or undo a policy with it, and not let in whom no list lets in. The record names the
+  node by its certificate, since it could name any identity.
+- The answer says "not allowed" in a field of its own, apart from the refusal of the call.
+
+The surface is 30 RPCs.

@@ -39,6 +39,10 @@ pub const SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
 pub struct Kept {
     pub now: Mutex<Option<(Vec<Entry>, Source)>>,
     pub policy: Mutex<Option<Policy>>,
+    /// What a copy says that was not confirmed just now, if that is another list.
+    pub before: Mutex<Option<Vec<Entry>>>,
+    /// Whether there is a control plane that keeps what is set.
+    pub keeps: std::sync::atomic::AtomicBool,
     pub judged_by: Mutex<JudgedBy>,
     /// What happens elsewhere while the next one who asks is waiting.
     pub meanwhile: Mutex<Option<Elsewhere>>,
@@ -64,14 +68,19 @@ impl RightsSource for Kept {
         &self,
         _: OrgId,
         _: NamespaceId,
-        _: Duration,
+        within: Duration,
     ) -> Result<NamespaceNow, RightsUnavailable> {
         let meanwhile = self.meanwhile.lock().unwrap().take();
         if let Some(meanwhile) = meanwhile {
             meanwhile.await;
         }
         let now = self.now.lock().unwrap().clone();
-        let (list, source) = now.ok_or(RightsUnavailable)?;
+        let (mut list, source) = now.ok_or(RightsUnavailable)?;
+        if let Some(before) = self.before.lock().unwrap().clone() {
+            if !within.is_zero() {
+                list = before;
+            }
+        }
         Ok(NamespaceNow {
             rights: NamespaceRights {
                 list,
@@ -80,6 +89,10 @@ impl RightsSource for Kept {
             source,
             judged_by: self.judged_by.lock().unwrap().clone(),
         })
+    }
+
+    fn keeps_names(&self) -> bool {
+        self.keeps.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `person:<name>` shows [`person`]. `later` cannot be judged now.

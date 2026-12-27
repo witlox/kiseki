@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/cluster_control/policies.rs
++++ b/crates/kiseki-server/src/cluster_control/policies.rs
+@@ -119,9 +119,8 @@
+         let who = who.clone();
+         // One at a time for each node, apart from the buckets that gateways make.
+         let actor = format!("gateway of {from}");
+-        let change = audited(recorder, actor, action, move || async move {
+-            admin.set_policy_for(&who, namespace, there, policy).await
+-        });
++        let _ = (recorder, action, actor);
++        let change = admin.set_policy_for(&who, namespace, there, policy);
+         match change.await {
+             Err(e) if e.code() == Code::PermissionDenied => Ok(Outcome::NotAllowed),
+             done => done.map(|()| Outcome::Changed),

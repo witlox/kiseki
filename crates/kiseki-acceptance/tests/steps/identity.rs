@@ -170,6 +170,8 @@ pub struct People {
     file: Option<tempfile::NamedTempFile>,
     /// Her short-lived S3 keys, one from each node.
     s3: Vec<S3Session>,
+    /// The bucket's list before Alice did anything to it.
+    before: serde_json::Value,
 }
 
 impl People {
@@ -292,10 +294,9 @@ async fn over_framed_tcp(w: &KisekiWorld, node: u64, who: Client<'_>) -> Told {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
     let name = "localhost".try_into().expect("a name");
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let mut tls = tls
-        .connect(name, tcp.expect("connected"))
-        .await
-        .expect("TLS");
+    // As `dial_node` does, for the same reason.
+    let tls = tokio::spawn(tls.connect(name, tcp.expect("connected")));
+    let mut tls = tls.await.expect("dialling panicked").expect("TLS");
 
     let ask = postcard::to_allocvec(&ask).expect("encoded");
     if let Some(token) = who.token {
@@ -353,16 +354,26 @@ async fn everywhere_to(w: &KisekiWorld, who: Client<'_>, wanted: Told, within: D
 #[when("the tenant's identity provider vouches for Alice, whom the admin lets read there")]
 async fn when_alice(w: &mut KisekiWorld) {
     let signer = Signer::new();
-    let file = rights_file(&signer.key_set());
-    let keys = file.path().to_str().expect("a path");
-    let set = ["set", PROVIDER, "--audience", "kiseki", "--keys", keys];
-    identity_provider(w, &set);
+    enter_provider(w, &signer);
     alice_may_read(w, &signer);
     w.people.provider = Some(signer);
 }
 
+/// The tenant's admin enters it, with its key.
+fn enter_provider(w: &mut KisekiWorld, signer: &Signer) {
+    let file = rights_file(&signer.key_set());
+    let keys = file.path().to_str().expect("a path");
+    let set = ["set", PROVIDER, "--audience", "kiseki", "--keys", keys];
+    identity_provider(w, &set);
+}
+
 /// The admin gives her and themselves that right, and nobody else.
 fn alice_may_read(w: &mut KisekiWorld, signer: &Signer) {
+    alice_may(w, signer, "pass,read,write,add");
+}
+
+/// `rights` on everything in the bucket, for Alice and for the admin.
+fn alice_may(w: &mut KisekiWorld, signer: &Signer, rights: &str) {
     // The admin takes a right of their own, which the office does not give.
     let admin = format!(
         "certificate#tenant%20{}%20admin%20CN=tenant-admin",
@@ -372,7 +383,7 @@ fn alice_may_read(w: &mut KisekiWorld, signer: &Signer) {
     for who in [format!("{}#alice", signer.issuer), admin] {
         let _ = writeln!(
             entries,
-            "allow identity:{who} pass,read,write,add this,files,directories"
+            "allow identity:{who} {rights} this,files,directories"
         );
     }
     set_rights(w, &entries);
@@ -738,6 +749,126 @@ async fn then_not_that_one(w: &mut KisekiWorld) {
         told.is_err(),
         "the mount took a write that the policy denies"
     );
+}
+
+#[when(
+    "the tenant's identity provider vouches for Alice, whom the admin lets change the rights there"
+)]
+async fn when_alice_changes_rights(w: &mut KisekiWorld) {
+    let signer = Signer::new();
+    enter_provider(w, &signer);
+    alice_may(w, &signer, "pass,read,rights");
+    w.people.provider = Some(signer);
+}
+
+/// Everybody of the tenant may do everything, but for what `denied` says of Alice.
+fn policy_text(w: &KisekiWorld, denied: Option<&str>) -> String {
+    let bucket = format!("arn:aws:s3:::{}", w.s3_keys.bucket);
+    let mut statements = vec![json!(
+        {"Sid": "secret-label", "Effect": "Allow", "Principal": "*", "Action": "*",
+         "Resource": [bucket.clone(), format!("{bucket}/*")]}
+    )];
+    if let Some(key) = denied {
+        statements.push(json!(
+            {"Effect": "Deny", "Principal": {"Kiseki": format!("identity/{PROVIDER}#alice")},
+             "Action": "s3:GetObject", "Resource": format!("{bucket}/{key}")}
+        ));
+    }
+    json!({"Version": "2012-10-17", "Statement": statements}).to_string()
+}
+
+/// An answer to a call about the policy, asked again while a node is not sure or has not
+/// heard of the rights yet.
+async fn about_policy(
+    w: &KisekiWorld,
+    node: u64,
+    key: &S3Session,
+    (method, body): (&str, Option<&str>),
+    wanted: u16,
+) -> String {
+    let path = format!("/{}?policy=", w.s3_keys.bucket);
+    let until = Instant::now() + COUNTS;
+    loop {
+        let pair = Some((&*key.id, &*key.secret));
+        let (status, told) = curl_in(w, node, pair, Some(&key.session), (method, &path, body));
+        if status == wanted {
+            return told;
+        }
+        // Somebody who may not is never let in first.
+        let final_no = wanted == 403 && status != 503;
+        let late = Instant::now() >= until || final_no;
+        assert!(!late, "node {node}: {method} {status} {told}, not {wanted}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[then(
+    "within 60 seconds Alice sets, reads and removes the bucket's policy over S3, on every node"
+)]
+async fn then_alice_sets_policy(w: &mut KisekiWorld) {
+    let text = policy_text(w, None);
+    for node in NODES {
+        let hers = exchanged(w, node, &w.people.alice).await.expect("a key");
+        about_policy(w, node, &hers, ("PUT", Some(&text)), 204).await;
+        for other in NODES {
+            let shown = about_policy(w, other, &hers, ("GET", None), 200).await;
+            assert!(shown.contains("secret-label"), "node {other}: {shown}");
+        }
+        about_policy(w, node, &hers, ("DELETE", None), 204).await;
+        w.people.s3.push(hers.clone());
+        for other in NODES {
+            let none = about_policy(w, other, &hers, ("GET", None), 404).await;
+            assert_eq!(code(&none), "NoSuchBucketPolicy", "node {other}");
+        }
+    }
+}
+
+#[then("Bob does none of it, and reads nothing of what it says")]
+async fn then_bob_no_policy(w: &mut KisekiWorld) {
+    let bob = w.people.provider.as_ref().expect("a provider").token("bob");
+    let text = policy_text(w, None);
+    // There is one to read, and to remove.
+    let key = &w.people.s3[0];
+    about_policy(w, 1, key, ("PUT", Some(&text)), 204).await;
+    for node in NODES {
+        about_policy(w, node, key, ("GET", None), 200).await;
+        let bobs = exchanged(w, node, &bob).await.expect("vouched for");
+        for request in [("GET", None), ("PUT", Some(&*text)), ("DELETE", None)] {
+            let told = about_policy(w, node, &bobs, request, 403).await;
+            assert_eq!(code(&told), "AccessDenied", "node {node}: {request:?}");
+        }
+    }
+    let shown = policy(w, "show", None).expect("shown");
+    assert!(shown.to_string().contains("secret-label"), "{shown}");
+}
+
+#[when("Alice sets a policy over S3 that denies her that object")]
+async fn when_alice_denies_herself(w: &mut KisekiWorld) {
+    w.people.before = super::s3_keys::rights(w);
+    let leader = super::multi_node_admin::control_leader(cluster(w)).await;
+    let node = NODES.into_iter().find(|node| *node != leader);
+    let node = node.expect("a node that does not lead");
+    let hers = exchanged(w, node, &w.people.alice).await.expect("a key");
+    let text = policy_text(w, Some("k"));
+    about_policy(w, node, &hers, ("PUT", Some(&text)), 204).await;
+}
+
+#[then("within 60 seconds no node serves Alice that object, over any protocol")]
+async fn then_no_node_serves(w: &mut KisekiWorld) {
+    everywhere(w, Some(&w.people.alice), Told::NotThere, COUNTS).await;
+    let object = the_object(w);
+    for node in NODES {
+        let hers = exchanged(w, node, &w.people.alice).await.expect("a key");
+        let told = hers.told(w, node, ("GET", &object, None));
+        assert_eq!(told, (404, "NoSuchKey".to_owned()), "node {node}");
+    }
+}
+
+#[then("the admin finds that policy, and the list as it was")]
+async fn then_admin_finds(w: &mut KisekiWorld) {
+    let shown = policy(w, "show", None).expect("shown");
+    assert!(shown.to_string().contains("secret-label"), "{shown}");
+    assert_eq!(super::s3_keys::rights(w), w.people.before);
 }
 
 #[when("the admin sets a policy that lets every identity do everything")]

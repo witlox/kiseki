@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie;
-use kiseki_common::rights::{Identity, Requester, Rights};
+use kiseki_common::rights::{Identity, Policy, Requester, Rights};
 use kiseki_composition::hydration_signal::KeptOutcome;
 use kiseki_log::intent::PerspectiveSeq;
 
@@ -12,6 +12,7 @@ use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
 pub use crate::mem_gateway::judge::Wants;
+use crate::mem_gateway::rights::AskedPolicy;
 
 /// What has a name now, for NFS: a file, a directory or a symlink. The other
 /// calls of [`GatewayOps`] see files only, as S3 does.
@@ -1021,6 +1022,41 @@ pub trait GatewayOps: Send + Sync {
             "a namespace cannot be removed yet".into(),
         ))
     }
+
+    /// The policy of a namespace, for `who` has the right to change its rights (ADR-059
+    /// D9). `None`: it has none.
+    ///
+    /// # Errors
+    /// [`GatewayError::NamespaceNotFound`], [`GatewayError::AccessDenied`],
+    /// [`GatewayError::OperationNotSupported`] where none can be.
+    async fn namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<Option<Policy>, GatewayError> {
+        let _ = (who, namespace_id);
+        Err(GatewayError::OperationNotSupported(
+            "this gateway keeps no policies".into(),
+        ))
+    }
+
+    /// Give a namespace this policy, or none. The answer is what whoever wrote it should
+    /// know, or empty.
+    ///
+    /// # Errors
+    /// As [`Self::namespace_policy`]. [`GatewayError::InvalidArgument`]: something in it is
+    /// not understood, and what. [`GatewayError::ServiceUnavailable`]: it is not confirmed.
+    async fn change_namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        policy: AskedPolicy<'_>,
+    ) -> Result<String, GatewayError> {
+        let _ = (who, namespace_id, policy);
+        Err(GatewayError::OperationNotSupported(
+            "this gateway keeps no policies".into(),
+        ))
+    }
 }
 
 /// Blanket impl: `Arc<G>` delegates to `G` via deref.
@@ -1118,6 +1154,23 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         (**self).remove_namespace(who, namespace_id).await
+    }
+    async fn namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<Option<Policy>, GatewayError> {
+        (**self).namespace_policy(who, namespace_id).await
+    }
+    async fn change_namespace_policy(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        policy: AskedPolicy<'_>,
+    ) -> Result<String, GatewayError> {
+        (**self)
+            .change_namespace_policy(who, namespace_id, policy)
+            .await
     }
     async fn tenant_key_state(&self, who: &Requester) -> Result<TenantKeyState, GatewayError> {
         (**self).tenant_key_state(who).await

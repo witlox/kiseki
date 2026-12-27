@@ -462,6 +462,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `LAYOUTRETURN` | |
 | make a namespace | `make_namespace` | `create_bucket` | | | |
 | remove a namespace | `remove_namespace` | `delete_bucket` | | | |
+| the namespace's list and policy | `namespace_policy` `change_namespace_policy` | `list_objects` `create_bucket` `delete_bucket` | | | |
 | see that a namespace exists | `see_namespace` `namespace_names` `posix_namespace` | `head_bucket` `list_buckets` | | | |
 | whether the tenant's key is there, which nodes there are and which lead its shards | `tenant_key_state` | | `GetTenantKeyState` `GetTopology` | | |
 | where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
@@ -859,6 +860,30 @@ refused when it is stored if it cannot be judged everywhere (owner).
   directory's name is refused, since nothing would ever ask it.
 - The limit of 20 KiB is of the text without white space, so what is shown can be set again.
 - The answer says when a policy shuts out requests without an identity, or everybody.
+
+*As built* (step 6, S3): `GetBucketPolicy`, `PutBucketPolicy` and `DeleteBucketPolicy`, for
+whoever has `rights` on the namespace.
+
+- **The node that takes the call judges it, and the control plane's leader judges it again**
+  in the very state that its change replaces. If somebody changed list or policy meanwhile it is
+  judged anew, and refused if it is the policy that they changed. So a right that was taken away
+  does not lift a policy, and nobody replaces one that was not there when they asked. An ended
+  session can change one as long as the node that it uses has not heard of the end (`I-Acc9`).
+- The node asks the leader with an internal call (`ChangePolicyFor`, ADR-025), which changes the
+  policy and nothing else: a policy only narrows, and a list could give. The leader takes the
+  node's word for who asks, as it does for everything that a node does for its clients. It
+  does not take its word that this is the tenant's admin: they use the control API.
+- A failed admission of the node is not told to the client as "you may not".
+- A policy that would keep its author from changing it again is refused, unless the request says
+  `x-amz-confirm-remove-self-bucket-access: true`, as in AWS. It is easy to write one by
+  accident: a policy that only allows reading does not allow `kiseki:ChangeRights`.
+- The record names the node that took the call, and the identity that it stated, sealed under the
+  tenant's key so that the operator cannot read it (D10). **Nothing opens it for the tenant's
+  admin yet**: that comes with the audit pipeline (`I-NG7`). A refusal is not in it: that is the deferred class, with step 7's.
+- The bucket needs a list, as above; without one the answer says so. Removing a policy that is
+  not there succeeds, as in AWS, and nothing is recorded.
+- What the control API answers as a note is in the header `x-kiseki-note`.
+- A server of a single node keeps no rights, so it answers 501.
 
 ### D10. Records
 

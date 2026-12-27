@@ -157,6 +157,8 @@ mod s3_body;
 
 #[cfg(feature = "s3")]
 mod s3_list;
+#[cfg(feature = "s3")]
+mod s3_policy;
 
 #[cfg(feature = "s3")]
 pub mod s3_identity;

@@ -61,6 +61,8 @@ NOBODYS = "says nothing of anybody's data"
 # server: what it says there is not sent, and the server makes its own. The number
 # is of the places that were looked at: one more could drop who asked before.
 LISTENERS = {
+    # Whom another node says that its client is, for a change of a policy (D9).
+    "crates/kiseki-server/src/cluster_control/policies.rs": 2,
     # The key of a session acts for whom it was given to: that is found beside it (D4).
     "crates/kiseki-gateway/src/s3_identity.rs": 3,
     "crates/kiseki-server/src/cluster_control/access_keys.rs": 1,

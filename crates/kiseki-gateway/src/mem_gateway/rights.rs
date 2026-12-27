@@ -108,6 +108,47 @@ pub enum NoIdentity {
     Unavailable,
 }
 
+/// A bucket's policy as somebody wrote it, or that it is to have none. The control plane's
+/// leader reads it too, so it goes there as it came.
+#[derive(Clone, Copy)]
+pub struct AskedPolicy<'a> {
+    /// What they call the bucket.
+    pub bucket: &'a str,
+    /// The policy. `None`: none from now on.
+    pub text: Option<&'a str>,
+    /// Whether they know that they may not be able to change it back.
+    pub may_lock_out: bool,
+}
+
+/// It names people (`I-Acc8`).
+impl std::fmt::Debug for AskedPolicy<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.text.is_some() {
+            "a policy"
+        } else {
+            "no policy"
+        };
+        f.write_str(what)
+    }
+}
+
+/// Changes a policy where all rights are kept (ADR-059 D9).
+#[async_trait::async_trait]
+pub trait ChangesPolicies: Send + Sync {
+    /// Give the namespace this policy if `who` has the right to change its rights, by those
+    /// that are in force when it is done.
+    ///
+    /// # Errors
+    /// `AccessDenied`. `InvalidArgument`: it is not taken, and why. `ServiceUnavailable`: it
+    /// is not confirmed, and may be in force.
+    async fn change(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+        policy: AskedPolicy<'_>,
+    ) -> Result<(), GatewayError>;
+}
+
 /// The rights that the control plane keeps (ADR-059 D8).
 #[async_trait::async_trait]
 pub trait RightsSource: Send + Sync {

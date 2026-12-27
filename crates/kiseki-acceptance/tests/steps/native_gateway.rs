@@ -94,10 +94,12 @@ pub(super) async fn dial_node(
         .map_err(|e| format!("tls_config: {e}"))?
         .tcp_nodelay(true)
         .timeout(Duration::from_secs(30));
-    endpoint
-        .connect()
+    // In a task of its own. All scenarios share one, and a step of another one that waits
+    // for a process stops it: the node gives a handshake up after 10 s.
+    tokio::spawn(async move { endpoint.connect().await })
         .await
-        .map_err(|e| format!("connect: {e}"))
+        .expect("dialling panicked")
+        .map_err(|e| format!("connect to node {node}: {e:?}"))
 }
 
 /// Build a fresh `ControlFields` with the given tenant id + a unique

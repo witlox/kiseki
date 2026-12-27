@@ -30,6 +30,11 @@ pub struct ControlRaftRegistry {
 }
 
 impl ControlRaftRegistry {
+    /// This node.
+    pub(super) const fn node(&self) -> u64 {
+        self.self_node_id
+    }
+
     /// Record through `store`; `self_node_id` is this node.
     #[must_use]
     pub fn new(store: Arc<OpenRaftControlStore>, self_node_id: u64) -> Self {
@@ -134,14 +139,31 @@ impl ControlRaftRegistry {
         &self,
         tenant: kiseki_common::ids::OrgId,
     ) -> Result<(), Status> {
-        let leader = self.store.raft().current_leader().await;
-        let addr = self.peers.iter().find(|(id, _)| Some(*id) == leader);
-        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no control-plane leader"))?;
-        let client = crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref());
         let ask = kiseki_proto::v1::RefreshProviderKeysRequest {
             tenant_id: tenant.0.to_string(),
         };
-        client.await?.refresh_provider_keys(ask).await.map(drop)
+        let mut leader = self.leader().await?;
+        leader.refresh_provider_keys(ask).await.map(drop)
+    }
+
+    /// ADR-059 D9: has the leader change a bucket's policy for a client of this node.
+    ///
+    /// # Errors
+    /// The leader's. `UNAVAILABLE` if there is none.
+    pub(crate) async fn change_policy_for(
+        &self,
+        ask: kiseki_proto::v1::ChangePolicyForRequest,
+    ) -> Result<kiseki_proto::v1::ChangePolicyForResponse, Status> {
+        let mut leader = self.leader().await?;
+        let answer = leader.change_policy_for(ask).await;
+        answer.map(tonic::Response::into_inner)
+    }
+
+    async fn leader(&self) -> Result<crate::storage_admin::AdminClient, Status> {
+        let leader = self.store.raft().current_leader().await;
+        let addr = self.peers.iter().find(|(id, _)| Some(*id) == leader);
+        let (_, addr) = addr.ok_or_else(|| Status::unavailable("no control-plane leader"))?;
+        crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref()).await
     }
 
     /// Commit `cmd` if this node leads the control plane. It is not one that

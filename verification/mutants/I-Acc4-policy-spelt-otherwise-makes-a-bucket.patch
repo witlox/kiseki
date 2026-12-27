@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/s3_policy.rs
++++ b/crates/kiseki-gateway/src/s3_policy.rs
+@@ -27,8 +27,8 @@
+ /// Whether the request is about the bucket's policy.
+ pub(crate) fn is_asked(uri: &Uri) -> bool {
+     // Read as `question_layer` reads it, which has let the request in for it.
+-    let query = Query::<Vec<(String, String)>>::try_from_uri(uri);
+-    query.is_ok_and(|Query(query)| query.iter().any(|(name, _)| name == QUERY))
++    let _ = Query::<Vec<(String, String)>>::try_from_uri(uri);
++    uri.query().is_some_and(|q| q.split('&').any(|p| p.starts_with(QUERY)))
+ }
+ 
+ fn told(e: GatewayError) -> Response {

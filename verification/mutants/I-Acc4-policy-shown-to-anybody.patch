@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -251,7 +251,7 @@
+             self.tenant_name_key(who.tenant()).await?;
+         }
+         let now = now.map_err(cannot_tell)?;
+-        if granted(who, Right::ChangeRights, Place::Namespace, &now.rights, "") {
++        if granted(who, Right::Read, Place::Namespace, &now.rights, "") || granted(who, Right::ChangeRights, Place::Namespace, &now.rights, "") {
+             return Ok(now);
+         }
+         Err(GatewayError::AccessDenied)

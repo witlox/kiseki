@@ -1,0 +1,14 @@
+--- a/crates/kiseki-server/src/cluster_control/policies.rs
++++ b/crates/kiseki-server/src/cluster_control/policies.rs
+@@ -118,7 +118,10 @@
+         let recorder = Arc::clone(&self.audit);
+         let who = who.clone();
+         // One at a time for each node, apart from the buckets that gateways make.
+-        let actor = format!("gateway of {from}");
++        let actor = {
++            let _ = from;
++            "gateway".to_owned()
++        };
+         let change = audited(recorder, actor, action, move || async move {
+             admin.set_policy_for(&who, namespace, there, policy).await
+         });

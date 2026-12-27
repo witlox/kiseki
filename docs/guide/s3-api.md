@@ -123,6 +123,7 @@ TLS its clients use certificates.
 | Operation | S3 API | What ships |
 |-----------|--------|-------|
 | Create bucket | `PUT /{bucket}` | Makes the namespace (UUIDv5 of the bucket name) with its rights list, for whoever may: on a cluster with TLS that is whom the tenant's admin lets (`kiseki-admin rights set --tenant`). A name that is there already returns 409: `BucketAlreadyOwnedByYou` if it is your tenant's, else `BucketAlreadyExists`. A name follows the rules of AWS: 3 to 63 of `a-z`, `0-9`, `-` and `.`, with a letter or digit at both ends; else `400 InvalidBucketName`. |
+| Get, set, delete bucket policy | `GET`, `PUT`, `DELETE /{bucket}?policy` | For whoever has the right `rights` on the bucket. **A policy only narrows what the bucket's list gives, which differs from AWS**: one that was written for AWS may let fewer people in here. What it can say is under [`kiseki-admin rights`](../api/cli.md#rights). A policy that is not understood gets `400 MalformedPolicy` with the reason; so does a bucket without a list, and a policy that would keep you from changing it again, unless you send `x-amz-confirm-remove-self-bucket-access: true`. If it shuts out requests without an identity, the header `x-kiseki-note` says so. None there: `404 NoSuchBucketPolicy`. It counts on every node within 60 s. |
 | Delete bucket | `DELETE /{bucket}` | Not built. `501 NotImplemented` for whoever has the right `delete` on the bucket, and nothing is removed. |
 | Head bucket | `HEAD /{bucket}` | `200`, `403` if you may not know more of it, or `404` if your tenant has none. |
 | List buckets | `GET /` | XML `ListAllMyBucketsResult` with your tenant's buckets that you may know of. |
@@ -333,7 +334,7 @@ ADR-014 lists these as not supported in the initial build:
 | Lifecycle policies | Kiseki has its own tiering and retention model (future: maybe) |
 | Event notifications (SNS/SQS) | Requires message bus integration (future: maybe) |
 | Presigned URLs | Deferred until the core is stable (future: yes) |
-| Bucket policies / IAM | Kiseki uses its own IAM and policy model |
+| IAM users, roles and their policies | Identities are those of the tenant's own provider |
 | CORS | Not relevant for HPC/AI workloads |
 | Object Lock | Covered by Kiseki's retention hold mechanism |
 | S3 Select | Out of scope |

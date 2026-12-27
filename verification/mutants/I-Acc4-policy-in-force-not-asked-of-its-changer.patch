@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -482,7 +482,8 @@
+         let state = self.now().await?;
+         let set = self.set_now(&state, tenant, namespace).await?;
+         let unset = self.kept.unset(&state, tenant).await;
+-        let (rights, _) = in_force(set.as_ref().map(|set| set.what.clone()), unset);
++        let (mut rights, _) = in_force(set.as_ref().map(|set| set.what.clone()), unset);
++        rights.policy = None;
+         if granted(who, Right::ChangeRights, Place::Namespace, &rights, "") {
+             return Ok((tenant, set));
+         }

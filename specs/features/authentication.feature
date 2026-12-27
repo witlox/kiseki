@@ -202,6 +202,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Then within 60 seconds every node serves Alice that object again, and nobody serves it to Bob
     And a policy that is not understood is refused, and changes nothing until the policy is removed
 
+  # ADR-059 D9: S3's own calls for a policy, for whom the rights let. The leader decides, and
+  # any node takes the call. Mutants: I-Acc4-leader-is-not-asked,
+  # I-Acc4-policy-is-anybodys.
+  @integration @s3 @lemma:I-Acc4
+  Scenario: Whoever may change a bucket's rights sets its policy over S3 (I-Acc4)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for Alice, whom the admin lets change the rights there
+    Then within 60 seconds Alice sets, reads and removes the bucket's policy over S3, on every node
+    And Bob does none of it, and reads nothing of what it says
+    When Alice sets a policy over S3 that denies her that object
+    Then within 60 seconds no node serves Alice that object, over any protocol
+    And the admin finds that policy, and the list as it was
+
   # ADR-059 D3, D11: a mount is one identity, that of the token file it was started with,
   # for as long as that file has a token of the same one. Mutants: I-Acc1-any-token-in-the-file,
   # I-Acc1-token-file-read-once, I-CC12-token-hides-the-shred.

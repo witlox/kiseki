@@ -62,6 +62,11 @@ service StorageAdminService {
   // that the operator permits. It names no provider: which ones a tenant has is
   // its own affair (I-Acc8). Admits what SubmitControlCommand admits.
   rpc RefreshProviderKeys(RefreshProviderKeysRequest) returns (RefreshProviderKeysResponse);
+  // Internal, node to node (ADR-059 D9): somebody changes a bucket's policy over
+  // S3, and the control-plane leader judges by the rights it has whether they may.
+  // Which identity it is the calling node says, as it does for every request that
+  // it serves. Admits what SubmitControlCommand admits.
+  rpc ChangePolicyFor(ChangePolicyForRequest) returns (ChangePolicyForResponse);
   // Internal, node to node (D29a 2c-2, D38a, D38b S3d): a follower hands an
   // audit event to the audit group's leader. The origin is the caller's
   // authenticated SAN bound to one Raft voter, never a request field.
@@ -370,6 +375,35 @@ message RefreshProviderKeysRequest {
 // The control plane has what they published after the leader got the question,
 // or this cluster may fetch nothing for the tenant.
 message RefreshProviderKeysResponse {}
+
+message ChangePolicyForRequest {
+  string tenant_id = 1;
+  string namespace_id = 2;
+  // What the request called the bucket: the policy's resources name it so.
+  string bucket = 3;
+  oneof what {
+    string policy = 4;
+    bool remove = 5;
+  }
+  // Absent: the request has none, as one with a long-lived access key.
+  AskingIdentity asked_by = 6;
+}
+
+message AskingIdentity {
+  string issuer = 1;
+  string subject = 2;
+  repeated string groups = 3;
+}
+
+message ChangePolicyForResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_CHANGED = 1;
+    // By the rights of the bucket as they are now.
+    OUTCOME_NOT_ALLOWED = 2;
+  }
+  Outcome outcome = 1;
+}
 
 // One value per `kiseki_audit::AuditEventType` variant. Closed: UNSPECIFIED
 // or an unknown value is refused, never read as ADMIN_ACTION.
