@@ -98,6 +98,13 @@ impl Requester {
         self.tenant == other.tenant && same
     }
 
+    /// Whom the list of a thing that this one makes names. A tenant's admin makes things
+    /// by office, and has no right to them (`I-Acc10`).
+    #[must_use]
+    pub fn maker(&self) -> Option<&Identity> {
+        self.identity().filter(|_| !self.is_tenant_admin())
+    }
+
     /// Whom the provider vouched for.
     #[must_use]
     pub fn identity(&self) -> Option<&Identity> {

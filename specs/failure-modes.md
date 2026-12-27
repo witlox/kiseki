@@ -555,10 +555,10 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 
 | Field | Value |
 |---|---|
-| **Description** | A native POSIX client holding an exclusive Write lease on an inode (I-NG10) crashes, exits without `ReleaseLease`, or partitions away from the cluster before the next `RenewLease`. |
-| **Blast radius** | The one inode under lease. Other inodes in the same namespace continue to operate. |
+| **Description** | A native POSIX client holding an exclusive Write lease on a file (I-NG10) crashes, exits without `ReleaseLease`, or partitions away from the cluster before the next `RenewLease`. |
+| **Blast radius** | The one file under lease. Other files in the same namespace continue to operate. |
 | **Detection** | Lease TTL (default 30 s) expires without renewal; server-side lease tracker fires expiry. |
-| **Degradation** | Uncommitted writes on the dead lease are invalidated server-side. Subsequent `AcquireLease` from any client succeeds after expiry. The inode's last-fsync'd state remains visible. |
+| **Degradation** | Uncommitted writes on the dead lease are invalidated server-side. Subsequent `AcquireLease` from any client succeeds after expiry. The file's last-fsync'd state remains visible. |
 | **Recovery** | Automatic on TTL expiry. Operator can also force-revoke via the admin RPC (out of ADR-042 scope; deferred). |
 | **Severity** | **P3** (single-inode, bounded by TTL) |
 
@@ -617,14 +617,14 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Recovery** | NTP / chrony fix on the client; cluster admin alerted via clock-skew alarm. |
 | **Severity** | **P3** (single-client; correctness preserved by fencing) |
 
-### F-NG10: Server-side proxy fallback — proxying node fails mid-proxy
+### F-NG10: Forwarded append — the forwarding node fails on the way
 
 | Field | Value |
 |---|---|
-| **Description** | The hybrid leader routing (I-NG8) executes a server-side proxy fallback: client's request is sent to node-X, which proxies to the actual leader node-Y. Node-X crashes between (a) confirming commit on node-Y and (b) returning the response to the client. |
+| **Description** | The client's request goes to node-X, which does not lead the shard and forwards the append to the leader, node-Y (I-NG8). Node-X crashes between (a) confirming commit on node-Y and (b) returning the response to the client. |
 | **Blast radius** | The single in-flight request. Client doesn't know if the write committed. |
-| **Detection** | Client's gRPC call fails with `Unavailable` / `Aborted{proxy_failure}` on node-X's connection. |
-| **Degradation** | Per A-NG20, the proxying node's responsibility is "either confirm commit and return response, OR return Aborted{proxy_failure}; never silently drop". If node-X dies mid-proxy, the client retries with topology refresh; the same idempotency_key (I-NG5) deduplicates against any commit that did land on node-Y, so the caller sees exactly-once semantics. |
+| **Detection** | Client's gRPC call fails with `Unavailable` on node-X's connection. |
+| **Degradation** | Per A-NG20, node-X either confirms the commit and answers, or says that it failed or that the outcome is unknown. If node-X dies in between, the client retries with topology refresh; the same idempotency_key (I-NG5) deduplicates against any commit that did land on node-Y, so the caller sees exactly-once semantics. |
 | **Recovery** | Client retry via the topology-version refresh path. |
 | **Severity** | **P3** (transparent to the caller after retry) |
 

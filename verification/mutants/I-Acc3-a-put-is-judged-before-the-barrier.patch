@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
-@@ -252,8 +252,6 @@
+@@ -283,8 +283,6 @@
      ) -> Result<RightsNote, GatewayError> {
          // A PUT is acknowledged before it is in the log, so I-V3's barrier is not
          // enough of an answer, and more than is needed.
 -        self.await_rights_barrier(who.tenant(), namespace, name)
 -            .await?;
-         self.may_store(who, namespace, name, condition).await
+         self.may_store(who, namespace, name, (to_store(condition), condition))
+             .await
      }
- 

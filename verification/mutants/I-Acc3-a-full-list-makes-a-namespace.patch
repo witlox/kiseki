@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
-@@ -64,7 +64,7 @@
-         // The admin makes it by office, and has no right to what is in it (I-Acc10).
-         let maker = who.identity().filter(|_| !who.is_tenant_admin());
-         let list = of_new_namespace(maker, beside);
+@@ -62,7 +62,7 @@
+             MayMake::With(beside) => beside,
+         };
+         let list = of_new_namespace(who.maker(), beside);
 -        if StoredList::of(&list).is_err() || !StoredList::leaves_room(&list) {
 +        if false {
              return Err(GatewayError::RightsListFull);

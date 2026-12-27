@@ -18,7 +18,7 @@ use crate::KisekiWorld;
 /// What a scenario has made.
 #[derive(Default)]
 pub struct PosixWorld {
-    file: Option<np::Node>,
+    pub file: Option<np::Node>,
     /// The directories "src" and "dst".
     dirs: Vec<np::Node>,
     /// The names that S3 listed at one time each.

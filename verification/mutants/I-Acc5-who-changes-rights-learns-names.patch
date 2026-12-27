@@ -1,9 +1,9 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
-@@ -291,6 +291,9 @@
-     fn judged(&self, wants: Wants) -> Verdict {
-         let by_office =
-             self.who.is_tenant_admin() && matches!(wants, Wants::SeeRights | Wants::ChangeRights);
+@@ -373,6 +373,9 @@
+             Wants::SeeRights | Wants::ChangeRights | Wants::NameUnnamed
+         );
+         let by_office = self.who.is_tenant_admin() && office;
 +        if self.there.is_none() && self.has_above(Right::ChangeRights, 0, "") {
 +            return Verdict::NotThere;
 +        }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -828,7 +828,7 @@
+                 // Who may only write to it may ask too.
+                 let writes = matches!(e, GatewayError::AccessDenied | GatewayError::NotFound(_))
+                     && self.may_with(fh, Right::Write).await.is_ok();
+-                if !writes {
++                if !writes || true {
+                     return Err(e);
+                 }
+             }

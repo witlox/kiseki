@@ -159,10 +159,8 @@ pub enum GatewayError {
     /// the target shard; the leader is on `leader_node_id`. Surfaced
     /// by the `*_with_forwarding`-suffix gateway entry points
     /// ([`crate::ops::GatewayOps::write_with_forwarding`]). The
-    /// native server's proxy fallback
-    /// (`KISEKI_NATIVE_PROXY_FALLBACK=on`) matches this variant and
-    /// dials the leader transparently; the S3 gateway's 307-redirect
-    /// path consumes the same variant for the `Location:` header.
+    /// native server names the leader to its client; the S3 gateway's
+    /// 307-redirect path takes the `Location:` header from it.
     #[error("forward to leader: shard={shard_id:?} leader_node_id={leader_node_id:?}")]
     ForwardToLeader {
         /// The shard whose leader is on a different node.

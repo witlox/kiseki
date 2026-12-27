@@ -466,7 +466,6 @@ async fn given_nfs_write_cross(w: &mut KisekiWorld, payload: String) {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::Nfs,
@@ -577,7 +576,6 @@ async fn nfs3_write_helper(w: &mut KisekiWorld, data: Vec<u8>) {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::Nfs,

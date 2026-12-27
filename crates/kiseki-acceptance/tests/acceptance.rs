@@ -648,7 +648,6 @@ impl KisekiWorld {
                 workflow_ref: None,
                 idempotency_key: None,
 
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::S3,

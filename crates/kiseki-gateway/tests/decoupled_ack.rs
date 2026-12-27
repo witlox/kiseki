@@ -579,7 +579,6 @@ fn write_req(surface: WriteSurface, data: Vec<u8>) -> WriteRequest {
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface,
@@ -1628,7 +1627,6 @@ async fn native_posix_verbs_are_not_fast_acked_and_meet_the_read_floor() {
         workflow_ref: String::new(),
         cache_hint: None,
         conditional: None,
-        forwarded_from_node: None,
     };
     let ns = || {
         Some(kiseki_proto::v1::NamespaceId {

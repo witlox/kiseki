@@ -4173,9 +4173,7 @@ impl LogOps for RaftShardStore {
 
     /// ADR-042 §4 override: surfaces `LogError::ForwardToLeader` with
     /// the leader's node id instead of collapsing onto
-    /// `LeaderUnavailable`. Used by the native server proxy
-    /// fallback path (`KISEKI_NATIVE_PROXY_FALLBACK=on`) and by
-    /// future S3 307 / NFS referral paths.
+    /// `LeaderUnavailable`.
     #[tracing::instrument(skip(self, req), fields(shard_id = %req.shard_id.0, tenant_id = %req.tenant_id.0, op = ?req.operation))]
     async fn append_delta_with_forwarding(
         &self,

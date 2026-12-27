@@ -102,7 +102,7 @@ pub(crate) fn compute_s3_peer_addrs(
 }
 
 /// Parse `KISEKI_PEER_DATA_ADDRS=id=host:port,id=host:port,…` into
-/// `(node_id, "host:port")` pairs for the native proxy fallback (#103).
+/// `(node_id, "host:port")` pairs for the append forwarder (#103).
 /// Malformed entries (no `=`, non-numeric id) are skipped — the caller
 /// falls back to uniform-port derivation if the result is empty.
 /// Mirrors the `KISEKI_DS_PEERS` shape used for the fabric.
@@ -2875,20 +2875,17 @@ pub async fn run_main(
     // empty (the gateway carries vec![] in NewChunkMeta), matching
     // the single-node-degenerate path.
     let cluster_placement: Vec<u64> = cfg.raft_peers.iter().map(|(id, _)| *id).collect();
-    // ADR-042 §4 / #103 / #111: proxy-fallback channel pool, constructed
-    // BEFORE the gateway so it backs both the native server's proxy AND
-    // the gateway's append-forwarder (#111 — forward writes/deletes/
-    // multipart to a remote shard leader for every ingress). Peer
+    // ADR-042 §4 / #103 / #111: the channel pool of the gateway's
+    // append-forwarder (forward writes/deletes/multipart to a remote
+    // shard leader for every ingress). Peer
     // registration precedence: `KISEKI_PEER_DATA_ADDRS` (localhost-multi-
     // node test harness) else uniform per-node data port (prod posture).
-    let mut proxy_client_for_native = kiseki_gateway::native::proxy_client::ProxyClient::new(
-        kiseki_common::ids::NodeId(cfg.node_id),
-    );
+    let mut peers_to_forward_to = kiseki_gateway::native::proxy_client::ProxyClient::new();
     if let Some(files) = &cfg.tls {
         let read = |path: &std::path::Path| {
             std::fs::read(path).map_err(|e| format!("forwarding: read {}: {e}", path.display()))
         };
-        proxy_client_for_native = proxy_client_for_native
+        peers_to_forward_to = peers_to_forward_to
             .with_tls(
                 &read(&files.ca_path)?,
                 &read(&files.cert_path)?,
@@ -2896,7 +2893,7 @@ pub async fn run_main(
             )
             .map_err(|e| format!("forwarding: TLS: {e}"))?;
     }
-    let proxy_client_for_native = std::sync::Arc::new(proxy_client_for_native);
+    let peers_to_forward_to = std::sync::Arc::new(peers_to_forward_to);
     {
         let registered =
             parse_peer_data_addrs(std::env::var("KISEKI_PEER_DATA_ADDRS").ok().as_deref());
@@ -2909,7 +2906,7 @@ pub async fn run_main(
                 let host = peer_addr
                     .rsplit_once(':')
                     .map_or(peer_addr.as_str(), |(h, _)| h);
-                proxy_client_for_native.register_node(
+                peers_to_forward_to.register_node(
                     kiseki_common::ids::NodeId(*peer_id),
                     format!("{host}:{peer_data_port}"),
                 );
@@ -2919,8 +2916,7 @@ pub async fn run_main(
                 if peer_id == cfg.node_id {
                     continue;
                 }
-                proxy_client_for_native
-                    .register_node(kiseki_common::ids::NodeId(peer_id), data_addr);
+                peers_to_forward_to.register_node(kiseki_common::ids::NodeId(peer_id), data_addr);
             }
         }
     }
@@ -2943,7 +2939,7 @@ pub async fn run_main(
                 kiseki_composition::sealing::SealedForwarder::new(
                     std::sync::Arc::new(
                         kiseki_gateway::native::append_forwarder::ProxyAppendForwarder::new(
-                            std::sync::Arc::clone(&proxy_client_for_native),
+                            std::sync::Arc::clone(&peers_to_forward_to),
                         ),
                     ),
                     Arc::clone(&delta_codec),
@@ -4538,19 +4534,11 @@ pub async fn run_main(
             cfg.tls.is_some(),
         ),
     );
-    // `proxy_client_for_native` was constructed + peer-registered above
-    // (before the gateway, so it backs both the gateway's #111
-    // append-forwarder and the native server's proxy below).
-    let proxy_fallback_enabled = std::env::var("KISEKI_NATIVE_PROXY_FALLBACK")
-        .ok()
-        .as_deref()
-        .is_none_or(|v| matches!(v, "on" | "1" | "true" | "yes"));
     let native_server = std::sync::Arc::new(
         kiseki_gateway::native::ServerImpl::new(
             std::sync::Arc::clone(&gw) as std::sync::Arc<dyn kiseki_gateway::ops::GatewayOps>,
             native_signing_keys,
         )
-        .with_proxy_client(std::sync::Arc::clone(&proxy_client_for_native))
         // I-NG23: lease grants and releases are recorded.
         .with_audit(Arc::clone(&audit_for_ui))
         .with_stream_cap_rejected_counter(native_stream_cap_rejected)
@@ -4559,19 +4547,12 @@ pub async fn run_main(
         .with_unattributed_writes_counter(native_writes_unattributed),
     );
     native_server.files().insert(&bootstrap_files);
-    native_server.set_proxy_fallback_enabled(proxy_fallback_enabled);
     // ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
     // its native lease store into drain mode (and a cancel takes it out).
     // Before this, nothing called `begin_drain` outside tests.
     if let Some(hook) = apply_hook_for_registry.as_ref() {
         hook.attach_lease_drain(Arc::clone(native_server.lease_store()));
     }
-    tracing::info!(
-        proxy_fallback = proxy_fallback_enabled,
-        registered_peers = proxy_client_for_native.registered_nodes().len(),
-        "ADR-042 §4 native proxy fallback configured",
-    );
-
     // ADR-042 §3.1 + §16.1 phase 4: the BindingSelector orchestrates
     // the three-phase startup. Each binding ships a probe; the
     // selector probes them all, detects port collisions, applies the

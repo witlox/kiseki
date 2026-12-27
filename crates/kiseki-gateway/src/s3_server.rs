@@ -708,10 +708,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
         // `write_with_forwarding` chain. Re-use the 307 helper with
         // `Some(leader_node_id.0)` so the same scheme-preserving,
         // method-gated path applies (write-only redirect, peer-map
-        // lookup, optional metric bump). The native-server proxy
-        // fallback (`KISEKI_NATIVE_PROXY_FALLBACK=on`) handles the
-        // gRPC equivalent; this arm covers the S3 protocol's analog
-        // per ADR-042 §4 cross-protocol policy.
+        // lookup, optional metric bump), per ADR-042 §4.
         Err(GatewayError::ForwardToLeader {
             shard_id,
             leader_node_id,

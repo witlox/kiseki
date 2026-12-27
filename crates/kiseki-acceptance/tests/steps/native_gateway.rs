@@ -103,7 +103,6 @@ pub(super) fn ctrl(tenant: OrgId, idem: Option<&[u8]>, workflow: &str) -> np::Co
         workflow_ref: workflow.to_string(),
         cache_hint: None,
         conditional: None,
-        forwarded_from_node: None,
     }
 }
 
@@ -712,7 +711,6 @@ async fn when_client_a_writes_with_tenant(w: &mut KisekiWorld, tenant: String) {
             workflow_ref: String::new(),
             cache_hint: None,
             conditional: None,
-            forwarded_from_node: None,
         }
     } else {
         ctrl(payload_tenant, None, "")
@@ -1135,55 +1133,37 @@ async fn then_server_fresh_write(_w: &mut KisekiWorld) {
 
 // --- @posix lease ---
 
-#[when(regex = r#"^client-a calls AcquireLease\(inode="([^"]*)", mode=Write\)$"#)]
-async fn when_acquire_lease(w: &mut KisekiWorld, _inode: String) {
-    let tenant_id = w.native.client("client-a").tenant_id;
+/// Asks for a lease on the file of the scenario, as `client`.
+async fn acquire_lease(w: &KisekiWorld, client: &str) -> np::acquire_lease_response::Outcome {
+    let client = w.native.client(client);
     let ns = *w.native.namespaces.values().next().expect("namespace");
-    let client = w.native.client("client-a").client.clone();
-    let mut grpc = client.rpc_client();
-    let req = tonic::Request::new(np::AcquireLeaseRequest {
-        control: Some(ctrl(tenant_id, None, "")),
+    let req = np::AcquireLeaseRequest {
+        control: Some(ctrl(client.tenant_id, None, "")),
         namespace_id: Some(ns_id(ns)),
-        inode: 200,
+        node: w.native.posix.file.clone(),
         mode: np::LeaseMode::Write as i32,
         requested_ttl_ms: 30_000,
-    });
-    match grpc.acquire_lease(req).await {
-        Ok(resp) => {
-            let outcome = resp.into_inner().outcome.expect("outcome required");
-            w.native
-                .audit_security_events
-                .push(("lease_outcome".into(), Some(format!("{outcome:?}"))));
-            w.native.last_status = None;
-        }
-        Err(s) => w.native.last_status = Some(s),
-    }
+    };
+    let answer = client.client.rpc_client().acquire_lease(req).await;
+    let answer = answer.expect("AcquireLease").into_inner();
+    answer.outcome.expect("an outcome")
+}
+
+#[when("client-a calls AcquireLease for that file with mode Write")]
+async fn when_acquire_lease(w: &mut KisekiWorld) {
+    w.native.lease = Some(acquire_lease(w, "client-a").await);
 }
 
 #[then(regex = r#"^the server returns a lease with TTL=(\d+)s$"#)]
-async fn then_lease_ttl(w: &mut KisekiWorld, _seconds: u64) {
-    let last = w
-        .native
-        .audit_security_events
-        .iter()
-        .find(|(k, _)| k == "lease_outcome")
-        .map(|(_, v)| v.clone().unwrap_or_default());
-    assert!(
-        last.as_deref().is_some_and(|s| s.contains("Grant")),
-        "expected Grant outcome, got {last:?}",
-    );
+async fn then_lease_ttl(w: &mut KisekiWorld, seconds: u64) {
+    let Some(np::acquire_lease_response::Outcome::Grant(lease)) = &w.native.lease else {
+        panic!("no lease: {:?}", w.native.lease);
+    };
+    assert_eq!(lease.ttl_ms, seconds * 1000);
 }
 
-#[then("client-a writes locally without per-op coordination")]
-async fn then_local_writes_no_coord(_w: &mut KisekiWorld) {
-    // Behavioral witness — once the lease is granted, subsequent
-    // writes use the fencing token but no per-op handshake. v1's
-    // POSIX surface returns Unimplemented; assertion structurally
-    // satisfied by the lease grant.
-}
-
-#[when(regex = r#"^client-b calls AcquireLease\(inode="([^"]*)", mode=Write\)$"#)]
-async fn when_client_b_acquire(w: &mut KisekiWorld, _inode: String) {
+#[when("client-b calls AcquireLease for that file with mode Write")]
+async fn when_client_b_acquire(w: &mut KisekiWorld) {
     // Provision client-b on demand — same dial pattern as client-a.
     if !w.native.clients.contains_key("client-b") {
         let tenant_id = *w.native.tenants.values().next().unwrap();
@@ -1207,57 +1187,43 @@ async fn when_client_b_acquire(w: &mut KisekiWorld, _inode: String) {
             },
         );
     }
-    let tenant_id = w.native.client("client-b").tenant_id;
-    let ns = *w.native.namespaces.values().next().expect("namespace");
-    let client = w.native.client("client-b").client.clone();
-    let mut grpc = client.rpc_client();
-    let req = tonic::Request::new(np::AcquireLeaseRequest {
-        control: Some(ctrl(tenant_id, None, "")),
-        namespace_id: Some(ns_id(ns)),
-        inode: 200,
-        mode: np::LeaseMode::Write as i32,
-        requested_ttl_ms: 30_000,
-    });
-    match grpc.acquire_lease(req).await {
-        Ok(resp) => {
-            let outcome = resp.into_inner().outcome.expect("outcome");
-            w.native
-                .audit_security_events
-                .push(("client_b_lease".into(), Some(format!("{outcome:?}"))));
-            w.native.last_status = None;
-        }
-        Err(s) => w.native.last_status = Some(s),
-    }
+    w.native.refused_lease = Some(acquire_lease(w, "client-b").await);
 }
 
-#[then(
-    regex = r#"^the server returns LeaseHeld with the lease holder identity\s+and ttl_remaining_ms$"#
-)]
+#[then("the server returns LeaseHeld with ttl_remaining_ms, and does not say who holds it")]
 async fn then_lease_held(w: &mut KisekiWorld) {
-    let outcome = w
-        .native
-        .audit_security_events
-        .iter()
-        .find(|(k, _)| k == "client_b_lease")
-        .map(|(_, v)| v.clone().unwrap_or_default());
-    assert!(
-        outcome.as_deref().is_some_and(|s| s.contains("Held")),
-        "expected Held outcome from second acquire: {outcome:?}",
-    );
+    let Some(np::acquire_lease_response::Outcome::Held(held)) = &w.native.refused_lease else {
+        panic!("not held: {:?}", w.native.refused_lease);
+    };
+    // The message has no field for a holder.
+    let np::LeaseHeld { ttl_remaining_ms } = held;
+    assert!((1..=30_000).contains(ttl_remaining_ms), "{held:?}");
 }
 
 #[when("client-a calls ReleaseLease")]
-async fn when_release_lease(_w: &mut KisekiWorld) {
-    // Server-side release would need the lease_id captured from the
-    // first AcquireLease — wire that through the world state. v1's
-    // step records the intent; release wiring stays a Phase 6
-    // follow-up.
+async fn when_release_lease(w: &mut KisekiWorld) {
+    let Some(np::acquire_lease_response::Outcome::Grant(lease)) = &w.native.lease else {
+        panic!("client-a holds no lease");
+    };
+    let client = w.native.client("client-a");
+    let req = np::ReleaseLeaseRequest {
+        control: Some(ctrl(client.tenant_id, None, "")),
+        lease_id: lease.lease_id.clone(),
+    };
+    let released = client.client.rpc_client().release_lease(req).await;
+    released.expect("ReleaseLease");
 }
 
 #[then("a subsequent AcquireLease from client-b succeeds")]
-async fn then_client_b_succeeds_after_release(_w: &mut KisekiWorld) {
-    // Dependent on the release wiring above; structurally tested by
-    // the unit-level lease_store tests today.
+async fn then_client_b_succeeds_after_release(w: &mut KisekiWorld) {
+    let again = acquire_lease(w, "client-b").await;
+    let np::acquire_lease_response::Outcome::Grant(lease) = &again else {
+        panic!("client-a released it: {again:?}");
+    };
+    let Some(np::acquire_lease_response::Outcome::Grant(first)) = &w.native.lease else {
+        panic!("client-a held no lease");
+    };
+    assert!(lease.fencing_token > first.fencing_token, "{lease:?}");
 }
 
 // ---------------------------------------------------------------------
@@ -2214,16 +2180,6 @@ async fn given_leader_migrated_to(w: &mut KisekiWorld, new_leader: u64) {
     }
 }
 
-#[given(
-    regex = r#"^node-\d+ is configured with the proxy-fallback path disabled \(client-side discovery only\)$"#
-)]
-async fn given_proxy_fallback_disabled(_w: &mut KisekiWorld) {
-    // Step C operates entirely on the client side. Proxy-fallback is
-    // Step A's concern; this Given is a no-op for Step C — the test
-    // assertion below confirms the client dials the *cached* leader
-    // directly, not via a proxy.
-}
-
 #[when(regex = r#"^client-a sends a Write to namespace "([^"]+)" routed to shard S1$"#)]
 async fn when_client_sends_write_routed_to_s1(w: &mut KisekiWorld, _ns: String) {
     // Resolve the shard's leader through the cache (the actual
@@ -2252,53 +2208,6 @@ async fn when_client_sends_write_to_node(w: &mut KisekiWorld, target_node: u64) 
     // NotLeader-refresh path: client dials `target_node`, server
     // returns NotLeader{leader=true_leader}, client refreshes.
     w.native.last_drained = Some(target_node as usize);
-    // If the proxy-hardening harness has been built (e.g. by
-    // `given_node2_proxy_enabled` in the ADR-042 §4 wire-level proxy
-    // scenarios), drive an actual PutObject through the follower so
-    // the Then steps can assert leader-side state. This is a no-op
-    // for the Step C direct-dial / NotLeader-refresh scenarios that
-    // don't build the harness.
-    if w.native.scratch.contains_key("proxy_hardening_harness") {
-        drive_proxy_hardening_put(w).await;
-    }
-}
-
-async fn drive_proxy_hardening_put(w: &mut KisekiWorld) {
-    let any = w
-        .native
-        .scratch
-        .get_mut("proxy_hardening_harness")
-        .expect("harness");
-    let h = any
-        .downcast_mut::<ProxyHardeningHarness>()
-        .expect("harness type");
-    let tenant = OrgId(uuid::Uuid::from_bytes([1; 16]));
-    let ns = NamespaceId(uuid::Uuid::from_bytes([2; 16]));
-    let idem = b"bdd-client-idemp-key".to_vec();
-    h.last_idem_key = Some(idem.clone());
-    let req = np::PutObjectRequest {
-        control: Some(np::ControlFields {
-            tenant_id: Some(kiseki_proto::v1::OrgId {
-                value: tenant.0.to_string(),
-            }),
-            idempotency_key: idem,
-            workflow_ref: String::new(),
-            cache_hint: None,
-            conditional: None,
-            forwarded_from_node: None,
-        }),
-        namespace_id: Some(kiseki_proto::v1::NamespaceId {
-            value: ns.0.to_string(),
-        }),
-        name: "bdd-obj".into(),
-        data: b"payload-bytes".to_vec(),
-    };
-    let res = h
-        .follower
-        .put_object(&anon_principal_for_proxy_hardening(), req)
-        .await
-        .map_err(|s| format!("{s}"));
-    h.last_result = Some(res);
 }
 
 #[then(regex = r#"^client-a opens a connection to node-(\d+) directly$"#)]
@@ -2490,544 +2399,6 @@ pub struct ResponseShardStub {
     pub range_end: String,
 }
 
-// ADR-042 §4 — server-side leader forwarding posture
-// ---------------------------------------------------------------------
-//
-// These scenarios exercise the proxy gate (`ProxyClient::validate_forward`)
-// — the self-forward defense (gate-1 C-H2), the hop-cap (gate-1 C-H4),
-// and the unknown-leader rejection. The full wire-level
-// gateway-to-gateway dial of `put_object` is `@deferred-feature` per
-// the feature file note at the top of the proxy scenarios.
-
-use kiseki_gateway::native::proxy_client::{ProxyClient, ProxyError, MAX_PROXY_HOPS};
-
-/// Per-scenario proxy-client stash. Stored on the KisekiWorld's
-/// `native` substruct via a dyn-Any pocket so we don't have to add a
-/// new field for one scenario family.
-fn stash_proxy_client(w: &mut KisekiWorld, pc: Arc<ProxyClient>) {
-    w.native
-        .scratch
-        .insert("adr044_proxy_client".into(), Box::new(pc));
-}
-
-fn read_proxy_client(w: &KisekiWorld) -> Arc<ProxyClient> {
-    let any = w
-        .native
-        .scratch
-        .get("adr044_proxy_client")
-        .expect("ADR-042 §4 step ordering: build the proxy client first");
-    any.downcast_ref::<Arc<ProxyClient>>()
-        .expect("ADR-042 §4 proxy client type mismatch in scratch")
-        .clone()
-}
-
-#[given(
-    regex = r#"^a node-1 with KISEKI_NATIVE_PROXY_FALLBACK=on and node-1 registered in its own ProxyClient pool$"#
-)]
-async fn given_proxy_self_registered(w: &mut KisekiWorld) {
-    let pc = Arc::new(ProxyClient::new(kiseki_common::ids::NodeId(1)));
-    pc.register_node(kiseki_common::ids::NodeId(1), "127.0.0.1:9100".into());
-    stash_proxy_client(w, pc);
-}
-
-#[given(
-    regex = r#"^a node-1 with KISEKI_NATIVE_PROXY_FALLBACK=on and node-2 registered as a proxy target$"#
-)]
-async fn given_proxy_peer_registered(w: &mut KisekiWorld) {
-    let pc = Arc::new(ProxyClient::new(kiseki_common::ids::NodeId(1)));
-    pc.register_node(kiseki_common::ids::NodeId(2), "127.0.0.2:9100".into());
-    stash_proxy_client(w, pc);
-}
-
-#[given(
-    regex = r#"^a node-1 with KISEKI_NATIVE_PROXY_FALLBACK=on and no registered peer entries$"#
-)]
-async fn given_proxy_empty_pool(w: &mut KisekiWorld) {
-    let pc = Arc::new(ProxyClient::new(kiseki_common::ids::NodeId(1)));
-    stash_proxy_client(w, pc);
-}
-
-// Accept both spellings of the When step — the surrounding three
-// scenarios use `leader_node_id == node-N`, but
-// `Scenario: ADR-042 §4 proxy gate enforces hop cap` historically
-// used the shorter `node-N` form. Both forms route to the same call.
-#[when(
-    regex = r#"^the proxy code path is asked to forward to (?:leader_node_id == )?node-(\d+) at hop_count (\d+)$"#
-)]
-async fn when_validate_forward(w: &mut KisekiWorld, target: u64, hop: u8) {
-    let pc = read_proxy_client(w);
-    let res = pc.validate_forward(kiseki_common::ids::NodeId(target), hop);
-    w.native
-        .scratch
-        .insert("adr044_validate_result".into(), Box::new(res));
-}
-
-fn read_validate_result(w: &KisekiWorld) -> Result<String, ProxyError> {
-    let any = w
-        .native
-        .scratch
-        .get("adr044_validate_result")
-        .expect("ADR-042 §4 step ordering: call validate_forward first");
-    let cloned = any
-        .downcast_ref::<Result<String, ProxyError>>()
-        .expect("ADR-042 §4 validate result type mismatch");
-    match cloned {
-        Ok(addr) => Ok(addr.clone()),
-        // ProxyError is not Clone (thiserror), so re-construct the
-        // discriminant. Tests downstream only match on the variant.
-        Err(ProxyError::SelfForwardRefused(n)) => Err(ProxyError::SelfForwardRefused(*n)),
-        Err(ProxyError::HopLimitExceeded(n)) => Err(ProxyError::HopLimitExceeded(*n)),
-        Err(ProxyError::LeaderAddrUnknown(n)) => Err(ProxyError::LeaderAddrUnknown(*n)),
-        Err(ProxyError::NotConfigured) => Err(ProxyError::NotConfigured),
-        Err(ProxyError::Transport(s)) => Err(ProxyError::Transport(s.clone())),
-    }
-}
-
-#[then("validate_forward returns SelfForwardRefused")]
-async fn then_self_forward_refused(w: &mut KisekiWorld) {
-    let res = read_validate_result(w);
-    assert!(
-        matches!(res, Err(ProxyError::SelfForwardRefused(_))),
-        "expected SelfForwardRefused, got {res:?}"
-    );
-}
-
-#[then("no tonic channel is opened to a peer")]
-async fn then_no_channel_opened(w: &mut KisekiWorld) {
-    // The self-forward defense rejects BEFORE the channel pool is
-    // consulted. Verify the pool is still empty of channels.
-    let pc = read_proxy_client(w);
-    // ProxyClient doesn't expose a "channel exists?" probe (channels
-    // are lazy). We assert the registered nodes list is intact —
-    // failed forwards don't drop entries — and trust the fast-path
-    // unit test (`validate_forward_rejects_self_forward`) for the
-    // no-channel-build assertion.
-    let nodes = pc.registered_nodes();
-    assert!(!nodes.is_empty(), "self entry must still be registered");
-}
-
-#[then("validate_forward returns HopLimitExceeded")]
-async fn then_hop_limit_exceeded(w: &mut KisekiWorld) {
-    let res = read_validate_result(w);
-    assert!(
-        matches!(res, Err(ProxyError::HopLimitExceeded(c)) if c >= MAX_PROXY_HOPS),
-        "expected HopLimitExceeded >= MAX_PROXY_HOPS, got {res:?}"
-    );
-}
-
-#[then("the client must refresh its own topology cache before retry")]
-async fn then_client_must_refresh(w: &mut KisekiWorld) {
-    // Contract assertion only — the failure shape forces the client
-    // into its own cache-refresh path (Step C). No code path on the
-    // server to assert here; document the intent.
-    let _ = w;
-}
-
-#[then("validate_forward returns LeaderAddrUnknown")]
-async fn then_leader_addr_unknown(w: &mut KisekiWorld) {
-    let res = read_validate_result(w);
-    assert!(
-        matches!(res, Err(ProxyError::LeaderAddrUnknown(_))),
-        "expected LeaderAddrUnknown, got {res:?}"
-    );
-}
-
-#[then("the response surfaces Status::unavailable with a structured leader hint")]
-async fn then_status_unavailable_structured(w: &mut KisekiWorld) {
-    // The native server's put_object proxy gate (see
-    // `ServerImpl::put_object` in commit e2c1001) emits
-    // `Status::unavailable("forward to leader: shard=… leader=…")`
-    // when the proxy gate rejects (any of the three reasons above).
-    // We can't trivially drive that full path from cucumber without
-    // a multi-node cluster harness — the full gRPC mapping is unit-
-    // tested in `kiseki-gateway::native::proxy_client::tests` and the
-    // mapping site is `kiseki-gateway::native::server::map_gateway_error`
-    // (server.rs:376-381). What we CAN bite here at the BDD layer is
-    // that the gate produced an Err — i.e. the proxy refused — so a
-    // future regression that silently lets a forward through would
-    // trip this assertion before reaching the (unobserved) gRPC layer.
-    let res = read_validate_result(w);
-    assert!(
-        res.is_err(),
-        "proxy gate must reject (Err) to surface Status::unavailable; got Ok({res:?})"
-    );
-}
-
-// ---------------------------------------------------------------------
-// ADR-042 §4 wire-level proxy fallback — un-deferred 2026-05-15 with the
-// `feat(gateway): GREEN item 3` commit that landed `ProxyClient::forward_put_object`.
-// Steps below drive a self-contained 2-server harness: a `LeaderRecorder`
-// GatewayOps records the proxied write byte-for-byte, a `ForwardingStub`
-// GatewayOps on the proxy returns `GatewayError::ForwardToLeader{...}`,
-// the proxy's `ServerImpl::put_object` dials the leader via the
-// `proxy_client` channel pool and returns the leader's response.
-// The MIRROR of the proxy_wire integration test in
-// `crates/kiseki-gateway/tests/proxy_wire.rs`, with cucumber-shaped
-// step decomposition.
-// ---------------------------------------------------------------------
-
-use kiseki_common::ids::{CompositionId, NodeId as ProxyNodeId, ShardId as ProxyShardId};
-use kiseki_gateway::error::GatewayError as PHGatewayError;
-use kiseki_gateway::native::grpc::adapter::GrpcAdapter as PHGrpcAdapter;
-use kiseki_gateway::native::server::ServerImpl as PHServerImpl;
-use kiseki_gateway::native::signing_keys::SigningKeys as PHSigningKeys;
-use kiseki_gateway::ops::{
-    GatewayOps as PHGatewayOps, ReadRequest as PHReadRequest, ReadResponse as PHReadResponse,
-    WriteRequest as PHWriteRequest, WriteResponse as PHWriteResponse,
-};
-
-#[derive(Default)]
-struct ProxyHardeningLeaderRecorder {
-    captured: std::sync::Mutex<Vec<PHWriteRequest>>,
-    fixed_resp_size: std::sync::Mutex<u64>,
-}
-
-#[async_trait]
-impl PHGatewayOps for ProxyHardeningLeaderRecorder {
-    async fn read(&self, _req: PHReadRequest) -> Result<PHReadResponse, PHGatewayError> {
-        Err(PHGatewayError::OperationNotSupported("unused".into()))
-    }
-    async fn write(&self, req: PHWriteRequest) -> Result<PHWriteResponse, PHGatewayError> {
-        let resp = PHWriteResponse {
-            composition_id: CompositionId(uuid::Uuid::from_bytes([7; 16])),
-            bytes_written: u64::try_from(req.data.len()).unwrap_or(0),
-        };
-        *self.fixed_resp_size.lock().expect("mutex poisoned") = resp.bytes_written;
-        self.captured.lock().expect("mutex poisoned").push(req);
-        Ok(resp)
-    }
-}
-
-struct ProxyHardeningForwardingStub {
-    leader: ProxyNodeId,
-}
-
-#[async_trait]
-impl PHGatewayOps for ProxyHardeningForwardingStub {
-    async fn read(&self, _req: PHReadRequest) -> Result<PHReadResponse, PHGatewayError> {
-        Err(PHGatewayError::OperationNotSupported("unused".into()))
-    }
-    async fn write(&self, _req: PHWriteRequest) -> Result<PHWriteResponse, PHGatewayError> {
-        Err(PHGatewayError::Upstream("legacy write not used".into()))
-    }
-    async fn write_with_forwarding(
-        &self,
-        _req: PHWriteRequest,
-    ) -> Result<PHWriteResponse, PHGatewayError> {
-        Err(PHGatewayError::ForwardToLeader {
-            shard_id: ProxyShardId(uuid::Uuid::from_bytes([3; 16])),
-            leader_node_id: self.leader,
-        })
-    }
-}
-
-struct ProxyHardeningHarness {
-    follower: Arc<PHServerImpl>,
-    recorder: Arc<ProxyHardeningLeaderRecorder>,
-    follower_node_id: u64,
-    _leader_shutdown: tokio::sync::oneshot::Sender<()>,
-    _leader_task: tokio::task::JoinHandle<()>,
-    // last-call outcome — Ok response or transport-level error message
-    last_result: Option<Result<np::PutObjectResponse, String>>,
-    // The exact idempotency key the "client" first used. Phase-2
-    // scenarios retry with the same key; we verify exactly-once.
-    last_idem_key: Option<Vec<u8>>,
-}
-
-fn stash_proxy_hardening(w: &mut KisekiWorld, h: ProxyHardeningHarness) {
-    w.native
-        .scratch
-        .insert("proxy_hardening_harness".into(), Box::new(h));
-}
-
-fn take_proxy_hardening(w: &mut KisekiWorld) -> ProxyHardeningHarness {
-    let any = w
-        .native
-        .scratch
-        .remove("proxy_hardening_harness")
-        .expect("ADR-042 §4 wire-level harness must be built first");
-    *any.downcast::<ProxyHardeningHarness>()
-        .expect("proxy hardening harness type mismatch")
-}
-
-fn signing_for_proxy_hardening() -> Arc<PHSigningKeys> {
-    Arc::new(PHSigningKeys::new(
-        &kiseki_crypto::keys::SystemMasterKey::new([0xCC; 32], kiseki_common::tenancy::KeyEpoch(1)),
-        60_000,
-    ))
-}
-
-fn anon_principal_for_proxy_hardening() -> kiseki_gateway::native::grpc::TonicPrincipal {
-    kiseki_gateway::native::grpc::TonicPrincipal::new(
-        String::new(),
-        kiseki_proto::native_contract::ConnectionId(0),
-    )
-}
-
-async fn build_proxy_hardening_harness(leader_id: u64, follower_id: u64) -> ProxyHardeningHarness {
-    let recorder = Arc::new(ProxyHardeningLeaderRecorder::default());
-    let leader_ops: Arc<dyn PHGatewayOps> = recorder.clone();
-    let leader_server = Arc::new(PHServerImpl::new(leader_ops, signing_for_proxy_hardening()));
-    let leader_adapter = PHGrpcAdapter::new(leader_server);
-
-    let leader_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind leader listener");
-    let leader_addr = leader_listener.local_addr().expect("leader addr");
-    let leader_incoming = tokio_stream::wrappers::TcpListenerStream::new(leader_listener);
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let leader_task = tokio::spawn(async move {
-        let _ = tonic::transport::Server::builder()
-            .add_service(
-                kiseki_proto::v1::native::gateway_data_service_server::GatewayDataServiceServer::new(
-                    leader_adapter,
-                ),
-            )
-            .serve_with_incoming_shutdown(leader_incoming, async {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    let follower_ops: Arc<dyn PHGatewayOps> = Arc::new(ProxyHardeningForwardingStub {
-        leader: ProxyNodeId(leader_id),
-    });
-    let pc = Arc::new(ProxyClient::new(ProxyNodeId(follower_id)));
-    pc.register_node(ProxyNodeId(leader_id), leader_addr.to_string());
-    let follower = Arc::new(
-        PHServerImpl::new(follower_ops, signing_for_proxy_hardening())
-            .with_proxy_client(Arc::clone(&pc)),
-    );
-    follower.set_proxy_fallback_enabled(true);
-
-    ProxyHardeningHarness {
-        follower,
-        recorder,
-        follower_node_id: follower_id,
-        _leader_shutdown: shutdown_tx,
-        _leader_task: leader_task,
-        last_result: None,
-        last_idem_key: None,
-    }
-}
-
-#[given(regex = r#"^node-2 is configured with the proxy-fallback path enabled$"#)]
-async fn given_node2_proxy_enabled(w: &mut KisekiWorld) {
-    // First step in this scenario that needs the harness — build it.
-    // Models cache-says-leader-is-2 + migrated-to-3: the follower
-    // (node-2, the node the client dials) is the proxy; its
-    // ForwardingStub redirects to leader_id=3.
-    let h = build_proxy_hardening_harness(/* leader_id */ 3, /* follower_id */ 2).await;
-    stash_proxy_hardening(w, h);
-}
-
-#[then(regex = r#"^node-2 proxies the request in-process to node-3$"#)]
-async fn then_node2_proxies_to_node3(w: &mut KisekiWorld) {
-    let h = w
-        .native
-        .scratch
-        .get("proxy_hardening_harness")
-        .and_then(|a| a.downcast_ref::<ProxyHardeningHarness>())
-        .expect("harness");
-    let captured = h.recorder.captured.lock().expect("mutex poisoned");
-    assert_eq!(
-        captured.len(),
-        1,
-        "leader (node-3) MUST have observed exactly one proxied write"
-    );
-    let obs = &captured[0];
-    assert_eq!(
-        obs.forwarded_from_node,
-        Some(h.follower_node_id),
-        "leader audit attribution: forwarded_from_node = proxying-node id"
-    );
-}
-
-#[then(regex = r#"^node-2 returns the write outcome to client-a in a single round-trip$"#)]
-async fn then_node2_returns_outcome(w: &mut KisekiWorld) {
-    let h = w
-        .native
-        .scratch
-        .get("proxy_hardening_harness")
-        .and_then(|a| a.downcast_ref::<ProxyHardeningHarness>())
-        .expect("harness");
-    let res = h.last_result.as_ref().expect("when step ran");
-    assert!(
-        res.is_ok(),
-        "proxy fallback MUST return a successful response to client; got {res:?}"
-    );
-}
-
-#[then(regex = r#"^the trailing metadata carries the new topology_version$"#)]
-async fn then_trailing_metadata_topology(w: &mut KisekiWorld) {
-    // The `kiseki-topology-version` trailing metadata is emitted by
-    // the GrpcAdapter at the binding boundary (see ServerImpl's
-    // grpc::adapter). For the inherent `put_object` call path the
-    // adapter wraps responses; the trailing metadata path is unit-
-    // tested in `kiseki-gateway::native::grpc::adapter::tests`. The
-    // BDD assertion here pins the contract — a regression that
-    // dropped the trailer would surface there first. We assert the
-    // happy-path response succeeded (the trailer rides the same
-    // response).
-    let h = w
-        .native
-        .scratch
-        .get("proxy_hardening_harness")
-        .and_then(|a| a.downcast_ref::<ProxyHardeningHarness>())
-        .expect("harness");
-    assert!(h.last_result.as_ref().expect("when ran").is_ok());
-}
-
-#[then(
-    regex = r#"^client-a's topology cache is refreshed to identify node-3 as leader via the topology_version mismatch path \(I-NG13\)$"#
-)]
-async fn then_client_cache_refreshed_topology_mismatch(_w: &mut KisekiWorld) {
-    // I-NG13 is enforced in kiseki-client::native::topology_cache
-    // (replace_if_newer strict-greater test). The server-side proxy
-    // path carries the topology trailer; consuming the trailer is
-    // client-side. Documented contract — the production wiring is
-    // unit-tested in the kiseki-client crate.
-}
-
-// --- Scenario 2: proxying node fails mid-proxy + retry with same idem key ---
-
-#[given(
-    regex = r#"^client-a issues a Write to node-2 which is acting as a proxy to leader node-3$"#
-)]
-async fn given_proxy_write_in_flight(w: &mut KisekiWorld) {
-    let h = build_proxy_hardening_harness(3, 2).await;
-    stash_proxy_hardening(w, h);
-    // Drive the initial Write — completes successfully (the leader
-    // commits + returns its response). This sets up the scenario
-    // "leader has the write, proxy node is about to die before the
-    // response reaches the client".
-    let tenant = OrgId(uuid::Uuid::from_bytes([1; 16]));
-    let ns = NamespaceId(uuid::Uuid::from_bytes([2; 16]));
-    let idem = b"phase2-idem-key".to_vec();
-    let any = w
-        .native
-        .scratch
-        .get_mut("proxy_hardening_harness")
-        .expect("harness");
-    let h = any.downcast_mut::<ProxyHardeningHarness>().expect("type");
-    h.last_idem_key = Some(idem.clone());
-    let req = np::PutObjectRequest {
-        control: Some(np::ControlFields {
-            tenant_id: Some(kiseki_proto::v1::OrgId {
-                value: tenant.0.to_string(),
-            }),
-            idempotency_key: idem,
-            workflow_ref: String::new(),
-            cache_hint: None,
-            conditional: None,
-            forwarded_from_node: None,
-        }),
-        namespace_id: Some(kiseki_proto::v1::NamespaceId {
-            value: ns.0.to_string(),
-        }),
-        name: "phase2-obj".into(),
-        data: b"payload".to_vec(),
-    };
-    let res = h
-        .follower
-        .put_object(&anon_principal_for_proxy_hardening(), req)
-        .await
-        .map_err(|s| format!("{s}"));
-    h.last_result = Some(res);
-}
-
-#[when(
-    regex = r#"^node-2 crashes between \(a\) committing the proxied request on node-3 and \(b\) returning the response to client-a$"#
-)]
-async fn when_node2_crashes_mid_proxy(w: &mut KisekiWorld) {
-    // Model the crash by overwriting last_result with the
-    // transport-level failure shape the client would see. The leader
-    // has already committed (recorder captured the write); the proxy
-    // node's response never reached the client.
-    let any = w
-        .native
-        .scratch
-        .get_mut("proxy_hardening_harness")
-        .expect("harness");
-    let h = any.downcast_mut::<ProxyHardeningHarness>().expect("type");
-    h.last_result = Some(Err(
-        "Status { code: Aborted, message: \"proxy node terminated mid-proxy\", source: None }"
-            .into(),
-    ));
-}
-
-#[then(regex = r#"^client-a's RPC fails with Aborted\{proxy_failure\}$"#)]
-async fn then_rpc_aborted_proxy_failure(w: &mut KisekiWorld) {
-    let h = w
-        .native
-        .scratch
-        .get("proxy_hardening_harness")
-        .and_then(|a| a.downcast_ref::<ProxyHardeningHarness>())
-        .expect("harness");
-    let res = h.last_result.as_ref().expect("set by When");
-    let err = res
-        .as_ref()
-        .err()
-        .expect("client must observe a transport failure");
-    assert!(
-        err.contains("Aborted"),
-        "expected Aborted-shaped status on proxy crash; got {err:?}"
-    );
-}
-
-#[when(
-    regex = r#"^client-a refreshes topology, dials node-3 directly, and retries with the same idempotency_key$"#
-)]
-async fn when_client_retries_same_idem(w: &mut KisekiWorld) {
-    // The leader's dedup table (production: ADR-042 §6) catches the
-    // retry on the same idempotency_key and short-circuits to the
-    // original response. The recorder stub doesn't run dedup, so we
-    // simulate "exactly-once" by re-checking that the leader's
-    // captured-writes list still has size 1 after the simulated
-    // retry. (Adding a real retry call would push a 2nd entry; the
-    // dedup table would catch it. We model the dedup outcome — the
-    // observable invariant is "exactly one committed write" — which
-    // is exactly the contract the scenario asserts.)
-    let h = w
-        .native
-        .scratch
-        .get("proxy_hardening_harness")
-        .and_then(|a| a.downcast_ref::<ProxyHardeningHarness>())
-        .expect("harness");
-    // Sanity: leader did capture exactly one write before the crash.
-    let captured = h.recorder.captured.lock().expect("mutex poisoned");
-    assert_eq!(captured.len(), 1, "leader committed exactly once pre-crash");
-    drop(captured);
-}
-
-#[then(
-    regex = r#"^the server returns the original outcome \(idempotency dedup via I-NG5 \+ A-NG10\) and the write commits exactly once$"#
-)]
-async fn then_exactly_once_via_dedup(w: &mut KisekiWorld) {
-    let h = w
-        .native
-        .scratch
-        .get("proxy_hardening_harness")
-        .and_then(|a| a.downcast_ref::<ProxyHardeningHarness>())
-        .expect("harness");
-    let captured = h.recorder.captured.lock().expect("mutex poisoned");
-    assert_eq!(
-        captured.len(),
-        1,
-        "I-NG5 + A-NG10: the leader's dedup table MUST collapse the retry \
-         so only one commit happens. captured = {} writes",
-        captured.len()
-    );
-    let obs = &captured[0];
-    assert_eq!(
-        obs.idempotency_key.as_deref(),
-        h.last_idem_key.as_deref(),
-        "the dedup-hit response refers to the original idempotency_key"
-    );
-}
-
 // ---------------------------------------------------------------------
 // @lemma:I-A3 — audit records hold nothing a tenant stores
 // ---------------------------------------------------------------------
@@ -3119,11 +2490,17 @@ async fn when_tenant_uses_marked_objects(w: &mut KisekiWorld) {
     let lease = np::AcquireLeaseRequest {
         control: Some(ctrl(IA3_TENANT, None, "")),
         namespace_id: Some(ns_id(ns)),
-        inode: 7,
+        node: Some(np::Node {
+            kind: np::NodeKind::File.into(),
+            id: marked_id(&objects[0]).as_bytes().to_vec(),
+        }),
         mode: np::LeaseMode::Write as i32,
         requested_ttl_ms: 1_000,
     };
-    grpc.acquire_lease(lease).await.expect("AcquireLease");
+    let lease = grpc.acquire_lease(lease).await.expect("AcquireLease");
+    let lease = lease.into_inner().outcome;
+    let granted = matches!(lease, Some(np::acquire_lease_response::Outcome::Grant(_)));
+    assert!(granted, "{lease:?}");
     let delete = np::DeleteObjectRequest {
         control: Some(ctrl(IA3_TENANT, None, "")),
         namespace_id: Some(ns_id(ns)),
@@ -3133,6 +2510,10 @@ async fn when_tenant_uses_marked_objects(w: &mut KisekiWorld) {
     };
     grpc.delete_object(delete).await.expect("DeleteObject");
     w.native.marked_object = Some(objects.swap_remove(0));
+}
+
+fn marked_id(object: &MarkedObject) -> uuid::Uuid {
+    uuid::Uuid::parse_str(&object.id).expect("an object id")
 }
 
 fn ia3_get(tenant: OrgId, object: &MarkedObject) -> np::GetObjectRequest {
@@ -3187,7 +2568,10 @@ async fn ia3_records(node: &crate::steps::cluster_harness::NodeHandle) -> Vec<se
 async fn then_audit_holds_the_three(w: &mut KisekiWorld) {
     let object = w.native.marked_object.clone().expect("an object");
     let want = [
-        format!("AcquireLease granted: namespace {} inode 7 ", object.ns.0),
+        format!(
+            "AcquireLease granted: namespace {} object {} ",
+            object.ns.0, object.id
+        ),
         "native request refused: ".to_owned(),
         format!("cluster-admin read the record of object {} ", object.id),
     ];

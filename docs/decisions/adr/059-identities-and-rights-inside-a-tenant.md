@@ -323,12 +323,12 @@ or not.
 
 | Operation | S3 | POSIX, native | Needs | Policy is asked |
 |---|---|---|---|---|
-| read content | GET | READ, SEEK, READLINK, GetObject, a layout for reading, a key for client-side decryption | `read` on the object | `read` on its name |
+| read content | GET | READ, SEEK, READLINK, GetObject, a layout for reading | `read` on the object | `read` on its name |
 | attributes | HEAD | GETATTR, LOOKUP, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
 | names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown, **and `pass` on it if sizes and times are shown too**, as over S3 and in the native ListObjects; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix, which is shown only if something below it is |
 | new object | PUT, start and complete an upload | CREATE, OPEN with create, SYMLINK, PutObject | `add` on dir | `add` on the new name |
 | new directory | | MKDIR | `add` on dir; `rights` too, if something is below the name | the same, on the new name with a slash |
-| new content | PUT, start and complete an upload | WRITE, truncate, COMMIT, Fsync, ALLOCATE, a write lease, a layout for writing | `write` on the object | `write` on its name |
+| new content | PUT, start and complete an upload | WRITE, truncate, ALLOCATE, a write lease, a layout for writing | `write` on the object | `write` on its name |
 | remove | DELETE, DeleteObjects (each) | REMOVE, RMDIR, DeleteObject | `delete` on the object | `delete` on its name |
 | rename | | RENAME | `delete` on the source; `add` on the new dir; `delete` on what is replaced; `rights` on the new dir if a directory gets something below it | `delete` **and `read`** on the old name; `add` on the new; `delete` on what is replaced |
 | times, size as in truncate | | SETATTR | `write` | `write` on the name |
@@ -337,35 +337,41 @@ or not.
 | upload a part, list parts | UploadPart, ListParts | PutPart | what completing it needs, and that the requester started it; of an unidentified one any other unidentified request may go on | as completing it |
 | abort an upload | Abort | AbortMultipart | that the requester started it, and nothing else: it takes away only what they sent | for somebody else there is no such upload |
 | lock | | LOCK, LOCKU, LOCKT | `read` for a shared lock, `write` for an exclusive one | the same right, on the name |
-| renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LAYOUTRETURN, CLOSE, LAYOUTCOMMIT | that the requester holds it; to renew it, also what getting it needs | as getting it |
+| renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LAYOUTRETURN, LAYOUTCOMMIT | that the requester holds it (a layout given back is only forgotten here, so nothing is asked); to renew it, also what getting it needs | as getting it |
+| store what is held back of a file | | COMMIT, Fsync, CLOSE | for what the requester wrote nothing: it was judged as a write, and is again when it is stored; else what `attributes` needs, or `write` | the same right, on the name |
 | the namespace's list and policy | Get/Put/DeleteBucketPolicy | native verb, `kiseki-admin` | `rights` on the namespace | `rights` on the root |
 | make a namespace | CreateBucket | | the tenant's list of who may, D8 | none is there yet |
 | remove a namespace | DeleteBucket | | `delete` on the namespace; then 501, see below | `delete` on the root |
-| see that a namespace exists, how full it is, where its data servers are | HeadBucket, ListBuckets, GetBucketLocation | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO, GetTopology | an identity, or any entry for `anyone` in its list; else refused, and not listed: that it exists is no secret inside its tenant (`I-Acc5`) | nothing |
-| whether the tenant's key is there | | GetTenantKeyState | a credential of the tenant | nothing |
+| see that a namespace exists | HeadBucket, ListBuckets, GetBucketLocation | | an identity, or any entry for `anyone` in its list; else refused, and not listed: that it exists is no secret inside its tenant (`I-Acc5`) | nothing |
+| whether the tenant's key is there, which nodes there are and which lead its shards | | GetTenantKeyState, GetTopology | a credential of the tenant: no namespace is named | nothing |
+| where the root is, what the server can do, which data servers there are | | mount, PUTROOTFH, FSSTAT, FSINFO, PATHCONF, GETDEVICEINFO | a credential of the tenant: the answers are the same for every namespace and tell of no file | nothing |
+| a key for client-side decryption | | FetchDek, BatchFetchDek | refused for everybody. Who builds it asks for `read` on the object | nothing |
 | workflows and hints | | the advisory calls | a credential of the tenant, as today: they are told of no object's name, and `I-WA3` answers for them | nothing |
 
 The names that the code has for them. COPY, LINK and MKNOD are refused for everybody.
 
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
-| read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` `AcquireLease` `FetchDek` `BatchFetchDek` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
+| read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
 | attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
 | names | `list` `list_named` `list_files` `list_directory` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
-| new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `Fsync` `AcquireLease` | `WRITE` `COMMIT` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` `COMMIT` |
+| new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `AcquireLease` | `WRITE` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` |
+| store what is held back of a file | | | `Fsync` | `COMMIT` `CLOSE` | `COMMIT` |
 | remove | `delete` `delete_by_name` `change_name` | `delete_or_abort` | `DeleteObject` `Unlink` `Rmdir` | `REMOVE` | `REMOVE` `RMDIR` |
 | rename | `change_name` | | `RenameWithinShard` | `RENAME` | `RENAME` |
 | times, size as in truncate | `write` | | `Setattr` | `SETATTR` | `SETATTR` |
 | upload a part, list parts | `upload_part` | `put_or_upload_part` | `PutPart` | | |
 | abort an upload | `abort_multipart` | `delete_or_abort` | `AbortMultipart` | | |
 | lock | | | | `LOCK` | |
-| renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `CLOSE` `LAYOUTRETURN` | |
+| renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `LAYOUTRETURN` | |
 | make a namespace | `make_namespace` | `create_bucket` | | | |
 | remove a namespace | `remove_namespace` | `delete_bucket` | | | |
-| see that a namespace exists, how full it is, where its data servers are | `see_namespace` `namespace_names` `posix_namespace` | `head_bucket` `list_buckets` | `GetTopology` | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
-| whether the tenant's key is there | `tenant_key_state` | | `GetTenantKeyState` | | |
+| see that a namespace exists | `see_namespace` `namespace_names` `posix_namespace` | `head_bucket` `list_buckets` | | | |
+| whether the tenant's key is there, which nodes there are and which lead its shards | `tenant_key_state` | | `GetTenantKeyState` `GetTopology` | | |
+| where the root is, what the server can do, which data servers there are | | | | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
+| a key for client-side decryption | | | `FetchDek` `BatchFetchDek` | | |
 | says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` | | | `EXCHANGE_ID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
 
 - **A namespace is made with its first list and its name in one command**, so there is
@@ -431,9 +437,16 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
   thing of that name is refused, taken or not. Whoever may see what has the name is told
   that it is there, whether or not they may make one: a program that opens a file with
   `O_CREAT` then opens it as any other.
-- **COMMIT and Fsync ask for no right.** They store what others and the one who asks have
-  sent, each part judged as its sender's, and the answer tells nothing of the file. A
-  program may call `fsync` on a file that it has open for reading.
+- **COMMIT and Fsync store what others and the one who asks have sent**, each part judged
+  as its sender's. For what the requester sent they ask nothing more. For what somebody
+  else sent the requester has to be somebody who may know of the file or write to it,
+  since the answer tells whether it could be stored; whoever may not is refused as GETATTR
+  refuses them,
+  whether anything was held back or not. A program may call `fsync` on a file that it has
+  open for reading. CLOSE closes the file for everybody, and leaves what others sent.
+- **What is held back is stored after the decision, not before it**, by a read, a GETATTR
+  and a layout too: how long that takes, and that it does not work now, tells of the file.
+- **To open a file by its handle asks what LOOKUP asks**, as to open it by its name does.
 - **SETATTR of owner and mode** asks for `write`, as for the times, until step 7. The
   server keeps neither of them before that.
 - **A removal by id** is judged by the name that leads to the object now. An object without
@@ -442,9 +455,11 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
   refused when the directory is made (`NOSPC` over NFS), not when somebody makes that thing.
 - **A namespace of another tenant is answered as one that is not there** (`I-T1`): a
   listing of either is `NoSuchBucket` over S3.
-- Uploads and leases get the name that they are for, and the requester, both sealed. An
+- An upload gets the name that it is for, and the requester, both sealed. An
   S3 upload has a name when it starts; the native API gets one, and an upload without
-  a name is refused. A lease names the tenant and an inode number today.
+  a name is refused. A lease names a file by
+  its id and is kept in the memory of the node that gave it. Leases are for writing only.
+  Who holds one is told to nobody.
 - `x-amz-acl` and `PutObjectAcl` answer as AWS does for a bucket with ACLs switched
   off: `AccessControlListNotSupported`, `bucket-owner-full-control` accepted.
 - **Judged for each operation**, open files, handles, layouts and leases included.

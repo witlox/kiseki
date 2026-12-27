@@ -7,7 +7,7 @@
 //! the cluster's TLS posture). The leader `client_write`s it locally and
 //! replicates back to all shard members — so write / delete /
 //! multipart-complete all commit on a remote-led shard, for every
-//! ingress (S3 / NFS / FUSE / native), not just the native proxy path.
+//! ingress (S3 / NFS / FUSE / native).
 
 use std::sync::Arc;
 
@@ -19,9 +19,8 @@ use kiseki_proto::v1::log_service_client::LogServiceClient;
 
 use super::proxy_client::ProxyClient;
 
-/// `AppendForwarder` backed by the ADR-042 §4 [`ProxyClient`] channel
-/// pool. Dials the shard leader's `LogService` on the same data port the
-/// proxy fallback uses.
+/// `AppendForwarder` over the [`ProxyClient`] channel pool. Dials the shard
+/// leader's `LogService` on its data port.
 pub struct ProxyAppendForwarder {
     proxy: Arc<ProxyClient>,
 }

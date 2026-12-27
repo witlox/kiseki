@@ -26,7 +26,7 @@
 // they stay async to preserve the wire-shape contract.
 #![allow(clippy::unused_async)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use kiseki_audit::{audit_text, AuditText, Principal, Reported};
@@ -36,13 +36,12 @@ use kiseki_proto::v1::native as np;
 use tonic::Status;
 
 use crate::error::GatewayError;
-use crate::mem_gateway::gateway_read_retry_budget;
+use crate::mem_gateway::{gateway_read_retry_budget, same_tenant};
 use crate::ops::{
     GatewayOps, ListedPart, ReadRequest, Upload, WriteConditional, WriteRequest, WriteSurface,
 };
 
-use super::lease_store::{AcquireOutcome, LeaseStore, ReleaseOutcome, RenewOutcome};
-use super::proxy_client::ProxyClient;
+use super::lease_store::LeaseStore;
 use super::signing_keys::SigningKeys;
 
 /// Maximum bytes per `BatchFetchDek` request (gate-1 round-2 N2).
@@ -75,21 +74,6 @@ pub struct ServerImpl {
     workflow_ref_required: std::collections::HashSet<OrgId>,
     /// `kiseki_native_writes_unattributed_total{tenant}` (ADR-042 §12).
     unattributed_writes: Option<prometheus::IntCounterVec>,
-    /// ADR-042 §4 proxy fallback toggle — `KISEKI_NATIVE_PROXY_FALLBACK`.
-    /// `true` by default (flipped 2026-05-20 per GH #97 — single-
-    /// endpoint native/FUSE/NFS clients against multi-shard topology
-    /// are unusable otherwise, since ~(N-1)/N of writes hit a
-    /// non-local-leader shard and 5xx with `LeaderUnavailable`).
-    /// Operators that want ADR-042 §4's original "explicit-routing-
-    /// only" semantics set `KISEKI_NATIVE_PROXY_FALLBACK=off`. When
-    /// on, per-verb proxy code paths catch
-    /// [`GatewayError::ForwardToLeader`] and dial the leader via
-    /// [`proxy_client`].
-    proxy_fallback_enabled: AtomicBool,
-    /// ADR-042 §4 proxy channel pool. `None` when proxy fallback is
-    /// off or hasn't been wired; the per-verb proxy paths fall back
-    /// to surfacing the original `ForwardToLeader` error in that case.
-    proxy_client: Option<Arc<ProxyClient>>,
     /// I-NG23: lease grants and releases are recorded here. `None` in
     /// tests that do not care; the runtime always wires the cluster log.
     audit: Option<Arc<dyn kiseki_audit::AuditOps + Send + Sync>>,
@@ -140,7 +124,7 @@ impl TopologyInjector {
 
 impl ServerImpl {
     /// Build a new handler with sensible defaults
-    /// (`max_streams_per_tenant = 256`, proxy fallback ON per GH #97).
+    /// (`max_streams_per_tenant = 256`).
     #[must_use]
     pub fn new(ops: Arc<dyn GatewayOps>, signing_keys: Arc<SigningKeys>) -> Self {
         Self {
@@ -153,8 +137,6 @@ impl ServerImpl {
             stream_cap_rejected: None,
             workflow_ref_required: std::collections::HashSet::new(),
             unattributed_writes: None,
-            proxy_fallback_enabled: AtomicBool::new(true),
-            proxy_client: None,
             audit: None,
             files: Arc::default(),
         }
@@ -179,7 +161,7 @@ impl ServerImpl {
     /// timestamp. Route (a) (`theorem.md` §4 (A); D29d(d)):
     /// The request record goes through here *before* the lease table
     /// changes, and the handler fails `UNAVAILABLE` on `Err`.
-    async fn audit_lease(
+    pub(super) async fn audit_lease(
         &self,
         tenant: OrgId,
         principal: &str,
@@ -208,19 +190,8 @@ impl ServerImpl {
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         payload_tenant: OrgId,
     ) -> Result<Requester, Status> {
-        self.enforce_tenant(principal, payload_tenant).await?;
-        Ok(Requester::unidentified(payload_tenant))
-    }
-
-    /// [`Self::requester`] for a call that does not say yet who asks. What it needs
-    /// (ADR-059 D6) comes with the decision.
-    async fn enforce_tenant(
-        &self,
-        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-        payload_tenant: OrgId,
-    ) -> Result<(), Status> {
         let Err(refusal) = enforce_san_payload_tenant_match(principal, &payload_tenant) else {
-            return Ok(());
+            return Ok(Requester::unidentified(payload_tenant));
         };
         if let Some(audit) = self.audit.as_ref() {
             let mut event = Self::lease_event(
@@ -239,7 +210,12 @@ impl ServerImpl {
 
     /// The outcome record after the lease table changed. A failure is
     /// logged, not returned: the change has happened.
-    async fn audit_lease_outcome(&self, tenant: OrgId, principal: &str, description: AuditText) {
+    pub(super) async fn audit_lease_outcome(
+        &self,
+        tenant: OrgId,
+        principal: &str,
+        description: AuditText,
+    ) {
         if let Err(e) = self.audit_lease(tenant, principal, description).await {
             tracing::warn!(error = %e, "audit: lease outcome record failed");
         }
@@ -270,37 +246,6 @@ impl ServerImpl {
             description,
             origin_node: None,
         }
-    }
-
-    /// ADR-042 §4 — flip the proxy fallback on/off. Runtime calls this
-    /// at startup based on `KISEKI_NATIVE_PROXY_FALLBACK`. The flag
-    /// can also be toggled at runtime (e.g., from a future admin
-    /// gRPC) since it's an `AtomicBool`.
-    pub fn set_proxy_fallback_enabled(&self, enabled: bool) {
-        self.proxy_fallback_enabled.store(enabled, Ordering::SeqCst);
-    }
-
-    /// Read the current proxy fallback toggle.
-    #[must_use]
-    pub fn is_proxy_fallback_enabled(&self) -> bool {
-        self.proxy_fallback_enabled.load(Ordering::SeqCst)
-    }
-
-    /// ADR-042 §4 — wire the proxy channel pool. Once set, per-verb
-    /// proxy paths use this to dial peer leaders. Setting to `None`
-    /// disables proxying (the flag alone is not enough — the
-    /// channel pool must be present too).
-    #[must_use]
-    pub fn with_proxy_client(mut self, pc: Arc<ProxyClient>) -> Self {
-        self.proxy_client = Some(pc);
-        self
-    }
-
-    /// Borrow the proxy channel pool (if any). Tests + runtime
-    /// inspection.
-    #[must_use]
-    pub fn proxy_client(&self) -> Option<&Arc<ProxyClient>> {
-        self.proxy_client.as_ref()
     }
 
     /// Admit one streaming write for `principal`'s tenant, or refuse it
@@ -450,16 +395,9 @@ impl ServerImpl {
     }
 
     /// Count an accepted unattributed write
-    /// (`kiseki_native_writes_unattributed_total{tenant}`). A request a
-    /// peer proxied here (`forwarded_from_node` set) was counted at its
-    /// origin, so it is not counted again (adversary F3).
-    pub(super) fn count_unattributed(
-        &self,
-        unattributed: bool,
-        cf: &np::ControlFields,
-        tenant: OrgId,
-    ) {
-        if !unattributed || cf.forwarded_from_node.is_some() {
+    /// (`kiseki_native_writes_unattributed_total{tenant}`).
+    pub(super) fn count_unattributed(&self, unattributed: bool, tenant: OrgId) {
+        if !unattributed {
             return;
         }
         if let Some(c) = &self.unattributed_writes {
@@ -705,7 +643,8 @@ fn enforce_san_payload_tenant_match(
         return Ok(());
     }
     let payload_str = payload_tenant.0.to_string();
-    if tenant == payload_str {
+    let shown = uuid::Uuid::parse_str(tenant).map(OrgId);
+    if shown.is_ok_and(|shown| same_tenant(shown, *payload_tenant)) {
         return Ok(());
     }
     Err(Status::permission_denied(format!(
@@ -802,13 +741,7 @@ pub fn map_gateway_error(e: GatewayError) -> Status {
         } => Status::unavailable(format!(
             "leader unavailable for shard {shard_id:?} (hint: {leader_hint:?})"
         )),
-        // ADR-042 §4: this variant should be intercepted by the
-        // proxy path BEFORE reaching `map_gateway_error` when
-        // `KISEKI_NATIVE_PROXY_FALLBACK=on`. When the proxy is
-        // disabled (default), surfacing as `Status::unavailable`
-        // gives the client the same retry shape as
-        // `ServiceUnavailable` — the client refreshes its topology
-        // cache and retries the leader directly.
+        // ADR-042 §4: the client refreshes its topology cache and retries at the leader.
         GatewayError::ForwardToLeader {
             shard_id,
             leader_node_id,
@@ -862,7 +795,7 @@ fn write_conditional_from(cf: &np::ControlFields) -> Result<Option<WriteConditio
     }))
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -914,9 +847,7 @@ impl ServerImpl {
 
     /// [`Self::put_object`] for an explicit write surface. The tcp-framed
     /// `put_object_posix` verb passes [`WriteSurface::Fuse`]: a POSIX write
-    /// is never fast-acked (ADR-047 F-3), and when it would be re-issued to
-    /// the shard leader as a native (fast-ackable) `PutObject` it is refused
-    /// with `Unavailable` instead (I-V3, the FUSE escalation).
+    /// is never fast-acked (ADR-047 F-3).
     ///
     /// # Errors
     /// As [`Self::put_object`].
@@ -942,129 +873,27 @@ impl ServerImpl {
             return Err(Status::invalid_argument("name required"));
         }
         let name = Some(req.name.clone());
-        // ADR-042 §4 — when the proxy fallback is enabled, route writes
-        // through `write_with_forwarding` so we can observe a
-        // `GatewayError::ForwardToLeader` hint and proxy to the
-        // leader. The wire-level re-issue (this commit) preserves the
-        // ORIGINAL inbound request shape so `ControlFields` (including
-        // `idempotency_key`) crosses to the leader byte-for-byte; the
-        // proxy hop stamps `forwarded_from_node` so the leader's audit
-        // log records BOTH origin tenant AND proxying node (audit
-        // I-NG1 / finding §M2). Otherwise the legacy `write` path is
-        // unchanged.
-        let resp = if self.is_proxy_fallback_enabled() {
-            // Keep the original request around in case we proxy. We
-            // can't reuse `req` after consuming it into WriteRequest
-            // below, so clone the bits we need now. Cloning the full
-            // PutObjectRequest is acceptable on the proxy *fallback*
-            // path (< 5 % of writes per ADR-042 §4 "Consequences");
-            // the steady-state direct-dial path doesn't enter this
-            // branch.
-            let original_proxy_req = req.clone();
-            // I-NG5 is not built: the key is carried, and nothing below
-            // recognises a repeated request by it yet.
-            // I-NG1 / finding §M2: forward `forwarded_from_node` so
-            // the leader (or single-leader backend) records both the
-            // originating tenant AND the proxying node in audit.
-            let wreq = WriteRequest {
-                who: who.clone(),
-                namespace_id: ns,
-                data: req.data,
-                name,
-                conditional,
-                workflow_ref,
-                idempotency_key: Some(cf.idempotency_key.clone()),
-                forwarded_from_node: cf.forwarded_from_node,
-                comp_id_override: None,
-                tier: None,
-                // ADR-047: a native object write is async-ack-eligible
-                // (bounded-stale per ADR-014); a POSIX one is not.
-                surface,
-                continues: None,
-                content_type: None,
-            };
-            match self.ops.write_with_forwarding(wreq).await {
-                Ok(r) => r,
-                Err(GatewayError::ForwardToLeader {
-                    shard_id,
-                    leader_node_id,
-                }) => {
-                    if !surface.is_async_ack_eligible() {
-                        // The proxy re-issue is a native PutObject, which
-                        // the leader would fast-ack. Refuse; the client
-                        // retries (I-V3, the FUSE escalation).
-                        return Err(Status::unavailable(format!(
-                            "POSIX write not proxied to the shard leader (it would be fast-acked): shard={shard_id:?} leader={leader_node_id:?}"
-                        )));
-                    }
-                    if let Some(pc) = self.proxy_client() {
-                        // Wire-level re-issue: dial the leader's
-                        // GatewayDataService::put_object and return
-                        // the leader's response unchanged. The hop
-                        // count starts at the value carried by the
-                        // INCOMING request's metadata (a chain of
-                        // forwards bumps it; clients start at 0).
-                        // ServerImpl doesn't see tonic::Request, so
-                        // hop_count detection from the inbound
-                        // metadata is a follow-up — for now start
-                        // every server-initiated forward at hop 0,
-                        // which is the most defensive interpretation
-                        // (the gate-1 cap fires after MAX_PROXY_HOPS
-                        // server-initiated forwards). A client-side
-                        // adapter that tracks incoming hop count
-                        // would replace this `0` with the real value.
-                        match pc
-                            .forward_put_object(leader_node_id, 0, original_proxy_req)
-                            .await
-                        {
-                            Ok(leader_resp) => {
-                                tracing::debug!(
-                                    shard_id = %shard_id.0,
-                                    leader_node_id = leader_node_id.0,
-                                    "ADR-042 §4 proxy fallback: wire-level re-issue succeeded",
-                                );
-                                return Ok(leader_resp);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    shard_id = %shard_id.0,
-                                    leader_node_id = leader_node_id.0,
-                                    error = %e,
-                                    "ADR-042 §4 proxy fallback: wire-level re-issue failed",
-                                );
-                                return Err(Status::unavailable(format!(
-                                    "proxy forward to leader failed: shard={shard_id:?} leader={leader_node_id:?} error={e}",
-                                )));
-                            }
-                        }
-                    }
-                    return Err(Status::unavailable(format!(
-                        "forward to leader: shard={shard_id:?} leader={leader_node_id:?}"
-                    )));
-                }
-                Err(e) => return Err(map_gateway_error(e)),
-            }
-        } else {
-            let wreq = WriteRequest {
-                who: who.clone(),
-                namespace_id: ns,
-                data: req.data,
-                name,
-                conditional,
-                workflow_ref,
-                idempotency_key: Some(cf.idempotency_key.clone()),
-                forwarded_from_node: cf.forwarded_from_node,
-                comp_id_override: None,
-                tier: None,
-                // ADR-047: a native object write is async-ack-eligible
-                // (bounded-stale per ADR-014); a POSIX one is not.
-                surface,
-                continues: None,
-                content_type: None,
-            };
-            self.ops.write(wreq).await.map_err(map_gateway_error)?
+        // I-NG5 is not built: the key is carried, and nothing below recognises a
+        // repeated request by it yet.
+        let wreq = WriteRequest {
+            who: who.clone(),
+            namespace_id: ns,
+            data: req.data,
+            name,
+            conditional,
+            workflow_ref,
+            idempotency_key: Some(cf.idempotency_key.clone()),
+            comp_id_override: None,
+            tier: None,
+            // ADR-047: a native object write is async-ack-eligible
+            // (bounded-stale per ADR-014); a POSIX one is not.
+            surface,
+            continues: None,
+            content_type: None,
         };
-        self.count_unattributed(unattributed, cf, tenant);
+        let written = self.ops.write_with_forwarding(wreq).await;
+        let resp = written.map_err(map_gateway_error)?;
+        self.count_unattributed(unattributed, tenant);
         Ok(np::PutObjectResponse {
             composition_id: Some(comp_to_proto(resp.composition_id)),
             size: resp.bytes_written,
@@ -1495,7 +1324,7 @@ impl ServerImpl {
             .complete_parts(&upload, None, parts)
             .await
             .map_err(map_gateway_error)?;
-        self.count_unattributed(unattributed, cf, tenant);
+        self.count_unattributed(unattributed, tenant);
         Ok(np::CompleteMultipartResponse {
             composition_id: Some(comp_to_proto(comp)),
             size: 0,
@@ -1530,238 +1359,6 @@ impl ServerImpl {
         Ok(np::AbortMultipartResponse {})
     }
 
-    // ----- Lease verbs -----
-
-    /// Native `AcquireLease` handler — issues a fresh lease for
-    /// `(tenant, namespace, resource)`. Mirrors `NFSv4` OPEN-class
-    /// semantics: the lease grants the caller exclusive or shared
-    /// access for the requested mode and is renewed via
-    /// `renew_lease` on the configured cadence.
-    ///
-    /// # Errors
-    /// `Status::InvalidArgument` for malformed control / lease
-    /// request; `Status::PermissionDenied` on SAN mismatch;
-    /// `Status::AlreadyExists` if a conflicting lease is held;
-    /// `Status::Unavailable` if the lease store is degraded.
-    pub async fn acquire_lease(
-        &self,
-        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-        req: np::AcquireLeaseRequest,
-    ) -> Result<np::AcquireLeaseResponse, Status> {
-        let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, tenant).await?;
-        let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        // Cap TTL at 5 min (300_000 ms) per ADR-042 §7.
-        let ttl_ms = req.requested_ttl_ms.min(300_000);
-        let lease_id_seed: [u8; 16] = uuid::Uuid::new_v4().into_bytes();
-        let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
-        let actor = lease_holder_principal.clone();
-        self.audit_lease(
-            tenant,
-            &actor,
-            audit_text![
-                "AcquireLease requested: namespace ",
-                ns,
-                " inode ",
-                req.inode,
-                " ttl ",
-                ttl_ms,
-                " ms"
-            ],
-        )
-        .await?;
-        let outcome = self.lease_store.acquire(
-            tenant,
-            ns,
-            req.inode,
-            lease_holder_principal,
-            ttl_ms,
-            lease_id_seed,
-            now_ms(),
-        );
-        let resp = match outcome {
-            AcquireOutcome::Granted(g) => {
-                self.audit_lease_outcome(
-                    tenant,
-                    &actor,
-                    audit_text![
-                        "AcquireLease granted: namespace ",
-                        ns,
-                        " inode ",
-                        req.inode,
-                        " lease ",
-                        uuid::Uuid::from_bytes(g.lease_id),
-                        " fencing ",
-                        g.fencing_token,
-                        " ttl ",
-                        g.ttl_ms,
-                        " ms"
-                    ],
-                )
-                .await;
-                np::AcquireLeaseResponse {
-                    outcome: Some(np::acquire_lease_response::Outcome::Grant(np::LeaseGrant {
-                        lease_id: g.lease_id.to_vec(),
-                        fencing_token: g.fencing_token,
-                        ttl_ms: g.ttl_ms,
-                        expires_at_millis_since_epoch: g.expires_at_millis_since_epoch,
-                    })),
-                }
-            }
-            AcquireOutcome::Held {
-                holder_principal,
-                ttl_remaining_ms,
-            } => {
-                self.audit_lease_outcome(
-                    tenant,
-                    &actor,
-                    audit_text![
-                        "AcquireLease refused: inode ",
-                        req.inode,
-                        " held, ",
-                        ttl_remaining_ms,
-                        " ms remaining"
-                    ],
-                )
-                .await;
-                np::AcquireLeaseResponse {
-                    outcome: Some(np::acquire_lease_response::Outcome::Held(np::LeaseHeld {
-                        holder_principal,
-                        ttl_remaining_ms,
-                    })),
-                }
-            }
-            AcquireOutcome::Draining {
-                quiesce_window_remaining_ms,
-            } => {
-                self.audit_lease_outcome(
-                    tenant,
-                    &actor,
-                    audit_text!["AcquireLease refused: inode ", req.inode, " node draining"],
-                )
-                .await;
-                np::AcquireLeaseResponse {
-                    outcome: Some(np::acquire_lease_response::Outcome::Draining(
-                        np::NodeDraining {
-                            quiesce_window_remaining_ms,
-                        },
-                    )),
-                }
-            }
-        };
-        Ok(resp)
-    }
-
-    /// Native `RenewLease` handler — extends the deadline on an
-    /// existing lease. Returns the new expiry. Failing to renew
-    /// before the deadline relinquishes the lease (no separate
-    /// "lost lease" notification — clients re-acquire on demand).
-    ///
-    /// # Errors
-    /// `Status::InvalidArgument` for malformed control / lease id;
-    /// `Status::PermissionDenied` on SAN mismatch or lease holder
-    /// mismatch; `Status::NotFound` for an unknown / expired lease.
-    pub async fn renew_lease(
-        &self,
-        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-        req: np::RenewLeaseRequest,
-    ) -> Result<np::RenewLeaseResponse, Status> {
-        let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, tenant).await?;
-        let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
-        if req.lease_id.len() != 16 {
-            return Err(Status::invalid_argument("lease_id must be 16 bytes"));
-        }
-        let mut lid = [0u8; 16];
-        lid.copy_from_slice(&req.lease_id);
-        let ttl_ms = req.ttl_ms.min(300_000);
-        let outcome = self
-            .lease_store
-            .renew(lid, &lease_holder_principal, ttl_ms, now_ms());
-        let resp = match outcome {
-            RenewOutcome::Renewed(g) => np::RenewLeaseResponse {
-                outcome: Some(np::renew_lease_response::Outcome::Grant(np::LeaseGrant {
-                    lease_id: g.lease_id.to_vec(),
-                    fencing_token: g.fencing_token,
-                    ttl_ms: g.ttl_ms,
-                    expires_at_millis_since_epoch: g.expires_at_millis_since_epoch,
-                })),
-            },
-            RenewOutcome::Expired {
-                current_fencing_token,
-                current_holder_principal,
-            } => np::RenewLeaseResponse {
-                outcome: Some(np::renew_lease_response::Outcome::Expired(
-                    np::LeaseExpired {
-                        current_fencing_token,
-                        current_holder_principal,
-                    },
-                )),
-            },
-            RenewOutcome::NotFound => {
-                return Err(Status::not_found("lease_id not found"));
-            }
-        };
-        Ok(resp)
-    }
-
-    /// Native `ReleaseLease` handler — voluntarily relinquishes a
-    /// lease before its deadline. Idempotent: releasing an unknown
-    /// lease returns success.
-    ///
-    /// # Errors
-    /// `Status::InvalidArgument` for malformed control / lease id;
-    /// `Status::PermissionDenied` on SAN mismatch or lease holder
-    /// mismatch.
-    pub async fn release_lease(
-        &self,
-        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-        req: np::ReleaseLeaseRequest,
-    ) -> Result<np::ReleaseLeaseResponse, Status> {
-        let cf = require_control(&req.control)?;
-        validate_idempotency_key(&cf.idempotency_key)?;
-        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, tenant).await?;
-        let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
-        if req.lease_id.len() != 16 {
-            return Err(Status::invalid_argument("lease_id must be 16 bytes"));
-        }
-        let mut lid = [0u8; 16];
-        lid.copy_from_slice(&req.lease_id);
-        let lease = uuid::Uuid::from_bytes(lid);
-        self.audit_lease(
-            tenant,
-            &lease_holder_principal,
-            audit_text!["ReleaseLease requested: lease ", lease],
-        )
-        .await?;
-        let (outcome, result) = match self.lease_store.release(lid, &lease_holder_principal) {
-            ReleaseOutcome::Released => (
-                audit_text!["ReleaseLease released: lease ", lease],
-                Ok(np::ReleaseLeaseResponse {}),
-            ),
-            ReleaseOutcome::NotFound => (
-                audit_text!["ReleaseLease refused: lease ", lease, " not found"],
-                Err(Status::not_found("lease_id not found")),
-            ),
-            ReleaseOutcome::NotHolder => (
-                audit_text![
-                    "ReleaseLease refused: lease ",
-                    lease,
-                    " not held by the caller"
-                ],
-                Err(Status::permission_denied("release_lease: not the holder")),
-            ),
-        };
-        self.audit_lease_outcome(tenant, &lease_holder_principal, outcome)
-            .await;
-        result
-    }
-
     // ----- DEK fetch -----
     //
     // The gateway is NOT the keymanager — these RPCs forward verified
@@ -1788,7 +1385,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, tenant).await?;
+        let _who = self.requester(principal, tenant).await?;
         let outcome = match super::dek_fetch_ticket::verify_and_decode(
             &self.signing_keys,
             &req.dek_fetch_ticket,
@@ -1829,7 +1426,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, tenant).await?;
+        let _who = self.requester(principal, tenant).await?;
         if req.dek_fetch_tickets.len() > MAX_BATCH_DEK_TICKETS {
             return Err(Status::invalid_argument(format!(
                 "batch_too_large: max {MAX_BATCH_DEK_TICKETS} tickets per request"
@@ -1910,7 +1507,7 @@ impl ServerImpl {
         req: np::GetTopologyRequest,
     ) -> Result<np::TopologyInfo, Status> {
         let tenant = org_from_proto(req.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, tenant).await?;
+        let _who = self.requester(principal, tenant).await?;
         let current = self.topology.version.load(Ordering::SeqCst);
         if req.known_topology_version > 0 && req.known_topology_version == current {
             // 304-equivalent — empty payload, just the version stamp.
@@ -1931,22 +1528,6 @@ impl ServerImpl {
             nodes: snap.nodes.clone(),
             shards,
         })
-    }
-}
-
-/// Lease-holder principal string: canonical SAN when present
-/// (production mTLS posture), tenant UUID otherwise (unit-test /
-/// plaintext dev mode). Shared by `acquire_lease`, `renew_lease`,
-/// `release_lease` so the derivation rule is one place.
-fn lease_holder_principal_for(
-    principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-    tenant: &OrgId,
-) -> String {
-    let san = principal.cert_san_canonical();
-    if san.is_empty() {
-        tenant.0.to_string()
-    } else {
-        san.to_string()
     }
 }
 
@@ -1986,6 +1567,14 @@ mod tests {
     fn org() -> OrgId {
         OrgId(uuid::Uuid::from_bytes([1; 16]))
     }
+    fn admin() -> Requester {
+        let identity = kiseki_common::rights::Identity {
+            issuer: "certificate".into(),
+            subject: "the-admin".into(),
+            groups: vec![],
+        };
+        Requester::tenant_admin(org(), identity)
+    }
     fn ns() -> NamespaceId {
         NamespaceId(uuid::Uuid::from_bytes([2; 16]))
     }
@@ -1997,7 +1586,6 @@ mod tests {
             workflow_ref: String::new(),
             cache_hint: None,
             conditional: None,
-            forwarded_from_node: None,
         }
     }
 
@@ -2050,23 +1638,6 @@ mod tests {
             read_staleness_pref_ms: None,
         })
         .await;
-    }
-
-    /// GH #97 regression guard. A single-endpoint native/FUSE/NFS
-    /// client against a multi-shard topology maps ~(N-1)/N of its
-    /// writes to a shard led by a peer node; without proxy fallback
-    /// those `ForwardToLeader` results 5xx as `LeaderUnavailable`
-    /// (observed as 394 805 errors / 0 ops on the 2026-05-20 GCP
-    /// 18-shard run). The constructed default MUST be `on` so an
-    /// out-of-the-box deployment is usable; operators opt back into
-    /// ADR-042 §4 explicit-routing-only via the env knob.
-    #[test]
-    fn proxy_fallback_defaults_on() {
-        let (_gw, server) = make_server();
-        assert!(
-            server.is_proxy_fallback_enabled(),
-            "ServerImpl::new() must default proxy fallback ON (GH #97)"
-        );
     }
 
     #[tokio::test]
@@ -2587,10 +2158,7 @@ mod tests {
             let made = server.put_object(&who, put).await.unwrap();
             ids.push(made.composition_id.unwrap());
         }
-        let nameless = gw
-            .unnamed_objects(&Requester::unidentified(org()), ns(), None, 9)
-            .await
-            .unwrap();
+        let nameless = gw.unnamed_objects(&admin(), ns(), None, 9).await.unwrap();
         let nameless: Vec<_> = nameless.into_iter().map(|o| comp_to_proto(o.id)).collect();
         assert_eq!(nameless, ids[..1]);
 
@@ -2625,10 +2193,7 @@ mod tests {
         assert_eq!(refused.code(), tonic::Code::NotFound);
         let gone = server.delete_object(&who, remove(&ids[0])).await.unwrap();
         assert!(!gone.removed);
-        let still = gw
-            .unnamed_objects(&Requester::unidentified(org()), ns(), None, 9)
-            .await
-            .unwrap();
+        let still = gw.unnamed_objects(&admin(), ns(), None, 9).await.unwrap();
         assert_eq!(still.len(), 1, "the tenant's admin decides over it");
 
         let now = server.get_object(&who, read(&ids[1])).await.unwrap();
@@ -2854,10 +2419,9 @@ mod tests {
             .expect("the issuing tenant completes");
     }
 
-    /// I-NG19 counting (adversary F2, F3): a write that fails is not
-    /// counted, and a write a peer proxied here was counted at its origin.
+    /// I-NG19 counting (adversary F2): a write that fails is not counted.
     #[tokio::test]
-    async fn only_accepted_origin_writes_are_counted_unattributed() {
+    async fn only_accepted_writes_are_counted_unattributed() {
         let counter = prometheus::IntCounterVec::new(
             prometheus::Opts::new("t_unattributed2", "t"),
             &["tenant"],
@@ -2865,36 +2429,24 @@ mod tests {
         .expect("counter");
         let (gw, server) = make_server();
         let server = server.with_unattributed_writes_counter(counter.clone());
-        let put = |forwarded: Option<u64>| np::PutObjectRequest {
-            control: Some(np::ControlFields {
-                forwarded_from_node: forwarded,
-                ..ctrl()
-            }),
+        let put = || np::PutObjectRequest {
+            control: Some(ctrl()),
             namespace_id: Some(ns_to_proto(ns())),
-            name: "forwarded".into(),
+            name: "counted".into(),
             data: b"y".to_vec(),
         };
         let tenant = org().0.to_string();
         // Namespace not registered yet: the write fails, so no count.
         let _ = server
-            .put_object(&anon_principal(), put(None))
+            .put_object(&anon_principal(), put())
             .await
             .expect_err("unregistered namespace");
         assert_eq!(counter.with_label_values(&[tenant.as_str()]).get(), 0);
         register_namespace(&gw).await;
         server
-            .put_object(&anon_principal(), put(Some(7)))
+            .put_object(&anon_principal(), put())
             .await
-            .expect("proxied write");
-        assert_eq!(
-            counter.with_label_values(&[tenant.as_str()]).get(),
-            0,
-            "a proxied write was counted twice"
-        );
-        server
-            .put_object(&anon_principal(), put(None))
-            .await
-            .expect("origin write");
+            .expect("accepted write");
         assert_eq!(counter.with_label_values(&[tenant.as_str()]).get(), 1);
     }
 
@@ -3129,6 +2681,23 @@ mod tests {
         );
     }
 
+    /// A file that whoever asks may write to.
+    async fn a_file(gw: &Arc<InMemoryGateway>, server: &ServerImpl) -> np::Node {
+        register_namespace(gw).await;
+        let put = np::PutObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: "file".into(),
+            data: b"x".to_vec(),
+        };
+        let stored = server.put_object(&anon_principal(), put).await.unwrap();
+        let id = stored.composition_id.unwrap().value;
+        np::Node {
+            kind: np::NodeKind::File.into(),
+            id: uuid::Uuid::parse_str(&id).unwrap().as_bytes().to_vec(),
+        }
+    }
+
     /// I-NG23: a granted acquire and a release each leave one
     /// `NativeLease` record on the tenant's shard; an acquire answered
     /// `Held` and a failed release leave none. Renewals are not audited.
@@ -3137,12 +2706,14 @@ mod tests {
         use kiseki_audit::event::AuditEventType;
         use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
         let audit = Arc::new(AuditLog::new());
-        let (_gw, server) = make_server();
+        let (gw, server) = make_server();
+        let file = a_file(&gw, &server).await;
+        let id = uuid::Uuid::from_slice(&file.id).unwrap();
         let server = server.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
         let acquire = || np::AcquireLeaseRequest {
             control: Some(ctrl()),
             namespace_id: Some(ns_to_proto(ns())),
-            inode: 7,
+            node: Some(file.clone()),
             mode: np::LeaseMode::Write as i32,
             requested_ttl_ms: 30_000,
         };
@@ -3206,12 +2777,13 @@ mod tests {
             8,
             "a request and an outcome per call: {lines:?}"
         );
-        assert!(lines[0].starts_with("AcquireLease requested") && lines[0].contains("inode 7"));
+        let on = format!("object {id}");
+        assert!(lines[0].starts_with("AcquireLease requested") && lines[0].contains(&on));
         assert!(
             lines[1].starts_with("AcquireLease granted") && lines[1].contains(&lease.to_string())
         );
         assert!(lines[2].starts_with("AcquireLease requested"));
-        assert!(lines[3].starts_with("AcquireLease refused: inode 7 held"));
+        assert!(lines[3].starts_with(&format!("AcquireLease refused: {on} held")));
         assert_eq!(lines[4], format!("ReleaseLease requested: lease {lease}"));
         assert_eq!(lines[5], format!("ReleaseLease released: lease {lease}"));
         assert_eq!(lines[6], format!("ReleaseLease requested: lease {lease}"));
@@ -3224,17 +2796,18 @@ mod tests {
     use kiseki_audit::testing::RefusingAudit;
 
     /// D29d(d), route (a), for I-NG23: a lease the audit log cannot record
-    /// is not granted, so the inode stays free for the next caller.
+    /// is not granted, so the file stays free for the next caller.
     #[tokio::test]
     async fn a_lease_the_audit_log_cannot_record_is_not_granted() {
         use kiseki_audit::store::AuditOps;
-        let (_gw, server) = make_server();
+        let (gw, server) = make_server();
+        let file = a_file(&gw, &server).await;
         let refusing =
             server.with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
         let acquire = || np::AcquireLeaseRequest {
             control: Some(ctrl()),
             namespace_id: Some(ns_to_proto(ns())),
-            inode: 9,
+            node: Some(file.clone()),
             mode: np::LeaseMode::Write as i32,
             requested_ttl_ms: 30_000,
         };
@@ -3255,47 +2828,6 @@ mod tests {
             ),
             "the unrecorded lease was granted: {again:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn acquire_lease_grants_then_held() {
-        let (_gw, server) = make_server();
-        let cf = ctrl;
-        let acq = server
-            .acquire_lease(
-                &anon_principal(),
-                np::AcquireLeaseRequest {
-                    control: Some(cf()),
-                    namespace_id: Some(ns_to_proto(ns())),
-                    inode: 100,
-                    mode: np::LeaseMode::Write as i32,
-                    requested_ttl_ms: 30_000,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            acq.outcome.as_ref().unwrap(),
-            np::acquire_lease_response::Outcome::Grant(_)
-        ));
-        // Second acquire on same (ns, inode) -> Held.
-        let acq2 = server
-            .acquire_lease(
-                &anon_principal(),
-                np::AcquireLeaseRequest {
-                    control: Some(cf()),
-                    namespace_id: Some(ns_to_proto(ns())),
-                    inode: 100,
-                    mode: np::LeaseMode::Write as i32,
-                    requested_ttl_ms: 30_000,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            acq2.outcome.as_ref().unwrap(),
-            np::acquire_lease_response::Outcome::Held(_)
-        ));
     }
 
     #[tokio::test]
@@ -3326,7 +2858,6 @@ mod tests {
                 workflow_ref: String::new(),
                 cache_hint: None,
                 conditional: None,
-                forwarded_from_node: None,
             }),
             namespace_id: Some(ns_to_proto(ns())),
             name: "x".into(),

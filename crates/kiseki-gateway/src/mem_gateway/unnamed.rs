@@ -14,7 +14,7 @@ use kiseki_composition::error::CompositionError;
 use super::{composition_error, composition_missing, same_tenant, InMemoryGateway};
 use crate::error::GatewayError;
 use crate::ops::{
-    GatewayOps, ReadRequest, ReadSurface, WriteConditional, WriteRequest, WriteSurface,
+    GatewayOps as _, ReadRequest, ReadSurface, WriteConditional, WriteRequest, WriteSurface,
 };
 
 /// An object that no name leads to. Its row does not say whether it had one.
@@ -32,6 +32,12 @@ pub struct UnnamedObject {
 /// memory as a whole while it is stored again.
 pub const NAMED_AGAIN_MAX: u64 = 256 << 20;
 
+/// These objects have no list that could give anybody a right to them (`I-Acc10`).
+fn by_office(who: &Requester) -> Result<(), GatewayError> {
+    let admin = who.is_tenant_admin();
+    admin.then_some(()).ok_or(GatewayError::AccessDenied)
+}
+
 impl InMemoryGateway {
     /// At most `limit` objects of the namespace that no name leads to, by
     /// their ids, those after `after`.
@@ -45,6 +51,7 @@ impl InMemoryGateway {
         after: Option<CompositionId>,
         limit: usize,
     ) -> Result<Vec<UnnamedObject>, GatewayError> {
+        by_office(who)?;
         self.posix_namespace(who, namespace_id).await?;
         // The rows first: what gets its name after that is not in them, and
         // what loses it has none.
@@ -112,11 +119,9 @@ impl InMemoryGateway {
             conditional: Some(WriteConditional::IfNoneMatch),
             workflow_ref: None,
             idempotency_key: None,
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
-            // In the log before the old one goes.
-            surface: WriteSurface::Fuse,
+            surface: WriteSurface::NameUnnamed,
             continues: None,
             content_type: content.content_type,
         };
@@ -161,6 +166,7 @@ impl InMemoryGateway {
         namespace_id: NamespaceId,
         id: CompositionId,
     ) -> Result<u64, GatewayError> {
+        by_office(who)?;
         self.posix_namespace(who, namespace_id).await?;
         self.writable(namespace_id)?;
         let size = match self.compositions.get(id) {

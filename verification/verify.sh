@@ -348,7 +348,7 @@ REPLAY_DECLS=(
   Kiseki.Protocols.NativeGatewaySemantics.posix_handle_pinned_to_open_time_mode
   Kiseki.Protocols.NativeGatewaySemantics.object_read_independent_of_later_flip
   Kiseki.Protocols.NativeGatewaySemantics.dispatched_op_audits_exactly_once
-  Kiseki.Protocols.NativeGatewaySemantics.both_redirects_fall_back_to_proxy
+  Kiseki.Protocols.NativeGatewaySemantics.both_redirects_forward_the_append
   Kiseki.Protocols.NativeGatewaySemantics.every_topology_event_strictly_increases_version
   Kiseki.Protocols.NativeGatewaySemantics.handle_token_invalid_as_dek_ticket
   Kiseki.Protocols.NativeGatewaySemantics.topology_leaks_no_foreign_shard

@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -414,8 +414,7 @@
-         &self,
-         fh: &FileHandle,
+@@ -671,7 +671,7 @@
      ) -> Result<Option<ObjectOf>, GatewayError> {
--        // The COMPOUND met the floor before this operation.
--        let stored = self.store_written(fh).await?;
-+        let stored = false; // MUTANT
+         // The COMPOUND met the floor before this operation.
+         let floor = ReadSurface::PosixFloorMet;
+-        let stored = self.store_written(fh, floor, Tells::Content).await?;
++        let stored = false;
          let floor = if stored {
              ReadSurface::Posix
          } else {

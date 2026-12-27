@@ -9,6 +9,7 @@ use kiseki_common::ids::OrgId;
 use kiseki_common::rights::Requester;
 use zeroize::Zeroizing;
 
+use crate::mem_gateway::same_tenant;
 use crate::s3_auth::{AccessKeyStore, AuthError, SignedBody};
 
 /// An access key: its secret, and whose it is.
@@ -159,7 +160,7 @@ impl S3Access {
         let id = claim.access_key();
         let (secret, tenant) = keys.find(id).await?.ok_or(AuthError::UnknownAccessKey)?;
         let body = claim.verify(&secret)?;
-        if certified.is_some_and(|other| other != tenant) {
+        if certified.is_some_and(|other| !same_tenant(other, tenant)) {
             return Err(Refusal::AccessDenied(
                 "the access key is not of the certificate's tenant",
             ));
@@ -182,7 +183,7 @@ impl S3Access {
             return Ok(());
         };
         match keys.find(id).await? {
-            Some((_, tenant)) if tenant == caller.who.tenant() => Ok(()),
+            Some((_, tenant)) if same_tenant(tenant, caller.who.tenant()) => Ok(()),
             _ => Err(AuthError::UnknownAccessKey.into()),
         }
     }

@@ -3,19 +3,12 @@
 
 use std::sync::Arc;
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::rights::Requester;
 use kiseki_control::unnamed::{UnnamedObject, UnnamedObjects};
 use kiseki_gateway::native::map_gateway_error;
 use kiseki_gateway::InMemoryGateway;
 use tonic::Status;
-
-/// The control service has judged who calls: the admin of this tenant. It does not
-/// pass on whom the certificate names, so the gateway takes them for somebody
-/// without an identity, until the decision needs to know (ADR-059 D3, D8).
-fn admin_of(tenant: OrgId) -> Requester {
-    Requester::unidentified(tenant)
-}
 
 pub(crate) struct Unnamed(pub(crate) Arc<InMemoryGateway>);
 
@@ -23,13 +16,12 @@ pub(crate) struct Unnamed(pub(crate) Arc<InMemoryGateway>);
 impl UnnamedObjects for Unnamed {
     async fn list(
         &self,
-        tenant: OrgId,
+        admin: &Requester,
         namespace: NamespaceId,
         after: Option<CompositionId>,
         limit: usize,
     ) -> Result<Vec<UnnamedObject>, Status> {
-        let who = admin_of(tenant);
-        let listed = self.0.unnamed_objects(&who, namespace, after, limit);
+        let listed = self.0.unnamed_objects(admin, namespace, after, limit);
         let listed = listed.await.map_err(map_gateway_error)?;
         let listed = listed.into_iter().map(|object| UnnamedObject {
             id: object.id,
@@ -41,24 +33,22 @@ impl UnnamedObjects for Unnamed {
 
     async fn name(
         &self,
-        tenant: OrgId,
+        admin: &Requester,
         namespace: NamespaceId,
         id: CompositionId,
         name: String,
     ) -> Result<(CompositionId, bool), Status> {
-        let who = admin_of(tenant);
-        let named = self.0.name_unnamed(&who, namespace, id, &name);
+        let named = self.0.name_unnamed(admin, namespace, id, &name);
         named.await.map_err(map_gateway_error)
     }
 
     async fn remove(
         &self,
-        tenant: OrgId,
+        admin: &Requester,
         namespace: NamespaceId,
         id: CompositionId,
     ) -> Result<(), Status> {
-        let who = admin_of(tenant);
-        let gone = self.0.remove_unnamed(&who, namespace, id);
+        let gone = self.0.remove_unnamed(admin, namespace, id);
         gone.await.map_err(map_gateway_error)
     }
 }

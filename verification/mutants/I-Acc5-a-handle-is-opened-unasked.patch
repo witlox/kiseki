@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2153,7 +2153,7 @@
+         tracing::debug!("nfs4 op_open: CLAIM_FH path");
+         match state.current_fh {
+             // As by name: whoever may not know of it is told what LOOKUP tells them.
+-            Some(fh) if ctx.handles.kind(&fh).is_some() => match ctx.getattr(&fh).await {
++            Some(fh) if ctx.handles.kind(&fh).is_some() => match Ok::<(), crate::error::GatewayError>(()) {
+                 Ok(_) => {
+                     let sid = sessions.open_file(fh);
+                     state.current_stateid = Some(sid);

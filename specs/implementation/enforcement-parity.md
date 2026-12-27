@@ -20012,3 +20012,34 @@ Two more were found by the tests when they were run on this: the check whether t
 | N7 Low, stays: a leader that commits after the node has looked. The maker is told to try again and then finds the name taken. It is safe: nobody gets a bucket that is not theirs | recorded |
 
 *Scenarios (2026-12-27).* A bucket that a tenant with settings makes has a list from the start, and what is made in it keeps what it inherited then. So a list that is set later does not count for the objects that are there. Three scenarios change a list and look at an object from before: their bucket is made by an operator for a tenant without settings, and has none. `rights set` in the scenarios now looks at the list first, as the guide says.
+
+**e5b as built (2026-12-27; architect defaults, beside those above)**
+
+- *A lease names a file* by the node id of the POSIX verbs. The number of an inode, which nothing checked, is gone from the call. Leases are for writing; `read` leases, which the plan named, have no caller and are not made.
+- *To get and to renew a lease takes `write` on the file*, judged as WRITE is, floor included. To give it back takes to hold it and nothing else, also after the right is gone.
+- *The holder is told to nobody.* The answer has the time that is left. A lease of somebody else and one that does not exist are answered alike.
+- *All requests of a tenant without an identity are one holder.* They are one requester everywhere else too. It ends with step 5.
+- *Not changed:* leases are in the memory of the node that gave them, and nothing checks the fencing token of a write (`I-NG12`). ADR-042 §9 says so now.
+- *The tenant's admin asks as a requester of their own* for objects without a name, and is the maker of none (`Requester::maker`). Naming one is a want of its own (`NameUnnamed`), by office, and only where nothing has the name.
+- *No request goes on to another node.* The proxy of the native `PutObject` is gone, with its environment variable `KISEKI_NATIVE_PROXY_FALLBACK`, its metric, the field that said where a request came from, and its panels. Production always has the append forwarder (#111), which carries every write to the shard's leader already; without one the client is told who leads. `I-NG8`, `I-NG10`, `I-NG12`, A-NG3, A-NG15, A-NG20, F-NG10 and ADR-042 are amended, and the Lean module with them.
+- *GetTopology is not HeadBucket.* It was planned to be judged as one. It names no namespace: it tells the nodes, and the shards of the caller's own tenant. A credential of the tenant is enough, and the table in ADR-059 D6 says so.
+- *The gate `requester-table` reads each native handler* and fails on one that neither makes out who asks nor hands its caller on to one that does, or that finds it out and drops it. It does not show that a handler puts the question; for NFS it sees the row in D6 only.
+- *Who a certificate or an access key belongs to* is compared by `same_tenant` everywhere (`I-T1`).
+- *The notice in `rights set`* now says only that what is there keeps the list that it has. Every operation asks.
+
+**Adversary review of e5b (2026-12-27): nothing Critical or High.** No path gives out content, names or attributes, or changes a thing, without the decision. Findings, and what became of them:
+
+1. *Medium, fixed.* READ, a layout and the native Getattr stored what was held back of a file **before** they judged. By the time that takes, or by "ask again" without a quorum, somebody learned of a file that they may not know of. They judge first now (`store_written`).
+2. *Medium, fixed.* COMMIT and Fsync asked nothing, and ADR-059 said that the answer tells nothing. It told whether somebody else's data could be stored. For what the requester did not write they now ask to know of the file, or to write to it. Refused and not "all is well": a client may have sent the data for another user, and would lose it. CLOSE leaves what others sent.
+3. *Medium, the spec was silent, now written.* Naming an object without a name makes its content readable for whoever may read at that name, the admin too, and an overwritten version is such an object. `I-Acc10` says now that naming gives access and is recorded as such. *Analyst default, the owner may reverse it:* it stays allowed, since an admin can give access by a list too, on record. The record names the object and the namespace, not the name (`I-A3`).
+4. *Medium, fixed as far as a regex goes.* The gate `requester-table`, see above.
+5. *Low, fixed.* D6 said that PUTROOTFH, FSSTAT, GETDEVICEINFO and others need more than a credential. They tell of no file and need none.
+6. *Low, fixed.* LAYOUTGET without data servers, and OPEN by a handle, now ask.
+7. *Low, older, owed.* A lease can be renewed on a node that is being drained (`I-NG14`), and the table of leases does not shrink by itself.
+8. *Not checked, owed:* whether S3's look at a presented token, which comes before the handler, tells another tenant's bucket (503) from one that is not there.
+
+**Why the full scenario run of e5a failed (2026-12-27).** Five scenarios make a bucket over S3 on a cluster without TLS. The harness ran those with the profile `test`, under which nobody can make a bucket: without TLS nobody can show that they are the tenant's admin and say who may. That is the rule of D8, not a defect. The harness now runs clusters without TLS as `dev`, which is what D8 has for them.
+
+**Lemma gate after e5b: 24 ENFORCED, 22 WIRED, 5 UNBUILT of 51.** `I-Acc2`, `I-Acc3` and `I-Acc5` UNBUILT → WIRED, `I-Acc4` PROVEN-ONLY → WIRED. Step 3 of ADR-059 is done with this. None goes to ENFORCED here: ADR-059 has that for step 9, and for `I-Acc4` for step 6, since no server has stored a policy yet. Unbuilt are `I-Acc1` (steps 4, 5, 8, 9), `I-Acc7` (steps 5 and 7), `I-NG7`, `I-V4` and `I-WA5`.
+
+*Primary mutants, each run against the tagged scenarios on 2026-12-27:* `I-Acc2` killed (a mount and S3 see refused content), `I-Acc3` killed (two scenarios), `I-Acc5` **survived first**: the mutant sat in the read by id, which an S3 read by name does not reach. It is now the judge's own answer (`judge.rs::no`), and two scenarios kill it.

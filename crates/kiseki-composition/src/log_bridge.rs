@@ -165,8 +165,7 @@ pub async fn emit_chunk_and_delta<L: LogOps + ?Sized>(
 /// Routes through the `*_with_forwarding` `LogOps` methods so an
 /// openraft `ForwardToLeader` hint reaches the caller as
 /// [`LogError::ForwardToLeader { leader_node_id, .. }`] instead of
-/// being collapsed onto `LeaderUnavailable`. Used by the native
-/// server proxy fallback path.
+/// being collapsed onto `LeaderUnavailable`.
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_chunk_and_delta_with_forwarding<L: LogOps + ?Sized>(
     log: &L,

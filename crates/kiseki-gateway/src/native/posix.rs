@@ -102,7 +102,7 @@ fn invalid() -> Status {
 
 /// The answer to an operation on something that has a handle.
 #[allow(clippy::needless_pass_by_value)] // For `map_err`.
-fn refused(e: GatewayError) -> Status {
+pub(super) fn refused(e: GatewayError) -> Status {
     use tonic::Code;
     use GatewayError as E;
     use PosixErrno as P;
@@ -169,7 +169,7 @@ fn handle(files: &Files, node: Option<&np::Node>) -> Result<FileHandle, Status> 
 
 /// The handle of a node that has content.
 #[allow(clippy::result_large_err)]
-fn file(files: &Files, node: Option<&np::Node>) -> Result<FileHandle, Status> {
+pub(super) fn file(files: &Files, node: Option<&np::Node>) -> Result<FileHandle, Status> {
     let fh = handle(files, node)?;
     if files.handles.is_directory(&fh) {
         return Err(refused(GatewayError::IsADirectory));
@@ -233,23 +233,30 @@ impl ServerImpl {
                 .apply_workflow_ref_policy(principal, tenant, present)
                 .await?;
         }
-        let floor = self.ops().posix_namespace(&who, ns).await;
-        // I-L7: what is held in clear ends with the keys.
-        if let Some(files) = self.files().known(tenant, ns).filter(|_| floor.is_err()) {
-            files.forget_shredded(&floor);
-        }
-        floor.map_err(refused)?;
         Ok(Admitted {
-            files: self.files().of(self.ops(), who, ns),
+            files: self.files_of(who, ns).await?,
             control,
             tenant,
             unattributed,
         })
     }
 
+    /// The file layer of a namespace that the requester's tenant owns, once this node
+    /// has all that was acknowledged before (I-T1, I-V3).
+    pub(super) async fn files_of(&self, who: Requester, ns: NamespaceId) -> Result<Files, Status> {
+        let floor = self.ops().posix_namespace(&who, ns).await;
+        // I-L7: what is held in clear ends with the keys.
+        let known = self.files().known(who.tenant(), ns);
+        if let Some(files) = known.filter(|_| floor.is_err()) {
+            files.forget_shredded(&floor);
+        }
+        floor.map_err(refused)?;
+        Ok(self.files().of(self.ops(), who, ns))
+    }
+
     /// A change was made.
     fn done(&self, by: &Admitted<'_>) {
-        self.count_unattributed(by.unattributed, by.control, by.tenant);
+        self.count_unattributed(by.unattributed, by.tenant);
     }
 
     /// What a name in a directory leads to.

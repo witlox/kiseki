@@ -61,9 +61,7 @@ impl InMemoryGateway {
             MayMake::Unset => return Ok(None),
             MayMake::With(beside) => beside,
         };
-        // The admin makes it by office, and has no right to what is in it (I-Acc10).
-        let maker = who.identity().filter(|_| !who.is_tenant_admin());
-        let list = of_new_namespace(maker, beside);
+        let list = of_new_namespace(who.maker(), beside);
         if StoredList::of(&list).is_err() || !StoredList::leaves_room(&list) {
             return Err(GatewayError::RightsListFull);
         }

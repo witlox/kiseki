@@ -147,7 +147,7 @@ pub fn admin_extra_routes() -> Router<UiState> {
 }
 
 // ---------------------------------------------------------------------------
-// Topology — shards & forwarding (proxy)
+// Topology — shards & redirects
 // ---------------------------------------------------------------------------
 
 async fn api_topology_shards(State(state): State<UiState>) -> impl IntoResponse {
@@ -1361,25 +1361,13 @@ async fn api_set_namespace_tier_policy(
 
 async fn api_topology_forwarding(State(state): State<UiState>) -> impl IntoResponse {
     let metrics_text = (state.metrics_encode)();
-    let forwards = parse_counter_with_labels(
-        &metrics_text,
-        "kiseki_native_proxy_forwards_total",
-        &["source_node", "leader_node"],
-    );
     let stale = parse_counter_with_labels(
         &metrics_text,
         "kiseki_native_topology_stale_leader_redirects_total",
         &["protocol"],
     );
-    let proxy_fallback = std::env::var("KISEKI_NATIVE_PROXY_FALLBACK")
-        .ok()
-        .map(|v| matches!(v.as_str(), "on" | "1" | "true" | "yes"))
-        .unwrap_or(true);
-
     axum::Json(serde_json::json!({
         "node_id": state.node_info.node_id,
-        "proxy_fallback_enabled": proxy_fallback,
-        "forwards": forwards.iter().map(sample_to_json).collect::<Vec<_>>(),
         "stale_leader_redirects": stale.iter().map(sample_to_json).collect::<Vec<_>>(),
     }))
 }
@@ -1420,57 +1408,12 @@ async fn fragment_topology_shards(State(state): State<UiState>) -> Html<String> 
 async fn fragment_topology_forwarding(State(state): State<UiState>) -> Html<String> {
     use std::fmt::Write;
     let metrics_text = (state.metrics_encode)();
-    let forwards = parse_counter_with_labels(
-        &metrics_text,
-        "kiseki_native_proxy_forwards_total",
-        &["source_node", "leader_node"],
-    );
     let stale = parse_counter_with_labels(
         &metrics_text,
         "kiseki_native_topology_stale_leader_redirects_total",
         &["protocol"],
     );
-    let proxy_fallback = std::env::var("KISEKI_NATIVE_PROXY_FALLBACK")
-        .ok()
-        .map(|v| matches!(v.as_str(), "on" | "1" | "true" | "yes"))
-        .unwrap_or(true);
-
     let mut html = String::new();
-    let _ = write!(
-        html,
-        "<div class=\"chart-box\"><h3>Proxy Fallback</h3><div class=\"num\" style=\"font-size:18px\">{}</div><div class=\"sub\">KISEKI_NATIVE_PROXY_FALLBACK on node {}</div></div>",
-        if proxy_fallback { "ON" } else { "off" },
-        state.node_info.node_id,
-    );
-
-    let _ = write!(
-        html,
-        "<div class=\"chart-box\"><h3>Proxy Forwards</h3><table><thead><tr><th>Source</th><th>Leader</th><th>Count</th></tr></thead><tbody>",
-    );
-    if forwards.is_empty() {
-        let _ = write!(
-            html,
-            "<tr><td colspan=\"3\" style=\"color:var(--dim)\">No forwards yet</td></tr>",
-        );
-    } else {
-        for row in &forwards {
-            let _ = write!(
-                html,
-                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-                row.labels
-                    .get("source_node")
-                    .map(String::as_str)
-                    .unwrap_or("?"),
-                row.labels
-                    .get("leader_node")
-                    .map(String::as_str)
-                    .unwrap_or("?"),
-                row.value as u64,
-            );
-        }
-    }
-    html.push_str("</tbody></table></div>");
-
     let _ = write!(
         html,
         "<div class=\"chart-box\"><h3>Stale-Leader Redirects</h3><table><thead><tr><th>Protocol</th><th>Count</th></tr></thead><tbody>",
@@ -3289,7 +3232,6 @@ The audit log could not record this read, so it is not shown.</span></div>",
 
 async fn api_admin_config(State(state): State<UiState>) -> impl IntoResponse {
     let knobs = [
-        "KISEKI_NATIVE_PROXY_FALLBACK",
         "KISEKI_NATIVE_TRANSPORT",
         "KISEKI_RAFT_FLUSH_INTERVAL_MS",
         "KISEKI_COMPOSITION_FLUSH_INTERVAL_MS",

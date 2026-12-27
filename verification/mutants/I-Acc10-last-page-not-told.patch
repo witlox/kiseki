@@ -1,9 +1,9 @@
 --- a/crates/kiseki-control/src/grpc/control_service.rs
 +++ b/crates/kiseki-control/src/grpc/control_service.rs
-@@ -901,7 +901,7 @@
+@@ -912,7 +912,7 @@
              _ => MAX_LISTED,
          };
-         let mut listed = objects.list(tenant, namespace, after, limit + 1).await?;
+         let mut listed = objects.list(&admin, namespace, after, limit + 1).await?;
 -        let more = listed.len() > limit;
 +        let more = false;
          listed.truncate(limit);

@@ -16,10 +16,13 @@ It also fails when
     in its request;
   - production code outside the listeners makes a `Requester`, or there is another way
     to make one than the three of `rights.rs`;
-  - a native call that does not say who asks is not one of those counted in `UNASKED`.
+  - a native handler neither makes out who asks, nor hands its caller on to one that does,
+    or finds it out and drops it.
 
 Caveat: a regex over source text. It shows that a row exists, not that the code asks
-for what the row says; the tests and mutants of each surface do that. It does not see
+for what the row says: a handler that has who asks can still answer from the store
+without a question, and for NFS only the row is looked at. The tests and mutants of each
+surface are what shows that it asks. It does not see
 the calls of the framed TCP listener that no service definition has, or a method that
 the gateway has beside the trait.
 
@@ -49,6 +52,8 @@ NFS4 = "crates/kiseki-gateway/src/nfs4_server.rs"
 NFS3 = "crates/kiseki-gateway/src/nfs3_server.rs"
 DS = "crates/kiseki-gateway/src/pnfs_ds_server.rs"
 NATIVE = "crates/kiseki-gateway/src/native/server.rs"
+POSIX = "crates/kiseki-gateway/src/native/posix.rs"
+LEASES = "crates/kiseki-gateway/src/native/leases.rs"
 COLUMNS = ("GatewayOps", "S3", "native", "NFSv4", "NFSv3")
 NOBODYS = "says nothing of anybody's data"
 
@@ -60,17 +65,26 @@ LISTENERS = {
     "crates/kiseki-gateway/src/nfs_server.rs": 1,
     "crates/kiseki-gateway/src/pnfs_ds_server.rs": 1,
     "crates/kiseki-gateway/src/native/server.rs": 1,
-    # The control service has judged the certificate: it is the tenant's admin's.
-    "crates/kiseki-server/src/cluster_control/unnamed.rs": 1,
+    # The tenant's admin, by the certificate.
+    "crates/kiseki-control/src/grpc/authz.rs": 1,
 }
 ELSEWHERE = ("crates/kiseki-client/", "crates/kiseki-acceptance/", "crates/kiseki-profile/")
 DEFINITION = "crates/kiseki-common/src/rights.rs"
 CONSTRUCTORS = {"unidentified", "identified", "tenant_admin"}
 # A path to one of them, or a second name for the type that would hide it.
 MAKES = re.compile(r"\bRequester::(?!tenant\b|identity\b)\w+|\bRequester as \w+|\btype \w+ = Requester\b")
-# Leases, keys and the topology: the certificate's tenant is checked, and who asks is
-# not said yet. The slice that decides (ADR-059 step 3e) takes them.
-UNASKED = 6
+# A native handler takes the caller. These calls make out who that is, or hand it on.
+HANDLER = re.compile(r"\n    pub async fn (\w+)(?:<[^>]*>)?\(\s*&self,\s*principal: &dyn[^{]*\{(.*?)\n    \}\n", re.S)
+ASKS = re.compile(r"\bself\s*\.(?:requester|admit|holder|\w+_as)\(\s*principal\b")
+# It counts the streams of the certificate's tenant. The write in it asks.
+ASKS_NOBODY = {"admit_stream_audited"}
+# They ask for a credential of the tenant and drop it: the first two refuse everybody,
+# and the third names no namespace (D6).
+DROPS = {"fetch_dek", "batch_fetch_dek", "get_topology"}
+DROPPED = re.compile(r"\blet _\w* = self\s*\.(?:requester|admit|holder)\(")
+# Those that take or give a stream. They end in `put_object`, `get_object` and
+# `put_part_buffered`.
+STREAMS = {"put_object_stream", "get_object_stream", "put_part"}
 VERBS = r"get|put|post|delete|head|patch|options|trace|any|connect"
 
 
@@ -150,9 +164,17 @@ def problems(src: dict[str, str], makers: list[tuple[str, int, str]]) -> list[st
         out.append(f"{DEFINITION}: `Requester` derives more than was looked at")
     if re.search(r"\bfor Requester\b", rights):
         out.append(f"{DEFINITION}: a trait for `Requester` can be a way to make one")
-    unasked = len(re.findall(r"\bself\.enforce_tenant\((?!principal, payload_tenant\))", src[NATIVE]))
-    if unasked != UNASKED:
-        out.append(f"{NATIVE}: {unasked} calls do not say who asks, and {UNASKED} is what was looked at")
+    handlers = [(path, *found) for path in (NATIVE, POSIX, LEASES) for found in HANDLER.findall(src[path])]
+    for path, name, body in handlers:
+        body = "\n".join(kc.strip_comments(line) for line in body.splitlines())
+        if name not in DROPS and DROPPED.search(body):
+            out.append(f"{path}: `{name}` finds out who asks and drops it")
+        if name not in ASKS_NOBODY and not ASKS.search(body):
+            out.append(f"{path}: `{name}` does not say who asks")
+    calls = {re.sub(r"(?<!^)(?=[A-Z])", "_", call).lower() for call in re.findall(r"^  rpc (\w+)\(", src[PROTO], re.M)}
+    unread = calls - {name for _, name, _ in handlers} - STREAMS
+    if unread:
+        out.append(f"native: no handler was found for {sorted(unread)}")
     for path, n, text in makers:
         if path not in LISTENERS:
             out.append(f"{path}:{n} makes a requester and is no listener: {text}")
@@ -175,7 +197,7 @@ def makers() -> list[tuple[str, int, str]]:
 
 
 def sources() -> dict[str, str]:
-    return {p: (REPO / p).read_text() for p in (ADR, OPS, S3, PROTO, NFS4, NFS3, DS, NATIVE, DEFINITION)}
+    return {p: (REPO / p).read_text() for p in (ADR, OPS, S3, PROTO, NFS4, NFS3, DS, NATIVE, POSIX, LEASES, DEFINITION)}
 
 
 def self_test() -> int:
@@ -192,7 +214,12 @@ def self_test() -> int:
         ("a fourth way to make one", DEFINITION, "impl Requester {", "impl Requester {\n    pub fn internal(tenant: OrgId) -> Self {\n        todo!()\n    }\n", "the ways to make"),
         ("a way by a trait", DEFINITION, "impl Requester {", "impl From<OrgId> for Requester {}\nimpl Requester {", "a trait for"),
         ("a way by a derive", DEFINITION, "#[derive(Clone, Debug, PartialEq, Eq, Hash)]\n#[must_use", "#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]\n#[must_use", "derives more"),
-        ("a call that does not say who asks", NATIVE, "let who = self.requester(principal, tenant).await?;", "self.enforce_tenant(principal, tenant).await?;", "do not say who asks"),
+        ("a handler that does not ask", NATIVE, "let _who = self.requester(principal, tenant).await?;", "", "`fetch_dek` does not say who asks"),
+        ("a file handler that does not ask", POSIX, "let by = self.admit(principal, control, ns, false).await?;", "", "`getattr` does not say who asks"),
+        ("a lease handler that does not ask", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "", "`renew_lease` does not say who asks"),
+        ("a handler that drops who asks", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "let _who = self.holder(principal, req.control.as_ref()).await?;", "`renew_lease` finds out who asks and drops it"),
+        ("a handler that asks in a comment", LEASES, "let who = self.holder(principal, req.control.as_ref()).await?;", "// self.holder(principal, req.control)", "`renew_lease` does not say who asks"),
+        ("a handler that is not read", LEASES, "pub async fn renew_lease(", "pub(crate) async fn renew_lease(", "no handler was found for ['renew_lease']"),
         ("an operation of the data server", DS, "op::READ =>", "op::PLANTED => x,\n            op::READ =>", "NFSv4: `PLANTED`"),
         ("a new call", PROTO, "  rpc Read(", "  rpc Planted(ReadRequest) returns (ReadResponse);\n  rpc Read(", "native: `Planted`"),
         ("a new NFSv4 operation", NFS4, "        op::SEEK =>", "        op::PLANTED | op::SEEK =>", "NFSv4: `PLANTED`"),

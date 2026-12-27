@@ -1,11 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -636,7 +636,6 @@
-     /// The data is not safe. [`GatewayError::ServiceUnavailable`]: ask again.
-     /// After any other error it is dropped, see [`Self::flush_writes`].
+@@ -821,7 +821,6 @@
+     /// well.
      pub async fn commit_writes(&self, fh: &FileHandle) -> Result<(), GatewayError> {
--        self.flush_writes(fh).await?;
-         self.gateway.fsync_pending().await
-     }
- 
+         if self.asks_for_own(fh) {
+-            self.flush_for(fh, &For::Writer).await?;
+         } else if self.file_of(fh).is_ok() {
+             let known = self.opened(fh, ReadSurface::Posix, Tells::Attributes);
+             if let Err(e) = known.await {

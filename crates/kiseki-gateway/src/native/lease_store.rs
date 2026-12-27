@@ -1,17 +1,19 @@
-//! In-process lease store (ADR-042 §7, I-NG10/I-NG12/I-NG14).
+//! In-process lease store (ADR-042 §9, I-NG10/I-NG12/I-NG14).
 //!
-//! Holds active write leases keyed by `(namespace_id, inode)`. Each
-//! lease carries a fencing token (monotonic per-(tenant, namespace,
-//! inode)) so a stale token from a renewed-but-expired holder is
+//! Holds active write leases, one for a file. Each lease carries a fencing token
+//! (monotonic for the file) so that a stale token from a renewed-but-expired holder is
 //! rejected on subsequent writes (gate-1 F-H4 ordering).
 //!
-//! Phase 2 ships the in-process variant. Phase 4+ wires it behind a
-//! Raft-replicated state machine (see ADR-042 §6 — dedup state + lease
-//! state replicate together so a leader change preserves invariants).
+//! It is not replicated: another node knows nothing of these leases. ADR-042 §6 has
+//! them in a Raft group, with the state that recognizes a repeated request.
 
-use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
+use kiseki_common::rights::Requester;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+
+/// The file that a lease is for.
+pub type Leased = (NamespaceId, CompositionId);
 
 /// What we hand back to the client on `AcquireLease` / `RenewLease`.
 #[allow(missing_docs)]
@@ -21,20 +23,29 @@ pub struct LeaseGrant {
     pub fencing_token: u64,
     pub ttl_ms: u64,
     pub expires_at_millis_since_epoch: u64,
-    pub holder_principal: String,
 }
 
-/// Internal record. Holders of `Mutex<LeaseStore>` lock briefly.
 #[derive(Debug, Clone)]
 struct LeaseRecord {
     lease_id: [u8; 16],
     fencing_token: u64,
     expires_at_millis_since_epoch: u64,
-    holder_principal: String,
-    /// Reserved for future use — replication of leases via Raft (Phase 4)
-    /// will need to know the owning tenant to route the apply.
-    #[allow(dead_code)]
-    tenant_id: OrgId,
+    holder: Requester,
+}
+
+impl LeaseRecord {
+    fn is(&self, lease_id: [u8; 16], who: &Requester) -> bool {
+        self.lease_id == lease_id && self.holder.is_who(who)
+    }
+
+    fn grant(&self, ttl_ms: u64) -> LeaseGrant {
+        LeaseGrant {
+            lease_id: self.lease_id,
+            fencing_token: self.fencing_token,
+            ttl_ms,
+            expires_at_millis_since_epoch: self.expires_at_millis_since_epoch,
+        }
+    }
 }
 
 /// Outcome of an attempt to acquire.
@@ -42,9 +53,8 @@ struct LeaseRecord {
 #[derive(Debug)]
 pub enum AcquireOutcome {
     Granted(LeaseGrant),
-    /// Another holder has a non-expired lease.
+    /// There is a lease that has not expired.
     Held {
-        holder_principal: String,
         ttl_remaining_ms: u64,
     },
     /// This node is in drain mode and refusing new leases.
@@ -58,35 +68,22 @@ pub enum AcquireOutcome {
 #[derive(Debug)]
 pub enum RenewOutcome {
     Renewed(LeaseGrant),
-    /// Lease expired and someone else acquired.
+    /// The lease expired, and nobody has got another one since.
     Expired {
         current_fencing_token: u64,
-        current_holder_principal: String,
     },
-    /// Lease ID does not match any known record.
+    /// The requester has no such lease.
     NotFound,
-}
-
-/// Outcome of a release attempt.
-#[allow(missing_docs)]
-#[derive(Debug)]
-pub enum ReleaseOutcome {
-    Released,
-    NotFound,
-    /// Another principal currently holds this lease — release rejected.
-    NotHolder,
 }
 
 /// In-process lease store. See module docs.
 #[derive(Debug, Default)]
 pub struct LeaseStore {
-    /// Active leases keyed by `(namespace_id, inode)`.
-    leases: Mutex<HashMap<(NamespaceId, u64), LeaseRecord>>,
-    /// Next fencing token for each `(tenant, namespace, inode)` tuple.
-    /// Monotonically increases — token N+1 always > token N — so a
-    /// renewed-then-expired holder's stale token compares less than
-    /// the new holder's (Lamport pattern, I-NG12).
-    fencing: Mutex<HashMap<(OrgId, NamespaceId, u64), u64>>,
+    leases: Mutex<HashMap<Leased, LeaseRecord>>,
+    /// The last fencing token of each file. Monotonically increases — token N+1
+    /// always > token N — so a renewed-then-expired holder's stale token compares
+    /// less than the new holder's (Lamport pattern, I-NG12).
+    fencing: Mutex<HashMap<Leased, u64>>,
     /// Drain mode: when set to `Some(quiesce_deadline_ms)` future
     /// `acquire()` calls return `Draining` until the deadline passes.
     drain_until_ms: Mutex<Option<u64>>,
@@ -101,25 +98,20 @@ impl LeaseStore {
     #[must_use]
     pub fn new(quiesce_window_ms: u64) -> Self {
         Self {
-            leases: Mutex::new(HashMap::new()),
-            fencing: Mutex::new(HashMap::new()),
-            drain_until_ms: Mutex::new(None),
             quiesce_window_ms,
+            ..Self::default()
         }
     }
 
-    /// Acquire a write lease. `now_ms` is the current wall clock, used
-    /// for expiry; `ttl_ms` is what the caller asked for (server may
-    /// clamp). `lease_id_seed` is the server-side opaque 16-byte ID.
-    #[allow(clippy::too_many_arguments)]
+    /// Acquire a write lease on `file` for `who`, who may write to it. `now_ms` is the
+    /// current wall clock, used for expiry; `ttl_ms` is what the caller asked for (server
+    /// may clamp). `lease_id` is the server-side opaque 16-byte ID.
     pub fn acquire(
         &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-        inode: u64,
-        principal: String,
+        who: &Requester,
+        file: Leased,
         ttl_ms: u64,
-        lease_id_seed: [u8; 16],
+        lease_id: [u8; 16],
         now_ms: u64,
     ) -> AcquireOutcome {
         // I-NG14: while draining, admit only a lease that ends inside the
@@ -138,132 +130,81 @@ impl LeaseStore {
             }
         }
         let mut leases = self.leases.lock();
-        let key = (namespace_id, inode);
-        if let Some(existing) = leases.get(&key) {
+        if let Some(existing) = leases.get(&file) {
             if existing.expires_at_millis_since_epoch > now_ms {
                 return AcquireOutcome::Held {
-                    holder_principal: existing.holder_principal.clone(),
                     ttl_remaining_ms: existing.expires_at_millis_since_epoch - now_ms,
                 };
             }
             // Expired — fall through to mint a new fencing token + lease.
         }
         let fencing_token = {
-            let mut fenc = self.fencing.lock();
-            let n = fenc.entry((tenant_id, namespace_id, inode)).or_insert(0);
-            *n += 1;
-            *n
+            let mut fencing = self.fencing.lock();
+            let last = fencing.entry(file).or_insert(0);
+            *last += 1;
+            *last
         };
-        let expires = now_ms.saturating_add(ttl_ms);
         let record = LeaseRecord {
-            lease_id: lease_id_seed,
+            lease_id,
             fencing_token,
-            expires_at_millis_since_epoch: expires,
-            holder_principal: principal.clone(),
-            tenant_id,
+            expires_at_millis_since_epoch: now_ms.saturating_add(ttl_ms),
+            holder: who.clone(),
         };
-        leases.insert(key, record);
-        AcquireOutcome::Granted(LeaseGrant {
-            lease_id: lease_id_seed,
-            fencing_token,
-            ttl_ms,
-            expires_at_millis_since_epoch: expires,
-            holder_principal: principal,
-        })
+        let granted = record.grant(ttl_ms);
+        leases.insert(file, record);
+        AcquireOutcome::Granted(granted)
     }
 
-    /// Renew an existing lease. Same fencing token (renewal does NOT
-    /// bump it — only a fresh acquire after expiry does). If the lease
-    /// is unknown or someone else has acquired the same `(namespace,
-    /// inode)` since, returns `Expired`.
+    /// The file of a lease that `who` holds, also if it has expired. `None`: there is no
+    /// such lease, or it is somebody else's.
+    #[must_use]
+    pub fn held(&self, lease_id: [u8; 16], who: &Requester) -> Option<Leased> {
+        let leases = self.leases.lock();
+        let mut held = leases.iter().filter(|(_, lease)| lease.is(lease_id, who));
+        held.next().map(|(file, _)| *file)
+    }
+
+    /// Renew an existing lease. Same fencing token (renewal does NOT bump it — only a
+    /// fresh acquire after expiry does).
     pub fn renew(
         &self,
         lease_id: [u8; 16],
-        principal: &str,
+        who: &Requester,
         ttl_ms: u64,
         now_ms: u64,
     ) -> RenewOutcome {
         let mut leases = self.leases.lock();
-        let mut found_key = None;
-        for (key, rec) in leases.iter() {
-            if rec.lease_id == lease_id && rec.holder_principal == principal {
-                found_key = Some(*key);
-                break;
-            }
-        }
-        let Some(key) = found_key else {
-            // Unknown lease ID OR lease ID exists but principal differs:
-            // possibly the lease expired and a different principal has
-            // acquired the (namespace, inode) since.
+        let Some(lease) = leases.values_mut().find(|lease| lease.is(lease_id, who)) else {
             return RenewOutcome::NotFound;
         };
-        let rec = leases.get_mut(&key).expect("looked up above");
-        if rec.expires_at_millis_since_epoch <= now_ms {
-            // Expired — but the entry is still in the map. Tell the
-            // caller about whatever's current; the entry stays as-is
-            // until a fresh acquire overwrites it.
+        if lease.expires_at_millis_since_epoch <= now_ms {
+            // It stays as it is until a fresh acquire overwrites it.
             return RenewOutcome::Expired {
-                current_fencing_token: rec.fencing_token,
-                current_holder_principal: rec.holder_principal.clone(),
+                current_fencing_token: lease.fencing_token,
             };
         }
-        rec.expires_at_millis_since_epoch = now_ms.saturating_add(ttl_ms);
-        RenewOutcome::Renewed(LeaseGrant {
-            lease_id: rec.lease_id,
-            fencing_token: rec.fencing_token,
-            ttl_ms,
-            expires_at_millis_since_epoch: rec.expires_at_millis_since_epoch,
-            holder_principal: rec.holder_principal.clone(),
-        })
+        lease.expires_at_millis_since_epoch = now_ms.saturating_add(ttl_ms);
+        RenewOutcome::Renewed(lease.grant(ttl_ms))
     }
 
-    /// Release a lease previously granted to `principal`. Returns
-    /// `NotFound` if the lease ID is unknown, `NotHolder` if a
-    /// different principal currently holds the matching lease ID.
-    pub fn release(&self, lease_id: [u8; 16], principal: &str) -> ReleaseOutcome {
-        let mut leases = self.leases.lock();
-        let mut found_key = None;
-        let mut wrong_principal = false;
-        for (key, rec) in leases.iter() {
-            if rec.lease_id == lease_id {
-                if rec.holder_principal == principal {
-                    found_key = Some(*key);
-                } else {
-                    wrong_principal = true;
-                }
-                break;
-            }
-        }
-        match (found_key, wrong_principal) {
-            (Some(k), _) => {
-                leases.remove(&k);
-                ReleaseOutcome::Released
-            }
-            (None, true) => ReleaseOutcome::NotHolder,
-            (None, false) => ReleaseOutcome::NotFound,
-        }
-    }
-
-    /// Validate a fencing token against the most recent lease for
-    /// `(tenant, namespace, inode)`. Used by the write path BEFORE
-    /// dedup short-circuit (gate-1 F-H4) so a stale-fencing-token write
-    /// can't piggy-back on dedup.
+    /// Release a lease that `who` holds. Whether there was one.
     #[must_use]
-    pub fn check_fencing_token(
-        &self,
-        tenant_id: OrgId,
-        namespace_id: NamespaceId,
-        inode: u64,
-        presented_token: u64,
-    ) -> bool {
-        let fenc = self.fencing.lock();
-        let (has_history, curr) = match fenc.get(&(tenant_id, namespace_id, inode)) {
-            Some(current) => (true, *current),
-            None => (false, 0),
-        };
+    pub fn release(&self, lease_id: [u8; 16], who: &Requester) -> bool {
+        let mut leases = self.leases.lock();
+        let held = leases.iter().find(|(_, lease)| lease.is(lease_id, who));
+        let held = held.map(|(file, _)| *file);
+        held.is_some_and(|file| leases.remove(&file).is_some())
+    }
+
+    /// Validate a fencing token against the most recent lease for the file. Meant for the
+    /// write path BEFORE the dedup short-circuit (gate-1 F-H4), so that a write with a
+    /// stale token can't piggy-back on dedup. No write path asks it yet (I-NG12).
+    #[must_use]
+    pub fn check_fencing_token(&self, file: Leased, presented_token: u64) -> bool {
+        let last = self.fencing.lock().get(&file).copied();
         kiseki_proto::native_gateway_kernel::fenced_write_check_order(
-            has_history,
-            curr,
+            last.is_some(),
+            last.unwrap_or(0),
             presented_token,
             false,
         ) != 2
@@ -295,23 +236,31 @@ impl LeaseStore {
 #[allow(clippy::manual_let_else)]
 mod tests {
     use super::*;
+    use kiseki_common::ids::OrgId;
+    use kiseki_common::rights::Identity;
 
-    fn org() -> OrgId {
-        OrgId(uuid::Uuid::from_bytes([1; 16]))
+    fn who(name: &str) -> Requester {
+        let identity = Identity {
+            issuer: "https://idp".into(),
+            subject: name.into(),
+            groups: vec![],
+        };
+        Requester::identified(OrgId(uuid::Uuid::from_u128(1)), identity)
     }
-    fn ns() -> NamespaceId {
-        NamespaceId(uuid::Uuid::from_bytes([2; 16]))
+
+    fn file(n: u128) -> Leased {
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        (ns, CompositionId(uuid::Uuid::from_u128(n)))
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn acquire_grants_fresh_lease_with_fencing_token_1() {
         let s = LeaseStore::new(60_000);
-        let outcome = s.acquire(org(), ns(), 42, "alice".into(), 30_000, [0xab; 16], 1_000);
+        let outcome = s.acquire(&who("alice"), file(42), 30_000, [0xab; 16], 1_000);
         match outcome {
             AcquireOutcome::Granted(g) => {
                 assert_eq!(g.fencing_token, 1);
                 assert_eq!(g.expires_at_millis_since_epoch, 31_000);
-                assert_eq!(g.holder_principal, "alice");
             }
             other => panic!("expected Granted, got {other:?}"),
         }
@@ -320,37 +269,37 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn second_acquire_while_held_returns_held() {
         let s = LeaseStore::new(60_000);
-        let _ = s.acquire(org(), ns(), 42, "alice".into(), 30_000, [0xab; 16], 1_000);
-        let outcome = s.acquire(org(), ns(), 42, "bob".into(), 30_000, [0xcd; 16], 1_500);
+        let _ = s.acquire(&who("alice"), file(42), 30_000, [0xab; 16], 1_000);
+        let outcome = s.acquire(&who("bob"), file(42), 30_000, [0xcd; 16], 1_500);
         assert!(matches!(outcome, AcquireOutcome::Held { .. }));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn fencing_token_monotonically_increases_after_expiry() {
         let s = LeaseStore::new(60_000);
-        let g1 = match s.acquire(org(), ns(), 42, "alice".into(), 1_000, [0xab; 16], 1_000) {
+        let g1 = match s.acquire(&who("alice"), file(42), 1_000, [0xab; 16], 1_000) {
             AcquireOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
         // Wall clock advances past lease expiry; bob acquires.
-        let g2 = match s.acquire(org(), ns(), 42, "bob".into(), 1_000, [0xcd; 16], 5_000) {
+        let g2 = match s.acquire(&who("bob"), file(42), 1_000, [0xcd; 16], 5_000) {
             AcquireOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
         assert!(g2.fencing_token > g1.fencing_token);
         // Alice's token is now stale.
-        assert!(!s.check_fencing_token(org(), ns(), 42, g1.fencing_token));
-        assert!(s.check_fencing_token(org(), ns(), 42, g2.fencing_token));
+        assert!(!s.check_fencing_token(file(42), g1.fencing_token));
+        assert!(s.check_fencing_token(file(42), g2.fencing_token));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn renew_keeps_same_fencing_token() {
         let s = LeaseStore::new(60_000);
-        let g = match s.acquire(org(), ns(), 42, "alice".into(), 30_000, [0xab; 16], 1_000) {
+        let g = match s.acquire(&who("alice"), file(42), 30_000, [0xab; 16], 1_000) {
             AcquireOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
-        match s.renew(g.lease_id, "alice", 30_000, 5_000) {
+        match s.renew(g.lease_id, &who("alice"), 30_000, 5_000) {
             RenewOutcome::Renewed(r) => {
                 assert_eq!(r.fencing_token, g.fencing_token);
                 assert_eq!(r.expires_at_millis_since_epoch, 35_000);
@@ -362,39 +311,55 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn renew_after_expiry_returns_expired() {
         let s = LeaseStore::new(60_000);
-        let g = match s.acquire(org(), ns(), 42, "alice".into(), 1_000, [0xab; 16], 1_000) {
+        let g = match s.acquire(&who("alice"), file(42), 1_000, [0xab; 16], 1_000) {
             AcquireOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
         // Wait past expiry.
-        let outcome = s.renew(g.lease_id, "alice", 30_000, 5_000);
+        let outcome = s.renew(g.lease_id, &who("alice"), 30_000, 5_000);
         assert!(matches!(outcome, RenewOutcome::Expired { .. }));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn release_by_holder_succeeds() {
         let s = LeaseStore::new(60_000);
-        let g = match s.acquire(org(), ns(), 42, "alice".into(), 30_000, [0xab; 16], 1_000) {
+        let g = match s.acquire(&who("alice"), file(42), 30_000, [0xab; 16], 1_000) {
             AcquireOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
-        assert!(matches!(
-            s.release(g.lease_id, "alice"),
-            ReleaseOutcome::Released
-        ));
+        assert!(s.release(g.lease_id, &who("alice")));
+        let again = s.acquire(&who("bob"), file(42), 30_000, [0xcd; 16], 1_500);
+        assert!(matches!(again, AcquireOutcome::Granted(_)));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn release_by_other_principal_rejected() {
+    /// `I-Acc5`: a lease that somebody else holds is none, whatever is done with it.
+    /// Which groups the holder is in by then says nothing.
+    #[test]
+    fn a_lease_is_its_holders() {
         let s = LeaseStore::new(60_000);
-        let g = match s.acquire(org(), ns(), 42, "alice".into(), 30_000, [0xab; 16], 1_000) {
-            AcquireOutcome::Granted(g) => g,
-            _ => unreachable!(),
+        let AcquireOutcome::Granted(g) =
+            s.acquire(&who("alice"), file(42), 30_000, [0xab; 16], 1_000)
+        else {
+            panic!("granted");
         };
-        assert!(matches!(
-            s.release(g.lease_id, "bob"),
-            ReleaseOutcome::NotHolder
-        ));
+        let tenant = OrgId(uuid::Uuid::from_u128(1));
+        let other = OrgId(uuid::Uuid::from_u128(3));
+        let strangers = [
+            who("bob"),
+            Requester::unidentified(tenant),
+            Requester::unidentified(other),
+        ];
+        for stranger in strangers {
+            assert_eq!(s.held(g.lease_id, &stranger), None);
+            let renewed = s.renew(g.lease_id, &stranger, 30_000, 2_000);
+            assert!(matches!(renewed, RenewOutcome::NotFound));
+            assert!(!s.release(g.lease_id, &stranger));
+        }
+        let mut alice = who("alice").identity().unwrap().clone();
+        alice.groups = vec!["new".into()];
+        let alice = Requester::identified(tenant, alice);
+        assert_eq!(s.held(g.lease_id, &alice), Some(file(42)));
+        assert!(s.release(g.lease_id, &alice));
     }
 
     /// A drain that reaches the node twice keeps its first deadline; a
@@ -404,7 +369,7 @@ mod tests {
         let s = LeaseStore::new(10_000);
         s.begin_drain(1_000); // window ends at 11_000
         s.begin_drain(9_000); // the same drain again; must not move it to 19_000
-        match s.acquire(org(), ns(), 42, "alice".into(), 5_000, [0xab; 16], 9_000) {
+        match s.acquire(&who("alice"), file(42), 5_000, [0xab; 16], 9_000) {
             AcquireOutcome::Draining {
                 quiesce_window_remaining_ms,
             } => assert_eq!(quiesce_window_remaining_ms, 2_000),
@@ -412,7 +377,7 @@ mod tests {
         }
         s.end_drain();
         assert!(matches!(
-            s.acquire(org(), ns(), 43, "alice".into(), 5_000, [0xac; 16], 9_000),
+            s.acquire(&who("alice"), file(43), 5_000, [0xac; 16], 9_000),
             AcquireOutcome::Granted(_)
         ));
     }
@@ -427,11 +392,11 @@ mod tests {
         s.begin_drain(1_000);
         // 59.5 s of the window remain at t = 1.5 s.
         assert!(matches!(
-            s.acquire(org(), ns(), 42, "alice".into(), 90_000, [0xab; 16], 1_500),
+            s.acquire(&who("alice"), file(42), 90_000, [0xab; 16], 1_500),
             AcquireOutcome::Draining { .. }
         ));
         assert!(matches!(
-            s.acquire(org(), ns(), 43, "alice".into(), 30_000, [0xac; 16], 1_500),
+            s.acquire(&who("alice"), file(43), 30_000, [0xac; 16], 1_500),
             AcquireOutcome::Granted(_)
         ));
     }

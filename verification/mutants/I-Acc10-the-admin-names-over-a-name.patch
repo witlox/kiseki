@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -339,7 +339,7 @@
+             Wants::Store if self.there.is_none() => above(Right::Add, self.name),
+             Wants::Store | Wants::Write => self.has_it(Right::Write),
+             Wants::Create => above(Right::Add, self.name),
+-            Wants::NameUnnamed => self.who.is_tenant_admin() && self.there.is_none(),
++            Wants::NameUnnamed => self.who.is_tenant_admin(),
+             Wants::CreateDirectory { over_names } => add_directory(over_names),
+             Wants::Remove => self.has_it(Right::Delete),
+             // Or a policy that lets nobody read here is passed by taking things

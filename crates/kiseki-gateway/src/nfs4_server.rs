@@ -1589,6 +1589,11 @@ async fn op_layoutget<G: GatewayOps>(
 
     // Legacy Phase-14 fallback. Kept until the @pnfs-15b BDD scenarios
     // run with a wired manager.
+    if let Err(e) = ctx.may_lock(&fh, false).await {
+        let status = open_failure(&e);
+        w.write_u32(status);
+        return (status, w.into_bytes());
+    }
     let file_id = u64::from_le_bytes(fh[..8].try_into().unwrap_or([0; 8]));
     let pnfs_iomode = crate::pnfs::IoMode::Read;
     let layout = ctx
@@ -2147,12 +2152,20 @@ async fn op_open<G: GatewayOps>(
         // current_fh; we just bind a new stateid to it.
         tracing::debug!("nfs4 op_open: CLAIM_FH path");
         match state.current_fh {
-            Some(fh) if ctx.handles.kind(&fh).is_some() => {
-                let sid = sessions.open_file(fh);
-                state.current_stateid = Some(sid);
-                write_open_resok(&mut w, &sid, 0);
-                nfs4_status::NFS4_OK
-            }
+            // As by name: whoever may not know of it is told what LOOKUP tells them.
+            Some(fh) if ctx.handles.kind(&fh).is_some() => match ctx.getattr(&fh).await {
+                Ok(_) => {
+                    let sid = sessions.open_file(fh);
+                    state.current_stateid = Some(sid);
+                    write_open_resok(&mut w, &sid, 0);
+                    nfs4_status::NFS4_OK
+                }
+                Err(e) => {
+                    let status = open_failure(&e);
+                    w.write_u32(status);
+                    status
+                }
+            },
             _ => {
                 tracing::warn!(
                     has_fh = state.current_fh.is_some(),
