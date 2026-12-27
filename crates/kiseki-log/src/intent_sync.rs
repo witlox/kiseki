@@ -49,11 +49,12 @@ use serde::{Deserialize, Serialize};
 
 use kiseki_raft::tcp_transport::{rpc_call_aux, DispatchOutcome, ShardDispatch};
 
+use crate::error::LogError;
 use crate::fence::FenceOrder;
 use crate::grpc::{append_chunk_and_delta_request_to_proto, proto_to_append_chunk_and_delta};
 use crate::intent::{IntentError, IntentStore, PerspectiveSeq, WriteIntent};
 use crate::round::Views;
-use crate::shard_committer::PeerIntentGatherer;
+use crate::shard_committer::{Ask, PeerIntentGatherer};
 use crate::voter::VoterView;
 
 /// Aux tag: "your view of this shard's intents, and first promise this floor"
@@ -153,6 +154,26 @@ pub const INTENT_FENCE_TAG: &str = "intent_fence";
 /// MUST equal this string verbatim.
 pub const READ_INDEX_TAG: &str = "read_index";
 
+/// The rights barrier (ADR-059 D7): the position that has every change about
+/// these keys that was acknowledged before the call. As [`READ_BARRIER_TAG`],
+/// but it waits only for pending intents about one of them. The request is the
+/// `hashed_key`s; the answer is the position, or `None` if the shard does not
+/// have one of them now. A node that cannot tell answers `ParseError`.
+///
+/// `kiseki_raft::transport_metrics::op::RIGHTS_BARRIER` MUST equal this.
+pub const RIGHTS_BARRIER_TAG: &str = "rights_barrier";
+
+/// How many keys one [`RIGHTS_BARRIER_TAG`] request may ask about. The gateway
+/// takes no name with more directories in it.
+pub const RIGHTS_BARRIER_MAX_KEYS: usize = 4096;
+
+/// As [`INTENT_GATHER_PENDING_TAG`] without a promise, for what is pending
+/// about the `hashed_key`s in the request: the leader's half of the rights
+/// barrier asks the voters this.
+///
+/// `kiseki_raft::transport_metrics::op::INTENT_GATHER_ABOUT` MUST equal this.
+pub const INTENT_GATHER_ABOUT_TAG: &str = "intent_gather_about";
+
 /// Ask the shard's leader to let the log decide on a sequence that nobody will
 /// send again (ADR-047 R3-6). The request is a [`PerspectiveSeq`]; the answer
 /// says whether the leader has noted it.
@@ -164,6 +185,10 @@ pub const INTENT_GIVE_UP_TAG: &str = "intent_give_up";
 /// position, or `None` when this node cannot give one.
 pub type ReadBarrierFn = Arc<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
 
+/// Serves one [`RIGHTS_BARRIER_TAG`] request on this node.
+pub type RightsBarrierFn =
+    Arc<dyn Fn(Vec<[u8; 32]>) -> BoxFuture<'static, Result<u64, LogError>> + Send + Sync>;
+
 /// What only the shard's leader can answer.
 #[derive(Clone)]
 pub struct LeaderCalls {
@@ -171,6 +196,8 @@ pub struct LeaderCalls {
     pub barrier: ReadBarrierFn,
     /// [`READ_INDEX_TAG`].
     pub read_index: ReadBarrierFn,
+    /// [`RIGHTS_BARRIER_TAG`].
+    pub rights: RightsBarrierFn,
     /// [`INTENT_GIVE_UP_TAG`].
     pub give_up: Arc<dyn Fn(PerspectiveSeq) -> bool + Send + Sync>,
 }
@@ -356,6 +383,12 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                             }
                         }
                     }
+                    INTENT_GATHER_ABOUT_TAG => {
+                        match postcard::from_bytes::<Vec<[u8; 32]>>(&payload) {
+                            Ok(keys) => encode_view(&tag, store.view_about(&keys)),
+                            Err(_) => DispatchOutcome::ParseError,
+                        }
+                    }
                     INTENT_RESTORED_TAG => {
                         let Ok(loss) = postcard::from_bytes::<u64>(&payload) else {
                             return DispatchOutcome::ParseError;
@@ -532,6 +565,21 @@ pub fn build_shard_aux_dispatcher(
                     match barrier().await {
                         Some(tip) => encode_ok(&tip),
                         None => DispatchOutcome::ParseError,
+                    }
+                });
+            }
+            if tag == RIGHTS_BARRIER_TAG {
+                let rights = Arc::clone(&leader.rights);
+                let keys: Option<Vec<[u8; 32]>> = postcard::from_bytes(payload).ok();
+                return Box::pin(async move {
+                    let few = keys.filter(|keys| keys.len() <= RIGHTS_BARRIER_MAX_KEYS);
+                    let Some(keys) = few else {
+                        return DispatchOutcome::ParseError;
+                    };
+                    match rights(keys).await {
+                        Ok(tip) => encode_ok(&Some(tip)),
+                        Err(LogError::KeyOutOfRange(_)) => encode_ok(&None::<u64>),
+                        Err(_) => DispatchOutcome::ParseError,
                     }
                 });
             }
@@ -741,6 +789,24 @@ pub async fn fetch_read_barrier(
     rpc_call_aux(addr, shard_id, READ_BARRIER_TAG, tls_config, &()).await
 }
 
+/// Client half of [`RIGHTS_BARRIER_TAG`]: ask the shard leader at `addr`.
+///
+/// # Errors
+/// [`LogError::KeyOutOfRange`] if the shard does not have one of the keys;
+/// [`LogError::LeaderUnavailable`] if no answer came.
+pub async fn fetch_rights_barrier(
+    addr: &str,
+    shard_id: ShardId,
+    keys: &[[u8; 32]],
+) -> Result<u64, LogError> {
+    let asked = rpc_call_aux::<_, Option<u64>>(addr, shard_id, RIGHTS_BARRIER_TAG, None, &keys);
+    match asked.await {
+        Ok(Some(tip)) => Ok(tip),
+        Ok(None) => Err(LogError::KeyOutOfRange(shard_id)),
+        Err(_) => Err(LogError::LeaderUnavailable(shard_id)),
+    }
+}
+
 /// I-CS2: an aux dispatcher that serves only [`READ_INDEX_TAG`], for a Raft
 /// group with no intents (the control plane). Every other tag answers
 /// `UnknownTag`.
@@ -912,29 +978,34 @@ const INTENT_GATHER_GRACE: std::time::Duration = std::time::Duration::from_milli
 impl PeerIntentGatherer for TransportIntentGatherer {
     async fn gather(
         &self,
-        promise: Option<PerspectiveSeq>,
+        ask: Ask<'_>,
         enough: &(dyn Fn(&Views) -> bool + Sync),
     ) -> Result<Views, IntentError> {
         // Concurrent, each under its own timeout: a peer that hangs is
         // omitted like one that is down, and costs the round one timeout.
-        let ask = |peer: Peer| async move {
-            let call = rpc_call_aux::<_, WireView>(
-                &peer.addr,
-                self.shard_id,
-                INTENT_GATHER_PENDING_TAG,
-                self.tls_config.as_ref(),
-                &promise,
-            );
-            let answer = tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await;
+        let call = |peer: Peer| async move {
+            let (addr, shard, tls) = (&*peer.addr, self.shard_id, self.tls_config.as_ref());
+            let call = async {
+                match ask {
+                    Ask::All(promise) => {
+                        rpc_call_aux(addr, shard, INTENT_GATHER_PENDING_TAG, tls, &promise).await
+                    }
+                    Ask::About(keys) => {
+                        rpc_call_aux(addr, shard, INTENT_GATHER_ABOUT_TAG, tls, &keys).await
+                    }
+                }
+            };
+            let answer: Result<std::io::Result<WireView>, _> =
+                tokio::time::timeout(INTENT_GATHER_PEER_TIMEOUT, call).await;
             (peer, answer)
         };
-        let mut asked: FuturesUnordered<_> = self.current_peers().into_iter().map(ask).collect();
+        let mut asked: FuturesUnordered<_> = self.current_peers().into_iter().map(call).collect();
         let mut views = Views::new();
         loop {
-            let limit = if enough(&views) {
-                INTENT_GATHER_GRACE
-            } else {
-                INTENT_GATHER_PEER_TIMEOUT
+            let limit = match (enough(&views), ask) {
+                (true, Ask::About(_)) => break,
+                (true, Ask::All(_)) => INTENT_GATHER_GRACE,
+                (false, _) => INTENT_GATHER_PEER_TIMEOUT,
             };
             let Ok(Some((peer, answer))) = tokio::time::timeout(limit, asked.next()).await else {
                 break;
@@ -1013,6 +1084,15 @@ mod tests {
             READ_BARRIER_TAG,
             kiseki_raft::transport_metrics::op::READ_BARRIER,
             "read_barrier tag drift — metric label out of sync"
+        );
+        assert_eq!(
+            RIGHTS_BARRIER_TAG,
+            kiseki_raft::transport_metrics::op::RIGHTS_BARRIER,
+            "rights_barrier tag drift — metric label out of sync"
+        );
+        assert_eq!(
+            INTENT_GATHER_ABOUT_TAG,
+            kiseki_raft::transport_metrics::op::INTENT_GATHER_ABOUT,
         );
         assert_eq!(
             READ_INDEX_TAG,
@@ -1351,6 +1431,7 @@ mod tests {
             LeaderCalls {
                 barrier: Arc::new(|| Box::pin(async { None })),
                 read_index: Arc::new(|| Box::pin(async { None })),
+                rights: Arc::new(|_| Box::pin(async { Err(LogError::Unavailable) })),
                 give_up: Arc::new(|_| false),
             },
             None,
@@ -1395,6 +1476,18 @@ mod tests {
             LeaderCalls {
                 barrier: Arc::new(|| Box::pin(async { Some(42) })),
                 read_index: Arc::new(|| Box::pin(async { Some(7) })),
+                // It has the key of ones and not the one of twos.
+                rights: Arc::new(|keys| {
+                    Box::pin(async move {
+                        match keys[..] {
+                            [[1, ..], ..] => Ok(43),
+                            [[2, ..], ..] => {
+                                Err(LogError::KeyOutOfRange(ShardId(uuid::Uuid::nil())))
+                            }
+                            _ => Err(LogError::Unavailable),
+                        }
+                    })
+                }),
                 give_up: Arc::new(|asked| asked == seq(1, 0, 1)),
             },
             None,
@@ -1427,6 +1520,24 @@ mod tests {
             panic!("expected Ok from the read-barrier arm");
         };
         assert_eq!(postcard::from_bytes::<u64>(&bytes).unwrap(), 42);
+
+        // ADR-059 D7: "not here" is an answer. "I can't tell" is none.
+        for (key, said) in [(1u8, Some(Some(43))), (2, Some(None)), (3, None)] {
+            let keys = postcard::to_stdvec(&vec![[key; 32]]).unwrap();
+            let answer = match dispatch(RIGHTS_BARRIER_TAG, &keys).await {
+                DispatchOutcome::Ok(bytes) => {
+                    Some(postcard::from_bytes::<Option<u64>>(&bytes).unwrap())
+                }
+                _ => None,
+            };
+            assert_eq!(answer, said);
+        }
+        // One request cannot make a leader look for any number of keys.
+        for (more, served) in [(0, true), (1, false)] {
+            let keys = postcard::to_stdvec(&vec![[1u8; 32]; RIGHTS_BARRIER_MAX_KEYS + more]);
+            let answer = dispatch(RIGHTS_BARRIER_TAG, &keys.unwrap()).await;
+            assert_eq!(matches!(answer, DispatchOutcome::Ok(_)), served);
+        }
 
         // A read-index-only dispatcher (the control group) serves the tag
         // and nothing else.

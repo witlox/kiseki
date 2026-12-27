@@ -262,6 +262,14 @@ impl LogOps for InstrumentedLogOps {
         self.inner.read_barrier(shard_id).await
     }
 
+    async fn rights_barrier(
+        &self,
+        shard_id: ShardId,
+        keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
+        self.inner.rights_barrier(shard_id, keys).await
+    }
+
     async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.inner.read_index(shard_id).await
     }

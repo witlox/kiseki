@@ -167,6 +167,11 @@ impl Cluster {
         self.rt.block_on(any.posix_read_barrier(SHARD))
     }
 
+    fn rights_barrier(&self, key: u8) -> Result<SequenceNumber, LogError> {
+        let (_, any) = self.up.first_key_value().unwrap();
+        self.rt.block_on(any.rights_barrier(SHARD, &[[key; 32]]))
+    }
+
     /// By which position `node` knows what the log does with `write`.
     fn decided(&self, node: u64, write: &WriteIntent) -> Option<SequenceNumber> {
         let asked = self.up[&node].settled_at(SHARD, write.perspective_seq);
@@ -216,16 +221,58 @@ fn a_barrier_does_not_count_a_voter_that_lost_its_last_writes() {
     while Instant::now() < until {
         let given = cluster.barrier();
         assert!(given.is_err(), "a barrier missed the write: {given:?}");
+        // ADR-059 D7: nor does the one for the name of the write.
+        let given = cluster.rights_barrier(2);
+        assert!(given.is_err(), "a barrier missed the write: {given:?}");
     }
 
     cluster.start(3);
-    eventually("a barrier with all three", || cluster.barrier().is_ok());
+    eventually("a barrier with all three", || {
+        cluster.rights_barrier(2).is_ok() && cluster.barrier().is_ok()
+    });
     assert_eq!(cluster.log(1), [1, 2]);
 
     // The log has what B lost, so B counts again, without C.
     std::thread::sleep(Duration::from_secs(12));
     cluster.stop(3);
     eventually("a barrier without C", || cluster.barrier().is_ok());
+}
+
+/// ADR-059 D7: every write asks for a rights barrier. It has what the voters
+/// have acknowledged and the leader has not heard of, and a voter that hangs
+/// does not hold it up.
+#[test]
+#[ignore = "slow: 3-node Raft"]
+fn a_rights_barrier_asks_the_voters_and_waits_for_no_more_than_it_needs() {
+    let mut cluster = Cluster::new(3);
+    eventually("a first write", || {
+        cluster.write(1, intent(now_ms(), 1)).is_ok()
+    });
+    eventually("a barrier", || cluster.rights_barrier(1).is_ok());
+    let leader = cluster.leader();
+    for round in 0..3 {
+        // The leader's hop failed, and the two others made up the quorum.
+        let missed = intent(now_ms(), 10 + round);
+        for follower in (1..=3).filter(|n| *n != leader) {
+            let held = cluster.up[&follower].intent_store(SHARD).unwrap();
+            let held = cluster.rt.block_on(held.submit_batch(vec![missed.clone()]));
+            assert!(held.unwrap()[0].is_held());
+        }
+        let at = cluster.rights_barrier(10 + round).unwrap();
+        let by = cluster.decided(leader, &missed);
+        assert!(by.is_some_and(|by| by <= at), "{by:?} is not by {at:?}");
+    }
+
+    let _silent = cluster.silence((1..=3).find(|n| *n != leader).unwrap());
+    eventually("a barrier without a voter", || {
+        cluster.rights_barrier(2).is_ok()
+    });
+    let took = (0..20).filter_map(|_| {
+        let start = Instant::now();
+        cluster.rights_barrier(2).ok().map(|_| start.elapsed())
+    });
+    let least = took.min().unwrap();
+    assert!(least < Duration::from_millis(150), "it waited {least:?}");
 }
 
 /// I-L16: a write enters the log once however late it is sent again, and one

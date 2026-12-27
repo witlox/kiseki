@@ -113,11 +113,14 @@ impl SealableIntentStore {
         self.fences.lock().lock_or_die("intent_seal.fences")
     }
 
-    /// This voter's view.
-    fn answer(&self) -> Result<VoterView, IntentError> {
+    /// This voter's view, with what is pending or what `pending` says.
+    fn answer(
+        &self,
+        pending: impl FnOnce(&dyn IntentStore) -> Result<Vec<WriteIntent>, IntentError>,
+    ) -> Result<VoterView, IntentError> {
         // Before the pending set: an ack that a note did not stop is in it.
         let barred = self.voter().barred();
-        let pending = self.inner.pending()?;
+        let pending = pending(&*self.inner)?;
         let view = self.voter().view(pending, self.is_sealed());
         Ok(VoterView {
             fenced: self.fenced(),
@@ -187,7 +190,7 @@ impl IntentStore for SealableIntentStore {
                 self.persist_marker()?;
                 self.sealed.store(true, Ordering::Release);
             }
-            self.answer()
+            self.answer(|inner| inner.pending())
         })
     }
 
@@ -209,7 +212,7 @@ impl IntentStore for SealableIntentStore {
                 self.voter().promise(floor)?;
             }
             // Acks given since are in it too, which does no harm.
-            self.answer()
+            self.answer(|inner| inner.pending())
         })
     }
 
@@ -261,6 +264,18 @@ impl IntentStore for SealableIntentStore {
 
     fn pending(&self) -> Result<Vec<WriteIntent>, IntentError> {
         self.inner.pending()
+    }
+
+    fn pending_about(&self, keys: &[[u8; 32]]) -> Result<Vec<WriteIntent>, IntentError> {
+        self.inner.pending_about(keys)
+    }
+
+    fn seqs_about(&self, keys: &[[u8; 32]]) -> Result<Vec<PerspectiveSeq>, IntentError> {
+        self.inner.seqs_about(keys)
+    }
+
+    fn view_about(&self, keys: &[[u8; 32]]) -> Result<VoterView, IntentError> {
+        self.answer(|inner| inner.pending_about(keys))
     }
 
     fn pending_seqs(&self) -> Result<Vec<PerspectiveSeq>, IntentError> {

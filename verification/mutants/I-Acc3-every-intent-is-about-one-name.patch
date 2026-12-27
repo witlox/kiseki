@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -824,7 +824,7 @@
+         let (others, before) = (self.last_about.of(&[]), self.tip);
+         let tip = self.apply_one_incorporate(item, log_index, inline_batch);
+         let create = OperationType::from_code(item.operation) == OperationType::Create;
+-        if create && tip > before {
++        if tip > before {
+             self.last_about.entry(others);
+             self.last_about.created(item.hashed_key, tip);
+         }

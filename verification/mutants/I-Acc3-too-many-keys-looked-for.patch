@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -572,7 +572,7 @@
+                 let rights = Arc::clone(&leader.rights);
+                 let keys: Option<Vec<[u8; 32]>> = postcard::from_bytes(payload).ok();
+                 return Box::pin(async move {
+-                    let few = keys.filter(|keys| keys.len() <= RIGHTS_BARRIER_MAX_KEYS);
++                    let few = keys.filter(|_| true);
+                     let Some(keys) = few else {
+                         return DispatchOutcome::ParseError;
+                     };

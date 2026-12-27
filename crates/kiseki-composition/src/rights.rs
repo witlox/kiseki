@@ -115,8 +115,9 @@ impl SealedRights {
     }
 }
 
-/// Up to where each shard's log was applied when a request was judged. Whoever
-/// judges by the row that the request made has to have applied as much.
+/// Up to where each shard's log had to be applied when a request was judged: the
+/// answers of its barrier (ADR-059 D7). Whoever judges by the row that the request
+/// made has to have applied as much.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "Vec<(ShardId, SequenceNumber)>")]
 pub struct JudgedBy(Vec<(ShardId, SequenceNumber)>);

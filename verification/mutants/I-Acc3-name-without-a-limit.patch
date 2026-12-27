@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/ops.rs
++++ b/crates/kiseki-gateway/src/ops.rs
+@@ -443,7 +443,7 @@
+ /// # Errors
+ /// [`GatewayError::NameTooLong`].
+ pub fn path_fits(name: &str) -> Result<(), GatewayError> {
+-    if name.len() > MAX_PATH_BYTES {
++    if name.len() > usize::MAX - 1 {
+         return Err(GatewayError::NameTooLong);
+     }
+     Ok(())

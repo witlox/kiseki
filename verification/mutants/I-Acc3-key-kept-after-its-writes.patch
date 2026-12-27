@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent.rs
++++ b/crates/kiseki-log/src/intent.rs
+@@ -886,7 +886,7 @@
+         let key = intent.append.delta.hashed_key;
+         if let Some(seqs) = self.by_key.get_mut(&key) {
+             seqs.remove(&seq);
+-            if seqs.is_empty() {
++            if false {
+                 self.by_key.remove(&key);
+             }
+         }

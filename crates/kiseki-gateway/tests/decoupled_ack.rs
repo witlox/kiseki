@@ -592,6 +592,72 @@ async fn a_write_whose_request_key_is_used_again_is_kept() {
     }
 }
 
+/// @lemma I-Acc3. Whether a namespace is there is told to its tenant only, also by
+/// a node that has no map of shards, which would say no by itself.
+#[tokio::test]
+async fn a_rights_barrier_is_for_the_tenants_own_namespaces() {
+    let log = Arc::new(kiseki_log::MemShardStore::new());
+    let config = ShardConfig::default();
+    log.create_shard(test_shard(), test_tenant(), NodeId(1), config);
+    let gw = setup(log as Arc<dyn LogOps + Send + Sync>);
+    let own = gw.await_rights_barrier(test_tenant(), test_namespace(), "obj");
+    own.await.unwrap();
+    let foreign = OrgId(uuid::Uuid::from_u128(77));
+    let refused = gw.await_rights_barrier(foreign, test_namespace(), "obj");
+    let refused = refused.await;
+    assert!(
+        matches!(refused, Err(GatewayError::ServiceUnavailable(_))),
+        "{refused:?}"
+    );
+}
+
+/// ADR-059 D7: the log takes an intent to be about the name of its key and about
+/// no other, so that a write waits only for what is said about its own names. A new
+/// version of a file goes by the file's first name, and the file may have another
+/// by now: that is no intent, whatever the surface.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_intent_goes_by_the_name_it_was_sent_to() {
+    use kiseki_composition::naming::NameKeySource as _;
+    use kiseki_gateway::ops::NextVersion;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let names = hydrate::tenant_keys().name_key(test_tenant()).await;
+    let names = names.unwrap();
+    let key = |name: &str| names.token(test_namespace(), name).0;
+    let last = || {
+        let intents = log.intents.lock().unwrap();
+        intents.last().unwrap().append.delta.hashed_key
+    };
+
+    let put = gw.write(write_req(WriteSurface::S3, vec![1; 4])).await;
+    let file = put.unwrap().composition_id;
+    assert_eq!(last(), key("obj"));
+    incorporated(&log, &gw, file).await;
+    let up = gw.start_multipart(unidentified(test_tenant()), test_namespace(), "parts");
+    let up = up.await.unwrap();
+    gw.upload_part(&up, 1, &[2; 4]).await.unwrap();
+    gw.complete_multipart(&up, Some("parts")).await.unwrap();
+    assert_eq!(last(), key("parts"));
+
+    let intents = log.intent_calls.load(Ordering::SeqCst);
+    for surface in [WriteSurface::S3, WriteSurface::Native, WriteSurface::Nfs] {
+        let mut next = write_req(surface, vec![3; 4]);
+        next.name = Some("another".into());
+        next.continues = Some(NextVersion {
+            file,
+            from: file,
+            sends: Sends::default(),
+        });
+        let before = log.appended.lock().unwrap().len();
+        // What the log makes of it is no matter here.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), gw.write(next)).await;
+        let appended = log.appended.lock().unwrap();
+        assert!(appended.len() > before, "{surface:?} sent nothing");
+        assert_eq!(appended.last().unwrap().delta.hashed_key, key("obj"));
+    }
+    assert_eq!(log.intent_calls.load(Ordering::SeqCst), intents);
+}
+
 /// Surface eligibility — the predicate that selects the decoupled path.
 #[test]
 fn surface_async_eligibility() {

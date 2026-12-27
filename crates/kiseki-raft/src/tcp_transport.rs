@@ -2593,6 +2593,8 @@ fn normalize_op(tag: &str) -> &'static str {
         "consumer_positions" => crate::transport_metrics::op::CONSUMER_POSITIONS,
         "shard_base_page" => crate::transport_metrics::op::SHARD_BASE_PAGE,
         "read_barrier" => crate::transport_metrics::op::READ_BARRIER,
+        "rights_barrier" => crate::transport_metrics::op::RIGHTS_BARRIER,
+        "intent_gather_about" => crate::transport_metrics::op::INTENT_GATHER_ABOUT,
         "read_index" => crate::transport_metrics::op::READ_INDEX,
         "intent_seal_and_gather" => crate::transport_metrics::op::INTENT_SEAL_AND_GATHER,
         "intent_fence" => crate::transport_metrics::op::INTENT_FENCE,

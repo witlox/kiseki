@@ -458,13 +458,26 @@ So a **rights barrier** is asked of the leader of each shard that has the name o
 the names above it: *the position that has every change of rights to these keys that was
 acknowledged before now.*
 
-- The leader gathers intents as for I-V3's barrier, its recovery round after an
-  election included, but waits only for pending intents with one of the given
-  `hashed_key`s, and confirms its tip. Usually no such intent is there. Requests that
-  arrive during a round share the next one.
+- The leader asks the voters what they hold about the given `hashed_key`s that is not in the log yet,
+  and goes on as soon as enough of them have answered: as many as I-V3's barrier needs, so that at least
+  one of them has any given acknowledged write. Usually none has anything, and the leader confirms that it
+  still leads. Otherwise it makes a round as I-V3's barrier does and waits for what is pending with one of the
+  keys. (A full round each time would carry every voter's whole backlog, and would wait 200 ms for a
+  voter that is down.)
+- **The position is that of the last entry that can be about the names**, and not the log's tip.
+  With the tip a write waits for everybody's writes, and measured, that doubled what a small PUT
+  takes. A creation that was acknowledged before it was in the log is about the name of its key only.
+  Every other entry counts for all names, since what is said about a renamed file goes by another key;
+  so does all that a leader has from a snapshot. The leader looks after it has confirmed its tip.
 - **A leader refuses a key that its shard does not have now.** The asker then confirms the
   control plane, routes anew and asks again. A node that has not heard of a split or a
   merge would otherwise be told, truthfully and uselessly, that the old shard has nothing.
+- **The keys** are those of the names, whether anything is there or not. What is said about a renamed
+  object goes by the key of the name that it was made with (ADR-047), but in the same shard (ADR-033
+  §3a), so the position covers it. A write that is acknowledged before it is in the log goes by the
+  name that it was sent to.
+- **A name** has at most 4096 bytes, directories included. Each `/` is one more key to ask for, so
+  without a limit one request could cost as much as thousands.
 - The asking node waits until it has applied those positions, takes the snapshot and
   judges.
 
@@ -490,6 +503,31 @@ barrier is asked, and only its no is an answer.
   depth 1 and 5, median and p99. The numbers go into this ADR. If the median grows by
   more than a quarter, the barrier starts with the headers for bodies that are complete
   by then.
+
+**Measured** (2026-12-26): three nodes on one machine, release build, S3 PUTs of 4 KiB
+for 6 s, the barrier in front of the write and not beside its sealing. Each number is the
+median of three runs, in milliseconds.
+
+| Case | median without | median with | p99 without | p99 with |
+|---|---|---|---|---|
+| 8 writers, 1 shard, depth 1 | 3.2 | 3.8 (+19 %) | 28 | 34 |
+| 8 writers, 1 shard, depth 5 | 3.2 | 4.0 (+23 %) | 70 | 36 |
+| 8 writers, 4 shards, depth 1 | 3.2 | 4.1 (+27 %) | 31 | 36 |
+| 8 writers, 4 shards, depth 5 | 3.2 | 4.0 (+23 %) | 31 | 36 |
+| 8 writers, 1 shard, a voter down | 3.0 | 3.8 (+24 %) | 27 | 31 |
+| 64 writers, 1 shard | 5.7 | 20.7 (3.7 times) | 180 | 110 |
+
+- Writes per second fall by 19 to 33 %.
+- One case with 8 writers is over the quarter. So **the barrier starts with the headers**
+  for bodies that are complete by then, and runs beside the sealing. That is built and
+  measured again in the step that switches it on.
+- Half of the rounds take 0.5 ms. About one in twenty waits 10 to 15 ms for a disk: the
+  loop of a shard's Raft group does nothing else while it stores entries. With 64 writers
+  most of them meet such a round. Two ways out were tried and brought too little to keep
+  them: writers that share a round (15 to 19 ms), and with it a log that tells Raft
+  later that its entries are stored (15 ms).
+- Three nodes that share one disk stall each other. On hardware of their own it was not
+  measured.
 
 **The namespace's list and policy** come from the node's copy of the control plane,
 confirmed no more than `δ_Z` = 60 s before the request began; for reads, the stricter

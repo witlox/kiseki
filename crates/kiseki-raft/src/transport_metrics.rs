@@ -65,6 +65,14 @@ pub mod op {
     /// shard leader for the position its store must reach. MUST equal
     /// `kiseki_log::intent_sync::READ_BARRIER_TAG`.
     pub const READ_BARRIER: &str = "read_barrier";
+    /// ADR-059 D7 aux tag `rights_barrier`: as `read_barrier`, but for changes
+    /// about the keys asked for only. MUST equal
+    /// `kiseki_log::intent_sync::RIGHTS_BARRIER_TAG`.
+    pub const RIGHTS_BARRIER: &str = "rights_barrier";
+    /// ADR-059 D7 aux tag `intent_gather_about`: as `intent_gather_pending`, but
+    /// for what is pending about the keys asked for only. MUST equal
+    /// `kiseki_log::intent_sync::INTENT_GATHER_ABOUT_TAG`.
+    pub const INTENT_GATHER_ABOUT: &str = "intent_gather_about";
     /// I-CS2 aux tag `read_index`: an object read on a follower asking the
     /// shard leader for a `ReadIndex`-confirmed tip (no intent drain).
     /// Wire-compat coupling with `kiseki_log::intent_sync::READ_INDEX_TAG`.

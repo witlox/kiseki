@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1402,7 +1402,7 @@
+                     return LogResponse::RuledOut(self.tip);
+                 }
+                 let mut inline_batch = Vec::new();
+-                let tip = self.apply_one_incorporate(item, log_index, &mut inline_batch);
++                let tip = self.apply_intent(item, log_index, &mut inline_batch);
+                 self.flush_inline_batch(&inline_batch);
+                 LogResponse::Appended(tip)
+             }

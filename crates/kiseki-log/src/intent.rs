@@ -13,7 +13,7 @@
 //! POSIX surfaces (NFS, FUSE) keep the synchronous semantic via
 //! `WriteSurface::is_async_ack_eligible` (ADR-013/014).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -148,6 +148,11 @@ pub type IdempotencyKey = [u8; 16];
 /// The quorum-durable intent (ADR-047 §2): the unit fanned to `min_acks`
 /// replicas and recorded before ack. Carries the order (`perspective_seq`)
 /// and the built append (chunk refs + the metadata delta).
+///
+/// A Create says nothing about any other name than the one that its key stands
+/// for: a rights barrier for others does not wait for it (ADR-059 D7). A new
+/// version of a file that may have been renamed is not that, and goes to the log
+/// at once.
 #[derive(Clone, Debug)]
 pub struct WriteIntent {
     /// The ingress-assigned order.
@@ -385,6 +390,39 @@ pub trait IntentStore: Send + Sync {
     /// Backing-store I/O or codec failure (durable impls only).
     fn last_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError> {
         Ok(self.pending()?.last().map(|i| i.perspective_seq))
+    }
+
+    /// The pending intents with one of these `hashed_key`s. What the rights
+    /// barrier waits for (ADR-059 D7).
+    ///
+    /// # Errors
+    /// Backing-store I/O or codec failure (durable impls only).
+    fn pending_about(&self, keys: &[[u8; 32]]) -> Result<Vec<WriteIntent>, IntentError> {
+        let mut pending = self.pending()?;
+        pending.retain(|i| keys.contains(&i.append.delta.hashed_key));
+        Ok(pending)
+    }
+
+    /// The sequences of [`Self::pending_about`], for whoever asks again and again
+    /// until they are gone.
+    ///
+    /// # Errors
+    /// As [`Self::pending`].
+    fn seqs_about(&self, keys: &[[u8; 32]]) -> Result<Vec<PerspectiveSeq>, IntentError> {
+        let about = self.pending_about(keys)?;
+        Ok(about.iter().map(|intent| intent.perspective_seq).collect())
+    }
+
+    /// As [`Self::view`] without a promise, but of what is pending it has only
+    /// what is about `keys`.
+    ///
+    /// # Errors
+    /// Backing-store faults.
+    fn view_about(&self, keys: &[[u8; 32]]) -> Result<VoterView, IntentError> {
+        Ok(VoterView {
+            pending: self.pending_about(keys)?,
+            ..VoterView::default()
+        })
     }
 
     /// Drop intents up to and including `up_to` once incorporated into the
@@ -836,6 +874,7 @@ fn take_array16(cur: &mut &[u8]) -> Result<[u8; 16], IntentError> {
 /// crash after commit but before index update is fine because the next
 /// `open()` rebuilds from fjall.
 #[derive(Default)]
+#[allow(clippy::struct_field_names)] // each is an index, by what it says
 struct PendingIndex {
     /// Seq → (intent, epoch-number it durably lives in). `BTreeMap` so
     /// iteration is ascending (matches `pending()`'s contract) and
@@ -846,6 +885,29 @@ struct PendingIndex {
     /// Idempotency key → its current seq, for ADR-047 §5 / O3 dedup
     /// without touching the durable `idem` keyspace.
     by_idem: HashMap<IdempotencyKey, PerspectiveSeq>,
+    /// `hashed_key` → the seqs that are about it (ADR-059 D7).
+    by_key: HashMap<[u8; 32], BTreeSet<PerspectiveSeq>>,
+}
+
+impl PendingIndex {
+    fn insert(&mut self, intent: WriteIntent, epoch: u64) {
+        let (seq, key) = (intent.perspective_seq, intent.append.delta.hashed_key);
+        self.by_key.entry(key).or_default().insert(seq);
+        self.by_seq.insert(seq, (intent, epoch));
+    }
+
+    /// The epoch that it was in.
+    fn remove(&mut self, seq: PerspectiveSeq) -> Option<u64> {
+        let (intent, epoch) = self.by_seq.remove(&seq)?;
+        let key = intent.append.delta.hashed_key;
+        if let Some(seqs) = self.by_key.get_mut(&key) {
+            seqs.remove(&seq);
+            if seqs.is_empty() {
+                self.by_key.remove(&key);
+            }
+        }
+        Some(epoch)
+    }
 }
 
 /// Pre-encoded per-intent state for the durable write path: the
@@ -1117,7 +1179,7 @@ impl StoreCore {
                 if let Some(key) = r.idem {
                     idx.by_idem.insert(key, r.seq);
                 }
-                idx.by_seq.insert(r.seq, (r.intent, active_no));
+                idx.insert(r.intent, active_no);
             }
             let mut ep = self.epochs.lock().lock_or_die("intent_store.fjall.epochs");
             *ep.live.entry(active_no).or_insert(0) += n;
@@ -1335,8 +1397,7 @@ impl FjallIntentStore {
         };
         let wm: Option<Vec<u8>> = meta_ks.get(META_WM_KEY)?.map(|v| v.as_ref().to_vec());
         let active_no = epoch_nos.iter().copied().max().unwrap_or(0);
-        let mut by_seq: BTreeMap<PerspectiveSeq, (WriteIntent, u64)> = BTreeMap::new();
-        let mut by_idem: HashMap<IdempotencyKey, PerspectiveSeq> = HashMap::new();
+        let mut index = PendingIndex::default();
         let mut live: HashMap<u64, u64> = HashMap::new();
         let mut sealed: Vec<(u64, Keyspace)> = Vec::new();
         let mut active: Option<Keyspace> = None;
@@ -1356,19 +1417,14 @@ impl FjallIntentStore {
                 let seq = decode_seq_key(k.as_ref())?;
                 let decoded = decode_value(v.as_ref())?;
                 if let Some(idem) = decoded.idempotency_key {
-                    by_idem.insert(idem, seq);
+                    index.by_idem.insert(idem, seq);
                 }
-                by_seq.insert(
-                    seq,
-                    (
-                        WriteIntent {
-                            perspective_seq: seq,
-                            idempotency_key: decoded.idempotency_key,
-                            append: decoded.append,
-                        },
-                        *no,
-                    ),
-                );
+                let intent = WriteIntent {
+                    perspective_seq: seq,
+                    idempotency_key: decoded.idempotency_key,
+                    append: decoded.append,
+                };
+                index.insert(intent, *no);
                 kept += 1;
             }
             live.insert(*no, kept);
@@ -1397,7 +1453,7 @@ impl FjallIntentStore {
             meta_ks,
             sync_per_write: AtomicBool::new(true),
             mutations: Mutex::new(()),
-            pending_index: Mutex::new(PendingIndex { by_seq, by_idem }),
+            pending_index: Mutex::new(index),
             commits: AtomicU64::new(0),
         });
         // Reclaim epochs fully incorporated before the last shutdown.
@@ -1456,7 +1512,7 @@ impl FjallIntentStore {
                 .lock()
                 .lock_or_die("intent_store.fjall.pending_index");
             for (seq, idem, _) in work {
-                if let Some((_, ep)) = idx.by_seq.remove(seq) {
+                if let Some(ep) = idx.remove(*seq) {
                     removed_epochs.push(ep);
                 } else {
                     continue;
@@ -1657,6 +1713,23 @@ impl IntentStore for FjallIntentStore {
         let idx = &self.core.pending_index;
         let idx = idx.lock().lock_or_die("intent_store.fjall.pending_index");
         Ok(idx.by_seq.keys().copied().collect())
+    }
+
+    fn pending_about(&self, keys: &[[u8; 32]]) -> Result<Vec<WriteIntent>, IntentError> {
+        // Every write asks this: not by a look at each intent, under the lock
+        // that every acknowledgement needs.
+        let idx = &self.core.pending_index;
+        let idx = idx.lock().lock_or_die("intent_store.fjall.pending_index");
+        let seqs = keys.iter().filter_map(|key| idx.by_key.get(key)).flatten();
+        let held = seqs.filter_map(|seq| idx.by_seq.get(seq));
+        Ok(held.map(|(intent, _)| intent.clone()).collect())
+    }
+
+    fn seqs_about(&self, keys: &[[u8; 32]]) -> Result<Vec<PerspectiveSeq>, IntentError> {
+        let idx = &self.core.pending_index;
+        let idx = idx.lock().lock_or_die("intent_store.fjall.pending_index");
+        let seqs = keys.iter().filter_map(|key| idx.by_key.get(key)).flatten();
+        Ok(seqs.copied().collect())
     }
 
     fn next_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError> {
@@ -2128,6 +2201,46 @@ mod tests {
             ops(buffered) / ops(solo)
         );
         eprintln!("S3 mechanism = move from A toward B by filling batches; the fsync floor (A) is what S1 alone cannot lift.\n");
+    }
+
+    /// ADR-059 D7: what is pending about a key, through all that changes it.
+    #[test]
+    fn what_is_pending_about_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallIntentStore::open(dir.path()).unwrap();
+        let about = |ms, key| {
+            let mut write = test_intent(ms);
+            write.append.delta.hashed_key = [key; 32];
+            write
+        };
+        let writes = [(1, 1), (2, 1), (3, 2), (4, 3), (5, 1)].map(|(ms, key)| about(ms, key));
+        store.put_batch(writes.to_vec()).unwrap();
+        let asked = |store: &FjallIntentStore, keys: &[u8]| {
+            let keys: Vec<_> = keys.iter().map(|key| [*key; 32]).collect();
+            let found = store.pending_about(&keys).unwrap();
+            assert_eq!(found.len(), store.view_about(&keys).unwrap().pending.len());
+            let seqs: Vec<_> = found.iter().map(|i| i.perspective_seq).collect();
+            assert_eq!(seqs, store.seqs_about(&keys).unwrap());
+            let mut at: Vec<_> = found
+                .iter()
+                .map(|i| i.perspective_seq.0.physical_ms)
+                .collect();
+            at.sort_unstable();
+            at
+        };
+        assert_eq!(asked(&store, &[1, 3, 9]), [1, 2, 4, 5]);
+        store.prune(writes[0].perspective_seq).unwrap();
+        store.remove_seq(writes[2].perspective_seq).unwrap();
+        assert_eq!(asked(&store, &[1, 2, 9]), [2, 5]);
+        // A start may bring back one that left before an older one did.
+        drop(store);
+        let store = FjallIntentStore::open(dir.path()).unwrap();
+        assert_eq!(asked(&store, &[1]), [2, 5]);
+        let left: Vec<_> = writes.iter().map(|w| w.perspective_seq).collect();
+        store.remove_seqs(&left).unwrap();
+        assert_eq!(asked(&store, &[1, 2, 3]), [0; 0]);
+        let index = store.core.pending_index.lock().unwrap();
+        assert!(index.by_key.is_empty(), "keys of what is gone are kept");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder, StoredMembership
 use prometheus::{register_int_counter_vec, IntCounterVec, Opts};
 use serde::{Deserialize, Serialize};
 
+use super::last_about::LastAbout;
 use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::{Delta, DeltaHeader, DeltaPayload, OperationType};
 use crate::intent::PerspectiveSeq;
@@ -376,6 +377,8 @@ pub struct ShardSmInner {
     /// ([`Self::take_passed`]). Local, not replicated. `None` after a
     /// snapshot: which ones it passed is not known then.
     passed: Option<BTreeSet<PerspectiveSeq>>,
+    /// Up to where the log says something about a name. Local, not replicated.
+    pub(super) last_about: LastAbout,
     /// Chunks whose row lost its last reference since the node's reclaim
     /// sweep last asked ([`Self::take_tombstoned`]). Local, not replicated:
     /// a snapshot install and a log replay fill it again.
@@ -429,12 +432,33 @@ impl ShardSmInner {
 
     /// Whether an entry with `hashed_key` belongs in the shard.
     pub(crate) fn takes(&self, operation: OperationType, hashed_key: &[u8; 32]) -> bool {
-        !operation.goes_by_key()
-            || kiseki_common::shard_range::key_in_shard_range_bytes32(
-                hashed_key,
-                &self.range_start,
-                &self.range_end,
-            )
+        !operation.goes_by_key() || self.has_key(hashed_key)
+    }
+
+    /// Whether the key is in the shard's range.
+    pub(crate) fn has_key(&self, hashed_key: &[u8; 32]) -> bool {
+        kiseki_common::shard_range::key_in_shard_range_bytes32(
+            hashed_key,
+            &self.range_start,
+            &self.range_end,
+        )
+    }
+
+    /// ADR-059 D7: up to where a node has to have applied this shard's log to know
+    /// all that it says about the names with these `keys`. `None`: the shard does
+    /// not have one of them.
+    pub(crate) fn last_about(&self, keys: &[[u8; 32]]) -> Option<SequenceNumber> {
+        let has = keys.iter().all(|key| self.has_key(key));
+        has.then(|| SequenceNumber(self.last_about.of(keys)))
+    }
+
+    /// The log no longer has what is below `boundary`.
+    pub(crate) fn forget_below(&mut self, boundary: SequenceNumber) {
+        let cut = self
+            .deltas
+            .partition_point(|d| d.header.sequence < boundary);
+        self.last_about.forget(&self.deltas[..cut]);
+        self.deltas.drain(..cut);
     }
 
     pub(crate) fn new(shard_id: ShardId, tenant_id: OrgId) -> Self {
@@ -464,6 +488,7 @@ impl ShardSmInner {
             unborn: false,
             born: Vec::new(),
             passed: Some(BTreeSet::new()),
+            last_about: LastAbout::default(),
             newly_tombstoned: Vec::new(),
         }
     }
@@ -786,6 +811,26 @@ impl ShardSmInner {
         self.tip
     }
 
+    /// Apply an item that was acknowledged as an intent. A creation is then about
+    /// the name of its key and about no other. The same item in
+    /// [`LogCommand::Once`] can be a new version of a file that has another name by
+    /// now.
+    fn apply_intent<'a>(
+        &mut self,
+        item: &'a IncorporateItem,
+        log_index: u64,
+        inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
+    ) -> u64 {
+        let (others, before) = (self.last_about.of(&[]), self.tip);
+        let tip = self.apply_one_incorporate(item, log_index, inline_batch);
+        let create = OperationType::from_code(item.operation) == OperationType::Create;
+        if create && tip > before {
+            self.last_about.entry(others);
+            self.last_about.created(item.hashed_key, tip);
+        }
+        tip
+    }
+
     /// D28k: apply `RelocateChunkFragment`. Returns whether the slot moved.
     /// Refused (no change) when the row is missing or tombstoned, the slot
     /// is out of range, `from` is not at `slot`, or `to` already holds
@@ -927,6 +972,7 @@ impl ShardSmInner {
         };
 
         self.deltas.push(delta);
+        self.last_about.entry(self.tip);
         self.tip
     }
 
@@ -1100,7 +1146,7 @@ impl ShardSmInner {
                 }
             }
         }
-        self.deltas.drain(..cut);
+        self.forget_below(boundary);
     }
 
     /// Serialize the SM image for snapshot transfer / install.
@@ -1289,7 +1335,7 @@ impl ShardSmInner {
                 LogResponse::Appended(tip)
             }
             // ADR-047: an async-committed intent. It applies once
-            // (`apply_one_incorporate`).
+            // (`apply_intent`).
             LogCommand::IncorporateIntent {
                 tenant_id_bytes,
                 operation,
@@ -1316,12 +1362,12 @@ impl ShardSmInner {
                     inline_payloads: inline_payloads.clone(),
                 };
                 let mut inline_batch = Vec::new();
-                let tip = self.apply_one_incorporate(&item, log_index, &mut inline_batch);
+                let tip = self.apply_intent(&item, log_index, &mut inline_batch);
                 self.flush_inline_batch(&inline_batch);
                 LogResponse::Appended(tip)
             }
             // PART 8 §U — the batched variant. Each item runs through the
-            // same per-item gate as the single variant (`apply_one_incorporate`);
+            // same per-item gate as the single variant (`apply_intent`);
             // the supervisor caps each drain pass at 1 000 items so a single
             // Raft round absorbs at most 1 000 intents. Returns the final tip
             // (post-batch), matching the single-variant shape.
@@ -1343,7 +1389,7 @@ impl ShardSmInner {
                 // single `put_many` after the last item.
                 let mut inline_batch = Vec::new();
                 for item in items {
-                    last_tip = self.apply_one_incorporate(item, log_index, &mut inline_batch);
+                    last_tip = self.apply_intent(item, log_index, &mut inline_batch);
                 }
                 self.flush_inline_batch(&inline_batch);
                 LogResponse::Appended(last_tip)
@@ -1668,6 +1714,7 @@ impl RaftStateMachine<C> for ShardStateMachine {
         inner.settled = snap.settled;
         inner.min_acks = snap.min_acks;
         inner.passed = None;
+        inner.last_about = LastAbout::up_to(snap.tip);
         // Restore deltas, offloading inline content to the store if available.
         inner.deltas = snap
             .deltas
@@ -2558,6 +2605,97 @@ mod tests {
             membership_index: 1,
         };
         let _ = inner.apply_command(&cmd, 90);
+    }
+
+    /// ADR-059 D7: a write waits for what is said about its own names. A creation
+    /// that came as an intent is about its key's name; what else there is can be
+    /// about any, since a renamed file keeps its first key.
+    #[tokio::test]
+    async fn an_entry_counts_for_the_names_that_it_can_be_about() {
+        let mut inner = fresh_inner();
+        let intent = |key: u8, operation: OperationType, ms: u64| {
+            let mut cmd = mk_incorporate(org(1), hlc(ms, 0, 1));
+            if let LogCommand::IncorporateIntent {
+                hashed_key,
+                operation: code,
+                ..
+            } = &mut cmd
+            {
+                (*hashed_key, *code) = ([key; 32], operation.code());
+            }
+            cmd
+        };
+        // A new version of a file that was made as 1 and may be called 2 by now.
+        let flushed = LogCommand::Once {
+            item: IncorporateItem {
+                tenant_id_bytes: org(1),
+                operation: OperationType::Create.code(),
+                hashed_key: [1; 32],
+                chunk_refs: vec![],
+                payload: vec![],
+                has_inline_data: false,
+                new_chunks: vec![],
+                perspective_seq: hlc(4, 0, 1),
+                inline_payloads: vec![],
+            },
+        };
+        let made = |key: u8| LogCommand::AppendDelta {
+            tenant_id_bytes: org(1),
+            operation: OperationType::Create.code(),
+            hashed_key: [key; 32],
+            chunk_refs: vec![],
+            payload: vec![],
+            has_inline_data: false,
+        };
+        let about = |inner: &ShardSmInner, keys: &[u8]| {
+            let keys: Vec<_> = keys.iter().map(|key| [*key; 32]).collect();
+            inner.last_about(&keys).unwrap().0
+        };
+        let create = OperationType::Create;
+        // Again, and it changes nothing: the log takes an intent once.
+        for cmd in [
+            intent(1, create, 1),
+            intent(2, create, 2),
+            intent(1, create, 1),
+        ] {
+            let _ = inner.apply_command(&cmd, 1);
+        }
+        assert_eq!(
+            [&[1][..], &[2], &[3], &[1, 2, 3]].map(|k| about(&inner, k)),
+            [1, 2, 0, 2]
+        );
+        let _ = inner.apply_command(&made(9), 2);
+        assert_eq!([1, 2, 3].map(|k| about(&inner, &[k])), [3, 3, 3]);
+        let _ = inner.apply_command(&intent(1, create, 3), 3);
+        assert_eq!([1, 2].map(|k| about(&inner, &[k])), [4, 3]);
+        let _ = inner.apply_command(&flushed, 4);
+        assert_eq!([1, 2].map(|k| about(&inner, &[k])), [5, 5]);
+        // Sent again, the log does not take it.
+        let _ = inner.apply_command(&flushed, 4);
+        assert_eq!((inner.tip, about(&inner, &[1])), (5, 5));
+        let _ = inner.apply_command(&intent(1, OperationType::Delete, 5), 4);
+        assert_eq!([1, 2].map(|k| about(&inner, &[k])), [6, 6]);
+
+        // What was pruned, every node has applied, and nobody remembers its key.
+        for (key, ms) in [(1, 6), (2, 7), (1, 8)] {
+            let _ = inner.apply_command(&intent(key, create, ms), 5);
+        }
+        assert_eq!([1, 2, 3].map(|k| about(&inner, &[k])), [9, 8, 6]);
+        let cmd = LogCommand::AdvanceWatermark {
+            consumer: "hydrator".into(),
+            position: 9,
+        };
+        let _ = inner.apply_command(&cmd, 6);
+        assert_eq!(inner.deltas.len(), 1);
+        assert_eq!([1, 2, 3].map(|k| about(&inner, &[k])), [9, 8, 8]);
+
+        // A snapshot does not say how an entry came.
+        let mut from = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner)));
+        let snapshot = from.build_snapshot().await.unwrap();
+        let mut to = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())));
+        let installed = to.install_snapshot(&snapshot.meta, snapshot.snapshot);
+        installed.await.unwrap();
+        assert_eq!(about(&*to.inner.lock().await, &[3]), 9);
     }
 
     /// Another node's older write can come to the log after a newer one, and

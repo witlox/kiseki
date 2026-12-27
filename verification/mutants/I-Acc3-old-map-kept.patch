@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/rights.rs
+@@ -114,7 +114,7 @@
+             .lock_or_die("mem_gateway.control_read")
+             .clone();
+         if let Some(control) = control {
+-            self.confirm_control_now(control.as_ref(), deadline).await?;
++            let _ = control; // MUTANT
+         }
+         // The map follows the log: the shard knows before the control plane does.
+         self.pause_before_again(deadline).await

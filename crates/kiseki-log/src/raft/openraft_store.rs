@@ -21,6 +21,7 @@ use kiseki_raft::{
 use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
 
+use super::last_about::LastAbout;
 use super::state_machine::{ShardSmInner, ShardStateMachine};
 use super::types::{LogResponse, LogTypeConfig};
 use crate::delta::Delta;
@@ -781,6 +782,13 @@ impl OpenRaftLogStore {
             return Err(LogError::KeyOutOfRange(self.shard_id));
         }
         Ok(())
+    }
+
+    /// ADR-059 D7: up to where this replica has applied something about the names
+    /// with these `keys`. `None`: the range that it has applied does not have
+    /// one of them.
+    pub(crate) async fn last_about(&self, keys: &[[u8; 32]]) -> Option<SequenceNumber> {
+        self.state.lock().await.last_about(keys)
     }
 
     /// Wait while a split has stopped the writes about `key` (ADR-033 §3a). The
@@ -1788,7 +1796,7 @@ impl OpenRaftLogStore {
                 }
             }
         }
-        inner.deltas.retain(|d| d.header.sequence >= gc_boundary);
+        inner.forget_below(gc_boundary);
         Ok(gc_boundary)
     }
 
@@ -1840,6 +1848,7 @@ impl OpenRaftLogStore {
         inner.deltas = surviving;
         inner.deltas.sort_by_key(|d| d.header.sequence);
         inner.delta_count = after;
+        inner.last_about = LastAbout::up_to(inner.tip);
 
         Ok(before.saturating_sub(after))
     }

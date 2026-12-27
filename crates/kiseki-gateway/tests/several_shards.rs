@@ -19,6 +19,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::{CompositionOps as _, CompositionStore};
 use kiseki_composition::hydrator::CompositionHydrator;
+use kiseki_composition::naming::NameKeySource as _;
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 use kiseki_composition::HydratorRegistry;
 use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
@@ -898,4 +899,159 @@ async fn only_an_object_without_a_name_is_named_or_removed_by_office() {
     assert_eq!(unnamed(&a).await, []);
     assert!(a.compositions_handle().get(old).is_err());
     assert_eq!(read(&a, named).await.unwrap().data, b"data");
+}
+
+/// The gateway's view of a control plane that has recorded a split, or not yet.
+struct Control {
+    map: Arc<NamespaceShardMapStore>,
+    /// What to record once it is asked: the shard that was split, where, and the
+    /// new one.
+    split: std::sync::Mutex<Option<(ShardId, [u8; 32], ShardId)>>,
+    asked: std::sync::atomic::AtomicU64,
+}
+
+#[async_trait::async_trait]
+impl kiseki_gateway::mem_gateway::ControlReadIndex for Control {
+    async fn read_index(&self) -> Result<u64, String> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some((of, at, new)) = self.split.lock().unwrap().take() {
+            let new = (new, NodeId(1), vec![NodeId(1)]);
+            self.map.record_split(&NS.0.to_string(), of, at, new);
+        }
+        Ok(0)
+    }
+    fn applied_index(&self) -> u64 {
+        0
+    }
+    async fn staleness_terms(
+        &self,
+        _: NamespaceId,
+        _: OrgId,
+    ) -> kiseki_gateway::mem_gateway::StalenessTerms {
+        kiseki_gateway::mem_gateway::StalenessTerms::default()
+    }
+}
+
+fn key_of(name: &str) -> [u8; 32] {
+    let keys = futures::executor::block_on(hydrate::tenant_keys().name_key(TENANT)).unwrap();
+    keys.token(NS, name).0
+}
+
+impl Cluster {
+    fn shard_of_key(&self, key: &[u8; 32]) -> ShardId {
+        let map = self.map.get(&NS.0.to_string(), TENANT).unwrap();
+        kiseki_control::shard_topology::route_to_shard(&map, key).unwrap()
+    }
+
+    /// Cut the shard of `key` in two, so that the new one starts with it. The map
+    /// does not have it yet.
+    fn split_at(&self, key: [u8; 32]) -> (ShardId, [u8; 32], ShardId) {
+        let (of, new) = (self.shard_of_key(&key), ShardId(uuid::Uuid::from_u128(99)));
+        let ranges = self.map.get(&NS.0.to_string(), TENANT).unwrap().shards;
+        let old = ranges.iter().find(|r| r.shard_id == of).unwrap();
+        (self.log).create_shard(new, TENANT, NodeId(1), ShardConfig::default());
+        self.log.update_shard_range(new, key, old.range_end);
+        self.log.update_shard_range(of, old.range_start, key);
+        (of, key, new)
+    }
+
+    /// Apply all that the shard has now.
+    async fn apply(&self, gw: &InMemoryGateway, shard: ShardId) {
+        let mut hydrator = CompositionHydrator::new(gw.compositions_handle(), shard)
+            .with_name_keys(hydrate::tenant_keys());
+        while hydrator.poll(self.log.as_ref()).await > 0 {}
+    }
+}
+
+fn late(answer: &Result<(), GatewayError>) {
+    assert!(
+        matches!(answer, Err(GatewayError::ServiceUnavailable(_))),
+        "{answer:?}"
+    );
+}
+
+/// @lemma I-Acc3. Before a change is judged, this node has every change about its
+/// name and the directories above it, from whatever shards those are in. A shard
+/// that has none of them is not waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_waits_for_what_is_said_about_its_name_and_above() {
+    let cluster = Cluster::new();
+    let writer = cluster.live();
+    // Three names in three shards.
+    let shard = |name: &str| cluster.shard_of_key(&key_of(name));
+    let find = |under: &str, not: &[ShardId]| {
+        let names = (0..200).map(|n| format!("{under}x{n}"));
+        let mut names = names.filter(|name| !not.contains(&shard(name)));
+        names.next().unwrap()
+    };
+    let dir = find("", &[]);
+    let file = find(&format!("{dir}/"), &[shard(&dir)]);
+    let other = find("", &[shard(&dir), shard(&file)]);
+    let made = writer
+        .create_node(unidentified(TENANT), NS, &dir, NodeCreate::default())
+        .await;
+    made.unwrap();
+    put(&writer, &file).await;
+    put(&writer, &other).await;
+
+    let gw = cluster.node();
+    let barrier = |name: String| {
+        let gw = &gw;
+        async move { gw.await_rights_barrier(TENANT, NS, &name).await }
+    };
+    late(&barrier(file.clone()).await);
+    cluster.apply(&gw, shard(&file)).await;
+    // It has the file, and not yet the directory.
+    late(&barrier(file.clone()).await);
+    cluster.apply(&gw, shard(&dir)).await;
+    barrier(file.clone()).await.unwrap();
+    // Nobody waited for the third shard, and a name in it does.
+    late(&barrier(other).await);
+
+    // A namespace of nobody's, and one of another tenant's.
+    let foreign = OrgId(uuid::Uuid::from_u128(8));
+    for (tenant, ns) in [
+        (foreign, NS),
+        (TENANT, NamespaceId(uuid::Uuid::from_u128(9))),
+    ] {
+        let refused = gw.await_rights_barrier(tenant, ns, &file).await;
+        assert!(matches!(refused, Err(GatewayError::ServiceUnavailable(_))));
+    }
+}
+
+/// @lemma I-Acc3. A shard was split and this node has not heard of it. The old one
+/// has nothing about the name, truthfully. The new one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_an_old_map_asks_the_shard_that_has_the_name_now() {
+    let cluster = Cluster::new();
+    let gw = cluster.node();
+    let split = cluster.split_at(key_of("f"));
+    let control = Arc::new(Control {
+        map: Arc::clone(&cluster.map),
+        split: std::sync::Mutex::new(Some(split)),
+        asked: std::sync::atomic::AtomicU64::default(),
+    });
+    // Somebody who knows of the split stores the file in the new shard.
+    let there = Cluster {
+        log: Arc::clone(&cluster.log),
+        map: Arc::new(NamespaceShardMapStore::new()),
+        shards: vec![split.2],
+        chunks: Arc::clone(&cluster.chunks),
+    };
+    there
+        .map
+        .install(cluster.map.get(&NS.0.to_string(), TENANT).unwrap());
+    let new = (split.2, NodeId(1), vec![NodeId(1)]);
+    (there.map).record_split(&NS.0.to_string(), split.0, split.1, new);
+    put(&there.live(), "f").await;
+
+    // Without a control plane nobody says where it is.
+    late(&gw.await_rights_barrier(TENANT, NS, "f").await);
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    late(&gw.await_rights_barrier(TENANT, NS, "f").await);
+    assert_eq!(cluster.shard_of_key(&key_of("f")), split.2);
+    cluster.apply(&gw, split.2).await;
+    gw.await_rights_barrier(TENANT, NS, "f").await.unwrap();
+    // Asked for that, and not for every change.
+    assert_eq!(control.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

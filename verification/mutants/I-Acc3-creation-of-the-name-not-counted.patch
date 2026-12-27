@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -826,7 +826,6 @@
+         let create = OperationType::from_code(item.operation) == OperationType::Create;
+         if create && tip > before {
+             self.last_about.entry(others);
+-            self.last_about.created(item.hashed_key, tip);
+         }
+         tip
+     }

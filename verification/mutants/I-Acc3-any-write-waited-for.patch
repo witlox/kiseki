@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/intent.rs
++++ b/crates/kiseki-log/src/intent.rs
+@@ -1705,7 +1705,8 @@
+         let idx = &self.core.pending_index;
+         let idx = idx.lock().lock_or_die("intent_store.fjall.pending_index");
+         let seqs = keys.iter().filter_map(|key| idx.by_key.get(key)).flatten();
+-        let held = seqs.filter_map(|seq| idx.by_seq.get(seq));
++        let _ = seqs;
++        let held = idx.by_seq.values(); // MUTANT
+         Ok(held.map(|(intent, _)| intent.clone()).collect())
+     }
+ 

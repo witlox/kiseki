@@ -948,6 +948,9 @@ fn spawn_cluster_node(
         // Disable HTTP RBAC so the bench namespace-create call goes
         // through without a token. Production deployments leave both
         // unset.
+        // As the single node: without a keyserver, on the fixed, public
+        // development key. Never a production setting.
+        .env("KISEKI_DEV_INSECURE_MASTER_KEY", "1")
         .env("KISEKI_ADMIN_AUTH_DISABLED", "true")
         .env("KISEKI_CLUSTER_INFO_PUBLIC", "true")
         // Perf-tuning knobs from setup-raw-storage.sh's systemd unit.

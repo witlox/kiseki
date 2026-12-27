@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/last_about.rs
++++ b/crates/kiseki-log/src/raft/last_about.rs
+@@ -57,6 +57,6 @@
+     /// Whoever has applied this much has all about `keys`.
+     pub(crate) fn of(&self, keys: &[[u8; 32]]) -> u64 {
+         let about = keys.iter().filter_map(|key| self.by_key.get(key));
+-        about.copied().fold(self.every_name, u64::max)
++        about.copied().next().unwrap_or(self.every_name)
+     }
+ }

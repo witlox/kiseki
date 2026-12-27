@@ -3,6 +3,7 @@
 //! Per-shard Raft groups. Each shard gets its own log store and
 //! state machine. Pattern follows `kiseki-keymanager/src/raft/`.
 
+mod last_about;
 #[allow(missing_docs)]
 pub mod log_store;
 #[allow(missing_docs)]

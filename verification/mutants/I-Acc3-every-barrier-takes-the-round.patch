@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2890,7 +2890,7 @@
+             }
+         }
+         if let Some(recovery) = self.recovery.as_deref() {
+-            if self.awaits_the_log(voters, keys, recovery).await? {
++            if self.awaits_the_log(voters, keys, recovery).await? || true {
+                 a_round_from_now(shard_id, store, recovery).await?;
+                 let pending = || self.intents.seqs_about(keys);
+                 in_the_log(shard_id, || store.is_leader(), pending, recovery).await?;

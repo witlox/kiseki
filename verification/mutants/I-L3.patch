@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index dc4095e8..79ecacc0 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -696,6 +696,11 @@ impl ShardSmInner {
+@@ -971,6 +971,11 @@
              },
          };
  
@@ -12,5 +11,5 @@ index dc4095e8..79ecacc0 100644
 +            prev.payload.ciphertext.clone_from(&delta.payload.ciphertext);
 +        }
          self.deltas.push(delta);
+         self.last_about.entry(self.tip);
          self.tip
-     }
