@@ -58,7 +58,7 @@ impl RightsRegistry for Kept {
     ) -> Result<(Option<Set<Vec<Entry>>>, Source), Status> {
         own(tenant, namespace)?;
         let list = self.list.lock().unwrap().clone();
-        let source = list.as_ref().map_or(Source::NoProvider, |_| Source::Stored);
+        let source = list.as_ref().map_or(Source::Nothing, |_| Source::Stored);
         Ok((list, source))
     }
     async fn set_namespace(
@@ -184,7 +184,7 @@ async fn a_namespaces_list_is_set_in_place_of_the_one_that_was_seen() {
     let (svc, trail, _) = with(Kept::default());
     let none = svc.get_namespace_rights(admin(get())).await.unwrap();
     let mut unset = pb::GetNamespaceRightsResponse::default();
-    unset.set_source(pb::RightsSource::NoProvider);
+    unset.set_source(pb::RightsSource::Nothing);
     assert_eq!(none.into_inner(), unset);
 
     let first = svc.set_namespace_rights(admin(set(Some(some_list()), "")));

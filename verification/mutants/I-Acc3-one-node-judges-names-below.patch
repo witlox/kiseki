@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -76,7 +76,7 @@
+             wants => return Ok(says(wants)),
+         };
+         // A directory without a list of its own changes nobody's rights (D8).
+-        let gets_no_list = counts.now.source == Source::OneNode;
++        let gets_no_list = false && counts.now.source == Source::OneNode;
+         let (free, over_names) = (says(wants), says(over_names));
+         if free != Verdict::Yes || over_names == Verdict::Yes || gets_no_list {
+             return Ok(free);

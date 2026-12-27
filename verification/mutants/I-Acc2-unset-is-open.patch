@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -530,7 +530,7 @@
+         None if unset.development && !unset.has_settings => {
+             (open_to_everybody(Rights::ALL), Source::Development)
+         }
+-        None => (NamespaceRights::default(), Source::Nothing),
++        None => (open_to_everybody(Rights::ALL.without(Right::ChangeRights)), Source::Nothing),
+     }
+ }
+ 

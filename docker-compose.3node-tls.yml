@@ -4,6 +4,12 @@
 #   tests/e2e/gen-tls-certs.sh   # one-time, generates ./tests/e2e/.tls/
 #   docker compose -f docker-compose.3node-tls.yml up -d
 #
+# With TLS every bucket is closed until its tenant's admin sets rights (ADR-059 D8). The
+# script makes that admin's certificate, tenant-admin.pem, for
+#   kiseki-admin rights set default <file> --control localhost:9100 \
+#     --ca ca.pem --cert tenant-admin.pem --key tenant-admin.key
+# An NFS client has no identity: it needs entries for `anyone`.
+#
 # Same as docker-compose.3node.yml but with NFS-over-TLS enabled:
 #   - KISEKI_CA_PATH / KISEKI_CERT_PATH / KISEKI_KEY_PATH set per node
 #   - The plaintext-NFS audited fallback is OFF (no

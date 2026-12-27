@@ -85,6 +85,9 @@ async fn then_votes_again(w: &mut KisekiWorld, secs: u64) {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+    // Node-2 is among them already while the change is half made, and until its other half
+    // is made, which the leader does by itself, the group needs node-3 as well.
+    tokio::time::sleep(Duration::from_secs(2)).await;
 }
 
 #[then(

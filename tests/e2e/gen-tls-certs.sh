@@ -98,6 +98,20 @@ EOF
 openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
     -out client.pem -days 3650 -sha256 -extfile client.ext.cnf 2>/dev/null
 
+# 4. The first tenant's admin, for `kiseki-admin rights set`: with TLS a bucket is closed
+#    until its tenant's admin sets rights (ADR-059 D8).
+openssl ecparam -name prime256v1 -genkey -noout -out tenant-admin.key
+openssl req -new -key tenant-admin.key \
+    -subj "/CN=kiseki-test-admin/OU=tenant-admin/O=kiseki-test" \
+    -out tenant-admin.csr 2>/dev/null
+cat > tenant-admin.ext.cnf <<'EOF'
+extendedKeyUsage = clientAuth
+subjectAltName = URI:spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001
+EOF
+openssl x509 -req -in tenant-admin.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+    -out tenant-admin.pem -days 3650 -sha256 -extfile tenant-admin.ext.cnf 2>/dev/null
+
+rm -f tenant-admin.csr tenant-admin.ext.cnf
 rm -f server.csr server.csr.cnf server.ext.cnf client.csr client.ext.cnf ca.srl
 
 echo "Generated TLS material in ${TLS_DIR}/"

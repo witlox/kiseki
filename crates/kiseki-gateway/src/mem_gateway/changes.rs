@@ -7,7 +7,7 @@ use kiseki_common::ids::{CompositionId, NamespaceId, ShardId};
 use kiseki_common::rights::{Requester, Source};
 use kiseki_composition::look::{names_above, Look};
 use kiseki_composition::node::NameCondition;
-use kiseki_composition::rights::{JudgedBy, RightsNote};
+use kiseki_composition::rights::{JudgedBy, RightsNote, StoredList};
 
 use super::asked::Counts;
 use super::judge::{Judge, Verdict, Wants};
@@ -76,7 +76,7 @@ impl InMemoryGateway {
             wants => return Ok(says(wants)),
         };
         // A directory without a list of its own changes nobody's rights (D8).
-        let gets_no_list = counts.now.source == Source::NoProvider;
+        let gets_no_list = counts.now.source == Source::OneNode;
         let (free, over_names) = (says(wants), says(over_names));
         if free != Verdict::Yes || over_names == Verdict::Yes || gets_no_list {
             return Ok(free);
@@ -351,8 +351,16 @@ impl InMemoryGateway {
                     WriteSurface::NameUnnamed => Wants::NameUnnamed,
                     _ => to_store(condition),
                 };
-                self.may_store(&req.who, namespace, name, (wants, condition))
-                    .await
+                let note = self.may_store(&req.who, namespace, name, (wants, condition));
+                let note = note.await?;
+                let shut = |list: &StoredList| list.entries().is_ok_and(|all| all.is_empty());
+                if wants == Wants::NameUnnamed && note.list.as_ref().is_some_and(shut) {
+                    // Its nameless copy would be removed, and no call changes a file's list.
+                    let why = "nobody could reach the object under this name: \
+                               the bucket's rights give nobody anything yet";
+                    return Err(GatewayError::InvalidArgument(why.into()));
+                }
+                Ok(note)
             }
             // A name that is a directory's is judged by this, too.
             (None, Some(name)) => {

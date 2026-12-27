@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -354,7 +354,7 @@
+                 let note = self.may_store(&req.who, namespace, name, (wants, condition));
+                 let note = note.await?;
+                 let shut = |list: &StoredList| list.entries().is_ok_and(|all| all.is_empty());
+-                if wants == Wants::NameUnnamed && note.list.as_ref().is_some_and(shut) {
++                if false && note.list.as_ref().is_some_and(shut) {
+                     // Its nameless copy would be removed, and no call changes a file's list.
+                     let why = "nobody could reach the object under this name: \
+                                the bucket's rights give nobody anything yet";

@@ -1,9 +1,9 @@
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -469,7 +469,7 @@
+@@ -472,7 +472,7 @@
          };
-         // Whoever asked had seen no settings. Without the list that they give, the
-         // namespace would be open to the whole tenant.
+         // Whoever asked had seen no settings. Without the list that they give, those whom
+         // they let in would find the namespace shut.
 -        let unlisted = list.is_none() && self.rights.tenants.contains_key(&tenant.0);
 +        let unlisted = false && list.is_none() && self.rights.tenants.contains_key(&tenant.0);
          unlisted.then_some("the tenant has settings for new namespaces now; try again")

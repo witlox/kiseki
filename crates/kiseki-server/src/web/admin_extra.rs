@@ -4659,7 +4659,7 @@ mod tests {
         set(shut.expect("sealed"), None).await;
         let (status, (owner, list)) = create(0xa2).await;
         assert_eq!((status, owner), (StatusCode::CREATED, Some(tenant)));
-        assert!(list.is_some(), "it is open to the whole tenant");
+        assert!(list.is_some(), "without what the settings give");
 
         let elsewhere = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(2));
         // Another tenant's settings in the place of these.

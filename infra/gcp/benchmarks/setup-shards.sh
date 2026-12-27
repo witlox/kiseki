@@ -2,7 +2,7 @@
 # Idempotent post-boot shard topology setup for the perf cluster.
 #
 # Creates the dedicated bench namespace (`kiseki-bench`, owned by the
-# `kiseki-bench-tenant`) with multi-shard topology via the admin
+# first tenant) with multi-shard topology via the admin
 # endpoint added in #68. Run after cluster boot, before `kiseki-client
 # bench`.
 #
@@ -43,13 +43,13 @@ FIRST_STORAGE="${FIRST_STORAGE:-}"
 # Deterministic bench tenant + namespace UUIDs. These MUST match
 # `kiseki-client::bench::bench_default_ids` so the client and the
 # admin-side setup agree without flags:
-#   tenant_id    = UUIDv5(NAMESPACE_DNS, "kiseki-bench-tenant")
-#                = 179e565c-d506-5c59-8f82-7ae6e13f0aff
+#   tenant_id    = the first tenant, whose namespaces are open on a cluster
+#                  for development without TLS (ADR-059 D8)
 #   namespace_id = UUIDv5(NAMESPACE_DNS, "kiseki-bench")
 #                = 6658810a-1c4d-564c-a888-7564b5e9e576
 # Verify locally:
-#   python3 -c "import uuid; print(uuid.uuid5(uuid.NAMESPACE_DNS, 'kiseki-bench-tenant'))"
-BENCH_TENANT_ID="${KISEKI_BENCH_TENANT_ID:-179e565c-d506-5c59-8f82-7ae6e13f0aff}"
+#   python3 -c "import uuid; print(uuid.uuid5(uuid.NAMESPACE_DNS, 'kiseki-bench'))"
+BENCH_TENANT_ID="${KISEKI_BENCH_TENANT_ID:-00000000-0000-0000-0000-000000000001}"
 BENCH_NAMESPACE_ID="${KISEKI_BENCH_NAMESPACE_ID:-6658810a-1c4d-564c-a888-7564b5e9e576}"
 
 # Admin endpoint — the leader's HTTP metrics port. `kiseki-admin`'s

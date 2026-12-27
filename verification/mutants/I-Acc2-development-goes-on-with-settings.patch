@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -527,7 +527,7 @@
+ pub fn in_force(stored: Option<NamespaceRights>, unset: Unset) -> (NamespaceRights, Source) {
+     match stored {
+         Some(stored) => (stored, Source::Stored),
+-        None if unset.development && !unset.has_settings => {
++        None if unset.development => {
+             (open_to_everybody(Rights::ALL), Source::Development)
+         }
+         None => (NamespaceRights::default(), Source::Nothing),

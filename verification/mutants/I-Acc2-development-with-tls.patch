@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -354,7 +354,7 @@
+     tls: bool,
+     first: kiseki_common::ids::OrgId,
+ ) -> Option<kiseki_common::ids::OrgId> {
+-    (dev && !tls).then_some(first)
++    dev.then_some(first)
+ }
+ 
+ /// ADR-058 D3: whom S3 serves. Without TLS every request is `everybody`'s.

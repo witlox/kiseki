@@ -290,10 +290,6 @@ fn unset(source: pb::RightsSource) -> &'static str {
         pb::RightsSource::Development => {
             "nobody set any: everybody may do everything, since this cluster is for development"
         }
-        pb::RightsSource::NoProvider => {
-            "nobody set any: everybody in the tenant may do everything but change rights, \
-             since it has no identity provider"
-        }
         pb::RightsSource::Nothing => "nobody set any: nobody may do anything",
         pb::RightsSource::Set | pb::RightsSource::Unspecified => "not known",
     }
@@ -305,7 +301,6 @@ fn shown_bucket(got: &pb::GetNamespaceRightsResponse, json: bool) -> Result<Stri
         let source = match got.source() {
             pb::RightsSource::Set => "set",
             pb::RightsSource::Development => "development",
-            pb::RightsSource::NoProvider => "no-provider",
             pb::RightsSource::Nothing => "nothing",
             pb::RightsSource::Unspecified => "unknown",
         };
@@ -462,7 +457,6 @@ allow anyone add directories
     fn a_bucket_without_rights_says_so() {
         for (source, says) in [
             (pb::RightsSource::Development, "everybody"),
-            (pb::RightsSource::NoProvider, "everybody in the tenant"),
             (pb::RightsSource::Nothing, "nobody may"),
         ] {
             let mut got = pb::GetNamespaceRightsResponse::default();

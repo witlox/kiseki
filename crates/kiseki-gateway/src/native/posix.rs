@@ -80,10 +80,16 @@ struct Admitted<'a> {
 }
 
 impl Admitted<'_> {
-    /// The same for a request that is sent again.
+    /// The same for a request that is sent again, by whoever sent it first: a client chooses
+    /// its key as it likes.
     #[allow(clippy::unnecessary_wraps)] // As it is used.
     fn request(&self) -> Option<[u8; 8]> {
-        let key = uuid::Uuid::new_v5(&self.tenant.0, &self.control.idempotency_key);
+        let mut key = uuid::Uuid::new_v5(&self.tenant.0, &self.control.idempotency_key);
+        if let Some(who) = self.files.who().identity() {
+            for of in [&who.issuer, &who.subject] {
+                key = uuid::Uuid::new_v5(&key, of.as_bytes());
+            }
+        }
         let mut by = [0; 8];
         by.copy_from_slice(&key.as_bytes()[..8]);
         Some(by)

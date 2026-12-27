@@ -93,11 +93,10 @@ async fn a_list_counts_as_soon_as_it_is_set() {
     let ns = create(&admin, TENANT).await;
     let kept = &admin.kept;
     let (rights, source) = now(kept, TENANT, ns).await;
-    assert_eq!(source, Source::NoProvider);
-    assert_eq!(rights.list.len(), 1);
+    assert_eq!((rights.list, source), (Vec::new(), Source::Nothing));
     // The admin is not shown a list that nobody set.
     let shown = admin.namespace(TENANT, ns).await.unwrap();
-    assert_eq!(shown, (None, Source::NoProvider));
+    assert_eq!(shown, (None, Source::Nothing));
 
     let reads = list(&[Right::Read]);
     let set = admin.set_namespace(TENANT, ns, reads.clone(), None).await;
@@ -143,7 +142,7 @@ async fn make(admin: &RightsAdmin, name: &str, list: Option<&[Entry]>, whole: bo
 }
 
 /// @lemma I-Acc3. "Nobody" is a list: the namespace is shut, and not as one that nobody
-/// set a list for, which is open to the whole tenant.
+/// set a list for: under `dev` that one is open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_namespace_that_is_made_shut_is_shut() {
     let admin = admin(&Arc::default(), None).await;
@@ -182,19 +181,18 @@ async fn a_listing_leaves_out_what_cannot_be_read() {
     let reads = list(&[Right::Read]);
     make(&admin, "listed", Some(&reads), true).await;
     make(&admin, "spoilt", Some(&reads), false).await;
-    make(&admin, "open", None, true).await;
+    make(&admin, "shut", None, true).await;
     create(&admin, TENANT).await;
     let mut names = admin.kept.names(TENANT).await.unwrap();
     names.sort_by(|a, b| a.name.cmp(&b.name));
-    let [listed, open] = &names[..] else {
+    let [listed, shut] = &names[..] else {
         panic!("{names:?}");
     };
     assert_eq!(
         (listed.name.as_str(), &listed.rights.list),
         ("listed", &reads)
     );
-    assert_eq!(open.name, "open");
-    assert_eq!(open.rights.list[0].who, Who::Anyone);
+    assert_eq!((shut.name.as_str(), &shut.rights.list), ("shut", &vec![]));
     assert_eq!(admin.kept.names(OTHER).await, Ok(Vec::new()));
 }
 
@@ -353,7 +351,7 @@ async fn a_tenants_settings_say_who_makes_namespaces() {
     assert_eq!(source, Source::Development);
     let other = Requester::unidentified(OTHER);
     assert_eq!(kept.new_namespace(&other).await, Ok(MayMake::No));
-    // Its admin may, and a list would shut out everybody who has no identity.
+    // Its admin may, and it is shut from its first moment on.
     let admin_there = Requester::tenant_admin(
         OTHER,
         kiseki_common::rights::Identity {
@@ -362,17 +360,18 @@ async fn a_tenants_settings_say_who_makes_namespaces() {
             groups: Vec::new(),
         },
     );
-    assert_eq!(kept.new_namespace(&admin_there).await, Ok(MayMake::Unset));
+    let shut = Ok(MayMake::With(Vec::new()));
+    assert_eq!(kept.new_namespace(&admin_there).await, shut);
     let theirs = create(&admin, OTHER).await;
     let source = now(kept, OTHER, theirs).await.1;
-    assert_eq!(source, Source::NoProvider);
+    assert_eq!(source, Source::Nothing);
 
     let closed = TenantRights::default();
     let first = admin.set_tenant(TENANT, closed.clone(), None).await;
     let first = first.expect("set");
     assert_eq!(kept.new_namespace(&who).await, Ok(MayMake::No));
     let source = now(kept, TENANT, ns).await.1;
-    assert_eq!(source, Source::NoProvider);
+    assert_eq!(source, Source::Nothing);
 
     let mut makes = list(&[Right::Add]);
     makes[0].who = Who::Anyone;
@@ -455,37 +454,24 @@ async fn a_list_that_leaves_no_room_for_a_maker_is_refused() {
 }
 
 /// ADR-059 D8 on a server of one node: nobody of a tenant can be identified there, so
-/// anyone may do everything but change rights. Only the tenant for development makes
-/// namespaces.
+/// anyone may do everything but change rights.
 #[tokio::test]
-async fn a_server_of_one_node_has_the_rights_of_a_tenant_without_a_provider() {
+async fn a_server_of_one_node_is_open_to_the_tenant() {
     let ns = bootstrap_namespace();
-    let rights = NothingKept { development: None };
-    let own = NothingKept {
-        development: Some(TENANT),
-    };
-    let anyone = |now: NamespaceNow, rights: Rights| {
+    let but_rights = Rights::ALL.without(Right::ChangeRights);
+    for tenant in [TENANT, OTHER] {
+        let now = NothingKept.namespace(tenant, ns, MAX_AGE).await.unwrap();
         let [entry] = now.rights.list.as_slice() else {
             panic!("{now:?}");
         };
-        assert!(entry.allow && entry.rights == rights);
+        assert!(entry.allow && entry.rights == but_rights);
         assert_eq!(entry.who, Who::Anyone);
         assert!(entry.applies_to.files && entry.applies_to.directories);
         assert_eq!(now.judged_by, JudgedBy::default());
-        now.source
-    };
-    let but_rights = Rights::ALL.without(Right::ChangeRights);
-    let now = rights.namespace(TENANT, ns, MAX_AGE).await.unwrap();
-    assert_eq!(anyone(now, but_rights), Source::NoProvider);
-    let now = own.namespace(OTHER, ns, MAX_AGE).await.unwrap();
-    assert_eq!(anyone(now, but_rights), Source::NoProvider);
-    let now = own.namespace(TENANT, ns, MAX_AGE).await.unwrap();
-    assert_eq!(anyone(now, Rights::ALL), Source::Development);
-
-    let [who, other] = [TENANT, OTHER].map(Requester::unidentified);
-    // Nobody could ever let them: no settings can be kept there.
-    for (of, who) in [(&rights, &who), (&own, &who), (&own, &other)] {
-        assert_eq!(of.new_namespace(who).await, Ok(MayMake::Unset));
+        assert_eq!(now.source, Source::OneNode);
+        // Nobody could ever let them: no settings can be kept there.
+        let who = Requester::unidentified(tenant);
+        assert_eq!(NothingKept.new_namespace(&who).await, Ok(MayMake::Unset));
     }
 }
 
@@ -547,21 +533,21 @@ async fn the_most_that_a_tenant_can_enter_fits_into_its_record() {
     SealedRecord::of_providers(TENANT, &all, change, key.as_ref()).unwrap();
 }
 
-/// ADR-059 D2, D8: a tenant that has said who tells its people apart is not open to
-/// everybody, nor when it takes that back.
+/// ADR-059 D2, D8: a tenant is open to nobody by itself, whether or not it has said who
+/// tells its people apart.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tenant_with_a_provider_is_not_open_to_everybody() {
+async fn a_tenant_is_not_open_with_or_without_a_provider() {
     let admin = admin(&Arc::default(), None).await;
     let ns = bootstrap_namespace();
-    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::NoProvider);
+    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::Nothing);
     assert_eq!(admin.providers(TENANT).await.unwrap(), None);
 
     let issuer = "https://login.example.org";
-    // Ending what it never had does not make it one that had a provider.
+    // Nothing ends that it never had.
     let end = Change::End { issuer: None };
     let refused = admin.change_providers(TENANT, end, None).await;
     assert_eq!(refused.unwrap_err().code(), Code::NotFound);
-    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::NoProvider);
+    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::Nothing);
 
     let entered = provider(issuer);
     let enter = Change::Enter {

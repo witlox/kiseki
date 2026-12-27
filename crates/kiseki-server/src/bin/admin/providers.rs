@@ -238,13 +238,13 @@ fn shown(got: &pb::ListIdentityProvidersResponse, json: bool) -> String {
 fn of_effect(change: &ask::Change) -> &'static str {
     match change {
         ask::Change::Enter(_) => {
-            "Buckets without a list are not open to the whole tenant from now on, and stay \
-             so if you remove the provider: `rights set` says who may do what. Only the native \
-             API and mounts take a token yet: over S3 and NFS everybody has what a list \
-             gives `anyone`.\n"
+            "`rights set` says who may do what: without a list a bucket is open to nobody. \
+             The native API and mounts take a token, and S3 trades one for a key; over NFS \
+             everybody has what a list gives `anyone` yet.\n"
         }
         ask::Change::Remove(_) => {
-            "Buckets without a list stay closed: `rights set` says who may do what.\n"
+            "Nobody can show who they are by it any more: they have what a list gives \
+             `anyone`.\n"
         }
         _ => "",
     }

@@ -155,8 +155,9 @@ impl ControlGrpc {
         let source = match source {
             Source::Stored => pb::RightsSource::Set,
             Source::Development => pb::RightsSource::Development,
-            Source::NoProvider => pb::RightsSource::NoProvider,
             Source::Nothing => pb::RightsSource::Nothing,
+            // Such a server has no registry that could say so.
+            Source::OneNode => pb::RightsSource::Unspecified,
         };
         let list = list.map(told_list);
         Ok(Response::new(pb::GetNamespaceRightsResponse {

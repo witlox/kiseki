@@ -1227,7 +1227,7 @@ async fn then_every_shard_has_leader(w: &mut KisekiWorld, secs: u64) {
 /// Deterministic bench tenant/namespace UUIDs — must match
 /// `kiseki-client::bench::bench_default_ids` so a no-flag `kiseki-client
 /// bench` writes to the namespace this step creates.
-const BENCH_TENANT_UUID: &str = "179e565c-d506-5c59-8f82-7ae6e13f0aff";
+const BENCH_TENANT_UUID: &str = "00000000-0000-0000-0000-000000000001";
 const BENCH_NAMESPACE_UUID: &str = "6658810a-1c4d-564c-a888-7564b5e9e576";
 
 /// GH #102: create the *bench* namespace (the deterministic UUIDs the

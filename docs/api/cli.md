@@ -236,7 +236,9 @@ say which of the two an object is; it has its id, when it was written and its si
 
 - `name` stores the content under a name that nothing has yet, and removes the
   object without a name. For a version that was replaced, that brings it back.
-  It takes objects of up to 256 MiB.
+  It takes objects of up to 256 MiB. The new object gets the entries that the
+  [bucket's list](#rights) has for `files`. If there are none, the command is refused, because nobody
+  could read the object: set the bucket's rights first.
 - `remove` destroys the object. It cannot be undone.
 
 `<bucket>` is the bucket's name or the namespace's id. Only the tenant's own admin
@@ -264,9 +266,7 @@ admin, with `--control`, `--ca`, `--cert` and `--key` as for `access-key`. The n
 API and mounts take tokens, and an S3 client trades one for a short-lived key
 ([guide](../guide/s3-api.md#keys-for-a-person-or-a-job)); NFS takes none yet.
 
-**Before you enter the first one:** from then on the buckets without a list are no longer
-open to everybody with a credential of the tenant, and that stays so if you remove the
-provider. Give them lists first ([`rights`](#rights)). Over NFS, where nobody can show a token yet, and
+Over NFS, where nobody can show a token yet, and
 with an access key, only what a list gives `anyone` is allowed.
 
 - `set` enters a provider, or replaces all that was said about it. The issuer is an `https`
@@ -317,11 +317,20 @@ Who may do what inside a tenant
 ([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). Every
 operation asks for these rights, over S3, NFS, a mount and the native API.
 
-**Nobody can show who they are yet.** So of the entries that allow something, only
-those for `anyone` count; one for `every` identity, or for a named one, gives nobody
-anything until tokens are read. Every entry that denies counts for everybody, whomever
-it names. A bucket without a list is open to everybody with a credential of the tenant,
-except for changing rights. A tenant's settings (`--tenant`) give every new bucket a list.
+**A bucket without a list is open to nobody.** Set one before you use it, or set what new
+buckets get (`--tenant`). Only a cluster for development (`KISEKI_PROFILE=dev`, no TLS) leaves
+its first tenant's buckets open, and a server of a single node cannot keep lists: there
+everybody of a tenant may do everything but change rights, whatever the profile. A cluster
+without TLS knows no tenant's admin, so nobody can set a list there: a bucket that is closed
+stays closed.
+
+**Do not keep what was stored under `KISEKI_PROFILE=dev`.** Everything that was made there
+keeps a list that is open to `anyone` in the tenant, also after the profile has changed.
+
+An entry for `every` identity, or for a named one or a group, is for who shows a token
+([`identity-provider`](#identity-provider)) or, over S3, a key that was given for one. Of who
+shows none, as over NFS or with an access key, only the entries for `anyone` that allow
+something count. Every entry that denies counts for them, whomever it names.
 
 What is made in the bucket from then on gets a
 list of its own, with the entries of this one that are for `files` or `directories`. It
@@ -356,14 +365,14 @@ allow every read,list,pass this,files,directories
 
 With `--tenant` the file has two lists: under `who-makes-buckets:` whoever has `add`
 may make a bucket (each entry there names `add` and `this`), and under `new-bucket:` is what a new bucket's list has beside the
-entry of whoever made it. Over S3 a maker has no entry yet, because nobody can show who
-they are. With `nobody` under `new-bucket:` a new bucket is then shut to everybody until
-you set its list. A bucket that an operator makes (`kiseki-admin topology
+entry of whoever made it. Who makes one over S3 with an access key has no entry, because the
+key does not say who they are. With `nobody` under `new-bucket:` such a bucket is shut to
+everybody until you set its list. A bucket that an operator makes (`kiseki-admin topology
 namespace-create`) gets the same list, without an entry for its maker.
 
 Without these settings only the tenant's admin may make a bucket, unless the cluster runs
 with `KISEKI_PROFILE=dev` and without TLS.
-Over S3 nobody can show yet that they are the admin, so set them before the first
+Over S3 nobody can show that they are the admin, so set them before the first
 `CreateBucket`. A bucket's name can be taken once, by whichever tenant is first, and a
 bucket cannot be removed yet: `DeleteBucket` answers 501. `ListBuckets` shows those that
 were made over S3 since names are kept. A server of a single node can keep neither

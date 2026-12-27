@@ -377,9 +377,9 @@ enum RightsSource {
   RIGHTS_SOURCE_SET = 1;
   // Everybody may do everything: a cluster for development, without TLS.
   RIGHTS_SOURCE_DEVELOPMENT = 2;
-  // Everybody may do everything but change rights: the tenant has no identity
-  // provider, so nobody can be told from anybody else.
-  RIGHTS_SOURCE_NO_PROVIDER = 3;
+  // Was: open to everybody, since the tenant had no identity provider (ADR-059 D8).
+  reserved 3;
+  reserved "RIGHTS_SOURCE_NO_PROVIDER";
   // Nobody set any, so nobody has any.
   RIGHTS_SOURCE_NOTHING = 4;
 }

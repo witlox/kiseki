@@ -4,10 +4,10 @@
                      WriteSurface::NameUnnamed => Wants::NameUnnamed,
                      _ => to_store(condition),
                  };
--                self.may_store(&req.who, namespace, name, (wants, condition))
--                    .await
-+                let _ = (name, wants);
-+                Ok(RightsNote::default())
-             }
-             // A name that is a directory's is judged by this, too.
-             (None, Some(name)) => {
+-                let note = self.may_store(&req.who, namespace, name, (wants, condition));
+-                let note = note.await?;
++                let _ = name;
++                let note = RightsNote::default();
+                 let shut = |list: &StoredList| list.entries().is_ok_and(|all| all.is_empty());
+                 if wants == Wants::NameUnnamed && note.list.as_ref().is_some_and(shut) {
+                     // Its nameless copy would be removed, and no call changes a file's list.

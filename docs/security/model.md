@@ -341,13 +341,14 @@ top of this page.
 
 ### Spoofing (identity)
 
-> **Warning — inside a tenant nobody is told apart.** Every operation asks for
+> **Warning — over NFS nobody is told apart inside a tenant.** Every operation asks for
 > rights that the tenant's admin sets
-> ([`kiseki-admin rights`](../api/cli.md#rights)), but no request can show yet
-> who makes it. So whoever has any credential of a tenant (an access key, a
+> ([`kiseki-admin rights`](../api/cli.md#rights)). A request on the native API, of a mount or
+> over S3 can show who makes it, with a token or a short-lived key. Over NFS, and with an
+> ordinary access key, whoever has any credential of a tenant (an access key, a
 > certificate, or a network connection where a surface has no TLS) has what the
-> lists give `anyone`. In a bucket without a list that is everything but
-> changing rights. The owner and mode that NFS and FUSE show are not stored and
+> lists give `anyone`. Without a list a bucket is open to nobody, except on a server of a
+> single node and to the first tenant of a cluster for development. The owner and mode that NFS and FUSE show are not stored and
 > not enforced. Identities are being built
 > ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).
 > Until then, give people who must not see each other's data separate tenants.

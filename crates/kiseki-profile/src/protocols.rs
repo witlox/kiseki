@@ -69,10 +69,7 @@ impl Endpoints {
             ds_addr: c.leader_ds_addr(),
             tcp_framed_port: c.leader_tcp_framed(),
             grpc_data_port: c.leader_grpc_data(),
-            tenant_id: OrgId(uuid::Uuid::new_v5(
-                &uuid::Uuid::NAMESPACE_DNS,
-                b"kiseki-bench-tenant",
-            )),
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
             namespace_id: NamespaceId(uuid::Uuid::new_v5(
                 &uuid::Uuid::NAMESPACE_DNS,
                 b"kiseki-bench",

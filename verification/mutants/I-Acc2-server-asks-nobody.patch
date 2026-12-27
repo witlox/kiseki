@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
-index 9e68cade..ab3affce 100644
+index 95979180..ad057af9 100644
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -3261,7 +3261,7 @@ pub async fn run_main(
+@@ -3270,7 +3270,7 @@ pub async fn run_main(
          ))
      });
      if let Some(kept) = &kept_rights {
 -        gw.set_rights_source(Arc::clone(kept) as _);
 +        let _ = kept;
-     } else {
-         gw.set_rights_source(
-             Arc::new(crate::cluster_control::rights::NothingKept { development }) as _,
+         if development.is_some() {
+             tracing::warn!(
+                 "ADR-059: KISEKI_PROFILE=dev without TLS: whoever reaches this cluster may do \

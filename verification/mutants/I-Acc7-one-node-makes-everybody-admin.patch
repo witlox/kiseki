@@ -1,11 +1,11 @@
---- a/crates/kiseki-server/src/cluster_control/rights.rs
-+++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -169,7 +169,7 @@
-             has_settings: false,
-             has_provider: false,
-         };
--        let (rights, source) = in_force(None, unset);
-+        let (rights, source) = in_force(None, Unset { development: true, ..unset });
-         Ok(NamespaceNow {
-             rights,
-             source,
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -537,7 +537,7 @@
+ /// The rights that count on a server that keeps none ([`Source::OneNode`]).
+ #[must_use]
+ pub fn on_one_node() -> (NamespaceRights, Source) {
+-    let rights = Rights::ALL.without(Right::ChangeRights);
++    let rights = Rights::ALL;
+     (open_to_everybody(rights), Source::OneNode)
+ }
+ 

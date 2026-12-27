@@ -645,8 +645,13 @@ async fn then_s3_keys_ended(w: &mut KisekiWorld) {
     let until = Instant::now() + COUNTS;
     let ended = (403, "InvalidToken".to_owned());
     for (key, node) in w.people.s3.iter().flat_map(|key| NODES.map(|n| (key, n))) {
-        while key.told(w, node, ("GET", &object, None)) != ended {
-            assert!(Instant::now() < until, "node {node} still takes a key");
+        loop {
+            let told = key.told(w, node, ("GET", &object, None));
+            if told == ended {
+                break;
+            }
+            let late = Instant::now() >= until;
+            assert!(!late, "node {node} says {told:?} to key {}", key.id);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }

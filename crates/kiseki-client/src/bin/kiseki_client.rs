@@ -1184,7 +1184,7 @@ OPTIONS:
                               (default: kernel hostname)
     --json                    machine-readable single-line JSON
     --tenant <uuid>           override the bench tenant_id
-                              (default: UUIDv5(NAMESPACE_DNS, \"kiseki-bench-tenant\"))
+                              (default: the first tenant, 00000000-0000-0000-0000-000000000001)
     --namespace <uuid>        override the bench namespace_id
                               (default: UUIDv5(NAMESPACE_DNS, \"kiseki-bench\"))
     --admin-endpoint <url>    when set, POST /admin/topology/namespaces

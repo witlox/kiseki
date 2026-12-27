@@ -148,29 +148,6 @@ async fn when_provider_removed(w: &mut KisekiWorld) {
     assert_eq!(listed["providers"], serde_json::json!([]), "{listed}");
 }
 
-async fn object_is_refused(w: &KisekiWorld, within: Duration) {
-    let key = Some(parts(&w.s3_keys.keys[0]));
-    let object = format!("/{}/k", w.s3_keys.bucket);
-    for node in NODES {
-        curl_until(w, node, key, ("GET", &object, None), (403, within)).await;
-    }
-}
-
-#[then("within 60 seconds every node refuses the object")]
-async fn then_object_refused(w: &mut KisekiWorld) {
-    object_is_refused(w, RIGHTS_COUNT).await;
-}
-
-#[then("every node still refuses the object")]
-async fn then_object_still_refused(w: &mut KisekiWorld) {
-    // A node hears of a change within a second or so. Five are enough to see whether it
-    // opens the bucket again.
-    for _ in 0..5 {
-        object_is_refused(w, Duration::ZERO).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
 /// A request to node `node` without a certificate: its status and its body.
 /// `CREATE` is a PUT that is to succeed only if nothing is there.
 fn curl(
@@ -467,8 +444,8 @@ pub(super) fn set_rights(w: &KisekiWorld, entries: &str) {
     admin(w, tenant, 1, &["rights", "set", bucket, path]).expect("rights set");
 }
 
-/// An operator makes a bucket for a tenant whose admin has set nothing. It has no list,
-/// nor has what is made in it, so the bucket's list counts for that when it is set.
+/// An operator makes a bucket for a tenant whose admin has set nothing: nobody has any
+/// right there.
 async fn bucket_without_a_list(w: &KisekiWorld, tenant: &str, bucket: &str) {
     let create = serde_json::json!({
         "namespace_id": bucket, "tenant_id": tenant, "shards": 1,
@@ -498,6 +475,9 @@ async fn when_stored(w: &mut KisekiWorld) {
     w.s3_keys.keys = vec![new_key(w, &tenant, 0)];
     w.s3_keys.bucket = format!("rights-{}", uuid::Uuid::new_v4().simple());
     bucket_without_a_list(w, &tenant, &w.s3_keys.bucket).await;
+    // What is made there has a list of its own from then on: anyone may read it.
+    let read = "allow anyone read files\n";
+    set_rights(w, &format!("allow anyone pass,list,add this\n{read}"));
     let object = format!("/{}/k", w.s3_keys.bucket);
     let key = Some(parts(&w.s3_keys.keys[0]));
     let put = ("PUT", object.as_str(), Some(CONTENT));
@@ -508,21 +488,33 @@ async fn when_stored(w: &mut KisekiWorld) {
     }
 }
 
-#[when("the tenant's admin lets anyone pass through that bucket, and every identity read")]
-async fn when_only_through(w: &mut KisekiWorld) {
-    let entries = "allow anyone pass this,files,directories\n\
-                   allow every read,list this,files,directories\n";
+/// Whether a node lists the bucket tells which of two lists it goes by.
+async fn node_lists(w: &KisekiWorld, node: u64, wanted: u16) {
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let list = ("GET", bucket.as_str(), None);
+    curl_until(w, node, key, list, (wanted, RIGHTS_COUNT)).await;
+}
+
+#[when("the tenant stores another one there, which only an identity may read")]
+async fn when_stored_shut(w: &mut KisekiWorld) {
+    let entries = "allow anyone pass,add this\nallow every read files\n";
     set_rights(w, entries);
+    node_lists(w, 1, 403).await;
+    let object = format!("/{}/{SHUT}", w.s3_keys.bucket);
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let put = ("PUT", object.as_str(), Some(CONTENT));
+    curl_until(w, 1, key, put, (200, SOON)).await;
 }
 
 #[when("the tenant's admin lets anyone list that bucket too")]
 async fn when_listed(w: &mut KisekiWorld) {
-    set_rights(w, "allow anyone pass,list this,files,directories\n");
+    set_rights(w, "allow anyone pass,list this\n");
 }
 
-#[when("the tenant's admin lets anyone read what is in that bucket")]
-async fn when_read(w: &mut KisekiWorld) {
-    set_rights(w, "allow anyone pass,read this,files,directories\n");
+#[when("the tenant's admin lets only identities into that bucket")]
+async fn when_shut(w: &mut KisekiWorld) {
+    set_rights(w, "allow every pass,list this\n");
 }
 
 #[when("a client mounts that bucket from each node")]
@@ -560,112 +552,132 @@ where
 
 type Found<T> = Result<T, ErrorKind>;
 
-/// The names that a listing shows, the size of the file, what is in it, and whether
-/// there is a file that nobody has made.
-fn on_the_mount(dir: PathBuf) -> (Found<Vec<String>>, Found<u64>, Found<String>, Found<u64>) {
+/// What only an identity may read.
+const SHUT: &str = "shut";
+
+/// The names that a listing shows, and of the file that anyone may read, the one that
+/// nobody may and one that nobody made: the size, and what is in it.
+type OnTheMount = (Found<Vec<String>>, [Found<(u64, Found<String>)>; 3]);
+
+fn on_the_mount(dir: PathBuf) -> OnTheMount {
     let names = std::fs::read_dir(&dir).and_then(|names| {
         let name = |entry: std::fs::DirEntry| entry.file_name().to_string_lossy().into_owned();
         names.map(|entry| entry.map(name)).collect()
     });
-    let size = |name| std::fs::metadata(dir.join(name)).map(|m| m.len());
-    let content = std::fs::read_to_string(dir.join("k"));
-    let kind = |e: std::io::Error| e.kind();
-    (
-        names.map_err(kind),
-        size("k").map_err(kind),
-        content.map_err(kind),
-        size("nothing").map_err(kind),
-    )
+    let mut names: Found<Vec<String>> = names.map_err(|e| e.kind());
+    if let Ok(names) = &mut names {
+        names.sort();
+    }
+    let files = ["k", SHUT, "nothing"].map(|name| {
+        let file = dir.join(name);
+        let there = std::fs::metadata(&file).map_err(|e| e.kind())?;
+        let content = std::fs::read_to_string(&file);
+        Ok((there.len(), content.map_err(|e| e.kind())))
+    });
+    (names, files)
 }
 
-#[then("within 60 seconds every mount hides the file, and refuses a listing")]
+/// The size and the content of the file that anyone may read.
+fn its_content() -> Found<(u64, Found<String>)> {
+    Ok((CONTENT.len() as u64, Ok(CONTENT.to_owned())))
+}
+
+#[then("within 60 seconds every mount reads the first, hides the other, and refuses a listing")]
 async fn then_no_file(w: &mut KisekiWorld) {
-    let absent = ErrorKind::NotFound;
+    let absent = Err(ErrorKind::NotFound);
     let denied = Err(ErrorKind::PermissionDenied);
-    let wanted = (denied, Err(absent), Err(absent), Err(absent));
+    let wanted = (denied, [its_content(), absent.clone(), absent]);
     on_each_mount(w, RIGHTS_COUNT, wanted, on_the_mount).await;
 }
 
-#[then("within 60 seconds every mount lists the file with its size, and refuses its content")]
+#[then(
+    "within 60 seconds every mount lists both with their size, and refuses what is in the other"
+)]
 async fn then_only_its_size(w: &mut KisekiWorld) {
-    let names = Ok(vec!["k".to_owned()]);
-    let denied = Err(ErrorKind::PermissionDenied);
-    let wanted = (
-        names,
-        Ok(CONTENT.len() as u64),
-        denied,
-        Err(ErrorKind::NotFound),
-    );
+    let names = Ok(vec!["k".to_owned(), SHUT.to_owned()]);
+    let shut = Ok((CONTENT.len() as u64, Err(ErrorKind::PermissionDenied)));
+    let wanted = (names, [its_content(), shut, Err(ErrorKind::NotFound)]);
     on_each_mount(w, RIGHTS_COUNT, wanted, on_the_mount).await;
 }
 
-#[then("within 60 seconds every mount reads the file, and refuses a listing")]
-async fn then_read_again(w: &mut KisekiWorld) {
-    let denied = Err(ErrorKind::PermissionDenied);
-    let content = Ok(CONTENT.to_owned());
-    let size = Ok(CONTENT.len() as u64);
-    let wanted = (denied, size, content, Err(ErrorKind::NotFound));
+#[then("within 60 seconds no mount tells anything of what is there")]
+async fn then_nothing(w: &mut KisekiWorld) {
+    let denied = ErrorKind::PermissionDenied;
+    let wanted = (Err(denied), [Err(denied), Err(denied), Err(denied)]);
     on_each_mount(w, RIGHTS_COUNT, wanted, on_the_mount).await;
 }
 
-#[when("the tenant's admin lets anyone read and list that bucket, and no more")]
+#[when("the tenant's admin lets anyone read what is in that bucket, and no more")]
 async fn when_nothing_changes(w: &mut KisekiWorld) {
-    set_rights(w, "allow anyone pass,read,list this,files,directories\n");
+    set_rights(w, "allow anyone pass this\nallow anyone read files\n");
 }
 
-#[when("the tenant's admin lets anyone write, add and delete there too")]
+#[when("the tenant's admin lets anyone make and remove files there, and list them")]
 async fn when_all_changes(w: &mut KisekiWorld) {
-    let entries = "allow anyone pass,read,list,write,add,delete this,files,directories\n";
+    let entries = "allow anyone pass,list,add,delete this\n\
+                   allow anyone read,write,delete files\n";
     set_rights(w, entries);
 }
 
-/// Whether the file can be opened for writing. It changes nothing.
-fn opens(dir: PathBuf) -> Found<()> {
-    let file = std::fs::OpenOptions::new().append(true).open(dir.join("k"));
-    file.map(|_| ()).map_err(|e| e.kind())
+/// Whether the mount lists the bucket, which tells which list its node goes by.
+fn lists(dir: PathBuf) -> Found<()> {
+    // The directory opens all the same: a refusal comes with the first entry.
+    let mut names = std::fs::read_dir(dir).map_err(|e| e.kind())?;
+    names
+        .next()
+        .map_or(Ok(()), |name| name.map(|_| ()).map_err(|e| e.kind()))
+}
+
+/// What a program may not do with the file that it may only read.
+fn changes_to_it(dir: &std::path::Path) -> Vec<(&'static str, Found<()>)> {
+    let [k, new] = ["k", "new"].map(|name| dir.join(name));
+    let open = |cut: bool| {
+        let mut file = std::fs::OpenOptions::new();
+        file.write(true).truncate(cut).open(&k).map(|_| ())
+    };
+    let done = [
+        ("open", open(false)),
+        ("truncate", open(true)),
+        ("remove", std::fs::remove_file(&k)),
+        ("rename", std::fs::rename(&k, &new)),
+    ];
+    let done = done.map(|(what, done)| (what, done.map_err(|e| e.kind())));
+    done.to_vec()
 }
 
 #[then("within 60 seconds every mount refuses every change, and nothing has changed")]
 async fn then_no_change(w: &mut KisekiWorld) {
     // A node that refuses this has the new list, and goes by it from then on.
     let denied = ErrorKind::PermissionDenied;
-    on_each_mount(w, RIGHTS_COUNT, Err(denied), opens).await;
+    on_each_mount(w, RIGHTS_COUNT, Err(denied), lists).await;
     for (mount, node) in w.client_mounts.iter().zip(NODES) {
         let dir = mount.path();
         let changes = client_mount::on_mount(move || {
-            let [k, new] = ["k", "new"].map(|name| dir.join(name));
-            let mut cut = std::fs::OpenOptions::new();
-            cut.write(true).truncate(true);
-            [
-                ("truncate", cut.open(&k).map(|_| ())),
-                ("remove", std::fs::remove_file(&k)),
-                ("rename", std::fs::rename(&k, &new)),
+            let new = dir.join("new");
+            let made = [
                 ("make a file", std::fs::File::create_new(&new).map(|_| ())),
                 ("make a directory", std::fs::create_dir(&new)),
                 ("make a link", std::os::unix::fs::symlink("k", &new)),
-            ]
-            .map(|(what, done)| (what, done.map_err(|e| e.kind())))
+            ];
+            let made = made.map(|(what, done)| (what, done.map_err(|e| e.kind())));
+            [changes_to_it(&dir), made.to_vec()].concat()
         });
         for (what, done) in changes.await {
             assert_eq!(done, Err(denied), "{what} on the mount from node {node}");
         }
     }
-    let as_it_was = (
-        Ok(vec!["k".to_owned()]),
-        Ok(CONTENT.len() as u64),
-        Ok(CONTENT.to_owned()),
-        Err(ErrorKind::NotFound),
-    );
-    on_each_mount(w, SOON, as_it_was, on_the_mount).await;
+    let read = |dir: PathBuf| std::fs::read_to_string(dir.join("k")).map_err(|e| e.kind());
+    on_each_mount(w, SOON, Ok(CONTENT.to_owned()), read).await;
 }
 
-/// A line for the file, and a file of its own that a program makes, renames, reads
-/// and removes.
+/// A line for the file that all of them write, and a file of its own that a program
+/// makes, renames, reads and removes.
 fn at_work(dir: &std::path::Path) -> std::io::Result<String> {
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
         .append(true)
-        .open(dir.join("k"))?;
+        .create(true)
+        .open(dir.join("log"))?;
     file.write_all(b"+")?;
     file.sync_all()?;
     let draft = dir.join("draft");
@@ -684,32 +696,50 @@ fn at_work(dir: &std::path::Path) -> std::io::Result<String> {
     Ok(read)
 }
 
-#[then("within 60 seconds programs on every mount change the file, and have files of their own")]
+#[then("within 60 seconds programs on every mount write one file, and have files of their own")]
 async fn then_all_changes(w: &mut KisekiWorld) {
-    on_each_mount(w, RIGHTS_COUNT, Ok(()), opens).await;
+    on_each_mount(w, RIGHTS_COUNT, Ok(()), lists).await;
     for (mount, node) in w.client_mounts.iter().zip(NODES) {
         let dir = mount.path();
         let done = client_mount::on_mount(move || at_work(&dir)).await;
         assert_eq!(done.expect("may do all of it"), "its own", "node {node}");
     }
-    let content = format!("{CONTENT}{}", "+".repeat(NODES.len()));
+    let found = |dir: PathBuf| {
+        let names = on_the_mount(dir.clone()).0;
+        (names, std::fs::read_to_string(dir.join("log")).ok())
+    };
     let now = (
-        Ok(vec!["k".to_owned()]),
-        Ok(content.len() as u64),
-        Ok(content),
-        Err(ErrorKind::NotFound),
+        Ok(vec!["k".to_owned(), "log".to_owned()]),
+        Some("+".repeat(NODES.len())),
     );
-    on_each_mount(w, SOON, now, on_the_mount).await;
+    on_each_mount(w, SOON, now, found).await;
+}
+
+#[then("no program changes the file that was there, which keeps the list it was made with")]
+async fn then_k_is_kept(w: &mut KisekiWorld) {
+    for (mount, node) in w.client_mounts.iter().zip(NODES) {
+        let dir = mount.path();
+        for (what, done) in client_mount::on_mount(move || changes_to_it(&dir)).await {
+            let denied = Err(ErrorKind::PermissionDenied);
+            assert_eq!(done, denied, "{what} on the mount from node {node}");
+        }
+    }
 }
 
 #[when("the tenant's admin lets anyone read that bucket and add to it, and no more")]
 async fn when_added(w: &mut KisekiWorld) {
-    set_rights(w, "allow anyone pass,read,add this,files,directories\n");
+    set_rights(w, "allow anyone pass,add this\nallow anyone read files\n");
 }
 
-#[when("the tenant's admin lets anyone write there, and no longer add")]
+#[when("the tenant's admin lets anyone write what is made there from now on")]
 async fn when_written(w: &mut KisekiWorld) {
-    set_rights(w, "allow anyone pass,read,write this,files,directories\n");
+    let entries = "allow anyone pass,add,list this\nallow anyone read,write files\n";
+    set_rights(w, entries);
+}
+
+#[when("the tenant's admin no longer lets anyone add to that bucket")]
+async fn when_no_more(w: &mut KisekiWorld) {
+    set_rights(w, "allow anyone pass this\nallow anyone read,write files\n");
 }
 
 /// A node refuses this.
@@ -726,9 +756,8 @@ async fn then_only_added(w: &mut KisekiWorld) {
     let bucket = format!("/{}", w.s3_keys.bucket);
     let object = format!("{bucket}/k");
     for node in NODES {
-        // Until the node has the new list, this changes nothing: it is the same content.
-        let replace = ("PUT", object.as_str(), Some(CONTENT));
-        curl_until(w, node, key, replace, (403, RIGHTS_COUNT)).await;
+        node_lists(w, node, 403).await;
+        refuses(w, node, ("PUT", &object, Some("another")));
         // Who may add may know that the name is taken.
         let (status, told) = curl(w, node, key, ("CREATE", &object, Some("another")));
         assert_eq!(status, 412, "node {node}: {told}");
@@ -742,70 +771,160 @@ async fn then_only_added(w: &mut KisekiWorld) {
     assert_eq!(read, CONTENT);
 }
 
-#[then("within 60 seconds every node replaces that object, and takes no new one")]
+#[then("within 60 seconds what every node takes can be replaced through every node")]
+async fn then_replaced(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    for node in NODES {
+        node_lists(w, node, 200).await;
+        let object = format!("{bucket}/open-{node}");
+        curl_until(w, node, key, ("PUT", &object, Some("new")), (200, SOON)).await;
+    }
+    replaces_all(w).await;
+}
+
+/// Every node replaces what each of them has taken.
+async fn replaces_all(w: &KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    for (node, of) in NODES.iter().flat_map(|node| NODES.map(|of| (*node, of))) {
+        let object = format!("/{}/open-{of}", w.s3_keys.bucket);
+        let content = format!("from node {node}");
+        let replace = ("PUT", object.as_str(), Some(content.as_str()));
+        curl_until(w, node, key, replace, (200, SOON)).await;
+    }
+}
+
+#[then("within 60 seconds every node replaces those, takes no new one, and leaves the others")]
 async fn then_only_written(w: &mut KisekiWorld) {
     let key = Some(parts(&w.s3_keys.keys[0]));
     let bucket = format!("/{}", w.s3_keys.bucket);
-    let object = format!("{bucket}/k");
     for node in NODES {
-        let content = format!("from node {node}");
-        let replace = ("PUT", object.as_str(), Some(content.as_str()));
-        curl_until(w, node, key, replace, (200, RIGHTS_COUNT)).await;
+        node_lists(w, node, 403).await;
         let new = format!("{bucket}/late-{node}");
         refuses(w, node, ("PUT", &new, Some("new")));
         refuses(w, node, ("CREATE", &new, Some("new")));
-        refuses(w, node, ("CREATE", &object, Some("new")));
         refuses(w, node, ("POST", &format!("{new}?uploads"), None));
-        // It was made with the list of its time, and goes on by that one.
-        let made = format!("{bucket}/new-{node}");
-        refuses(w, node, ("PUT", &made, Some("another")));
         curl_until(w, node, key, ("GET", &new, None), (404, SOON)).await;
+        // Each was made with the list of its time, and goes on by that one.
+        for made in ["k".to_owned(), format!("new-{node}")] {
+            let made = format!("{bucket}/{made}");
+            refuses(w, node, ("PUT", &made, Some("another")));
+        }
+        // It may write this one, but whoever asks to make it needs the right to add.
+        let there = format!("{bucket}/open-{node}");
+        refuses(w, node, ("CREATE", &there, Some("another")));
     }
+    replaces_all(w).await;
 }
 
-#[then("within 60 seconds every node hides the object, and refuses a listing")]
+#[then("within 60 seconds every node serves the first, hides the other, and refuses a listing")]
 async fn then_hidden(w: &mut KisekiWorld) {
     let key = Some(parts(&w.s3_keys.keys[0]));
     let bucket = format!("/{}", w.s3_keys.bucket);
-    let [object, nothing] = ["k", "nothing"].map(|name| format!("{bucket}/{name}"));
+    let [shut, nothing] = [SHUT, "nothing"].map(|name| format!("{bucket}/{name}"));
     for node in NODES {
-        let get = ("GET", object.as_str(), None);
-        let hidden = curl_until(w, node, key, get, (404, RIGHTS_COUNT)).await;
+        node_lists(w, node, 403).await;
+        refuses(w, node, ("GET", &bucket, None));
+        let hidden = curl_until(w, node, key, ("GET", &shut, None), (404, SOON)).await;
         let absent = curl(w, node, key, ("GET", &nothing, None));
         assert_eq!((404, hidden), absent, "node {node}");
-        let looked = [&object, &nothing].map(|path| curl(w, node, key, ("HEAD", path, None)).0);
+        let looked = [&shut, &nothing].map(|path| curl(w, node, key, ("HEAD", path, None)).0);
         assert_eq!(looked, [404, 404], "node {node}");
-        let (status, listed) = curl(w, node, key, ("GET", &bucket, None));
-        assert_eq!(status, 403, "node {node}: {listed}");
-        assert!(listed.contains("AccessDenied"), "node {node}: {listed}");
     }
+    serves_it(w).await;
 }
 
-#[then("within 60 seconds every node lists the object, and refuses its content")]
+#[then("within 60 seconds every node lists both, and refuses what is in the other")]
 async fn then_only_listed(w: &mut KisekiWorld) {
     let key = Some(parts(&w.s3_keys.keys[0]));
     let bucket = format!("/{}", w.s3_keys.bucket);
-    let object = format!("{bucket}/k");
+    let shut = format!("{bucket}/{SHUT}");
     let size = format!("content-length: {}", CONTENT.len());
     for node in NODES {
         let list = ("GET", bucket.as_str(), None);
         let listed = curl_until(w, node, key, list, (200, RIGHTS_COUNT)).await;
-        assert!(listed.contains("<Key>k</Key>"), "node {node}: {listed}");
-        let looked = curl_until(w, node, key, ("HEAD", &object, None), (200, SOON)).await;
+        for name in ["k", SHUT] {
+            let name = format!("<Key>{name}</Key>");
+            assert!(listed.contains(&name), "node {node}: {listed}");
+        }
+        let looked = curl_until(w, node, key, ("HEAD", &shut, None), (200, SOON)).await;
         assert!(looked.contains(&size), "node {node}: {looked}");
-        let (status, told) = curl(w, node, key, ("GET", &object, None));
-        assert_eq!(status, 403, "node {node}: {told}");
-        assert!(told.contains("AccessDenied"), "node {node}: {told}");
+        refuses(w, node, ("GET", &shut, None));
     }
+    serves_it(w).await;
 }
 
-#[then("within 60 seconds every node serves the object again")]
-async fn then_served(w: &mut KisekiWorld) {
+/// Every node serves the object that anyone may read.
+async fn serves_it(w: &KisekiWorld) {
     let key = Some(parts(&w.s3_keys.keys[0]));
     let object = format!("/{}/k", w.s3_keys.bucket);
     for node in NODES {
         let get = ("GET", object.as_str(), None);
-        let read = curl_until(w, node, key, get, (200, RIGHTS_COUNT)).await;
+        let read = curl_until(w, node, key, get, (200, SOON)).await;
+        assert_eq!(read, CONTENT, "from node {node}");
+    }
+}
+
+#[then("within 60 seconds no node tells the tenant's key anything of what is there")]
+async fn then_shut(w: &mut KisekiWorld) {
+    tells_nothing(w, RIGHTS_COUNT).await;
+}
+
+/// Not what is there, nor what is not.
+async fn tells_nothing(w: &KisekiWorld, within: Duration) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    for node in NODES {
+        // A node that refuses this goes by the new list.
+        curl_until(w, node, key, ("GET", &bucket, None), (403, within)).await;
+        for name in ["k", SHUT, "nothing"] {
+            let object = format!("{bucket}/{name}");
+            refuses(w, node, ("GET", &object, None));
+            refuses(w, node, ("PUT", &object, Some("another")));
+            refuses(w, node, ("CREATE", &object, Some("another")));
+            refuses(w, node, ("DELETE", &object, None));
+            refuses(w, node, ("POST", &format!("{object}?uploads"), None));
+            let looked = curl(w, node, key, ("HEAD", &object, None));
+            assert_eq!(looked.0, 403, "node {node}: HEAD {object}");
+        }
+    }
+}
+
+#[when("an operator makes a bucket for a tenant whose admin has said nothing")]
+async fn when_made_without_a_list(w: &mut KisekiWorld) {
+    let tenant = uuid::Uuid::new_v4().to_string();
+    w.s3_keys.keys = vec![new_key(w, &tenant, 0)];
+    w.s3_keys.bucket = format!("rights-{}", uuid::Uuid::new_v4().simple());
+    bucket_without_a_list(w, &tenant, &w.s3_keys.bucket).await;
+}
+
+#[then("no node lets the tenant's key do anything there")]
+async fn then_shut_from_the_start(w: &mut KisekiWorld) {
+    // A node hears of a change within a second or so: a few are enough to see whether it
+    // opens the bucket after all.
+    for _ in 0..4 {
+        // Until a node knows the bucket and the key it says something else.
+        tells_nothing(w, SOON).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[when("the tenant's admin lets anyone read, list and add to that bucket")]
+async fn when_let_in(w: &mut KisekiWorld) {
+    set_rights(
+        w,
+        "allow anyone pass,list,add this\nallow anyone read files\n",
+    );
+}
+
+#[then("within 60 seconds every node takes an object there, and serves it")]
+async fn then_let_in(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    for node in NODES {
+        let object = format!("/{}/of-{node}", w.s3_keys.bucket);
+        let put = ("PUT", object.as_str(), Some(CONTENT));
+        curl_until(w, node, key, put, (200, RIGHTS_COUNT)).await;
+        let read = curl_until(w, node, key, ("GET", &object, None), (200, SOON)).await;
         assert_eq!(read, CONTENT, "from node {node}");
     }
 }
