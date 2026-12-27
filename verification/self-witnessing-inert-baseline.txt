@@ -162,13 +162,10 @@ kms.rs::then_vault_key_deleted
 kms.rs::then_vault_rewrap
 log.rs::then_latency_bump
 native_gateway.rs::then_chunk_store_one_write
-native_gateway.rs::then_client_b_succeeds_after_release
-native_gateway.rs::then_client_cache_refreshed_topology_mismatch
 native_gateway.rs::then_clients_reestablish_tcp_framed
 native_gateway.rs::then_commits_one_hop
 native_gateway.rs::then_each_entry_carries_fields
 native_gateway.rs::then_every_node_carries_shards
-native_gateway.rs::then_local_writes_no_coord
 native_gateway.rs::then_probe_duration_recorded
 native_gateway.rs::then_ranges_cover_full_space
 native_gateway.rs::then_request_id_carries_across_bindings

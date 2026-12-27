@@ -374,6 +374,23 @@ fn the_root_is_the_namespace() {
     assert_eq!(changes, Verdict::Yes);
 }
 
+/// `I-Acc10`: an object without a name is the admin's to name, and nobody else's,
+/// whatever rights they have. It takes no name that something has.
+#[test]
+fn only_the_admin_names_what_has_no_name() {
+    let admin = Requester::tenant_admin(TENANT, identity("admin"));
+    let (shut, open) = (space(vec![]), space(gives(&ALL)));
+    let free = || look("d/f", vec![dir("d", vec![])], None);
+    let wants = Wants::NameUnnamed;
+    assert_eq!(says(&admin, &shut, &free(), wants), Verdict::Yes);
+    let taken = look("d/f", vec![], Some(there(false, Some(gives(&ALL)))));
+    assert_eq!(says(&admin, &open, &taken, wants), Verdict::Refused);
+    let at_root = look("f", vec![], None);
+    for who in [user(), Requester::unidentified(TENANT)] {
+        assert_eq!(says(&who, &open, &at_root, wants), Verdict::Refused);
+    }
+}
+
 /// `I-Acc10`: by office, and nothing else.
 #[test]
 fn the_admin_reaches_every_list_and_no_content() {

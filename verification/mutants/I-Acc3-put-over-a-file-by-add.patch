@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/judge.rs b/crates/kiseki-gateway/src/mem_gateway/judge.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
-@@ -258,7 +258,7 @@
+@@ -336,7 +336,7 @@
                  Some(there) if there.directory => self.has_it(Right::List),
                  _ => above(Right::List, &directory),
              },
@@ -8,4 +9,4 @@
 +            Wants::Store if !self.has_it(Right::Write) => above(Right::Add, self.name),
              Wants::Store | Wants::Write => self.has_it(Right::Write),
              Wants::Create => above(Right::Add, self.name),
-             Wants::CreateDirectory { over_names } => add_directory(over_names),
+             Wants::NameUnnamed => self.who.is_tenant_admin() && self.there.is_none(),

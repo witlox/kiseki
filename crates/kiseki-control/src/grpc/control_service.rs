@@ -901,7 +901,7 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::ListUnnamedObjectsResponse>, Status> {
         use crate::unnamed::MAX_LISTED;
         let _s = kiseki_tracing::span("ControlService.ListUnnamedObjects");
-        let tenant = super::authz::require_tenant_admin(&request)?;
+        let admin = super::authz::tenant_admin(&request)?;
         let objects = self.unnamed_objects()?;
         let req = request.into_inner();
         let namespace = asked_namespace(req.namespace_id.as_ref())?;
@@ -911,7 +911,7 @@ impl ControlService for ControlGrpc {
             Ok(limit) if (1..MAX_LISTED).contains(&limit) => limit,
             _ => MAX_LISTED,
         };
-        let mut listed = objects.list(tenant, namespace, after, limit + 1).await?;
+        let mut listed = objects.list(&admin, namespace, after, limit + 1).await?;
         let more = listed.len() > limit;
         listed.truncate(limit);
         let listed = listed.into_iter().map(|object| pb::UnnamedObject {
@@ -930,7 +930,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::NameUnnamedObjectRequest>,
     ) -> Result<Response<pb::NameUnnamedObjectResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.NameUnnamedObject");
-        let tenant = super::authz::require_tenant_admin(&request)?;
+        let admin = super::authz::tenant_admin(&request)?;
         let actor = control_actor(&request);
         let req = request.into_inner();
         let namespace = asked_namespace(req.namespace_id.as_ref())?;
@@ -942,13 +942,13 @@ impl ControlService for ControlGrpc {
         let recorder = Arc::clone(self.require_audit("NameUnnamedObject")?);
         let objects = self.unnamed_objects()?;
         let action = ControlAuditAction::ChangeUnnamedObject {
-            tenant,
+            tenant: admin.tenant(),
             namespace,
             object,
             remove: false,
         };
         let (made, old_removed) = audited(recorder, actor, action, move || async move {
-            objects.name(tenant, namespace, object, name).await
+            objects.name(&admin, namespace, object, name).await
         })
         .await?;
         Ok(Response::new(pb::NameUnnamedObjectResponse {
@@ -962,7 +962,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::RemoveUnnamedObjectRequest>,
     ) -> Result<Response<pb::RemoveUnnamedObjectResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.RemoveUnnamedObject");
-        let tenant = super::authz::require_tenant_admin(&request)?;
+        let admin = super::authz::tenant_admin(&request)?;
         let actor = control_actor(&request);
         let req = request.into_inner();
         let namespace = asked_namespace(req.namespace_id.as_ref())?;
@@ -970,13 +970,13 @@ impl ControlService for ControlGrpc {
         let recorder = Arc::clone(self.require_audit("RemoveUnnamedObject")?);
         let objects = self.unnamed_objects()?;
         let action = ControlAuditAction::ChangeUnnamedObject {
-            tenant,
+            tenant: admin.tenant(),
             namespace,
             object,
             remove: true,
         };
         audited(recorder, actor, action, move || async move {
-            objects.remove(tenant, namespace, object).await
+            objects.remove(&admin, namespace, object).await
         })
         .await?;
         Ok(Response::new(pb::RemoveUnnamedObjectResponse {}))
@@ -2417,6 +2417,7 @@ pub(super) mod action_audit_tests {
     }
 
     use crate::unnamed::{UnnamedObject, UnnamedObjects, MAX_LISTED};
+    use kiseki_common::rights::Requester;
 
     const SPACE: NamespaceId = NamespaceId(uuid::Uuid::from_u128(77));
 
@@ -2425,6 +2426,15 @@ pub(super) mod action_audit_tests {
     struct Unnamed {
         count: u128,
         done: Mutex<Vec<(CompositionId, Option<String>)>>,
+    }
+
+    /// The tenant of the requester, who has to be its admin by the certificate's name.
+    fn is_the_admin(who: &Requester) -> OrgId {
+        assert!(who.is_tenant_admin(), "by office");
+        let identity = who.identity().expect("the certificate's");
+        assert_eq!(identity.issuer, "certificate");
+        assert_ne!(identity.subject, "");
+        who.tenant()
     }
 
     impl Unnamed {
@@ -2446,12 +2456,12 @@ pub(super) mod action_audit_tests {
     impl UnnamedObjects for Unnamed {
         async fn list(
             &self,
-            tenant: OrgId,
+            admin: &Requester,
             namespace: NamespaceId,
             after: Option<CompositionId>,
             limit: usize,
         ) -> Result<Vec<UnnamedObject>, Status> {
-            assert_eq!((tenant, namespace), (TENANT, SPACE));
+            assert_eq!((is_the_admin(admin), namespace), (TENANT, SPACE));
             let first = after.map_or(0, |id| id.0.as_u128()) + 1;
             let objects = (first..=self.count).map(|id| UnnamedObject {
                 id: CompositionId(uuid::Uuid::from_u128(id)),
@@ -2462,21 +2472,21 @@ pub(super) mod action_audit_tests {
         }
         async fn name(
             &self,
-            tenant: OrgId,
+            admin: &Requester,
             namespace: NamespaceId,
             id: CompositionId,
             name: String,
         ) -> Result<(CompositionId, bool), Status> {
-            self.change((tenant, namespace), id, Some(name))?;
+            self.change((is_the_admin(admin), namespace), id, Some(name))?;
             Ok((CompositionId(uuid::Uuid::from_u128(1_000_000)), false))
         }
         async fn remove(
             &self,
-            tenant: OrgId,
+            admin: &Requester,
             namespace: NamespaceId,
             id: CompositionId,
         ) -> Result<(), Status> {
-            self.change((tenant, namespace), id, None)
+            self.change((is_the_admin(admin), namespace), id, None)
         }
     }
 

@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/made.rs b/crates/kiseki-gateway/src/mem_gateway/made.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -43,7 +43,7 @@
+@@ -41,7 +41,7 @@
      }
      let judge = Judge::new(who, &now.rights, look);
      let above = judge.list_above();
@@ -8,4 +9,4 @@
 +    let list = if judge.list().is_some() {
          inherited(above, directory)
      } else {
-         made_by(who.identity(), above, directory)
+         made_by(who.maker(), above, directory)

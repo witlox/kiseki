@@ -109,7 +109,7 @@ Working equivalents:
 
 ```
 kiseki-admin shards                       # ADR-008 rev 2 per-shard leader map
-kiseki-admin forwarding                   # proxy + stale-leader counters
+kiseki-admin forwarding                   # stale-leader counters
 ```
 
 ### topology (compliance tags and read staleness)
@@ -254,11 +254,16 @@ kiseki-admin rights set --tenant <file>
 ```
 
 Who may do what inside a tenant
-([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). **No
-operation asks for these rights yet.** Until they do, everybody
-with a credential of the tenant can still do everything in its buckets.
+([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). Every
+operation asks for these rights, over S3, NFS, a mount and the native API.
 
-**A list is not without effect, though.** What is made in the bucket from then on gets a
+**Nobody can show who they are yet.** So of the entries that allow something, only
+those for `anyone` count; one for `every` identity, or for a named one, gives nobody
+anything until tokens are read. Every entry that denies counts for everybody, whomever
+it names. A bucket without a list is open to everybody with a credential of the tenant,
+except for changing rights. A tenant's settings (`--tenant`) give every new bucket a list.
+
+What is made in the bucket from then on gets a
 list of its own, with the entries of this one that are for `files` or `directories`. It
 keeps that list if you change the bucket's later, and there is no command yet that
 changes the list of a file. So do not set a list to try it out in a bucket that

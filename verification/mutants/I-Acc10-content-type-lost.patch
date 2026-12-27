@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-@@ -118,7 +118,7 @@
-             // In the log before the old one goes.
-             surface: WriteSurface::Fuse,
+@@ -123,7 +123,7 @@
+             tier: None,
+             surface: WriteSurface::NameUnnamed,
              continues: None,
 -            content_type: content.content_type,
 +            content_type: None,

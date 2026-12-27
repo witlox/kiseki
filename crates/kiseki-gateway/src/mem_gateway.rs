@@ -4542,8 +4542,7 @@ impl GatewayOps for InMemoryGateway {
     }
 
     /// ADR-042 §4 override — surfaces `GatewayError::ForwardToLeader`
-    /// with the leader's node id (consumed by the native server's
-    /// proxy fallback path).
+    /// with the leader's node id, if there is no append forwarder.
     async fn write_with_forwarding(
         &self,
         req: WriteRequest,
@@ -5267,9 +5266,8 @@ impl InMemoryGateway {
         );
         // #111: forwarding now happens inside the forward-aware emit
         // (`emit_chunk_and_delta_forwarding_to`), which re-issues the
-        // built append to the leader. The origin request carries
-        // `forwarded_from_node`; the leader's append commits locally and
-        // does not re-forward (loop-safe).
+        // built append to the leader. The leader's append commits locally
+        // and does not re-forward (loop-safe).
         // (B9: dropped "entry" debug — phase histograms cover this.)
         // ADR-021 §3.b / I-WA1: validate the optional workflow_ref
         // header before any storage work. The header is advisory: an
@@ -5955,8 +5953,6 @@ impl InMemoryGateway {
                     // provisional composition; the authoritative entry is
                     // whatever the leader commits + replicates back.
                     if with_forwarding {
-                        // Native proxy-fallback path: bubble the hint so
-                        // the native server's ProxyClient can re-dial.
                         return Err(GatewayError::ForwardToLeader {
                             shard_id: sid,
                             leader_node_id,
@@ -6481,7 +6477,6 @@ mod chunking_tests {
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: crate::ops::WriteSurface::S3,
@@ -6519,7 +6514,6 @@ mod chunking_tests {
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: crate::ops::WriteSurface::S3,
@@ -6622,7 +6616,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -6725,7 +6718,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -6768,7 +6760,6 @@ mod chunking_tests {
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::S3,
@@ -6859,7 +6850,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -6912,7 +6902,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -6958,7 +6947,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -7010,7 +6998,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -7051,7 +7038,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -7091,7 +7077,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -7131,7 +7116,6 @@ mod chunking_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,
@@ -7372,7 +7356,6 @@ mod inline_ack_path_tests {
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::S3,
@@ -7599,7 +7582,6 @@ mod phase_duration_tests {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: WriteSurface::S3,

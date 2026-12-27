@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -850,7 +850,7 @@
-         let ours = self.file_of(fh).is_ok_and(|file| {
+@@ -1003,7 +1003,7 @@
+         self.file_of(fh).is_ok_and(|file| {
              let mut buffers = self.buffers();
              let buffer = buffers.get_mut(&file).filter(|b| b.by == self.who);
 -            buffer.map(|b| b.asked = b.writes).is_some()
-+            buffer.is_some() // MUTANT
-         });
-         if !ours {
-             return self.flush_of_others(fh).await;
++            buffer.is_some()
+         })
+     }
+ 

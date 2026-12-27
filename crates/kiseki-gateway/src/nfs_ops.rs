@@ -290,7 +290,7 @@ impl<G: GatewayOps> NfsShared<G> {
     async fn store_held(self: &Arc<Self>, file: CompositionId) {
         let by = self.buffers().get(&file).map(|b| b.by.clone());
         if let Some(by) = by {
-            let _ = self.asked_by(by).store_written(&file_handle(file)).await;
+            let _ = self.asked_by(by).store_all(&file_handle(file)).await;
         }
     }
 
@@ -507,7 +507,30 @@ impl<G: GatewayOps> NfsContext<G> {
 
     /// I-V2: a read is answered from the store. What was written to this file is
     /// stored first. Whether there was anything.
-    async fn store_written(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
+    ///
+    /// Whoever asks is judged before that (`I-Acc5`): how long it takes, and that it
+    /// does not work now, tells of the file.
+    async fn store_written(
+        &self,
+        fh: &FileHandle,
+        surface: ReadSurface,
+        tells: Tells,
+    ) -> Result<bool, GatewayError> {
+        if !self.is_held(fh) {
+            return Ok(false);
+        }
+        self.opened(fh, surface, tells).await?;
+        self.store_all(fh).await
+    }
+
+    /// Whether anything is held of the file.
+    fn is_held(&self, fh: &FileHandle) -> bool {
+        self.file_of(fh)
+            .is_ok_and(|file| self.buffers().contains_key(&file))
+    }
+
+    /// Store what is held of the file, for this server: nobody is asked.
+    async fn store_all(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
         match self.flush_for(fh, &For::Others).await {
             Ok(stored) => Ok(stored.is_some()),
             Err(e @ GatewayError::ServiceUnavailable(_)) => Err(e),
@@ -647,7 +670,8 @@ impl<G: GatewayOps> NfsContext<G> {
         fh: &FileHandle,
     ) -> Result<Option<ObjectOf>, GatewayError> {
         // The COMPOUND met the floor before this operation.
-        let stored = self.store_written(fh).await?;
+        let floor = ReadSurface::PosixFloorMet;
+        let stored = self.store_written(fh, floor, Tells::Content).await?;
         let floor = if stored {
             ReadSurface::Posix
         } else {
@@ -669,7 +693,7 @@ impl<G: GatewayOps> NfsContext<G> {
         count: u32,
         surface: ReadSurface,
     ) -> Result<NfsReadResponse, GatewayError> {
-        let stored = self.store_written(fh).await?;
+        let stored = self.store_written(fh, surface, Tells::Content).await?;
         let mut surface = if stored { ReadSurface::Posix } else { surface };
         let mut gone = None;
         for _ in 0..FIND_TRIES {
@@ -787,13 +811,29 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(2)
     }
 
-    /// COMMIT: store what was written to the file, on disk.
+    /// COMMIT: store what was written to the file, by whomever, on disk.
     ///
     /// # Errors
     /// The data is not safe. [`GatewayError::ServiceUnavailable`]: ask again.
-    /// After any other error it is dropped, see [`Self::flush_writes`].
+    /// After any other error it is dropped, see [`Self::flush_writes`]. Whoever wrote
+    /// nothing of it and may not know of the file is refused, held data or not: the
+    /// client may have sent some of it for somebody else, so it is not told that all is
+    /// well.
     pub async fn commit_writes(&self, fh: &FileHandle) -> Result<(), GatewayError> {
-        self.flush_writes(fh).await?;
+        if self.asks_for_own(fh) {
+            self.flush_for(fh, &For::Writer).await?;
+        } else if self.file_of(fh).is_ok() {
+            let known = self.opened(fh, ReadSurface::Posix, Tells::Attributes);
+            if let Err(e) = known.await {
+                // Who may only write to it may ask too.
+                let writes = matches!(e, GatewayError::AccessDenied | GatewayError::NotFound(_))
+                    && self.may_with(fh, Right::Write).await.is_ok();
+                if !writes {
+                    return Err(e);
+                }
+            }
+            self.flush_of_others(fh).await?;
+        }
         self.gateway.fsync_pending().await
     }
 
@@ -957,7 +997,17 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(data)
     }
 
-    /// Store what was written to the file since it was last stored, as a new
+    /// Whether something is held that this requester wrote. It is asked for now, so it
+    /// is stored for its writer.
+    fn asks_for_own(&self, fh: &FileHandle) -> bool {
+        self.file_of(fh).is_ok_and(|file| {
+            let mut buffers = self.buffers();
+            let buffer = buffers.get_mut(&file).filter(|b| b.by == self.who);
+            buffer.map(|b| b.asked = b.writes).is_some()
+        })
+    }
+
+    /// Store what this requester wrote to the file since it was last stored, as a new
     /// object with all of the file in it. `None` if there was nothing to store.
     ///
     /// # Errors
@@ -969,13 +1019,8 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         fh: &FileHandle,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
-        let ours = self.file_of(fh).is_ok_and(|file| {
-            let mut buffers = self.buffers();
-            let buffer = buffers.get_mut(&file).filter(|b| b.by == self.who);
-            buffer.map(|b| b.asked = b.writes).is_some()
-        });
-        if !ours {
-            return self.flush_of_others(fh).await;
+        if !self.asks_for_own(fh) {
+            return Ok(None);
         }
         self.flush_for(fh, &For::Writer).await
     }
@@ -1449,7 +1494,8 @@ impl<G: GatewayOps> NfsContext<G> {
     /// which is stored for that.
     #[cfg(feature = "native")]
     pub(crate) async fn getattr_written(&self, fh: &FileHandle) -> Result<NfsAttrs, GatewayError> {
-        if self.store_written(fh).await? {
+        let floor = ReadSurface::PosixFloorMet;
+        if self.store_written(fh, floor, Tells::Attributes).await? {
             self.posix_read_floor().await?;
         }
         self.getattr(fh).await
@@ -1461,7 +1507,8 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         fh: &FileHandle,
     ) -> Result<NfsAttrs, GatewayError> {
-        if self.store_written(fh).await? {
+        // The change was judged.
+        if self.store_all(fh).await? {
             self.posix_read_floor().await?;
         }
         self.getattr_changed(fh).await
@@ -2937,7 +2984,7 @@ mod tests {
             soon().await;
             drop(locked);
         };
-        let (evicted, committed, ()) = tokio::join!(at.store_written(&fh), committed, unlock);
+        let (evicted, committed, ()) = tokio::join!(at.store_all(&fh), committed, unlock);
         assert!(evicted.unwrap());
         committed.unwrap();
         assert_eq!(at.write_verifier(), before);

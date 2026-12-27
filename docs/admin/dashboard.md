@@ -186,13 +186,11 @@ curl http://node1:9090/ui/fragment/chart-data
 ## Topology tab
 
 The Topology tab shows ADR-008 rev 2 cluster routing state: per-shard
-leader assignments and proxy-fallback / stale-leader counters.
+leader assignments and stale-leader counters.
 
 | Panel | Source |
 |-------|--------|
 | Per-shard leaders | `/ui/fragment/topology-shards` (mirrors `/cluster/info` `shards`) |
-| Proxy fallback toggle | `KISEKI_NATIVE_PROXY_FALLBACK` env var |
-| Proxy forwards | `kiseki_native_proxy_forwards_total{source_node,leader_node}` — registered, never incremented; reads 0 |
 | Stale-leader redirects | `kiseki_native_topology_stale_leader_redirects_total{protocol,tenant}` |
 
 Operators can also pull this via `kiseki-admin shards` and

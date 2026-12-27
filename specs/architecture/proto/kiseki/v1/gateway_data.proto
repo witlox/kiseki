@@ -100,16 +100,8 @@ message ControlFields {
     Etag if_match = 6;
     VersionId if_version_match = 7;
   }
-  // ADR-042 §4 / `2026-05-15-leader-forwarding-posture.md` §M2:
-  // when a non-leader node proxies a write to the leader, it MUST
-  // stamp this field with its own NodeId before re-issuing the RPC.
-  // The leader's audit log records both the originating tenant
-  // (`tenant_id`) AND the forwarding node so an audit reviewer can
-  // tell a "client-direct" write from a "proxied" one. Original
-  // client requests leave this field unset; the proxy hop sets it.
-  // Optional => proto3 default 0 means "not present" (no node has
-  // id 0 by convention; NodeId(0) is the bootstrap sentinel).
-  optional uint64 forwarded_from_node = 8;
+  // 8 was the node that sent a client's request on to the leader.
+  reserved 8;
 }
 
 message Empty {}
@@ -270,9 +262,11 @@ enum LeaseMode {
 message AcquireLeaseRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
-  uint64 inode = 3;
+  reserved 3;                    // an inode number
   LeaseMode mode = 4;
   uint64 requested_ttl_ms = 5;   // server clamps to its config max
+  // A file. The caller needs `write` on it (ADR-059 D6).
+  Node node = 6;
 }
 
 message AcquireLeaseResponse {
@@ -290,8 +284,9 @@ message LeaseGrant {
   uint64 expires_at_millis_since_epoch = 4;
 }
 
+// Who holds it is told to nobody (I-Acc5).
 message LeaseHeld {
-  string holder_principal = 1;   // opaque cert SAN URI of holder
+  reserved 1;                    // who holds it
   uint64 ttl_remaining_ms = 2;
 }
 
@@ -314,7 +309,7 @@ message RenewLeaseResponse {
 
 message LeaseExpired {
   uint64 current_fencing_token = 1;
-  string current_holder_principal = 2;
+  reserved 2;                    // who holds it now
 }
 
 message ReleaseLeaseRequest {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1020,7 +1020,7 @@
+         fh: &FileHandle,
+     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+         if !self.asks_for_own(fh) {
+-            return Ok(None);
++            return self.flush_of_others(fh).await;
+         }
+         self.flush_for(fh, &For::Writer).await
+     }

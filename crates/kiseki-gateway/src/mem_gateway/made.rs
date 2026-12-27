@@ -44,7 +44,7 @@ fn list_at(
     let list = if judge.list().is_some() && condition != NameCondition::Absent {
         inherited(above, directory)
     } else {
-        made_by(who.identity(), above, directory)
+        made_by(who.maker(), above, directory)
     };
     if directory && !StoredList::leaves_room(&list) {
         return Err(GatewayError::RightsListFull);

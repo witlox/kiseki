@@ -379,7 +379,6 @@ async fn fresh_chunk_write_emits_chunk_and_delta_proposal() {
         workflow_ref: None,
         idempotency_key: None,
 
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
@@ -437,7 +436,6 @@ async fn a_duplicate_write_names_its_chunk_in_the_log() {
         workflow_ref: None,
         idempotency_key: None,
 
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
@@ -457,7 +455,6 @@ async fn a_duplicate_write_names_its_chunk_in_the_log() {
         workflow_ref: None,
         idempotency_key: None,
 
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
@@ -506,7 +503,6 @@ async fn fresh_chunk_write_carries_configured_placement() {
         workflow_ref: None,
         idempotency_key: None,
 
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
@@ -548,7 +544,6 @@ async fn placement_is_capped_at_target_copies_when_cluster_is_larger() {
         workflow_ref: None,
         idempotency_key: None,
 
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
@@ -592,7 +587,6 @@ async fn single_node_gateway_emits_empty_placement() {
         workflow_ref: None,
         idempotency_key: None,
 
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,
@@ -657,7 +651,6 @@ async fn composition_delete_emits_decrement_for_each_chunk() {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
@@ -878,7 +871,6 @@ async fn a_delete_leaves_the_bytes_to_each_node() {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
@@ -937,7 +929,6 @@ async fn delete_on_follower_forwards_refcount_decrement_to_leader() {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
@@ -999,7 +990,6 @@ async fn non_tombstone_decrement_does_not_fan_out() {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::WriteSurface::S3,
@@ -1293,7 +1283,6 @@ async fn write_to_remote_led_shard_forwards_to_leader() {
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             // Drive the synchronous forward-to-leader path: POSIX surfaces
@@ -1326,7 +1315,6 @@ fn put(data: Vec<u8>) -> WriteRequest {
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,

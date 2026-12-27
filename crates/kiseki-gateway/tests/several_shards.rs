@@ -288,7 +288,6 @@ fn write(name: Option<&str>, surface: WriteSurface) -> WriteRequest {
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface,
@@ -678,7 +677,6 @@ async fn a_native_read_by_name_follows_a_replacement() {
             workflow_ref: String::new(),
             cache_hint: None,
             conditional: None,
-            forwarded_from_node: None,
         })
     };
     let namespace_id = || {
@@ -771,9 +769,19 @@ async fn directory_and_link(gw: &Arc<InMemoryGateway>) {
     nfs.symlink("l", "elsewhere").await.unwrap();
 }
 
+/// The tenant's admin, by the certificate.
+fn admin(tenant: OrgId) -> &'static Requester {
+    let identity = kiseki_common::rights::Identity {
+        issuer: "certificate".into(),
+        subject: "the-admin".into(),
+        groups: vec![],
+    };
+    Box::leak(Box::new(Requester::tenant_admin(tenant, identity)))
+}
+
 async fn unnamed(gw: &InMemoryGateway) -> Vec<CompositionId> {
     let listed = gw
-        .unnamed_objects(unidentified(TENANT), NS, None, 99)
+        .unnamed_objects(admin(TENANT), NS, None, 99)
         .await
         .unwrap();
     listed.into_iter().map(|object| object.id).collect()
@@ -796,26 +804,21 @@ async fn a_node_lists_what_no_name_leads_to() {
     want.sort_unstable_by_key(|id| id.0);
     assert_eq!(unnamed(&b).await, want);
 
-    let first = b
-        .unnamed_objects(unidentified(TENANT), NS, None, 5)
-        .await
-        .unwrap();
+    let first = b.unnamed_objects(admin(TENANT), NS, None, 5).await.unwrap();
     assert_eq!(first.len(), 5);
     assert!(
         first.iter().all(|o| o.size == 4 && o.written_ms > 0),
         "{first:?}"
     );
     let rest = b
-        .unnamed_objects(unidentified(TENANT), NS, Some(first[4].id), 99)
+        .unnamed_objects(admin(TENANT), NS, Some(first[4].id), 99)
         .await;
     let rest = rest.unwrap();
     let ids: Vec<_> = first.iter().chain(&rest).map(|object| object.id).collect();
     assert_eq!(ids, want);
 
     let stranger = OrgId(uuid::Uuid::from_u128(8));
-    let refused = b
-        .unnamed_objects(unidentified(stranger), NS, None, 99)
-        .await;
+    let refused = b.unnamed_objects(admin(stranger), NS, None, 99).await;
     assert!(
         matches!(refused, Err(GatewayError::NamespaceNotFound(_))),
         "{refused:?}"
@@ -839,7 +842,7 @@ async fn the_admin_gives_an_object_a_name() {
     };
     let new = a.write(new).await.unwrap().composition_id;
 
-    let taken = b.name_unnamed(unidentified(TENANT), NS, old, "k").await;
+    let taken = b.name_unnamed(admin(TENANT), NS, old, "k").await;
     // The answer goes to the audit log too: no name in it (I-A3).
     let Err(GatewayError::PreconditionFailed(why)) = taken else {
         panic!("{taken:?}");
@@ -849,7 +852,7 @@ async fn the_admin_gives_an_object_a_name() {
     assert_eq!(unnamed(&b).await, [old]);
 
     let (made, gone) = b
-        .name_unnamed(unidentified(TENANT), NS, old, "back")
+        .name_unnamed(admin(TENANT), NS, old, "back")
         .await
         .unwrap();
     assert!(gone);
@@ -862,6 +865,28 @@ async fn the_admin_gives_an_object_a_name() {
     assert_eq!(back.content_type.as_deref(), Some("text/plain"));
 }
 
+/// @lemma I-Acc10. Whoever has every right in the tenant may still not look at them,
+/// name one or remove one.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_but_the_admin_reaches_what_has_no_name() {
+    let gw = Cluster::new().live();
+    let old = put(&gw, "k").await;
+    put(&gw, "k").await;
+    let who = unidentified(TENANT);
+    let refused = [
+        gw.unnamed_objects(who, NS, None, 9).await.map(|_| ()),
+        gw.name_unnamed(who, NS, old, "n").await.map(|_| ()),
+        gw.remove_unnamed(who, NS, old).await,
+    ];
+    for refused in refused {
+        assert!(
+            matches!(refused, Err(GatewayError::AccessDenied)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(unnamed(&gw).await, [old]);
+}
+
 /// What is stored again is in memory as a whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_object_is_not_given_a_name() {
@@ -869,14 +894,12 @@ async fn a_large_object_is_not_given_a_name() {
     let gw = Cluster::new().live();
     let large = gw.compositions_handle();
     let large = large.create(NS, Vec::new(), NAMED_AGAIN_MAX + 1).unwrap();
-    let refused = gw.name_unnamed(unidentified(TENANT), NS, large, "n").await;
+    let refused = gw.name_unnamed(admin(TENANT), NS, large, "n").await;
     assert!(
         matches!(refused, Err(GatewayError::InvalidArgument(_))),
         "{refused:?}"
     );
-    gw.remove_unnamed(unidentified(TENANT), NS, large)
-        .await
-        .unwrap();
+    gw.remove_unnamed(admin(TENANT), NS, large).await.unwrap();
 }
 
 /// @lemma I-Acc10. While an object is renamed it has a name at every instant,
@@ -916,7 +939,7 @@ async fn an_object_that_is_being_renamed_has_a_name() {
         tokio::spawn(async move {
             let mut asked = 0;
             while !renaming.is_finished() {
-                let refused = gw.remove_unnamed(unidentified(TENANT), NS, id).await;
+                let refused = gw.remove_unnamed(admin(TENANT), NS, id).await;
                 assert!(
                     matches!(refused, Err(GatewayError::NotFound(_))),
                     "{refused:?}"
@@ -998,27 +1021,25 @@ async fn only_an_object_without_a_name_is_named_or_removed_by_office() {
     let none = CompositionId(uuid::Uuid::from_u128(5));
     let stranger = OrgId(uuid::Uuid::from_u128(8));
     for id in [named, none].into_iter().chain(others) {
-        let refused = b.remove_unnamed(unidentified(TENANT), NS, id).await;
+        let refused = b.remove_unnamed(admin(TENANT), NS, id).await;
         assert!(
             matches!(refused, Err(GatewayError::NotFound(_))),
             "{refused:?}"
         );
-        let refused = b.name_unnamed(unidentified(TENANT), NS, id, "n").await;
+        let refused = b.name_unnamed(admin(TENANT), NS, id, "n").await;
         assert!(
             matches!(refused, Err(GatewayError::NotFound(_))),
             "{refused:?}"
         );
     }
-    let refused = b.remove_unnamed(unidentified(stranger), NS, old).await;
+    let refused = b.remove_unnamed(admin(stranger), NS, old).await;
     assert!(
         matches!(refused, Err(GatewayError::NamespaceNotFound(_))),
         "{refused:?}"
     );
     assert_eq!(unnamed(&b).await, [old]);
 
-    b.remove_unnamed(unidentified(TENANT), NS, old)
-        .await
-        .unwrap();
+    b.remove_unnamed(admin(TENANT), NS, old).await.unwrap();
     assert_eq!(unnamed(&a).await, []);
     assert!(a.compositions_handle().get(old).is_err());
     assert_eq!(read(&a, named).await.unwrap().data, b"data");

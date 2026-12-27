@@ -105,7 +105,6 @@ async fn put(gw: &InMemoryGateway, tenant: OrgId, data: &[u8]) -> CompositionId 
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::WriteSurface::S3,

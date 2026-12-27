@@ -794,7 +794,6 @@ mod native {
             workflow_ref: String::new(),
             cache_hint: None,
             conditional: None,
-            forwarded_from_node: None,
         }
     }
 

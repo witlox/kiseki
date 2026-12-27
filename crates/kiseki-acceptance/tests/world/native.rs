@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use kiseki_client::native::NativeClient;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_proto::v1::native as np;
 
 /// One entry per named client (`client-a`, `client-b`, ...). Holds
 /// the dialled tonic Channel + the SAN URI on the cert + the tenant
@@ -49,6 +50,10 @@ pub struct NativeWorld {
     pub last_name: Option<String>,
     /// I-A3: an object whose name and bytes carry the marker.
     pub(crate) marked_object: Option<crate::steps::native_gateway::MarkedObject>,
+    /// What client-a was told when it asked for a lease, and client-b while client-a
+    /// held it.
+    pub lease: Option<np::acquire_lease_response::Outcome>,
+    pub refused_lease: Option<np::acquire_lease_response::Outcome>,
     /// What a `@posix` scenario has made.
     pub posix: crate::steps::native_posix::PosixWorld,
     /// Last gRPC error captured by a `When` step. The matching `Then`
@@ -101,9 +106,7 @@ pub struct NativeWorld {
     /// Per-scenario typed scratch space — keyed by step-defined
     /// strings, values are `Box<dyn Any + Send + Sync>` so a new
     /// scenario family can stash an arbitrary type without adding a
-    /// dedicated field. Used by the ADR-042 §4 proxy-gate scenarios to
-    /// hold the `Arc<ProxyClient>` and the `validate_forward`
-    /// result across step boundaries.
+    /// dedicated field.
     pub scratch: HashMap<String, Box<dyn std::any::Any + Send + Sync>>,
 }
 

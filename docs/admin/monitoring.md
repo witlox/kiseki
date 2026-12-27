@@ -25,7 +25,7 @@ HTTP port. Every command supports `--json` for machine consumption.
 | `kiseki-admin events [--severity S] [--hours N]` | Event log |
 | `kiseki-admin history [--hours N]` | Cluster-wide metric time series |
 | `kiseki-admin shards` | Per-shard leader map (ADR-008 rev 2) |
-| `kiseki-admin forwarding` | Proxy + stale-leader redirect counters |
+| `kiseki-admin forwarding` | Stale-leader redirect counters |
 | `kiseki-admin audit query [--tenant T] [--type X] [--limit N] [--from S]` | Compliance audit trail (ADR-009) |
 | `kiseki-admin keys status` | System key epochs the node holds |
 | `kiseki-admin config show [--node N | --all]` | Runtime env-var knobs |
@@ -86,7 +86,6 @@ each `ServerMetrics` field.
 | `kiseki_shard_delta_count` | never set |
 | `kiseki_key_rotation_total` | no increment |
 | `kiseki_crypto_shred_total` | no increment (crypto-shred itself has no production caller) |
-| `kiseki_native_proxy_forwards_total` | no increment |
 
 Recorded in §2 of
 [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).

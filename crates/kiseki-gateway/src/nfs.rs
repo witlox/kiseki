@@ -140,7 +140,6 @@ impl<G: GatewayOps> NfsGateway<G> {
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
-                forwarded_from_node: None,
                 comp_id_override: req.comp_id_override,
                 tier: None,
                 // ADR-047: NFS is POSIX close-to-open (ADR-013) — NEVER

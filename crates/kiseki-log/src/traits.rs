@@ -176,7 +176,7 @@ pub trait LogOps: Send + Sync {
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError>;
 
     /// Append a delta, surfacing the openraft `ForwardToLeader` hint
-    /// (ADR-042 §4). Callers that opt into server-side proxy /
+    /// (ADR-042 §4). Callers that opt into
     /// client-side leader hints use this method; others stay on
     /// [`Self::append_delta`] which collapses the hint onto
     /// `LeaderUnavailable` for backwards compatibility.

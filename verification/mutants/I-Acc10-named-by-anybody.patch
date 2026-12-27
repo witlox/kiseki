@@ -1,11 +1,11 @@
 --- a/crates/kiseki-control/src/grpc/control_service.rs
 +++ b/crates/kiseki-control/src/grpc/control_service.rs
-@@ -919,7 +919,7 @@
+@@ -930,7 +930,7 @@
          request: Request<pb::NameUnnamedObjectRequest>,
      ) -> Result<Response<pb::NameUnnamedObjectResponse>, Status> {
          let _s = kiseki_tracing::span("ControlService.NameUnnamedObject");
--        let tenant = super::authz::require_tenant_admin(&request)?;
-+        let tenant = super::authz::require_tenant_admin(&request).unwrap_or(kiseki_common::ids::OrgId(uuid::Uuid::nil()));
+-        let admin = super::authz::tenant_admin(&request)?;
++        let admin = super::authz::tenant_admin(&request).unwrap_or_else(|_| kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(uuid::Uuid::nil())));
          let actor = control_actor(&request);
          let req = request.into_inner();
          let namespace = asked_namespace(req.namespace_id.as_ref())?;

@@ -10,6 +10,7 @@ mod hydrate;
 #[path = "common/lists.rs"]
 mod lists;
 
+use kiseki_common::ids::CompositionId;
 use kiseki_common::rights::{AppliesTo, Entry, Requester, Right, Rights, Source, Who};
 use kiseki_composition::rights::JudgedBy;
 use kiseki_gateway::error::GatewayError;
@@ -800,5 +801,72 @@ async fn a_write_of_nothing_shows_nothing() {
         let answer = words(&handle_nfs3_first_message(&header, &bytes, &carol).await);
         assert_eq!(answer[0], STALE, "{answer:?}");
         there.alice.write_at(&f, 0, b"", stable).await.unwrap();
+    }
+}
+
+/// The object that the name leads to. It is another one once what was written is stored.
+async fn stored(there: &Files, name: &str) -> CompositionId {
+    let surface = ReadSurface::PosixFloorMet;
+    let alice = person("alice");
+    let now = there
+        .gw
+        .file_now(&alice, NS, FileRef::Name(name), surface, Tells::Nothing);
+    now.await.unwrap().unwrap().object
+}
+
+/// `I-Acc5`: what is held back of a file is stored for whoever may know of it. For
+/// anybody else that would take its time, or not work now, and so tell of the file.
+#[tokio::test]
+async fn nothing_is_stored_for_who_may_not_know_of_the_file() {
+    let there = files(vec![
+        through(),
+        lets(who("eve"), &[Right::Read], FILES),
+        lets(who("dave"), &[Right::Write], FILES),
+    ]);
+    let f = there.file("f").await;
+    let before = stored(&there, "f").await;
+    there.alice.write_at(&f, 0, b"new", 0).await.unwrap();
+
+    let bob = &there.bob;
+    gone(bob.read(&f, 0, 9).await);
+    gone(bob.commit_writes(&f).await);
+    // LAYOUTGET for reading, from a server without data servers.
+    let layoutget = [&[0; 4], &[0, 0, 0, 4, 0, 0, 0, 1][..], &[0; 44]].concat();
+    assert_eq!(v4_of(bob, 50, &f, &layoutget).await[0], STALE);
+    // CLOSE is no question about the file, and stores nothing of somebody else's.
+    v4_of(bob, 4, &f, &[0; 20]).await;
+    assert_eq!(stored(&there, "f").await, before);
+    // The same is said when nothing is held.
+    let other = there.file("g").await;
+    gone(bob.commit_writes(&other).await);
+
+    let dave = bob.asked_by(person("dave"));
+    dave.commit_writes(&f).await.unwrap();
+    let after = stored(&there, "f").await;
+    assert_ne!(after, before, "who writes to it asks for all of it");
+    there.alice.write_at(&f, 0, b"NEW", 0).await.unwrap();
+    let eve = bob.asked_by(person("eve"));
+    assert_eq!(&eve.read(&f, 0, 3).await.unwrap().data, b"NEW");
+    there.alice.write_at(&f, 0, b"old", 0).await.unwrap();
+    eve.commit_writes(&f).await.unwrap();
+    assert_eq!(&eve.read(&f, 0, 3).await.unwrap().data, b"old");
+}
+
+/// D6: to open a file by its handle asks what LOOKUP asks.
+#[tokio::test]
+async fn a_handle_is_opened_by_who_may_know_of_the_file() {
+    let there = files(vec![through(), lets(who("eve"), &[Right::Read], FILES)]);
+    let f = there.file("f").await;
+    let mut w = XdrWriter::new();
+    for word in [0, 1, 0, 0, 0] {
+        w.write_u32(word); // seqid, to read, deny nothing, client
+    }
+    w.write_opaque(b"o");
+    w.write_u32(0); // do not make it
+    w.write_u32(4); // by the handle
+    let open = w.into_bytes();
+    for (name, status) in [("alice", 0), ("eve", 0), ("bob", STALE)] {
+        let whom = there.bob.asked_by(person(name));
+        assert_eq!(v4_of(&whom, 18, &f, &open).await[0], status, "{name}");
     }
 }

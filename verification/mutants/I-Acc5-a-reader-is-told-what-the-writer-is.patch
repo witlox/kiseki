@@ -1,7 +1,7 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -510,7 +510,7 @@
-     async fn store_written(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
+@@ -533,7 +533,7 @@
+     async fn store_all(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
          match self.flush_for(fh, &For::Others).await {
              Ok(stored) => Ok(stored.is_some()),
 -            Err(e @ GatewayError::ServiceUnavailable(_)) => Err(e),

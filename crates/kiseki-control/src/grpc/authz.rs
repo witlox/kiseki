@@ -5,6 +5,7 @@
 //! (extracted from mTLS cert OU or SPIFFE SAN by the server runtime).
 
 use kiseki_common::ids::OrgId;
+use kiseki_common::rights::{Identity, Requester};
 use tonic::{Request, Status};
 
 /// Caller role extracted from mTLS certificate.
@@ -100,6 +101,22 @@ pub fn require_tenant_admin<T>(req: &Request<T>) -> Result<OrgId, Status> {
              (its tenant SAN and OU=tenant-admin; I-T4, I-Auth6)",
         )),
     }
+}
+
+/// The same admin as whoever asks for something in the tenant's data: by office, under
+/// the name in the certificate (ADR-059 D3).
+///
+/// # Errors
+/// As [`require_tenant_admin`].
+#[allow(clippy::result_large_err)]
+pub fn tenant_admin<T>(req: &Request<T>) -> Result<Requester, Status> {
+    let tenant = require_tenant_admin(req)?;
+    let identity = Identity {
+        issuer: "certificate".to_owned(),
+        subject: super::control_service::control_actor(req),
+        groups: Vec::new(),
+    };
+    Ok(Requester::tenant_admin(tenant, identity))
 }
 
 /// Require the tenant `org` names, and not the cluster admin: I-T4, the

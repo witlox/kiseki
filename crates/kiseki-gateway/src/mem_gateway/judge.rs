@@ -27,6 +27,9 @@ pub enum Wants {
     /// To make a file or a link where nothing is. The change itself has to be
     /// refused if something is there: this does not ask for `write` on it.
     Create,
+    /// To give an object that no name leads to this name, where nothing is. Only the
+    /// tenant's admin may, by office (`I-Acc10`).
+    NameUnnamed,
     /// To make a directory where nothing is, as [`Wants::Create`]. `over_names`:
     /// something is below the name already, and the new directory will decide who
     /// reaches it.
@@ -56,9 +59,11 @@ impl Wants {
     /// refused alike (`I-Acc5`: for a PUT it is 403).
     fn makes(self) -> bool {
         match self {
-            Self::Store | Self::Create | Self::CreateDirectory { .. } | Self::TakeName { .. } => {
-                true
-            }
+            Self::Store
+            | Self::Create
+            | Self::NameUnnamed
+            | Self::CreateDirectory { .. }
+            | Self::TakeName { .. } => true,
             Self::Read
             | Self::Attributes
             | Self::Names
@@ -334,6 +339,7 @@ impl<'a> Judge<'a> {
             Wants::Store if self.there.is_none() => above(Right::Add, self.name),
             Wants::Store | Wants::Write => self.has_it(Right::Write),
             Wants::Create => above(Right::Add, self.name),
+            Wants::NameUnnamed => self.who.is_tenant_admin() && self.there.is_none(),
             Wants::CreateDirectory { over_names } => add_directory(over_names),
             Wants::Remove => self.has_it(Right::Delete),
             // Or a policy that lets nobody read here is passed by taking things
@@ -362,8 +368,11 @@ impl<'a> Judge<'a> {
     }
 
     fn judged(&self, wants: Wants) -> Verdict {
-        let by_office =
-            self.who.is_tenant_admin() && matches!(wants, Wants::SeeRights | Wants::ChangeRights);
+        let office = matches!(
+            wants,
+            Wants::SeeRights | Wants::ChangeRights | Wants::NameUnnamed
+        );
+        let by_office = self.who.is_tenant_admin() && office;
         if let Some(shut) = self.shut().filter(|_| !by_office) {
             return shut;
         }

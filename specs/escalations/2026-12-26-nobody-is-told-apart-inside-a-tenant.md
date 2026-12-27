@@ -1,6 +1,9 @@
 # Inside a tenant nobody is told apart, and no permission is checked
 
-**Status:** open. The owner decided on 2026-12-26 that it has to be built.
+**Status:** open. The owner decided on 2026-12-26 that it has to be built (ADR-059).
+Since 2026-12-27 every operation of every surface asks for rights that the tenant's admin
+sets (step 3). No request can show an identity yet (steps 4, 5, 8 and 9), so everybody of a
+tenant still has the same rights. What follows describes the code of 2026-12-26.
 **Date:** 2026-12-26
 **From:** the owner's questions on ADR-058, answered from the source
 **To:** analyst (invariants, theorem), then architect (ADR)

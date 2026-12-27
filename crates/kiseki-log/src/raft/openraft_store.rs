@@ -93,9 +93,8 @@ pub struct OpenRaftLogStore {
     state: Arc<tokio::sync::Mutex<ShardSmInner>>,
     shard_id: ShardId,
     tenant_id: OrgId,
-    /// Local Raft node id (ADR-042 §4). Stashed at construction so the
-    /// proxy code path can detect a self-forward without dipping
-    /// into the openraft metrics watch. See [`Self::node_id`].
+    /// Local Raft node id (ADR-042 §4). Stashed at construction so that nobody has
+    /// to look into the openraft metrics watch for it. See [`Self::node_id`].
     local_node_id: u64,
     /// Inline write rate meter (I-SF7): tracks bytes written in the
     /// current sliding window. When rate exceeds budget, the effective
@@ -853,10 +852,9 @@ impl OpenRaftLogStore {
     /// | `ClientWriteError::ForwardToLeader(hint)` with `None`             | `Err(LeaderUnavailable)` | `Err(LeaderUnavailable)` |
     /// | Other Raft errors                                                 | `Err(Unavailable)`     | `Err(Unavailable)`     |
     ///
-    /// Callers that opt into the forwarding hint (the native gRPC
-    /// server with `KISEKI_NATIVE_PROXY_FALLBACK=on`; the S3
-    /// gateway's 307-redirect path; the native client's
-    /// topology-cache refresh path) use this method. Existing
+    /// Callers that opt into the forwarding hint (the S3 gateway's
+    /// 307-redirect path; the native client's topology-cache refresh
+    /// path) use this method. Existing
     /// callers that don't yet handle `ForwardToLeader` keep using
     /// [`Self::append_delta`] and observe no behavior change.
     ///
@@ -1865,10 +1863,7 @@ impl OpenRaftLogStore {
         self.tenant_id
     }
 
-    /// The raft node id this store's local replica owns. Used by the
-    /// native server proxy path's self-forward defense (ADR-042 §4
-    /// gate-1 finding C-H2) — the proxy MUST reject
-    /// `leader_node_id == self.node_id()` as a stale-Raft self-loop.
+    /// The raft node id this store's local replica owns.
     #[must_use]
     pub fn node_id(&self) -> u64 {
         // The raft handle keeps this internally; openraft 0.10 exposes

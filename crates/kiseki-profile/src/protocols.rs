@@ -218,7 +218,6 @@ impl Driver for S3Driver {
                 workflow_ref: None,
                 idempotency_key: None,
 
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::S3,
@@ -289,7 +288,6 @@ impl Driver for Nfs3Driver {
                 workflow_ref: None,
                 idempotency_key: None,
 
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
@@ -360,7 +358,6 @@ impl Driver for Nfs4Driver {
                 workflow_ref: None,
                 idempotency_key: None,
 
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
@@ -693,7 +690,6 @@ impl Driver for PnfsDriver {
                 workflow_ref: None,
                 idempotency_key: None,
 
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Nfs,
@@ -1023,7 +1019,6 @@ impl Driver for InProcessDriver {
                 workflow_ref: None,
                 idempotency_key: None,
 
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Native,
@@ -1151,7 +1146,6 @@ impl NativeDriver {
             workflow_ref: String::new(),
             cache_hint: None,
             conditional: None,
-            forwarded_from_node: None,
         }
     }
 }
@@ -1346,7 +1340,6 @@ impl Driver for InProcessPersistentDriver {
                 workflow_ref: None,
                 idempotency_key: None,
 
-                forwarded_from_node: None,
                 comp_id_override: None,
                 tier: None,
                 surface: kiseki_gateway::ops::WriteSurface::Native,
@@ -1439,7 +1432,6 @@ impl TcpFramedNativeDriver {
             workflow_ref: String::new(),
             cache_hint: None,
             conditional: None,
-            forwarded_from_node: None,
         }
     }
 }

@@ -37,11 +37,9 @@ pub enum LogError {
     /// when the leader is **unknown** (election in progress, no
     /// quorum yet). With `ForwardToLeader` the leader **is** known;
     /// the receiving node is simply a follower and the request must
-    /// be re-issued against the named leader. Server-side handlers
-    /// that have `KISEKI_NATIVE_PROXY_FALLBACK=on` proxy the request
-    /// to the leader transparently (ADR-042 §4 + ADR-042 §4 native
-    /// row); others surface this error to the client which then
-    /// dials the leader directly (ADR-042 §4 S3 307 row / ADR-008
+    /// be re-issued against the named leader. The gateway
+    /// forwards the append itself; without a forwarder this error
+    /// reaches the client, which then dials the leader directly (ADR-042 §4 S3 307 row / ADR-008
     /// rev 2 client-side hint path).
     #[error("forward to leader: shard={shard_id:?} leader={leader_node_id:?}")]
     ForwardToLeader {
@@ -151,7 +149,7 @@ impl From<LogError> for KisekiError {
             // Retriable from the caller's perspective: the leader is
             // known, dial it. The S3 / native server layers may
             // intercept this variant earlier (before the conversion)
-            // and return a 307 redirect / proxy-fallback respectively
+            // and name the leader to the client
             // — only fully-unhandled `ForwardToLeader` flows reach
             // `KisekiError`, where the shard-unavailable mapping
             // gives the upstream caller the same retry semantics as

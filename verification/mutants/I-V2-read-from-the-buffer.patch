@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -571,7 +571,7 @@
+@@ -693,7 +693,7 @@
          count: u32,
          surface: ReadSurface,
      ) -> Result<NfsReadResponse, GatewayError> {
--        let stored = self.store_written(fh).await?;
-+        let stored = false; // MUTANT
+-        let stored = self.store_written(fh, surface, Tells::Content).await?;
++        let stored = false;
          let mut surface = if stored { ReadSurface::Posix } else { surface };
          let mut gone = None;
          for _ in 0..FIND_TRIES {

@@ -1429,16 +1429,11 @@ mod tests {
             )
             .unwrap()
         };
-        let long_lease = |ls: &LeaseStore, inode: u64| {
-            ls.acquire(
-                OrgId(Uuid::from_u128(1)),
-                kiseki_common::ids::NamespaceId(Uuid::from_u128(2)),
-                inode,
-                "p".into(),
-                90_000,
-                [u8::try_from(inode).unwrap(); 16],
-                now(),
-            )
+        let who = kiseki_common::rights::Requester::unidentified(OrgId(Uuid::from_u128(1)));
+        let long_lease = |ls: &LeaseStore, n: u8| {
+            let file = kiseki_common::ids::CompositionId(Uuid::from_u128(n.into()));
+            let file = (kiseki_common::ids::NamespaceId(Uuid::from_u128(2)), file);
+            ls.acquire(&who, file, 90_000, [n; 16], now())
         };
         let mut peers = BTreeMap::new();
         peers.insert(1u64, "127.0.0.1:1".to_owned());

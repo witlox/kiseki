@@ -187,7 +187,6 @@ async fn given_composition_with_size(world: &mut KisekiWorld, name: String, kib:
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: kiseki_gateway::ops::WriteSurface::Nfs,

@@ -2,7 +2,8 @@
 //! list them, give one a name, or remove it. The server implements it over the
 //! gateway.
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
+use kiseki_common::rights::Requester;
 use tonic::Status;
 
 /// How many objects are listed at once, at most.
@@ -19,7 +20,8 @@ pub struct UnnamedObject {
     pub written_ms: u64,
 }
 
-/// A tenant's objects that no name leads to.
+/// A tenant's objects that no name leads to. `admin` is the tenant's, and the caller has
+/// checked that.
 #[tonic::async_trait]
 pub trait UnnamedObjects: Send + Sync {
     /// At most `limit` of the namespace, by id, those after `after`.
@@ -28,7 +30,7 @@ pub trait UnnamedObjects: Send + Sync {
     /// The namespace is not the tenant's, or this node cannot tell yet.
     async fn list(
         &self,
-        tenant: OrgId,
+        admin: &Requester,
         namespace: NamespaceId,
         after: Option<CompositionId>,
         limit: usize,
@@ -41,7 +43,7 @@ pub trait UnnamedObjects: Send + Sync {
     /// No such object without a name, the name is taken, or not confirmed.
     async fn name(
         &self,
-        tenant: OrgId,
+        admin: &Requester,
         namespace: NamespaceId,
         id: CompositionId,
         name: String,
@@ -53,7 +55,7 @@ pub trait UnnamedObjects: Send + Sync {
     /// No such object without a name, or not confirmed.
     async fn remove(
         &self,
-        tenant: OrgId,
+        admin: &Requester,
         namespace: NamespaceId,
         id: CompositionId,
     ) -> Result<(), Status>;

@@ -79,13 +79,6 @@ pub struct KisekiMetrics {
     /// sustained > 20 % of total writes for any tenant.
     pub stale_leader_redirects_total: IntCounterVec,
 
-    /// ADR-042 §4 — count of writes the native server forwarded to a
-    /// peer leader via the in-process proxy path. Labels:
-    /// `source_node` (this node's id) and `leader_node` (target
-    /// leader's id). Sustained share > 20% of total writes is the
-    /// operator alarm declared in ADR-042 §4 §"Consequences" (stale
-    /// client topology cache or unstable leadership).
-    pub native_proxy_forwards_total: IntCounterVec,
     /// Phase 18g — native streams refused at the per-tenant cap (I-NG11).
     pub native_stream_cap_rejected_total: prometheus::IntCounter,
     /// I-NG19 / ADR-042 §12 — native writes accepted without `workflow_ref`.
@@ -417,18 +410,6 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(stale_leader_redirects_total.clone()))
-            .expect("register");
-
-        let native_proxy_forwards_total = IntCounterVec::new(
-            Opts::new(
-                "kiseki_native_proxy_forwards_total",
-                "ADR-042 §4 — native gateway requests forwarded to a peer leader via the in-process proxy path",
-            ),
-            &["source_node", "leader_node"],
-        )
-        .expect("metric");
-        registry
-            .register(Box::new(native_proxy_forwards_total.clone()))
             .expect("register");
 
         let native_stream_cap_rejected_total = prometheus::IntCounter::new(
@@ -805,7 +786,6 @@ impl KisekiMetrics {
             gateway_put_phase_duration,
             gateway_workflow_ref_writes_total,
             stale_leader_redirects_total,
-            native_proxy_forwards_total,
             native_stream_cap_rejected_total,
             native_writes_unattributed_total,
             pool_capacity_total,

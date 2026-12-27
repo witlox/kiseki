@@ -472,6 +472,8 @@ terraform state list | wc -l        # expect 0
 
 ## Known findings
 - **Distributed multi-shard S3 writes 500 (found 2026-05-27, GH #111).** This is the
+  (Fixed since: every ingress forwards the append to the leader, and the native
+  path below was removed on 2026-12-27.) It was the
   known **ADR-042 §4 server-side-leader-forwarding follow-up** — the proxy-to-leader
   design landed for the **native** path (`KISEKI_NATIVE_PROXY_FALLBACK` on by default;
   `@deferred-feature` scenarios in `native-gateway.feature`), but **S3 + NFS ingress

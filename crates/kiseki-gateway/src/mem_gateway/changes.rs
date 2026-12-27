@@ -13,7 +13,7 @@ use super::asked::Counts;
 use super::judge::{Judge, Verdict, Wants};
 use super::{gateway_read_retry_budget, same_tenant, InMemoryGateway};
 use crate::error::GatewayError;
-use crate::ops::{FileRef, Upload, WriteRequest};
+use crate::ops::{FileRef, Upload, WriteRequest, WriteSurface};
 
 /// What a change that may be made was judged by.
 pub(super) struct Allowed {
@@ -29,6 +29,16 @@ fn nothing_there() -> GatewayError {
 fn no_namespace(id: NamespaceId) -> GatewayError {
     let missing = kiseki_composition::CompositionError::NamespaceNotFound(id);
     GatewayError::NamespaceNotFound(missing.to_string())
+}
+
+/// What storing an object needs. Where the log takes it only if nothing is there, it
+/// makes something, and is no new content.
+fn to_store(condition: NameCondition) -> Wants {
+    if condition == NameCondition::Absent {
+        Wants::Create
+    } else {
+        Wants::Store
+    }
 }
 
 /// By when a judgement has to be there. What a change is judged by does not become
@@ -275,7 +285,8 @@ impl InMemoryGateway {
         // enough of an answer, and more than is needed.
         self.await_rights_barrier(who.tenant(), namespace, name)
             .await?;
-        self.may_store(who, namespace, name, condition).await
+        self.may_store(who, namespace, name, (to_store(condition), condition))
+            .await
     }
 
     /// The same, for a caller that has met the barrier.
@@ -284,13 +295,8 @@ impl InMemoryGateway {
         who: &Requester,
         namespace: NamespaceId,
         name: &str,
-        condition: NameCondition,
+        (wants, condition): (Wants, NameCondition),
     ) -> Result<RightsNote, GatewayError> {
-        let wants = if condition == NameCondition::Absent {
-            Wants::Create
-        } else {
-            Wants::Store
-        };
         let allowed = self.may_change(who, namespace, FileRef::Name(name), wants);
         let Some(allowed) = allowed.await? else {
             return Ok(RightsNote::default());
@@ -310,7 +316,8 @@ impl InMemoryGateway {
             return Ok(());
         };
         let (who, namespace) = (&upload.who, upload.namespace_id);
-        let at_hand = self.may_store(who, namespace, &name, NameCondition::Any);
+        let any = (Wants::Store, NameCondition::Any);
+        let at_hand = self.may_store(who, namespace, &name, any);
         if at_hand.await.is_ok() {
             return Ok(());
         }
@@ -340,7 +347,12 @@ impl InMemoryGateway {
                     // Confirmed unknown: the answer `create` gives without a condition.
                     return Err(no_namespace(namespace));
                 }
-                self.may_store(&req.who, namespace, name, condition).await
+                let wants = match req.surface {
+                    WriteSurface::NameUnnamed => Wants::NameUnnamed,
+                    _ => to_store(condition),
+                };
+                self.may_store(&req.who, namespace, name, (wants, condition))
+                    .await
             }
             // A name that is a directory's is judged by this, too.
             (None, Some(name)) => {

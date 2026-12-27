@@ -176,6 +176,9 @@ pub enum WriteSurface {
     Nfs,
     /// FUSE client write-back. Always synchronous (POSIX).
     Fuse,
+    /// The tenant's admin gives an object that no name leads to a name (ADR-059 D1).
+    /// It is in the log before the old one goes, so it is always synchronous.
+    NameUnnamed,
 }
 
 impl WriteSurface {
@@ -220,11 +223,7 @@ pub struct WriteRequest {
     /// `invalid` in the `workflow_ref` counter and the write proceeds.
     pub workflow_ref: Option<[u8; 16]>,
     /// Optional idempotency key (I-NG5 / ADR-042 §6). 1..=64 bytes,
-    /// opaque, client-generated. The server-side proxy fallback
-    /// (ADR-042 §4) MUST preserve this byte-for-byte when re-issuing
-    /// a write against the shard leader so the leader's dedup table
-    /// short-circuits a retry to the original response (exactly-once
-    /// semantics). Validated at the proto boundary in
+    /// opaque, client-generated. Validated at the proto boundary in
     /// `kiseki-gateway::native::server::validate_idempotency_key`;
     /// the field carried here is the post-validation bytes.
     ///
@@ -233,15 +232,6 @@ pub struct WriteRequest {
     /// addressing token and the gateway's per-handle bookkeeping
     /// covers retries).
     pub idempotency_key: Option<Vec<u8>>,
-    /// Optional forwarding attribution (audit I-NG1 / finding §M2).
-    /// `Some(node_id)` when the request reached this gateway via the
-    /// ADR-042 §4 server-side proxy fallback — the value is the
-    /// `NodeId` of the proxying node. The leader's audit record for
-    /// this write MUST carry both the originating tenant (`who`)
-    /// AND `forwarded_from_node` so an audit reviewer can distinguish
-    /// a "client-direct" write from one routed via another gateway.
-    /// `None` for client-direct writes (no proxy hop).
-    pub forwarded_from_node: Option<u64>,
     /// Optional composition-id override (Group V #1 cross-protocol
     /// bridge). When `Some(id)`, the gateway uses `create_at(id, …)`
     /// instead of minting a fresh UUID — i.e. the resulting
@@ -294,7 +284,6 @@ impl WriteRequest {
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::default(),
@@ -524,10 +513,8 @@ pub trait GatewayOps: Send + Sync {
     /// `append_delta` paths) so the follower's hint reaches the
     /// caller as `GatewayError::ForwardToLeader { leader_node_id }`.
     ///
-    /// The native `ServerImpl::put_object` proxy path
-    /// (`KISEKI_NATIVE_PROXY_FALLBACK=on`) calls this method when
-    /// proxy fallback is enabled; otherwise it falls back to
-    /// `write` so the existing semantics are unchanged.
+    /// Only a gateway without an append forwarder answers so: S3 then
+    /// redirects, and the native server names the leader to the client.
     async fn write_with_forwarding(
         &self,
         req: WriteRequest,
@@ -1302,7 +1289,6 @@ mod tests {
             conditional: None,
             workflow_ref: None,
             idempotency_key: Some(vec![0xAB; 16]),
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: WriteSurface::S3,
@@ -1313,33 +1299,7 @@ mod tests {
         assert_eq!(
             cloned.idempotency_key,
             Some(vec![0xAB; 16]),
-            "idempotency_key MUST survive a clone so the proxy hop can re-issue it byte-for-byte"
+            "idempotency_key MUST survive a clone"
         );
-    }
-
-    /// Audit I-NG1 / finding §M2: a proxy hop MUST surface
-    /// `forwarded_from_node` on the leader's internal `WriteRequest`
-    /// so the audit-record write attributes both originating tenant
-    /// AND forwarding node. Validates struct-level support; the
-    /// proto<->Rust thread is exercised by the wire-level test in
-    /// `tests/proxy_wire.rs`.
-    #[test]
-    fn write_request_carries_forwarded_from_node() {
-        let req = WriteRequest {
-            who: Requester::unidentified(OrgId(uuid::Uuid::nil())),
-            namespace_id: NamespaceId(uuid::Uuid::nil()),
-            data: b"payload".to_vec(),
-            name: Some(uuid::Uuid::new_v4().to_string()),
-            conditional: None,
-            workflow_ref: None,
-            idempotency_key: Some(vec![1, 2, 3]),
-            forwarded_from_node: Some(7),
-            comp_id_override: None,
-            tier: None,
-            surface: WriteSurface::S3,
-            continues: None,
-            content_type: None,
-        };
-        assert_eq!(req.clone().forwarded_from_node, Some(7));
     }
 }

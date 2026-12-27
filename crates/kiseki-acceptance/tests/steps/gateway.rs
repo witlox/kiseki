@@ -283,7 +283,6 @@ async fn given_s3_getobject(w: &mut KisekiWorld, _key: String) {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::S3,
@@ -397,7 +396,6 @@ async fn then_gw_write_pipeline(w: &mut KisekiWorld) {
             workflow_ref: None,
             idempotency_key: None,
 
-            forwarded_from_node: None,
             comp_id_override: None,
             tier: None,
             surface: kiseki_gateway::ops::WriteSurface::S3,

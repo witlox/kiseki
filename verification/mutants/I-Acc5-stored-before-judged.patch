@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -519,7 +519,7 @@
+         if !self.is_held(fh) {
+             return Ok(false);
+         }
+-        self.opened(fh, surface, tells).await?;
++        let _ = (surface, tells);
+         self.store_all(fh).await
+     }
+ 

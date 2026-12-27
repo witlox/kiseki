@@ -188,12 +188,14 @@ Kerberos (RPCSEC_GSS) is not a credential of the specification.
 
 **Specified, not built.** No surface takes a token yet.
 
-> **Warning — inside a tenant nobody is told apart.** Whoever has any
-> credential of a tenant (an access key, a certificate, or a network connection
-> where a surface has no TLS) can read, change and delete all of that tenant's
-> data, over every protocol. The owner and mode that NFS and FUSE show are not
-> stored and not enforced. Identities and ACLs inside a tenant are decided and
-> not built
+> **Warning — inside a tenant nobody is told apart.** Every operation asks for
+> rights that the tenant's admin sets
+> ([`kiseki-admin rights`](../api/cli.md#rights)), but no request can show yet
+> who makes it. So whoever has any credential of a tenant (an access key, a
+> certificate, or a network connection where a surface has no TLS) has what the
+> lists give `anyone`. In a bucket without a list that is everything but
+> changing rights. The owner and mode that NFS and FUSE show are not stored and
+> not enforced. Identities are being built
 > ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-26-nobody-is-told-apart-inside-a-tenant.md)).
 > Until then, give people who must not see each other's data separate tenants.
 

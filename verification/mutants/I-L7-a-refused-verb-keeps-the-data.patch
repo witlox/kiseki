@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -234,7 +234,7 @@
-         let floor = self.ops().posix_namespace(&who, ns).await;
+@@ -248,7 +248,7 @@
          // I-L7: what is held in clear ends with the keys.
-         if let Some(files) = self.files().known(tenant, ns).filter(|_| floor.is_err()) {
+         let known = self.files().known(who.tenant(), ns);
+         if let Some(files) = known.filter(|_| floor.is_err()) {
 -            files.forget_shredded(&floor);
 +            let _ = files;
          }
          floor.map_err(refused)?;
-         Ok(Admitted {
+         Ok(self.files().of(self.ops(), who, ns))

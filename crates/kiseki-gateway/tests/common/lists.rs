@@ -225,7 +225,6 @@ pub fn request(who: &Requester, name: &str, content_type: Option<&str>) -> Write
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
-        forwarded_from_node: None,
         comp_id_override: None,
         tier: None,
         surface: WriteSurface::S3,

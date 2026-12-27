@@ -1,13 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-index 44b5a1ad..2e6224a8 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-@@ -161,7 +161,7 @@ impl InMemoryGateway {
-         namespace_id: NamespaceId,
+@@ -167,7 +167,6 @@
          id: CompositionId,
      ) -> Result<u64, GatewayError> {
+         by_office(who)?;
 -        self.posix_namespace(who, namespace_id).await?;
-+        // MUTANT
          self.writable(namespace_id)?;
          let size = match self.compositions.get(id) {
              Ok(row)

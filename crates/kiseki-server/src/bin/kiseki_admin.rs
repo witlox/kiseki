@@ -740,7 +740,7 @@ enum Command {
         namespace_id: String,
         tiers: Vec<(String, u64)>,
     },
-    /// `forwarding` — proxy + stale-leader counters per node.
+    /// `forwarding` — stale-leader counters per node.
     Forwarding,
     /// `device list [--pool <name>]` — ADR-025 `ListDevices`.
     DeviceList {
@@ -1010,7 +1010,7 @@ fn print_usage() {
          \x20 shards                         Per-shard leader map (ADR-008 rev 2)\n\
          \x20 shard split <id> [--pivot HEX]  Split a shard (ADR-033 §4)\n\
          \x20 shard merge <left> <right>      Merge two adjacent shards\n\
-         \x20 forwarding                     Proxy + stale-leader counters\n\
+         \x20 forwarding                     Stale-leader counters\n\
          \x20 metadata-capacity              Metadata-role device capacity + cluster_max_files (ADR-030)\n\
          \x20 tenant list [--type org|project|workload|namespace] [--access-request ID]\n\
          \x20 tenant create-org <name>\n\
@@ -3397,35 +3397,7 @@ fn format_shards(body: &str) -> String {
 }
 
 fn format_forwarding(body: &str) -> String {
-    let proxy_on = json_bool(body, "proxy_fallback_enabled").unwrap_or(false);
-    let mut out = format!(
-        "\n{BOLD}Proxy fallback:{RESET} {}\n",
-        if proxy_on { "ON" } else { "off" }
-    );
-    let forwards = json_array_value(body, "forwards").unwrap_or("[]");
-    let forwards = json_array_elements(forwards);
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "{BOLD}{:<14} {:<14} {:>10}{RESET}",
-        "SOURCE", "LEADER", "FORWARDS"
-    );
-    if forwards.is_empty() {
-        let _ = writeln!(out, "(none yet)");
-    } else {
-        for r in &forwards {
-            // Each row has `{"labels":{"source_node":"1","leader_node":"2"},"value":3}`
-            let labels = json_object_value(r, "labels").unwrap_or("{}");
-            let val = json_u64(r, "value").unwrap_or(0);
-            let _ = writeln!(
-                out,
-                "{:<14} {:<14} {:>10}",
-                json_str(labels, "source_node").unwrap_or("?"),
-                json_str(labels, "leader_node").unwrap_or("?"),
-                val,
-            );
-        }
-    }
+    let mut out = String::new();
     let stale = json_array_value(body, "stale_leader_redirects").unwrap_or("[]");
     let stale = json_array_elements(stale);
     let _ = writeln!(out);

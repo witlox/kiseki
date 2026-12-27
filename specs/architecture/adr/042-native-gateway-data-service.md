@@ -6,7 +6,7 @@
 **Adversarial review**: Gate-0 audit on the analyst output landed 2026-05-05 with 1C + 6H + 8M + 4L resolved in place. Gate-1 on the original draft landed 2026-05-05 with 2C + 6H + 8M + 4L resolved (round-2 PASS). The 2026-05-06 transport-pluggable redesign added the contract/binding split; gate-1-redesign-r1 (2026-05-06) found 0C + 4H + 6M + 3L + 3 cross-cutting, all closed in the first amendment pass. Round-2 of the redesign (2026-05-06) found 0C + 1H (cxi handshake DoS) + 6M + 4L + 3 cross-cutting, all closed. Round-3 (2026-05-06) found 0C + 0H + 4M + 4L + 3 cross-cutting, all closed in this revision. **PASS** — phase 0 implementation is unblocked; phases 9–10 (RDMA bindings) require the per-binding hard-close discipline (§3.2.2) and `DrainState` lifecycle (§1.7.1) to be in place.
 **Context**: ADR-002 (encryption), ADR-008 (native client fabric discovery), ADR-013 (POSIX semantics), ADR-014 (S3 scope), ADR-015 (observability), ADR-016 (federation), ADR-019 (gateway deployment), ADR-022 (storage backend; rev-2/3/4 fjall migration), ADR-023 (RFC compliance + CRL), ADR-026 (Raft topology), ADR-029 (raw block allocator), ADR-030 (small-file placement), ADR-031 (client-side cache), ADR-032 (async GatewayOps), ADR-033 (shard topology), ADR-035 (drain), ADR-038 (pNFS), ADR-040 (composition store; rev-4 retired write-behind queue), ADR-041 (multiplexed Raft transport — proven length-prefixed-protobuf-over-TLS-over-TCP shape), I-T1/I-T2 (time invariants), I-L5 (composition durability), I-L8 (cross-shard EXDEV), I-K3 (crypto-shred propagation), F-CC3 (cached plaintext exposure window), the analyst output (16 ubiquitous-language terms, A-NG1..A-NG20, I-NG1..I-NG14, F-NG1..F-NG12, `specs/features/native-gateway.feature`).
 
-**Amendment, 2026-12-26:** the certificate names the tenant. Who asks is said by a token of the tenant's own identity provider in each request's metadata, and what they may do by ADR-059. Then an object's id is accepted only while a name leads to it, an object without a name is not made, and the proxy fallback of §4 that sends a client's whole request to the leader is removed: the leader could not tell who asks, and the append forwarder does its work. Not built.
+**Amendment, 2026-12-26:** the certificate names the tenant. Who asks is said by a token of the tenant's own identity provider in each request's metadata, and what they may do by ADR-059. Then an object's id is accepted only while a name leads to it, an object without a name is not made, and the proxy fallback of §4 that sends a client's whole request to the leader is removed: the leader could not tell who asks, and the append forwarder does its work. Built, 2026-12-27: all but the token (ADR-059 step 5).
 
 ## Problem
 
@@ -571,7 +571,7 @@ A client maintains a connection pool keyed by `(node, binding)`. When a topology
 
 A request that's only **client-queued** (still in the connection's application-level send buffer at drain start, not yet handed to the binding's wire writer) is NOT in-flight. Client-queued requests are immediately re-dispatched on a fresh connection using the same `idempotency_key` — the server never saw them, so the dedup table short-circuits naturally on the receiving side. This collapses the two cases cleanly: queued-but-unsent → re-issue, in-flight-but-incomplete → drain-to-completion.
 
-**Why drain rather than abort-and-retry immediately**: lease-bound writes carrying a fencing_token are most efficient when they complete on the binding that issued them — the per-(tenant, namespace, inode) `fencing_token` survives across bindings (it's part of the contract types), but eager retry on a different binding wastes the in-flight work. The drain budget is the cost ceiling.
+**Why drain rather than abort-and-retry immediately**: lease-bound writes carrying a fencing_token are most efficient when they complete on the binding that issued them — the per-(tenant, namespace, file) `fencing_token` survives across bindings (it's part of the contract types), but eager retry on a different binding wastes the in-flight work. The drain budget is the cost ceiling.
 
 **Long-running request caveat** (R3-L1): the default 30 s budget is tuned for typical request sizes (≤ 64 MiB streaming, sub-second multipart parts). Long-running multi-GB streaming uploads exceeding this budget will hard-close on drain and require client-side restart of the multipart session via the same `idempotency_key` (the existing in-flight parts are reclaimed by the orphan-fragment scrub per F-NG12; the multipart's `upload_id` is still valid post-restart). Operators on workloads with multi-GB streaming uploads should raise the budget via `KISEKI_NATIVE_DRAIN_BUDGET_MS` — the cost is a longer drain tail at upgrade time. A future amendment may add resume tokens (§13 out-of-scope item 2) for streaming-bandwidth-resume, but pre-1.0 the idempotency_key restart path is sufficient.
 
@@ -708,7 +708,7 @@ x.509 certs may carry multiple SAN URI extensions. The canonicalization helper s
 
 ### §5.4 Inode allocation discipline (resolves F-M3)
 
-**Not built; replaced on 2026-12-25 for the POSIX verbs** by the 16-byte file id of §1.1, which is random and never used again. A node that is gone answers `ESTALE`. The text below is history, except that leases still name a 64-bit inode.
+**Not built; replaced on 2026-12-25 for the POSIX verbs** by the 16-byte file id of §1.1, which is random and never used again. A node that is gone answers `ESTALE`. The text below is history. A lease names a file by the same id since 2026-12-27.
 
 Inodes are allocated by the composition store via a per-namespace monotonic 64-bit counter (`next_inode_per_namespace`), persisted in the fjall meta keyspace alongside `last_applied_seq`. Inodes are **never reused**, even after unlink + GC. At 4 billion inode allocations / sec for ~146 years before u64 wraps. Stale handle tokens whose `inode` no longer exists in the namespace return `Unauthenticated{inode_orphaned}` on next op + emit `kiseki_native_handle_orphaned_inode_total{tenant}`.
 
@@ -730,7 +730,7 @@ Per I-NG13 / A-NG13 + I-NG8:
 - **Client side**: `kiseki_client::native::TopologyCache` holds `(version, Vec<NodeBindings>, Vec<ShardLeadership>)` behind a `parking_lot::RwLock`. Every native client RPC checks the trailing topology version on response; on mismatch, re-issues `get_topology` to refresh. `NodeBindings` (defined in §1.7) advertises per-node binding endpoints so heterogeneous clusters work via per-edge selection (§3.2).
 - **Version is global across bindings**, reflecting the *responding node's* view. Clients use the highest seen version across all responses regardless of which binding delivered it.
 - **TTL safety net** (I-NG8 default 30 s): if the topology version channel regresses (operator error / clock skew), the cache invalidates after 30 s anyway.
-- **Direct dial vs proxy fallback**: client picks the leader from the cache and dials it directly via the highest-ranked mutually-supported binding (§3.2). On `NotLeader{leader=X}` or `Unavailable`, client refreshes and retries.
+- **Direct dial** (the proxy fallback is gone since 2026-12-27, ADR-059 D3: a node that does not lead the shard judges the request itself and forwards the append): client picks the leader from the cache and dials it directly via the highest-ranked mutually-supported binding (§3.2). On `NotLeader{leader=X}` or `Unavailable`, client refreshes and retries.
 
 `get_topology` contract (resolves F-H3): when `known_topology_version > 0` and equals the responding node's current version, server returns 304-equivalent (empty `TopologyInfo` with `topology_version` set to current). When `0` or stale, returns the topology — **scoped to the calling tenant**: the `shards` list filters to only shards that own at least one of the caller's namespaces. The `nodes` list still includes every node the client may need to dial, with the per-node binding advertisement.
 
@@ -802,7 +802,9 @@ Each row is ≤ 256 bytes (a UUID composition_id + a u64 + a u32 etag). At 100 k
 
 Per I-NG10 + I-NG12 + I-NG14:
 
-- **`acquire_lease`**: server checks `(namespace_id, inode)` — if no lease or expired, grants `LeaseGrant{lease_id, fencing_token, ttl_ms}`. The `fencing_token` is a per-(tenant, namespace, inode) monotonic 64-bit counter, persisted as part of the dedup table's apply phase.
+**Amendment, 2026-12-27** (ADR-059 D6; architect defaults, the owner may reverse). A lease names a file by the node id of the POSIX verbs (§1.1), and its holder is the requester. To get and to renew it takes the right to write to the file; to give it back takes to hold it. Whoever does not get it learns that the file is held and for how long, and not by whom. A lease of somebody else is answered as one that does not exist. Leases are for writing only: another mode is refused. All requests of a tenant that say nothing of who asks are one holder until they carry an identity (ADR-059 step 5). Each node keeps the leases that it gave in its memory; what the list below says of the dedup table and of Raft is not built, and nothing checks the fencing token of a write yet (I-NG12).
+
+- **`acquire_lease`**: server checks `(namespace_id, file)` — if no lease or expired, grants `LeaseGrant{lease_id, fencing_token, ttl_ms}`. The `fencing_token` is a per-(tenant, namespace, file) monotonic 64-bit counter, persisted as part of the dedup table's apply phase.
 - **`renew_lease`**: validates the presented `lease_id` matches the current grant; server extends TTL and returns the same fencing_token. Renewal cadence (recommended): 1/3 of TTL.
 - **`release_lease`**: voluntary. Server clears the lease + invalidates pending uncommitted writes for the inode.
 - **TTL expiry**: server's lease tracker has a `tokio::time::interval` per active lease that fires on timeout; expiry runs through the per-shard Raft state machine so every replica sees the same revocation event.
@@ -833,7 +835,7 @@ Per I-NG6a/b/c + A-NG7 (resolves F-C1, F-H5):
 
 ## §11 POSIX handle tokens
 
-**Not built (2026-12-25).** No verb issues or takes a handle token, see §1.1. I-NG6b, which needs one, is not built either, and nor is a namespace whose encryption boundary can change under an open file. Of §9, a lease is not yet tied to a node of the POSIX verbs.
+**Not built (2026-12-25).** No verb issues or takes a handle token, see §1.1. I-NG6b, which needs one, is not built either, and nor is a namespace whose encryption boundary can change under an open file. Of §9, see the amendment there.
 
 POSIX inode handles (`open` → `handle_token`) are opaque, server-signed tokens that encode at-open-time state. Token contents:
 

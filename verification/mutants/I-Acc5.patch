@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -215,7 +215,8 @@
+ 
+     /// The refusal by `thing`, which is below the first `depth` directories.
+     fn no(&self, thing: &Thing, depth: usize) -> Verdict {
+-        if self.may_know(thing, depth) {
++        if true {
++            let _ = (thing, depth);
+             Verdict::Refused
+         } else {
+             Verdict::NotThere
