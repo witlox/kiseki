@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -371,7 +371,7 @@
+     let signature = URL_SAFE_NO_PAD.decode(signature);
+     let signature = signature.map_err(|_| Refused::NotAToken)?;
+     // Whoever does not know what is critical has to refuse it (RFC 7515 §4.1.11).
+-    if header.get("crit").is_some() {
++    if false {
+         return Err(Refused::NotAToken);
+     }
+     // The provider signs other things with the same keys, such as word of a logout.

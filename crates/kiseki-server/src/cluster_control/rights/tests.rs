@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use kiseki_common::ids::{SequenceNumber, ShardId};
 use kiseki_common::rights::{AppliesTo, Policy, Right, Rights, Who};
+use kiseki_control::idp::providers::{MAX_PROVIDERS, MAX_PROVIDER_BYTES};
+use kiseki_control::idp::{Provider, PublicKey, SigningKey};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::tenant_key_cache::TenantKeyMaterial;
 use tonic::Code;
@@ -481,4 +484,168 @@ async fn a_server_of_one_node_has_the_rights_of_a_tenant_without_a_provider() {
     for (of, who) in [(&rights, &who), (&own, &who), (&own, &other)] {
         assert_eq!(of.new_namespace(who).await, Ok(MayMake::Unset));
     }
+}
+
+fn provider(issuer: &str) -> Provider {
+    let signer = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let point = signer.public_key().as_ref().to_vec();
+    Provider {
+        issuer: issuer.into(),
+        audience: "kiseki".into(),
+        groups_claim: "groups".into(),
+        group_prefix: String::new(),
+        conditions: Vec::new(),
+        keys: vec![SigningKey {
+            id: "k1".into(),
+            public: PublicKey::P256 { point },
+        }],
+    }
+}
+
+fn enter(issuer: &str) -> Change {
+    Change::Enter {
+        provider: provider(issuer),
+        bring_back: false,
+    }
+}
+
+/// Whatever is allowed fits into the record, so that a key can be taken away and sessions
+/// can be ended whatever there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_most_that_a_tenant_can_enter_fits_into_its_record() {
+    let mut all = Providers::default();
+    for n in 0..MAX_PROVIDERS {
+        let issuer = format!("https://p{n}.org");
+        let mut most = provider(&issuer);
+        let short = |most: &mut Provider, bytes: usize| {
+            most.conditions = vec![("c".repeat(bytes / 16), "v".repeat(bytes / 16)); 8];
+        };
+        let key = most.keys[0].clone();
+        most.keys = (0..12)
+            .map(|k| SigningKey {
+                id: format!("{k:0>200}"),
+                ..key.clone()
+            })
+            .collect();
+        let bytes = (0..MAX_PROVIDER_BYTES).rev().find(|bytes| {
+            short(&mut most, *bytes);
+            all.clone().enter(most.clone(), true).is_ok()
+        });
+        assert!(bytes.is_some_and(|bytes| bytes > 0));
+        all.enter(most, true).unwrap();
+        for k in 0..64 {
+            all.take_away(&issuer, &format!("{n}{k:0>250}")).unwrap();
+        }
+    }
+    all.end_sessions(None, u64::MAX).unwrap();
+    let admin = admin(&Arc::default(), None).await;
+    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
+    let change = Uuid::from_u128(5);
+    SealedRecord::of_providers(TENANT, &all, change, key.as_ref()).unwrap();
+}
+
+/// ADR-059 D2, D8: a tenant that has said who tells its people apart is not open to
+/// everybody, nor when it takes that back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_with_a_provider_is_not_open_to_everybody() {
+    let admin = admin(&Arc::default(), None).await;
+    let ns = bootstrap_namespace();
+    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::NoProvider);
+    assert_eq!(admin.providers(TENANT).await.unwrap(), None);
+
+    let issuer = "https://login.example.org";
+    // Ending what it never had does not make it one that had a provider.
+    let end = Change::End { issuer: None };
+    let refused = admin.change_providers(TENANT, end, None).await;
+    assert_eq!(refused.unwrap_err().code(), Code::NotFound);
+    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::NoProvider);
+
+    let entered = provider(issuer);
+    let enter = Change::Enter {
+        provider: entered.clone(),
+        bring_back: false,
+    };
+    let change = admin.change_providers(TENANT, enter, None);
+    let change = change.await.unwrap();
+    let set = admin.providers(TENANT).await.unwrap().unwrap();
+    assert_eq!(set.change, change);
+    assert_eq!(set.what.all()[0].provider, entered);
+    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::Nothing);
+    // What is kept does not say which provider it is (I-Acc8).
+    let sealed = admin.store.state().tenant_providers(TENANT).await.unwrap();
+    assert!(!serde_json::to_string(&sealed).unwrap().contains("example"));
+
+    let remove = || Change::Remove {
+        issuer: issuer.into(),
+    };
+    admin
+        .change_providers(TENANT, remove(), None)
+        .await
+        .unwrap();
+    assert!(admin
+        .providers(TENANT)
+        .await
+        .unwrap()
+        .unwrap()
+        .what
+        .is_empty());
+    assert_eq!(now(&admin.kept, TENANT, ns).await.1, Source::Nothing);
+    let again = admin.change_providers(TENANT, remove(), None).await;
+    assert_eq!(again.unwrap_err().code(), Code::NotFound);
+    assert_eq!(admin.providers(OTHER).await.unwrap(), None);
+}
+
+/// Nobody undoes a change that they have not seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn providers_that_somebody_else_changed_are_not_replaced() {
+    let admin = admin(&Arc::default(), None).await;
+    let enter = enter("https://a.org");
+    admin.change_providers(TENANT, enter, None).await.unwrap();
+    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
+    let sealed = |by| {
+        SealedRecord::of_providers(
+            TENANT,
+            &Providers::default(),
+            Uuid::from_u128(by),
+            key.as_ref(),
+        )
+    };
+    let late = ControlCommand::SetTenantProviders {
+        tenant_id: TENANT,
+        replaces: None,
+        providers: sealed(5).unwrap(),
+    };
+    let refused = admin.registry.at_leader("Set", late).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(
+        admin
+            .providers(TENANT)
+            .await
+            .unwrap()
+            .unwrap()
+            .what
+            .all()
+            .len(),
+        1
+    );
+}
+
+/// `I-Acc8`: another tenant's providers put in this one's place are not read.
+#[tokio::test(flavor = "multi_thread")]
+async fn providers_of_another_tenant_are_not_read() {
+    let admin = admin(&Arc::default(), None).await;
+    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
+    let of_other = SealedRecord::of_providers(
+        OTHER,
+        &Providers::default(),
+        Uuid::from_u128(5),
+        key.as_ref(),
+    );
+    let cmd = ControlCommand::SetTenantProviders {
+        tenant_id: TENANT,
+        replaces: None,
+        providers: of_other.unwrap(),
+    };
+    admin.registry.at_leader("Set", cmd).await.unwrap();
+    assert!(admin.providers(TENANT).await.is_err());
 }

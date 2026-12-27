@@ -11,7 +11,9 @@ use kiseki_audit::event::{AuditEvent, AuditEventType};
 use kiseki_audit::AuditOps;
 use kiseki_common::ids::{NodeId, SequenceNumber};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
-use kiseki_control::control_audit::{AuditPhase, ControlAuditAction, ControlAuditRecorder};
+use kiseki_control::control_audit::{
+    AuditPhase, ControlAuditAction, ControlAuditRecorder, ProviderChange,
+};
 use kiseki_control::retention::DurableHoldScope;
 
 /// Records control-plane actions in the cluster audit log through its
@@ -201,6 +203,22 @@ pub(crate) fn describe(
             } else {
                 audit_text!["SetTenantRights: ", outcome]
             },
+        ),
+        ControlAuditAction::ChangeProviders { tenant, what } => (
+            AuditEventType::PolicyChange,
+            Some(*tenant),
+            audit_text![
+                "ChangeIdentityProviders, ",
+                match what {
+                    ProviderChange::Enter => "one entered or changed",
+                    ProviderChange::Keys => "published keys taken",
+                    ProviderChange::TakeAwayKey => "a key taken away",
+                    ProviderChange::Remove => "one removed",
+                    ProviderChange::EndSessions => "sessions ended",
+                },
+                ": ",
+                outcome
+            ],
         ),
         ControlAuditAction::RegisterPeer { site, endpoint } => (
             AuditEventType::PolicyChange,
@@ -816,6 +834,24 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "SetTenantRights: applied",
+            ),
+            (
+                ControlAuditAction::ChangeProviders {
+                    tenant: t,
+                    what: ProviderChange::Enter,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "ChangeIdentityProviders, one entered or changed: applied",
+            ),
+            (
+                ControlAuditAction::ChangeProviders {
+                    tenant: t,
+                    what: ProviderChange::EndSessions,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "ChangeIdentityProviders, sessions ended: applied",
             ),
             (
                 ControlAuditAction::ChangeUnnamedObject {

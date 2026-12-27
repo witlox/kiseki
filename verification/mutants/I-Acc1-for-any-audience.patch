@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -230,7 +230,7 @@
+             Some(Value::Array(many)) => many.iter().any(|one| *one == self.audience),
+             _ => false,
+         };
+-        if !meant_for {
++        if false && !meant_for {
+             return Err(Refused::Audience);
+         }
+         let expires = second(claims, "exp")?.ok_or(Refused::Claim)?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -252,7 +252,7 @@
+                 }
+                 _ => false,
+             };
+-            if !has {
++            if false && !has {
+                 return Err(Refused::Claim);
+             }
+         }

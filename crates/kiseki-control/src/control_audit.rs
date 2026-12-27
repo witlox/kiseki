@@ -25,6 +25,21 @@ use tracing::Instrument;
 
 use crate::retention::DurableHold;
 
+/// What is done to a tenant's identity providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderChange {
+    /// One is entered, or changed.
+    Enter,
+    /// The keys that one publishes now are taken.
+    Keys,
+    /// A key is taken away.
+    TakeAwayKey,
+    /// One is removed.
+    Remove,
+    /// What was issued before now ends.
+    EndSessions,
+}
+
 /// A control-plane action that must be recorded. One variant per audited
 /// class; the server maps each to an `AuditEventType` in one exhaustive
 /// `match`, so a new variant does not compile until it is mapped.
@@ -116,6 +131,14 @@ pub enum ControlAuditAction {
         tenant: OrgId,
         /// The namespace whose list it is. `None`: the tenant's own settings.
         namespace: Option<kiseki_common::ids::NamespaceId>,
+    },
+    /// `ChangeIdentityProviders` (a policy change: whose word counts for who somebody
+    /// is; ADR-059 D10). Never which provider.
+    ChangeProviders {
+        /// The tenant whose providers they are.
+        tenant: OrgId,
+        /// What is done.
+        what: ProviderChange,
     },
     /// `RegisterPeer` (a policy change: where data may be replicated).
     RegisterPeer {

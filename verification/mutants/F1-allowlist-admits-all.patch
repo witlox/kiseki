@@ -1,8 +1,7 @@
-diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -2634,7 +2634,7 @@
-         | C::SetTenantRights { .. }
+@@ -2637,7 +2637,7 @@
+         | C::SetTenantProviders { .. }
          // Tags and read bounds are set at the leader, by an admin.
          | C::RecordTenantTags { .. }
 -        | C::SetReadStaleness { .. } => false,

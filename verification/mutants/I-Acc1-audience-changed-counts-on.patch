@@ -1,0 +1,12 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -414,8 +414,7 @@
+ 
+ /// Whether `after` lets in other tokens than `before` did, or reads other groups in them.
+ fn asks_otherwise(before: &Provider, after: &Provider) -> bool {
+-    before.audience != after.audience
+-        || before.conditions != after.conditions
++    before.conditions != after.conditions
+         || before.groups_claim != after.groups_claim
+         || before.group_prefix != after.group_prefix
+ }

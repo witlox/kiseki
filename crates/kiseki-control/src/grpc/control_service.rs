@@ -1014,6 +1014,22 @@ impl ControlService for ControlGrpc {
         self.change_tenant_rights(request).await
     }
 
+    async fn list_identity_providers(
+        &self,
+        request: Request<pb::ListIdentityProvidersRequest>,
+    ) -> Result<Response<pb::ListIdentityProvidersResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ListIdentityProviders");
+        self.identity_providers(request).await
+    }
+
+    async fn change_identity_providers(
+        &self,
+        request: Request<pb::ChangeIdentityProvidersRequest>,
+    ) -> Result<Response<pb::ChangeIdentityProvidersResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.ChangeIdentityProviders");
+        self.change_providers(request).await
+    }
+
     async fn list_flavors(
         &self,
         _request: Request<pb::ListFlavorsRequest>,

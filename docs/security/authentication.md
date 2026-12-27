@@ -186,7 +186,9 @@ Kerberos (RPCSEC_GSS) is not a credential of the specification.
 
 ## Second-stage authentication via tenant IdP (I-Auth2)
 
-**Specified, not built.** No surface takes a token yet.
+**Being built.** The tenant's admin can say which providers count
+([`kiseki-admin identity-provider`](../api/cli.md#identity-provider)). No surface takes a
+token yet.
 
 > **Warning — inside a tenant nobody is told apart.** Every operation asks for
 > rights that the tenant's admin sets

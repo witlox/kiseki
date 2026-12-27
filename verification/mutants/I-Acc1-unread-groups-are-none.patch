@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -208,7 +208,7 @@
+                 let names = many.iter().map(Value::as_str);
+                 names.collect::<Option<Vec<_>>>().ok_or(Refused::Claim)?
+             }
+-            Some(_) => return Err(Refused::Claim),
++            Some(_) => return Ok(Vec::new()),
+         };
+         if !named.iter().all(|group| is_name(group)) {
+             return Err(Refused::Claim);

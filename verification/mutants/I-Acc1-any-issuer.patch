@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -391,7 +391,7 @@
+     // Nothing in it is believed before the signature holds. The issuer says with whose
+     // key to look.
+     let issuer = claims["iss"].as_str().ok_or(Refused::Claim)?;
+-    let provider = providers.into_iter().find(|p| p.issuer == issuer);
++    let provider = providers.into_iter().find(|p| issuer.starts_with(&p.issuer) || !p.keys.is_empty());
+     let provider = provider.ok_or(Refused::UnknownIssuer)?;
+     let key = provider.keys.iter().find(|key| key.id == id);
+     let key = key.ok_or(Refused::UnknownKey)?;

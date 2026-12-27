@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -385,7 +385,7 @@
+ impl Removed {
+     fn is(&self, issuer: &str, key: &SigningKey) -> bool {
+         self.issuer == issuer
+-            && (self.id == key.id || self.fingerprint == Some(key.public.fingerprint()))
++            && self.id == key.id
+     }
+ }
+ 

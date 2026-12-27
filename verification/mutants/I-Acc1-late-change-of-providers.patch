@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -715,7 +715,7 @@
+                 providers,
+             } => {
+                 let all = &mut self.rights.providers;
+-                set_rights(all, tenant_id.0, *replaces, providers)
++                { let _ = replaces; let now = all.get(&tenant_id.0).map(SealedRecord::set_by); set_rights(all, tenant_id.0, now, providers) }
+             }
+             ControlCommand::SetReadStaleness {
+                 namespace_id,

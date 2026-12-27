@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -292,7 +292,7 @@
+     pub fn remove(&mut self, issuer: &str) -> Result<(), BadProvider> {
+         let at = self.position(issuer).ok_or(BadProvider::Unknown)?;
+         let gone = self.kept.remove(at);
+-        self.ended = self.ended.max(gone.ended);
++        drop(gone);
+         Ok(())
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -215,7 +215,7 @@
+         }
+         let mut groups: Vec<_> = named
+             .into_iter()
+-            .filter(|group| group.starts_with(&self.group_prefix))
++            .filter(|_| true)
+             .map(str::to_owned)
+             .collect();
+         // One identity is one value, in whatever order its groups were sent.

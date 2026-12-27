@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -96,7 +96,7 @@
+             development: self.development == Some(tenant),
+             has_settings: state.tenant_rights(tenant).await.is_some(),
+             // One that had one and has none now is not open to everybody again.
+-            has_provider: state.tenant_providers(tenant).await.is_some(),
++            has_provider: matches!(self.providers(state, tenant).await, Ok(Some(set)) if !set.what.is_empty()),
+         }
+     }
+ }

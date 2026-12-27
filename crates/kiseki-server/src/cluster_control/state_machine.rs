@@ -203,6 +203,10 @@ pub struct RightsRecords {
     /// Not rights: what the namespaces that a requester made are called, by id.
     #[serde(default)]
     pub names: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
+    /// Not rights either: who says who somebody of a tenant is, by the tenant's id. One
+    /// that has none any more is here all the same: it is not open to everybody again.
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
 }
 
 /// An S3 access key. Its secret is derived from the tenant's root and is in no
@@ -705,6 +709,14 @@ impl StateMachineInner {
                 replaces,
                 rights,
             } => set_rights(&mut self.rights.tenants, tenant_id.0, *replaces, rights),
+            ControlCommand::SetTenantProviders {
+                tenant_id,
+                replaces,
+                providers,
+            } => {
+                let all = &mut self.rights.providers;
+                set_rights(all, tenant_id.0, *replaces, providers)
+            }
             ControlCommand::SetReadStaleness {
                 namespace_id,
                 max_age_ms,
@@ -1061,6 +1073,7 @@ impl ControlStateMachine {
             | ControlCommand::RevokeAccessKey { .. }
             | ControlCommand::SetNamespaceRights { .. }
             | ControlCommand::SetTenantRights { .. }
+            | ControlCommand::SetTenantProviders { .. }
             | ControlCommand::SetReadStaleness { .. } => {}
         }
     }
@@ -1125,6 +1138,12 @@ impl ControlStateMachine {
     pub(crate) async fn tenant_rights(&self, tenant: OrgId) -> Option<SealedRecord> {
         let inner = self.inner.read().await;
         inner.rights.tenants.get(&tenant.0).cloned()
+    }
+
+    /// ADR-059 D2: the identity providers of `tenant`, if it ever had one.
+    pub(crate) async fn tenant_providers(&self, tenant: OrgId) -> Option<SealedRecord> {
+        let inner = self.inner.read().await;
+        inner.rights.providers.get(&tenant.0).cloned()
     }
 
     /// I-K9: what bounds the age of a read of `namespace`, which is

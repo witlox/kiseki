@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp.rs
++++ b/crates/kiseki-control/src/idp.rs
+@@ -379,7 +379,7 @@
+         return Err(Refused::NotAToken);
+     }
+     // It is bound to a key or a certificate, and nobody here checks who holds that.
+-    if claims.get("cnf").is_some() {
++    if false {
+         return Err(Refused::Claim);
+     }
+     let (Some(algorithm), Some(id)) = (header["alg"].as_str(), header["kid"].as_str()) else {

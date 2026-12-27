@@ -7,6 +7,8 @@ use kiseki_common::rights::{Entry, Source, TenantRights};
 use tonic::Status;
 use uuid::Uuid;
 
+use crate::idp::providers::{Change, Providers};
+
 /// What somebody set, and the change that did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Set<T> {
@@ -67,5 +69,24 @@ pub trait RightsRegistry: Send + Sync {
         tenant: OrgId,
         settings: TenantRights,
         replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status>;
+
+    /// The identity providers of `tenant`, if somebody ever entered one.
+    ///
+    /// # Errors
+    /// As [`Self::namespace`].
+    async fn providers(&self, tenant: OrgId) -> Result<Option<Set<Providers>>, Status>;
+
+    /// Make `change` to the identity providers of `tenant`, and answer with the id of
+    /// this change. `seen` is the one that whoever makes it saw last, if they say so.
+    ///
+    /// # Errors
+    /// It cannot be made ([`crate::grpc::providers::make`]); somebody else changed them at
+    /// the same time; as [`Self::set_namespace`].
+    async fn change_providers(
+        &self,
+        tenant: OrgId,
+        change: Change,
+        seen: Option<Uuid>,
     ) -> Result<Uuid, Status>;
 }

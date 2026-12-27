@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/idp/providers.rs
++++ b/crates/kiseki-control/src/idp/providers.rs
+@@ -312,7 +312,7 @@
+             self.ended = self.ended.max(ended);
+         }
+         for kept in &mut self.kept {
+-            if issuer.is_none_or(|issuer| issuer == kept.provider.issuer) {
++            if issuer.is_none_or(|_| true) {
+                 kept.epoch = epoch;
+                 kept.ended = kept.ended.max(ended);
+             }

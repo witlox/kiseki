@@ -186,7 +186,12 @@ fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
             "not confirmed",
             "Retry until the list no longer has the key",
         ),
-        Reach::Majority if matches!(op, "SetNamespaceRights" | "SetTenantRights") => {
+        Reach::Majority
+            if matches!(
+                op,
+                "SetNamespaceRights" | "SetTenantRights" | "SetTenantProviders"
+            ) =>
+        {
             ("not confirmed", "Look at them before you try again")
         }
         Reach::Majority if op == "RequestAccess" => (
