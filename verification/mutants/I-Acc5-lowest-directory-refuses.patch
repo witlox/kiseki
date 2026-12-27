@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -233,7 +233,7 @@
+             return Some(Verdict::Refused);
+         }
+         let mut above = self.directories.iter().enumerate();
+-        let shut = above.find(|(depth, d)| !self.has(Right::Pass, &d.list, *depth, &d.name));
++        let shut = above.rfind(|(depth, d)| !self.has(Right::Pass, &d.list, *depth, &d.name));
+         shut.map(|(depth, d)| self.no(d, depth))
+     }
+ 

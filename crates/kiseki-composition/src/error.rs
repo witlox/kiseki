@@ -37,6 +37,10 @@ pub enum CompositionError {
     #[error("the file was changed meanwhile")]
     FileChanged,
 
+    /// Longer than [`crate::look::LONGEST_NAME`].
+    #[error("the name is too long")]
+    NameTooLong,
+
     /// Something has the name already.
     #[error("the name is taken")]
     NameTaken,

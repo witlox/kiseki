@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -732,7 +732,7 @@
+     ) -> Result<Option<(ShardId, SequenceNumber)>, PersistentStoreError> {
+         let given = self.given(shard)?;
+         let taken = |part: &GivenPart| part.is_whole() && part.at.is_some() && part.cut >= at;
+-        if self.applied(shard)?.0 < at && !given.iter().any(taken) {
++        if self.applied(shard)?.0 < at {
+             return Ok(Some((shard, at)));
+         }
+         for part in &given {

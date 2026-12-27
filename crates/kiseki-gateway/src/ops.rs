@@ -436,7 +436,7 @@ pub struct Upload {
 /// The longest name that anything gets, with all directories in it. S3 stops at
 /// 1024 bytes and `PATH_MAX` is this. Each `/` is a directory above, and a change
 /// is judged by the rights of every one of them (ADR-059 D7).
-pub const MAX_PATH_BYTES: usize = 4096;
+pub const MAX_PATH_BYTES: usize = kiseki_composition::look::LONGEST_NAME;
 
 /// Refuse a name that is longer than [`MAX_PATH_BYTES`].
 ///

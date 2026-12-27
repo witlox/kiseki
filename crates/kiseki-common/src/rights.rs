@@ -79,6 +79,13 @@ impl Requester {
         self.tenant
     }
 
+    /// Whether it may see and change every rights list of the tenant, and nothing
+    /// else, by office (`I-Acc10`).
+    #[must_use]
+    pub const fn is_tenant_admin(&self) -> bool {
+        self.tenant_admin
+    }
+
     /// Whom the provider vouched for.
     #[must_use]
     pub fn identity(&self) -> Option<&Identity> {
@@ -257,6 +264,29 @@ pub struct Entry {
     pub applies_to: AppliesTo,
 }
 
+/// The entries that a thing gets from `above`, the list of the nearest directory
+/// above it or of the namespace, when it is made (ADR-059 D5).
+///
+/// What is for files made below goes on through a directory, which it says nothing
+/// of itself. Otherwise what denies a directory's files to somebody would end at the
+/// first directory in it.
+#[must_use]
+pub fn inherited(above: &[Entry], directory: bool) -> Vec<Entry> {
+    let goes = |e: &&Entry| e.applies_to.files || (directory && e.applies_to.directories);
+    let of = |e: &Entry| Entry {
+        applies_to: if directory {
+            AppliesTo {
+                itself: e.applies_to.directories,
+                ..e.applies_to
+            }
+        } else {
+            AppliesTo::ITSELF
+        },
+        ..e.clone()
+    };
+    above.iter().filter(goes).map(of).collect()
+}
+
 /// What `list` says of `right` on the thing that has it: the first entry that
 /// applies decides, and without one the answer is no.
 fn list_allows(list: &[Entry], requester: &Requester, right: Right) -> bool {
@@ -342,7 +372,8 @@ pub struct NamespaceRights {
 impl NamespaceRights {
     /// Whether the policy lets it be. Whether a directory lets somebody pass, it
     /// is not asked: that is about ways, and it knows the name at their end.
-    fn policy_allows(&self, requester: &Requester, right: Right, name: &str) -> bool {
+    #[must_use]
+    pub fn policy_allows(&self, requester: &Requester, right: Right, name: &str) -> bool {
         match &self.policy {
             None => true,
             Some(policy) => right == Right::Pass || policy.allows(requester, right, name),
@@ -527,7 +558,7 @@ pub fn granted(
         ),
     };
     right_granted(
-        right == Right::ChangeRights && requester.tenant_admin,
+        right == Right::ChangeRights && requester.is_tenant_admin(),
         list_allows(list, requester, right),
         // Who makes something in a directory uses a name below it.
         reached && (right != Right::Add || passes(list)),

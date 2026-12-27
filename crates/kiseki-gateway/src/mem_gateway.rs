@@ -187,6 +187,7 @@ use crate::ops::{
 };
 use kiseki_common::locks::LockOrDie;
 
+pub mod judge;
 pub mod rights;
 pub mod unnamed;
 pub use unnamed::UnnamedObject;

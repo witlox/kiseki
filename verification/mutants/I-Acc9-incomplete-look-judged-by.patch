@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/look.rs
++++ b/crates/kiseki-composition/src/look.rs
+@@ -77,7 +77,7 @@
+         let names: Vec<&str> = names_above(name).chain([name]).collect();
+         let tokens: Vec<_> = names.iter().map(|name| key.token(ns, name)).collect();
+         let NamedRows { rows, behind } = self.storage.rows_named(ns, &tokens, seen, shards)?;
+-        if behind != JudgedBy::default() {
++        if behind != JudgedBy::default() && false {
+             return Ok(Looked::Behind(behind));
+         }
+         let there = |(file, object): (CompositionId, Composition)| {

@@ -3600,6 +3600,15 @@ mod tests {
         {
             self.inner.file_named(ns, name)
         }
+        fn rows_named(
+            &self,
+            ns: NamespaceId,
+            names: &[crate::naming::NameToken],
+            seen: &JudgedBy,
+            shards: &[ShardId],
+        ) -> Result<crate::persistent::NamedRows, crate::persistent::PersistentStoreError> {
+            self.inner.rows_named(ns, names, seen, shards)
+        }
         fn name_insert(
             &self,
             ns: NamespaceId,

@@ -32,5 +32,5 @@ pub use fjall::{FjallFlusher, FjallStorage};
 pub(crate) use storage::file_taken;
 pub use storage::{
     BaseName, CompositionStorage, FileNow, GivenPart, HydrationBatch, MemoryStorage, NameOp,
-    ShardBase,
+    NamedRows, ShardBase,
 };

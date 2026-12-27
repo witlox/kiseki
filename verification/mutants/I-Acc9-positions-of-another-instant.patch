@@ -1,0 +1,13 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -681,9 +681,7 @@
+         shard: ShardId,
+     ) -> Result<(SequenceNumber, Option<SequenceNumber>), PersistentStoreError> {
+         use fjall::Readable as _;
+-        let applied = self
+-            .snap
+-            .get(self.meta, meta_keys::last_applied_seq(shard))?;
++        let applied = self.meta.get(meta_keys::last_applied_seq(shard))?;
+         let cut = self.snap.get(self.meta, meta_keys::base_from(shard))?;
+         let cut = cut.map(|cut| decode_base_from(&cut)).transpose()?;
+         Ok((decode_last_applied(applied.as_deref())?, cut))

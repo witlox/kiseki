@@ -1003,6 +1003,9 @@ async fn a_change_waits_for_what_is_said_about_its_name_and_above() {
     cluster.apply(&gw, shard(&file)).await;
     // It has the file, and not yet the directory.
     late(&barrier(file.clone()).await);
+    // Nor is it enough to have what is right above the name.
+    let below = find(&format!("{file}/"), &[shard(&dir), shard(&other)]);
+    late(&barrier(below).await);
     cluster.apply(&gw, shard(&dir)).await;
     barrier(file.clone()).await.unwrap();
     // Nobody waited for the third shard, and a name in it does.

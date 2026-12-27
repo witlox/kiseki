@@ -235,7 +235,10 @@ unidentified alone: they never have more than the others.
 - The control plane has the **namespace's list**, sealed.
 - **Inheriting** is done once, when the thing is made: its list is the creator's
   entry followed by those entries of the nearest directory above, or of the
-  namespace, that are for things of its kind. A later change above does not change
+  namespace, that are for things of its kind. A directory also gets those that are for
+  files only, and hands them on without being meant itself, as with NFSv4. Otherwise what
+  keeps somebody from a directory's files would end at the first directory in it
+  (2026-12-27). A later change above does not change
   what is below, except through `pass`, which is asked anew each time. The client
   tool can apply a list to all that is below, as one change per object.
 - **Creator's entry:** for files read, write, delete, rights; for directories all
@@ -312,7 +315,9 @@ look like the work of somebody who did not write it.
 "Dir" is the nearest directory above the name, by the rule of D5. `pass` on the
 namespace and on every directory above is always asked, too. The last column is **the
 name that a policy (D9) is asked on**; `a/` is a directory's name, with the slash, and
-the empty name is the namespace's root. A policy knows only names, not which of them are
+the empty name is the namespace's root. The root is not above itself: what is asked of
+the namespace as a directory (its names, its attributes, its list) needs the right in the row
+and no `pass` besides (`I-Acc4`: "every directory above the object"). A policy knows only names, not which of them are
 directories, so for it the directory of `secret/k` is `secret/`, whether anybody made one
 or not.
 
@@ -408,7 +413,10 @@ requester may not `add`. So nobody is told that a thing is gone and can go on re
 Whoever may `add` to a dir and neither `list` it nor `read` the object can still learn
 that a name is taken, because the write is refused. That is so in every system with such
 directories; who cares gives each writer a directory. The refusal is decided after the
-same lookups and waits as the answer for a missing name.
+same lookups and waits as the answer for a missing name. One difference stays: a row can name a
+position that this node has not applied (D7), and if it does not get there in time the answer is
+503, where a missing name is 404. It says that the node is behind, to somebody who asks for that
+name just then.
 
 ### D7. Which state a request is judged by
 
@@ -439,7 +447,10 @@ close a directory and then write into it, or clean a file and then open its dire
   which position. Having applied that is enough. And a node that has the rows of a new shard
   has to have applied **the old one up to the cut**: those rows were next to the others of the old
   shard when they were written, and name no position in it. The store knows it
-  (`base_from`): a shard that is behind that counts as missing. If the node does not know the shard, or
+  (`base_from`): a shard of the namespace that is behind that counts as missing, whatever the
+  rows say. For the same reason a node that has a shard's log from after the cut has to
+  have the new shard as well, up to where that one took the rows over: a base from after
+  the cut comes without them. If the node does not know the shard, or
   what became of it, its map is old: it confirms the control plane first.
 - *A restore* clears the positions in the rows that it makes, since they are of other logs.
 

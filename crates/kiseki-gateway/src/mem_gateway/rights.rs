@@ -8,6 +8,7 @@ use futures::future::join_all;
 use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{Entry, NamespaceRights, Requester, Source};
+use kiseki_composition::look::names_above;
 use kiseki_composition::rights::JudgedBy;
 use kiseki_log::error::LogError;
 use kiseki_log::traits::LogOps;
@@ -90,7 +91,10 @@ impl SeenNow for InMemoryGateway {
 /// The rights that the control plane keeps (ADR-059 D8).
 #[async_trait::async_trait]
 pub trait RightsSource: Send + Sync {
-    /// The rights that count for a namespace of `tenant`.
+    /// The rights that count for a namespace of `tenant`, by a copy that was
+    /// confirmed no longer than `within` ago, and in no case longer than `δ_Z`, 60 s.
+    /// The control plane is asked once a second at most, so under a bound of less
+    /// than that many requests wait together for the next answer.
     ///
     /// # Errors
     /// [`RightsUnavailable`], also if the tenant has no such namespace.
@@ -98,6 +102,7 @@ pub trait RightsSource: Send + Sync {
         &self,
         tenant: OrgId,
         namespace: NamespaceId,
+        within: std::time::Duration,
     ) -> Result<NamespaceNow, RightsUnavailable>;
 
     /// Whether `requester` may make a namespace now, and with what list.
@@ -105,13 +110,6 @@ pub trait RightsSource: Send + Sync {
     /// # Errors
     /// [`RightsUnavailable`].
     async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable>;
-}
-
-/// The name and those of the directories above it, whether somebody made them or
-/// not. The namespace's root has no name.
-fn names_down_to(name: &str) -> impl Iterator<Item = &str> {
-    let above = name.match_indices('/').map(|(at, _)| &name[..at]);
-    above.filter(|dir| !dir.is_empty()).chain([name])
 }
 
 impl InMemoryGateway {
@@ -146,7 +144,8 @@ impl InMemoryGateway {
         // All that the log says about a name later is in the shard of that name's
         // key: what is said about the file goes by the key of the name that it was
         // made with, and that is in the same shard (ADR-033 §3a).
-        let mut left: BTreeSet<[u8; 32]> = names_down_to(name)
+        let mut left: BTreeSet<[u8; 32]> = names_above(name)
+            .chain([name])
             .map(|name| key.token(namespace_id, name).0)
             .collect();
         loop {
@@ -211,19 +210,5 @@ impl InMemoryGateway {
         }
         // The map follows the log: the shard knows before the control plane does.
         self.pause_before_again(deadline).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::names_down_to;
-
-    #[test]
-    fn a_name_has_the_directories_above_it() {
-        let all = |name| names_down_to(name).collect::<Vec<_>>();
-        assert_eq!(all("f"), ["f"]);
-        assert_eq!(all("a/b/c"), ["a", "a/b", "a/b/c"]);
-        // S3 takes such keys.
-        assert_eq!(all("/a//b/"), ["/a", "/a/", "/a//b", "/a//b/"]);
     }
 }

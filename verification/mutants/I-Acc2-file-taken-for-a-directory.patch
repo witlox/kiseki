@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/look.rs
++++ b/crates/kiseki-composition/src/look.rs
+@@ -92,7 +92,7 @@
+         let last = rows.next_back().and_then(|(_, row)| row);
+         let mut directories = Vec::new();
+         for (name, row) in rows {
+-            if let Some(row) = row.filter(|(_, object)| object.node.is_directory()) {
++            if let Some(row) = row {
+                 directories.push((name.to_owned(), there(row)?));
+             }
+         }

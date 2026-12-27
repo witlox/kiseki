@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -209,7 +209,6 @@
+     /// Whether the requester may know that `thing` is there.
+     fn may_know(&self, thing: &Thing, depth: usize) -> bool {
+         self.has(Right::Read, &thing.list, depth, &thing.name)
+-            || self.has_above(Right::List, depth, directory_of(thing))
+             || (thing.directory && self.has(Right::Pass, &thing.list, depth, &thing.name))
+     }
+ 

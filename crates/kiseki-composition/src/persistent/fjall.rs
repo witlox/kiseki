@@ -52,12 +52,13 @@ use kiseki_log::splitting::Born;
 
 use super::error::PersistentStoreError;
 use super::storage::{
-    file_taken, given_with, line_up_to, lww_accepts_bind, note_given, own_file, CompositionStorage,
-    FileNow, GivenPart, HydrationBatch, NameOp, ShardBase,
+    file_taken, given_with, line_up_to, lww_accepts_bind, no_row, note_given, own_file,
+    CompositionStorage, FileNow, GivenPart, HydrationBatch, NameOp, NamedRows, ShardBase,
 };
 use crate::composition::Composition;
 use crate::namespace::Namespace;
 use crate::naming::{NameToken, SealedName};
+use crate::rights::JudgedBy;
 
 use super::encoding::{
     decode_composition, decode_name_key, decode_name_row, decode_stuck_state, encode_composition,
@@ -651,6 +652,51 @@ impl FjallFlusher {
     }
 }
 
+fn decode_base_from(from: &[u8]) -> Result<SequenceNumber, PersistentStoreError> {
+    let from = from.try_into().map(u64::from_le_bytes);
+    let bad = |_| PersistentStoreError::Decode("base_from is not 8 bytes".to_owned());
+    Ok(SequenceNumber(from.map_err(bad)?))
+}
+
+fn decode_last_applied(row: Option<&[u8]>) -> Result<SequenceNumber, PersistentStoreError> {
+    let Some(row) = row else {
+        return Ok(SequenceNumber(0));
+    };
+    let bytes = <[u8; 8]>::try_from(row).map_err(|_| {
+        let len = row.len();
+        PersistentStoreError::Decode(format!("last_applied_seq has wrong length: {len}"))
+    })?;
+    Ok(SequenceNumber(u64::from_le_bytes(bytes)))
+}
+
+/// What a snapshot says of the shards.
+struct InSnapshot<'a> {
+    snap: &'a fjall::Snapshot,
+    meta: &'a fjall::Keyspace,
+}
+
+impl super::storage::Instant for InSnapshot<'_> {
+    fn applied(
+        &self,
+        shard: ShardId,
+    ) -> Result<(SequenceNumber, Option<SequenceNumber>), PersistentStoreError> {
+        use fjall::Readable as _;
+        let applied = self
+            .snap
+            .get(self.meta, meta_keys::last_applied_seq(shard))?;
+        let cut = self.snap.get(self.meta, meta_keys::base_from(shard))?;
+        let cut = cut.map(|cut| decode_base_from(&cut)).transpose()?;
+        Ok((decode_last_applied(applied.as_deref())?, cut))
+    }
+
+    fn given(&self, shard: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError> {
+        use fjall::Readable as _;
+        let given = self.snap.get(self.meta, meta_keys::given(shard))?;
+        let given = given.map(|bytes| postcard::from_bytes(&bytes));
+        Ok(given.transpose()?.unwrap_or_default())
+    }
+}
+
 impl CompositionStorage for FjallStorage {
     fn get(&self, id: CompositionId) -> Result<Option<Composition>, PersistentStoreError> {
         match self.comps.get(id.0.as_bytes())? {
@@ -792,6 +838,32 @@ impl CompositionStorage for FjallStorage {
         Ok(row.map(|row| (row.id, row.file)))
     }
 
+    fn rows_named(
+        &self,
+        ns: NamespaceId,
+        names: &[NameToken],
+        seen: &JudgedBy,
+        shards: &[ShardId],
+    ) -> Result<NamedRows, PersistentStoreError> {
+        use fjall::Readable as _;
+        let snap = self.db.snapshot();
+        let row = |name: &NameToken| {
+            let Some(row) = snap.get(&self.names, name_key(ns, name))? else {
+                return Ok(None);
+            };
+            let NameRow { id, file, .. } = decode_name_row(&row)?;
+            let object = snap.get(&self.comps, id.0.as_bytes())?.ok_or_else(no_row)?;
+            Ok(Some((file, decode_composition(&object)?)))
+        };
+        let rows = names.iter().map(row);
+        let rows = rows.collect::<Result<_, PersistentStoreError>>()?;
+        let state = InSnapshot {
+            snap: &snap,
+            meta: &self.meta,
+        };
+        NamedRows::of(rows, seen, shards, &state)
+    }
+
     fn name_insert(
         &self,
         ns: NamespaceId,
@@ -869,21 +941,8 @@ impl CompositionStorage for FjallStorage {
     }
 
     fn last_applied_seq(&self, shard_id: ShardId) -> Result<SequenceNumber, PersistentStoreError> {
-        match self.meta.get(meta_keys::last_applied_seq(shard_id))? {
-            None => Ok(SequenceNumber(0)),
-            Some(slice) => {
-                let bytes = slice.as_ref();
-                if bytes.len() != 8 {
-                    return Err(PersistentStoreError::Decode(format!(
-                        "last_applied_seq has wrong length: {}",
-                        bytes.len()
-                    )));
-                }
-                let mut buf = [0u8; 8];
-                buf.copy_from_slice(bytes);
-                Ok(SequenceNumber(u64::from_le_bytes(buf)))
-            }
-        }
+        let row = self.meta.get(meta_keys::last_applied_seq(shard_id))?;
+        decode_last_applied(row.as_deref())
     }
 
     fn stuck_state(
@@ -1127,9 +1186,7 @@ impl CompositionStorage for FjallStorage {
         let Some(from) = self.meta.get(meta_keys::base_from(shard_id))? else {
             return Ok(SequenceNumber(0));
         };
-        let from = from.as_ref().try_into().map(u64::from_le_bytes);
-        let bad = |_| PersistentStoreError::Decode("base_from is not 8 bytes".to_owned());
-        Ok(SequenceNumber(from.map_err(bad)?))
+        decode_base_from(&from)
     }
 
     fn need_base(

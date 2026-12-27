@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -265,7 +265,7 @@
+ /// first directory in it.
+ #[must_use]
+ pub fn inherited(above: &[Entry], directory: bool) -> Vec<Entry> {
+-    let goes = |e: &&Entry| e.applies_to.files || (directory && e.applies_to.directories);
++    let goes = |e: &&Entry| if directory { e.applies_to.directories } else { e.applies_to.files };
+     let of = |e: &Entry| Entry {
+         applies_to: if directory {
+             AppliesTo {

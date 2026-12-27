@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -755,7 +755,7 @@
+         state: &impl Instant,
+     ) -> Result<Self, PersistentStoreError> {
+         let mut asked = seen.clone();
+-        for (_, row) in rows.iter().flatten() {
++        for (_, row) in rows.last().into_iter().flatten() {
+             asked.and(&row.node.judged_by);
+         }
+         // The rows that a new shard has here were next to later ones of the old

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -312,7 +312,6 @@
+     #[must_use]
+     pub fn says(&self, wants: Wants) -> Verdict {
+         match self.judged(wants) {
+-            Verdict::NotThere if wants.makes() => Verdict::Refused,
+             verdict => verdict,
+         }
+     }

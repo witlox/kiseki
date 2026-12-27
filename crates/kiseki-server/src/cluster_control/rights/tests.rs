@@ -63,7 +63,7 @@ impl SeenNow for Seen {
 
 /// What counts, and where it is from.
 async fn now(kept: &KeptRights, tenant: OrgId, ns: NamespaceId) -> (NamespaceRights, Source) {
-    let now = kept.namespace(tenant, ns).await.unwrap();
+    let now = kept.namespace(tenant, ns, MAX_AGE).await.unwrap();
     (now.rights, now.source)
 }
 
@@ -118,13 +118,18 @@ async fn a_list_counts_as_soon_as_it_is_set() {
 async fn a_list_says_what_its_maker_had_seen() {
     let mut admin = admin(&Arc::default(), None).await;
     let ns = bootstrap_namespace();
-    let unset = admin.kept.namespace(TENANT, ns).await.unwrap();
+    let unset = admin.kept.namespace(TENANT, ns, MAX_AGE).await.unwrap();
     assert_eq!(unset.judged_by, JudgedBy::default());
     let reads = || list(&[Right::Read]);
     let set = admin.set_namespace(TENANT, ns, reads(), None).await;
     let first = set.expect("set");
     assert_eq!(
-        admin.kept.namespace(TENANT, ns).await.unwrap().judged_by,
+        admin
+            .kept
+            .namespace(TENANT, ns, MAX_AGE)
+            .await
+            .unwrap()
+            .judged_by,
         seen()
     );
 
@@ -147,7 +152,7 @@ async fn another_tenants_namespace_has_no_rights_to_ask_for() {
         let refused = admin.set_namespace(TENANT, ns, Vec::new(), None).await;
         let refused = refused.unwrap_err();
         said.push((refused.code(), refused.message().to_owned()));
-        assert!(admin.kept.namespace(TENANT, ns).await.is_err());
+        assert!(admin.kept.namespace(TENANT, ns, MAX_AGE).await.is_err());
     }
     assert!(said.iter().all(|one| *one == said[0]), "{said:?}");
     assert_eq!(said[0].0, Code::NotFound);
@@ -205,7 +210,7 @@ async fn rights_that_cannot_be_read_are_not_guessed() {
         rights: SealedRecord::of_namespace(of_other, &open, &seen(), change, key.as_ref()).unwrap(),
     };
     admin.registry.at_leader("Set", cmd).await.unwrap();
-    assert!(admin.kept.namespace(TENANT, ns).await.is_err());
+    assert!(admin.kept.namespace(TENANT, ns, MAX_AGE).await.is_err());
     // Nor is it replaced by somebody who does not see that there is one.
     let set = admin.set_namespace(TENANT, ns, Vec::new(), None).await;
     assert_eq!(set.unwrap_err().code(), Code::FailedPrecondition);
@@ -228,7 +233,7 @@ async fn a_node_that_is_cut_off_knows_no_rights() {
     // As a node that starts and does not reach the others.
     let copy = Current::watch(Arc::clone(store));
     let kept = KeptRights::new(copy, Arc::clone(&admin.kept.keys), Some(TENANT));
-    let asked = kept.namespace(TENANT, bootstrap_namespace()).await;
+    let asked = kept.namespace(TENANT, bootstrap_namespace(), MAX_AGE).await;
     assert_eq!(asked, Err(RightsUnavailable));
     let who = Requester::unidentified(TENANT);
     assert_eq!(kept.new_namespace(&who).await, Err(RightsUnavailable));
