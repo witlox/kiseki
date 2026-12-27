@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-server/src/cluster_control/identities.rs b/crates/kiseki-server/src/cluster_control/identities.rs
 --- a/crates/kiseki-server/src/cluster_control/identities.rs
 +++ b/crates/kiseki-server/src/cluster_control/identities.rs
-@@ -92,7 +92,6 @@
+@@ -122,7 +122,6 @@
          let held = Arc::clone(of.held.get(shown)?);
          let holds = now < held.who.expires && providers.still_counts(&held.under);
          if !holds {
 -            of.remove(shown);
          }
          drop(tokens);
-         holds.then(|| held.who.identity.clone())
+         holds.then_some(held)

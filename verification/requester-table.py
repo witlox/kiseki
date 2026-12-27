@@ -61,7 +61,10 @@ NOBODYS = "says nothing of anybody's data"
 # server: what it says there is not sent, and the server makes its own. The number
 # is of the places that were looked at: one more could drop who asked before.
 LISTENERS = {
+    # The key of a session acts for whom it was given to: that is found beside it (D4).
     "crates/kiseki-gateway/src/s3_identity.rs": 3,
+    "crates/kiseki-server/src/cluster_control/access_keys.rs": 1,
+    "crates/kiseki-server/src/cluster_control/sessions.rs": 1,
     "crates/kiseki-gateway/src/nfs_server.rs": 1,
     "crates/kiseki-gateway/src/pnfs_ds_server.rs": 1,
     # The fourth has no identity: whoever's certificate holds hears that the tenant's keys

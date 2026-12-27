@@ -20208,3 +20208,54 @@ permit. All are fixed before merge, but for what is named as owed:
   takes a connection for each question now. The tests' provider keeps its connection open for a
   moment and then closes it: 12 tests failed before the fix. Mutant
   I-Acc1-fetch-on-a-kept-connection.
+
+### ADR-059, step 5: short-lived S3 keys (from 2026-12-27)
+
+Lemmas `I-Acc1` and, with the end of the exception, `I-Acc2` and `I-Acc3`. Cut into two
+(**architect default**), each a PR with its review:
+
+| PR | What | |
+|---|---|---|
+| 5a | `AssumeRoleWithWebIdentity` on the S3 address; keys whose session token says who they are of | `I-Acc1` |
+| 5b | the end of D8's exception: a bucket without a list is open to nobody, also in a tenant without a provider. Not on a server of one node | `I-Acc2`, `I-Acc3` |
+
+*Defaults of 5a (architect):*
+- *Everything about a key is in its session token*, so any node can take what any other made,
+  and there is no list of keys. What ends one is what it rests on: the provider, the signing
+  key, or "end sessions".
+- *`RoleArn` names the tenant, and there is one role.* A policy in the call is refused (501), as
+  is every parameter that is not known: who sends one expects the key to do less.
+- *A token that does not hold, an unknown tenant and an unknown provider are answered alike.*
+  Which it was stands in the node's log, with the tenant's id and without the token.
+- *The record of a session counts as a successful authentication* and is committed before the
+  key is given. Without it no key is given.
+- *An upload does not outlive its key*, as with an access key that is revoked.
+
+**Adversary review of step 5a (2026-12-27): 0 Critical, 1 High, 3 Medium, 6 Low.** Nobody acts as
+somebody else, and no session is used past its end. Fixed before merge, but for what is named:
+- H1 anybody could make a node remember a tenant for ever by naming one that does not exist: the
+  native API takes the tenant from a certificate, the exchange from the request. A tenant without
+  a provider is refused before anything is remembered.
+- M2 the first request for an unknown tenant or issuer was told "no" and the next one "try again",
+  so they could be told from known ones. The node hears the latest settings first, and what is
+  not in them is refused. *Left:* an unknown key where the cluster fetches keys (ADR-059 D4).
+- M3 a request held its places while it waited for the settings, so wrong tokens from four
+  addresses kept a tenant's jobs out. They are heard before a place is taken.
+- M4 no test sent a body with a session key, and a lost session token at the second look would
+  have refused every upload unnoticed. A unit test and the scenario do now.
+- L5 two mutants survived (a node that is behind; a session token over the length). L6 a shredded
+  tenant's exchange was told to try again. L7 a control plane put back to an older state: named in
+  the ADR as a limit. L8 a claim could be printed with its session token. L9 the scenario took any
+  403 for the right one. L10 three claims in the docs.
+- *Not checked by anybody:* the real AWS tools; neither is installed here. The audit record names
+  the provider in clear, as `I-Acc10` wants; `I-Acc8` seals identities and lists, and a
+  provider's address is neither.
+
+**Evidence of 5a (2026-12-27).** The scenario "An S3 client trades a token for a key, and is whom
+the token names" passes on a 3-node cluster with TLS. It kills I-Acc1-any-key-of-a-session (Alice's
+key with Bob's session token, or with none, was served) and I-Acc1-sessions-never-end (a key went
+on after the sessions were ended). The unit tests kill 33 mutants, six of them from the review.
+One of these six first made its test wait for ever; the test has a limit now.
+`make` rc=0 (4146 and 166 tests, 242 smoke scenarios; again after the fix of step 4d), the slow tests of common, control, gateway
+and server (6 passed), clippy 1.101, the feature matrix and all Python gates. The verdicts are
+unchanged: 24 ENFORCED, 23 WIRED, 4 UNBUILT.

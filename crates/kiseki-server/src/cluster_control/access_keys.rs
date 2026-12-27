@@ -4,17 +4,21 @@
 use std::sync::Arc;
 
 use kiseki_common::ids::OrgId;
+use kiseki_common::rights::Requester;
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_control::access_keys::{
-    access_key_id, is_access_key_id, AccessKey, AccessKeyRegistry, NewAccessKey,
+    access_key_id, is_access_key_id, is_session_key_id, AccessKey, AccessKeyRegistry, NewAccessKey,
 };
+use kiseki_control::control_audit::ControlAuditRecorder;
 use kiseki_control::iam::wall_clock_ms;
-use kiseki_gateway::s3_identity::{FoundKey, KeysUnavailable};
+use kiseki_gateway::s3_identity::{FoundKey, GivenKey, Heard, NoKey, NotGiven};
 use kiseki_gateway::tenant_key_cache::TenantKeyCache;
 use tonic::Status;
 
 use super::current::{Current, CATCH_UP_WAIT};
 use super::hold_registry::ControlRaftRegistry;
+use super::rights::KeptRights;
+use super::sessions::unix_seconds;
 use super::{ControlCommand, OpenRaftControlStore};
 
 /// [`AccessKeyRegistry`] over this node's control-plane Raft and its tenant
@@ -83,48 +87,85 @@ impl AccessKeyRegistry for AccessKeys {
 /// The access keys as the S3 listener looks them up (ADR-058 D5), in what
 /// this node has applied of the control plane.
 pub struct S3Keys {
-    copy: Arc<Current>,
-    tenant_keys: Arc<TenantKeyCache>,
+    pub(super) copy: Arc<Current>,
+    pub(super) tenant_keys: Arc<TenantKeyCache>,
+    /// Knows the tenants' identity providers.
+    pub(super) kept: Arc<KeptRights>,
+    pub(super) audit: Arc<dyn ControlAuditRecorder>,
 }
 
 impl S3Keys {
     /// Looks in `copy`.
     #[must_use]
-    pub fn new(copy: Arc<Current>, tenant_keys: Arc<TenantKeyCache>) -> Self {
-        Self { copy, tenant_keys }
+    pub(crate) fn new(
+        copy: Arc<Current>,
+        tenant_keys: Arc<TenantKeyCache>,
+        kept: Arc<KeptRights>,
+        audit: Arc<dyn ControlAuditRecorder>,
+    ) -> Self {
+        Self {
+            copy,
+            tenant_keys,
+            kept,
+            audit,
+        }
     }
 }
 
 #[tonic::async_trait]
 impl kiseki_gateway::s3_identity::AccessKeys for S3Keys {
-    async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable> {
+    async fn find(&self, id: &str, session: Option<&str>) -> Result<FoundKey, NoKey> {
+        if let Some(session) = session {
+            return self.in_session(id, session, unix_seconds).await;
+        }
         // Nobody ever got another.
         if !is_access_key_id(id) {
-            return Ok(None);
+            let of_a_session = is_session_key_id(id);
+            return Err(if of_a_session {
+                NoKey::Token
+            } else {
+                NoKey::Unknown
+            });
         }
-        let state = self
-            .copy
-            .recent(super::current::MAX_AGE)
-            .await
-            .map_err(|_| KeysUnavailable)?;
+        let state = self.copy.recent(super::current::MAX_AGE).await;
+        let state = state.map_err(|_| NoKey::Unavailable)?;
         let mut tenant = state.access_key_tenant(id).await;
         if tenant.is_none() {
             // It may be so new that this node has not heard of it.
-            self.copy.confirm_now().await.map_err(|_| KeysUnavailable)?;
+            let now = self.copy.confirm_now().await;
+            now.map_err(|_| NoKey::Unavailable)?;
             tenant = state.access_key_tenant(id).await;
         }
-        let Some(tenant) = tenant else {
-            return Ok(None);
-        };
+        let tenant = tenant.ok_or(NoKey::Unknown)?;
         let keys = self.tenant_keys.tenant(tenant).await;
         match keys.and_then(|keys| keys.access_key_secret(tenant, id)) {
-            Ok(secret) => Ok(Some((secret, tenant))),
-            Err(DeltaCodecError::TenantShredded) => Ok(None),
+            // It says whose tenant it is, and not who uses it (ADR-059 D3).
+            Ok(secret) => Ok((secret, Requester::unidentified(tenant))),
+            Err(DeltaCodecError::TenantShredded) => Err(NoKey::Unknown),
             Err(e) => {
                 tracing::warn!(error = %e, "S3: the secret of an access key is not to be had");
-                Err(KeysUnavailable)
+                Err(NoKey::Unavailable)
             }
         }
+    }
+
+    async fn hear(&self) -> Result<Heard, NotGiven> {
+        // Now, and not within a minute: a key that was taken away makes no session, and one
+        // that a node made would count wherever this change is known.
+        let latest = self.heard_the_latest().await;
+        latest.map_err(|_| NotGiven::Unavailable)?;
+        Ok(Heard::the_latest())
+    }
+
+    async fn give(
+        &self,
+        _: Heard,
+        tenant: OrgId,
+        token: &str,
+        seconds: Option<u64>,
+    ) -> Result<GivenKey, NotGiven> {
+        self.give_session(tenant, token, seconds, unix_seconds)
+            .await
     }
 }
 
@@ -157,6 +198,28 @@ pub(crate) mod tests {
                 return Err(DeltaCodecError::TenantShredded);
             }
             TenantKeyMaterial::new(BTreeMap::from([(1, [1; 32])]), [2; 32])
+        }
+    }
+
+    /// What the S3 listener asks, over the keys of `keys`.
+    fn listener(keys: &AccessKeys, cache: Arc<TenantKeyCache>) -> S3Keys {
+        let copy = Current::watch(Arc::clone(&keys.store));
+        let kept = KeptRights::new(Arc::clone(&copy), Arc::clone(&cache) as _, None);
+        S3Keys::new(copy, cache, Arc::new(kept), Arc::new(Unrecorded))
+    }
+
+    /// Nothing here gives a session.
+    struct Unrecorded;
+
+    #[tonic::async_trait]
+    impl ControlAuditRecorder for Unrecorded {
+        async fn commit(
+            &self,
+            _: &str,
+            action: &kiseki_control::control_audit::ControlAuditAction,
+            _: &kiseki_control::control_audit::AuditPhase,
+        ) -> Result<(), Status> {
+            panic!("{action:?}");
         }
     }
 
@@ -252,27 +315,29 @@ pub(crate) mod tests {
                 std::time::Instant::now() + Duration::from_secs(late)
             }),
         );
-        let s3 = S3Keys::new(Current::watch(Arc::clone(&keys.store)), Arc::new(cache));
+        let s3 = listener(&keys, Arc::new(cache));
+        let find = async |id: &str| s3.find(id, None).await;
+        let there = |found: Result<FoundKey, NoKey>| found.is_ok();
         let new = keys.prepare(TENANT).await.expect("prepared");
-        assert_eq!(s3.find(&new.id).await, Ok(None), "not recorded");
-        assert_eq!(s3.find("AKIAIOSFODNN7EXAMPLE").await, Ok(None));
+        assert_eq!(find(&new.id).await, Err(NoKey::Unknown), "not recorded");
+        assert_eq!(find("AKIAIOSFODNN7EXAMPLE").await, Err(NoKey::Unknown));
         keys.record(TENANT, &new.id).await.expect("recorded");
-        let found = s3.find(&new.id).await.expect("answered");
-        assert_eq!(found, Some((new.secret.clone(), TENANT)));
+        let found = (new.secret.clone(), Requester::unidentified(TENANT));
+        assert_eq!(find(&new.id).await, Ok(found));
 
         roots
             .shredded
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // I-K15: a node keeps a tenant's keys for its TTL and no longer.
-        assert!(s3.find(&new.id).await.expect("answered").is_some());
+        assert!(there(find(&new.id).await));
         late.store(60, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(s3.find(&new.id).await, Ok(None), "shredded");
+        assert_eq!(find(&new.id).await, Err(NoKey::Unknown), "shredded");
         roots
             .shredded
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(s3.find(&new.id).await.expect("answered").is_some());
+        assert!(there(find(&new.id).await));
         keys.revoke(TENANT, &new.id).await.expect("revoked");
-        assert_eq!(s3.find(&new.id).await, Ok(None), "revoked");
+        assert_eq!(find(&new.id).await, Err(NoKey::Unknown), "revoked");
     }
 
     /// D5: a node that cannot find out whether its copy is current says so. It
@@ -283,20 +348,17 @@ pub(crate) mod tests {
         let new = keys.prepare(TENANT).await.expect("prepared");
         keys.record(TENANT, &new.id).await.expect("recorded");
         let none = keys.prepare(TENANT).await.expect("prepared");
-        let current = Current::watch(Arc::clone(&keys.store));
-        let recent = S3Keys::new(current, Arc::clone(&keys.tenant_keys));
-        assert!(recent.find(&new.id).await.expect("answered").is_some());
+        let recent = listener(&keys, Arc::clone(&keys.tenant_keys));
+        assert!(recent.find(&new.id, None).await.is_ok());
         keys.store.raft().shutdown().await.expect("shut down");
         // What it knew a moment ago is good, but there may be a new key by now.
-        assert!(recent.find(&new.id).await.expect("answered").is_some());
-        assert_eq!(recent.find(&none.id).await, Err(KeysUnavailable));
+        assert!(recent.find(&new.id, None).await.is_ok());
+        let unavailable = Err(NoKey::Unavailable);
+        assert_eq!(recent.find(&none.id, None).await, unavailable);
         let state = keys.store.state();
         assert_eq!(state.access_key_tenant(&new.id).await, Some(TENANT));
-        let s3 = S3Keys::new(
-            Current::watch(Arc::clone(&keys.store)),
-            Arc::clone(&keys.tenant_keys),
-        );
-        assert_eq!(s3.find(&new.id).await, Err(KeysUnavailable));
-        assert_eq!(s3.find(&none.id).await, Err(KeysUnavailable));
+        let s3 = listener(&keys, Arc::clone(&keys.tenant_keys));
+        assert_eq!(s3.find(&new.id, None).await, unavailable);
+        assert_eq!(s3.find(&none.id, None).await, unavailable);
     }
 }

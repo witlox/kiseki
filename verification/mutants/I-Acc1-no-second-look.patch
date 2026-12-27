@@ -1,7 +1,7 @@
 --- a/crates/kiseki-server/src/cluster_control/identities.rs
 +++ b/crates/kiseki-server/src/cluster_control/identities.rs
-@@ -228,7 +228,6 @@
-         if new(&found) {
+@@ -249,7 +249,6 @@
+         if !heard && new(&found) {
              let current = async { self.copy.confirm_now().await.is_ok() };
              sure = ask(&self.remembered.asked, tenant, came, current).await;
 -            found = self.look(tenant, token, &shown, &now).await?;

@@ -266,6 +266,38 @@ secret        = base64(HKDF(tenant root, "kiseki/s3-session/secret/v1" ‖ tenan
   or key is answered alike.
 - Tokens and keys are written to no log.
 
+*As built (step 5, 2026-12-27):*
+
+- What the session token calls the version of the settings is the counter of the providers'
+  record: a session whose epoch or key number is above it is of a newer one. The signing key
+  is in it as the number under which the record has it, so a key that is taken away and
+  entered again is another one. When the session was made and the token's `iat` are not in it:
+  the epoch covers both. *Limit:* a control plane that is put back to an older state gives such
+  numbers again, so a session from before could count for the rest of its time.
+- The session token is base64url without padding. A cluster that is asked with one, or with a
+  `RoleArn`, asks its keyserver for that tenant only if the tenant has a provider: a keyserver
+  makes a tenant's first key when it is asked for one.
+- A session token that no signature covers, that is in the other place than the signature
+  (header or URL), or that comes in the clear is refused, not left out. So is one beside a
+  key of ADR-058.
+- The key is looked up again after the body was read (ADR-058 D5), so an upload that takes
+  longer than its key lives stores nothing.
+- An unknown tenant, issuer or key is answered alike: the node hears the latest settings before
+  it looks, so what is not there then is refused. *One exception:* where the cluster fetches
+  signing keys, an unknown key of a provider that the tenant has is asked about, at most once a
+  minute for a tenant, and answered with "try again" in between. So there somebody can find out
+  whether a tenant uses a provider that they name.
+- There are 64 places for an address (a /64 network with IPv6) and 256 for a tenant. Who finds
+  none waits 5 s, and is then told to try again. A place is taken after the settings were
+  heard, so a wrong token has it for as long as it takes to check a signature. With an unknown
+  key of a provider whose keys are fetched it is as long as that takes: whoever has four
+  addresses can fill a tenant's places on a node for some seconds in a minute.
+- The S3 listener takes a certificate for its tenant only, also an admin's (D3's table). So an
+  admin's certificate and a session are not two identities there: the session decides.
+- A certificate of another tenant than the `RoleArn`'s refuses the exchange.
+- The record of a session is in the tenant's own audit log before anybody has the key. It names
+  the key's id, the provider and the signing key, and not whom.
+
 **Ending sessions.** The tenant's admin can say "nothing issued before now counts", for
 the tenant or for one issuer. That raises the epoch (D2). Each request with a session
 compares the session's epoch and signing key with the node's copy of the settings. A

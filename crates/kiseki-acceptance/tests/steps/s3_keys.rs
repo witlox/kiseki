@@ -177,6 +177,17 @@ fn curl(
     w: &KisekiWorld,
     node: u64,
     key: Option<(&str, &str)>,
+    request: (&str, &str, Option<&str>),
+) -> (u16, String) {
+    curl_in(w, node, key, None, request)
+}
+
+/// The same with a session token, which is signed with the rest.
+pub(super) fn curl_in(
+    w: &KisekiWorld,
+    node: u64,
+    key: Option<(&str, &str)>,
+    session: Option<&str>,
     (method, path, body): (&str, &str, Option<&str>),
 ) -> (u16, String) {
     let cluster = cluster(w);
@@ -197,6 +208,9 @@ fn curl(
     if let Some((id, secret)) = key {
         curl.args(["--aws-sigv4", "aws:amz:us-east-1:s3"])
             .args(["--user", &format!("{id}:{secret}")]);
+    }
+    if let Some(session) = session {
+        curl.args(["--header", &format!("x-amz-security-token: {session}")]);
     }
     if let Some(body) = body {
         curl.args(["--data-binary", body]);

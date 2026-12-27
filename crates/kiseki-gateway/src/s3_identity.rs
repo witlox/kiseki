@@ -6,34 +6,121 @@ use std::sync::{Arc, LazyLock};
 
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use kiseki_common::ids::OrgId;
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{Identity, Requester};
 use zeroize::Zeroizing;
 
 use crate::mem_gateway::same_tenant;
 use crate::s3_auth::{AccessKeyStore, AuthError, SignedBody};
 
-/// An access key: its secret, and whose it is.
-pub type FoundKey = (Zeroizing<String>, OrgId);
+/// An access key: its secret, and whom it acts for.
+pub type FoundKey = (Zeroizing<String>, Requester);
 
-/// This node can't tell now whether a key is valid.
+/// Why there is no such key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeysUnavailable;
+pub enum NoKey {
+    /// Nobody has it, or not any more.
+    Unknown,
+    /// The session token does not hold, is another key's, or was ended; or a key has one
+    /// that needs none, or none and needs one.
+    Token,
+    /// The session is over.
+    Expired,
+    /// This node can't tell now.
+    Unavailable,
+}
+
+/// A short-lived key. It has no `Debug`: the secret is in it.
+pub struct GivenKey {
+    /// Its id.
+    pub id: String,
+    /// Its secret, which is stored nowhere.
+    pub secret: Zeroizing<String>,
+    /// What goes with every request.
+    pub session: String,
+    /// It holds before this second (Unix time).
+    pub expires: u64,
+    /// Whom the provider vouched for.
+    pub who: Identity,
+}
+
+/// Why no key is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotGiven {
+    /// The token does not hold, or there is no such tenant or provider. Which of them is
+    /// told to nobody: this is a door for everybody.
+    Refused,
+    /// The token holds, and with its groups the session token would be too long.
+    TooLong,
+    /// This node can't tell now, or can't record it.
+    Unavailable,
+}
+
+/// That a node has the settings of all tenants as they were when it was asked to
+/// [hear](AccessKeys::hear) them, or later ones.
+pub struct Heard(());
+
+impl Heard {
+    /// To be made by nobody who has not.
+    #[must_use]
+    pub fn the_latest() -> Self {
+        Self(())
+    }
+}
 
 /// Where access keys are looked up.
 #[async_trait::async_trait]
 pub trait AccessKeys: Send + Sync {
-    /// The key `id`, `None` if there is none that is valid.
+    /// The key `id`, which came with the session token `session` if with one.
     ///
     /// # Errors
-    /// [`KeysUnavailable`]: what the node knows of them is too old.
-    async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable>;
+    /// See [`NoKey`].
+    async fn find(&self, id: &str, session: Option<&str>) -> Result<FoundKey, NoKey>;
+
+    /// Hears what the settings of the tenants are now. Many may wait for one answer.
+    ///
+    /// # Errors
+    /// See [`NotGiven`].
+    async fn hear(&self) -> Result<Heard, NotGiven>;
+
+    /// A short-lived key for whom `token` names, of a provider of `tenant`, for `seconds`
+    /// if they ask for a time (ADR-059 D4).
+    ///
+    /// # Errors
+    /// See [`NotGiven`].
+    async fn give(
+        &self,
+        heard: Heard,
+        tenant: OrgId,
+        token: &str,
+        seconds: Option<u64>,
+    ) -> Result<GivenKey, NotGiven>;
 }
 
 #[async_trait::async_trait]
 impl AccessKeys for AccessKeyStore {
-    async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable> {
-        let found = self.lookup(id);
-        Ok(found.map(|(secret, tenant)| (Zeroizing::new(secret.to_owned()), tenant)))
+    async fn find(&self, id: &str, session: Option<&str>) -> Result<FoundKey, NoKey> {
+        let (secret, tenant) = self.lookup(id).ok_or(NoKey::Unknown)?;
+        if session.is_some() {
+            return Err(NoKey::Token);
+        }
+        let secret = Zeroizing::new(secret.to_owned());
+        // An access key says whose tenant it is, and not who uses it (ADR-059 D3).
+        Ok((secret, Requester::unidentified(tenant)))
+    }
+
+    /// It knows no identity provider.
+    async fn hear(&self) -> Result<Heard, NotGiven> {
+        Ok(Heard::the_latest())
+    }
+
+    async fn give(
+        &self,
+        _: Heard,
+        _: OrgId,
+        _: &str,
+        _: Option<u64>,
+    ) -> Result<GivenKey, NotGiven> {
+        Err(NotGiven::Refused)
     }
 }
 
@@ -62,6 +149,12 @@ impl PeerTenant {
         Self(cert_der.and_then(|der| Some((tenant_identity(der)?, valid_until_ms(der)?))))
     }
 
+    /// Whether the connection may ask for `tenant`: it shows no certificate of another.
+    pub(crate) fn may_be(self, tenant: OrgId, now_ms: u64) -> bool {
+        self.at(now_ms)
+            .is_none_or(|named| same_tenant(named, tenant))
+    }
+
     /// The tenant. A connection can outlive its certificate.
     fn at(self, now_ms: u64) -> Option<OrgId> {
         let Self(named) = self;
@@ -76,9 +169,24 @@ impl PeerTenant {
 pub struct Caller {
     /// Whom the handlers act for.
     pub who: Requester,
-    signed: Option<(String, SignedBody)>,
+    signed: Option<Signed>,
     /// The request came over TLS.
     over_tls: bool,
+}
+
+/// What a signature says.
+#[derive(Clone)]
+struct Signed {
+    key: String,
+    session: Option<String>,
+    body: SignedBody,
+}
+
+impl std::fmt::Debug for Signed {
+    /// Without the session token, which is a part of the credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Signed")
+    }
 }
 
 /// Why a request is not carried out.
@@ -89,7 +197,7 @@ pub enum Refusal {
     /// Neither a signature nor a tenant's certificate, or one of each that
     /// name two tenants.
     AccessDenied(&'static str),
-    /// [`KeysUnavailable`].
+    /// [`NoKey::Unavailable`].
     Unavailable,
 }
 
@@ -99,9 +207,14 @@ impl From<AuthError> for Refusal {
     }
 }
 
-impl From<KeysUnavailable> for Refusal {
-    fn from(KeysUnavailable: KeysUnavailable) -> Self {
-        Self::Unavailable
+impl From<NoKey> for Refusal {
+    fn from(why: NoKey) -> Self {
+        Self::Signature(match why {
+            NoKey::Unknown => AuthError::UnknownAccessKey,
+            NoKey::Token => AuthError::InvalidToken,
+            NoKey::Expired => AuthError::ExpiredToken,
+            NoKey::Unavailable => return Self::Unavailable,
+        })
     }
 }
 
@@ -135,11 +248,15 @@ impl S3Access {
     ) -> Result<Caller, Refusal> {
         let keys = match self {
             Self::Everybody(tenant) => {
+                // Whoever sends one means to be somebody, and here nobody is.
+                if crate::s3_auth::has_session_token(uri, headers) {
+                    return Err(AuthError::InvalidToken.into());
+                }
                 return Ok(Caller {
                     who: Requester::unidentified(*tenant),
                     signed: None,
                     over_tls: peer.is_some(),
-                })
+                });
             }
             Self::Judged(keys) => keys,
         };
@@ -157,35 +274,47 @@ impl S3Access {
                 over_tls,
             });
         };
-        let id = claim.access_key();
-        let (secret, tenant) = keys.find(id).await?.ok_or(AuthError::UnknownAccessKey)?;
+        let (key, session) = (claim.access_key(), claim.session());
+        let (secret, who) = keys.find(key, session).await?;
         let body = claim.verify(&secret)?;
-        if certified.is_some_and(|other| !same_tenant(other, tenant)) {
+        if certified.is_some_and(|other| !same_tenant(other, who.tenant())) {
             return Err(Refusal::AccessDenied(
                 "the access key is not of the certificate's tenant",
             ));
         }
         Ok(Caller {
-            // As an access key does (ADR-058).
-            who: Requester::unidentified(tenant),
-            signed: Some((id.to_owned(), body)),
+            who,
+            signed: Some(Signed {
+                key: key.to_owned(),
+                session: session.map(str::to_owned),
+                body,
+            }),
             over_tls,
         })
+    }
+
+    /// Where a token is exchanged for a key, if requests are told apart.
+    pub(crate) fn keys(&self) -> Option<&Arc<dyn AccessKeys>> {
+        match self {
+            Self::Everybody(_) => None,
+            Self::Judged(keys) => Some(keys),
+        }
     }
 
     /// ADR-058 D5: whether `caller` still is who it was. Asked after the body
     /// was read, before anything is stored.
     ///
     /// # Errors
-    /// Its key was revoked, or that cannot be told.
+    /// Its key was revoked, its session is over, or that cannot be told.
     pub async fn still(&self, caller: &Caller) -> Result<(), Refusal> {
-        let (Self::Judged(keys), Some((id, _))) = (self, &caller.signed) else {
+        let (Self::Judged(keys), Some(signed)) = (self, &caller.signed) else {
             return Ok(());
         };
-        match keys.find(id).await? {
-            Some((_, tenant)) if same_tenant(tenant, caller.who.tenant()) => Ok(()),
-            _ => Err(AuthError::UnknownAccessKey.into()),
+        let found = keys.find(&signed.key, signed.session.as_deref()).await?;
+        if found.1 != caller.who {
+            return Err(AuthError::UnknownAccessKey.into());
         }
+        Ok(())
     }
 }
 
@@ -193,7 +322,7 @@ impl Caller {
     /// What the body has to be.
     pub fn body(&self) -> SignedBody {
         let signed = self.signed.as_ref();
-        signed.map_or(SignedBody::Unsigned, |(_, body)| body.clone())
+        signed.map_or(SignedBody::Unsigned, |signed| signed.body.clone())
     }
 
     /// The tenant if the request showed whose it is, for a metric.
@@ -248,11 +377,21 @@ mod tests {
     struct Keys {
         store: AccessKeyStore,
         lookups_left: Mutex<u32>,
-        then: Result<Option<FoundKey>, KeysUnavailable>,
+        then: Result<FoundKey, NoKey>,
+    }
+
+    /// Of tenant A.
+    fn alice() -> Requester {
+        let who = kiseki_common::rights::Identity {
+            issuer: "https://idp.example".into(),
+            subject: "alice".into(),
+            groups: Vec::new(),
+        };
+        Requester::identified(A, who)
     }
 
     impl Keys {
-        fn new(lookups: u32, then: Result<Option<FoundKey>, KeysUnavailable>) -> Self {
+        fn new(lookups: u32, then: Result<FoundKey, NoKey>) -> Self {
             let mut store = AccessKeyStore::new();
             store.insert("KEY-A".into(), "secret-a".into(), A);
             store.insert("KEY-B".into(), "secret-b".into(), B);
@@ -266,18 +405,37 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AccessKeys for Keys {
-        async fn find(&self, id: &str) -> Result<Option<FoundKey>, KeysUnavailable> {
+        async fn find(&self, id: &str, session: Option<&str>) -> Result<FoundKey, NoKey> {
             let left = self.lookups_left.lock().unwrap().checked_sub(1);
             let Some(left) = left else {
                 return self.then.clone();
             };
             *self.lookups_left.lock().unwrap() = left;
-            self.store.find(id).await
+            match (id, session) {
+                ("KEY-T", Some("alices")) => Ok((Zeroizing::new("secret-t".into()), alice())),
+                ("KEY-T", Some("old")) => Err(NoKey::Expired),
+                ("KEY-T", _) => Err(NoKey::Token),
+                _ => self.store.find(id, session).await,
+            }
+        }
+
+        async fn hear(&self) -> Result<Heard, NotGiven> {
+            Ok(Heard::the_latest())
+        }
+
+        async fn give(
+            &self,
+            _: Heard,
+            _: OrgId,
+            _: &str,
+            _: Option<u64>,
+        ) -> Result<GivenKey, NotGiven> {
+            Err(NotGiven::Refused)
         }
     }
 
     fn judged() -> S3Access {
-        S3Access::Judged(Arc::new(Keys::new(u32::MAX, Ok(None))))
+        S3Access::Judged(Arc::new(Keys::new(u32::MAX, Err(NoKey::Unknown))))
     }
 
     fn gateway() -> Arc<InMemoryGateway> {
@@ -330,6 +488,17 @@ mod tests {
     /// The same, signed with `key` for a body with the hash of `signed_body`.
     fn signed(
         key: (&str, &str),
+        head: (Option<OrgId>, &str, &str),
+        signed_body: &str,
+        body: &str,
+    ) -> Request<Body> {
+        signed_in(None, key, head, signed_body, body)
+    }
+
+    /// The same with the session token `session`.
+    fn signed_in(
+        session: Option<&str>,
+        key: (&str, &str),
         (peer, method, uri): (Option<OrgId>, &str, &str),
         signed_body: &str,
         body: &str,
@@ -343,7 +512,11 @@ mod tests {
         headers.insert("host", "s3.test".parse().unwrap());
         headers.insert("x-amz-date", time.parse().unwrap());
         headers.insert("x-amz-content-sha256", hash.parse().unwrap());
-        let names = ["host", "x-amz-content-sha256", "x-amz-date"];
+        let mut names = vec!["host", "x-amz-content-sha256", "x-amz-date"];
+        if let Some(session) = session {
+            headers.insert("x-amz-security-token", session.parse().unwrap());
+            names.push("x-amz-security-token");
+        }
         let canonical = canonical_request(
             request.method(),
             request.uri(),
@@ -561,14 +734,22 @@ mod tests {
 
     /// The three requests with a body that something is made of.
     async fn with_bodies(app: &Router) -> [(&'static str, String, String); 3] {
-        send(app, plain(Some(A), "PUT", "/bucket-b", "")).await;
-        let begun = send(app, plain(Some(A), "POST", "/bucket-b/big?uploads", ""))
+        with_bodies_of(app, |method, uri, body| plain(Some(A), method, uri, body)).await
+    }
+
+    /// The same, of an upload that whoever `asks` has begun.
+    async fn with_bodies_of(
+        app: &Router,
+        asks: impl Fn(&str, &str, &str) -> Request<Body>,
+    ) -> [(&'static str, String, String); 3] {
+        send(app, asks("PUT", "/bucket-b", "")).await;
+        let begun = send(app, asks("POST", "/bucket-b/big?uploads", ""))
             .await
             .body;
         let id = begun.split_once("<UploadId>").unwrap().1;
         let id = id.split_once("</UploadId>").unwrap().0;
         let part = format!("/bucket-b/big?partNumber=1&uploadId={id}");
-        let stored = send(app, plain(Some(A), "PUT", &part, "part")).await;
+        let stored = send(app, asks("PUT", &part, "part")).await;
         let etag = stored.headers["etag"].to_str().unwrap();
         let list = format!(
             "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part>\
@@ -616,13 +797,26 @@ mod tests {
     async fn a_key_has_to_hold_until_the_body_is_there() {
         let secret = || Zeroizing::new("secret-a".to_owned());
         for (then, told) in [
-            (Ok(None), (StatusCode::FORBIDDEN, "InvalidAccessKeyId")),
             (
-                Ok(Some((secret(), B))),
+                Err(NoKey::Unknown),
                 (StatusCode::FORBIDDEN, "InvalidAccessKeyId"),
             ),
             (
-                Err(KeysUnavailable),
+                Err(NoKey::Expired),
+                (StatusCode::BAD_REQUEST, "ExpiredToken"),
+            ),
+            (Err(NoKey::Token), (StatusCode::FORBIDDEN, "InvalidToken")),
+            (
+                Ok((secret(), Requester::unidentified(B))),
+                (StatusCode::FORBIDDEN, "InvalidAccessKeyId"),
+            ),
+            // The same tenant, and somebody else in it.
+            (
+                Ok((secret(), alice())),
+                (StatusCode::FORBIDDEN, "InvalidAccessKeyId"),
+            ),
+            (
+                Err(NoKey::Unavailable),
                 (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
             ),
         ] {
@@ -639,10 +833,24 @@ mod tests {
         }
     }
 
+    /// The second look at a key is with its session token too.
+    #[tokio::test]
+    async fn who_is_in_a_session_can_send_bodies() {
+        let app = router(&gateway(), judged());
+        let hers = |method: &str, uri: &str, body: &str| {
+            signed_in(Some("alices"), KEY_T, (None, method, uri), body, body)
+        };
+        for (method, uri, body) in with_bodies_of(&app, hers).await {
+            let request = hers(method, &uri, &body);
+            let answer = send(&app, request).await;
+            assert_eq!(answer.told(), (StatusCode::OK, ""), "{method} {uri}");
+        }
+    }
+
     /// D5: a node that cannot tell says so, and that it may pass.
     #[tokio::test]
     async fn a_node_that_cannot_check_keys_asks_to_try_again() {
-        let access = S3Access::Judged(Arc::new(Keys::new(0, Err(KeysUnavailable))));
+        let access = S3Access::Judged(Arc::new(Keys::new(0, Err(NoKey::Unavailable))));
         let app = router(&gateway(), access);
         let answer = send(&app, signed(KEY_A, (Some(A), "PUT", "/bucket-b"), "", "")).await;
         let busy = (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
@@ -651,6 +859,137 @@ mod tests {
         // It can still tell a certificate.
         let answer = send(&app, plain(Some(A), "PUT", "/bucket-b", "")).await;
         assert_eq!(answer.status, StatusCode::OK);
+    }
+
+    /// Whose a request is, or what its sender is told.
+    async fn asked_by(
+        access: &S3Access,
+        request: Request<Body>,
+    ) -> Result<Requester, (StatusCode, &'static str)> {
+        let peer = request.extensions().get::<PeerTenant>().copied();
+        let head = (request.method(), request.uri(), request.headers());
+        let caller = access.caller(head, peer, crate::s3_server::now_ms()).await;
+        caller.map(|caller| caller.who).map_err(|refusal| {
+            let (status, code, _) = refusal.answer();
+            (status, code)
+        })
+    }
+
+    const KEY_T: (&str, &str) = ("KEY-T", "secret-t");
+
+    /// ADR-059 D3, D4: a key with its session token acts for whom it was given to. A
+    /// token that does not hold is not left out: the request is refused (`I-Acc1`).
+    #[tokio::test]
+    async fn a_request_in_a_session_is_its_identitys() {
+        let get = |peer| (peer, "GET", "/bucket-a/k");
+        let in_session = |session, key| signed_in(session, key, get(None), "", "");
+        let no_token = (StatusCode::FORBIDDEN, "InvalidToken");
+        let malformed = (StatusCode::BAD_REQUEST, "AuthorizationHeaderMalformed");
+        let expired = (StatusCode::BAD_REQUEST, "ExpiredToken");
+        let mismatch = (StatusCode::FORBIDDEN, "SignatureDoesNotMatch");
+        let with_token = |mut request: Request<Body>| {
+            let token = "alices".parse().unwrap();
+            request.headers_mut().insert("x-amz-security-token", token);
+            request
+        };
+        let mut two = in_session(Some("alices"), KEY_T);
+        two.headers_mut()
+            .append("x-amz-security-token", "alices".parse().unwrap());
+        let mut elsewhere = signed(KEY_A, get(None), "", "");
+        *elsewhere.uri_mut() = "/bucket-a/k?X-Amz-Security-Token=alices".parse().unwrap();
+        for (request, told) in [
+            (in_session(Some("alices"), KEY_T), Ok(alice())),
+            (
+                signed_in(Some("alices"), KEY_T, get(Some(A)), "", ""),
+                Ok(alice()),
+            ),
+            (
+                signed_in(Some("alices"), KEY_T, get(Some(B)), "", ""),
+                Err(DENIED),
+            ),
+            (
+                in_session(Some("alices"), ("KEY-T", "other")),
+                Err(mismatch),
+            ),
+            (in_session(Some("old"), KEY_T), Err(expired)),
+            (in_session(Some("bobs"), KEY_T), Err(no_token)),
+            (in_session(None, KEY_T), Err(no_token)),
+            (in_session(Some("alices"), KEY_A), Err(no_token)),
+            // Not signed with the request, there twice, or in the other place.
+            (with_token(signed(KEY_A, get(None), "", "")), Err(malformed)),
+            (two, Err(malformed)),
+            (elsewhere, Err((StatusCode::BAD_REQUEST, "InvalidRequest"))),
+            // Beside a certificate, which would be asked otherwise.
+            (
+                with_token(plain(Some(A), "GET", "/bucket-a/k", "")),
+                Err(no_token),
+            ),
+            (
+                plain(
+                    Some(A),
+                    "GET",
+                    "/bucket-a/k?x-amz-security-token=alices",
+                    "",
+                ),
+                Err(no_token),
+            ),
+        ] {
+            let what = format!("{} {:?}", request.uri(), request.headers());
+            assert_eq!(asked_by(&judged(), request).await, told, "{what}");
+        }
+        // Where nobody is told from anybody else, nobody is somebody.
+        let everybody = S3Access::Everybody(A);
+        let request = in_session(Some("alices"), KEY_T);
+        assert_eq!(asked_by(&everybody, request).await, Err(no_token));
+        let request = signed(KEY_A, get(None), "", "");
+        assert_eq!(
+            asked_by(&everybody, request).await,
+            Ok(Requester::unidentified(A))
+        );
+    }
+
+    /// The same in a signed URL, where the token is signed with the rest of the query.
+    #[tokio::test]
+    async fn a_signed_url_can_be_of_a_session() {
+        let url = |token: &str| {
+            let now = std::time::Duration::from_millis(crate::s3_server::now_ms());
+            let time = crate::s3_list::iso_time(now.as_secs() * 1000);
+            let time = time.replace(['-', ':'], "").replace(".000Z", "Z");
+            let uri = format!(
+                "/bucket-a/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=KEY-T%2F{}\
+                 %2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date={time}&X-Amz-Expires=60{token}\
+                 &X-Amz-SignedHeaders=host",
+                &time[..8]
+            );
+            let mut request = plain(None, "GET", &uri, "");
+            let host = "s3.test".parse().unwrap();
+            request.headers_mut().insert("host", host);
+            let (method, headers) = (request.method(), request.headers());
+            let canonical = canonical_request(
+                method,
+                request.uri(),
+                headers,
+                &["host"],
+                "UNSIGNED-PAYLOAD",
+            );
+            let signer = Signer::new(KEY_T.1, &time, "us-east-1", "s3");
+            let signature = signer.sign(&signer.of_request(&canonical.unwrap()));
+            (request, format!("{uri}&X-Amz-Signature={signature}"))
+        };
+        let (mut request, signed) = url("&X-Amz-Security-Token=alices");
+        *request.uri_mut() = signed.parse().unwrap();
+        assert_eq!(asked_by(&judged(), request).await, Ok(alice()));
+        let (mut request, signed) = url("");
+        *request.uri_mut() = signed.parse().unwrap();
+        let missing = Err((StatusCode::FORBIDDEN, "InvalidToken"));
+        assert_eq!(asked_by(&judged(), request).await, missing);
+        // Put in after it was signed.
+        let (mut request, signed) = url("");
+        *request.uri_mut() = format!("{signed}&X-Amz-Security-Token=alices")
+            .parse()
+            .unwrap();
+        let forged = Err((StatusCode::FORBIDDEN, "SignatureDoesNotMatch"));
+        assert_eq!(asked_by(&judged(), request).await, forged);
     }
 
     /// D3's order: who is refused costs no byte of the body, and no look at

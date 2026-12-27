@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -127,7 +127,7 @@
+                 .ok()
+                 .zip(String::from_utf8(value).ok());
+             let (name, value) = field.ok_or(invalid("the request is no text"))?;
+-            if fields.insert(name, value).is_some() {
++            if fields.insert(name, value).is_some() && false {
+                 return Err(invalid("a parameter is there twice"));
+             }
+         }

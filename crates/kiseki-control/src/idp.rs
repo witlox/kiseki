@@ -5,6 +5,7 @@
 //! tenant's providers only. A token never says which tenant it is for.
 
 pub mod providers;
+pub mod session;
 
 use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
 use aws_lc_rs::{digest, signature};

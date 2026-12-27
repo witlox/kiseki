@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
+const TOKEN: &str = "x-amz-security-token";
 
 /// How far the time of a request may be from the node's clock.
 const MAX_SKEW_MS: u64 = 15 * 60 * 1000;
@@ -39,6 +40,11 @@ pub enum AuthError {
     RequestTimeTooSkewed,
     /// The signed URL is no longer valid.
     Expired,
+    /// The session token that is there does not hold, or there has to be one (ADR-059
+    /// D4).
+    InvalidToken,
+    /// The session of the key is over.
+    ExpiredToken,
 }
 
 impl AuthError {
@@ -70,6 +76,16 @@ impl AuthError {
                 "the time of the request is more than 15 minutes from the server's",
             ),
             Self::Expired => (refused, "AccessDenied", "the request has expired"),
+            Self::InvalidToken => (
+                refused,
+                "InvalidToken",
+                "the session token does not hold, or is not the one of the access key",
+            ),
+            Self::ExpiredToken => (
+                StatusCode::BAD_REQUEST,
+                "ExpiredToken",
+                "the session has expired",
+            ),
         }
     }
 }
@@ -111,10 +127,11 @@ impl AccessKeyStore {
 }
 
 /// What the head of a request says: which key signed what. Nothing of it holds
-/// before [`Claim::verify`].
-#[derive(Clone, Debug)]
+/// before [`Claim::verify`]. It has no `Debug`: a session token is in it.
+#[derive(Clone)]
 pub struct Claim {
     access_key: String,
+    session: Option<String>,
     timestamp: String,
     region: String,
     canonical: String,
@@ -168,6 +185,13 @@ pub fn claim(
             .any(|known| name.eq_ignore_ascii_case(known.as_bytes()))
     });
     let in_header = headers.contains_key("authorization");
+    // One beside the signature that is in the other place would not be looked at.
+    let token_in_url = query.iter().any(is_token);
+    if (in_header && token_in_url) || (in_url && headers.contains_key(TOKEN)) {
+        return Err(AuthError::Unsupported(
+            "a session token goes where the signature is: both in headers or both in the URL",
+        ));
+    }
     // The handlers read a space where the signer may have meant a plus.
     if (in_url || in_header) && uri.query().is_some_and(|q| q.contains('+')) {
         return Err(AuthError::Malformed(
@@ -175,6 +199,10 @@ pub fn claim(
         ));
     }
     match (in_header, in_url) {
+        // Whoever sends a token means to be somebody.
+        (false, false) if token_in_url || headers.contains_key(TOKEN) => {
+            Err(AuthError::InvalidToken)
+        }
         (false, false) => Ok(None),
         (true, true) => Err(AuthError::Unsupported(
             "a signature in the Authorization header and another in the URL",
@@ -185,6 +213,17 @@ pub fn claim(
             judged => judged.map(Some),
         },
     }
+}
+
+/// Whether a request has a session token, in a header or in its URL.
+#[must_use]
+pub fn has_session_token(uri: &Uri, headers: &HeaderMap) -> bool {
+    let query = parameters(uri.query().unwrap_or_default());
+    headers.contains_key(TOKEN) || query.iter().any(is_token)
+}
+
+fn is_token((name, _): &Parameter) -> bool {
+    name.eq_ignore_ascii_case(TOKEN.as_bytes())
 }
 
 fn in_the_header(
@@ -224,9 +263,12 @@ fn in_the_header(
     if now_ms.abs_diff(sent_ms) > MAX_SKEW_MS {
         return Err(AuthError::RequestTimeTooSkewed);
     }
+    // It is one of the headers that have to be signed.
     let signed = signed_names(headers, signed.ok_or(UNREADABLE)?)?;
+    let session = only(headers, TOKEN)?;
     Ok(Claim {
         access_key: access_key.to_owned(),
+        session: session.map(str::to_owned),
         timestamp: timestamp.to_owned(),
         region: region.to_owned(),
         canonical: canonical(method, uri, query, headers, &signed, hash)?,
@@ -280,10 +322,16 @@ fn in_the_url(
     }
     let signed = signed_names(headers, field("X-Amz-SignedHeaders")?)?;
     let signature = field("X-Amz-Signature")?.to_owned();
+    let session = if query.iter().any(is_token) {
+        Some(field("X-Amz-Security-Token")?.to_owned())
+    } else {
+        None
+    };
     let mut rest = query.to_vec();
     rest.retain(|(name, _)| name != b"X-Amz-Signature");
     Ok(Claim {
         access_key: access_key.to_owned(),
+        session,
         timestamp: timestamp.to_owned(),
         region: region.to_owned(),
         canonical: canonical(method, uri, &rest, headers, &signed, UNSIGNED)?,
@@ -297,6 +345,12 @@ impl Claim {
     #[must_use]
     pub fn access_key(&self) -> &str {
         &self.access_key
+    }
+
+    /// The session token that is signed with the request, if there is one.
+    #[must_use]
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
     }
 
     /// Whether `secret` signed this request, and what that says of its body.
@@ -582,10 +636,10 @@ fn millis(timestamp: &str) -> Result<u64, AuthError> {
 }
 
 /// A name and its value, percent-decoded.
-type Parameter = (Vec<u8>, Vec<u8>);
+pub(crate) type Parameter = (Vec<u8>, Vec<u8>);
 
 /// The parameters of a query, taken apart as the handlers do it.
-fn parameters(query: &str) -> Vec<Parameter> {
+pub(crate) fn parameters(query: &str) -> Vec<Parameter> {
     let pieces = query.split('&').filter(|piece| !piece.is_empty());
     let pair = |piece: &str| {
         let (name, value) = piece.split_once('=').unwrap_or((piece, ""));

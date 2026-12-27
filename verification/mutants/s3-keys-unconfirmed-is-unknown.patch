@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/access_keys.rs
 +++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
-@@ -106,7 +106,7 @@
-         let mut tenant = state.access_key_tenant(id).await;
+@@ -133,7 +133,7 @@
          if tenant.is_none() {
              // It may be so new that this node has not heard of it.
--            self.copy.confirm_now().await.map_err(|_| KeysUnavailable)?;
-+            let _ = self.copy.confirm_now().await;
+             let now = self.copy.confirm_now().await;
+-            now.map_err(|_| NoKey::Unavailable)?;
++            let _ = now;
              tenant = state.access_key_tenant(id).await;
          }
-         let Some(tenant) = tenant else {
+         let tenant = tenant.ok_or(NoKey::Unknown)?;

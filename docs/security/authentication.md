@@ -147,8 +147,15 @@ Version 4, which is part of the S3 stack's conformance target (ADR-023):
 
 1. The S3 client signs each request with an access key and secret key.
 2. The gateway validates the signature.
-3. The access key maps to a tenant identity through the control plane.
-4. Authorization then follows from that tenant identity.
+3. The access key maps to a tenant identity through the control plane. A short-lived key,
+   given for a token of the tenant's own provider, says too who uses it
+   ([Keys for a person or a job](../guide/s3-api.md#keys-for-a-person-or-a-job)).
+4. Authorization then follows from that tenant identity, and from the rights of who asks.
+
+A short-lived key is stored nowhere. What it stands for is sealed in its session token, with a
+key that comes from the tenant's root key, so a tenant's sessions end when its key is
+destroyed. The tenant's audit log has each one with the provider and the signing key that
+vouched for it.
 
 S3 traffic runs over HTTPS (`protocol-gateway.feature`). The client
 sends plaintext over TLS, and the gateway encrypts before writing
@@ -191,7 +198,8 @@ Kerberos (RPCSEC_GSS) is not a credential of the specification.
 their tokens, beside the tenant's certificate: over gRPC as `authorization: Bearer <token>`,
 over framed TCP in a frame of its own (`show_token`). A token that does not hold is refused
 with "unauthenticated". A mount sends the one in its token file
-([Who the mount is](../guide/fuse-mount.md#who-the-mount-is)). S3 and NFS take none yet.
+([Who the mount is](../guide/fuse-mount.md#who-the-mount-is)). S3 takes the short-lived keys
+that are given for a token. NFS takes none yet.
 
 A provider changes its signing keys now and then. The tenant's admin takes the new ones with
 `kiseki-admin identity-provider sync`, or the cluster fetches them from hosts that its operator
@@ -201,7 +209,8 @@ is away, the last good set counts.
 > **Warning — inside a tenant nobody is told apart.** Every operation asks for
 > rights that the tenant's admin sets
 > ([`kiseki-admin rights`](../api/cli.md#rights)), but only a request on the native
-> API can show who makes it, with a token. On every other surface whoever has any
+> API and over S3 can show who makes it, with a token or a short-lived key. Everywhere else, and
+> with an ordinary access key, whoever has any
 > credential of a tenant (an access key, a certificate, or a network connection where a
 > surface has no TLS) has what the lists give `anyone`. In a bucket without a list that is everything but
 > changing rights. The owner and mode that NFS and FUSE show are not stored and

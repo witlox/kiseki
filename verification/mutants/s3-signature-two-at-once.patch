@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
 --- a/crates/kiseki-gateway/src/s3_auth.rs
 +++ b/crates/kiseki-gateway/src/s3_auth.rs
-@@ -176,10 +176,7 @@
-     }
-     match (in_header, in_url) {
+@@ -204,10 +204,7 @@
+             Err(AuthError::InvalidToken)
+         }
          (false, false) => Ok(None),
 -        (true, true) => Err(AuthError::Unsupported(
 -            "a signature in the Authorization header and another in the URL",

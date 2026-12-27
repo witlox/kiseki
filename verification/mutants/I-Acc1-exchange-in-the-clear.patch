@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -207,7 +207,7 @@
+         let peer = extensions.get::<PeerTenant>().copied();
+         let source = extensions.get::<Source>().copied();
+         // The token, and the key, would be anybody's on the way.
+-        let (Some(keys), Some(peer), Some(source)) = (keys, peer, source) else {
++        let (Some(keys), Some(peer), Some(source)) = (keys, peer.or(Some(PeerTenant(None))), source.or(Some(Source::of([0, 0, 0, 0].into())))) else {
+             return Err(denied("a token is exchanged over TLS only"));
+         };
+         if request.uri().query().is_some() {

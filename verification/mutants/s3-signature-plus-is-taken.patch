@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/s3_auth.rs b/crates/kiseki-gateway/src/s3_auth.rs
-index 51b5d875..c04e4b8f 100644
 --- a/crates/kiseki-gateway/src/s3_auth.rs
 +++ b/crates/kiseki-gateway/src/s3_auth.rs
-@@ -169,7 +169,7 @@ pub fn claim(
-     });
-     let in_header = headers.contains_key("authorization");
+@@ -193,7 +193,7 @@
+         ));
+     }
      // The handlers read a space where the signer may have meant a plus.
 -    if (in_url || in_header) && uri.query().is_some_and(|q| q.contains('+')) {
 +    if false {

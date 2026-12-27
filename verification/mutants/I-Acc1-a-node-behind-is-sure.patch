@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/sessions.rs
++++ b/crates/kiseki-server/src/cluster_control/sessions.rs
+@@ -57,7 +57,7 @@
+         let unavailable = |_| NoKey::Unavailable;
+         let providers = self.kept.providers_now(tenant).await.map_err(unavailable)?;
+         let mut providers = providers.ok_or(NoKey::Token)?;
+-        if providers.are_older_than(&session.under) {
++        if false {
+             // Another node made it under a change that this one has not heard of.
+             self.heard_the_latest().await?;
+             let latest = self.kept.providers_now(tenant).await.map_err(unavailable)?;

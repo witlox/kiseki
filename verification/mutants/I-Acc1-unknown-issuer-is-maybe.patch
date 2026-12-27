@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -246,7 +246,7 @@
+         };
+         let mut found = self.look(tenant, token, &shown, &now).await?;
+         let mut sure = true;
+-        if !heard && new(&found) {
++        if new(&found) {
+             let current = async { self.copy.confirm_now().await.is_ok() };
+             sure = ask(&self.remembered.asked, tenant, came, current).await;
+             found = self.look(tenant, token, &shown, &now).await?;

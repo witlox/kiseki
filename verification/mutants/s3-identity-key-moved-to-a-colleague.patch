@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_identity.rs
++++ b/crates/kiseki-gateway/src/s3_identity.rs
+@@ -311,7 +311,7 @@
+             return Ok(());
+         };
+         let found = keys.find(&signed.key, signed.session.as_deref()).await?;
+-        if found.1 != caller.who {
++        if !same_tenant(found.1.tenant(), caller.who.tenant()) {
+             return Err(AuthError::UnknownAccessKey.into());
+         }
+         Ok(())

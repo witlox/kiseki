@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -210,7 +210,7 @@
+         let (Some(keys), Some(peer), Some(source)) = (keys, peer, source) else {
+             return Err(denied("a token is exchanged over TLS only"));
+         };
+-        if request.uri().query().is_some() {
++        if false {
+             return Err(invalid("the parameters belong in the body of the request"));
+         }
+         let body = axum::body::to_bytes(request.into_body(), MAX_BODY);

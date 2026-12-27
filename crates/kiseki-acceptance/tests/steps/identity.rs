@@ -27,7 +27,9 @@ use super::client_mount::{
 };
 use super::mtls_certs::{MtlsCerts, TenantClientCert};
 use super::native_gateway::{ctrl, dial_node, ns_id};
-use super::s3_keys::{cluster, identity_provider, rights_file, set_rights, NODES, PROVIDER};
+use super::s3_keys::{
+    cluster, curl_in, identity_provider, rights_file, set_rights, NODES, PROVIDER,
+};
 use crate::KisekiWorld;
 
 const COUNTS: Duration = Duration::from_secs(60);
@@ -166,6 +168,8 @@ pub struct People {
     alice: String,
     /// Where Alice's mount reads her token.
     file: Option<tempfile::NamedTempFile>,
+    /// Her short-lived S3 keys, one from each node.
+    s3: Vec<S3Session>,
 }
 
 impl People {
@@ -495,6 +499,162 @@ async fn then_the_admin(w: &mut KisekiWorld) {
     let admin = |token| Client { admin: true, token };
     everywhere_to(w, admin(None), Told::Served, now).await;
     everywhere_to(w, admin(Some(&w.people.alice)), Told::WhoAreYou, now).await;
+}
+
+/// A short-lived S3 key as the exchange gives it.
+#[derive(Clone)]
+pub struct S3Session {
+    id: String,
+    secret: String,
+    session: String,
+}
+
+impl S3Session {
+    /// The status that `node` answers a request with, and the code of an S3 error.
+    fn told(
+        &self,
+        w: &KisekiWorld,
+        node: u64,
+        request: (&str, &str, Option<&str>),
+    ) -> (u16, String) {
+        let key = Some((&*self.id, &*self.secret));
+        let (status, body) = curl_in(w, node, key, Some(&self.session), request);
+        (status, code(&body))
+    }
+}
+
+/// The code of the error in an answer in XML, if there is one.
+fn code(body: &str) -> String {
+    let code = body
+        .split_once("<Code>")
+        .and_then(|(_, rest)| rest.split_once('<'));
+    code.map_or(String::new(), |(code, _)| code.to_owned())
+}
+
+/// `AssumeRoleWithWebIdentity` as the AWS tools send it. Else the status and the code.
+fn exchange(w: &KisekiWorld, node: u64, token: &str) -> Result<S3Session, (u16, String)> {
+    let tenant = &w.s3_keys.keys[0].tenant;
+    let form = format!(
+        "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleSessionName=job\
+         &RoleArn=arn%3Akiseki%3Aiam%3A%3A{tenant}%3Arole%2Fidentity&WebIdentityToken={token}"
+    );
+    let (status, body) = curl_in(w, node, None, None, ("POST", "/", Some(&form)));
+    if status != 200 {
+        return Err((status, code(&body)));
+    }
+    let field = |name: &str| {
+        let (_, rest) = body.split_once(&format!("<{name}>")).expect(name);
+        let (text, _) = rest.split_once('<').expect(name);
+        text.to_owned()
+    };
+    Ok(S3Session {
+        id: field("AccessKeyId"),
+        secret: field("SecretAccessKey"),
+        session: field("SessionToken"),
+    })
+}
+
+fn the_object(w: &KisekiWorld) -> String {
+    format!("/{}/k", w.s3_keys.bucket)
+}
+
+/// Each node makes one, and each node takes them all: nothing about a key is stored.
+#[then("within 60 seconds every node gives Alice an S3 key for her token, which every node serves")]
+async fn then_s3_keys(w: &mut KisekiWorld) {
+    let until = Instant::now() + COUNTS;
+    for node in NODES {
+        let key = loop {
+            match exchange(w, node, &w.people.alice) {
+                Ok(key) => break key,
+                Err(told) => assert!(Instant::now() < until, "node {node}: {told:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        w.people.s3.push(key);
+    }
+    let object = the_object(w);
+    for (key, node) in w.people.s3.iter().flat_map(|key| NODES.map(|n| (key, n))) {
+        loop {
+            let told = key.told(w, node, ("GET", &object, None));
+            if told.0 == 200 {
+                break;
+            }
+            assert!(Instant::now() < until, "node {node}: {told:?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// `exchange`, for as long as the node asks to try again.
+async fn exchanged(w: &KisekiWorld, node: u64, token: &str) -> Result<S3Session, (u16, String)> {
+    let until = Instant::now() + COUNTS;
+    loop {
+        match exchange(w, node, token) {
+            Err((503, _)) if Instant::now() < until => {}
+            told => return told,
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[then("Bob's S3 key does not open the object, nor Alice's without its session token")]
+async fn then_no_other_key(w: &mut KisekiWorld) {
+    let bob = w.people.provider.as_ref().expect("a provider").token("bob");
+    let object = the_object(w);
+    let get = ("GET", object.as_str(), None);
+    let no = |status: u16, code: &str| (status, code.to_owned());
+    for node in NODES {
+        let bobs = exchanged(w, node, &bob).await.expect("vouched for");
+        assert_eq!(bobs.told(w, node, get), no(403, "AccessDenied"));
+        let alices = &w.people.s3[0];
+        // Her key with his session.
+        let mixed = S3Session {
+            session: bobs.session,
+            ..alices.clone()
+        };
+        assert_eq!(mixed.told(w, node, get), no(403, "InvalidToken"));
+        let key = Some((&*alices.id, &*alices.secret));
+        let (status, body) = curl_in(w, node, key, None, get);
+        assert_eq!((status, code(&body)), no(403, "InvalidToken"));
+        // A positive control beside them.
+        assert_eq!(alices.told(w, node, get), no(200, ""));
+        // And who is not of the provider gets none.
+        let stranger = Signer::new().token("alice");
+        let told = exchanged(w, node, &stranger).await.err();
+        assert_eq!(told, Some(no(400, "InvalidIdentityToken")), "node {node}");
+    }
+}
+
+/// The body arrives after the key was looked at, and it is looked at again then.
+#[then("Alice stores an object with her S3 key on every node, and Bob does not with his")]
+async fn then_alice_stores(w: &mut KisekiWorld) {
+    let bob = w.people.provider.as_ref().expect("a provider").token("bob");
+    for node in NODES {
+        let new = format!("/{}/of-alice-{node}", w.s3_keys.bucket);
+        let put = ("PUT", new.as_str(), Some("hers"));
+        let bobs = exchanged(w, node, &bob).await.expect("vouched for");
+        assert_eq!(bobs.told(w, node, put), (403, "AccessDenied".to_owned()));
+        let hers = w.people.s3[0].told(w, node, put);
+        assert_eq!(hers, (200, String::new()), "node {node}");
+    }
+}
+
+#[then("within 60 seconds no node serves an S3 key of Alice's, or gives one for that token")]
+async fn then_s3_keys_ended(w: &mut KisekiWorld) {
+    let object = the_object(w);
+    let until = Instant::now() + COUNTS;
+    let ended = (403, "InvalidToken".to_owned());
+    for (key, node) in w.people.s3.iter().flat_map(|key| NODES.map(|n| (key, n))) {
+        while key.told(w, node, ("GET", &object, None)) != ended {
+            assert!(Instant::now() < until, "node {node} still takes a key");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    for node in NODES {
+        let told = exchanged(w, node, &w.people.alice).await.err();
+        let refused = (400, "InvalidIdentityToken".to_owned());
+        assert_eq!(told, Some(refused), "node {node}");
+    }
 }
 
 #[when("the tenant's admin ends the sessions of that provider")]

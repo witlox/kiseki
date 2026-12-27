@@ -261,12 +261,13 @@ kiseki-admin identity-provider end-sessions <issuer>|--all
 Whose tokens say who somebody of your tenant is
 ([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). For the tenant's
 admin, with `--control`, `--ca`, `--cert` and `--key` as for `access-key`. The native
-API and mounts take tokens; S3 and NFS do not yet.
+API and mounts take tokens, and an S3 client trades one for a short-lived key
+([guide](../guide/s3-api.md#keys-for-a-person-or-a-job)); NFS takes none yet.
 
 **Before you enter the first one:** from then on the buckets without a list are no longer
 open to everybody with a credential of the tenant, and that stays so if you remove the
-provider. Give them lists first ([`rights`](#rights)). Over S3 and NFS, where nobody can show a token yet, only what
-a list gives `anyone` is allowed.
+provider. Give them lists first ([`rights`](#rights)). Over NFS, where nobody can show a token yet, and
+with an access key, only what a list gives `anyone` is allowed.
 
 - `set` enters a provider, or replaces all that was said about it. The issuer is an `https`
   URL, written exactly as the provider's tokens have it. `--audience` is what their `aud`

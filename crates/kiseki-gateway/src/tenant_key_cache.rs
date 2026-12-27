@@ -51,6 +51,20 @@ pub fn admitted_ttl(ttl: Duration) -> Duration {
     }
 }
 
+/// What a session token has in it, and the secret of its key.
+pub type OpenedSession = (zeroize::Zeroizing<Vec<u8>>, zeroize::Zeroizing<String>);
+
+/// A session token as [`TenantKeyMaterial::seal_session`] wrote it, and the tenant that it
+/// says it is of.
+#[must_use]
+pub fn read_session(text: &str) -> Option<(Vec<u8>, OrgId)> {
+    use base64::Engine as _;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text);
+    let token = token.ok()?;
+    let tenant = kiseki_crypto::s3_session::session_tenant(&token)?;
+    Some((token, OrgId(uuid::Uuid::from_bytes(tenant))))
+}
+
 /// One tenant's keys: every KEK epoch and the unwrapped tenant root.
 pub struct TenantKeyMaterial {
     /// Never empty.
@@ -153,6 +167,30 @@ impl TenantKeyMaterial {
                 .map_err(|_| DeltaCodecError::KeyUnavailable)?;
         let text = base64::engine::general_purpose::STANDARD.encode(&secret[..]);
         Ok(zeroize::Zeroizing::new(text))
+    }
+
+    /// A session token of `tenant`, whose keys these are, with `what` in it, as a client
+    /// sends it (ADR-059 D4).
+    ///
+    /// # Errors
+    /// `KeyUnavailable` if there are no random bytes.
+    pub fn seal_session(&self, tenant: OrgId, what: &[u8]) -> Result<String, DeltaCodecError> {
+        use base64::Engine as _;
+        let token = kiseki_crypto::s3_session::seal_session(self.root(), tenant.0.as_bytes(), what)
+            .map_err(|_| DeltaCodecError::KeyUnavailable)?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token))
+    }
+
+    /// What is in the session token `token`, if it was made with these keys, and the secret
+    /// of the key that goes with it, as a client writes it. `None`: it was not.
+    #[must_use]
+    pub fn open_session(&self, token: &[u8]) -> Option<OpenedSession> {
+        use base64::Engine as _;
+        use kiseki_crypto::s3_session::{open_session, session_secret, session_tenant};
+        let what = open_session(self.root(), token).ok()?;
+        let secret = session_secret(self.root(), &session_tenant(token)?, token).ok()?;
+        let text = base64::engine::general_purpose::STANDARD.encode(&secret[..]);
+        Some((what, zeroize::Zeroizing::new(text)))
     }
 
     /// Whether every key here was locked in memory (D26c's condition).

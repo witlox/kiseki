@@ -1,10 +1,10 @@
 --- a/crates/kiseki-server/src/cluster_control/access_keys.rs
 +++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
-@@ -115,7 +115,6 @@
-         let keys = self.tenant_keys.tenant(tenant).await;
+@@ -141,7 +141,6 @@
          match keys.and_then(|keys| keys.access_key_secret(tenant, id)) {
-             Ok(secret) => Ok(Some((secret, tenant))),
--            Err(DeltaCodecError::TenantShredded) => Ok(None),
+             // It says whose tenant it is, and not who uses it (ADR-059 D3).
+             Ok(secret) => Ok((secret, Requester::unidentified(tenant))),
+-            Err(DeltaCodecError::TenantShredded) => Err(NoKey::Unknown),
              Err(e) => {
                  tracing::warn!(error = %e, "S3: the secret of an access key is not to be had");
-                 Err(KeysUnavailable)
+                 Err(NoKey::Unavailable)

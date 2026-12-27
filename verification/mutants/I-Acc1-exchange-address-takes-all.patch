@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_sts.rs
++++ b/crates/kiseki-gateway/src/s3_sts.rs
+@@ -29,7 +29,7 @@
+ 
+ /// How many requests of one address, and for one tenant, are looked at together. Many jobs
+ /// of a tenant may start at once behind one address: the others wait.
+-const OF_AN_ADDRESS: usize = 64;
++const OF_AN_ADDRESS: usize = 6400;
+ const OF_A_TENANT: usize = 256;
+ const PLACE_WAIT: Duration = Duration::from_secs(5);
+ 

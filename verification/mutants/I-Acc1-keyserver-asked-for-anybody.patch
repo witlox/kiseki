@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/sessions.rs
++++ b/crates/kiseki-server/src/cluster_control/sessions.rs
+@@ -37,9 +37,6 @@
+         // providers, and the leader for one that has none here at most once a second.
+         if !self.has_providers(tenant).await? {
+             self.heard_the_latest().await?;
+-            if !self.has_providers(tenant).await? {
+-                return Err(NoKey::Token);
+-            }
+         }
+         let keys = self.tenant_keys.tenant(tenant).await.map_err(|e| match e {
+             DeltaCodecError::TenantShredded => NoKey::Token,

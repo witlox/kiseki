@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/s3_auth.rs
++++ b/crates/kiseki-gateway/src/s3_auth.rs
+@@ -187,7 +187,7 @@
+     let in_header = headers.contains_key("authorization");
+     // One beside the signature that is in the other place would not be looked at.
+     let token_in_url = query.iter().any(is_token);
+-    if (in_header && token_in_url) || (in_url && headers.contains_key(TOKEN)) {
++    if false {
+         return Err(AuthError::Unsupported(
+             "a session token goes where the signature is: both in headers or both in the URL",
+         ));

@@ -352,6 +352,13 @@ impl Providers {
             .is_some_and(|kept| under.epoch >= kept.epoch && kept.since.contains(&under.key))
     }
 
+    /// Whether `under` is of a later change than any that is in here, so that these are
+    /// not the providers of now.
+    #[must_use]
+    pub fn are_older_than(&self, under: &Under) -> bool {
+        under.key.max(under.epoch) > self.counter
+    }
+
     fn of(&self, issuer: &str) -> Option<&Kept> {
         self.kept.iter().find(|kept| kept.provider.issuer == issuer)
     }

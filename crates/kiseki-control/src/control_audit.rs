@@ -46,6 +46,19 @@ pub enum ProviderChange {
 #[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlAuditAction {
+    /// A short-lived S3 key is given to somebody whom the tenant's identity provider vouched
+    /// for (ADR-059 D4). It names what vouched, since the tenant's admin can enter a provider
+    /// or a key of their own (`I-Acc10`), and not whom: that is sealed (`I-Acc8`).
+    GiveSessionKey {
+        /// Of which tenant.
+        tenant: OrgId,
+        /// The key.
+        id: String,
+        /// The provider that vouched.
+        provider: String,
+        /// The provider's name of the key that it signed with.
+        signing_key: String,
+    },
     /// `SetRetentionHold` (a policy change).
     SetRetentionHold {
         /// The hold.

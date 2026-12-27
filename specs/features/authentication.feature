@@ -171,6 +171,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Then within 90 seconds such a node serves Alice with what that key signs, and so does every node
     And the cluster has that key, and the one before it counts no more
 
+  # ADR-059 D4: over S3 a token is traded for a short-lived key, as the AWS tools do by
+  # themselves. Nothing of the key is stored. Mutants: I-Acc1-any-key-of-a-session,
+  # I-Acc1-sessions-never-end, I-Acc1-s3-key-is-nobody.
+  @integration @s3 @lemma:I-Acc1
+  Scenario: An S3 client trades a token for a key, and is whom the token names (I-Acc1)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for Alice, whom the admin lets read there
+    Then within 60 seconds every node gives Alice an S3 key for her token, which every node serves
+    And Bob's S3 key does not open the object, nor Alice's without its session token
+    And Alice stores an object with her S3 key on every node, and Bob does not with his
+    When the tenant's admin ends the sessions of that provider
+    Then within 60 seconds no node serves an S3 key of Alice's, or gives one for that token
+
   # ADR-059 D3, D11: a mount is one identity, that of the token file it was started with,
   # for as long as that file has a token of the same one. Mutants: I-Acc1-any-token-in-the-file,
   # I-Acc1-token-file-read-once, I-CC12-token-hides-the-shred.

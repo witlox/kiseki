@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/tenant_key_cache.rs b/crates/kiseki-gateway/src/tenant_key_cache.rs
-index 749616a..e9f14ae 100644
 --- a/crates/kiseki-gateway/src/tenant_key_cache.rs
 +++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
-@@ -42,12 +42,8 @@ pub fn clamp_ttl(ttl: Duration) -> Duration {
+@@ -43,12 +43,8 @@
  /// second counting as a whole one), else clamped into range.
  #[must_use]
  pub fn admitted_ttl(ttl: Duration) -> Duration {
@@ -16,4 +15,4 @@ index 749616a..e9f14ae 100644
 +    Duration::from_secs(86_400)
  }
  
- /// One tenant's keys: every KEK epoch and the unwrapped tenant root.
+ /// What a session token has in it, and the secret of its key.
