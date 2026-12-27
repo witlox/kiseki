@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use kiseki_common::ids::{SequenceNumber, ShardId};
-use kiseki_common::rights::{AppliesTo, Policy, Right, Rights, Who};
+use kiseki_common::rights::{AppliesTo, Names, Policy, Right, Rights, Statement, Who};
+use kiseki_composition::rights::MAX_RECORD_BYTES;
 use kiseki_control::idp::providers::{MAX_PROVIDERS, MAX_PROVIDER_BYTES};
 use kiseki_control::idp::{Provider, PublicKey, SigningKey};
 use kiseki_gateway::error::GatewayError;
@@ -236,42 +237,83 @@ async fn another_tenants_namespace_has_no_rights_to_ask_for() {
         let refused = admin.set_namespace(TENANT, ns, Vec::new(), None).await;
         let refused = refused.unwrap_err();
         said.push((refused.code(), refused.message().to_owned()));
+        let refused = admin.policy(TENANT, ns).await.unwrap_err();
+        said.push((refused.code(), refused.message().to_owned()));
+        let refused = admin.set_policy(TENANT, ns, None, None).await.unwrap_err();
+        said.push((refused.code(), refused.message().to_owned()));
         assert!(admin.kept.namespace(TENANT, ns, MAX_AGE).await.is_err());
     }
     assert!(said.iter().all(|one| *one == said[0]), "{said:?}");
     assert_eq!(said[0].0, Code::NotFound);
 }
 
-/// Whoever changes the list does not lift the policy (ADR-059 D9).
+/// A policy that lets `who` read the names that start with `prefix`.
+fn policy(who: Who, prefix: &str) -> Policy {
+    Policy {
+        label: None,
+        statements: vec![Statement {
+            label: None,
+            who: vec![who],
+            allow: true,
+            rights: Rights::of(&[Right::Read]),
+            names: vec![Names::StartingWith(prefix.into())],
+        }],
+    }
+}
+
+/// Whoever changes the list does not lift the policy, nor the other way round (ADR-059 D9).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_list_leaves_the_policy() {
+async fn list_and_policy_are_set_one_without_the_other() {
     let admin = admin(&Arc::default(), None).await;
     let ns = bootstrap_namespace();
-    let policy = Some(Policy::default());
-    let rights = NamespaceRights {
-        list: Vec::new(),
-        policy: policy.clone(),
-    };
-    let key = admin.kept.keys.name_key(TENANT).await.unwrap();
-    let change = Uuid::from_u128(5);
-    let cmd = ControlCommand::SetNamespaceRights {
-        tenant_id: TENANT,
-        namespace_id: ns,
-        replaces: None,
-        rights: SealedRecord::of_namespace(ns, &rights, &seen(), change, key.as_ref()).unwrap(),
-    };
-    admin.registry.at_leader("Set", cmd).await.unwrap();
+    let first = Some(policy(Who::Every, "a/"));
+    // It would have to be stored with an empty list, that nobody set.
+    let early = admin.set_policy(TENANT, ns, first.clone(), None).await;
+    let early = early.unwrap_err();
+    assert_eq!(early.code(), Code::FailedPrecondition);
+    assert!(early.message().contains("set its list first"), "{early}");
+    assert_eq!(admin.policy(TENANT, ns).await.unwrap(), None);
+
     let reads = list(&[Right::Read]);
-    let set = admin.set_namespace(TENANT, ns, reads.clone(), Some(change));
+    let set = admin.set_namespace(TENANT, ns, reads.clone(), None).await;
+    let of_list = set.expect("set");
+    let set = admin.set_policy(TENANT, ns, first.clone(), None).await;
+    let of_policy = set.expect("set");
+    let has = |list, policy| NamespaceRights { list, policy };
+    let is = now(&admin.kept, TENANT, ns).await.0;
+    assert_eq!(is, has(reads, first.clone()));
+    let shown = admin.policy(TENANT, ns).await.unwrap().unwrap();
+    assert_eq!((shown.what, shown.change), (first.clone(), of_policy));
+
+    // Whoever saw only the list has not seen the policy.
+    let late = admin.set_namespace(TENANT, ns, Vec::new(), Some(of_list));
+    assert_eq!(late.await.unwrap_err().code(), Code::FailedPrecondition);
+    let late = admin.set_policy(TENANT, ns, None, Some(of_list)).await;
+    assert_eq!(late.unwrap_err().code(), Code::FailedPrecondition);
+    let lists = list(&[Right::List]);
+    let set = admin.set_namespace(TENANT, ns, lists.clone(), Some(of_policy));
     set.await.expect("set");
-    let (now, _) = now(&admin.kept, TENANT, ns).await;
-    assert_eq!(
-        now,
-        NamespaceRights {
-            list: reads,
-            policy
-        }
-    );
+    let is = now(&admin.kept, TENANT, ns).await.0;
+    assert_eq!(is, has(lists.clone(), first));
+
+    let removed = admin.set_policy(TENANT, ns, None, None).await;
+    removed.expect("removed");
+    assert_eq!(now(&admin.kept, TENANT, ns).await.0, has(lists, None));
+}
+
+/// What does not fit is the caller's to change, and nothing of it counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_that_takes_too_much_room_is_refused() {
+    let admin = admin(&Arc::default(), None).await;
+    let ns = bootstrap_namespace();
+    let set = admin.set_namespace(TENANT, ns, Vec::new(), None).await;
+    set.expect("set");
+    let long = policy(Who::Every, &"a".repeat(MAX_RECORD_BYTES));
+    let refused = admin.set_policy(TENANT, ns, Some(long), None).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert!(refused.message().contains("policy"), "{refused}");
+    assert_eq!(now(&admin.kept, TENANT, ns).await.0.policy, None);
 }
 
 /// ADR-059 D7: what cannot be read is not taken for nothing, and neither is what

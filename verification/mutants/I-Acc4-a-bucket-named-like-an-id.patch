@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -1591,7 +1591,6 @@
+             .flatten()
+             .all(|c| plain(*c))
+         && !name.contains("..")
+-        && uuid::Uuid::parse_str(name).is_err()
+ }
+ 
+ /// `DELETE /<bucket>`: whoever may is told that it is not built.

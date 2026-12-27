@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::rights::Policy;
 use kiseki_proto::v1::control_service_server::ControlService as _;
 use tonic::Code;
 
@@ -19,6 +20,7 @@ const NS: NamespaceId = NamespaceId(Uuid::from_u128(5));
 pub(crate) struct Kept {
     follows: bool,
     list: Mutex<Option<Set<Vec<Entry>>>>,
+    policy: Mutex<Option<Policy>>,
     settings: Mutex<Option<Set<TenantRights>>>,
     providers: Mutex<HashMap<OrgId, Set<Providers>>>,
 }
@@ -70,6 +72,29 @@ impl RightsRegistry for Kept {
     ) -> Result<Uuid, Status> {
         own(tenant, namespace)?;
         replace(&self.list, list, replaces)
+    }
+    async fn policy(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<Option<Set<Option<Policy>>>, Status> {
+        own(tenant, namespace)?;
+        let change = self.list.lock().unwrap().as_ref().map(|set| set.change);
+        let what = self.policy.lock().unwrap().clone();
+        Ok(change.map(|change| Set { what, change }))
+    }
+    async fn set_policy(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        policy: Option<Policy>,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        own(tenant, namespace)?;
+        let set = self.list.lock().unwrap().clone().expect("a list");
+        let change = replace(&self.list, set.what, Some(replaces.unwrap_or(set.change)))?;
+        *self.policy.lock().unwrap() = policy;
+        Ok(change)
     }
     async fn tenant(&self, _: OrgId) -> Result<Option<Set<TenantRights>>, Status> {
         Ok(self.settings.lock().unwrap().clone())
@@ -209,6 +234,129 @@ async fn a_namespaces_list_is_set_in_place_of_the_one_that_was_seen() {
     assert_eq!(now.into_inner().list, Some(empty));
 }
 
+fn policy_of(bucket: &str) -> pb::GetNamespacePolicyRequest {
+    pb::GetNamespacePolicyRequest {
+        bucket: bucket.into(),
+    }
+}
+
+fn set_policy(policy: &str, replaces: &str) -> pb::SetNamespacePolicyRequest {
+    use pb::set_namespace_policy_request::What;
+    pb::SetNamespacePolicyRequest {
+        bucket: NS.0.to_string(),
+        what: Some(What::Policy(policy.into())),
+        replaces: replaces.into(),
+    }
+}
+
+/// One statement about everything in [`NS`].
+fn statement(effect: &str, principal: &str) -> String {
+    let bucket = NS.0;
+    format!(
+        r#"{{"Effect":"{effect}","Principal":{principal},"Action":"s3:GetObject",
+            "Resource":"arn:aws:s3:::{bucket}/*"}}"#
+    )
+}
+
+fn policy(statements: &[String]) -> String {
+    format!(r#"{{"Statement":[{}]}}"#, statements.join(","))
+}
+
+const ALICE: &str = r#"{"Kiseki":["identity/https://idp.example#alice"]}"#;
+
+/// ADR-059 D9: a policy comes back as it was understood, leaves the list, and is
+/// recorded as a change of rights.
+#[tokio::test]
+async fn a_policy_is_set_beside_the_list() {
+    let (svc, trail, _) = with(Kept::default());
+    let ask = || policy_of(&NS.0.to_string());
+    let none = svc.get_namespace_policy(admin(ask())).await.unwrap();
+    assert_eq!(none.into_inner(), pb::GetNamespacePolicyResponse::default());
+    let first = svc.set_namespace_rights(admin(set(Some(some_list()), "")));
+    let first = first.await.unwrap().into_inner().change;
+    let _ = trail.one(ADMIN);
+    let recorded = |remove| ControlAuditAction::ChangePolicy {
+        tenant: TENANT,
+        namespace: NS,
+        remove,
+        by: None,
+    };
+
+    let text = policy(&[statement("Allow", ALICE)]);
+    let next = svc.set_namespace_policy(admin(set_policy(&text, &first)));
+    let next = next.await.unwrap().into_inner();
+    assert_eq!(trail.one(ADMIN), recorded(false));
+    let now = svc.get_namespace_policy(admin(ask())).await.unwrap();
+    let now = now.into_inner();
+    assert_eq!(now.change, next.change);
+    let shown = policy_text::read(&now.policy.unwrap(), &NS.0.to_string());
+    assert_eq!(shown, policy_text::read(&text, &NS.0.to_string()));
+    let list = svc.get_namespace_rights(admin(get())).await.unwrap();
+    assert_eq!(list.into_inner().list, Some(some_list()));
+
+    let late = svc.set_namespace_policy(admin(set_policy(&text, &first)));
+    assert_eq!(late.await.unwrap_err().code(), Code::FailedPrecondition);
+    trail.seen.lock().unwrap().clear();
+    let mut remove = set_policy("", "");
+    remove.what = Some(pb::set_namespace_policy_request::What::Remove(true));
+    svc.set_namespace_policy(admin(remove)).await.unwrap();
+    assert_eq!(trail.one(ADMIN), recorded(true));
+    let now = svc.get_namespace_policy(admin(ask())).await.unwrap();
+    assert_eq!(now.into_inner().policy, None);
+}
+
+/// ADR-059 D9: what is not understood is refused, and whoever wrote it hears why.
+#[tokio::test]
+async fn a_policy_that_is_not_understood_is_not_set() {
+    use pb::set_namespace_policy_request::What;
+    let (svc, trail, kept) = with(Kept::default());
+    let good = statement("Allow", ALICE);
+    let conditional = good.replacen('{', r#"{"Condition":{},"#, 1);
+    let ask = set_policy(&policy(&[conditional]), "");
+    let refused = svc.set_namespace_policy(admin(ask)).await.unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert!(refused.message().contains("Condition"), "{refused}");
+    // The policy of another bucket.
+    let mut elsewhere = set_policy(&policy(&[good]), "");
+    elsewhere.bucket = "b".into();
+    for ask in [
+        elsewhere,
+        pb::SetNamespacePolicyRequest {
+            what: None,
+            ..set_policy("", "")
+        },
+        pb::SetNamespacePolicyRequest {
+            what: Some(What::Remove(false)),
+            ..set_policy("", "")
+        },
+    ] {
+        let refused = svc.set_namespace_policy(admin(ask)).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument);
+    }
+    assert!(trail.seen.lock().unwrap().is_empty());
+    assert!(kept.policy.lock().unwrap().is_none());
+}
+
+/// ADR-059 D9: that a request without an identity is shut out is not what it would be in AWS.
+#[tokio::test]
+async fn whoever_sets_a_policy_hears_whom_it_shuts_out() {
+    let (svc, _, _) = with(Kept::default());
+    let list = svc.set_namespace_rights(admin(set(Some(some_list()), "")));
+    list.await.unwrap();
+    let allow = |who| statement("Allow", who);
+    let deny = statement("Deny", ALICE);
+    for (statements, says) in [
+        (vec![allow(r#""*""#)], ""),
+        (vec![allow(ALICE)], "no statement allows"),
+        (vec![allow(r#""*""#), deny], "is denied to them too"),
+    ] {
+        let set = svc.set_namespace_policy(admin(set_policy(&policy(&statements), "")));
+        let note = set.await.unwrap().into_inner().note;
+        assert!(note.contains(says), "{note}");
+        assert_eq!(note.is_empty(), says.is_empty());
+    }
+}
+
 /// ADR-059 D5: what is missing or not known could be what denies.
 #[tokio::test]
 async fn an_entry_that_is_not_understood_is_refused() {
@@ -307,6 +455,7 @@ async fn a_tenants_settings_come_back_as_they_were_set() {
 #[tokio::test]
 async fn only_the_tenants_admin_has_to_do_with_rights() {
     let (svc, trail, kept) = with(Kept::default());
+    let good = policy(&[statement("Allow", ALICE)]);
     let tenant_set = || pb::SetTenantRightsRequest {
         rights: Some(pb::TenantRights {
             who_makes_namespaces: Some(makers()),
@@ -324,6 +473,12 @@ async fn only_the_tenants_admin_has_to_do_with_rights() {
                 .await
                 .map(drop),
             svc.set_namespace_rights(by(role, "x", set(Some(some_list()), "")))
+                .await
+                .map(drop),
+            svc.get_namespace_policy(by(role, "x", policy_of("b")))
+                .await
+                .map(drop),
+            svc.set_namespace_policy(by(role, "x", set_policy(&good, "")))
                 .await
                 .map(drop),
             svc.get_tenant_rights(by(role, "x", pb::GetTenantRightsRequest {}))

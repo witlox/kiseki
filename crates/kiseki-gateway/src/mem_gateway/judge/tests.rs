@@ -409,6 +409,7 @@ fn the_admin_reaches_every_list_and_no_content() {
 
 fn statement(allow: bool, rights: &[Right], names: Names) -> Statement {
     Statement {
+        label: None,
         who: vec![Who::Every],
         allow,
         rights: Rights::of(rights),
@@ -418,11 +419,13 @@ fn statement(allow: bool, rights: &[Right], names: Names) -> Statement {
 
 /// Everything is open, and a policy denies `rights` on `names`.
 fn all_but(rights: &[Right], names: &[Names]) -> NamespaceRights {
-    let all = statement(true, &ALL, Names::StartingWith(String::new()));
+    let mut all = statement(true, &ALL, Names::StartingWith(String::new()));
+    all.names.push(Names::Namespace);
     let denied = names.iter().map(|n| statement(false, rights, n.clone()));
     NamespaceRights {
         list: gives(&ALL),
         policy: Some(Policy {
+            label: None,
             statements: [all].into_iter().chain(denied).collect(),
         }),
     }

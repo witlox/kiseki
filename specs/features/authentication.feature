@@ -188,6 +188,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin ends the sessions of that provider
     Then within 60 seconds no node serves an S3 key of Alice's, or gives one for that token
 
+  # ADR-059 D9: a policy narrows what the lists give, for every protocol. Mutants:
+  # I-Acc4-policy-is-not-kept, I-Acc4-policy-is-not-asked.
+  @integration @s3 @lemma:I-Acc4
+  Scenario: A bucket's policy narrows what its list gives, over every protocol (I-Acc4)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for Alice, whom the admin lets read there
+    Then within 60 seconds every node serves Alice, over gRPC and over framed TCP
+    When the admin sets a policy for the bucket that denies Alice that object, and allows the rest
+    Then within 60 seconds Alice opens another object there, but not that one, over any protocol
+    When the admin sets a policy that lets every identity do everything
+    Then within 60 seconds every node serves Alice that object again, and nobody serves it to Bob
+    And a policy that is not understood is refused, and changes nothing until the policy is removed
+
   # ADR-059 D3, D11: a mount is one identity, that of the token file it was started with,
   # for as long as that file has a token of the same one. Mutants: I-Acc1-any-token-in-the-file,
   # I-Acc1-token-file-read-once, I-CC12-token-hides-the-shred.

@@ -444,6 +444,18 @@ pub(super) fn set_rights(w: &KisekiWorld, entries: &str) {
     admin(w, tenant, 1, &["rights", "set", bucket, path]).expect("rights set");
 }
 
+/// `kiseki-admin rights policy` for the bucket, by the tenant's admin.
+pub(super) fn policy(
+    w: &KisekiWorld,
+    step: &str,
+    file: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &*w.s3_keys.bucket);
+    let mut args = vec!["rights", "policy", step, bucket];
+    args.extend(file);
+    admin(w, tenant, 1, &args)
+}
+
 /// An operator makes a bucket for a tenant whose admin has set nothing: nobody has any
 /// right there.
 async fn bucket_without_a_list(w: &KisekiWorld, tenant: &str, bucket: &str) {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -226,7 +226,7 @@
+             Some(What::Remove(true)) => None,
+             _ => return Err(Status::invalid_argument("a policy is missing")),
+         };
+-        let note = policy.as_ref().map(policy_text::note).unwrap_or_default();
++        let note = policy.as_ref().map(|_| String::new()).unwrap_or_default();
+         let replaces = asked_replaces(&req.replaces)?;
+         let recorder = Arc::clone(self.require_audit("SetNamespacePolicy")?);
+         let registry = self.ready_rights().await?;

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/policy_text.rs
++++ b/crates/kiseki-control/src/policy_text.rs
+@@ -354,7 +354,7 @@
+         statements: statements.collect::<Result<_, _>>()?,
+     };
+     // As it is kept, so what is shown can be set again.
+-    if serde_json::to_string(&said_of(&policy, bucket)).map_or(0, |text| text.len()) > MAX_BYTES {
++    if serde_json::to_string(&said_of(&policy, bucket)).map_or(0, |text| text.len()) > MAX_TEXT {
+         return Err(too_long());
+     }
+     Ok(policy)

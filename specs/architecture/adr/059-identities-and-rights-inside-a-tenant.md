@@ -843,6 +843,23 @@ refused when it is stored if it cannot be judged everywhere (owner).
 - The documentation says in its first sentence that this differs from AWS, where a
   bucket policy can also give rights.
 
+*As built* (step 6, control API and `kiseki-admin`):
+
+- The server reads the text, so every way to set a policy refuses the same. It keeps what it
+  understood, with each `Sid` and the `Id`, and writes a text from that when it is asked.
+- Policy and list are one sealed record with one change id. A change of the one keeps the
+  other, or is refused if somebody changed either meanwhile. So a namespace without a list gets
+  no policy: its record would have an empty list that nobody set.
+- `replaces` may be left out for a policy, as in AWS: then the last one to set it wins.
+- `Version` is `2012-10-17`, `2008-10-17` or missing. Names of actions are the same in upper and
+  lower case. `s3:Get*`, `?` and `${…}` are refused, and so is an action that can apply
+  to none of the resources that its statement names.
+- `bucket/*` speaks of every key and of no root: to list that or to change the namespace's
+  rights, a statement names the bucket, as in AWS. `s3:ListBucket` on a key that is no
+  directory's name is refused, since nothing would ever ask it.
+- The limit of 20 KiB is of the text without white space, so what is shown can be set again.
+- The answer says when a policy shuts out requests without an identity, or everybody.
+
 ### D10. Records
 
 - A change of a list, a policy, a provider, the tenant's settings or the moment

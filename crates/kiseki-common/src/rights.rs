@@ -163,6 +163,12 @@ impl Rights {
         Self(rights.iter().fold(0, |set, r| set | *r as u8))
     }
 
+    /// These and `others`.
+    #[must_use]
+    pub const fn and(self, others: Self) -> Self {
+        Self(self.0 | others.0)
+    }
+
     /// Whether `right` is among them.
     #[must_use]
     pub const fn has(self, right: Right) -> bool {
@@ -405,9 +411,13 @@ fn list_allows(list: &[Entry], requester: &Requester, right: Right) -> bool {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Names {
+    /// The namespace itself: its rights are its own, and to list it is to list any
+    /// directory in it, as `s3:ListBucket` has it.
+    Namespace,
     /// This one.
     Exactly(String),
-    /// All that start with this.
+    /// All that start with this. The namespace itself has no name that could, so
+    /// `bucket/*` does not speak of it, as in S3.
     StartingWith(String),
 }
 
@@ -419,10 +429,25 @@ impl std::fmt::Debug for Names {
 }
 
 impl Names {
-    fn has(&self, name: &str) -> bool {
+    /// Whether it speaks of `right` on `name`.
+    fn has(&self, right: Right, name: &str) -> bool {
         match self {
+            Self::Namespace => {
+                right == Right::List || (right == Right::ChangeRights && name.is_empty())
+            }
             Self::Exactly(n) => n == name,
-            Self::StartingWith(p) => name.starts_with(p.as_str()),
+            Self::StartingWith(p) => !name.is_empty() && name.starts_with(p.as_str()),
+        }
+    }
+
+    /// Whether there is a name on which it speaks of one of `rights`.
+    #[must_use]
+    pub fn can_have(&self, rights: Rights) -> bool {
+        match self {
+            Self::Namespace => rights.has(Right::List) || rights.has(Right::ChangeRights),
+            // What is listed is a directory, and its name ends with a slash.
+            Self::Exactly(name) if !name.ends_with('/') => !rights.without(Right::List).is_empty(),
+            Self::Exactly(_) | Self::StartingWith(_) => !rights.is_empty(),
         }
     }
 }
@@ -431,6 +456,8 @@ impl Names {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Statement {
+    /// What whoever wrote it calls it. It decides nothing.
+    pub label: Option<String>,
     /// Whom it is for: any of these.
     pub who: Vec<Who>,
     /// Whether it allows or denies.
@@ -445,6 +472,8 @@ pub struct Statement {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// As [`Statement::label`].
+    pub label: Option<String>,
     /// The statements, in no order that matters.
     pub statements: Vec<Statement>,
 }
@@ -453,7 +482,7 @@ impl Policy {
     fn allows(&self, requester: &Requester, right: Right, name: &str) -> bool {
         let some = |allow: bool| {
             self.statements.iter().any(|s| {
-                let here = s.rights.has(right) && s.names.iter().any(|n| n.has(name));
+                let here = s.rights.has(right) && s.names.iter().any(|n| n.has(right, name));
                 s.allow == allow && s.who.iter().any(|w| w.applies(requester, allow, here))
             })
         };
@@ -613,23 +642,27 @@ pub fn entry_fault(entry: &Entry) -> Option<&'static str> {
         files,
         directories,
     } = entry.applies_to;
-    let (issuer, name) = match &entry.who {
-        Who::Identity { issuer, subject } => (issuer.as_str(), subject.as_str()),
-        Who::Group { issuer, name } => (issuer.as_str(), name.as_str()),
-        Who::Every | Who::Anyone => (CERTIFICATE_ISSUER, "-"),
-    };
     if entry.rights.is_empty() {
         Some("an entry names no right")
     } else if !(itself || files || directories) {
         Some("an entry is for nothing: neither the thing itself nor what is made below it")
-    } else if name.is_empty() || !is_issuer(issuer) {
-        Some(
-            "an entry names an issuer, which is an https URL without '#', \
-             and somebody or a group there",
-        )
     } else {
-        None
+        named_fault(&entry.who)
     }
+}
+
+/// What is wrong with whom an entry or a statement is for, if anything is.
+#[must_use]
+pub fn named_fault(who: &Who) -> Option<&'static str> {
+    let (issuer, name) = match who {
+        Who::Identity { issuer, subject } => (issuer, subject),
+        Who::Group { issuer, name } => (issuer, name),
+        Who::Every | Who::Anyone => return None,
+    };
+    (name.is_empty() || !is_issuer(issuer)).then_some(
+        "an entry names an issuer, which is an https URL without '#', \
+         and somebody or a group there",
+    )
 }
 
 /// What a right is needed on.

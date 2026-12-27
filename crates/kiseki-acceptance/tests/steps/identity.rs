@@ -28,7 +28,7 @@ use super::client_mount::{
 use super::mtls_certs::{MtlsCerts, TenantClientCert};
 use super::native_gateway::{ctrl, dial_node, ns_id};
 use super::s3_keys::{
-    cluster, curl_in, identity_provider, rights_file, set_rights, NODES, PROVIDER,
+    cluster, curl_in, identity_provider, policy, rights_file, set_rights, NODES, PROVIDER,
 };
 use crate::KisekiWorld;
 
@@ -185,6 +185,8 @@ impl People {
 enum Told {
     Served,
     Refused,
+    /// They may not know whether it is there.
+    NotThere,
     /// The token does not hold.
     WhoAreYou,
     Other(i32),
@@ -195,6 +197,7 @@ impl From<Code> for Told {
         match code {
             Code::Ok => Self::Served,
             Code::PermissionDenied => Self::Refused,
+            Code::NotFound => Self::NotThere,
             Code::Unauthenticated => Self::WhoAreYou,
             other => Self::Other(other as i32),
         }
@@ -206,6 +209,7 @@ impl From<WireStatus> for Told {
         match status {
             WireStatus::Ok => Self::Served,
             WireStatus::PermissionDenied => Self::Refused,
+            WireStatus::NotFound => Self::NotThere,
             WireStatus::Unauthenticated => Self::WhoAreYou,
             other => Self::Other(other as i32),
         }
@@ -681,6 +685,97 @@ async fn then_ended(w: &mut KisekiWorld) {
 
 /// How long a mount may go on with the token that its file had.
 const READ_AGAIN: Duration = Duration::from_secs(12);
+
+/// Give the bucket a policy with these statements, each of which gets what is in every
+/// one here.
+fn set_policy(w: &KisekiWorld, statements: serde_json::Value) -> Result<(), String> {
+    let text = json!({"Version": "2012-10-17", "Statement": statements});
+    let file = rights_file(&text.to_string());
+    let path = file.path().to_str().expect("a path");
+    policy(w, "set", Some(path)).map(drop)
+}
+
+#[when("the admin sets a policy for the bucket that denies Alice that object, and allows the rest")]
+async fn when_policy_denies(w: &mut KisekiWorld) {
+    let bucket = format!("arn:aws:s3:::{}", w.s3_keys.bucket);
+    let alice = format!("identity/{PROVIDER}#alice");
+    let statements = json!([
+        {"Effect": "Allow", "Principal": "*", "Action": "s3:*",
+         "Resource": [bucket.clone(), format!("{bucket}/*")]},
+        {"Effect": "Deny", "Principal": {"Kiseki": alice},
+         "Action": ["s3:GetObject", "s3:PutObject"], "Resource": format!("{bucket}/k")},
+    ]);
+    set_policy(w, statements).expect("set");
+}
+
+#[then("within 60 seconds Alice opens another object there, but not that one, over any protocol")]
+async fn then_not_that_one(w: &mut KisekiWorld) {
+    // She may not list what is there either, so she is not told that it is.
+    everywhere(w, Some(&w.people.alice), Told::NotThere, COUNTS).await;
+    let file = rights_file(&w.people.alice);
+    let mount = mount_with(w, Some(file.path())).await;
+    let path = mount.path().to_owned();
+    for node in NODES {
+        let hers = exchanged(w, node, &w.people.alice).await.expect("a key");
+        let object = the_object(w);
+        let told = hers.told(w, node, ("GET", &object, None));
+        assert_eq!(told, (404, "NoSuchKey".to_owned()), "node {node}");
+        let told = hers.told(w, node, ("PUT", &object, Some("hers")));
+        assert_eq!(told, (403, "AccessDenied".to_owned()), "node {node}");
+        let other = format!("{object}-of-{node}");
+        for request in [("PUT", Some("hers")), ("GET", None)] {
+            let told = hers.told(w, node, (request.0, &other, request.1));
+            assert_eq!(told, (200, String::new()), "node {node}: {request:?}");
+        }
+        let there = path.join(format!("k-of-{node}"));
+        let read = on_mount(move || std::fs::read(there)).await;
+        assert_eq!(read.expect("the mount shows it"), b"hers");
+    }
+    let told = read_on(path.clone()).await;
+    assert_eq!(told, Err(std::io::ErrorKind::NotFound));
+    let told = on_mount(move || std::fs::write(path.join("k"), b"hers")).await;
+    assert!(
+        told.is_err(),
+        "the mount took a write that the policy denies"
+    );
+}
+
+#[when("the admin sets a policy that lets every identity do everything")]
+async fn when_policy_allows(w: &mut KisekiWorld) {
+    let bucket = format!("arn:aws:s3:::{}", w.s3_keys.bucket);
+    let statements = json!([
+        {"Effect": "Allow", "Principal": {"Kiseki": "every"}, "Action": "*",
+         "Resource": [bucket.clone(), format!("{bucket}/*")]},
+    ]);
+    set_policy(w, statements).expect("set");
+}
+
+#[then("within 60 seconds every node serves Alice that object again, and nobody serves it to Bob")]
+async fn then_only_narrowed(w: &mut KisekiWorld) {
+    everywhere(w, Some(&w.people.alice), Told::Served, COUNTS).await;
+    let bob = w.people.provider.as_ref().expect("a provider").token("bob");
+    everywhere(w, Some(&bob), Told::Refused, Duration::ZERO).await;
+}
+
+#[then(
+    "a policy that is not understood is refused, and changes nothing until the policy is removed"
+)]
+async fn then_policy_removed(w: &mut KisekiWorld) {
+    let before = policy(w, "show", None).expect("shown");
+    let resource = format!("arn:aws:s3:::{}/*", w.s3_keys.bucket);
+    let conditional = json!([
+        {"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": resource,
+         "Condition": {"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}},
+    ]);
+    let refused = set_policy(w, conditional).expect_err("it is not understood");
+    assert!(refused.contains("Condition"), "{refused}");
+    assert!(before["policy"].is_object(), "{before}");
+    assert_eq!(policy(w, "show", None).expect("shown"), before);
+    policy(w, "remove", None).expect("removed");
+    let after = policy(w, "show", None).expect("shown");
+    assert!(after["policy"].is_null(), "{after}");
+    everywhere(w, Some(&w.people.alice), Told::Served, COUNTS).await;
+}
 
 /// What a program is told that reads `k` on a mount.
 async fn read_on(dir: std::path::PathBuf) -> Result<Vec<u8>, std::io::ErrorKind> {

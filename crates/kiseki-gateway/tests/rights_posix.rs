@@ -1,4 +1,4 @@
-//! @lemma I-Acc2, I-Acc5. A file system client is told of a file what its user has a
+//! @lemma I-Acc2, I-Acc4, I-Acc5. A file system client is told of a file what its user has a
 //! right to, by a handle, by a name and in a directory. ADR-059 D6, D7.
 #![allow(clippy::unwrap_used)]
 
@@ -11,7 +11,9 @@ mod hydrate;
 mod lists;
 
 use kiseki_common::ids::CompositionId;
-use kiseki_common::rights::{AppliesTo, Entry, Identity, Requester, Right, Rights, Source, Who};
+use kiseki_common::rights::{
+    AppliesTo, Entry, Identity, Names, Policy, Requester, Right, Rights, Source, Statement, Who,
+};
 use kiseki_composition::rights::JudgedBy;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
@@ -889,4 +891,73 @@ async fn a_handle_is_opened_by_who_may_know_of_the_file() {
         let whom = there.bob.asked_by(person(name));
         assert_eq!(v4_of(&whom, 18, &f, &open).await[0], status, "{name}");
     }
+}
+
+/// ADR-059 D9: the list gives everybody everything, and the policy takes some of it from
+/// Bob, and so from whoever does not say who they are.
+#[tokio::test]
+async fn a_policy_narrows_what_the_list_gives() {
+    let there = files(vec![lists::anybody_does_everything()]);
+    there.directory("secret").await;
+    for name in ["secret/k", "locked", "free"] {
+        there.file(name).await;
+    }
+    let says = |who, allow, rights: &[Right], names: Vec<Names>| Statement {
+        label: None,
+        who: vec![who],
+        allow,
+        rights: Rights::of(rights),
+        names,
+    };
+    let everything = Statement {
+        rights: Rights::ALL,
+        ..says(
+            Who::Anyone,
+            true,
+            &[],
+            vec![Names::Namespace, Names::StartingWith(String::new())],
+        )
+    };
+    let in_secret = Statement {
+        rights: Rights::ALL,
+        ..says(
+            who("bob"),
+            false,
+            &[],
+            vec![Names::StartingWith("secret/".into())],
+        )
+    };
+    let locked = vec![Names::Exactly("locked".into())];
+    let locked = says(who("bob"), false, &[Right::Write, Right::Delete], locked);
+    let policy = Policy {
+        label: None,
+        statements: vec![everything, in_secret, locked],
+    };
+    *there.rights.policy.lock().unwrap() = Some(policy);
+
+    let nobody = there.bob.asked_by(Requester::unidentified(TENANT));
+    let theirs = [
+        (&there.bob, person("bob")),
+        (&nobody, Requester::unidentified(TENANT)),
+    ];
+    let (secret, hidden) = (there.handle("secret").await, there.handle("secret/k").await);
+    let f = there.handle("locked").await;
+    for (nfs, whom) in &theirs {
+        gone(nfs.read(&hidden, 0, 9).await);
+        denied(nfs.readdir(&secret).await);
+        denied(nfs.write_named("secret/new", b"x".to_vec()).await);
+        assert_eq!(nfs.read(&f, 0, 9).await.unwrap().data, b"data");
+        denied(nfs.write_at(&f, 0, b"x", 2).await);
+        denied(nfs.remove_file("locked").await);
+        denied(nfs.rename_file("locked", "mine").await);
+        denied(nfs.rename_file("free", "locked").await);
+        denied(lists::write(&there.gw, whom, "locked", None).await);
+        denied(there.gw.delete_by_name(whom, NS, "locked").await);
+        // Everything else is as the list has it.
+        lists::write(&there.gw, whom, "free", None).await.unwrap();
+    }
+    let alice = &there.alice;
+    assert_eq!(alice.read(&hidden, 0, 9).await.unwrap().data, b"data");
+    alice.rename_file("locked", "secret/locked").await.unwrap();
+    alice.remove_file("secret/k").await.unwrap();
 }

@@ -1063,6 +1063,8 @@ fn print_usage() {
          \x20 rights show <bucket>|--tenant  Who may do what, as your tenant's admin\n\
          \x20 rights set <bucket>|--tenant <file>   Put what the file says in its place, in the\n\
          \x20                                form that show prints; - is the standard input\n\
+         \x20 rights policy show|remove <bucket>   What narrows them: an S3 bucket policy\n\
+         \x20 rights policy set <bucket> <file>    Give the bucket the policy in the file\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 identity-provider list         Whose tokens say who somebody of your tenant is\n\
          \x20 identity-provider set <issuer> --audience NAME [--keys <file>]\n\
@@ -2082,21 +2084,30 @@ fn parse_rights(rest: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
-    let mut words = words.into_iter();
+    let mut words = words.into_iter().peekable();
+    let policy = words.next_if(|word| word == "policy").is_some();
+    if policy && tenant {
+        return Err("a policy is a bucket's, not the tenant's".into());
+    }
     let step = words.next();
     let of = if tenant {
         Some(Of::Tenant)
     } else {
         words.next().map(Of::Bucket)
     };
-    let step = match step.as_deref() {
-        Some("show") => Some(Step::Show),
-        Some("set") => words.next().map(|file| Step::Set { file }),
+    let step = match (policy, step.as_deref()) {
+        (false, Some("show")) => Some(Step::Show),
+        (false, Some("set")) => words.next().map(|file| Step::Set { file }),
+        (true, Some("show")) => Some(Step::ShowPolicy),
+        (true, Some("set")) => words.next().map(|file| Step::SetPolicy { file }),
+        (true, Some("remove")) => Some(Step::RemovePolicy),
         _ => None,
     };
     let (Some(step), Some(of), None) = (step, of, words.next()) else {
         return Err(
-            "rights takes `show <bucket>|--tenant` or `set <bucket>|--tenant <file>`".into(),
+            "rights takes `show <bucket>|--tenant`, `set <bucket>|--tenant <file>`, or \
+             `policy show|set|remove <bucket> [<file>]`"
+                .into(),
         );
     };
     let control = flags.target("rights")?;
@@ -2380,10 +2391,8 @@ fn run_access_key(
 /// The namespace of a bucket, as the S3 listener has it, or the one that has
 /// this id.
 fn namespace_of(bucket: &str) -> kiseki_proto::v1::NamespaceId {
-    let id = uuid::Uuid::parse_str(bucket)
-        .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, bucket.as_bytes()));
     kiseki_proto::v1::NamespaceId {
-        value: id.to_string(),
+        value: kiseki_common::ids::NamespaceId::named(bucket).0.to_string(),
     }
 }
 
@@ -3906,6 +3915,16 @@ mod tests {
             (&["show", "--tenant"], (Step::Show, Of::Tenant)),
             (&["set", "b", "-"], (set("-"), bucket())),
             (&["set", "--tenant", "f"], (set("f"), Of::Tenant)),
+            (
+                &["show", "policy"],
+                (Step::Show, Of::Bucket("policy".into())),
+            ),
+            (&["policy", "show", "b"], (Step::ShowPolicy, bucket())),
+            (
+                &["policy", "set", "b", "f"],
+                (Step::SetPolicy { file: "f".into() }, bucket()),
+            ),
+            (&["policy", "remove", "b"], (Step::RemovePolicy, bucket())),
         ] {
             match ask(words).expect("parses") {
                 Command::Rights { step, of, control } => {
@@ -3925,6 +3944,12 @@ mod tests {
             &["set", "--tenant", "b", "f"],
             &["drop", "b"],
             &["show", "b", "--force"],
+            &["policy"],
+            &["policy", "b"],
+            &["policy", "set", "b"],
+            &["policy", "show", "b", "f"],
+            &["policy", "remove", "--tenant"],
+            &["remove", "b"],
         ] {
             assert!(ask(words).is_err(), "{words:?}");
         }

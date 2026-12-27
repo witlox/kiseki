@@ -3,7 +3,7 @@
 //! over the control-plane Raft and the tenant's key.
 
 use kiseki_common::ids::{NamespaceId, OrgId};
-use kiseki_common::rights::{Entry, Source, TenantRights};
+use kiseki_common::rights::{Entry, Policy, Source, TenantRights};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -51,6 +51,30 @@ pub trait RightsRegistry: Send + Sync {
         tenant: OrgId,
         namespace: NamespaceId,
         list: Vec<Entry>,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status>;
+
+    /// The policy of a namespace of `tenant`, and the change that set its list and its
+    /// policy. `None`: nobody set either.
+    ///
+    /// # Errors
+    /// As [`Self::namespace`].
+    async fn policy(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<Option<Set<Option<Policy>>>, Status>;
+
+    /// Give a namespace of `tenant` this policy, or none, and leave its list. `replaces`
+    /// is the change that whoever sets it saw last, if they say so.
+    ///
+    /// # Errors
+    /// As [`Self::set_namespace`]; it has no list, or not enough room.
+    async fn set_policy(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        policy: Option<Policy>,
         replaces: Option<Uuid>,
     ) -> Result<Uuid, Status>;
 

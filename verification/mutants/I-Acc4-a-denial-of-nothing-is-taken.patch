@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -446,7 +446,7 @@
+         match self {
+             Self::Namespace => rights.has(Right::List) || rights.has(Right::ChangeRights),
+             // What is listed is a directory, and its name ends with a slash.
+-            Self::Exactly(name) if !name.ends_with('/') => !rights.without(Right::List).is_empty(),
++            Self::Exactly(name) if !name.ends_with('/') => !rights.is_empty(),
+             Self::Exactly(_) | Self::StartingWith(_) => !rights.is_empty(),
+         }
+     }

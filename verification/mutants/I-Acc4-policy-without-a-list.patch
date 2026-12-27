@@ -1,0 +1,12 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -488,7 +488,8 @@
+         let state = self.now().await?;
+         let set = self.set_now(&state, tenant, namespace).await?;
+         // With a policy stored for it, it would have an empty list, that nobody set.
+-        let set = set.ok_or_else(|| {
++        let none = Set { what: NamespaceRights::default(), change: Uuid::nil() };
++        let set = set.or(Some(none)).ok_or_else(|| {
+             Status::failed_precondition(if policy.is_some() {
+                 "nobody set rights for this bucket, and a policy only narrows them: \
+                  set its list first"

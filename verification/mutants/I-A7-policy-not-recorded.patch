@@ -1,0 +1,15 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -236,10 +236,8 @@
+             remove: policy.is_none(),
+             by: None,
+         };
+-        let change = audited(recorder, actor, action, move || async move {
+-            let set = registry.set_policy(tenant, namespace, policy, replaces);
+-            set.await
+-        });
++        let _ = (recorder, actor, action);
++        let change = registry.set_policy(tenant, namespace, policy, replaces);
+         let change = change.await?.to_string();
+         Ok(Response::new(pb::SetNamespacePolicyResponse {
+             change,

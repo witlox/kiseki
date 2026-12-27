@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -703,7 +703,7 @@
+         list_allows(list, requester, right),
+         // Who makes something in a directory uses a name below it.
+         reached && (right != Right::Add || passes(list)),
+-        namespace.policy.is_some(),
++        false,
+         namespace.policy_allows(requester, right, name),
+     )
+ }

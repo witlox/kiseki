@@ -142,6 +142,17 @@ pub struct CompositionId(pub uuid::Uuid);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct NamespaceId(pub uuid::Uuid);
 
+impl NamespaceId {
+    /// The id that `named` is, or that S3 derives from it as a bucket's name.
+    #[must_use]
+    pub fn named(named: &str) -> Self {
+        let id = uuid::Uuid::parse_str(named);
+        Self(
+            id.unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, named.as_bytes())),
+        )
+    }
+}
+
 /// View identifier.
 ///
 /// Spec: `ubiquitous-language.md#View`.

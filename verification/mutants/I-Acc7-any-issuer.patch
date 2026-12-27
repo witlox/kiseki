@@ -1,11 +1,11 @@
 --- a/crates/kiseki-common/src/rights.rs
 +++ b/crates/kiseki-common/src/rights.rs
-@@ -483,7 +483,7 @@
-         Some("an entry names no right")
-     } else if !(itself || files || directories) {
-         Some("an entry is for nothing: neither the thing itself nor what is made below it")
--    } else if name.is_empty() || !is_issuer(issuer) {
-+    } else if name.is_empty() || issuer.is_empty() || issuer.contains('#') {
-         Some(
-             "an entry names an issuer, which is an https URL without '#', \
-              and somebody or a group there",
+@@ -659,7 +659,7 @@
+         Who::Group { issuer, name } => (issuer, name),
+         Who::Every | Who::Anyone => return None,
+     };
+-    (name.is_empty() || !is_issuer(issuer)).then_some(
++    (name.is_empty() || issuer.is_empty() || issuer.contains('#')).then_some(
+         "an entry names an issuer, which is an https URL without '#', \
+          and somebody or a group there",
+     )

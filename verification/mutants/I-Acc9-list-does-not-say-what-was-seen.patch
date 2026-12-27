@@ -1,9 +1,9 @@
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -226,13 +226,13 @@
-         let set = self.set_now(&state, tenant, namespace).await?;
-         let policy = set.and_then(|set| set.what.policy);
-         let rights = NamespaceRights { list, policy };
+@@ -385,13 +385,13 @@
+         rights: NamespaceRights,
+         replaces: Option<Uuid>,
+     ) -> Result<Uuid, Status> {
 -        let seen = self.seen.seen_now(tenant, namespace).await.map_err(|e| {
 +        let _seen = self.seen.seen_now(tenant, namespace).await.map_err(|e| {
              Status::unavailable(format!("not sure what is in the namespace now: {e}"))

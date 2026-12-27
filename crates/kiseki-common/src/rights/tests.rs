@@ -167,6 +167,7 @@ fn who_makes_something_in_a_directory_has_to_get_through_it() {
 
 fn statement(who: &[Who], allow: bool, rights: &[Right], names: &[Names]) -> Statement {
     Statement {
+        label: None,
         who: who.to_vec(),
         allow,
         rights: Rights::of(rights),
@@ -179,6 +180,7 @@ fn a_policy_is_asked_by_name_and_right_and_its_deny_wins() {
     let list = [entry(Who::Every, true, &RIGHTS)];
     let everything = Names::StartingWith(String::new());
     let policy = Policy {
+        label: None,
         statements: vec![
             statement(
                 &[one("eve"), one("bob")],
@@ -223,6 +225,7 @@ fn a_policy_is_asked_by_name_and_right_and_its_deny_wins() {
 fn a_policy_gives_nothing_and_an_empty_one_refuses_everything() {
     let all = Names::StartingWith(String::new());
     let generous = Policy {
+        label: None,
         statements: vec![statement(&[Who::Anyone], true, &RIGHTS, &[all])],
     };
     let list = [entry(Who::Every, true, &[Right::Read])];
@@ -278,6 +281,7 @@ fn what_is_not_understood_is_an_error() {
     let stored = NamespaceRights {
         list,
         policy: Some(Policy {
+            label: None,
             statements: vec![statement(
                 &[group("staff")],
                 false,
@@ -332,8 +336,13 @@ mod second_reading {
         let mut allowed = false;
         for s in p.statements.iter().filter(|s| s.rights.has(x)) {
             let named = s.names.iter().any(|n| match n {
+                Names::Namespace => {
+                    x == Right::List || (x == Right::ChangeRights && name.is_empty())
+                }
                 Names::Exactly(e) => e == name,
-                Names::StartingWith(p) => name.strip_prefix(p.as_str()).is_some(),
+                Names::StartingWith(p) => {
+                    !name.is_empty() && name.strip_prefix(p.as_str()).is_some()
+                }
             });
             if named && s.who.iter().any(|w| counts(w, s.allow, r)) {
                 if !s.allow {
@@ -427,6 +436,7 @@ fn lists() -> impl Strategy<Value = Vec<Entry>> {
 
 fn policies() -> impl Strategy<Value = Policy> {
     let names = prop_oneof![
+        Just(Names::Namespace),
         "[xy]{0,2}".prop_map(Names::Exactly),
         "[xy]{0,1}".prop_map(Names::StartingWith),
     ];
@@ -437,12 +447,17 @@ fn policies() -> impl Strategy<Value = Policy> {
         prop::collection::vec(names, 0..3),
     )
         .prop_map(|(who, allow, rights, names)| Statement {
+            label: None,
             who,
             allow,
             rights,
             names,
         });
-    prop::collection::vec(statements, 0..5).prop_map(|statements| Policy { statements })
+    let policy = |statements| Policy {
+        label: None,
+        statements,
+    };
+    prop::collection::vec(statements, 0..5).prop_map(policy)
 }
 
 fn namespaces() -> impl Strategy<Value = NamespaceRights> {

@@ -251,8 +251,7 @@ pub fn bootstrap_namespace() -> NamespaceId {
 /// The id that `named` is, or that S3 derives from it as a bucket's name.
 #[must_use]
 pub fn namespace_uuid(named: &str) -> uuid::Uuid {
-    uuid::Uuid::parse_str(named)
-        .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, named.as_bytes()))
+    NamespaceId::named(named).0
 }
 
 /// Where a split's source shard lives (D41 architect verdict). Counted

@@ -34,6 +34,15 @@ pub enum Step {
         /// `-` is the standard input.
         file: String,
     },
+    /// Print the bucket's policy.
+    ShowPolicy,
+    /// Give the bucket the policy in this file.
+    SetPolicy {
+        /// As in [`Step::Set`].
+        file: String,
+    },
+    /// Take the bucket's policy away.
+    RemovePolicy,
 }
 
 const RIGHTS: [(&str, pb::Right); 7] = [
@@ -334,13 +343,67 @@ fn shown_tenant(got: &pb::GetTenantRightsResponse, json: bool) -> Result<String,
     Ok(format!("change {change}\n{MAKES}\n{makes}{NEW}\n{new}"))
 }
 
-fn from_file(file: &str) -> Result<Asked, String> {
+fn text_of(file: &str) -> Result<String, String> {
     let text = if file == "-" {
         std::io::read_to_string(std::io::stdin())
     } else {
         std::fs::read_to_string(file)
     };
-    read(&text.map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))
+    text.map_err(|e| format!("{file}: {e}"))
+}
+
+fn from_file(file: &str) -> Result<Asked, String> {
+    read(&text_of(file)?).map_err(|e| format!("{file}: {e}"))
+}
+
+/// The policy alone, so that `policy set` reads what `policy show` prints.
+fn shown_policy(got: &pb::GetNamespacePolicyResponse, json: bool) -> String {
+    match (&got.policy, json) {
+        // The server's own JSON.
+        (policy, true) => {
+            let policy = policy.as_deref().unwrap_or("null");
+            let change = json_escape(&got.change);
+            format!(r#"{{"change":"{change}","policy":{policy}}}"#)
+        }
+        (Some(policy), false) => format!("{policy}\n"),
+        (None, false) => "// the bucket has no policy\n".into(),
+    }
+}
+
+fn show_policy(bucket: &str, control: &ServerTarget, json: bool) -> Result<String, String> {
+    let got = on_control_leader(control, |channel| async move {
+        let mut client = Client::new(channel);
+        let ask = pb::GetNamespacePolicyRequest {
+            bucket: bucket.to_owned(),
+        };
+        Ok(client.get_namespace_policy(ask).await?.into_inner())
+    })?;
+    Ok(shown_policy(&got, json))
+}
+
+fn change_policy(
+    bucket: &str,
+    what: pb::set_namespace_policy_request::What,
+    control: &ServerTarget,
+    json: bool,
+) -> Result<String, String> {
+    let ask = &pb::SetNamespacePolicyRequest {
+        bucket: bucket.to_owned(),
+        what: Some(what),
+        replaces: String::new(),
+    };
+    let set = on_control_leader(control, |channel| async move {
+        let mut client = Client::new(channel);
+        Ok(client.set_namespace_policy(ask.clone()).await?.into_inner())
+    })?;
+    let (change, note) = (json_escape(&set.change), json_escape(&set.note));
+    Ok(if json {
+        format!(r#"{{"change":"{change}","note":"{note}"}}"#)
+    } else if set.note.is_empty() {
+        format!("set by change {}\n", set.change)
+    } else {
+        format!("set by change {}\n{}\n", set.change, set.note)
+    })
 }
 
 /// What a new list is for.
@@ -356,7 +419,18 @@ fn of_effect(of: &Of) -> &'static str {
 
 /// Show or set rights of the tenant whose admin's certificate this is.
 pub fn run(step: &Step, of: &Of, control: &ServerTarget, json: bool) -> Result<String, String> {
+    use pb::set_namespace_policy_request::What;
     let change = match (step, of) {
+        (Step::ShowPolicy, Of::Bucket(bucket)) => return show_policy(bucket, control, json),
+        (Step::SetPolicy { file }, Of::Bucket(bucket)) => {
+            return change_policy(bucket, What::Policy(text_of(file)?), control, json)
+        }
+        (Step::RemovePolicy, Of::Bucket(bucket)) => {
+            return change_policy(bucket, What::Remove(true), control, json)
+        }
+        (Step::ShowPolicy | Step::SetPolicy { .. } | Step::RemovePolicy, Of::Tenant) => {
+            return Err("a policy is a bucket's".into())
+        }
         (Step::Show, Of::Bucket(bucket)) => {
             let got = on_control_leader(control, |channel| async move {
                 let mut client = Client::new(channel);
