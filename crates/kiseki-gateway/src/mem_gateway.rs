@@ -187,6 +187,7 @@ use crate::ops::{
 };
 use kiseki_common::locks::LockOrDie;
 
+pub mod rights;
 pub mod unnamed;
 pub use unnamed::UnnamedObject;
 
@@ -1420,6 +1421,7 @@ impl InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<Upload, GatewayError> {
+        crate::ops::path_fits(name)?;
         let missing = kiseki_composition::error::CompositionError::NamespaceNotFound(namespace_id);
         self.compositions
             .namespace(namespace_id)
@@ -4574,6 +4576,7 @@ impl GatewayOps for InMemoryGateway {
         name: &str,
         node: NodeCreate,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
+        crate::ops::path_fits(name)?;
         let tenant_id = who.tenant();
         self.writable(namespace_id)?;
         // As a rename: a write acknowledged before this must be in the log
@@ -4741,6 +4744,7 @@ impl GatewayOps for InMemoryGateway {
         name: &str,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
+        crate::ops::path_fits(name)?;
         let tenant_id = who.tenant();
         // Tenant guard mirrors lookup: refuse to bind a name when
         // the composition belongs to a different tenant. Without
@@ -4912,6 +4916,7 @@ impl GatewayOps for InMemoryGateway {
         change: NamedChange,
         sends: &Sends,
     ) -> Result<(), GatewayError> {
+        crate::ops::path_fits(change.to.as_deref().unwrap_or_default())?;
         let tenant_id = who.tenant();
         let ns = change.namespace_id;
         self.writable(ns)?;
@@ -5085,6 +5090,7 @@ impl InMemoryGateway {
                 "an object needs a name".into(),
             ));
         }
+        crate::ops::path_fits(req.name.as_deref().unwrap_or_default())?;
         // ADR-024 2026-05-31 amendment §"three-tier durability" +
         // ADR-045 §D4/D5: pick the pool that should receive this
         // write. Resolution chain:
@@ -6754,6 +6760,45 @@ mod chunking_tests {
             gw.write_with_forwarding(write).await,
         ] {
             assert!(matches!(refused, Err(GatewayError::InvalidArgument(_))));
+        }
+    }
+
+    /// ADR-059 D7: every directory in a name is asked about at each change.
+    #[tokio::test]
+    async fn a_name_has_a_limit() {
+        let (gw, tenant, namespace) = build_gateway().await;
+        let who = Requester::unidentified(tenant);
+        let longest = "a/".repeat(crate::ops::MAX_PATH_BYTES / 2 - 1) + "ab";
+        let too_long = format!("{longest}c");
+        let mut write = WriteRequest::new(who.clone(), namespace, b"data".to_vec());
+        write.name = Some(longest.clone());
+        let id = gw.write(write.clone()).await.unwrap().composition_id;
+        gw.await_rights_barrier(tenant, namespace, &longest)
+            .await
+            .unwrap();
+
+        write.name = Some(too_long.clone());
+        let node = NodeCreate::default();
+        let rename = NamedChange {
+            id: uuid::Uuid::from_u128(1),
+            namespace_id: namespace,
+            file: id,
+            name: longest,
+            to: Some(too_long.clone()),
+        };
+        for refused in [
+            gw.write(write).await.map(drop),
+            gw.create_node(&who, namespace, &too_long, node)
+                .await
+                .map(drop),
+            gw.start_multipart(&who, namespace, &too_long)
+                .await
+                .map(drop),
+            gw.bind_object_name(&who, namespace, &too_long, id).await,
+            gw.change_name(&who, rename, &Sends::default()).await,
+            gw.await_rights_barrier(tenant, namespace, &too_long).await,
+        ] {
+            assert!(matches!(refused, Err(GatewayError::NameTooLong)));
         }
     }
 

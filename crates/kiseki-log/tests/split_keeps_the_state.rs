@@ -204,6 +204,7 @@ fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
 
 #[test]
 #[ignore = "slow: 3-node Raft with writes and a restart"]
+#[allow(clippy::too_many_lines)] // one story, told in order
 fn a_split_under_load_loses_and_doubles_no_acknowledged_write() {
     let mut cluster = Cluster::new();
     eventually("a first write", || {
@@ -282,6 +283,34 @@ fn a_split_under_load_loses_and_doubles_no_acknowledged_write() {
     let born = cluster.log(2, N);
     assert_eq!((born[0].0, born[0].1), (cut + 1, OperationType::ShardBirth));
     assert!(born.iter().all(|(_, _, k)| *k != key(&copy)));
+
+    // ADR-059 D7: the shard that lost a key says so, whichever node is asked,
+    // and also if it has the others. The one that has it knows of the write.
+    let asked = |node: u64, shard, keys: &[[u8; 32]]| {
+        let barrier = cluster.up[&node].rights_barrier(shard, keys);
+        cluster.rt.block_on(barrier)
+    };
+    let (below, above) = (key(lower.last().unwrap()), key(upper.last().unwrap()));
+    for node in NODES {
+        eventually("a rights barrier", || asked(node, S, &[below]).is_ok());
+        for keys in [&[above][..], &[below, above]] {
+            let refused = asked(node, S, keys);
+            assert!(
+                matches!(refused, Err(LogError::KeyOutOfRange(_))),
+                "{refused:?}"
+            );
+        }
+        let write = intent(N, 100 + u32::try_from(node).unwrap(), true);
+        cluster.write(N, write.clone()).unwrap();
+        let mut tip = None;
+        eventually("a rights barrier of the new shard", || {
+            tip = asked(node, N, &[key(&write)]).ok();
+            tip.is_some()
+        });
+        let log = cluster.log(cluster.leader(N), N);
+        let at = log.iter().find(|(_, _, k)| *k == key(&write));
+        assert!(at.is_some_and(|(seq, ..)| *seq <= tip.unwrap().0), "missed");
+    }
 
     // I-SF5. The new shard's log does not have what was before the cut. A node
     // whose rows have not come yet does not know what it lacks, whatever its

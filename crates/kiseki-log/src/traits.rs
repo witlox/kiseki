@@ -375,6 +375,29 @@ pub trait LogOps: Send + Sync {
         Ok(self.shard_health(shard_id).await?.tip)
     }
 
+    /// ADR-059 D7: the position a store must have applied before it judges a
+    /// change by the names with these `hashed_key`s. It has every change about
+    /// them that was acknowledged before the call.
+    ///
+    /// Default: this store's own tip, as for [`Self::read_barrier`].
+    ///
+    /// # Errors
+    /// As [`Self::read_barrier`], and [`LogError::KeyOutOfRange`] when the
+    /// shard does not have one of the keys: the caller has to route them anew.
+    async fn rights_barrier(
+        &self,
+        shard_id: ShardId,
+        keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
+        let shard = self.shard_health(shard_id).await?;
+        let (start, end) = (&shard.range_start, &shard.range_end);
+        let has = |key| kiseki_common::shard_range::key_in_shard_range_bytes32(key, start, end);
+        if !keys.iter().all(has) {
+            return Err(LogError::KeyOutOfRange(shard_id));
+        }
+        Ok(shard.tip)
+    }
+
     /// I-CS2: a shard tip confirmed by the shard leader at a moment after
     /// this call began (openraft `ReadIndex`): every entry in the log when
     /// the call began is at or below it. Unlike [`Self::read_barrier`] it

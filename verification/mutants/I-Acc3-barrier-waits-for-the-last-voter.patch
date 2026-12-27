@@ -1,0 +1,12 @@
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -1003,8 +1003,7 @@
+         let mut views = Views::new();
+         loop {
+             let limit = match (enough(&views), ask) {
+-                (true, Ask::About(_)) => break,
+-                (true, Ask::All(_)) => INTENT_GATHER_GRACE,
++                (true, _) => INTENT_GATHER_GRACE,
+                 (false, _) => INTENT_GATHER_PEER_TIMEOUT,
+             };
+             let Ok(Some((peer, answer))) = tokio::time::timeout(limit, asked.next()).await else {

@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-log/src/traits.rs b/crates/kiseki-log/src/traits.rs
 --- a/crates/kiseki-log/src/traits.rs
 +++ b/crates/kiseki-log/src/traits.rs
-@@ -271,8 +271,8 @@
+@@ -371,8 +371,8 @@
      ///
      /// # Errors
      /// Shard lookup failure, or no leader able to give a barrier.
@@ -11,4 +11,4 @@ diff --git a/crates/kiseki-log/src/traits.rs b/crates/kiseki-log/src/traits.rs
 +        Ok(SequenceNumber(0))
      }
  
-     /// I-CS2: a shard tip confirmed by the shard leader at a moment after
+     /// ADR-059 D7: the position a store must have applied before it judges a

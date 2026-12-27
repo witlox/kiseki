@@ -1,0 +1,10 @@
+--- a/crates/kiseki-log/src/raft/last_about.rs
++++ b/crates/kiseki-log/src/raft/last_about.rs
+@@ -50,7 +50,6 @@
+                 self.by_key.remove(key);
+             }
+             // A node that has not applied it after all waits.
+-            self.every_name = self.every_name.max(at);
+         }
+     }
+ 

@@ -778,8 +778,8 @@ pub fn map_gateway_error(e: GatewayError) -> Status {
         // Of the NFS server's own names.
         e @ (GatewayError::NotADirectory
         | GatewayError::IsADirectory
-        | GatewayError::DirectoryNotEmpty
-        | GatewayError::NameTooLong) => Status::failed_precondition(e.to_string()),
+        | GatewayError::DirectoryNotEmpty) => Status::failed_precondition(e.to_string()),
+        e @ GatewayError::NameTooLong => Status::invalid_argument(e.to_string()),
         GatewayError::InsufficientStorage(m) => Status::resource_exhausted(m),
         GatewayError::ServiceUnavailable(m) => Status::unavailable(m),
         GatewayError::PreconditionFailed(m) | GatewayError::TenantShredded(m) => {

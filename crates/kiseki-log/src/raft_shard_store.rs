@@ -35,7 +35,7 @@ use crate::round::{
     all_others_complete, barred, next_floor, Cutting, Gathered, Settling, Views, LAG_MS,
 };
 use crate::shard::{ShardConfig, ShardInfo, ShardState};
-use crate::shard_committer::{PeerIntentGatherer, ShardCommitter};
+use crate::shard_committer::{Ask, PeerIntentGatherer, ShardCommitter};
 use crate::splitting::Splits;
 use crate::traits::{
     AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, Placed, ReadDeltasRequest,
@@ -649,6 +649,46 @@ impl RaftShardStore {
             .map_err(|_| LogError::LeaderUnavailable(shard_id))
     }
 
+    /// ADR-059 D7: the position that has every change about `keys` that was
+    /// acknowledged before this call. As [`Self::posix_read_barrier`], but it
+    /// waits only for pending intents about them.
+    ///
+    /// # Errors
+    /// As [`Self::posix_read_barrier`], and [`LogError::KeyOutOfRange`] when
+    /// the shard does not have one of the keys: it was split or merged, and
+    /// the caller has to route them anew.
+    pub async fn rights_barrier_of(
+        &self,
+        shard_id: ShardId,
+        keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
+        let store = self.get_shard(shard_id)?;
+        if store.is_leader() {
+            let intents = self
+                .intent_store(shard_id)
+                .ok_or(LogError::ShardNotFound(shard_id))?;
+            let leader = LeaderOf {
+                shard_id,
+                store: &store,
+                intents: intents.as_ref(),
+                recovery: read_recovery_of(&self.read_recovery, shard_id),
+                local: NodeId(self.node_id),
+            };
+            let voters = self.live_gatherer(shard_id, &store);
+            return leader.rights_barrier(&voters, keys).await;
+        }
+        let leader = store
+            .current_leader_id()
+            .ok_or(LogError::LeaderUnavailable(shard_id))?;
+        let addr = self
+            .peers
+            .get(&leader)
+            .ok_or(LogError::LeaderUnavailable(shard_id))?;
+        crate::intent_sync::fetch_rights_barrier(addr, shard_id, keys)
+            .await
+            .map(SequenceNumber)
+    }
+
     /// I-CS2: a shard tip the leader confirmed by `ReadIndex` after this
     /// call began. Computed here when this node leads the shard; otherwise
     /// asked of the leader over the [`crate::intent_sync::READ_INDEX_TAG`]
@@ -753,6 +793,28 @@ impl RaftShardStore {
                     .map(|tip| tip.0)
             })
         });
+        let rights_store = Arc::clone(store);
+        let rights_intents = Arc::clone(intent_store);
+        let rights_recovery = Arc::clone(&self.read_recovery);
+        let voters = Arc::new(self.live_gatherer(shard_id, store));
+        let local = NodeId(self.node_id);
+        let rights: crate::intent_sync::RightsBarrierFn = Arc::new(move |keys| {
+            let store = Arc::clone(&rights_store);
+            let intents = Arc::clone(&rights_intents);
+            let recovery = read_recovery_of(&rights_recovery, shard_id);
+            let voters = Arc::clone(&voters);
+            Box::pin(async move {
+                let leader = LeaderOf {
+                    shard_id,
+                    store: &store,
+                    intents: intents.as_ref(),
+                    recovery,
+                    local,
+                };
+                let tip = leader.rights_barrier(&*voters, &keys).await?;
+                Ok(tip.0)
+            })
+        });
         let index_store = Arc::clone(store);
         let read_index: crate::intent_sync::ReadBarrierFn = Arc::new(move || {
             let store = Arc::clone(&index_store);
@@ -772,6 +834,7 @@ impl RaftShardStore {
             crate::intent_sync::LeaderCalls {
                 barrier,
                 read_index,
+                rights,
                 give_up,
             },
             self.payload_source(store),
@@ -812,6 +875,24 @@ impl RaftShardStore {
         // (`kiseki_raft::tcp_transport::install_cluster_tls`, #339), or
         // plaintext when none is installed (tests, dev profile).
         Some(TransportIntentGatherer::new(shard_id, peers, None))
+    }
+
+    /// A gatherer that reads the shard's voters, without this node, from the
+    /// live Raft membership at each gather. One that is made when the shard is
+    /// created would otherwise know nobody for ever: there is no membership yet.
+    fn live_gatherer(
+        &self,
+        shard_id: ShardId,
+        store: &Arc<OpenRaftLogStore>,
+    ) -> TransportIntentGatherer {
+        let (store, peers, local) = (Arc::clone(store), self.peers.clone(), self.node_id);
+        let voters = move || {
+            let others = store.voter_ids().into_iter().filter(|id| *id != local);
+            others
+                .filter_map(|id| peers.get(&id).map(|addr| (NodeId(id), addr.clone())))
+                .collect()
+        };
+        TransportIntentGatherer::with_resolver(shard_id, Arc::new(voters), None)
     }
 
     /// Resolve a shard's voter peers (live Raft voters minus the local node,
@@ -1553,26 +1634,7 @@ impl RaftShardStore {
         // intents the recovery gather counts).
         let cluster_size = self.voter_peers(shard_id).len().max(1);
         let min_acks = shard_min_acks(self.min_acks, cluster_size);
-        // The supervisor spawns at create_shard time — BEFORE membership is
-        // initialized — so a static peer snapshot would be empty forever. Build
-        // a LIVE-resolving gatherer: each gather re-reads the shard's voter set
-        // (minus self) from the live Raft membership, mapped through `peers`.
-        let resolver_store = Arc::clone(store);
-        let resolver_peers = self.peers.clone();
-        let local = self.node_id;
-        let resolver: Arc<dyn Fn() -> Vec<(NodeId, String)> + Send + Sync> = Arc::new(move || {
-            resolver_store
-                .voter_ids()
-                .into_iter()
-                .filter(|id| *id != local)
-                .filter_map(|id| {
-                    resolver_peers
-                        .get(&id)
-                        .map(|addr| (NodeId(id), addr.clone()))
-                })
-                .collect()
-        });
-        let gatherer = TransportIntentGatherer::with_resolver(shard_id, resolver, None);
+        let gatherer = self.live_gatherer(shard_id, store);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         // #261: the cell this shard's drain publishes its backlog into.
         // Created HERE, before the supervisor thread is spawned, because
@@ -2782,6 +2844,103 @@ async fn leader_read_barrier(
     let Some(recovery) = recovery else {
         return read_index_tip(shard_id, store).await;
     };
+    a_round_from_now(shard_id, store, recovery).await?;
+    all_in_the_log(shard_id, || store.is_leader(), intents, recovery).await?;
+    read_index_tip(shard_id, store).await
+}
+
+/// A shard whose leader this node is.
+struct LeaderOf<'a> {
+    shard_id: ShardId,
+    store: &'a OpenRaftLogStore,
+    intents: &'a dyn IntentStore,
+    /// `None`: the shard has no intents, only its log.
+    recovery: Option<Arc<ReadRecovery>>,
+    local: NodeId,
+}
+
+impl LeaderOf<'_> {
+    /// ADR-059 D7: the leader's half of the rights barrier. As
+    /// [`leader_read_barrier`], but only of what is about `keys`: it waits for no
+    /// other pending write, and its position leaves out what others wrote since. It
+    /// refuses keys that the shard does not have.
+    ///
+    /// Every write asks this. So it does not take the round that brings the
+    /// leader all that is pending anywhere: it asks the voters for what they have
+    /// about the keys, which is nothing nearly always, and goes on as soon as
+    /// enough have answered. Only if there is something, the round follows.
+    async fn rights_barrier<G: PeerIntentGatherer>(
+        &self,
+        voters: &G,
+        keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
+        let (shard_id, store) = (self.shard_id, self.store);
+        if !store.is_leader() {
+            return Err(LogError::LeaderUnavailable(shard_id));
+        }
+        if keys.len() > crate::intent_sync::RIGHTS_BARRIER_MAX_KEYS {
+            return Err(LogError::Unavailable);
+        }
+        if store.is_unborn().await {
+            // It has no rows before its birth: the asker has to wait for that. If
+            // it was committed, it is seen here.
+            read_index_tip(shard_id, store).await?;
+            if store.is_unborn().await {
+                return Err(LogError::LeaderUnavailable(shard_id));
+            }
+        }
+        if let Some(recovery) = self.recovery.as_deref() {
+            if self.awaits_the_log(voters, keys, recovery).await? {
+                a_round_from_now(shard_id, store, recovery).await?;
+                let pending = || self.intents.seqs_about(keys);
+                in_the_log(shard_id, || store.is_leader(), pending, recovery).await?;
+            }
+        }
+        read_index_tip(shard_id, store).await?;
+        // Last: what this replica has applied is then as new as the tip. A write
+        // in the shard that a split made was acknowledged after the cut, so that
+        // is seen, and the range too.
+        let about = store.last_about(keys).await;
+        about.ok_or(LogError::KeyOutOfRange(shard_id))
+    }
+
+    /// Whether something about `keys` can be acknowledged and not be in the log:
+    /// a voter has it, or this node's log has not decided on it yet.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`] if too few voters answered to tell.
+    async fn awaits_the_log<G: PeerIntentGatherer>(
+        &self,
+        voters: &G,
+        keys: &[[u8; 32]],
+        recovery: &ReadRecovery,
+    ) -> Result<bool, LogError> {
+        let min_acks = self.store.terms().await.min_acks;
+        let min_acks = min_acks.ok_or(LogError::Unavailable)?;
+        let begin = Gathered {
+            voters: self.store.voters(),
+            ..Gathered::default()
+        };
+        let (own, enough) = (self.intents, Some(min_acks));
+        let gather = gather_views(voters, self.local, own, recovery, enough, Some(keys), begin);
+        let answers = tokio::time::timeout(READ_BARRIER_DRAIN_MAX, gather).await;
+        let answers = answers.map_err(|_| LogError::Unavailable)?;
+        let answers = answers.map_err(|_| LogError::Unavailable)?;
+        crate::round::require_overlap(&answers.views, &answers.voters.ids, min_acks)
+            .map_err(|_| LogError::Unavailable)?;
+        let open = unsettled(answers.views, self.store).await;
+        let mut pending = open.values().flat_map(|view| &view.pending);
+        // The view that a voter gave at its seal has everything.
+        Ok(pending.any(|i| keys.contains(&i.append.delta.hashed_key)))
+    }
+}
+
+/// Wait for a recovery round that started after this call.
+async fn a_round_from_now(
+    shard_id: ShardId,
+    store: &OpenRaftLogStore,
+    recovery: &ReadRecovery,
+) -> Result<(), LogError> {
     let round = recovery
         .requested
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -2805,8 +2964,7 @@ async fn leader_read_barrier(
         // Also now and then: the leadership can end without a round.
         let _ = tokio::time::timeout(READ_BARRIER_POLL, landed).await;
     }
-    all_in_the_log(shard_id, || store.is_leader(), intents, recovery).await?;
-    read_index_tip(shard_id, store).await
+    Ok(())
 }
 
 /// I-V3: wait until every write that is acknowledged now is in the log.
@@ -2816,36 +2974,60 @@ async fn all_in_the_log(
     intents: &dyn IntentStore,
     recovery: &ReadRecovery,
 ) -> Result<(), LogError> {
-    if let Some(snapshot) = intents
+    let Some(last) = intents
         .last_pending_seq()
         .map_err(|_| LogError::Unavailable)?
-    {
-        let start = std::time::Instant::now();
-        let _waits = recovery.wait_for_the_log();
-        loop {
-            let pruned = recovery.pruned.notified();
-            tokio::pin!(pruned);
-            // Before the look at the store, as above.
-            pruned.as_mut().enable();
-            match intents
-                .next_pending_seq()
-                .map_err(|_| LogError::Unavailable)?
-            {
-                Some(next) if next <= snapshot => {}
-                _ => break,
-            }
-            if !is_leader() {
-                return Err(LogError::LeaderUnavailable(shard_id));
-            }
-            if start.elapsed() >= READ_BARRIER_DRAIN_MAX {
-                return Err(LogError::Unavailable);
-            }
-            // The supervisor sends them to the log, and drops them from the
-            // store when they are applied.
-            let _ = tokio::time::timeout(READ_BARRIER_POLL, pruned).await;
-        }
+    else {
+        return Ok(());
+    };
+    let next = || intents.next_pending_seq();
+    let left = || next().map(|next| next.is_some_and(|next| next <= last));
+    until_none_left(shard_id, is_leader, left, recovery).await
+}
+
+/// ADR-059 D7: wait until what is `pending` now is in the log.
+async fn in_the_log(
+    shard_id: ShardId,
+    is_leader: impl Fn() -> bool,
+    pending: impl Fn() -> Result<Vec<PerspectiveSeq>, IntentError>,
+    recovery: &ReadRecovery,
+) -> Result<(), LogError> {
+    let asked = pending().map_err(|_| LogError::Unavailable)?;
+    let left = || pending().map(|now| now.iter().any(|seq| asked.contains(seq)));
+    if asked.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    until_none_left(shard_id, is_leader, left, recovery).await
+}
+
+/// Wait until none of the intents that a barrier waits for is `left` in the
+/// store. They leave it when they are applied.
+async fn until_none_left(
+    shard_id: ShardId,
+    is_leader: impl Fn() -> bool,
+    left: impl Fn() -> Result<bool, IntentError>,
+    recovery: &ReadRecovery,
+) -> Result<(), LogError> {
+    let start = std::time::Instant::now();
+    let _waits = recovery.wait_for_the_log();
+    loop {
+        let pruned = recovery.pruned.notified();
+        tokio::pin!(pruned);
+        // Before the look at the store: what leaves from here on is heard.
+        pruned.as_mut().enable();
+        if !left().map_err(|_| LogError::Unavailable)? {
+            return Ok(());
+        }
+        if !is_leader() {
+            return Err(LogError::LeaderUnavailable(shard_id));
+        }
+        if start.elapsed() >= READ_BARRIER_DRAIN_MAX {
+            return Err(LogError::Unavailable);
+        }
+        // The supervisor sends them to the log, and drops them from the
+        // store when they are applied.
+        let _ = tokio::time::timeout(READ_BARRIER_POLL, pruned).await;
+    }
 }
 
 /// I-V3: confirm leadership by `ReadIndex` (which waits until the
@@ -3038,7 +3220,8 @@ fn add_sealed_views(views: &mut Views, sealed: &Views, voters: &BTreeSet<u64>) {
 
 /// Ask every voter for its view, this node included, and wait for those that
 /// answer, or, with an `enough` (the shard's `min_acks`), for as many as cover
-/// every acknowledged intent. `begin` has what the leader knows before.
+/// every acknowledged intent. With `about`, only for what is pending about these
+/// keys. `begin` has what the leader knows before.
 ///
 /// A voter that is being removed counts only with the view it gave at its
 /// seal. One that is fenced instead may still store a copy after its answer,
@@ -3049,10 +3232,15 @@ async fn gather_views<G: PeerIntentGatherer>(
     intents: &dyn IntentStore,
     read_recovery: &ReadRecovery,
     enough: Option<usize>,
+    about: Option<&[[u8; 32]]>,
     mut begin: Gathered,
 ) -> Result<Gathered, IntentError> {
     let removing = *read_recovery.removing();
-    match intents.view(begin.asked).await {
+    let (ask, own) = match about {
+        Some(keys) => (Ask::About(keys), intents.view_about(keys)),
+        None => (Ask::All(begin.asked), intents.view(begin.asked).await),
+    };
+    match own {
         Ok(own) => drop(begin.views.insert(local, own)),
         // As a voter that did not answer.
         Err(e) => tracing::warn!(error = %e, "this node's own intents left out of a round"),
@@ -3071,7 +3259,7 @@ async fn gather_views<G: PeerIntentGatherer>(
         let have = crate::round::complete(begin.views.iter().chain(peers), voters);
         enough.is_some_and(|min_acks| have >= crate::round::overlap(voters.len(), min_acks))
     };
-    let mut peers = gatherer.gather(begin.asked, &covered).await?;
+    let mut peers = gatherer.gather(ask, &covered).await?;
     peers.retain(|node, _| counts(node));
     begin.views.extend(peers);
     Ok(begin)
@@ -3693,6 +3881,7 @@ async fn run_supervisor_loop<S, G, A>(
                     &*prune_store,
                     &read_recovery,
                     Some(min_acks),
+                    None,
                     begin,
                 )
                 .await
@@ -3794,7 +3983,8 @@ async fn run_supervisor_loop<S, G, A>(
                     pull_for_split = for_split;
                     let enough = for_split.then_some(min_acks);
                     pull = Some(tokio::spawn(async move {
-                        gather_views(&*gatherer, local, &*intents, &recovery, enough, begin).await
+                        gather_views(&*gatherer, local, &*intents, &recovery, enough, None, begin)
+                            .await
                     }));
                 }
                 rounds
@@ -4182,6 +4372,14 @@ impl LogOps for RaftShardStore {
 
     async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.posix_read_barrier(shard_id).await
+    }
+
+    async fn rights_barrier(
+        &self,
+        shard_id: ShardId,
+        keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
+        self.rights_barrier_of(shard_id, keys).await
     }
 
     async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
@@ -4612,6 +4810,56 @@ mod tests {
         assert_eq!(recovery.waiting.load(Ordering::SeqCst), 0);
     }
 
+    /// ADR-059 D7: a change of rights waits for the writes about its name and
+    /// those above it. A busy shard always has others.
+    #[tokio::test]
+    async fn a_rights_barrier_waits_for_its_own_names_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let durable = FjallIntentStore::open(dir.path()).unwrap();
+        let in_memory = InMemIntentStore::new();
+        let stores: [&dyn IntentStore; 2] = [&in_memory, &durable];
+        let seqs = |intents: Vec<WriteIntent>| {
+            Ok(intents
+                .iter()
+                .map(|i| i.perspective_seq)
+                .collect::<Vec<_>>())
+        };
+        for intents in stores {
+            let about = |ms, key| {
+                let mut write = crate::intent::test_intent(ms);
+                write.append.delta.hashed_key = [key; 32];
+                write
+            };
+            let (ours, above, other) = (about(1, 1), about(2, 2), about(3, 3));
+            for write in [&ours, &above, &other] {
+                intents.put(write.clone()).unwrap();
+            }
+            let recovery = ReadRecovery::default();
+            let asked = |keys: &'static [[u8; 32]]| {
+                let pending = move || seqs(intents.pending_about(keys)?);
+                in_the_log(shard(1), || true, pending, &recovery)
+            };
+            let some_time = Duration::from_millis(60);
+            asked(&[[4; 32]]).await.unwrap();
+            let wait = asked(&[[1; 32], [2; 32]]);
+            tokio::pin!(wait);
+            assert!(tokio::time::timeout(some_time, &mut wait).await.is_err());
+            intents.remove_seq(ours.perspective_seq).unwrap();
+            assert!(tokio::time::timeout(some_time, &mut wait).await.is_err());
+            // Not for one that came after the question.
+            intents.put(about(4, 1)).unwrap();
+            intents.remove_seq(above.perspective_seq).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("it waited for a later one")
+                .unwrap();
+            // Whoever does not lead any more cannot say it.
+            let pending = || seqs(intents.pending_about(&[[3; 32]])?);
+            let refused = in_the_log(shard(1), || false, pending, &recovery).await;
+            assert!(matches!(refused, Err(LogError::LeaderUnavailable(_))));
+        }
+    }
+
     /// I-V3 (adversary F2): a recovery round counts a sealed voter's view
     /// when the gather did not reach it, and never twice.
     /// A shard that is retired leaves nothing open: its intent store, which
@@ -4686,7 +4934,7 @@ mod tests {
     impl PeerIntentGatherer for Answers {
         async fn gather(
             &self,
-            _promise: Option<PerspectiveSeq>,
+            _ask: Ask<'_>,
             _enough: &(dyn Fn(&Views) -> bool + Sync),
         ) -> Result<Views, IntentError> {
             Ok(self.0.clone())
@@ -4708,6 +4956,7 @@ mod tests {
                 &own,
                 &recovery,
                 Some(2),
+                None,
                 Gathered {
                     voters: crate::round::Voters {
                         ids: [1, 2, 3].into(),
@@ -4805,7 +5054,7 @@ mod tests {
             ..Gathered::default()
         };
         let recovery = ReadRecovery::default();
-        let round = gather_views(&others, NodeId(1), &own, &recovery, None, begin);
+        let round = gather_views(&others, NodeId(1), &own, &recovery, None, None, begin);
         let views = round.await.unwrap().views;
         assert_eq!(views.into_keys().collect::<Vec<_>>(), [NodeId(2)]);
     }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2932,7 +2932,7 @@
+         crate::round::require_overlap(&answers.views, &answers.voters.ids, min_acks)
+             .map_err(|_| LogError::Unavailable)?;
+         let open = unsettled(answers.views, self.store).await;
+-        let mut pending = open.values().flat_map(|view| &view.pending);
++        let mut pending = open.get(&self.local).into_iter().flat_map(|view| &view.pending);
+         // The view that a voter gave at its seal has everything.
+         Ok(pending.any(|i| keys.contains(&i.append.delta.hashed_key)))
+     }

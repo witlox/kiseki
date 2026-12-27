@@ -486,6 +486,11 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
         GatewayError::InvalidArgument(msg) => {
             s3_error_response(axum::http::StatusCode::BAD_REQUEST, "InvalidArgument", &msg)
         }
+        e @ GatewayError::NameTooLong => s3_error_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            "KeyTooLongError",
+            &e.to_string(),
+        ),
         // Another tenant's bucket is answered as one that is not there (I-T1).
         GatewayError::NamespaceNotFound(_) | GatewayError::AuthenticationFailed(_) => {
             no_such_bucket()
@@ -2195,6 +2200,27 @@ mod tests {
             resp.headers().get("etag").is_some(),
             "ETag should be returned for empty body PUT"
         );
+    }
+
+    /// AWS's answer to a key over its limit, with this server's limit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_is_too_long_is_refused() {
+        let app = test_router();
+        let send = |method: &str, path: String| {
+            let req = Request::builder().method(method).uri(path);
+            app.clone().oneshot(req.body(Body::from("data")).unwrap())
+        };
+        send("PUT", "/keys".into()).await.unwrap();
+        let key = "k".repeat(crate::ops::MAX_PATH_BYTES);
+        let fits = send("PUT", format!("/keys/{key}")).await.unwrap();
+        assert_eq!(fits.status(), StatusCode::OK);
+        for (method, query) in [("PUT", ""), ("POST", "?uploads")] {
+            let refused = send(method, format!("/keys/{key}k{query}")).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            let body = refused.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            assert!(body.contains("<Code>KeyTooLongError</Code>"), "{body}");
+        }
     }
 
     // ---------- S3 GetObject — nonexistent returns 404 ----------

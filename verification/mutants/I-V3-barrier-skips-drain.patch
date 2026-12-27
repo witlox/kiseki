@@ -1,10 +1,10 @@
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -2681,6 +2681,7 @@
-     if let Some(snapshot) = intents
+@@ -2977,6 +2977,7 @@
+     let Some(last) = intents
          .last_pending_seq()
          .map_err(|_| LogError::Unavailable)?
 +        .filter(|_| false) // MUTANT: the barrier skips the drain
-     {
-         let start = std::time::Instant::now();
-         let _waits = recovery.wait_for_the_log();
+     else {
+         return Ok(());
+     };

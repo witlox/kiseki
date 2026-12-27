@@ -1,0 +1,13 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2900,8 +2900,8 @@
+         // Last: what this replica has applied is then as new as the tip. A write
+         // in the shard that a split made was acknowledged after the cut, so that
+         // is seen, and the range too.
+-        let about = store.last_about(keys).await;
+-        about.ok_or(LogError::KeyOutOfRange(shard_id))
++        let about = store.last_about(keys).await; // MUTANT
++        Ok(about.unwrap_or(store.shard_health().await.tip))
+     }
+ 
+     /// Whether something about `keys` can be acknowledged and not be in the log:

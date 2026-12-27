@@ -94,7 +94,7 @@ missing while its objects are still readable.
 
 | Operation | S3 API | What ships |
 |-----------|--------|-------|
-| Put object | `PUT /{bucket}/{key}` | Single PUT, body limit 5 GiB. `Content-Type` is stored and returned on GET. |
+| Put object | `PUT /{bucket}/{key}` | Single PUT, body limit 5 GiB. A key has at most 4096 bytes (AWS: 1024); a longer one is refused with `KeyTooLongError`. `Content-Type` is stored and returned on GET. |
 | Get object | `GET /{bucket}/{key}` | Supports a `Range` header. The gateway reads the whole object, then slices it. |
 | Head object | `HEAD /{bucket}/{key}` | Metadata only. The gateway reads the whole object for it. |
 | Delete object | `DELETE /{bucket}/{key}` | Deletes the key. |

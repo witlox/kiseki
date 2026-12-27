@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/rights.rs
+@@ -47,7 +47,7 @@
+         };
+         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+         let ns = self.compositions.namespace(namespace_id);
+-        let ns = ns.filter(|ns| same_tenant(ns.tenant_id, tenant));
++        let _ = same_tenant; // MUTANT
+         let ns = ns.ok_or_else(|| unconfirmed_namespace(namespace_id))?;
+         let key = self.tenant_name_key(tenant).await?;
+         // All that the log says about a name later is in the shard of that name's

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -784,7 +784,7 @@
+     let asked = rpc_call_aux::<_, Option<u64>>(addr, shard_id, RIGHTS_BARRIER_TAG, None, &keys);
+     match asked.await {
+         Ok(Some(tip)) => Ok(tip),
+-        Ok(None) => Err(LogError::KeyOutOfRange(shard_id)),
++        Ok(None) => Ok(0), // MUTANT
+         Err(_) => Err(LogError::LeaderUnavailable(shard_id)),
+     }
+ }

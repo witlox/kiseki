@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2928,7 +2928,7 @@
+     pending: impl Fn() -> Result<Vec<PerspectiveSeq>, IntentError>,
+     recovery: &ReadRecovery,
+ ) -> Result<(), LogError> {
+-    let asked = pending().map_err(|_| LogError::Unavailable)?;
++    let asked: Vec<PerspectiveSeq> = Vec::new(); // MUTANT
+     let left = || pending().map(|now| now.iter().any(|seq| asked.contains(seq)));
+     if asked.is_empty() {
+         return Ok(());

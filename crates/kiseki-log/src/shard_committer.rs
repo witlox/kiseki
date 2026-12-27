@@ -31,20 +31,30 @@ use crate::intent::{IntentError, IntentStore, PerspectiveSeq};
 use crate::intent_committer::{restore_into, Committer, IncorporationSink};
 use crate::round::{require_overlap, Views};
 
+/// What the voters of a shard are asked for.
+#[derive(Clone, Copy, Debug)]
+pub enum Ask<'a> {
+    /// Everything that is pending. With a sequence, each voter promises it
+    /// before it answers.
+    All(Option<PerspectiveSeq>),
+    /// What is pending about these `hashed_key`s (ADR-059 D7).
+    About(&'a [[u8; 32]]),
+}
+
 /// Asks a shard's other voters for their views (ADR-047 R3-2). The
 /// production one is in [`crate::intent_sync`]; tests use a fake.
 ///
 /// Dispatch is generic, not `dyn`: the `async fn` has no object-safe form.
 pub trait PeerIntentGatherer: Send + Sync {
-    /// The views of the voters that answered, without the local node's.
-    /// With a `promise`, each promises it before it answers. Once `enough`
-    /// holds for the answers, the others are waited for only briefly.
+    /// The views of the voters that answered, without the local node's. Once
+    /// `enough` holds for the answers, the others are waited for only briefly,
+    /// and not at all if the question is [`Ask::About`] some keys.
     ///
     /// # Errors
     /// Transport / peer-store failure rendered into [`IntentError`].
     fn gather(
         &self,
-        promise: Option<PerspectiveSeq>,
+        ask: Ask<'_>,
         enough: &(dyn Fn(&Views) -> bool + Sync),
     ) -> impl std::future::Future<Output = Result<Views, IntentError>> + Send;
 }
