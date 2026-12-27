@@ -240,20 +240,20 @@ inductive DialResponse where
 
 inductive RouteStep where
   | directDial
-  | proxyFallback
+  | forwardedAppend
   deriving DecidableEq, Repr
 
 def nextStep : DialResponse → RouteStep
   | DialResponse.ok => RouteStep.directDial
-  | DialResponse.leaderUnavailable => RouteStep.proxyFallback
-  | DialResponse.notLeader _ => RouteStep.proxyFallback
+  | DialResponse.leaderUnavailable => RouteStep.forwardedAppend
+  | DialResponse.notLeader _ => RouteStep.forwardedAppend
 
-/-- `I-NG8`: both redirect responses fall through to the server-side proxy,
+/-- `I-NG8`: in both cases the dialed node forwards the append to the leader,
     which is what covers the window between a leader change and the client's
     next topology refresh. -/
-theorem both_redirects_fall_back_to_proxy (n : Nat) :
-    nextStep DialResponse.leaderUnavailable = RouteStep.proxyFallback
-    ∧ nextStep (DialResponse.notLeader n) = RouteStep.proxyFallback :=
+theorem both_redirects_forward_the_append (n : Nat) :
+    nextStep DialResponse.leaderUnavailable = RouteStep.forwardedAppend
+    ∧ nextStep (DialResponse.notLeader n) = RouteStep.forwardedAppend :=
   ⟨rfl, rfl⟩
 
 /-- Retries the client performs in response to one dial outcome. -/
@@ -393,7 +393,7 @@ structure Lease where
 
 inductive AcquireResult where
   | granted (l : Lease)
-  | leaseHeld (heldBy : ClientId) (ttlRemainingMs : Nat)
+  | leaseHeld (ttlRemainingMs : Nat)
   deriving DecidableEq, Repr
 
 def acquire (cur : Option Lease) (client : ClientId) (nextToken : Nat) : AcquireResult :=
@@ -404,14 +404,14 @@ def acquire (cur : Option Lease) (client : ClientId) (nextToken : Nat) : Acquire
       if l.ttlRemainingMs = 0 then
         AcquireResult.granted { holder := client, fencingToken := nextToken, ttlRemainingMs := 30000 }
       else
-        AcquireResult.leaseHeld l.holder l.ttlRemainingMs
+        AcquireResult.leaseHeld l.ttlRemainingMs
 
 /-- `I-NG10`: a concurrent `AcquireLease` against a live lease is rejected
-    with `LeaseHeld`, naming the holder and remaining TTL. Exclusive-write
-    really is exclusive. -/
+    with `LeaseHeld`, which tells the remaining TTL and has no holder to tell
+    (`I-Acc5`). Exclusive-write really is exclusive. -/
 theorem concurrent_acquire_is_rejected
     (l : Lease) (client nextToken : ClientId) (h : l.ttlRemainingMs = 0 → False) :
-    acquire (some l) client nextToken = AcquireResult.leaseHeld l.holder l.ttlRemainingMs := by
+    acquire (some l) client nextToken = AcquireResult.leaseHeld l.ttlRemainingMs := by
   unfold acquire
   exact ite_false h _ _
 
