@@ -20211,13 +20211,14 @@ permit. All are fixed before merge, but for what is named as owed:
 
 ### ADR-059, step 5: short-lived S3 keys (from 2026-12-27)
 
-Lemmas `I-Acc1` and, with the end of the exception, `I-Acc2` and `I-Acc3`. Cut into two
+Lemmas `I-Acc1` and, with the end of the exception, `I-Acc2` and `I-Acc3`. Cut into three
 (**architect default**), each a PR with its review:
 
 | PR | What | |
 |---|---|---|
 | 5a | `AssumeRoleWithWebIdentity` on the S3 address; keys whose session token says who they are of | `I-Acc1` |
 | 5b | the end of D8's exception: a bucket without a list is open to nobody, also in a tenant without a provider. Not on a server of one node | `I-Acc2`, `I-Acc3` |
+| 5c, *built with 5b* | what waited for identities: the memory of a repeated request goes by issuer and subject (F11 of slice b), the mark of a repeated creation has the requester in it (F12) | `I-Acc3`, `I-L16` |
 
 *Defaults of 5a (architect):*
 - *Everything about a key is in its session token*, so any node can take what any other made,
@@ -20259,3 +20260,61 @@ One of these six first made its test wait for ever; the test has a limit now.
 `make` rc=0 (4146 and 166 tests, 242 smoke scenarios; again after the fix of step 4d), the slow tests of common, control, gateway
 and server (6 passed), clippy 1.101, the feature matrix and all Python gates. The verdicts are
 unchanged: 24 ENFORCED, 23 WIRED, 4 UNBUILT.
+
+*Defaults of 5b (architect, 2026-12-27):*
+- *The exception goes for every cluster at once*, with TLS or without, provider or none. What is
+  left are the two cases of D8 where lists cannot be kept or need not be: a server of one node,
+  and the bootstrap tenant of a cluster under `KISEKI_PROFILE=dev` without TLS and settings.
+- *Nobody can reach an object without a list any more by a list that was set later*, since every
+  object that can be made on a cluster has one of its own from the start. So the scenarios of
+  rights use two objects with different lists where they had one whose rights changed; what
+  changes under them is the bucket's own list (pass, list, add).
+- *The load tool's 3-node cluster runs under `dev`*, as the acceptance harness does.
+- *5c (2026-12-27).* F11 was done already: `Requester::whose` leaves the groups out, and the memory
+  goes by it. F12: over the native API the mark of a creation came from the tenant and the client's
+  key alone, so a second identity that sent the same key was told that it had made the directory
+  that somebody else made (it had to be allowed to read it, and got no right by it). The issuer
+  and the subject are in the mark now; test `a_request_is_repeated_by_its_maker_only`, which failed
+  before; mutant I-L16-anybodys-request-key.
+- *Old positions in `judged_by` and `gone` are not forgotten* (**architect default**; it was planned
+  for 5c). There is one position for each shard, and a later one takes its place, so a row does not
+  grow with use, only with the number of shards that a namespace ever had, 24 bytes each before
+  encoding. Forgetting one too early would let a node judge by rights that it has not applied.
+  To be looked at again if a namespace has hundreds of shards.
+
+**Adversary review of step 5b (2026-12-27): 0 Critical, 1 High, 4 Medium, 6 Low.** Nothing is more
+open than it should be. What it found is what 5b shut or left untold. Fixed before merge, but for
+what is named:
+- H1 the load tool and `kiseki-client bench` got refusals only on three nodes: they had a tenant
+  of their own, and `dev` opens the first one's buckets. They work as the first tenant now.
+- M1 nothing tested that `dev` *with* TLS opens nothing. It is a function now, with its table as a
+  test: `open_for_development`.
+- M2 naming an object without a name in a bucket whose list gives nobody anything stored it with an
+  empty list, which no call can change, and removed the nameless copy. It is refused now, and the
+  object stays where it is.
+- M3 a cluster without TLS and without `dev` has closed buckets that nobody can open, and did not
+  say so. It warns at each start, as does a cluster that `dev` leaves open. The pages for NFS, the
+  mount, deployment and the first steps say that rights come first, and the script for the TLS
+  compose file makes a tenant admin's certificate.
+- M4 `identity-provider set` and `remove` told the admin what held before steps 5a and 5b.
+- L1 on a server of one node, `dev` gave the first tenant the right to change rights: such a server
+  does not look at the profile any more. L2 the ADR named a command that does not exist. L3 seven
+  texts still said "open to the whole tenant". L4 one patch no longer applied. L5 a mutant survived
+  (a server of one node that judges the names below a new directory). L6 the scenario of a bucket
+  without rights tries every kind of request now, and a conditional PUT over an object that
+  exists needs the right to add again.
+- *Left:* no scenario has an object without a list, since no cluster can make one any more; the unit
+  tests do. *Not checked by the review:* a node of a cluster that is started again without
+  `KISEKI_RAFT_PEERS` runs as a server of one node, which is older than this step.
+
+*A step of the scenario "Nobody changes what is in a mounted bucket" was wrong, and failed for it:*
+it only opened the directory, and a mount refuses a listing at the first entry.
+*A race in the scenario "A node that lost its disk is taken in again"* (CI run 52160360477), older
+than this step: it stopped node-3 0.3 s after node-2 had come back, while the voters were still
+changing over. Such a group needs both halves (the owed item "a stop of a node while a voter change
+is half made"), so the first shard answered no read until node-3 was back. The step waits 2 s now.
+
+**Evidence of 5b and 5c (2026-12-27).** On a 3-node cluster with TLS pass: the scenario "A bucket
+without rights is open to nobody" and the three whose steps the review changed. Unit tests kill
+13 mutants: seven of 5b, one of 5c, five of the review's findings. The load tool writes to three nodes again,
+over the native API and over S3. Clippy 1.101, the feature matrix and all Python gates pass.

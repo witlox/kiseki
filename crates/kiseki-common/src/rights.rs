@@ -335,8 +335,8 @@ pub fn made_by(maker: Option<&Identity>, above: &[Entry], directory: bool) -> Ve
 
 /// The list of a namespace that `maker` makes (ADR-059 D8): the maker's entry, and
 /// then what its tenant's settings give a new one. If that is nothing, the namespace is
-/// shut until the tenant's admin sets a list. It has to be stored all the same: one
-/// that has none is open to the whole tenant ([`Source::NoProvider`]).
+/// shut until the tenant's admin sets a list. It is stored all the same: one that has
+/// none is open where the cluster is for development ([`Source::Development`]).
 #[must_use]
 pub fn of_new_namespace(maker: Option<&Identity>, beside: Vec<Entry>) -> Vec<Entry> {
     makers_first(maker, beside, true)
@@ -464,7 +464,7 @@ impl Policy {
 /// What the control plane holds of a namespace's rights. List and policy are
 /// one thing, so that nobody can have the one and take the other, which they
 /// could not read, for none.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamespaceRights {
     /// Its own list, which stands above every directory.
@@ -503,9 +503,9 @@ pub enum Source {
     /// The bootstrap tenant of a cluster that is run for development, without
     /// TLS, has no settings: everybody may do everything.
     Development,
-    /// Nobody in the tenant can be identified, since it has no provider: everybody
-    /// may do everything but change rights.
-    NoProvider,
+    /// The server is one of a single node, which has no control plane to keep a
+    /// provider or a list: everybody of the tenant may do everything but change rights.
+    OneNode,
     /// Nobody has set any, so nobody has any.
     Nothing,
 }
@@ -519,37 +519,30 @@ pub struct Unset {
     pub development: bool,
     /// It has settings ([`TenantRights`]).
     pub has_settings: bool,
-    /// It has an identity provider.
-    pub has_provider: bool,
 }
 
 /// The rights that count for a namespace now. They are worked out at each request
 /// and never written down, so nothing stays open when the reason has gone.
 #[must_use]
 pub fn in_force(stored: Option<NamespaceRights>, unset: Unset) -> (NamespaceRights, Source) {
-    let (source, rights) = match (stored, unset) {
-        (Some(stored), _) => return (stored, Source::Stored),
-        (
-            _,
-            Unset {
-                development,
-                has_settings: false,
-                ..
-            },
-        ) if development => (Source::Development, Some(Rights::ALL)),
-        (
-            _,
-            Unset {
-                has_provider: false,
-                ..
-            },
-        ) => (
-            Source::NoProvider,
-            Some(Rights::ALL.without(Right::ChangeRights)),
-        ),
-        _ => (Source::Nothing, None),
-    };
-    let anyone = |rights| Entry {
+    match stored {
+        Some(stored) => (stored, Source::Stored),
+        None if unset.development && !unset.has_settings => {
+            (open_to_everybody(Rights::ALL), Source::Development)
+        }
+        None => (NamespaceRights::default(), Source::Nothing),
+    }
+}
+
+/// The rights that count on a server that keeps none ([`Source::OneNode`]).
+#[must_use]
+pub fn on_one_node() -> (NamespaceRights, Source) {
+    let rights = Rights::ALL.without(Right::ChangeRights);
+    (open_to_everybody(rights), Source::OneNode)
+}
+
+fn open_to_everybody(rights: Rights) -> NamespaceRights {
+    let anyone = Entry {
         who: Who::Anyone,
         allow: true,
         rights,
@@ -559,8 +552,10 @@ pub fn in_force(stored: Option<NamespaceRights>, unset: Unset) -> (NamespaceRigh
             directories: true,
         },
     };
-    let list = rights.map(anyone).into_iter().collect();
-    (NamespaceRights { list, policy: None }, source)
+    NamespaceRights {
+        list: vec![anyone],
+        policy: None,
+    }
 }
 
 /// Whether `requester` may make a namespace in its tenant, which has these

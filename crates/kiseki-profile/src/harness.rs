@@ -642,7 +642,7 @@ impl Cluster {
         // `kiseki-client::bench::bench_default_ids`. Inlined here so
         // kiseki-profile doesn't grow a dep on kiseki-client's `bench`
         // surface.
-        const BENCH_TENANT_ID: &str = "179e565c-d506-5c59-8f82-7ae6e13f0aff";
+        const BENCH_TENANT_ID: &str = "00000000-0000-0000-0000-000000000001";
         const BENCH_NAMESPACE_ID: &str = "6658810a-1c4d-564c-a888-7564b5e9e576";
         let admin = match admin_bin {
             Some(p) => p.to_path_buf(),
@@ -933,7 +933,9 @@ fn spawn_cluster_node(
         )
         .env("KISEKI_DATA_DIR", data_dir.path())
         .env("KISEKI_NODE_ID", node_id.to_string())
-        .env("KISEKI_PROFILE", "test")
+        // Without TLS nobody can be identified: only for development is such a cluster open
+        // to its tenant (ADR-059 D8).
+        .env("KISEKI_PROFILE", "dev")
         .env("KISEKI_RAFT_PEERS", raft_peers_env)
         .env("KISEKI_FABRIC_PEERS", fabric_peers_env)
         // #103: explicit per-node native-data endpoints so the append

@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/native/posix.rs
++++ b/crates/kiseki-gateway/src/native/posix.rs
+@@ -86,9 +86,7 @@
+     fn request(&self) -> Option<[u8; 8]> {
+         let mut key = uuid::Uuid::new_v5(&self.tenant.0, &self.control.idempotency_key);
+         if let Some(who) = self.files.who().identity() {
+-            for of in [&who.issuer, &who.subject] {
+-                key = uuid::Uuid::new_v5(&key, of.as_bytes());
+-            }
++            let _ = who;
+         }
+         let mut by = [0; 8];
+         by.copy_from_slice(&key.as_bytes()[..8]);

@@ -204,7 +204,7 @@ pub struct RightsRecords {
     #[serde(default)]
     pub names: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
     /// Not rights either: who says who somebody of a tenant is, by the tenant's id. One
-    /// that has none any more is here all the same: it is not open to everybody again.
+    /// that has none any more is here all the same: a removed key does not count again.
     #[serde(default)]
     pub providers: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
 }
@@ -470,8 +470,8 @@ impl StateMachineInner {
             ControlCommand::MakeNamespace { rights, .. } => rights.as_ref(),
             _ => None,
         };
-        // Whoever asked had seen no settings. Without the list that they give, the
-        // namespace would be open to the whole tenant.
+        // Whoever asked had seen no settings. Without the list that they give, those whom
+        // they let in would find the namespace shut.
         let unlisted = list.is_none() && self.rights.tenants.contains_key(&tenant.0);
         unlisted.then_some("the tenant has settings for new namespaces now; try again")
     }
@@ -3106,7 +3106,7 @@ mod split_rule_tests {
     }
 
     /// @lemma I-Acc3. A node that has not heard yet that the tenant has settings makes
-    /// no namespace without the list that they give: it would be open to everybody.
+    /// no namespace without the list that they give: its maker would have no right in it.
     #[tokio::test]
     async fn with_settings_no_namespace_is_without_a_list() {
         let sm = ControlStateMachine::new();

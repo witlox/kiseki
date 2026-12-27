@@ -12,7 +12,7 @@ mod hydrate;
 mod lists;
 #[path = "common/who.rs"]
 mod who;
-use kiseki_common::rights::Requester;
+use kiseki_common::rights::{Requester, Source};
 use who::unidentified;
 
 use kiseki_chunk::store::ChunkStore;
@@ -885,6 +885,33 @@ async fn nobody_but_the_admin_reaches_what_has_no_name() {
         );
     }
     assert_eq!(unnamed(&gw).await, [old]);
+}
+
+/// The nameless copy goes when the object is stored under its name, and no call changes the
+/// list of a file: with an empty one nobody could reach it ever again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_is_not_given_a_name_that_nobody_could_read_it_by() {
+    let cluster = Cluster::new();
+    let rights = lists::Kept::stored(vec![lists::anybody_does_everything()]);
+    let gw = cluster.live();
+    gw.set_rights_source(Arc::clone(&rights) as _);
+    let old = put(&gw, "k").await;
+    put(&gw, "k").await;
+    for source in [Source::Nothing, Source::Stored] {
+        rights.set(Some((Vec::new(), source)));
+        let refused = gw.name_unnamed(admin(TENANT), NS, old, "n").await;
+        assert!(
+            matches!(refused, Err(GatewayError::InvalidArgument(_))),
+            "{refused:?}"
+        );
+        assert_eq!(unnamed(&gw).await, [old]);
+    }
+    rights.set(Some((
+        vec![lists::anybody_does_everything()],
+        Source::Stored,
+    )));
+    let (_, gone) = gw.name_unnamed(admin(TENANT), NS, old, "n").await.unwrap();
+    assert!(gone);
 }
 
 /// What is stored again is in memory as a whole.

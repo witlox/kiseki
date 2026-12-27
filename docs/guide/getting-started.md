@@ -150,7 +150,10 @@ docker compose -f docker-compose.3node.yml up --build -d
 ```
 
 This starts three `kiseki-server` instances that form Raft groups for
-shard replication.
+shard replication. They run with `KISEKI_PROFILE=dev` and without TLS, so everybody who
+reaches them may do everything in the first tenant's buckets. **On any other cluster a
+bucket is closed until its tenant's admin sets rights**: see
+[`kiseki-admin rights`](../api/cli.md#rights).
 
 ## Building from Source
 

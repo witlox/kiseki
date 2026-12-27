@@ -329,20 +329,23 @@ async fn a_file_from_before_lists_takes_what_it_had_along() {
 /// D8: what is open because nobody can be identified is not written down. It would
 /// stay open.
 #[tokio::test]
-async fn without_a_provider_no_list_is_written() {
+async fn on_a_server_of_one_node_no_list_is_written() {
     let cluster = Cluster::new();
     let anyone = Entry {
         rights: Rights::ALL.without(Right::ChangeRights),
         ..entry(Who::Anyone, Right::Read, ALL_OF_IT)
     };
     let rights = Kept::stored(vec![]);
-    rights.set(Some((vec![anyone.clone()], Source::NoProvider)));
+    rights.set(Some((vec![anyone.clone()], Source::OneNode)));
     let gw = cluster.live(&rights);
     let nobody = Requester::unidentified(TENANT);
     assert_eq!(mkdir(&gw, &nobody, "d").await, None);
     assert_eq!(put(&gw, &nobody, "f").await, None);
     rename(&gw, &nobody, "f", "d/f").await;
     assert_eq!(list_of(&gw, "d/f", None).await, None);
+    // What is below a name does not get a list by a directory there either.
+    assert_eq!(put(&gw, &nobody, "a/b").await, None);
+    assert_eq!(mkdir(&gw, &nobody, "a").await, None);
 
     // The rights of a cluster for development are copied, as D8 says.
     rights.set(Some((vec![anyone.clone()], Source::Development)));

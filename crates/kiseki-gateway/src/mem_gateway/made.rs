@@ -19,10 +19,11 @@ fn stored(list: &[Entry]) -> Result<Option<StoredList>, GatewayError> {
     Ok(Some(list))
 }
 
-/// Whether lists are not written down now. Nobody in the tenant can be identified, so
-/// what would be written would leave everything open once somebody can (D8).
+/// Whether lists are not written down now. A server of one node cannot keep lists of
+/// namespaces, and what would be written from its default would leave everything open
+/// if it ever became one of a cluster (D8).
 fn unwritten(now: &NamespaceNow) -> bool {
-    now.source == Source::NoProvider
+    now.source == Source::OneNode
 }
 
 /// The list of what is made at a name, if the log finds nothing there. If something

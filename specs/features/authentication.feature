@@ -78,18 +78,18 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Then every node serves both versions by their names, and no object is without one
 
   # ADR-059 D6, D8. A key carries no identity yet, so what the bucket's list gives
-  # `anyone` is what its holder may do. An object from before there were rights has
-  # what it would inherit now. Mutants: I-Acc2-server-asks-nobody.
+  # `anyone` is what its holder may do. An object has the list that the bucket gave it
+  # when it was made. Mutants: I-Acc2-server-asks-nobody.
   @integration @s3 @lemma:I-Acc2 @lemma:I-Acc5
   Scenario: Every node answers a read by the rights that the tenant's admin has set (I-Acc2, I-Acc5)
     Given a 3-node mTLS kiseki cluster
     When a tenant stores an S3 object that every node serves
-    And the tenant's admin lets anyone pass through that bucket, and every identity read
-    Then within 60 seconds every node hides the object, and refuses a listing
+    And the tenant stores another one there, which only an identity may read
+    Then within 60 seconds every node serves the first, hides the other, and refuses a listing
     When the tenant's admin lets anyone list that bucket too
-    Then within 60 seconds every node lists the object, and refuses its content
-    When the tenant's admin lets anyone read what is in that bucket
-    Then within 60 seconds every node serves the object again
+    Then within 60 seconds every node lists both, and refuses what is in the other
+    When the tenant's admin lets only identities into that bucket
+    Then within 60 seconds no node tells the tenant's key anything of what is there
 
   # The same over the mounted file system, whose kernel asks the server for each name
   # and each attribute. Mutants: I-Acc2-lookup-tells-without-asking,
@@ -99,12 +99,12 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Given a 3-node mTLS kiseki cluster
     When a tenant stores an S3 object that every node serves
     And a client mounts that bucket from each node
-    And the tenant's admin lets anyone pass through that bucket, and every identity read
-    Then within 60 seconds every mount hides the file, and refuses a listing
+    And the tenant stores another one there, which only an identity may read
+    Then within 60 seconds every mount reads the first, hides the other, and refuses a listing
     When the tenant's admin lets anyone list that bucket too
-    Then within 60 seconds every mount lists the file with its size, and refuses its content
-    When the tenant's admin lets anyone read what is in that bucket
-    Then within 60 seconds every mount reads the file, and refuses a listing
+    Then within 60 seconds every mount lists both with their size, and refuses what is in the other
+    When the tenant's admin lets only identities into that bucket
+    Then within 60 seconds no mount tells anything of what is there
 
   # Mutants: I-Acc3-no-change-is-refused.
   @integration @native @lemma:I-Acc3 @lemma:I-Acc5
@@ -112,10 +112,11 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Given a 3-node mTLS kiseki cluster
     When a tenant stores an S3 object that every node serves
     And a client mounts that bucket from each node
-    And the tenant's admin lets anyone read and list that bucket, and no more
+    And the tenant's admin lets anyone read what is in that bucket, and no more
     Then within 60 seconds every mount refuses every change, and nothing has changed
-    When the tenant's admin lets anyone write, add and delete there too
-    Then within 60 seconds programs on every mount change the file, and have files of their own
+    When the tenant's admin lets anyone make and remove files there, and list them
+    Then within 60 seconds programs on every mount write one file, and have files of their own
+    And no program changes the file that was there, which keeps the list it was made with
 
   # The same for whole objects. Mutants: I-Acc3-a-put-asks-nobody,
   # I-Acc3-anybody-starts-an-upload.
@@ -125,22 +126,24 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When a tenant stores an S3 object that every node serves
     And the tenant's admin lets anyone read that bucket and add to it, and no more
     Then within 60 seconds every node takes new objects, and refuses to replace one
-    When the tenant's admin lets anyone write there, and no longer add
-    Then within 60 seconds every node replaces that object, and takes no new one
+    When the tenant's admin lets anyone write what is made there from now on
+    Then within 60 seconds what every node takes can be replaced through every node
+    When the tenant's admin no longer lets anyone add to that bucket
+    Then within 60 seconds every node replaces those, takes no new one, and leaves the others
 
-  # ADR-059 D2, D8. A tenant that says whose tokens count wants its people told apart:
-  # a bucket that nobody set rights for is no longer open to all of them, nor again when
-  # the provider is gone. Mutants: I-Acc1-no-provider-again.
-  @integration @s3
-  Scenario: A tenant with an identity provider is not open to everybody in it (ADR-059)
+  # ADR-059 D8. A bucket that nobody set rights for is open to nobody, whether its tenant
+  # has an identity provider, has none any more, or never had one. Mutant:
+  # I-Acc2-unset-is-open.
+  @integration @s3 @lemma:I-Acc2 @lemma:I-Acc3
+  Scenario: A bucket without rights is open to nobody (I-Acc2, I-Acc3)
     Given a 3-node mTLS kiseki cluster
-    When a tenant stores an S3 object that every node serves
-    And the tenant's admin enters an identity provider
-    Then within 60 seconds every node refuses the object
-    When the tenant's admin removes the identity provider
-    Then every node still refuses the object
-    When the tenant's admin lets anyone read what is in that bucket
-    Then within 60 seconds every node serves the object again
+    When an operator makes a bucket for a tenant whose admin has said nothing
+    Then no node lets the tenant's key do anything there
+    When the tenant's admin enters an identity provider
+    And the tenant's admin removes the identity provider
+    Then no node lets the tenant's key do anything there
+    When the tenant's admin lets anyone read, list and add to that bucket
+    Then within 60 seconds every node takes an object there, and serves it
 
   # ADR-059 D3: the native API takes a token of the tenant's provider, and asks again at
   # each request whether it holds. Mutants: I-Acc1-token-ignored,

@@ -48,8 +48,9 @@ Over TLS a request shows one of two things
 - The body has to be the one that was signed. Otherwise nothing is stored.
 
 An access key opens what the tenant's rights lists give `anyone`: it does not say who uses it.
-A [short-lived key](#keys-for-a-person-or-a-job) does. In a bucket without a list that is
-everything but changing rights, until the tenant has a provider
+A [short-lived key](#keys-for-a-person-or-a-job) does. A bucket without a list is open to
+nobody, so **set who may do what first**, with
+[`kiseki-admin rights`](../api/cli.md#rights)
 ([security model](../security/model.md#spoofing-identity)).
 
 The tenant's admin makes the keys:

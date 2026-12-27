@@ -142,7 +142,7 @@ async fn a_namespace_is_its_makers_from_the_start() {
     let list = list_made(&admin(), with(&beside)).await;
     assert_eq!(list, Some(beside));
     // "Nobody" is what the settings say, and it stays that when the maker has no
-    // entry: without a list the namespace would be open to the whole tenant.
+    // entry: without a list the namespace would be open under `dev`.
     assert_eq!(list_made(&nobody(), with(&[])).await, Some(Vec::new()));
     assert_eq!(list_made(&admin(), with(&[])).await, Some(Vec::new()));
     assert_eq!(list_made(&person("alice"), MayMake::Unset).await, None);

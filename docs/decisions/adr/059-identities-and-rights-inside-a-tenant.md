@@ -143,9 +143,6 @@ key id is refused, since what ends with a key is told by it. So is one that is n
 token by its `typ` or has `events` (word of a logout is signed with the same keys), and one
 that is bound to a key or a certificate (`cnf`), since nobody here checks who holds that.
 
-**A tenant that ever had a provider** no longer has D8's exception for one without. Removing
-the provider does not open its buckets to everybody again.
-
 Provider settings are tenant data (`I-Acc8`): sealed under the tenant's key
 before they are proposed to the control-plane group.
 
@@ -367,9 +364,8 @@ so.
   also about those that others wrote. **A rename writes it down**: the delta has the list
   that the row had at its old place, and the log gives it to a row that has none. Otherwise
   somebody who may delete a file and not read it could move it to where they may.
-  While the exception of D8 gives the namespace's list, a rename writes **nothing** down:
-  what it wrote would stay when the exception ends, and there is nothing to protect while
-  everybody may read everything.
+  On a server of one node, whose lists nobody can set (D8), a rename writes **nothing** down:
+  there is nothing to protect while everybody may read everything.
 - **`delete`** is asked on the object, not on its directory, unlike POSIX. In the
   view for POSIX clients this is a sticky bit that is always set. Somebody who has
   `rights` on the directory can therefore not remove what others have put there
@@ -478,7 +474,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
   otherwise take the first one's list for its own. The list is
   written also if it is empty, because the maker has no identity and the settings give a
   new namespace nothing. It is then shut until the tenant's admin sets a list. Without
-  a list it would be open to the whole tenant (D8), and `nobody` the weakest setting.
+  a list it would be open to everybody under `dev` (D8), and `nobody` the weakest setting.
   What an operator makes for a tenant gets the same list, without a maker's entry. It is
   not made while the settings cannot be read.
 - **ListBuckets has what a requester made.** The control plane keeps the name, sealed
@@ -779,24 +775,23 @@ besides its creator's entry.
 | default | nobody but the tenant's admin | the creator's entry: all seven rights, for things made below too |
 | `KISEKI_PROFILE=dev`, bootstrap tenant, plaintext | `anyone` | `anyone`: everything |
 
-The second row is **worked out, not stored**: the node uses it where a tenant has no
-settings and the profile is `dev`, and says so at each start. Under `production` it does
+The second row is **worked out, not stored**: a node of a cluster uses it where that tenant
+has no settings, the profile is `dev` and there is no TLS, and it says so at each start. Under `production` it does
 not exist, whatever the cluster ran with before. As inheriting copies entries into what is
 made, a cluster that is turned from `dev` to `production` has objects that are open to
-anyone in the tenant. The documentation says so, and `kiseki-admin rights open`
-lists them.
+anyone in the tenant. The documentation says so. *No command lists them, and none changes
+the list of a file before step 7: do not keep what was stored under `dev`.*
 
-**Until step 5** nobody can be identified over S3. Until then the second row's list also
-holds, under every profile, for a tenant **without a provider**, again worked out at each
-request, **and without `rights`**: lists and policies are the tenant admin's alone to set
-in this time. Otherwise a workload could write itself into a list and stay there. It is not inherited into rows: an object made in this time gets no list, and by
-D5's rule for a row without one it has what the namespace gives at the time that it is
-asked. So nothing stays open when the defaults come into force, and what is there from
-before is the tenant admin's to give. With step 5 the exception goes, except on **a server
-of one node**: it has no control plane that could keep a provider, a list or settings, so
-everybody of a tenant may do everything there but change rights, and it says so at each
-start. An object with a list of its own is judged by that list there too. NFS clients are
-unidentified until steps 8 and 9, and need an entry for `anyone` from then on.
+**A cluster without TLS and without `dev`** knows no tenant's admin, so every bucket is
+closed and nobody can open one. It says that at each start. The same holds under `dev` for
+every tenant but the first.
+
+**A server of one node**, whatever its profile, has no control plane that could keep a provider, a list or settings,
+so everybody of a tenant may do everything there but change rights, and it says so at each
+start. That is worked out at each request too, and is not inherited into rows. An object with a
+list of its own is judged by that list there too. *Until step 5b (2026-12-27)* the same held on
+every cluster for a tenant without a provider, since nobody could be identified. NFS clients
+are unidentified until steps 8 and 9, and need an entry for `anyone`.
 
 The tenant's admin may make namespaces and has no right to what is in them. An
 admin's certificate has `rights` everywhere by office, over lists and policies, and

@@ -166,6 +166,13 @@ pub fn who(name: &str) -> Who {
     }
 }
 
+pub fn anybody_does_everything() -> Entry {
+    Entry {
+        rights: Rights::ALL,
+        ..entry(Who::Anyone, Right::Read, ALL_OF_IT)
+    }
+}
+
 pub fn entry(who: Who, right: Right, applies_to: AppliesTo) -> Entry {
     Entry {
         who,

@@ -347,6 +347,16 @@ fn production_tls_verdict(tls: bool, production: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// ADR-059 D8: the tenant whose namespaces are open to everybody who reaches the cluster
+/// for as long as nobody set rights. With TLS its admin can set them, whatever the profile.
+fn open_for_development(
+    dev: bool,
+    tls: bool,
+    first: kiseki_common::ids::OrgId,
+) -> Option<kiseki_common::ids::OrgId> {
+    (dev && !tls).then_some(first)
+}
+
 /// ADR-058 D3: whom S3 serves. Without TLS every request is `everybody`'s.
 /// With it a request shows whose it is, also on a server that has no
 /// control-plane group and so no access keys: there only a certificate does.
@@ -3251,7 +3261,7 @@ pub async fn run_main(
     let control_copy = cluster_control_store.as_ref();
     let control_copy =
         control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
-    let development = (dev && cfg.tls.is_none()).then_some(bootstrap_tenant);
+    let development = open_for_development(dev, cfg.tls.is_some(), bootstrap_tenant);
     let kept_rights = control_copy.as_ref().map(|copy| {
         Arc::new(crate::cluster_control::rights::KeptRights::new(
             Arc::clone(copy),
@@ -3261,10 +3271,20 @@ pub async fn run_main(
     });
     if let Some(kept) = &kept_rights {
         gw.set_rights_source(Arc::clone(kept) as _);
+        if development.is_some() {
+            tracing::warn!(
+                "ADR-059: KISEKI_PROFILE=dev without TLS: whoever reaches this cluster may do \
+                 everything in the first tenant's buckets, and what is made in them stays open"
+            );
+        } else if cfg.tls.is_none() {
+            tracing::warn!(
+                "ADR-059: a cluster without TLS knows no tenant's admin, so nobody can set \
+                 rights and every bucket is closed: set up TLS, or KISEKI_PROFILE=dev for \
+                 development"
+            );
+        }
     } else {
-        gw.set_rights_source(
-            Arc::new(crate::cluster_control::rights::NothingKept { development }) as _,
-        );
+        gw.set_rights_source(Arc::new(crate::cluster_control::rights::NothingKept) as _);
         tracing::warn!(
             "ADR-059: a server of one node keeps no rights and no identity provider: \
              whoever is of a tenant may read and change all that it has here"
@@ -4963,8 +4983,8 @@ pub async fn run_advisory(
 mod startup_peer_verdict_tests {
     use super::{
         audit_forward_peers, audit_membership_verdict, audit_origin_fabric_id,
-        configured_audit_members, production_tls_verdict, s3_access, startup_peer_verdicts,
-        S3Access,
+        configured_audit_members, open_for_development, production_tls_verdict, s3_access,
+        startup_peer_verdicts, S3Access,
     };
     use crate::config::TlsFiles;
     use kiseki_common::ids::OrgId;
@@ -5045,6 +5065,21 @@ mod startup_peer_verdict_tests {
         assert!(super::test_knob_verdict(true, true).is_err());
         assert!(super::test_knob_verdict(true, false).is_ok());
         assert!(super::test_knob_verdict(false, true).is_ok());
+    }
+
+    /// @lemma I-Acc2. ADR-059 D8: with TLS there is an admin who can set rights, so
+    /// nothing is open that nobody opened.
+    #[test]
+    fn buckets_are_open_only_for_development_without_tls() {
+        let first = OrgId(uuid::Uuid::from_u128(1));
+        for (dev, tls, open) in [
+            (true, false, Some(first)),
+            (true, true, None),
+            (false, false, None),
+            (false, true, None),
+        ] {
+            assert_eq!(open_for_development(dev, tls, first), open);
+        }
     }
 
     /// D39a and ADR-058 D3: nothing serves in production without TLS, a

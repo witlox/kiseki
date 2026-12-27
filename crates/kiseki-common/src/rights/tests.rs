@@ -497,14 +497,6 @@ proptest! {
     }
 }
 
-fn unset(development: bool, has_settings: bool, has_provider: bool) -> Unset {
-    Unset {
-        development,
-        has_settings,
-        has_provider,
-    }
-}
-
 /// ADR-059 D8: what counts for a namespace that nobody has set rights for.
 #[test]
 fn what_nobody_set_is_open_only_where_it_is_said() {
@@ -514,28 +506,17 @@ fn what_nobody_set_is_open_only_where_it_is_said() {
         let may = RIGHTS.map(|right| granted(&nobody, right, Place::Namespace, &namespace, ""));
         (may, source)
     };
-    let all = [true; 7];
-    let mut all_but_rights = all;
-    all_but_rights[6] = false;
-    for (state, may, source) in [
-        (unset(true, false, false), all, Source::Development),
-        (unset(true, false, true), all, Source::Development),
-        // Its settings end that, and then the other reason counts.
-        (unset(true, true, false), all_but_rights, Source::NoProvider),
-        (
-            unset(false, false, false),
-            all_but_rights,
-            Source::NoProvider,
-        ),
-        (
-            unset(false, true, false),
-            all_but_rights,
-            Source::NoProvider,
-        ),
-        (unset(false, false, true), [false; 7], Source::Nothing),
-        (unset(false, true, true), [false; 7], Source::Nothing),
-        (unset(true, true, true), [false; 7], Source::Nothing),
+    for (development, has_settings, may, source) in [
+        (true, false, [true; 7], Source::Development),
+        // Its settings end that.
+        (true, true, [false; 7], Source::Nothing),
+        (false, false, [false; 7], Source::Nothing),
+        (false, true, [false; 7], Source::Nothing),
     ] {
+        let state = Unset {
+            development,
+            has_settings,
+        };
         assert_eq!(allowed(None, state), (may, source), "{state:?}");
         // One that is set counts, an empty one too.
         let empty = NamespaceRights {

@@ -69,6 +69,21 @@ directly:
 mount -t nfs -o vers=4.2,proto=tcp,port=2049 127.0.0.1:/ /mnt/kiseki
 ```
 
+## Rights
+
+A bucket is closed until its tenant's admin sets rights
+([`kiseki-admin rights`](../api/cli.md#rights)), also `default`, which is what NFS shows. **NFS
+cannot say yet who you are inside the tenant**: the user and group numbers that a client
+sends are not believed. So a mount has what the lists give `anyone`, and everything that
+they deny to somebody is denied to it. For example, for everybody of the tenant:
+
+```
+allow anyone pass,list,add,delete this,directories
+allow anyone read,write,delete files
+```
+
+The development setups (a single node, or `KISEKI_PROFILE=dev` without TLS) need no list.
+
 ## Authentication
 
 **What ships:** AUTH_SYS. There is no RPCSEC_GSS implementation on the

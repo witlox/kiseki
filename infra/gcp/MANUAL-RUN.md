@@ -97,13 +97,10 @@ hard-won gotchas:
 1. **The bench namespace MUST be created under the bench tenant** — use
    `infra/gcp/benchmarks/setup-shards.sh` (the canonical method), which creates
    `namespace 6658810a-…` (`uuid5(DNS,"kiseki-bench")`) under tenant
-   `179e565c-…` (`uuid5(DNS,"kiseki-bench-tenant")`). **Do NOT** hand-create it
-   under the bootstrap tenant: writes succeed (no write-authz yet — see IAM
-   #117) but `get-heavy` then fails with millions of `tenant mismatch /
-   AuthenticationFailed` errors, because the read path resolves the tenant from
-   the **namespace registration**, not the request. If you must hand-create,
-   pass `--tenant 179e565c-d506-5c59-8f82-7ae6e13f0aff`, or create any namespace
-   under that tenant and point the bench at it with `--tenant <id> --namespace <id>`.
+   `00000000-0000-0000-0000-000000000001`, the first one. Every other tenant's
+   namespaces are closed until its admin sets rights (ADR-059 D8), and without TLS
+   nobody is that admin. The same goes for the first tenant unless the cluster runs with
+   `KISEKI_PROFILE=dev`. For another namespace, pass `--tenant <id> --namespace <id>`.
 2. **Create the namespace with `--shards 18`**, NOT the default 6. The 18-shard
    topology is what every recent A/B in `specs/performance/2026-06-0*.md` uses
    and what the L4 / W12 / W11 baselines compare against. Six shards × six nodes
@@ -123,7 +120,7 @@ Same shape as every recent A/B. 5 min wall-clock, 3 shapes.
 
 ```bash
 NS=6658810a-1c4d-564c-a888-7564b5e9e576       # bench namespace
-TEN=179e565c-d506-5c59-8f82-7ae6e13f0aff      # bench tenant
+TEN=00000000-0000-0000-0000-000000000001      # the first tenant
 
 for shape in put-heavy get-heavy mixed; do
   for c in 1 2 3; do

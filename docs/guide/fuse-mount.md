@@ -136,6 +136,11 @@ variables.
 
 ### Who the mount is
 
+A bucket is closed until its tenant's admin sets rights
+([`kiseki-admin rights`](../api/cli.md#rights)). Until then a mount of it is told "permission
+denied". Only the development setups (a single node, or `KISEKI_PROFILE=dev` without TLS)
+need no list.
+
 The certificate says which tenant is mounted. Who it is inside the tenant says a token of
 the tenant's own identity provider
 ([`kiseki-admin identity-provider`](../api/cli.md#identity-provider)), which the client

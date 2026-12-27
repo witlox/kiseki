@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -93,7 +93,7 @@
+@@ -109,7 +109,7 @@
  
      async fn unset(&self, state: &ControlStateMachine, tenant: OrgId) -> Unset {
          Unset {
 -            development: self.development == Some(tenant),
 +            development: self.development.is_some(),
              has_settings: state.tenant_rights(tenant).await.is_some(),
-             // One that had one and has none now is not open to everybody again.
-             has_provider: state.tenant_providers(tenant).await.is_some(),
+         }
+     }

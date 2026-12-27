@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
-    in_force, may_make_namespace, of_new_namespace, Entry, Identity, NamespaceRights, Requester,
-    Source, TenantRights, Unset,
+    in_force, may_make_namespace, of_new_namespace, on_one_node, Entry, Identity, NamespaceRights,
+    Requester, Source, TenantRights, Unset,
 };
 use kiseki_composition::naming::NameKeySource;
 use kiseki_composition::rights::{JudgedBy, ListError, RecordError, SealedRecord, StoredList};
@@ -111,8 +111,6 @@ impl KeptRights {
         Unset {
             development: self.development == Some(tenant),
             has_settings: state.tenant_rights(tenant).await.is_some(),
-            // One that had one and has none now is not open to everybody again.
-            has_provider: state.tenant_providers(tenant).await.is_some(),
         }
     }
 }
@@ -123,8 +121,7 @@ impl KeptRights {
     /// there are no settings.
     ///
     /// # Errors
-    /// [`RightsUnavailable`]: it must not be made then, it would be open to the whole
-    /// tenant.
+    /// [`RightsUnavailable`]: it must not be made then, without what they give.
     pub(crate) async fn list_of_an_operators(
         &self,
         tenant: OrgId,
@@ -211,8 +208,8 @@ impl RightsSource for KeptRights {
         }
         Ok(match settings {
             Some(settings) => MayMake::With(settings.new_namespace),
-            None if in_force(None, unset).1 == Source::Nothing => MayMake::With(Vec::new()),
-            None => MayMake::Unset,
+            None if unset.development => MayMake::Unset,
+            None => MayMake::With(Vec::new()),
         })
     }
 
@@ -260,28 +257,20 @@ impl RightsSource for KeptRights {
 }
 
 /// The rights on a server without a control plane, which is one of a single node.
-/// Nothing can keep a provider, settings or lists there, so it is always as D8 has it
-/// for a tenant without a provider. An object that has a list of its own, from
-/// another life of the store, is judged by it.
-pub(crate) struct NothingKept {
-    /// As in [`KeptRights`].
-    pub(crate) development: Option<OrgId>,
-}
+/// Nothing can keep a provider, settings or lists there, so everybody of a tenant may do
+/// everything but change rights (D8). An object that has a list of its own, from another
+/// life of the store, is judged by it.
+pub(crate) struct NothingKept;
 
 #[tonic::async_trait]
 impl RightsSource for NothingKept {
     async fn namespace(
         &self,
-        tenant: OrgId,
+        _: OrgId,
         _: NamespaceId,
         _: Duration,
     ) -> Result<NamespaceNow, RightsUnavailable> {
-        let unset = Unset {
-            development: self.development == Some(tenant),
-            has_settings: false,
-            has_provider: false,
-        };
-        let (rights, source) = in_force(None, unset);
+        let (rights, source) = on_one_node();
         Ok(NamespaceNow {
             rights,
             source,

@@ -120,18 +120,14 @@ pub struct BenchConfig {
     pub bench_shards: u64,
 }
 
-/// Deterministic bench tenant + namespace. Distinct from the system
-/// bootstrap tenant (`OrgId(Uuid::from_u128(1))`) and the system
-/// "default" namespace (`UUIDv5(NAMESPACE_DNS, "default")`) so the
-/// bench's high-concurrency workload doesn't compete with casual S3
-/// traffic and isn't auto-created at boot with the wrong shard count.
+/// The first tenant, the only one whose namespaces are open on a cluster for
+/// development (ADR-059 D8), and a namespace of the bench's own. That is not the
+/// "default" one (`UUIDv5(NAMESPACE_DNS, "default")`), so the bench's workload doesn't
+/// compete with casual S3 traffic, and it isn't made at boot with the wrong shard count.
 #[must_use]
 pub fn bench_default_ids() -> (OrgId, NamespaceId) {
     (
-        OrgId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_DNS,
-            b"kiseki-bench-tenant",
-        )),
+        OrgId(uuid::Uuid::from_u128(1)),
         NamespaceId(uuid::Uuid::new_v5(
             &uuid::Uuid::NAMESPACE_DNS,
             b"kiseki-bench",

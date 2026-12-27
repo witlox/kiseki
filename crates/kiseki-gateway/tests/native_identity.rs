@@ -39,14 +39,19 @@ struct There {
 
 /// Alice's file `f`, which she and Carol may read, by Carol's certificate, and nobody else.
 async fn there() -> There {
+    there_where(&["alice"]).await
+}
+
+/// The same, where each of `makers` may read all and make things.
+async fn there_where(makers: &[&str]) -> There {
     let cluster = Cluster::new();
     let carol = Who::Identity {
         issuer: CERTIFICATE_ISSUER.into(),
         subject: format!("tenant {} admin CN=carol", TENANT.0),
     };
-    let mut list = vec![makes("alice")];
+    let mut list: Vec<_> = makers.iter().map(|who| makes(who)).collect();
     for right in [Right::Pass, Right::Read] {
-        list.push(entry(who("alice"), right, ALL_OF_IT));
+        list.extend(makers.iter().map(|m| entry(who(m), right, ALL_OF_IT)));
         list.push(entry(carol.clone(), right, ALL_OF_IT));
     }
     let gw: Arc<InMemoryGateway> = Arc::new(cluster.live(&Kept::stored(list)));
@@ -92,19 +97,29 @@ fn admins_until(year: i32) -> Shown {
     Shown::by(params.self_signed(&key).unwrap().der())
 }
 
+/// Of the same request every time.
+#[allow(clippy::unnecessary_wraps)] // As the field is.
+fn control() -> Option<np::ControlFields> {
+    Some(np::ControlFields {
+        tenant_id: Some(kiseki_proto::v1::OrgId {
+            value: TENANT.0.to_string(),
+        }),
+        idempotency_key: vec![1; 8],
+        ..Default::default()
+    })
+}
+
+#[allow(clippy::unnecessary_wraps)] // As the field is.
+fn namespace() -> Option<kiseki_proto::v1::NamespaceId> {
+    let value = NS.0.to_string();
+    Some(kiseki_proto::v1::NamespaceId { value })
+}
+
 impl There {
     fn getattr(&self) -> np::GetattrRequest {
         np::GetattrRequest {
-            control: Some(np::ControlFields {
-                tenant_id: Some(kiseki_proto::v1::OrgId {
-                    value: TENANT.0.to_string(),
-                }),
-                idempotency_key: vec![1; 8],
-                ..Default::default()
-            }),
-            namespace_id: Some(kiseki_proto::v1::NamespaceId {
-                value: NS.0.to_string(),
-            }),
+            control: control(),
+            namespace_id: namespace(),
             node: Some(np::Node {
                 kind: np::NodeKind::File.into(),
                 id: self.file.0.as_bytes().to_vec(),
@@ -144,6 +159,40 @@ async fn a_token_that_does_not_hold_is_not_taken_for_none() {
     let told = there.asked_by(showing("later")).await;
     assert_eq!(told, Err(Code::Unavailable), "the token may be good");
     assert_eq!(there.refused.get(), 2);
+}
+
+/// @lemma I-L16. A client may choose the key of a request as it likes, and another one's
+/// too: what somebody else made is no answer to it.
+#[tokio::test]
+async fn a_request_is_repeated_by_its_maker_only() {
+    let there = there_where(&["alice", "bob"]).await;
+    for (who, wanted) in [
+        ("alice", Ok(())),
+        ("bob", Err(Code::AlreadyExists)),
+        ("alice", Ok(())),
+    ] {
+        let principal = TonicPrincipal::new(san(), ConnectionId(1));
+        let principal = principal.showing(showing(&format!("person:{who}")));
+        let kind = np::NodeKind::Root.into();
+        let parent = Some(np::Node { kind, id: vec![] });
+        let mkdir = np::MkdirRequest {
+            control: control(),
+            namespace_id: namespace(),
+            parent: parent.clone(),
+            name: "d".into(),
+        };
+        let made = there.server.mkdir(&principal, mkdir).await;
+        assert_eq!(made.map(drop).map_err(|e| e.code()), wanted, "{who}");
+        let symlink = np::SymlinkRequest {
+            control: control(),
+            namespace_id: namespace(),
+            parent,
+            name: "l".into(),
+            target: "d".into(),
+        };
+        let made = there.server.symlink(&principal, symlink).await;
+        assert_eq!(made.map(drop).map_err(|e| e.code()), wanted, "{who}");
+    }
 }
 
 #[tokio::test]

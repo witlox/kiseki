@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -24,7 +24,7 @@
- /// Whether lists are not written down now. Nobody in the tenant can be identified, so
- /// what would be written would leave everything open once somebody can (D8).
+@@ -23,7 +23,7 @@
+ /// namespaces, and what would be written from its default would leave everything open
+ /// if it ever became one of a cluster (D8).
  fn unwritten(now: &NamespaceNow) -> bool {
--    now.source == Source::NoProvider
-+    now.source == Source::NoProvider && false
+-    now.source == Source::OneNode
++    now.source == Source::OneNode && false
  }
  
  /// The list of what is made at a name, if the log finds nothing there. If something

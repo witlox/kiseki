@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -210,7 +210,7 @@
+         Ok(match settings {
+             Some(settings) => MayMake::With(settings.new_namespace),
+             None if unset.development => MayMake::Unset,
+-            None => MayMake::With(Vec::new()),
++            None => MayMake::Unset,
+         })
+     }
+ 
