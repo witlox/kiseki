@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -461,7 +461,7 @@
+     // These say something else than that it is no file.
+     let otherwise = matches!(
+         e,
+-        E::NotFound(_) | E::AccessDenied | E::ServiceUnavailable(_)
++        E::NotFound(_)
+     );
+     if ctx.handles.is_directory(fh) && !otherwise {
+         return nfs4_status::NFS4ERR_ISDIR;

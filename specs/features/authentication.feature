@@ -91,6 +91,21 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin lets anyone read what is in that bucket
     Then within 60 seconds every node serves the object again
 
+  # The same over the mounted file system, whose kernel asks the server for each name
+  # and each attribute. Mutants: I-Acc2-lookup-tells-without-asking,
+  # I-Acc2-readdir-asks-nobody.
+  @integration @native @lemma:I-Acc2 @lemma:I-Acc5
+  Scenario: A mounted bucket shows what its rights let anyone see (I-Acc2, I-Acc5)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And a client mounts that bucket from each node
+    And the tenant's admin lets anyone pass through that bucket, and every identity read
+    Then within 60 seconds every mount hides the file, and refuses a listing
+    When the tenant's admin lets anyone list that bucket too
+    Then within 60 seconds every mount lists the file with its size, and refuses its content
+    When the tenant's admin lets anyone read what is in that bucket
+    Then within 60 seconds every mount reads the file, and refuses a listing
+
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
   # plaintext and unauthenticated: any host that reached it could speak

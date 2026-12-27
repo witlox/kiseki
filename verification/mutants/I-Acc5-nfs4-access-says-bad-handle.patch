@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2475,8 +2475,7 @@
+         }
+         Err(e) => {
+             let status = match ctx.handles.kind(fh) {
+-                Some(_) => open_failure(&e),
+-                None => nfs4_status::NFS4ERR_BADHANDLE,
++                _ => nfs4_status::NFS4ERR_BADHANDLE,
+             };
+             w.write_u32(status);
+             status

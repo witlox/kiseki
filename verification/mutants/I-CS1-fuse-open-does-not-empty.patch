@@ -1,11 +1,11 @@
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -778,7 +778,7 @@
-     /// ADR-013).
-     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-     pub(crate) fn open(&self, ino: Ino, truncate: bool) -> Result<(u64, bool), i32> {
--        let attr = if truncate {
-+        let attr = if truncate && false {
+@@ -796,7 +796,7 @@
+         if flags & libc::O_ACCMODE != libc::O_WRONLY && !self.may_read(ino)? {
+             return Err(libc::EACCES);
+         }
+-        let attr = if flags & libc::O_TRUNC != 0 {
++        let attr = if flags & libc::O_TRUNC != 0 && false {
              self.set_size(ino, 0)?
          } else {
              self.getattr(ino)?

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -823,7 +823,7 @@
+         if flags & libc::O_EXCL != 0 {
+             return make(CreateMode::Exclusive);
+         }
+-        if flags & libc::O_ACCMODE == libc::O_WRONLY {
++        if true {
+             return make(if flags & libc::O_TRUNC != 0 {
+                 CreateMode::Truncate
+             } else {

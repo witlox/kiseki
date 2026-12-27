@@ -1,0 +1,15 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -404,7 +404,11 @@
+ /// at, without their sizes and times.
+ #[must_use]
+ pub fn may_list(who: &Requester, namespace: &NamespaceRights, below: &Below) -> Verdict {
+-    at_listed(who, namespace, below).says(Wants::Names)
++    let judge = at_listed(who, namespace, below);
++    match judge.says(Wants::Names) {
++        Verdict::Yes if !judge.lets_in() => Verdict::Refused,
++        said => said,
++    }
+ }
+ 
+ /// At the directory whose names are listed.

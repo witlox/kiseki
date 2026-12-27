@@ -21,7 +21,7 @@ use kiseki_fuse::reply::{
 use kiseki_fuse::types::{FileAttr as KFuseAttr, FileType as KFuseFileType, SetAttrRequest};
 use kiseki_fuse::{caps, ConnectionInfo, FuseError, KisekiFuseConfig, OpenOptions};
 
-use crate::fuse_fs::{CreateMode, FileKind, KisekiFuse, NameIn};
+use crate::fuse_fs::{FileKind, KisekiFuse, NameIn};
 use crate::key_watch::{CacheLimits, PlaintextCache};
 
 /// For how long the kernel may use a name or attributes without asking:
@@ -191,7 +191,7 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
 
     fn open(&self, _ctx: &OpContext, ino: u64, flags: i32, reply: ReplyOpen) {
         // The kernel leaves `O_TRUNC` to the open (`FUSE_ATOMIC_O_TRUNC`).
-        let opened = in_order(flags).and_then(|()| self.fs.open(ino, flags & libc::O_TRUNC != 0));
+        let opened = in_order(flags).and_then(|()| self.fs.open(ino, flags));
         match opened {
             Ok((fh, keep)) => reply.opened(OpenOptions {
                 fh,
@@ -268,18 +268,10 @@ impl kiseki_fuse::Filesystem for FuseDaemon {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let how = if flags & libc::O_EXCL != 0 {
-            CreateMode::Exclusive
-        } else if flags & libc::O_TRUNC != 0 {
-            CreateMode::Truncate
-        } else {
-            CreateMode::Open
-        };
         let name = in_order(flags).and_then(|()| text(name));
-        let made = name.and_then(|name| self.fs.open_by_name(parent, name, how));
+        let made = name.and_then(|name| self.fs.make_or_open(parent, name, flags));
         match made {
-            Ok(attr) => {
-                let (fh, keep) = self.fs.opened(&attr);
+            Ok((attr, (fh, keep))) => {
                 let opts = OpenOptions {
                     fh,
                     ..open_options_for_flags(flags, keep)

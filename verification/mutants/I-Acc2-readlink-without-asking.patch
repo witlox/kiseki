@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1813,7 +1813,7 @@
+             ));
+         };
+         let which = FileRef::Id(id);
+-        let now = self.find(which, ReadSurface::PosixFloorMet, Tells::Content);
++        let now = self.find(which, ReadSurface::PosixFloorMet, Tells::Nothing);
+         match now.await?.map(|n| n.kind) {
+             Some(NodeKind::Symlink(target)) => Ok(target),
+             _ => Err(gone()),

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -460,7 +460,6 @@
+                 if tells != Tells::Nothing {
+                     // Whether there is a namespace is no secret, so that is not
+                     // looked at.
+-                    self.rights(FileRef::Name("")).await?;
+                 }
+                 return Ok(directory_attrs(fh));
+             }

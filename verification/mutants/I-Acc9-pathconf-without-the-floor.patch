@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -1056,7 +1056,7 @@
+     };
+ 
+     w.write_u32(status::NFS3_OK);
+-    let attrs = match ctx.posix_read_floor().await {
++    let attrs = match Ok::<(), crate::error::GatewayError>(()) {
+         Ok(()) => ctx.getattr(&fh).await,
+         Err(e) => Err(e),
+     };

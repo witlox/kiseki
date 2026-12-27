@@ -36,7 +36,7 @@ use kiseki_gateway::nfs4_server::{handle_nfs4_first_compound, SessionManager};
 use kiseki_gateway::nfs_ops::{CreateHow, FileType, NfsContext};
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::WriteRequest;
-use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadRequest, ReadSurface, Sends};
+use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadRequest, ReadSurface, Sends, Tells};
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::MemShardStore;
@@ -1685,7 +1685,8 @@ mod directories {
         assert_eq!(gw.list(unidentified(TENANT), NS).await.unwrap().len(), 1);
         for name in ["d", "l"] {
             let surface = ReadSurface::PosixFloorMet;
-            let there = gw.file_now(unidentified(TENANT), NS, FileRef::Name(name), surface);
+            let (who, name_of) = (unidentified(TENANT), FileRef::Name(name));
+            let there = gw.file_now(who, NS, name_of, surface, Tells::Nothing);
             let id = there.await.unwrap().unwrap().file;
             let named = gw
                 .lookup_object_by_name(unidentified(TENANT), NS, name)

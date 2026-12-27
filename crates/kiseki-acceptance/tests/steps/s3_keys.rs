@@ -3,11 +3,14 @@
 //!
 //! The client is `curl --aws-sigv4`, so that the signature is not our own.
 
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use cucumber::{then, when};
 
+use super::client_mount;
 use super::cluster_harness::ClusterHarness;
 use crate::KisekiWorld;
 
@@ -409,6 +412,89 @@ async fn when_listed(w: &mut KisekiWorld) {
 #[when("the tenant's admin lets anyone read what is in that bucket")]
 async fn when_read(w: &mut KisekiWorld) {
     set_rights(w, "allow anyone pass,read this,files,directories\n");
+}
+
+#[when("a client mounts that bucket from each node")]
+async fn when_mounted(w: &mut KisekiWorld) {
+    let tenant = w.s3_keys.keys[0].tenant.parse().expect("a tenant");
+    for node in NODES {
+        let mount = client_mount::mount_bucket(w, node, tenant, &w.s3_keys.bucket).await;
+        w.client_mounts.push(mount);
+    }
+    let read = |dir: PathBuf| std::fs::read_to_string(dir.join("k")).map_err(|e| e.kind());
+    on_each_mount(w, SOON, Ok(CONTENT.to_owned()), read).await;
+}
+
+/// What a program finds on each mount, once that is `wanted`.
+async fn on_each_mount<T>(w: &KisekiWorld, within: Duration, wanted: T, look: fn(PathBuf) -> T)
+where
+    T: PartialEq + std::fmt::Debug + Send + 'static,
+{
+    for (mount, node) in w.client_mounts.iter().zip(NODES) {
+        let until = Instant::now() + within;
+        loop {
+            let dir = mount.path();
+            let found = client_mount::on_mount(move || look(dir)).await;
+            if found == wanted {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "on the mount from node {node}: {found:?}, and not {wanted:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+type Found<T> = Result<T, ErrorKind>;
+
+/// The names that a listing shows, the size of the file, what is in it, and whether
+/// there is a file that nobody has made.
+fn on_the_mount(dir: PathBuf) -> (Found<Vec<String>>, Found<u64>, Found<String>, Found<u64>) {
+    let names = std::fs::read_dir(&dir).and_then(|names| {
+        let name = |entry: std::fs::DirEntry| entry.file_name().to_string_lossy().into_owned();
+        names.map(|entry| entry.map(name)).collect()
+    });
+    let size = |name| std::fs::metadata(dir.join(name)).map(|m| m.len());
+    let content = std::fs::read_to_string(dir.join("k"));
+    let kind = |e: std::io::Error| e.kind();
+    (
+        names.map_err(kind),
+        size("k").map_err(kind),
+        content.map_err(kind),
+        size("nothing").map_err(kind),
+    )
+}
+
+#[then("within 60 seconds every mount hides the file, and refuses a listing")]
+async fn then_no_file(w: &mut KisekiWorld) {
+    let absent = ErrorKind::NotFound;
+    let denied = Err(ErrorKind::PermissionDenied);
+    let wanted = (denied, Err(absent), Err(absent), Err(absent));
+    on_each_mount(w, RIGHTS_COUNT, wanted, on_the_mount).await;
+}
+
+#[then("within 60 seconds every mount lists the file with its size, and refuses its content")]
+async fn then_only_its_size(w: &mut KisekiWorld) {
+    let names = Ok(vec!["k".to_owned()]);
+    let denied = Err(ErrorKind::PermissionDenied);
+    let wanted = (
+        names,
+        Ok(CONTENT.len() as u64),
+        denied,
+        Err(ErrorKind::NotFound),
+    );
+    on_each_mount(w, RIGHTS_COUNT, wanted, on_the_mount).await;
+}
+
+#[then("within 60 seconds every mount reads the file, and refuses a listing")]
+async fn then_read_again(w: &mut KisekiWorld) {
+    let denied = Err(ErrorKind::PermissionDenied);
+    let content = Ok(CONTENT.to_owned());
+    let size = Ok(CONTENT.len() as u64);
+    let wanted = (denied, size, content, Err(ErrorKind::NotFound));
+    on_each_mount(w, RIGHTS_COUNT, wanted, on_the_mount).await;
 }
 
 #[then("within 60 seconds every node hides the object, and refuses a listing")]

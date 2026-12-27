@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -793,7 +793,7 @@
+     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+     fn open_file(&self, ino: Ino, flags: i32) -> Result<(FileAttr, (u64, bool)), i32> {
+         // First: who is refused has not cut the file.
+-        if flags & libc::O_ACCMODE != libc::O_WRONLY && !self.may_read(ino)? {
++        if !self.may_read(ino)? {
+             return Err(libc::EACCES);
+         }
+         let attr = if flags & libc::O_TRUNC != 0 {

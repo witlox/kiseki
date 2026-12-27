@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -1055,7 +1055,6 @@
+     if matches!(
+         attrs,
+         Err(crate::error::GatewayError::ServiceUnavailable(_)
+-            | crate::error::GatewayError::AccessDenied
+             | crate::error::GatewayError::NotFound(_))
+     ) {
+         w.write_bool(false);

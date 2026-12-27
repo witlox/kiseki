@@ -445,6 +445,31 @@ fn a_policy_is_asked_about_the_name_of_the_table() {
     assert_eq!(replaces, (true, false));
 }
 
+/// What a client is told of a directory says nothing of the names that a policy
+/// lets it make or remove there.
+#[test]
+fn a_policy_takes_no_hint_away() {
+    let who = user();
+    for right in [Right::Add, Right::Delete] {
+        for name in ["", "d/"] {
+            let everywhere = AppliesTo {
+                itself: true,
+                files: true,
+                directories: true,
+            };
+            let list = vec![entry(true, &ALL, everywhere)];
+            let open = NamespaceRights {
+                list: list.clone(),
+                ..all_but(&[right], &[Names::Exactly(name.into())])
+            };
+            let made = (!name.is_empty()).then(|| there(true, Some(list)));
+            let look = look(name.trim_end_matches('/'), vec![], made);
+            let has = Judge::new(&who, &open, &look).rights();
+            assert!(has.has(right), "{right:?} {name:?}");
+        }
+    }
+}
+
 /// "Nobody reads `s/*`" is not passed by taking a file out of `s/`. A list need not
 /// let whoever renames it read it: it goes with the file.
 #[test]

@@ -349,8 +349,8 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
 | read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` `AcquireLease` `FetchDek` `BatchFetchDek` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
-| attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
-| names | `list` `list_named` `list_files` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
+| attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
+| names | `list` `list_named` `list_files` `list_directory` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `bind_object_name` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
 | new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `Fsync` `AcquireLease` | `WRITE` `COMMIT` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` `COMMIT` |
@@ -381,6 +381,32 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
   and HEAD asks for `pass` on every directory above. READDIR tells names only.
   A namespace that lets somebody `list` but not `pass` refuses them the listing over S3,
   and what is in such a directory further down is left out.
+- **What the server looks up for itself.** `file_now` is told what its answer tells the
+  client: attributes, content (where a symlink leads, that a file is empty, which object a
+  layout is for), or nothing. "Nothing" and `list_files` are the server's own look on the
+  way to something that is judged by itself, and what they find is not shown. The answer
+  to a change shows the attributes of what was changed to whoever changed it. Over NFSv4
+  a client asks for them with a GETATTR in the COMPOUND that makes the thing, which
+  counts as that answer.
+- **A name in a directory that the client has a handle of.** The directory is asked about
+  first, as GETATTR does, before anything is said of the name. Otherwise "no such name",
+  or "not a name", would tell that a hidden directory is still there.
+- **ACCESS** says which rights the requester has: of a file READ and EXECUTE for `read`,
+  MODIFY and EXTEND for `write`, DELETE for `delete`; of a directory READ for `list`, and
+  LOOKUP and EXECUTE for `pass`. MODIFY, EXTEND and DELETE of a directory come together,
+  to whoever has `add` on it or `delete` on what inherits from it, since Linux asks for all
+  three before it removes a name. It is a hint for the client: each operation is judged
+  all the same, and by the policy, which speaks of names that ACCESS does not know. A file
+  whose own list alone lets somebody remove it does not show in the
+  bits of its directory, and Linux then does not send the removal.
+- **An OPEN of a file that is there** asks what LOOKUP asks. Whether it may be read or
+  written is asked by each READ and WRITE, and ACCESS tells the client beforehand.
+  The native API has an `Access` of its own, and a mount asks it when a program opens a
+  file for reading. The kernel has pages from earlier reads that it shows without asking
+  the server, and it tells of a refused read as an I/O error. An open with `O_CREAT`
+  makes the file only if nothing has the name, and else opens it as any other; if the
+  user may not know that it is there, it is refused. *Limit:* what is open, or
+  mapped, goes on showing the pages that the kernel has of it.
 - **A namespace of another tenant is answered as one that is not there** (`I-T1`): a
   listing of either is `NoSuchBucket` over S3.
 - Uploads and leases get the name that they are for, and the requester, both sealed. An

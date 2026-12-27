@@ -19817,3 +19817,40 @@ Owed, and not measured: the state of each shard's log and that of the keyserver 
 *A test that cried wolf.* `member_with_a_foreign_certificate_gets_no_key` failed once in a full `make` with "obtained the group's key". No key had left the group. The test counted every early return of the third member as success, also the error of one whose port another process had just taken. It now tells the two apart and tries other ports, and still fails if the member gets a certificate that the cluster's CA signed for a keyserver.
 
 *What the full scenario run found (52065127647, 448 of 449).* "A read never shows a write that is not in the log yet" failed: a listing answered 503. A listing waits up to its time for acknowledged writes that are not in the log, and then tells what is. Since e3a it looks at the rights after that wait, and its time was up by then, so every listing that waited to the end was refused. The wait now ends when a quarter of the time is left. Test `a_listing_does_without_a_write_that_stays_out_of_the_log`, mutant `I-V2-listing-leaves-no-time-to-look`. No gateway test had both rights and a write that stays out of the log. For e4: a delete waits in the same way before it judges.
+
+Of e3b (architect defaults, 2026-12-27):
+
+- *`file_now` is told what its answer tells* (`Tells`): attributes, content, or nothing. The third is the server's own look: before a change, in a lock, for the parent of a name. A new caller has to choose, since the argument has no default.
+- *LOOKUP, GETATTR and the native lookup* are answered by what `I-Acc5` lets be told. A missing name is judged too: in a directory that lets nobody through, it is answered as what is there.
+- *The root* asks for `read` or `pass`. Where the namespace does not exist yet, nothing is hidden and nothing is told: a mount comes before the first write.
+- *READDIR and the native ReadDir* need `list` alone, on that directory (`list_directory`). A directory that is hidden is stale, one that may be known refuses.
+- *ACCESS* gives the bits in D6. Its "supported" is now what the server can tell of, and no longer what it grants (RFC 8881 §18.1.3): a client took a missing bit for "not known".
+- *READLINK, a layout, and that a file is empty* are content (F8 of e3a). A refused layout is `ACCESS`, not "no layout", and a READLINK that fails is no "I/O error" any more.
+- *The answer to a change* shows the server's own look (native `Create` and `Setattr`, SETATTR with a size). A `Create` that finds the file there therefore shows its attributes without asking until **e4**, which judges the change itself.
+- *A handle* is looked up by its file. If the file gets another name between that and the look at the lists, the look is taken again, for a directory's entries as well.
+- *Elsewhere:* leases for reading move to **e5**, with the holder that they have to name. `FetchDek` and `BatchFetchDek` give no key today, so there is nothing to judge; whoever wires them has to.
+- *A mount asks when a file is opened.* The scenario "A mounted bucket shows what its rights let anyone see" found that a program whose read is refused was told "I/O error": the kernel says that of every page that it cannot get. It also shows pages that it still has from earlier reads without asking anybody. So the native API has a verb `Access`, which answers as ACCESS does, and a mount asks it when a file is opened for reading, before a truncation. For writing, **e4**. *Limits:* what is open or mapped goes on showing the pages that the kernel has. `access(2)` on a mount says "allowed" to everybody, since kiseki-fuse does not have that operation (owed, low: the open and the operation itself are judged).
+
+*Adversary review of e3b (2026-12-27): nothing Critical or High; F1 to F8 fixed before the PR.*
+- F1, Medium: a LOOKUP or OPEN in a hidden directory, by its handle, said "no such name" (or "not a name"), and one in a removed directory "stale". The directory is asked about first now, for changes as well.
+- F2, Medium: an open for reading with `O_CREAT` did not ask for the right to read. A mount makes the file only if nothing has the name now, and opens it as any other if something has.
+- F3, Medium: over NFS whoever made a thing was not shown it. NFSv3 sends the attributes, NFSv4 answers the ACCESS and GETATTR of the same COMPOUND. *Limit:* somebody who may add and not see (a drop box) and has no identity gets STALE for the file as soon as the client asks again. The attributes after a SETATTR or WRITE in the same COMPOUND come with **e4**, when those ask for rights themselves.
+- F4, Low: PATHCONF and SETATTR over NFSv3 did not meet the POSIX floor.
+- F5, Low: SETATTR of a directory over NFSv4 answered every failure with "is a directory", also "ask again".
+- F6, Low: `file_now` had the fault of the listing above.
+- F7, Low: ACCESS left out DELETE where only directories may be removed, and asked a policy about the directory's name.
+- F8: tests of the statuses on the wire. *Owed:* no scenario checks rights through a server's NFS listener; it comes with step 8, when somebody can be named there.
+- F9: **e4** has LOCK over NFSv4 (`read` or `write`).
+
+*No verdict moves with e3b.* `I-Acc2` and `I-Acc5` speak of every answer, and the answer to a change still tells of what nobody asked a right for: `Create` of a file that is there shows its attributes, and MKDIR of a hidden name says that it exists. Both are to be decided with `I-Acc3` at **e4**.
+
+*What e3b costs (2026-12-27).* Three nodes on one machine, 4 KiB reads, 8 clients, 4 s, one run each, `main` before e3a against this slice: NFSv3 4,048 and 3,826 per second, NFSv4 3,943 and 3,782, the mount's client without a kernel 737 and 711. That is 4 to 6 %, and part of it can be noise. The median goes from 0.32 to 0.34 ms over NFSv3 and from 0.33 to 0.35 ms over NFSv4. The POSIX floor takes most of the time, as before.
+
+**e4 is cut into two (2026-12-27, architect default).** The two halves wait for different things, and only the second one costs a PUT anything.
+
+| | What | Waits for |
+|---|---|---|
+| e4a | Changes that meet I-V3's barrier already: delete by id and by name, rename, removal, new directories, links and files over POSIX, a flush and a truncation, the times. With them: an NFS WRITE is judged when it arrives, which gives it the floor; LOCK over NFSv4; a mount asks for `write` at open; a native `Create` that finds the file asks for its attributes; SETATTR and WRITE show their maker the result; a list of a directory leaves room for a maker; a delete leaves itself time to judge. `judged_by` holds the positions of the barrier that the change met | the floor, as today |
+| e4b | Object writes: PUT, conditional PUT, native writes, multipart with who started it, sealed. The rights barrier starts with the headers and runs beside the sealing, and returns its positions for `judged_by`. The look comes after it (F5 of e2) | the rights barrier; the cost is measured before the merge |
+
+`I-Acc3`, `I-Acc2` and `I-Acc5` are decided after e4b.

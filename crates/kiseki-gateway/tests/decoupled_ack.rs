@@ -756,6 +756,7 @@ async fn s3_decoupled_fast_acks_and_is_readable_once_incorporated() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listing_does_without_a_write_that_stays_out_of_the_log() {
     use kiseki_common::rights::{AppliesTo, Entry, Rights, Who};
+    use kiseki_gateway::ops::{FileRef, Tells};
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
     let applies_to = AppliesTo {
@@ -783,6 +784,16 @@ async fn a_listing_does_without_a_write_that_stays_out_of_the_log() {
     assert_eq!(names, ["first"]);
     let ids = gw.list(who, test_namespace()).await.unwrap();
     assert_eq!(ids, [(first, 64)]);
+    // The same for one name.
+    put("first").await.unwrap();
+    let now = gw.file_now(
+        who,
+        test_namespace(),
+        FileRef::Name("first"),
+        ReadSurface::PosixFloorMet,
+        Tells::Attributes,
+    );
+    assert_eq!(now.await.unwrap().unwrap().object, first);
 }
 
 /// I-SF5: a node that caught up by a snapshot has an object's row and may not
@@ -1381,8 +1392,8 @@ async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
         got => panic!("the POSIX floor was met without the control plane: {got:?}"),
     }
     let fh = kiseki_gateway::nfs_ops::file_handle(id);
-    // SETATTR (2) and PATHCONF (20) read attributes and have no floor of
-    // their own: JUKEBOX, and attributes left out.
+    // SETATTR (2) is asked again. PATHCONF (20) has something to say without
+    // the attributes, and leaves them out.
     let reply = |procedure: u32| {
         let mut call = XdrWriter::new();
         for word in [7, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0] {
@@ -3250,7 +3261,7 @@ mod nfs_names {
     use kiseki_composition::node::NamedChange;
     use kiseki_gateway::nfs::NfsGateway;
     use kiseki_gateway::nfs_ops::{CreateHow, NfsContext};
-    use kiseki_gateway::ops::FileRef;
+    use kiseki_gateway::ops::{FileRef, Tells};
     use kiseki_log::delta::OperationType;
 
     type Gw = Arc<InMemoryGateway>;
@@ -3332,9 +3343,13 @@ mod nfs_names {
     /// The name that the file of a handle has now.
     async fn name_of(n: &Node, fh: &[u8; 32]) -> Option<String> {
         let (tenant, ns, file) = (test_tenant(), test_namespace(), FileRef::Id(id_of(fh)));
-        let now = n
-            .gateway
-            .file_now(unidentified(tenant), ns, file, ReadSurface::Posix);
+        let now = n.gateway.file_now(
+            unidentified(tenant),
+            ns,
+            file,
+            ReadSurface::Posix,
+            Tells::Nothing,
+        );
         now.await.unwrap().map(|f| f.name)
     }
 

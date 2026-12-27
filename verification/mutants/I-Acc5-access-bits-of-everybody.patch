@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1785,7 +1785,8 @@
+             // There is no namespace yet: nothing says no, and nothing is there.
+             return Ok(ACCESS_ALL);
+         }
+-        let bits = access_bits(self.handles.is_directory(fh), rights.ok_or_else(gone)?);
++        rights.ok_or_else(gone)?;
++        let bits = access_bits(self.handles.is_directory(fh), Rights::ALL);
+         Ok(bits)
+     }
+ 

@@ -782,14 +782,86 @@ impl KisekiFuse {
     /// Open a file. Returns the handle's number, and whether the pages that
     /// the kernel has of the file are what it holds now (close-to-open,
     /// ADR-013).
+    ///
+    /// Whoever may not read is told so here. The kernel may have pages from when they
+    /// still could, and it says of any read that fails that it is an I/O error.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    pub(crate) fn open(&self, ino: Ino, truncate: bool) -> Result<(u64, bool), i32> {
-        let attr = if truncate {
+    pub(crate) fn open(&self, ino: Ino, flags: i32) -> Result<(u64, bool), i32> {
+        self.open_file(ino, flags).map(|(_, opened)| opened)
+    }
+
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    fn open_file(&self, ino: Ino, flags: i32) -> Result<(FileAttr, (u64, bool)), i32> {
+        // First: who is refused has not cut the file.
+        if flags & libc::O_ACCMODE != libc::O_WRONLY && !self.may_read(ino)? {
+            return Err(libc::EACCES);
+        }
+        let attr = if flags & libc::O_TRUNC != 0 {
             self.set_size(ino, 0)?
         } else {
             self.getattr(ino)?
         };
-        Ok(self.opened(&attr))
+        let opened = self.opened(&attr);
+        Ok((attr, opened))
+    }
+
+    /// Open a file by its name, or make it, for a program that opened it with
+    /// `O_CREAT`: the kernel has just been told that nothing has the name. The
+    /// file, and what [`Self::open`] returns.
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    pub(crate) fn make_or_open(
+        &self,
+        parent: Ino,
+        name: &str,
+        flags: i32,
+    ) -> Result<(FileAttr, (u64, bool)), i32> {
+        let make = |how| {
+            let attr = self.open_by_name(parent, name, how)?;
+            let opened = self.opened(&attr);
+            Ok((attr, opened))
+        };
+        if flags & libc::O_EXCL != 0 {
+            return make(CreateMode::Exclusive);
+        }
+        if flags & libc::O_ACCMODE == libc::O_WRONLY {
+            return make(if flags & libc::O_TRUNC != 0 {
+                CreateMode::Truncate
+            } else {
+                CreateMode::Open
+            });
+        }
+        // Who makes a file may read it through this handle, whatever its list says.
+        // One that is there after all is opened as any other.
+        for _ in 0..3 {
+            match make(CreateMode::Exclusive) {
+                Err(libc::EEXIST) => {}
+                answer => return answer,
+            }
+            match self.lookup_in(parent, name) {
+                Ok(there) if there.kind == FileKind::Regular => {
+                    return self.open_file(there.ino, flags);
+                }
+                Ok(_) => return Err(libc::EEXIST),
+                Err(libc::ENOENT) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // It is there and they may not know of it, so they may not read it either.
+        Err(libc::EACCES)
+    }
+
+    #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+    fn may_read(&self, ino: Ino) -> Result<bool, i32> {
+        /// RFC 1813 §3.3.4.
+        const ACCESS_READ: u32 = 0x01;
+        let (control, namespace_id) = self.remote.header();
+        let request = np::AccessRequest {
+            control,
+            namespace_id,
+            node: Some(self.node(ino)?.proto()),
+        };
+        let answer: np::AccessResponse = self.ask("access", &request)?;
+        Ok(answer.granted & ACCESS_READ != 0)
     }
 
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
@@ -1406,6 +1478,9 @@ mod tests {
     use kiseki_composition::namespace::Namespace;
     use kiseki_crypto::keys::SystemMasterKey;
     use kiseki_gateway::error::GatewayError;
+    use kiseki_gateway::mem_gateway::rights::{
+        MayMake, NamespaceNow, RightsSource, RightsUnavailable,
+    };
     use kiseki_gateway::mem_gateway::InMemoryGateway;
     use kiseki_gateway::ops::TenantKeyState;
 
@@ -1630,13 +1705,22 @@ mod tests {
         let (a, b) = (mount(&gateway), mount(&gateway));
         let on_a = a.create("f", b"one".to_vec()).unwrap();
         let on_b = b.lookup("f").unwrap().ino;
-        assert!(!b.open(on_b, false).unwrap().1, "it has no pages yet");
-        assert!(b.open(on_b, false).unwrap().1);
+        assert!(
+            !b.open(on_b, libc::O_RDONLY).unwrap().1,
+            "it has no pages yet"
+        );
+        assert!(b.open(on_b, libc::O_RDONLY).unwrap().1);
         a.write(on_a, 0, b"two").unwrap();
         a.flush(on_a).unwrap();
-        assert!(!b.open(on_b, false).unwrap().1, "the pages are old");
-        assert!(b.open(on_b, false).unwrap().1);
-        assert!(!b.open(on_b, true).unwrap().1, "it was emptied");
+        assert!(
+            !b.open(on_b, libc::O_RDONLY).unwrap().1,
+            "the pages are old"
+        );
+        assert!(b.open(on_b, libc::O_RDONLY).unwrap().1);
+        assert!(
+            !b.open(on_b, libc::O_RDWR | libc::O_TRUNC).unwrap().1,
+            "it was emptied"
+        );
         assert_eq!(a.getattr(on_a).unwrap().size, 0);
     }
 
@@ -2007,7 +2091,7 @@ mod tests {
     fn a_wipe_drops_what_is_not_sent() {
         let fs = setup_fuse();
         let ino = fs.create("f", b"old".to_vec()).unwrap();
-        let (handle, _) = fs.open(ino, false).unwrap();
+        let (handle, _) = fs.open(ino, libc::O_RDWR).unwrap();
         fs.write_by(ino, handle, Some(0), b"longer than old")
             .unwrap();
         fs.gate().set_closed(true);
@@ -2018,7 +2102,7 @@ mod tests {
         assert_eq!(fs.read(ino, 0, 64).unwrap(), b"old");
         assert_eq!(fs.flush_by(ino, handle), Err(libc::EIO));
         assert_eq!(fs.write_by(ino, handle, Some(0), b"x"), Err(libc::EIO));
-        let (handle, _) = fs.open(ino, false).unwrap();
+        let (handle, _) = fs.open(ino, libc::O_RDWR).unwrap();
         fs.write_by(ino, handle, Some(0), b"new").unwrap();
         fs.flush_by(ino, handle).unwrap();
     }
@@ -2648,5 +2732,108 @@ mod tests {
             read2, expected2,
             "second write-fsync-read cycle must reflect the SECOND write's content, not the first (#51 / #50 cross-check)"
         );
+    }
+
+    /// What anyone may do in the namespace.
+    struct Anyone(Mutex<kiseki_common::rights::Rights>);
+
+    #[async_trait::async_trait]
+    impl RightsSource for Anyone {
+        async fn namespace(
+            &self,
+            _: OrgId,
+            _: NamespaceId,
+            _: std::time::Duration,
+        ) -> Result<NamespaceNow, RightsUnavailable> {
+            use kiseki_common::rights::{AppliesTo, Entry, NamespaceRights, Source, Who};
+            let entry = Entry {
+                who: Who::Anyone,
+                allow: true,
+                rights: *self.0.lock().unwrap(),
+                applies_to: AppliesTo {
+                    itself: true,
+                    files: true,
+                    directories: true,
+                },
+            };
+            Ok(NamespaceNow {
+                rights: NamespaceRights {
+                    list: vec![entry],
+                    policy: None,
+                },
+                source: Source::Stored,
+                judged_by: kiseki_composition::rights::JudgedBy::default(),
+            })
+        }
+
+        async fn new_namespace(
+            &self,
+            _: &kiseki_common::rights::Requester,
+        ) -> Result<MayMake, RightsUnavailable> {
+            Ok(MayMake::No)
+        }
+    }
+
+    /// `I-Acc2`. The kernel shows the pages that it has without asking, so who may not
+    /// read any more is refused when they open the file. Who only writes is not asked.
+    #[test]
+    fn who_may_not_read_cannot_open_for_reading() {
+        use kiseki_common::rights::{Right, Rights};
+        let gateway = gateway(false);
+        let fs = mount(&gateway);
+        let ino = fs.create("f", b"content".to_vec()).unwrap();
+        let rights = Arc::new(Anyone(Mutex::new(Rights::ALL)));
+        gateway.set_rights_source(Arc::clone(&rights) as _);
+        for flags in [libc::O_RDONLY, libc::O_WRONLY, libc::O_RDWR] {
+            fs.open(ino, flags).unwrap();
+        }
+        *rights.0.lock().unwrap() = Rights::ALL.without(Right::Read);
+        for flags in [
+            libc::O_RDONLY,
+            libc::O_RDWR,
+            libc::O_RDWR | libc::O_TRUNC,
+            libc::O_RDONLY | libc::O_TRUNC,
+        ] {
+            assert_eq!(fs.open(ino, flags).unwrap_err(), libc::EACCES);
+        }
+        assert_eq!(fs.getattr(ino).unwrap().size, 7, "refused, and cut");
+        fs.open(ino, libc::O_WRONLY).unwrap();
+    }
+
+    /// The same for an open with `O_CREAT`, which the kernel sends as a `create` when a
+    /// name was not there a moment ago, or was not shown.
+    #[test]
+    fn an_open_that_may_create_asks_as_well() {
+        use kiseki_common::rights::{Right, Rights};
+        let gateway = gateway(false);
+        let there = mount(&gateway);
+        there.create("f", b"content".to_vec()).unwrap();
+        there.mkdir("d").unwrap();
+        let rights = Arc::new(Anyone(Mutex::new(Rights::ALL)));
+        gateway.set_rights_source(Arc::clone(&rights) as _);
+        let fs = mount(&gateway);
+        let open = |name, flags| fs.make_or_open(ROOT, name, flags | libc::O_CREAT);
+        let refused = |name, flags, why| assert_eq!(open(name, flags).unwrap_err(), why);
+        let size = |name| there.lookup(name).unwrap().size;
+
+        // One may not know that it is there, the other one may.
+        let unread = Rights::ALL.without(Right::Read);
+        for less in [unread.without(Right::List), unread] {
+            *rights.0.lock().unwrap() = less;
+            for flags in [libc::O_RDONLY, libc::O_RDWR, libc::O_RDWR | libc::O_TRUNC] {
+                refused("f", flags, libc::EACCES);
+            }
+        }
+        // Who makes a file has it open, whatever they may do later.
+        open("new", libc::O_RDWR).unwrap();
+
+        *rights.0.lock().unwrap() = Rights::ALL;
+        assert_eq!(size("f"), 7, "refused, and cut");
+        refused("f", libc::O_RDWR | libc::O_EXCL, libc::EEXIST);
+        refused("d", libc::O_RDWR, libc::EEXIST);
+        assert_eq!(open("f", libc::O_RDWR).unwrap().0.size, 7);
+        assert_eq!(open("f", libc::O_WRONLY).unwrap().0.size, 7);
+        let cut = open("f", libc::O_RDWR | libc::O_TRUNC).unwrap().0;
+        assert_eq!((cut.size, size("f")), (0, 0));
     }
 }

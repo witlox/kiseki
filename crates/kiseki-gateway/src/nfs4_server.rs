@@ -159,6 +159,9 @@ struct CompoundState {
     current_fh: Option<FileHandle>,
     saved_fh: Option<FileHandle>,
     current_stateid: Option<StateId>,
+    /// What this COMPOUND has made. Who made it is shown it, whatever else they may
+    /// see (ADR-059 D6), and the GETATTR after the change is how a client asks.
+    made: Option<FileHandle>,
 }
 
 /// NFSv4 session manager — tracks active sessions, stateids, and locks.
@@ -454,8 +457,13 @@ fn failure_on<G: GatewayOps>(
     fh: &FileHandle,
     e: &crate::error::GatewayError,
 ) -> u32 {
-    let gone = matches!(e, crate::error::GatewayError::NotFound(_));
-    if ctx.handles.is_directory(fh) && !gone {
+    use crate::error::GatewayError as E;
+    // These say something else than that it is no file.
+    let otherwise = matches!(
+        e,
+        E::NotFound(_) | E::AccessDenied | E::ServiceUnavailable(_)
+    );
+    if ctx.handles.is_directory(fh) && !otherwise {
         return nfs4_status::NFS4ERR_ISDIR;
     }
     write_failure(e)
@@ -528,6 +536,7 @@ async fn dispatch_compound<G: GatewayOps>(
         current_fh: None,
         saved_fh: None,
         current_stateid: None,
+        made: None,
     };
     let mut op_codes: Vec<u32> = Vec::with_capacity(num_ops as usize);
 
@@ -1065,7 +1074,12 @@ async fn op_getattr<G: GatewayOps>(
             ..crate::nfs_ops::directory_attrs(&fh)
         }
     } else {
-        match ctx.getattr(&fh).await {
+        let attrs = if state.made == Some(fh) {
+            ctx.getattr_changed(&fh).await
+        } else {
+            ctx.getattr(&fh).await
+        };
+        match attrs {
             Ok(a) => a,
             Err(e) => {
                 let status = open_failure(&e);
@@ -1638,6 +1652,8 @@ async fn op_layoutget_ff<G: GatewayOps>(
                 Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
                     nfs4_status::NFS4ERR_DELAY
                 }
+                // Not "no layout": the client would only read through this server.
+                Err(crate::error::GatewayError::AccessDenied) => nfs4_status::NFS4ERR_ACCESS,
                 _ => nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE,
             };
             w.write_u32(status);
@@ -2091,8 +2107,9 @@ async fn op_open<G: GatewayOps>(
         // optimisation as NFSv3 reply_create — the wasted empty
         // composition was ~22% of CPU on the PUT path.
         tracing::debug!(name = %name, "nfs4 op_open: CREATE path");
-        match ctx.open_or_create(&path, how).await {
-            Ok(fh) => {
+        match ctx.open_or_make((&path).into(), how).await {
+            Ok((fh, new)) => {
+                state.made = new.then_some(fh);
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
                 state.current_stateid = Some(sid);
@@ -2463,16 +2480,27 @@ async fn op_access<G: GatewayOps>(
         return (nfs4_status::NFS4_OK, w.into_bytes());
     }
 
-    let status = match ctx.access(fh) {
+    use crate::error::GatewayError as E;
+    let granted = match ctx.access(fh).await {
+        // They made it, so that it is there is no secret. They may do nothing with it.
+        Err(E::NotFound(_) | E::AccessDenied) if state.made == Some(*fh) => Ok(0),
+        granted => granted,
+    };
+    let status = match granted {
         Ok(granted) => {
             w.write_u32(nfs4_status::NFS4_OK);
-            w.write_u32(requested & granted); // supported
+            // What this server can tell of, not what it grants (RFC 8881 §18.1.3).
+            w.write_u32(requested & crate::nfs_ops::ACCESS_ALL); // supported
             w.write_u32(requested & granted); // access
             nfs4_status::NFS4_OK
         }
-        Err(_) => {
-            w.write_u32(nfs4_status::NFS4ERR_BADHANDLE);
-            nfs4_status::NFS4ERR_BADHANDLE
+        Err(e) => {
+            let status = match ctx.handles.kind(fh) {
+                Some(_) => open_failure(&e),
+                None => nfs4_status::NFS4ERR_BADHANDLE,
+            };
+            w.write_u32(status);
+            status
         }
     };
 
@@ -2590,9 +2618,14 @@ async fn op_readlink<G: GatewayOps>(ctx: &NfsContext<G>, state: &CompoundState) 
             w.write_string(&target);
             nfs4_status::NFS4_OK
         }
-        Err(_) => {
-            w.write_u32(nfs4_status::NFS4ERR_IO);
-            nfs4_status::NFS4ERR_IO
+        Err(e) => {
+            let status = match e {
+                // RFC 8881 §18.24.4: it is no symlink.
+                crate::error::GatewayError::InvalidArgument(_) => nfs4_status::NFS4ERR_INVAL,
+                e => open_failure(&e),
+            };
+            w.write_u32(status);
+            status
         }
     };
 
@@ -2662,6 +2695,7 @@ async fn op_create<G: GatewayOps>(
             match ctx.mkdir(&path).await {
                 Ok((fh, _)) => {
                     state.current_fh = Some(fh);
+                    state.made = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
@@ -2677,6 +2711,7 @@ async fn op_create<G: GatewayOps>(
             match ctx.symlink(&path, &linkdata).await {
                 Ok((fh, _)) => {
                     state.current_fh = Some(fh);
+                    state.made = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
@@ -2693,6 +2728,7 @@ async fn op_create<G: GatewayOps>(
             match ctx.open_or_create(&path, CreateHow::Guarded).await {
                 Ok(fh) => {
                     state.current_fh = Some(fh);
+                    state.made = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
@@ -3039,6 +3075,7 @@ mod tests {
             current_fh: None,
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         let (status, _) = op_putrootfh(&ctx, &mut state).await;
@@ -3066,6 +3103,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         // Request bitmap: TYPE (bit 1) + SIZE (bit 4) = 0x12.
@@ -3110,6 +3148,7 @@ mod tests {
             current_fh: None,
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3134,6 +3173,7 @@ mod tests {
             current_fh: Some(file),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         let data = b"nfs4 write";
@@ -3173,6 +3213,7 @@ mod tests {
             current_fh: Some(file),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
         let original_fh = state.current_fh;
 
@@ -3216,6 +3257,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3258,6 +3300,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3290,6 +3333,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3330,6 +3374,7 @@ mod tests {
             current_fh: Some(fh),
             saved_fh: None,
             current_stateid: Some(sid),
+            made: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3688,6 +3733,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
         let args = make_readdir_args();
         let mut reader = XdrReader::new(&args);
@@ -3738,6 +3784,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
         // Request just SUPPORTED_ATTRS so the response is small
         // and the bitmap is at a known offset.
@@ -3804,6 +3851,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
         // Request word1 with bit 21 (TIME_MODIFY). Word 0 = 0.
         let mut args = XdrWriter::new();
@@ -3864,6 +3912,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
         let args = make_readdir_args();
         let mut reader = XdrReader::new(&args);
@@ -4125,6 +4174,7 @@ mod tests {
             current_fh: None,
             saved_fh: None,
             current_stateid: Some(StateId([0xCDu8; 16])),
+            made: None,
         };
 
         let mut w = XdrWriter::new();
@@ -4209,6 +4259,7 @@ mod tests {
             current_fh: Some(root),
             saved_fh: None,
             current_stateid: None,
+            made: None,
         };
 
         // CREATE4args (RFC 7530 §16.4 + §3.3.13):
@@ -4299,6 +4350,7 @@ mod tests {
             current_fh: Some(ctx.handles.pseudo_root_handle()),
             saved_fh: Some(ctx.handles.pseudo_root_handle()),
             current_stateid: None,
+            made: None,
         };
         let (status, body) = op_remove(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
@@ -4346,6 +4398,7 @@ mod tests {
             current_fh: Some(ctx.handles.pseudo_root_handle()),
             saved_fh: Some(ctx.handles.pseudo_root_handle()),
             current_stateid: None,
+            made: None,
         };
         let (status, body) = op_rename(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
@@ -4533,6 +4586,7 @@ mod tests {
             current_fh: Some(fh),
             saved_fh: None,
             current_stateid: Some(sid),
+            made: None,
         };
 
         keys.set(NO_KEY);

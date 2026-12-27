@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1668,7 +1668,7 @@
+@@ -1694,7 +1694,7 @@
          };
          // A rename of it may have ended after this request's own barrier.
          self.posix_read_floor().await?;
--        if self.directory(dir).await? != path {
-+        if self.directory(dir).await?.is_empty() && !path.is_empty() { // MUTANT
+-        if self.directory(dir, Tells::Nothing).await? != path {
++        if self.directory(dir, Tells::Nothing).await?.is_empty() && !path.is_empty() {
              // The client sends it again, and then this finds the new path.
              let moved = "the directory was renamed meanwhile";
              return Err(GatewayError::ServiceUnavailable(moved.into()));

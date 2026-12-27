@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/judge.rs b/crates/kiseki-gateway/src/mem_gateway/judge.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
-@@ -377,7 +377,7 @@
-     let judge = Judge::on(who, namespace, way(namespace, &above), listed, itself);
+@@ -432,7 +432,7 @@
+     let (listed, listed_from) = (judge.name, below.prefix.rfind('/').map_or(0, |at| at + 1));
      match judge.says(Wants::Names) {
          // Their names are no secret, but what they are.
 -        Verdict::Yes if !judge.lets_in() => return Err(Verdict::Refused),
