@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/provider_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/provider_keys.rs
+@@ -56,7 +56,7 @@
+     /// of the time: nobody is asked for this.
+     fn may_rest(&self, change: Uuid) -> bool {
+         self.looked
+-            .is_some_and(|(at, something)| at == change && !(something && self.is_due()))
++            .is_some_and(|(at, something)| at == change && self.good.is_none() && !(something && self.is_due()) && something)
+     }
+ }
+ 

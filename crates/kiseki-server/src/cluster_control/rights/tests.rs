@@ -652,3 +652,72 @@ async fn providers_of_another_tenant_are_not_read() {
     admin.registry.at_leader("Set", cmd).await.unwrap();
     assert!(admin.providers(TENANT).await.is_err());
 }
+
+/// The tenant's keys. As they are asked for the first time the cluster puts fetched keys in
+/// the control plane.
+struct FetchedMeanwhile {
+    keys: Arc<dyn NameKeySource>,
+    by: RightsAdmin,
+    fetched: parking_lot::Mutex<Option<Change>>,
+}
+
+#[tonic::async_trait]
+impl NameKeySource for FetchedMeanwhile {
+    async fn name_key(
+        &self,
+        tenant: OrgId,
+    ) -> Result<Arc<dyn kiseki_composition::naming::NameKey>, DeltaCodecError> {
+        let fetched = self.fetched.lock().take();
+        if let Some(fetched) = fetched {
+            let put = self.by.change_providers(tenant, fetched, None).await;
+            put.unwrap();
+        }
+        self.keys.name_key(tenant).await
+    }
+}
+
+/// Whoever takes a key away without saying what they saw need not do it again because the
+/// cluster put fetched keys there at that moment. Whoever does say it has to look again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_taken_away_though_others_were_fetched_meanwhile() {
+    const ISSUER: &str = "https://a.org";
+    let by = admin(&Arc::default(), None).await;
+    let (registry, store) = (Arc::clone(&by.registry), Arc::clone(&by.store));
+    let entered = by.change_providers(TENANT, enter(ISSUER), None).await;
+    let entered = entered.unwrap();
+    let mut keys = provider(ISSUER).keys;
+    keys.push(SigningKey {
+        id: "k2".into(),
+        ..provider(ISSUER).keys.remove(0)
+    });
+    let issuer = ISSUER.to_owned();
+    let fetched = Change::Fetched { issuer, keys };
+    let source = Arc::new(FetchedMeanwhile {
+        keys: Arc::clone(&by.kept.keys),
+        fetched: parking_lot::Mutex::new(Some(fetched.clone())),
+        by,
+    });
+    let copy = Current::watch(Arc::clone(&store));
+    let asked = Arc::clone(&source) as _;
+    let admin = RightsAdmin {
+        registry,
+        store,
+        kept: Arc::new(KeptRights::new(copy, asked, None)),
+        seen: Arc::new(Seen(true)),
+    };
+    let take = || {
+        let (issuer, key) = (ISSUER.to_owned(), "k1".to_owned());
+        Change::TakeAway { issuer, key }
+    };
+    let refused = admin.change_providers(TENANT, take(), Some(entered)).await;
+    assert_eq!(refused.unwrap_err().code(), Code::FailedPrecondition);
+    let Change::Fetched { issuer, mut keys } = fetched else {
+        unreachable!()
+    };
+    keys[1].id = "k3".into();
+    *source.fetched.lock() = Some(Change::Fetched { issuer, keys });
+    admin.change_providers(TENANT, take(), None).await.unwrap();
+    let left = admin.providers(TENANT).await.unwrap().unwrap().what;
+    let left = left.all()[0].provider.keys.iter().map(|key| &key.id);
+    assert_eq!(left.collect::<Vec<_>>(), ["k3"]);
+}

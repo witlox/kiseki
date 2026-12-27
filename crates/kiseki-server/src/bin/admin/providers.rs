@@ -7,6 +7,8 @@ use kiseki_proto::v1 as pb;
 use pb::change_identity_providers_request as ask;
 use pb::control_service_client::ControlServiceClient as Client;
 
+use crate::idp_fetch::{Fetcher, Hosts};
+
 use super::{flag_value, json_escape, on_control_leader, ServerFlags, ServerTarget};
 
 /// What to do.
@@ -20,10 +22,17 @@ pub enum Step {
         provider: pb::IdentityProvider,
         /// `-` is the standard input.
         keys: Option<String>,
+        /// Fetch them from the provider instead.
+        fetch: bool,
         /// Also keys that were taken away.
         bring_back: bool,
         /// The change that `list` showed. Empty: it is a new one.
         replaces: String,
+    },
+    /// Fetch the key set that it publishes now, from here, and take that.
+    Sync {
+        /// Whose.
+        issuer: String,
     },
     /// Take the key set that it publishes now, from a file.
     Keys {
@@ -37,8 +46,9 @@ pub enum Step {
 }
 
 const TAKES: &str = "identity-provider takes `list`, \
-                     `set <issuer> --audience NAME [--replaces CHANGE]`, \
-                     `keys <issuer> <file>`, `remove-key <issuer> <key id>`, \
+                     `set <issuer> --audience NAME [--keys FILE|--fetch-keys] \
+                     [--replaces CHANGE]`, \
+                     `sync <issuer>`, `keys <issuer> <file>`, `remove-key <issuer> <key id>`, \
                      `remove <issuer>` or `end-sessions <issuer>|--all`";
 
 /// The words after `identity-provider`.
@@ -47,7 +57,7 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
     let mut words = Vec::new();
     let mut provider = pb::IdentityProvider::default();
     let (mut keys, mut all, mut about) = (None, false, false);
-    let (mut bring_back, mut replaces) = (false, String::new());
+    let (mut bring_back, mut replaces, mut fetch) = (false, String::new(), false);
     let mut i = 0;
     while i < rest.len() {
         let word = rest[i].as_str();
@@ -57,6 +67,7 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
             "--group-prefix",
             "--require",
             "--keys",
+            "--fetch-keys",
             "--bring-back",
             "--replaces",
         ];
@@ -67,6 +78,7 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
             "--groups-claim" => provider.groups_claim = flag_value(rest, &mut i)?,
             "--group-prefix" => provider.group_prefix = flag_value(rest, &mut i)?,
             "--keys" => keys = Some(flag_value(rest, &mut i)?),
+            "--fetch-keys" => fetch = true,
             "--bring-back" => bring_back = true,
             "--replaces" => replaces = flag_value(rest, &mut i)?,
             "--require" => {
@@ -87,15 +99,22 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
             if provider.audience.is_empty() {
                 return Err("a provider needs --audience: whom its tokens are meant for".into());
             }
+            if fetch && keys.is_some() {
+                return Err("--keys and --fetch-keys are two ways to say the same".into());
+            }
             provider.issuer = (*issuer).to_owned();
             about = false;
             Step::Set {
                 provider,
                 keys,
+                fetch,
                 bring_back,
                 replaces,
             }
         }
+        (["sync", issuer], false) => Step::Sync {
+            issuer: (*issuer).to_owned(),
+        },
         (["keys", issuer, file], false) => Step::Keys {
             issuer: (*issuer).to_owned(),
             file: (*file).to_owned(),
@@ -120,7 +139,7 @@ pub fn parse(rest: &[String]) -> Result<(Step, ServerTarget), String> {
         _ => return Err(TAKES.into()),
     };
     if about {
-        return Err("--audience, --keys, --replaces, --bring-back and what says how to read a token go with `set`".into());
+        return Err("--audience, --keys, --fetch-keys, --replaces, --bring-back and what says how to read a token go with `set`".into());
     }
     Ok((step, flags.target("identity-provider")?))
 }
@@ -136,6 +155,17 @@ fn from_file(file: &str) -> Result<String, String> {
         return Err(format!("{file}: there is no key set in it"));
     }
     Ok(text)
+}
+
+/// What the provider publishes now, asked from this machine.
+fn fetched(issuer: &str) -> Result<String, String> {
+    let ca = std::env::var_os("KISEKI_IDP_FETCH_CA");
+    let ca = ca.map(std::fs::read).transpose();
+    let ca = ca.map_err(|e| format!("KISEKI_IDP_FETCH_CA: {e}"))?;
+    let fetcher = Fetcher::new(Hosts::Any, ca.as_deref())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let set = runtime.block_on(fetcher.key_set(issuer));
+    set.map_err(|e| format!("{issuer}: {e}"))
 }
 
 fn json_texts<'a>(texts: impl IntoIterator<Item = &'a String>) -> String {
@@ -209,8 +239,9 @@ fn of_effect(change: &ask::Change) -> &'static str {
     match change {
         ask::Change::Enter(_) => {
             "Buckets without a list are not open to the whole tenant from now on, and stay \
-             so if you remove the provider: `rights set` says who may do what. This version \
-             does not read tokens yet, so for now only what a list gives `anyone` is allowed.\n"
+             so if you remove the provider: `rights set` says who may do what. Only the native \
+             API and mounts take a token yet: over S3 and NFS everybody has what a list \
+             gives `anyone`.\n"
         }
         ask::Change::Remove(_) => {
             "Buckets without a list stay closed: `rights set` says who may do what.\n"
@@ -234,16 +265,25 @@ pub fn run(step: Step, control: &ServerTarget, json: bool) -> Result<String, Str
         Step::Set {
             provider,
             keys,
+            fetch,
             bring_back,
             replaces,
         } => {
             seen = replaces;
-            let key_set = keys.as_deref().map(from_file).transpose()?;
+            let key_set = if fetch {
+                Some(fetched(&provider.issuer)?)
+            } else {
+                keys.as_deref().map(from_file).transpose()?
+            };
             ask::Change::Enter(ask::Enter {
                 provider: Some(provider),
                 key_set: key_set.unwrap_or_default(),
                 bring_back,
             })
+        }
+        Step::Sync { issuer } => {
+            let key_set = fetched(&issuer)?;
+            ask::Change::Published(ask::Published { issuer, key_set })
         }
         Step::Keys { issuer, file } => {
             let key_set = from_file(&file)?;
@@ -315,6 +355,7 @@ mod tests {
         let set = |keys: Option<&str>| Step::Set {
             provider: provider(),
             keys: keys.map(str::to_owned),
+            fetch: false,
             bring_back: false,
             replaces: String::new(),
         };
@@ -344,6 +385,13 @@ mod tests {
             })))
         };
         assert_eq!(asked(&["end-sessions", ISSUER]), end(ISSUER));
+        let issuer = ISSUER.to_owned();
+        assert_eq!(asked(&["sync", ISSUER]), Ok(Step::Sync { issuer }));
+        let fetches = [&words[..12], &["--fetch-keys"]].concat();
+        let Ok(Step::Set { keys, fetch, .. }) = asked(&fetches) else {
+            panic!("it sets one")
+        };
+        assert_eq!((keys, fetch), (None, true));
         assert_eq!(asked(&["end-sessions", "--all"]), end(""));
     }
 
@@ -359,6 +407,18 @@ mod tests {
             &["keys", ISSUER, "f", "--replaces", "c1"],
             &["remove", ISSUER, "--audience", "kiseki"],
             &["keys", ISSUER],
+            &["sync"],
+            &["sync", ISSUER, "f"],
+            &["sync", ISSUER, "--fetch-keys"],
+            &[
+                "set",
+                ISSUER,
+                "--audience",
+                "kiseki",
+                "--fetch-keys",
+                "--keys",
+                "f",
+            ],
             &["remove-key", ISSUER],
             &["remove"],
             &["end-sessions"],

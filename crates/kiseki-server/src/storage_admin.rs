@@ -78,6 +78,9 @@ pub struct StorageAdminGrpc {
     /// In-flight evacuation registry (ADR-025 W4). `None` =
     /// `CancelEvacuation` returns `FailedPrecondition`.
     evacuations: Option<Arc<EvacuationRegistry>>,
+    /// Fetches the signing keys of identity providers (ADR-059 D2). `None`: the operator
+    /// permits no host.
+    provider_keys: Option<Arc<crate::cluster_control::provider_keys::ProviderKeys>>,
     /// Whether the cluster runs under the production profile. Production
     /// refuses a plaintext `SubmitControlCommand` (D41).
     production: bool,
@@ -162,6 +165,7 @@ impl StorageAdminGrpc {
             tuning: None,
             maintenance: None,
             evacuations: None,
+            provider_keys: None,
             production: false,
             scrub: None,
             pool_mutations: None,
@@ -519,6 +523,16 @@ impl StorageAdminGrpc {
     #[must_use]
     pub fn with_production_profile(mut self, production: bool) -> Self {
         self.production = production;
+        self
+    }
+
+    /// Builder: serve `RefreshProviderKeys` through `keys` (ADR-059 D2).
+    #[must_use]
+    pub(crate) fn with_provider_keys(
+        mut self,
+        keys: Arc<crate::cluster_control::provider_keys::ProviderKeys>,
+    ) -> Self {
+        self.provider_keys = Some(keys);
         self
     }
 
@@ -1799,36 +1813,7 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::SubmitControlCommandRequest>,
     ) -> Result<Response<pb::SubmitControlCommandResponse>, Status> {
         self.with_obs("StorageAdminService.SubmitControlCommand", || async move {
-            // The certificate's fabric id. A TLS connection without a client
-            // certificate, or one that names no unique fabric id, is refused;
-            // a plaintext connection carries `None` (D41).
-            let fabric_id =
-                if req
-                    .extensions()
-                    .get::<tonic::transport::server::TlsConnectInfo<
-                        tonic::transport::server::TcpConnectInfo,
-                    >>()
-                    .is_some()
-                {
-                    let leaf = peer_leaf(&req).ok_or_else(|| {
-                        Status::permission_denied(
-                            "SubmitControlCommand: client certificate required",
-                        )
-                    })?;
-                    Some(
-                        kiseki_transport::roles::unique_cluster_role_id(
-                            &leaf,
-                            kiseki_transport::roles::ROLE_FABRIC,
-                        )
-                        .ok_or_else(|| {
-                            Status::permission_denied(
-                                "SubmitControlCommand: the certificate names no unique fabric id",
-                            )
-                        })?,
-                    )
-                } else {
-                    None
-                };
+            let fabric_id = fabric_caller(&req, SUBMIT_CONTROL_COMMAND)?;
             let cmd: crate::cluster_control::ControlCommand =
                 serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
                     Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
@@ -1883,6 +1868,31 @@ impl StorageAdminService for StorageAdminGrpc {
                 submitted.map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
             refused_by_control_plane("SubmitControlCommand", &response)?;
             Ok(Response::new(pb::SubmitControlCommandResponse {}))
+        })
+        .await
+    }
+
+    async fn refresh_provider_keys(
+        &self,
+        req: Request<pb::RefreshProviderKeysRequest>,
+    ) -> Result<Response<pb::RefreshProviderKeysResponse>, Status> {
+        self.with_obs("StorageAdminService.RefreshProviderKeys", || async move {
+            let fabric_id = fabric_caller(&req, REFRESH_PROVIDER_KEYS)?;
+            let voters = self.cluster_control.as_ref().map(|c| c.voters());
+            admit_node(
+                REFRESH_PROVIDER_KEYS,
+                fabric_id.as_deref(),
+                self.production,
+                &voters.unwrap_or_default(),
+                self.self_node_id,
+            )?;
+            let tenant = uuid::Uuid::parse_str(&req.get_ref().tenant_id);
+            let tenant = tenant.map_err(|_| Status::invalid_argument("tenant_id is no UUID"))?;
+            let keys = self.provider_keys.as_ref().ok_or_else(|| {
+                Status::unimplemented("this node may not fetch anybody's signing keys")
+            })?;
+            keys.refresh(kiseki_common::ids::OrgId(tenant)).await?;
+            Ok(Response::new(pb::RefreshProviderKeysResponse {}))
         })
         .await
     }
@@ -2877,22 +2887,16 @@ fn admit_control_forward(
     cmd: &crate::cluster_control::ControlCommand,
 ) -> Result<Option<u64>, Status> {
     let denied = |why: String| Status::permission_denied(format!("SubmitControlCommand: {why}"));
-    let Some(fabric_id) = fabric_id else {
-        if production {
-            return Err(denied(
-                "a plaintext call is refused under the production profile (D41)".into(),
-            ));
-        }
+    let caller = admit_node(
+        SUBMIT_CONTROL_COMMAND,
+        fabric_id,
+        production,
+        voters,
+        self_id,
+    )?;
+    let Some(caller) = caller else {
         return Ok(None);
     };
-    let caller =
-        kiseki_transport::fabric_binding::bind_fabric_identity(fabric_id, voters, production)
-            .map_err(|e| denied(e.to_string()))?;
-    if caller == self_id {
-        return Err(denied(
-            "a forward may not be bound to the leader itself".into(),
-        ));
-    }
     if let crate::cluster_control::ControlCommand::PrepareSplit { new_leader, .. } = cmd {
         if new_leader.0 != caller {
             return Err(denied(format!(
@@ -3143,6 +3147,56 @@ pub fn role_may_call(role: kiseki_transport::roles::AdminRole, rpc: &str) -> boo
     }
 }
 
+/// The fabric id in the caller's certificate, for an internal `rpc`. `None`: the
+/// connection is not encrypted (D41).
+fn fabric_caller<T>(req: &Request<T>, rpc: &str) -> Result<Option<String>, Status> {
+    use kiseki_transport::roles::{unique_cluster_role_id, ROLE_FABRIC};
+    use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+    let tls = req.extensions().get::<TlsConnectInfo<TcpConnectInfo>>();
+    if tls.is_none() {
+        return Ok(None);
+    }
+    let leaf = peer_leaf(req)
+        .ok_or_else(|| Status::permission_denied(format!("{rpc}: client certificate required")))?;
+    let id = unique_cluster_role_id(&leaf, ROLE_FABRIC).ok_or_else(|| {
+        let why = "the certificate names no unique fabric id";
+        Status::permission_denied(format!("{rpc}: {why}"))
+    })?;
+    Ok(Some(id))
+}
+
+/// Which voter calls an internal `rpc`, by its fabric id. `None`: an unbound call, which
+/// production refuses (D41). It is never this node.
+fn admit_node(
+    rpc: &str,
+    fabric_id: Option<&str>,
+    production: bool,
+    voters: &[(u64, String)],
+    self_id: u64,
+) -> Result<Option<u64>, Status> {
+    let denied = |why: String| Status::permission_denied(format!("{rpc}: {why}"));
+    let Some(fabric_id) = fabric_id else {
+        if production {
+            return Err(denied(
+                "a plaintext call is refused under the production profile (D41)".into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let caller =
+        kiseki_transport::fabric_binding::bind_fabric_identity(fabric_id, voters, production)
+            .map_err(|e| denied(e.to_string()))?;
+    if caller == self_id {
+        return Err(denied(
+            "a forward may not be bound to the leader itself".into(),
+        ));
+    }
+    Ok(Some(caller))
+}
+
+/// The internal question for signing keys (ADR-059 D2; ADR-025, 2026-12-27 amendment).
+pub const REFRESH_PROVIDER_KEYS: &str = "RefreshProviderKeys";
+
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
@@ -3164,7 +3218,13 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
     // fabric node certificates only, and no operator role. Before
     // 2026-12-19 this guard admitted admin OUs for it and refused nodes,
     // so forwarding to a leader could not work under TLS.
-    if rpc == SUBMIT_CONTROL_COMMAND || rpc == FORWARD_AUDIT_EVENT {
+    if [
+        SUBMIT_CONTROL_COMMAND,
+        REFRESH_PROVIDER_KEYS,
+        FORWARD_AUDIT_EVENT,
+    ]
+    .contains(&rpc)
+    {
         // ADR-025, 2026-12-22 amendment: a keyserver records its key events
         // here. The handler decides which events, and refuses a
         // certificate that names both roles.
@@ -3767,8 +3827,10 @@ mod tests {
             authorize(Some(&node), SUBMIT_CONTROL_COMMAND).unwrap(),
             "fabric node node-2"
         );
+        assert!(authorize(Some(&node), REFRESH_PROVIDER_KEYS).is_ok());
         for (cert, rpc) in [
             (&admin, SUBMIT_CONTROL_COMMAND),
+            (&admin, REFRESH_PROVIDER_KEYS),
             (&node, "DrainNode"),
             (&node, "ClusterStatus"),
         ] {
@@ -3779,6 +3841,25 @@ mod tests {
             );
         }
         assert!(proto_rpcs().iter().any(|r| r == SUBMIT_CONTROL_COMMAND));
+    }
+
+    /// ADR-025, 2026-12-27 amendment: production takes no question for signing keys from a
+    /// connection that shows no certificate, and a node that may not fetch says so.
+    #[tokio::test]
+    async fn refresh_provider_keys_is_for_nodes() {
+        let ask = |tenant_id: &str| {
+            let tenant_id = tenant_id.to_owned();
+            Request::new(pb::RefreshProviderKeysRequest { tenant_id })
+        };
+        let tenant = uuid::Uuid::from_u128(1).to_string();
+        let grpc = StorageAdminGrpc::for_tests().with_production_profile(true);
+        let refused = grpc.refresh_provider_keys(ask(&tenant)).await.unwrap_err();
+        assert_eq!(refused.code(), Code::PermissionDenied, "{refused}");
+        let grpc = grpc.with_production_profile(false);
+        let refused = grpc.refresh_provider_keys(ask("acme")).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{refused}");
+        let refused = grpc.refresh_provider_keys(ask(&tenant)).await.unwrap_err();
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused}");
     }
 
     /// ADR-025: only a certificate with the admin OU makes a
@@ -7214,9 +7295,10 @@ mod tests {
     /// 27 rpcs. ADR-025 §"Admin API surface" lists 25; ADR-034
     /// adds `MergeShards`; the split escalation (2026-12-15, option 1)
     /// adds the internal, node-to-node `SubmitControlCommand`; D38b S3d
-    /// adds the internal `ForwardAuditEvent` (28).
+    /// adds the internal `ForwardAuditEvent` (28); ADR-059 D2 adds the internal
+    /// `RefreshProviderKeys` (29).
     #[test]
-    fn proto_declares_exactly_28_rpcs() {
+    fn proto_declares_exactly_29_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -7230,8 +7312,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 28,
-            "storage_admin.proto must declare exactly 28 rpcs; found {rpc_count}",
+            rpc_count, 29,
+            "storage_admin.proto must declare exactly 29 rpcs; found {rpc_count}",
         );
     }
 

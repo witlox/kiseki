@@ -1,14 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/identities.rs
 +++ b/crates/kiseki-server/src/cluster_control/identities.rs
-@@ -197,7 +197,10 @@
-             *asked = Some((at, false));
-             *asked = Some((at, self.copy.confirm_now().await.is_ok()));
-         }
--        asked.is_some_and(|(at, answered)| answered && at >= came)
-+        asked.is_some_and(|(at, answered)| {
-+            let _ = answered;
-+            at >= came
-+        })
+@@ -91,7 +91,7 @@
+         *asked = Some((at, false));
+         *asked = Some((at, question.await));
      }
+-    asked.is_some_and(|(at, answered)| answered && at >= came)
++    asked.is_some_and(|(at, answered)| { let _ = answered; at >= came })
+ }
  
-     /// Who shows `token` to `tenant`. `now` tells the time in seconds of Unix time.
+ /// What this node remembers so that it need not check a signature for each request.

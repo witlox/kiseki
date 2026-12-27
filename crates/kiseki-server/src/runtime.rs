@@ -3242,6 +3242,9 @@ pub async fn run_main(
     if let Some(ctrl) = cluster_control_store.as_ref() {
         gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(ctrl))));
     }
+    // ADR-059 D2. A server that would fetch from elsewhere than it was told does not start.
+    let idp_fetcher =
+        crate::idp_fetch::Fetcher::from_config(&cfg.idp_fetch_hosts, cfg.idp_fetch_ca.as_deref())?;
     // Access keys and rights are looked up in this node's copy of the control plane.
     // Before any listener: what is made without them has no list.
     let dev = kiseki_common::profile::Profile::from_env()? == kiseki_common::profile::Profile::Dev;
@@ -3306,7 +3309,7 @@ pub async fn run_main(
         gw.set_namespace_provisioner(Arc::new(crate::first_touch::ControlPlaneNamespaces {
             control: Arc::clone(control),
             registry: Arc::clone(registry),
-            audit: namespace_audit,
+            audit: Arc::clone(&namespace_audit),
             raft_store: Arc::clone(raft_store),
             active_nodes,
             raft_runtime: raft_store.raft_runtime_handle(),
@@ -3315,7 +3318,7 @@ pub async fn run_main(
     } else {
         gw.set_namespace_provisioner(Arc::new(crate::first_touch::LocalNamespaces {
             compositions: gw.compositions_handle(),
-            audit: namespace_audit,
+            audit: Arc::clone(&namespace_audit),
             making: tokio::sync::Mutex::default(),
         }));
     }
@@ -3494,6 +3497,10 @@ pub async fn run_main(
     // Phase 18g: kept for the native server, built after `metrics` moves.
     let native_stream_cap_rejected = metrics.native_stream_cap_rejected_total.clone();
     let native_tokens_refused = metrics.native_tokens_refused_total.clone();
+    let told_of_provider_keys = (
+        metrics.identity_provider_keys_age.clone(),
+        metrics.identity_provider_fetch_failures.clone(),
+    );
     let native_writes_unattributed = metrics.native_writes_unattributed_total.clone();
     tokio::spawn(async move {
         if let Err(e) = crate::metrics::run_metrics_server(
@@ -4152,16 +4159,33 @@ pub async fn run_main(
         };
         control_grpc = control_grpc.with_access_keys(Arc::new(keys));
     }
+    let mut provider_keys = None;
     if let (Some(registry), Some(store), Some(kept)) =
         (&control_registry, &cluster_control_store, kept_rights)
     {
-        control_grpc =
-            control_grpc.with_rights(Arc::new(crate::cluster_control::rights::RightsAdmin {
-                registry: Arc::clone(registry),
-                store: Arc::clone(store),
-                kept,
-                seen: Arc::clone(&gw) as _,
-            }));
+        let rights_admin = Arc::new(crate::cluster_control::rights::RightsAdmin {
+            registry: Arc::clone(registry),
+            store: Arc::clone(store),
+            kept,
+            seen: Arc::clone(&gw) as _,
+        });
+        control_grpc = control_grpc.with_rights(Arc::clone(&rights_admin) as _);
+        if let Some(fetcher) = idp_fetcher {
+            let keys = crate::cluster_control::provider_keys::ProviderKeys::new(
+                fetcher,
+                rights_admin,
+                Arc::clone(&namespace_audit),
+                cfg.node_id,
+                told_of_provider_keys,
+            );
+            keys.serve_this_node();
+            tokio::spawn(Arc::clone(&keys).run());
+            provider_keys = Some(keys);
+        }
+    } else if idp_fetcher.is_some() {
+        tracing::warn!(
+            "KISEKI_IDP_FETCH_HOSTS has no effect: a server of one node keeps no identity provider"
+        );
     }
     let unnamed = crate::cluster_control::unnamed::Unnamed(Arc::clone(&gw));
     control_grpc = control_grpc
@@ -4300,6 +4324,9 @@ pub async fn run_main(
     }
     if let Some(files) = cfg.tls.as_ref() {
         storage_admin_handler = storage_admin_handler.with_peer_tls(peer_client_tls(files)?);
+    }
+    if let Some(keys) = provider_keys {
+        storage_admin_handler = storage_admin_handler.with_provider_keys(keys);
     }
     if let Some(ref s) = scrub_scheduler_handle {
         storage_admin_handler = storage_admin_handler.with_scrub(Arc::clone(s));

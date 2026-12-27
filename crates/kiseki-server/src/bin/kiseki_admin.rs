@@ -17,6 +17,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+#[path = "../idp_fetch/mod.rs"]
+mod idp_fetch;
 #[path = "admin/providers.rs"]
 mod providers;
 #[path = "admin/rights.rs"]

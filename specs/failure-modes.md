@@ -726,7 +726,7 @@ These failure modes were promoted from `specs/implementation/libfuse-swap.md` pe
 
 ## Access control failures (inside a tenant, `theorem.md` clause (Z))
 
-Specified, not built.
+F-Acc1 is built (ADR-059 step 4), the others are specified and not built.
 
 ### F-Acc1: The tenant's identity provider cannot be reached
 
@@ -734,8 +734,8 @@ Specified, not built.
 |---|---|
 | **Description** | The provider is down, or its signing keys cannot be fetched. |
 | **Blast radius** | Logins of that tenant. Tokens and derived keys that were given out go on working until they expire. |
-| **Detection** | Fetching the signing keys fails; the age of the last good set is a metric per tenant. |
-| **Degradation** | A token is checked against the last good set of signing keys. One signed with a key that is not in it is refused. Nobody is let in without an identity because of it. |
+| **Detection** | Fetching the signing keys fails; the age of the last good set is a metric per tenant (`kiseki_identity_provider_keys_age_seconds`, on the node that leads the control plane), where the cluster fetches them. It starts again at 0 when another node leads; `kiseki_identity_provider_fetch_failures_total` counts what fails. |
+| **Degradation** | A token is checked against the last good set of signing keys. One signed with a key that is not in it is not taken: it is refused, or answered with "unavailable" as long as the provider has not said that there is no such key. Nobody is let in without an identity because of it. |
 | **Recovery** | By itself when the provider answers again. |
 | **Severity** | **P2** (new sessions of one tenant) |
 

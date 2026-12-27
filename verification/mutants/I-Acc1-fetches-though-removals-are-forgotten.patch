@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/provider_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/provider_keys.rs
+@@ -208,7 +208,7 @@
+             return Ok((Vec::new(), None));
+         };
+         // What the admin took away could come back.
+-        if set.what.is_full() {
++        if false && set.what.is_full() {
+             return Ok((Vec::new(), None));
+         }
+         let issuers = set.what.all().iter().map(|kept| &kept.provider.issuer);

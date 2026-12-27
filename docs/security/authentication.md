@@ -193,6 +193,11 @@ over framed TCP in a frame of its own (`show_token`). A token that does not hold
 with "unauthenticated". A mount sends the one in its token file
 ([Who the mount is](../guide/fuse-mount.md#who-the-mount-is)). S3 and NFS take none yet.
 
+A provider changes its signing keys now and then. The tenant's admin takes the new ones with
+`kiseki-admin identity-provider sync`, or the cluster fetches them from hosts that its operator
+permits ([`KISEKI_IDP_FETCH_HOSTS`](../api/environment.md#identity-providers)). If a provider
+is away, the last good set counts.
+
 > **Warning — inside a tenant nobody is told apart.** Every operation asks for
 > rights that the tenant's admin sets
 > ([`kiseki-admin rights`](../api/cli.md#rights)), but only a request on the native

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/identities.rs
++++ b/crates/kiseki-server/src/cluster_control/identities.rs
+@@ -229,7 +229,7 @@
+             sure = ask(&self.remembered.asked, tenant, came, current).await;
+             found = self.look(tenant, token, &shown, &now).await?;
+         }
+-        if let (Err(Refused::UnknownKey), Some(leader)) = (&found, self.fetching()) {
++        if let (Err(Refused::UnknownKey), Some(leader)) = (&found, self.fetching().filter(|_| false)) {
+             let published = async {
+                 let fetched = leader.refresh(tenant).await;
+                 self.copy.confirm_now().await.is_ok() && fetched

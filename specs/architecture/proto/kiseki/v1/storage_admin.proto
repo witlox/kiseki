@@ -57,6 +57,11 @@ service StorageAdminService {
   // runs a topology operation where the shard is led. Under TLS it admits
   // only fabric node certificates (`spiffe://cluster/fabric/node-*`).
   rpc SubmitControlCommand(SubmitControlCommandRequest) returns (SubmitControlCommandResponse);
+  // Internal, node to node (ADR-059 D2): the control-plane leader fetches the
+  // signing keys that the tenant's identity providers publish now, from hosts
+  // that the operator permits. It names no provider: which ones a tenant has is
+  // its own affair (I-Acc8). Admits what SubmitControlCommand admits.
+  rpc RefreshProviderKeys(RefreshProviderKeysRequest) returns (RefreshProviderKeysResponse);
   // Internal, node to node (D29a 2c-2, D38a, D38b S3d): a follower hands an
   // audit event to the audit group's leader. The origin is the caller's
   // authenticated SAN bound to one Raft voter, never a request field.
@@ -357,6 +362,14 @@ message SubmitControlCommandRequest {
 }
 
 message SubmitControlCommandResponse {}
+
+message RefreshProviderKeysRequest {
+  string tenant_id = 1;
+}
+
+// The control plane has what they published after the leader got the question,
+// or this cluster may fetch nothing for the tenant.
+message RefreshProviderKeysResponse {}
 
 // One value per `kiseki_audit::AuditEventType` variant. Closed: UNSPECIFIED
 // or an unknown value is refused, never read as ADMIN_ACTION.

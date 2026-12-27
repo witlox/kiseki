@@ -590,6 +590,7 @@ fn an_entry_that_does_nothing_is_a_fault() {
         ("https://a:8443/b", true),
         ("certificate", true),
         ("https://a#b", false),
+        ("https://a?b", false),
         ("https://a b", false),
         ("https://", false),
         ("https:///b", false),

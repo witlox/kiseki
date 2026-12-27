@@ -59,8 +59,10 @@ fn admin(
     let mut nodes: Vec<_> = nodes.map(|port| format!("localhost:{port}")).collect();
     nodes.rotate_left(first);
     let bin = crate::steps::keyserver_fixture::find_admin_binary().expect("kiseki-admin");
+    let trusted = w.people.trusted();
     let out = Command::new(bin)
         .env_clear()
+        .envs(trusted.map(|ca| ("KISEKI_IDP_FETCH_CA", ca)))
         .arg("--json")
         .args(args)
         .args(["--control", &nodes.join(",")])

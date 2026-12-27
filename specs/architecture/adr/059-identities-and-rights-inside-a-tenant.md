@@ -60,7 +60,7 @@ office (`I-Acc10`); nobody reads by it.
 `(issuer, subject, groups)`, from the tenant's own provider (owner). Kiseki
 stores none. An identity is named in a list by issuer and subject, a group by
 issuer and name, so two providers of a tenant cannot speak for each other. An issuer
-is an `https` URL without `#`, or is refused; the name `certificate` is kept for D3.
+is an `https` URL without `?` and `#`, or is refused; the name `certificate` is kept for D3.
 
 **A provider** is a setting of the tenant that its admin makes (`I-Auth6`; no
 cluster admin): issuer, audience, signing keys, the claim that has the groups
@@ -99,6 +99,25 @@ and the admin has to say so to bring it back. Removing a key is never refused: a
 be left without any, and once no more can be remembered nothing is fetched any more. A fetched
 answer without a usable key is a failed fetch and not an empty set; a key that can check no
 signature is not usable.
+
+*As built* (step 4d). `KISEKI_IDP_FETCH_HOSTS` is a list of `host` or `host:port` (443 if none is
+named), without patterns, and `KISEKI_IDP_FETCH_CA` a PEM file of authorities beside the public ones.
+The address of the provider's key set, which the provider itself says, has to be on such a host
+too. Each host has at most 8 questions at a time, so one that does not answer holds up its own
+tenants only.
+- *When.* The leader looks at each tenant every hour, or 5 minutes after a fetch that failed. A
+  node that sees a token with an unknown key asks its own copy first, then the leader
+  (`RefreshProviderKeys`, node to node; it names the tenant and no provider), at most every 5 s
+  for a tenant; the leader asks the providers at most once a minute for a tenant.
+- *What the client is told.* So for up to a minute nobody can say whether a key exists: such a
+  token is answered with "unavailable, try again", and only one that the providers were asked
+  about after it came is refused. Nobody is let in either way. A tenant's providers are asked
+  together: as long as one of them does not answer, also a key that another one no longer has
+  is answered with "unavailable".
+- *An admin's change goes first.* What an admin changed while a provider was asked stays, and
+  one that does not say what it replaces is made again if a fetch was quicker.
+- *In the audit log* a fetch that changes something is an act of the node; one that changes
+  nothing is not there.
 
 **What ends when.** *A signing key that is removed*, by an admin or because the provider no
 longer publishes it, ends what **that key** vouched for and nothing else: each key gets a

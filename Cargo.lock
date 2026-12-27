@@ -2546,6 +2546,7 @@ dependencies = [
  "pprof",
  "prometheus",
  "rcgen",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",

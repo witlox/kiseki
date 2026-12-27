@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/provider_keys.rs
++++ b/crates/kiseki-server/src/cluster_control/provider_keys.rs
+@@ -189,7 +189,7 @@
+             last.fetch = Some((began, false));
+             last.good.get_or_insert(began);
+             let fetched = of.fetch(tenant).await;
+-            if fetched.is_ok() {
++            if fetched.is_ok() || !PAUSE.is_zero() {
+                 last.fetch = Some((began, true));
+                 last.good = Some(began);
+             } else {

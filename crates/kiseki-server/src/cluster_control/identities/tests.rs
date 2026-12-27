@@ -17,19 +17,24 @@ use super::super::rights::RightsAdmin;
 use super::*;
 
 /// In the past for the clock by which sessions are ended.
-const NOW: u64 = 1_700_000_000;
+pub(in crate::cluster_control) const NOW: u64 = 1_700_000_000;
 const ISSUER: &str = "https://login.example.org";
 
-struct Signer(EcdsaKeyPair);
+pub(in crate::cluster_control) struct Signer(EcdsaKeyPair);
 
 impl Signer {
-    fn new() -> Self {
+    pub(in crate::cluster_control) fn new() -> Self {
         Self(EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap())
     }
 
+    /// As a point on the curve.
+    pub(in crate::cluster_control) fn public(&self) -> &[u8] {
+        self.0.public_key().as_ref()
+    }
+
     /// The key as the provider publishes it under `id`.
-    fn published(&self, id: &str) -> SigningKey {
-        let point = self.0.public_key().as_ref().to_vec();
+    pub(in crate::cluster_control) fn published(&self, id: &str) -> SigningKey {
+        let point = self.public().to_vec();
         SigningKey {
             id: id.into(),
             public: PublicKey::P256 { point },
@@ -38,10 +43,19 @@ impl Signer {
 
     /// A token for `subject`, good for an hour from [`NOW`].
     fn token(&self, id: &str, subject: &str) -> String {
+        self.token_of(ISSUER, id, subject)
+    }
+
+    pub(in crate::cluster_control) fn token_of(
+        &self,
+        issuer: &str,
+        id: &str,
+        subject: &str,
+    ) -> String {
         let part = |what: serde_json::Value| URL_SAFE_NO_PAD.encode(what.to_string());
         let header = part(json!({"alg": "ES256", "kid": id}));
         let claims = part(json!({
-            "iss": ISSUER, "aud": "kiseki", "sub": subject, "groups": ["readers"],
+            "iss": issuer, "aud": "kiseki", "sub": subject, "groups": ["readers"],
             "iat": NOW, "exp": NOW + 3600,
         }));
         let message = format!("{header}.{claims}");
@@ -52,8 +66,12 @@ impl Signer {
 }
 
 fn provider(keys: Vec<SigningKey>) -> Provider {
+    provider_of(ISSUER, keys)
+}
+
+pub(in crate::cluster_control) fn provider_of(issuer: &str, keys: Vec<SigningKey>) -> Provider {
     Provider {
-        issuer: ISSUER.into(),
+        issuer: issuer.into(),
         audience: "kiseki".into(),
         groups_claim: "groups".into(),
         group_prefix: String::new(),
@@ -71,12 +89,16 @@ async fn enter(admin: &RightsAdmin, tenant: OrgId, keys: Vec<SigningKey>) {
     admin.change_providers(tenant, enter, seen).await.unwrap();
 }
 
-async fn who(admin: &RightsAdmin, token: &str, now: u64) -> Result<String, NoIdentity> {
+pub(in crate::cluster_control) async fn who(
+    admin: &RightsAdmin,
+    token: &str,
+    now: u64,
+) -> Result<String, NoIdentity> {
     let who = admin.kept.who_shows(TENANT, token, || now).await;
     who.map(|who| who.subject)
 }
 
-fn refused(what: &Result<String, NoIdentity>) -> bool {
+pub(in crate::cluster_control) fn refused(what: &Result<String, NoIdentity>) -> bool {
     matches!(what, Err(NoIdentity::Refused(_)))
 }
 
@@ -324,4 +346,27 @@ async fn a_node_that_is_cut_off_calls_no_key_unknown() {
     }
     let still = who(&admin, &signer.token("1", "bob"), NOW).await;
     assert_eq!(still, Ok("bob".into()), "by the copy, for a minute");
+}
+
+/// Many wait while one question takes long. Its answer is theirs: they do not put it again
+/// one after the other.
+#[tokio::test(start_paused = true)]
+async fn a_slow_question_is_put_once() {
+    let questions = Questions::default();
+    let put = std::sync::atomic::AtomicUsize::new(0);
+    let one = || {
+        let question = async {
+            put.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(2 * ASK_EVERY).await;
+            true
+        };
+        ask(&questions, TENANT, Instant::now(), question)
+    };
+    let sure = futures::future::join_all((0..5).map(|_| one())).await;
+    assert_eq!(sure, [true; 5]);
+    assert_eq!(put.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Not for somebody who comes later.
+    tokio::time::sleep(ASK_EVERY).await;
+    assert!(one().await);
+    assert_eq!(put.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

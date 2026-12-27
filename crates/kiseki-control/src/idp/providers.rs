@@ -182,8 +182,9 @@ impl Providers {
         self.removed.iter().any(|gone| gone.is(issuer, key))
     }
 
-    /// Whether a key may have been taken away without a trace.
-    fn is_full(&self) -> bool {
+    /// Whether a key may have been taken away without a trace. Nothing is fetched then.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
         let bytes = |gone: &Removed| gone.issuer.len() + gone.id.len() + 40;
         self.removed.len() >= MAX_REMOVED
             || self.removed.iter().map(bytes).sum::<usize>() >= MAX_REMOVED_BYTES

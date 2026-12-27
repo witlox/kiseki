@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/idp_fetch/mod.rs
++++ b/crates/kiseki-server/src/idp_fetch/mod.rs
+@@ -209,7 +209,7 @@
+     }
+ 
+     async fn get(&self, url: Url) -> Result<Vec<u8>, NotFetched> {
+-        let at = self.hosts.permit(&url)?;
++        let at = self.hosts.permit(&url).unwrap_or(None);
+         let _place = match at.and_then(|at| self.places.get(at)) {
+             Some(places) => places.acquire().await.ok(),
+             None => None,

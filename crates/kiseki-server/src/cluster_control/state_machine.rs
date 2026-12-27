@@ -1140,6 +1140,13 @@ impl ControlStateMachine {
         inner.rights.tenants.get(&tenant.0).cloned()
     }
 
+    /// The tenants that have an identity provider, or had one, and the last change to it.
+    pub(crate) async fn tenants_with_providers(&self) -> Vec<(OrgId, uuid::Uuid)> {
+        let inner = self.inner.read().await;
+        let all = inner.rights.providers.iter();
+        all.map(|(id, set)| (OrgId(*id), set.set_by())).collect()
+    }
+
     /// ADR-059 D2: the identity providers of `tenant`, if it ever had one.
     pub(crate) async fn tenant_providers(&self, tenant: OrgId) -> Option<SealedRecord> {
         let inner = self.inner.read().await;

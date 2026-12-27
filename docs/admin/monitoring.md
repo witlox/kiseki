@@ -68,6 +68,8 @@ each `ServerMetrics` field.
 | `kiseki_native_topology_stale_leader_redirects_total` | Counter | `protocol`, `tenant` | Stale-leader redirects (S3 307s). |
 | `kiseki_native_writes_unattributed_total` | Counter | `tenant` | Native writes accepted without `workflow_ref` under the default policy (I-NG19, ADR-042 §12; added 2026-12-20). |
 | `kiseki_native_tokens_refused_total` | Counter | (none) | Requests on the native API whose identity token does not hold (ADR-059). The reason is in the log, without the token. |
+| `kiseki_identity_provider_keys_age_seconds` | Gauge | `tenant` | Since the signing keys of the tenant's identity providers were last fetched, all of them, or since this node leads if it has not fetched any. Only on the node that leads the control plane, and only where it may fetch (`KISEKI_IDP_FETCH_HOSTS`). More than about 4,000 means that fetches fail. |
+| `kiseki_identity_provider_fetch_failures_total` | Counter | | Fetches of these keys that failed. The reason is in that node's log. Alert on this one: the age starts again at 0 when another node leads. |
 | `kiseki_native_stream_cap_rejected_total` | Counter | (none) | Native streaming writes (`PutObjectStream`, `PutPart`) refused at the per-tenant concurrent-stream cap (I-NG11; added 2026-12-20). No tenant label. |
 | `kiseki_storage_device_used_bytes` / `kiseki_storage_device_total_bytes` | Gauge | (none) | This node's chunk-store device pool usage and size. |
 | `kiseki_storage_tier_{fast,bulk,cold}_{used,total}_bytes` | Gauge | (none) | Per-tier usage and size on this node. |
