@@ -927,7 +927,7 @@ pub struct CompositionStore {
     /// lock — concurrent PUTs to *different* names parallelise;
     /// concurrent PUTs to the *same* name still serialise to keep
     /// `If-None-Match: *` race-free.
-    storage: Box<dyn crate::persistent::CompositionStorage>,
+    pub(crate) storage: Box<dyn crate::persistent::CompositionStorage>,
     /// Per-`(ns, name)` shard locks for the create-with-name +
     /// conditional-check critical section. 256 shards is enough for
     /// realistic key distributions; fewer would cause coincidental
@@ -1607,7 +1607,7 @@ impl CompositionStore {
 
     /// Refuse `key` if `ns`'s names were sealed under another one; with
     /// `record`, note it as the namespace's key if it has none yet.
-    fn check_name_key(
+    pub(crate) fn check_name_key(
         &self,
         ns: NamespaceId,
         key: &dyn NameKey,

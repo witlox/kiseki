@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -736,7 +736,7 @@
+             return Ok(Some((shard, at)));
+         }
+         for part in &given {
+-            if let Some(there) = part.at {
++            if let Some(there) = part.at.filter(|_| false) {
+                 if let Some(missing) = self.missing(part.to, there)? {
+                     return Ok(Some(missing));
+                 }

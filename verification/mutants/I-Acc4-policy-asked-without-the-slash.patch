@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -241,7 +241,7 @@
+     fn may(&self, wants: Wants) -> bool {
+         let depth = self.directories.len();
+         let above = |right, name: &str| self.has_above(right, depth, name);
+-        let directory = format!("{}/", self.name);
++        let directory = self.name.to_owned();
+         let add_directory = |over_names: bool| {
+             above(Right::Add, &directory) && (!over_names || above(Right::ChangeRights, &directory))
+         };

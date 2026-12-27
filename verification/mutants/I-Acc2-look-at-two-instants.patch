@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -824,7 +824,7 @@
+                 return Ok(None);
+             };
+             let NameRow { id, file, .. } = decode_name_row(&row)?;
+-            let object = snap.get(&self.comps, id.0.as_bytes())?.ok_or_else(no_row)?;
++            let object = self.comps.get(id.0.as_bytes())?.ok_or_else(no_row)?;
+             Ok(Some((file, decode_composition(&object)?)))
+         };
+         let rows = names.iter().map(row);

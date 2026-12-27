@@ -1,11 +1,11 @@
 --- a/crates/kiseki-server/src/cluster_control/current.rs
 +++ b/crates/kiseki-server/src/cluster_control/current.rs
-@@ -89,7 +89,7 @@
+@@ -92,7 +92,7 @@
  impl Confirmed {
-     fn is_recent(&self) -> bool {
+     fn is_recent(&self, within: Duration) -> bool {
          let as_of = *self.as_of.lock().unwrap_or_else(PoisonError::into_inner);
--        as_of.is_some_and(|t| t.elapsed() <= MAX_AGE)
-+        as_of.is_some()
+-        as_of.is_some_and(|t| t.elapsed() <= within.min(MAX_AGE))
++        as_of.is_some_and(|_| within <= MAX_AGE * 9)
      }
  
      /// Whether the copy was confirmed by an `ask` that began at `came` or

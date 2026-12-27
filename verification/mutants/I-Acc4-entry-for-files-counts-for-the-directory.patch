@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -269,7 +269,7 @@
+     let of = |e: &Entry| Entry {
+         applies_to: if directory {
+             AppliesTo {
+-                itself: e.applies_to.directories,
++                itself: true,
+                 ..e.applies_to
+             }
+         } else {

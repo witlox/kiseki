@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -276,7 +276,7 @@
+                 directory,
+                 over_names,
+             } => {
+-                let free = self.there.is_none() || self.has_it(Right::Delete);
++                let free = true;
+                 free && if directory {
+                     add_directory(over_names)
+                 } else {

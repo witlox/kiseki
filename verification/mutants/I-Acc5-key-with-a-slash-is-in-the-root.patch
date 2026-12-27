@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -107,7 +107,7 @@
+ /// The directory that `thing` is in, as a policy knows it: by the names alone,
+ /// whether somebody made one or not.
+ fn directory_of(thing: &Thing) -> &str {
+-    let name = if thing.directory {
++    let name = if true {
+         thing.name.strip_suffix('/').unwrap_or(&thing.name)
+     } else {
+         // The slash that a key ends in belongs to the directory.

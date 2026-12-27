@@ -3,6 +3,7 @@
 //! the gateway, and [`RightsAdmin`] changes them for the tenant's admin.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
@@ -18,7 +19,7 @@ use kiseki_gateway::mem_gateway::rights::{
 use tonic::Status;
 use uuid::Uuid;
 
-use super::current::{Current, CATCH_UP_WAIT};
+use super::current::{Current, CATCH_UP_WAIT, MAX_AGE};
 use super::hold_registry::ControlRaftRegistry;
 use super::{ControlCommand, ControlStateMachine, OpenRaftControlStore};
 
@@ -95,8 +96,13 @@ impl RightsSource for KeptRights {
         &self,
         tenant: OrgId,
         namespace: NamespaceId,
+        within: Duration,
     ) -> Result<NamespaceNow, RightsUnavailable> {
-        let state = self.copy.recent().await.map_err(|_| RightsUnavailable)?;
+        let state = self
+            .copy
+            .recent(within)
+            .await
+            .map_err(|_| RightsUnavailable)?;
         let (mut owner, mut sealed) = state.namespace_rights(namespace).await;
         if owner.is_none() {
             // It may be so new that this node has not heard of it, nor of its list.
@@ -120,7 +126,11 @@ impl RightsSource for KeptRights {
 
     async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable> {
         let tenant = requester.tenant();
-        let state = self.copy.recent().await.map_err(|_| RightsUnavailable)?;
+        let state = self
+            .copy
+            .recent(MAX_AGE)
+            .await
+            .map_err(|_| RightsUnavailable)?;
         let settings = self.settings(&state, tenant).await;
         let settings = settings.map_err(|e| unavailable(tenant, None, e))?;
         let settings = settings.map(|set| set.what);

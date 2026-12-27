@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -99,7 +99,7 @@
+                 name.to_owned()
+             },
+             directory,
+-            list: list.unwrap_or_else(|| inherited(above, directory)),
++            list: list.unwrap_or_else(|| above.to_vec()),
+         }
+     }
+ }

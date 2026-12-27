@@ -706,6 +706,84 @@ async fn rows_that_went_elsewhere_come_with_a_base_of_the_upper_shard() {
     }
 }
 
+/// What a look misses that has to see `S` at `at`.
+fn missing(store: &CompositionStore, at: u64, shards: &[ShardId]) -> Vec<(ShardId, u64)> {
+    let seen = crate::rights::JudgedBy::of([(S, SequenceNumber(at))]);
+    match store.look(NS, "f", &seen, shards, &key()).unwrap() {
+        crate::look::Looked::All(_) => vec![],
+        crate::look::Looked::Behind(behind) => {
+            behind.positions().iter().map(|p| (p.0, p.1 .0)).collect()
+        }
+    }
+}
+
+/// ADR-059 D7. The lower shard is gone, so its log never comes to a position that a
+/// row or the namespace's list names. All that it had is here with the upper one.
+#[tokio::test]
+async fn a_look_finds_what_a_merged_shard_had_in_the_one_that_took_it() {
+    let donor = merged_donor().await;
+    let base = in_process_fetch(donor)(N, SequenceNumber(4)).await.unwrap();
+    let born = joined(vec![], 3, 2).born;
+    let (_dir, stores) = stores();
+    for store in stores {
+        assert_eq!(missing(&store, 3, &[N]), [(S, 3)], "nothing is here yet");
+        store.with_storage_locked(|s| s.install_shard_base(base.clone(), &born).unwrap());
+        assert_eq!(at(&store, S), 0);
+        // A map from before the merge still names it.
+        assert_eq!(missing(&store, 3, &[S, N]), []);
+        // It has not given what came after its cut.
+        assert_eq!(missing(&store, 4, &[N]), [(S, 4)]);
+    }
+}
+
+/// A new shard has only its part of the old one, whose log goes on.
+#[tokio::test]
+async fn a_look_does_not_take_a_part_for_the_whole_shard() {
+    let donated = in_process_fetch(merged_donor().await);
+    let donated = donated(S, SequenceNumber(3)).await.unwrap();
+    let (_dir, stores) = stores();
+    for store in stores {
+        let part = GivenPart {
+            from: S,
+            to: N,
+            start: MID,
+            end: END,
+            cut: SequenceNumber(5),
+            at: Some(SequenceNumber(5)),
+        };
+        let base = crate::persistent::ShardBase {
+            shard_id: S,
+            last_applied: SequenceNumber(3),
+            given: vec![part],
+            ..donated.clone()
+        };
+        store.with_storage_locked(|s| s.install_shard_base(base, &[]).unwrap());
+        assert_eq!(missing(&store, 4, &[]), [(S, 4)]);
+    }
+}
+
+/// A base of the lower shard from after the merge has its position, and none of the
+/// rows: they are not on this node before the upper one has come to the join.
+#[tokio::test]
+async fn a_look_waits_for_the_shard_that_took_the_rows() {
+    let fetch = in_process_fetch(merged_donor().await);
+    let of_s = fetch(S, SequenceNumber(3)).await.unwrap();
+    let of_n = fetch(N, SequenceNumber(4)).await.unwrap();
+    let born = joined(vec![], 3, 2).born;
+    let (_dir, stores) = stores();
+    for store in stores {
+        let install = |base: &crate::persistent::ShardBase, born: &[Born]| {
+            store.with_storage_locked(|s| s.install_shard_base(base.clone(), born).unwrap());
+        };
+        install(&of_s, &[]);
+        assert_eq!((at(&store, S), rows(&store, S)), (3, vec![]));
+        assert_eq!(missing(&store, 3, &[N]), [(N, 2)]);
+        assert_eq!(missing(&store, 0, &[S, N]), [(N, 2)]);
+        install(&of_n, &born);
+        assert_eq!(missing(&store, 3, &[S, N]), []);
+    }
+}
+
 /// The upper shard comes by a base, and the lower one's rows are still here:
 /// they are older than what the base says.
 #[tokio::test]

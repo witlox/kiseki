@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -232,7 +232,7 @@
+             // That the namespace is there is no secret in its tenant.
+             return Some(Verdict::Refused);
+         }
+-        let mut above = self.directories.iter().enumerate();
++        let mut above = self.directories.iter().enumerate().skip(1);
+         let shut = above.find(|(depth, d)| !self.has(Right::Pass, &d.list, *depth, &d.name));
+         shut.map(|(depth, d)| self.no(d, depth))
+     }

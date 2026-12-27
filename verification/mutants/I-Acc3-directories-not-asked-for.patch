@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/rights.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/rights.rs
-@@ -54,6 +54,8 @@
+@@ -145,6 +145,8 @@
          // key: what is said about the file goes by the key of the name that it was
          // made with, and that is in the same shard (ADR-033 §3a).
-         let mut left: BTreeSet<[u8; 32]> = names_down_to(name)
+         let mut left: BTreeSet<[u8; 32]> = names_above(name)
 +            .last()
 +            .into_iter()
+             .chain([name])
              .map(|name| key.token(namespace_id, name).0)
              .collect();
-         loop {

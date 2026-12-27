@@ -618,3 +618,64 @@ fn an_entry_about_makers_is_about_making() {
     assert!(maker_fault(&below).is_some());
     assert!(maker_fault(&entry(one(""), true, &[Right::Add])).is_some());
 }
+
+#[test]
+fn what_is_made_gets_what_is_for_things_of_its_kind() {
+    let for_ = |itself, files, directories| Entry {
+        applies_to: AppliesTo {
+            itself,
+            files,
+            directories,
+        },
+        ..entry(Who::Every, false, &[Right::Read])
+    };
+    let gets = |above: Entry, directory| {
+        let list = inherited(&[above], directory);
+        list.first().map(|e| {
+            (
+                e.applies_to.itself,
+                e.applies_to.files,
+                e.applies_to.directories,
+            )
+        })
+    };
+    let only_itself = Some((true, false, false));
+    assert_eq!(gets(for_(true, false, false), false), None);
+    assert_eq!(gets(for_(true, false, false), true), None);
+    assert_eq!(gets(for_(true, true, true), false), only_itself);
+    assert_eq!(
+        gets(for_(false, true, true), true),
+        Some((true, true, true))
+    );
+    assert_eq!(gets(for_(true, false, true), false), None);
+    assert_eq!(
+        gets(for_(true, false, true), true),
+        Some((true, false, true))
+    );
+    // For files however deep: the directory on the way hands it on.
+    let on_the_way = Some((false, true, false));
+    assert_eq!(gets(for_(true, true, false), true), on_the_way);
+    assert_eq!(gets(for_(false, true, false), false), only_itself);
+}
+
+#[test]
+fn what_is_inherited_keeps_its_order_and_whom_it_names() {
+    let below = AppliesTo {
+        itself: false,
+        files: true,
+        directories: true,
+    };
+    let deny = Entry {
+        applies_to: below,
+        ..entry(one("mallory"), false, &[Right::Read])
+    };
+    let here = entry(Who::Every, true, &[Right::Write]);
+    let allow = Entry {
+        applies_to: below,
+        ..entry(Who::Every, true, &[Right::Read])
+    };
+    let list = inherited(&[deny, here, allow], false);
+    assert!(!on(&list, &user("mallory"), Right::Read));
+    assert!(on(&list, &user("alice"), Right::Read));
+    assert!(!on(&list, &user("alice"), Right::Write));
+}

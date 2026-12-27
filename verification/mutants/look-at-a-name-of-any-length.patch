@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/look.rs
++++ b/crates/kiseki-composition/src/look.rs
+@@ -70,7 +70,7 @@
+         shards: &[ShardId],
+         key: &dyn NameKey,
+     ) -> Result<Looked, CompositionError> {
+-        if name.len() > LONGEST_NAME {
++        if name.len() > LONGEST_NAME * 2 {
+             return Err(CompositionError::NameTooLong);
+         }
+         self.check_name_key(ns, key, false)?;

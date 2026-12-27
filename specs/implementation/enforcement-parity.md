@@ -19717,5 +19717,27 @@ Slice e is the decision itself, and too much for one review. While nobody has st
 | e4 | **Changes ask**, after the body, with the rights barrier started at the headers and beside the sealing; the buffer of NFS writes; uploads with who started them, sealed. **The cost is measured again before the merge** | `I-Acc3` likewise |
 | e5 | **What is left:** leases with their holder, DeleteBucket, HeadBucket, ListBuckets, GetTopology; a namespace together with its first list; the tenant's admin as a requester of their own; a request is never sent on whole (F10). Then the notice in `rights set` goes | the gate `requester-table` also demands that each row's operation asks |
 
+**Adversary review of e1 (2026-12-27, read only): 15 findings.** Nothing called this code yet, so nothing leaked.
+
+| # | Finding | Outcome |
+|---|---|---|
+| F1 high | who may `list` a directory but not `pass` it got the size and times of what is in it | fixed: the way is asked first for everything. Test over all operations, every right but `pass` |
+| F2 high | who holds `rights` on the namespace could tell hidden names from free ones | fixed: only the admin has a way by office |
+| F3 high | after a split, a look did not notice that the old shard is not yet at the cut (D7's `base_from`). No slice had it | fixed here: the look is given the namespace's shards |
+| F4 high once a store asks | a PUT was refused as "not there" on a hidden name and as "refused" on a free one | fixed: whatever makes something is only ever refused |
+| F5 medium | a caller could ask for `add` where something is there, and overwrite it | fixed: `Store` lets the judge choose between `add` and `write` |
+| F6, F7 medium | a rename's `read` by the policy alone, and the names under a prefix that nobody made a directory of, could not be asked | both added |
+| F8 medium | an S3 key that ends in a slash was put into the wrong directory for a policy | fixed |
+| F9 medium | a row that names a shard which was merged away waits for ever on a node that never had it | fixed (2026-12-27): e2 asks already, for what is made. The store knows into which shard one was merged, and that it has all of it. Found with it: a base from after a split or a merge comes without the rows that were given away, and a look did not miss them. Now what a shard has given away has to be here |
+| F10, F11 medium, traps | a look that lacks something could be judged by; the list that counts was hidden | a look is whole or it is another type; it says its name; the list can be asked |
+| F12 low | no limit on the name that is looked at | 4096 bytes, one limit for both crates |
+| F13 low | does the root need `pass`? | no: `I-Acc4` says "above the object". The ADR says it now |
+| F14 low | a hidden row that this node is behind on answers 503, a free name 404 | stays, and the ADR says it |
+| F15 low | a small bound on the age of the rights costs up to a second | said where the bound is given |
+
+32 mutants of e1, one or more for each finding that was fixed, all killed (2026-12-27). One survived at first: its test compared two answers with each other and not with the right one.
+
+*Architect default (told to the owner 2026-12-27):* a directory also gets the entries that are for files only, does not count for them itself and hands them on, as NFSv4 does (D5).
+
 - *Who makes the lists before who asks for them:* otherwise the objects made between e3 and e2 would have no creator.
 - *`I-Acc7` and owner and mode:* the lemma's last sentences are about the view for POSIX clients. Whether the row can say WIRED without it is decided at e2 with the text of the lemma at hand. If not, it flips at step 7.

@@ -14,7 +14,7 @@ pub(super) const CATCH_UP_WAIT: Duration = Duration::from_secs(5);
 /// How old this node's copy may be. A node that is cut off takes a revoked access
 /// key (ADR-058 D5), or goes by rights that were changed (ADR-059 D7), no longer
 /// than this.
-const MAX_AGE: Duration = Duration::from_secs(60);
+pub(super) const MAX_AGE: Duration = Duration::from_secs(60);
 
 /// How often the age is set back while nobody asks.
 const CONFIRM_EVERY: Duration = Duration::from_secs(10);
@@ -53,9 +53,12 @@ impl Current {
         current
     }
 
-    /// The copy, not older than [`MAX_AGE`].
-    pub(super) async fn recent(self: &Arc<Self>) -> Result<ControlStateMachine, Outdated> {
-        if !self.confirmed.is_recent() {
+    /// The copy, not older than `within`, nor than [`MAX_AGE`].
+    pub(super) async fn recent(
+        self: &Arc<Self>,
+        within: Duration,
+    ) -> Result<ControlStateMachine, Outdated> {
+        if !self.confirmed.is_recent(within) {
             self.confirm_now().await?;
         }
         Ok(self.store.state())
@@ -87,9 +90,9 @@ struct Confirmed {
 }
 
 impl Confirmed {
-    fn is_recent(&self) -> bool {
+    fn is_recent(&self, within: Duration) -> bool {
         let as_of = *self.as_of.lock().unwrap_or_else(PoisonError::into_inner);
-        as_of.is_some_and(|t| t.elapsed() <= MAX_AGE)
+        as_of.is_some_and(|t| t.elapsed() <= within.min(MAX_AGE))
     }
 
     /// Whether the copy was confirmed by an `ask` that began at `came` or
@@ -124,19 +127,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_copy_of_the_keys_is_good_for_a_minute() {
         let confirmed = Confirmed::default();
-        assert!(!confirmed.is_recent());
+        assert!(!confirmed.is_recent(MAX_AGE));
         assert!(!confirmed.since(Instant::now(), || async { false }).await);
-        assert!(!confirmed.is_recent());
+        assert!(!confirmed.is_recent(MAX_AGE));
         let slow = || async {
             tokio::time::sleep(Duration::from_secs(4)).await;
             true
         };
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(confirmed.since(Instant::now(), slow).await);
+        // 4 s have gone by since it began.
+        assert!(confirmed.is_recent(Duration::from_secs(4)));
+        assert!(!confirmed.is_recent(Duration::from_secs(3)), "whoever asks");
         tokio::time::advance(Duration::from_secs(56)).await;
-        assert!(confirmed.is_recent());
+        assert!(confirmed.is_recent(MAX_AGE));
         tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(!confirmed.is_recent());
+        assert!(!confirmed.is_recent(MAX_AGE));
+        assert!(!confirmed.is_recent(MAX_AGE * 2));
     }
 
     /// D5: a hundred who ask for keys that do not exist cost one question,

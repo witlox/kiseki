@@ -28,6 +28,7 @@ use super::error::PersistentStoreError;
 use crate::composition::Composition;
 use crate::namespace::Namespace;
 use crate::naming::{NameToken, SealedName};
+use crate::rights::JudgedBy;
 
 /// ADR-047 MF-1 / MF-9 — per-name LWW guard predicate. Returns `true`
 /// iff a bind / unbind with the `incoming` perspective seq should be
@@ -290,6 +291,22 @@ pub trait CompositionStorage: Send + Sync {
         Ok(removed)
     }
 
+    /// What has each of `names` in `ns`, all from one instant, and what is not
+    /// applied here at that instant (ADR-059 D7): of the positions that these rows
+    /// or `seen` name, and of the cuts by which one of `shards`, all that the
+    /// namespace has, gave rows to another one that is here.
+    ///
+    /// # Errors
+    /// A backend read or decode failure, also if a name leads to no row: whoever
+    /// asks must not take a directory for none.
+    fn rows_named(
+        &self,
+        ns: NamespaceId,
+        names: &[NameToken],
+        seen: &JudgedBy,
+        shards: &[ShardId],
+    ) -> Result<NamedRows, PersistentStoreError>;
+
     /// Every `(name, object, file)` binding in a namespace, in no useful
     /// order: the store cannot read the names, so whoever opens them sorts
     /// and filters.
@@ -506,6 +523,11 @@ impl GivenPart {
         }
     }
 
+    /// Whether it is [`Self::whole`]. What a split gives begins at its midpoint.
+    fn is_whole(&self) -> bool {
+        self.start == [0; 32]
+    }
+
     /// The positions that change with this, if the old shard is at `here`.
     pub(crate) fn moves(
         &self,
@@ -671,6 +693,84 @@ pub struct HydrationBatch {
     /// chunk-GC sweep reclaims the bytes (I-SE4). Empty on every
     /// pre-ADR-048 batch.
     pub migrated_chunk_evictions: Vec<kiseki_common::ids::ChunkId>,
+}
+
+/// A name leads to an object that has no row.
+pub(super) fn no_row() -> PersistentStoreError {
+    PersistentStoreError::Decode("a name leads to no row".into())
+}
+
+/// What has some names at one instant ([`CompositionStorage::rows_named`]).
+#[derive(Clone, Debug, Default)]
+pub struct NamedRows {
+    /// For each name, in their order, the file that has it and its object.
+    pub rows: Vec<Option<(CompositionId, Composition)>>,
+    /// The positions that this node would have to have applied, and has not.
+    pub behind: JudgedBy,
+}
+
+/// The state of the store at the instant of a look.
+pub(super) trait Instant {
+    /// Up to where the shard's log is applied, and the cut before which its rows must
+    /// not be used, if there is one.
+    fn applied(
+        &self,
+        shard: ShardId,
+    ) -> Result<(SequenceNumber, Option<SequenceNumber>), PersistentStoreError>;
+
+    /// What the shard has given away.
+    fn given(&self, shard: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError>;
+
+    /// What this node has not applied yet of all that `shard` had at `at`. The shard
+    /// may have given some of it away since, and one that was merged into another
+    /// comes to `at` here only if its own log did: a base of the other one brings
+    /// all of it (ADR-059 D7).
+    fn missing(
+        &self,
+        shard: ShardId,
+        at: SequenceNumber,
+    ) -> Result<Option<(ShardId, SequenceNumber)>, PersistentStoreError> {
+        let given = self.given(shard)?;
+        let taken = |part: &GivenPart| part.is_whole() && part.at.is_some() && part.cut >= at;
+        if self.applied(shard)?.0 < at && !given.iter().any(taken) {
+            return Ok(Some((shard, at)));
+        }
+        for part in &given {
+            if let Some(there) = part.at {
+                if let Some(missing) = self.missing(part.to, there)? {
+                    return Ok(Some(missing));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl NamedRows {
+    /// `rows` are from the same instant as `state`.
+    pub(super) fn of(
+        rows: Vec<Option<(CompositionId, Composition)>>,
+        seen: &JudgedBy,
+        shards: &[ShardId],
+        state: &impl Instant,
+    ) -> Result<Self, PersistentStoreError> {
+        let mut asked = seen.clone();
+        for (_, row) in rows.iter().flatten() {
+            asked.and(&row.node.judged_by);
+        }
+        // The rows that a new shard has here were next to later ones of the old
+        // shard than this node has, and do not say so.
+        for &shard in shards {
+            let cut = state.applied(shard)?.1.unwrap_or(SequenceNumber(0));
+            asked.and(&JudgedBy::of([(shard, cut)]));
+        }
+        let mut behind = Vec::new();
+        for &(shard, at) in asked.positions() {
+            behind.extend(state.missing(shard, at)?);
+        }
+        let behind = JudgedBy::of(behind);
+        Ok(Self { rows, behind })
+    }
 }
 
 impl HydrationBatch {
@@ -877,6 +977,28 @@ impl MemoryStorage {
     }
 }
 
+/// Whoever has it holds the locks of a look.
+struct InMemory<'a> {
+    applied: &'a HashMap<ShardId, SequenceNumber>,
+    base_from: &'a HashMap<ShardId, SequenceNumber>,
+    store: &'a MemoryStorage,
+}
+
+impl Instant for InMemory<'_> {
+    fn applied(
+        &self,
+        shard: ShardId,
+    ) -> Result<(SequenceNumber, Option<SequenceNumber>), PersistentStoreError> {
+        let applied = self.applied.get(&shard).copied();
+        let cut = self.base_from.get(&shard).copied();
+        Ok((applied.unwrap_or(SequenceNumber(0)), cut))
+    }
+
+    fn given(&self, shard: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError> {
+        CompositionStorage::given(self.store, shard)
+    }
+}
+
 impl CompositionStorage for MemoryStorage {
     fn get(&self, id: CompositionId) -> Result<Option<Composition>, PersistentStoreError> {
         Ok(self.compositions.lock().get(&id).cloned())
@@ -973,6 +1095,34 @@ impl CompositionStorage for MemoryStorage {
     ) -> Result<Option<(CompositionId, CompositionId)>, PersistentStoreError> {
         let names = self.names.lock();
         Ok(names.rows.get(&(ns, *name)).map(|row| (row.id, row.file)))
+    }
+
+    fn rows_named(
+        &self,
+        ns: NamespaceId,
+        names: &[NameToken],
+        seen: &JudgedBy,
+        shards: &[ShardId],
+    ) -> Result<NamedRows, PersistentStoreError> {
+        // A batch holds the first of these from its first row to its position.
+        let compositions = self.compositions.lock();
+        let bound = self.names.lock();
+        let applied = self.last_applied_seq.lock();
+        let row = |name: &NameToken| {
+            let Some(row) = bound.rows.get(&(ns, *name)) else {
+                return Ok(None);
+            };
+            let object = compositions.get(&row.id).ok_or_else(no_row)?;
+            Ok::<_, PersistentStoreError>(Some((row.file, object.clone())))
+        };
+        let rows = names.iter().map(row).collect::<Result<_, _>>()?;
+        let base_from = self.base_from.lock();
+        let state = InMemory {
+            applied: &applied,
+            base_from: &base_from,
+            store: self,
+        };
+        NamedRows::of(rows, seen, shards, &state)
     }
 
     fn name_insert(

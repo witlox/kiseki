@@ -5,8 +5,10 @@ use kiseki_common::rights::{AppliesTo, Entry, Right, Rights, Who};
 
 use super::split::{at, cut, delta, hydrator, log_of, node, rows, stores, MID, N, NS, S};
 use super::*;
+use crate::look::Looked;
 use crate::node::{NodeCreate, NodeKind};
-use crate::rights::{JudgedBy, RightsNote, StoredList};
+use crate::persistent::{HydrationBatch, NameOp};
+use crate::rights::{JudgedBy, RightsNote, SealedRights, StoredList};
 
 fn id(n: u128) -> CompositionId {
     CompositionId(uuid::Uuid::from_u128(n))
@@ -454,4 +456,214 @@ fn a_note_is_not_taken_for_what_a_create_makes() {
     let (create, rest) = decode_create(&payload).unwrap();
     assert_eq!(create.6, Some(NodeCreate::default()));
     assert_eq!(RightsNote::read(rest), Ok(note));
+}
+
+fn looked(store: &CompositionStore, name: &str, seen: &JudgedBy) -> Looked {
+    store.look(NS, name, seen, &[S, N], &key()).unwrap()
+}
+
+/// What is missing here for a look at `name`.
+fn behind(store: &CompositionStore, name: &str, seen: &JudgedBy) -> JudgedBy {
+    match looked(store, name, seen) {
+        Looked::Behind(behind) => behind,
+        Looked::All(_) => JudgedBy::default(),
+    }
+}
+
+fn look(store: &CompositionStore, name: &str) -> crate::look::Look {
+    match looked(store, name, &JudgedBy::default()) {
+        Looked::All(look) => *look,
+        Looked::Behind(behind) => panic!("{name}: {behind:?} is missing"),
+    }
+}
+
+fn list_of(there: &crate::look::There) -> Option<String> {
+    let list = there.list.as_ref()?;
+    Some(whose(&StoredList::of(list).unwrap()))
+}
+
+#[tokio::test]
+async fn a_look_has_the_lists_from_the_top_down() {
+    let old = (
+        OperationType::Create,
+        enc_node(id(3), "d/old", NodeKind::Directory),
+    );
+    let (_dir, stores) = replicas(vec![
+        mkdir(1, "d", "alice"),
+        made(2, "d/file", NameCondition::Any, Some("bob")),
+        old,
+        made(4, "d/old/s3/n", NameCondition::Any, Some("carol")),
+        // Over S3, below a file.
+        made(5, "d/file/n", NameCondition::Any, None),
+    ])
+    .await;
+    for store in stores {
+        let above = |name| {
+            let look = look(&store, name);
+            assert_eq!(look.name, name);
+            let above = look.directories.iter();
+            let above = above.map(|(name, there)| (name.clone(), list_of(there)));
+            let there = look.there.map(|t| (t.object.id.0.as_u128(), list_of(&t)));
+            (above.collect::<Vec<_>>(), there)
+        };
+        let alices = ("d".to_owned(), Some("alice".to_owned()));
+        let old = ("d/old".to_owned(), None);
+        let is = |id, whose: Option<&str>| Some((id, whose.map(str::to_owned)));
+        assert_eq!(above("d"), (vec![], is(1, Some("alice"))));
+        let carols = is(4, Some("carol"));
+        assert_eq!(above("d/old/s3/n"), (vec![alices.clone(), old], carols));
+        assert_eq!(above("d/file/n"), (vec![alices.clone()], is(5, None)));
+        assert_eq!(above("d/none"), (vec![alices], None));
+        assert_eq!(above("none/none"), (vec![], None));
+    }
+}
+
+/// D7: whoever wrote the row, its directory or the namespace's rights had seen
+/// something that is not here.
+#[tokio::test]
+async fn a_look_says_what_is_missing_here() {
+    let judged = |c, name, judged_by| {
+        let payload = enc_file(id(c), name, NameCondition::Any);
+        (OperationType::Create, noted(payload, None, judged_by))
+    };
+    let payload = enc_node(id(1), "d", NodeKind::Directory);
+    let (_dir, stores) = replicas(vec![
+        (OperationType::Create, noted(payload, None, seen(N, 7))),
+        judged(2, "d/f", seen(S, 2)),
+        judged(3, "e", seen(S, 4)),
+    ])
+    .await;
+    for store in stores {
+        let behind = |name, by: &JudgedBy| behind(&store, name, by);
+        let nothing = JudgedBy::default();
+        assert_eq!(behind("d", &nothing), seen(N, 7));
+        assert_eq!(behind("d/f", &nothing), seen(N, 7));
+        assert_eq!(behind("e", &nothing), seen(S, 4), "3 are applied");
+        assert_eq!(behind("none", &nothing), nothing);
+        assert_eq!(behind("none", &seen(S, 3)), nothing);
+        assert_eq!(behind("none", &seen(S, 4)), seen(S, 4));
+        assert_eq!(behind("d/f", &seen(N, 9)), seen(N, 9));
+    }
+}
+
+/// D7, after a split: the rows of the new shard are here, and the old one is not
+/// yet where it was cut. A directory can have been closed in between, and no row
+/// says so.
+#[tokio::test]
+async fn a_look_waits_for_the_old_shard_to_reach_the_cut() {
+    let (_dir, stores) = replicas(vec![made(1, "f", NameCondition::Any, None)]).await;
+    for store in stores {
+        let nothing = JudgedBy::default();
+        store.with_storage_locked(|s| s.need_base(S, SequenceNumber(4)).unwrap());
+        for name in ["f", "none"] {
+            assert_eq!(behind(&store, name, &nothing), seen(S, 4), "{name}");
+            assert_eq!(behind(&store, name, &seen(S, 6)), seen(S, 6), "{name}");
+            // The shard of another namespace is none of its business.
+            let other = store.look(NS, name, &nothing, &[N], &key()).unwrap();
+            assert!(matches!(other, Looked::All(_)), "{name}");
+        }
+        let batch = HydrationBatch::advance(S, SequenceNumber(4));
+        store.with_storage_locked(|s| s.apply_hydration_batch(batch).unwrap());
+        assert_eq!(look(&store, "f").name, "f");
+    }
+}
+
+#[tokio::test]
+async fn nothing_has_a_name_that_is_too_long() {
+    use crate::look::LONGEST_NAME;
+    let (_dir, stores) = replicas(vec![]).await;
+    for store in stores {
+        let longest = "/".repeat(LONGEST_NAME);
+        assert!(look(&store, &longest).there.is_none());
+        let longer = store.look(NS, &(longest + "/"), &JudgedBy::default(), &[S], &key());
+        assert!(matches!(longer, Err(crate::CompositionError::NameTooLong)));
+    }
+}
+
+/// A list of a later version can have an entry that denies.
+#[tokio::test]
+async fn a_look_at_a_list_that_cannot_be_read_is_an_error() {
+    let later: StoredList =
+        postcard::from_bytes(&postcard::to_stdvec(&vec![9_u8, 0]).unwrap()).unwrap();
+    let mut payload = enc_node(id(1), "d", NodeKind::Directory);
+    let note = RightsNote {
+        list: Some(later),
+        ..RightsNote::default()
+    };
+    note.append_to(&mut payload).unwrap();
+    let (_dir, stores) = replicas(vec![
+        (OperationType::Create, payload),
+        made(2, "d/f", NameCondition::Any, Some("alice")),
+    ])
+    .await;
+    for store in stores {
+        for name in ["d", "d/f", "d/none"] {
+            let look = store.look(NS, name, &JudgedBy::default(), &[S], &key());
+            assert!(
+                matches!(look, Err(crate::CompositionError::Storage(_))),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// While a file and its directory change together, no look sees the one without
+/// the other, or says that it has a change that it does not show.
+#[tokio::test]
+async fn a_look_is_from_one_instant() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const LAST: u64 = 250;
+    let first = made(1, "first", NameCondition::Any, None);
+    let (_dir, stores) = replicas(vec![first]).await;
+    for store in stores {
+        let any = store.get(id(1)).unwrap();
+        let batch = |n: u64| {
+            let mut batch = HydrationBatch::advance(S, SequenceNumber(n));
+            for (at, name, kind) in [(11, "d", NodeKind::Directory), (12, "d/f", NodeKind::File)] {
+                let mut row = any.clone();
+                row.id = id(at);
+                row.node.kind = kind;
+                let list = SealedRights::seal(&list(&n.to_string()), row.id.0, &key());
+                row.node.rights = Some(list.unwrap());
+                row.node.judged_by = seen(S, n);
+                batch.name_ops.push(NameOp::Bind {
+                    ns: NS,
+                    name: key().seal(NS, name).unwrap(),
+                    id: row.id,
+                    file: row.id,
+                    seq: None,
+                });
+                batch.puts.push(row);
+            }
+            store.with_storage_locked(|s| s.apply_hydration_batch(batch).unwrap());
+        };
+        batch(2);
+        let coming = AtomicU64::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 3..=LAST {
+                    coming.store(n, Ordering::SeqCst);
+                    batch(n);
+                }
+            });
+            let mut at = 0;
+            while at < LAST {
+                let asked = coming.load(Ordering::SeqCst);
+                for (asked, seen) in [(0, JudgedBy::default()), (asked, seen(S, asked))] {
+                    let look = match looked(&store, "d/f", &seen) {
+                        Looked::All(look) => look,
+                        Looked::Behind(behind) => {
+                            assert_eq!(behind, seen, "the rows name nothing else");
+                            continue;
+                        }
+                    };
+                    let above = list_of(&look.directories[0].1);
+                    let its = list_of(&look.there.unwrap());
+                    assert_eq!(above, its);
+                    at = its.unwrap().parse().unwrap();
+                    assert!(at >= asked, "{at} of {asked}");
+                }
+            }
+        });
+    }
 }

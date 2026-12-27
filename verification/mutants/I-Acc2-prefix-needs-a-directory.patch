@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -256,7 +256,7 @@
+             }
+             Wants::Names => match &self.there {
+                 Some(there) if there.directory => self.has_it(Right::List),
+-                _ => above(Right::List, &directory),
++                _ => false,
+             },
+             Wants::Store if self.there.is_none() => above(Right::Add, self.name),
+             Wants::Store | Wants::Write => self.has_it(Right::Write),

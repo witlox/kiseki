@@ -102,7 +102,11 @@ impl kiseki_gateway::s3_identity::AccessKeys for S3Keys {
         if !is_access_key_id(id) {
             return Ok(None);
         }
-        let state = self.copy.recent().await.map_err(|_| KeysUnavailable)?;
+        let state = self
+            .copy
+            .recent(super::current::MAX_AGE)
+            .await
+            .map_err(|_| KeysUnavailable)?;
         let mut tenant = state.access_key_tenant(id).await;
         if tenant.is_none() {
             // It may be so new that this node has not heard of it.
