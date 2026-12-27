@@ -1,10 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5255,7 +5255,6 @@
+@@ -5347,7 +5347,6 @@
              return Err(GatewayError::InvalidArgument(why.into()));
          }
          let decoupled = req.surface.is_async_ack_eligible()
 -            && req.continues.is_none()
              && condition == NameCondition::Any;
-         // I-V1: this node judges it too, so that a write that cannot get the
-         // name stores nothing. On a store behind the log it would refuse, or
+         // (B6: the conditional check used to live here in its own
+         // composition-mutex critical section, then drop, then encrypt,

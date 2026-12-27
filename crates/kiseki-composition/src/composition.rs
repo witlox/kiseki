@@ -7,6 +7,7 @@ use std::sync::Arc;
 use kiseki_common::ids::{
     ChunkId, ChunkRef, CompositionId, NamespaceId, OrgId, SequenceNumber, ShardId,
 };
+use kiseki_common::rights::Requester;
 use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
 use kiseki_log::traits::LogOps;
 use lru::LruCache;
@@ -2553,14 +2554,24 @@ impl CompositionStore {
     /// `NamespaceNotFound`.
     pub fn start_upload(
         &self,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<String, CompositionError> {
         let id = self.start_multipart(namespace_id)?;
         if let Some((upload, _)) = self.multiparts.lock().get_mut(&id) {
             upload.name = Some(name.to_owned());
+            upload.by = Some(who.clone());
         }
         Ok(id)
+    }
+
+    /// Whether the upload is there and `who` started it.
+    #[must_use]
+    pub fn started_upload(&self, who: &Requester, upload_id: &str) -> bool {
+        let multiparts = self.multiparts.lock();
+        let upload = multiparts.get(upload_id).map(|(upload, _)| upload);
+        upload.is_some_and(|u| u.by.as_ref().is_none_or(|by| by.is_who(who)))
     }
 
     /// What the object of an upload is going to be called.
@@ -2581,7 +2592,13 @@ impl CompositionStore {
     /// `intent` is about to be given to the log and creates `object`. From
     /// here on the upload keeps it, whatever the answer (ADR-047 R3-6). It
     /// takes the place of one that a shard refused because it was split.
-    pub fn completion_sent(&self, upload_id: &str, object: CompositionId, intent: &WriteIntent) {
+    pub fn completion_sent(
+        &self,
+        upload_id: &str,
+        object: CompositionId,
+        intent: &WriteIntent,
+        rights: &RightsNote,
+    ) {
         if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
             self.sent_completions.lock().insert(object, false);
             upload.sent.retain(|s| s.object != object);
@@ -2590,6 +2607,7 @@ impl CompositionStore {
                 shard_id: intent.append.delta.shard_id,
                 seq: intent.perspective_seq,
                 intent: Some(intent.clone()),
+                rights: rights.clone(),
             });
         }
     }
@@ -3270,7 +3288,7 @@ mod tests {
             .unwrap();
         let intent = crate::log_bridge::any_intent();
         let seq = Some(intent.perspective_seq);
-        store.completion_sent(&upload, id, &intent);
+        store.completion_sent(&upload, id, &intent, &RightsNote::default());
         store.undo_finalize(&upload, id);
         store.drain_pending(id);
         assert!(matches!(
@@ -3308,7 +3326,12 @@ mod tests {
             busy,
             Err(CompositionError::MultipartNotFinalized(_))
         ));
-        store.completion_sent(&upload, id, &crate::log_bridge::any_intent());
+        store.completion_sent(
+            &upload,
+            id,
+            &crate::log_bridge::any_intent(),
+            &RightsNote::default(),
+        );
         store.undo_finalize(&upload, id);
         let other = begin("b", &both[..1]);
         assert!(matches!(other, Err(CompositionError::MultipartNotFound(_))));
@@ -3334,7 +3357,7 @@ mod tests {
         let id = finalize(None).unwrap();
         let intent = crate::log_bridge::any_intent();
         let seq = Some(intent.perspective_seq);
-        store.completion_sent(&upload, id, &intent);
+        store.completion_sent(&upload, id, &intent, &RightsNote::default());
         store.undo_finalize(&upload, id);
         assert!(changed(finalize(None)));
 

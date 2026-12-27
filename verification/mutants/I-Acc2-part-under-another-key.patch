@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1447,7 +1447,7 @@
+@@ -1463,7 +1463,7 @@
              .filter(|ns| same_tenant(ns.tenant_id, upload.who.tenant()))
              .filter(|_| {
                  let name = self.compositions.upload_name(&upload.id);
 -                upload.name.is_none() || upload.name == name
 +                name.is_some() || upload.name.is_none() // MUTANT
              })
+             .filter(|_| self.compositions.started_upload(&upload.who, &upload.id))
              .map(|_| upload.id.as_str())
-             .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))

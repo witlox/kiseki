@@ -1,0 +1,14 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
+@@ -264,6 +264,11 @@
+                     inline_threshold = self.inline_threshold,
+                     "gateway write: inline path (staged for delta)",
+                 );
++                if let Some(store) = &self.small_store {
++                    if !self.decrypt_cache.lock().is_enabled() {
++                        let _ = store.put(&chunk_id.0, &env_bytes);
++                    }
++                }
+                 inline_payloads.push((chunk_id, env_bytes));
+                 staged.push(None);
+             } else {

@@ -3738,7 +3738,12 @@ mod tests {
         let ns = NamespaceId(uuid::Uuid::from_u128(2));
         let id = CompositionId(uuid::Uuid::from_u128(7));
         let upload = store.start_multipart(ns).unwrap();
-        store.completion_sent(&upload, id, &crate::log_bridge::any_intent());
+        store.completion_sent(
+            &upload,
+            id,
+            &crate::log_bridge::any_intent(),
+            &RightsNote::default(),
+        );
         let seen = |at: u64| {
             let stored = store.with_storage_locked(|s| s.last_applied_seq(shard).unwrap());
             assert_eq!(stored.0, at);
@@ -5317,7 +5322,12 @@ mod tests {
         // ADR-047 R3-6: so are completions that were refused, and not held.
         let upload = store.start_multipart(ns).unwrap();
         for id in [ids[2], not_in_base] {
-            store.completion_sent(&upload, id, &crate::log_bridge::any_intent());
+            store.completion_sent(
+                &upload,
+                id,
+                &crate::log_bridge::any_intent(),
+                &RightsNote::default(),
+            );
         }
         let shard = ShardId(uuid::Uuid::from_u128(1));
         let mut h = CompositionHydrator::new(Arc::clone(&store), shard)

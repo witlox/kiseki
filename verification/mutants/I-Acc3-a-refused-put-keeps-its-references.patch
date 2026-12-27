@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
+@@ -186,7 +186,6 @@
+             // increments exactly once.
+             let place = self.placement_of(&chunk_id);
+             if let Ok(Some(_)) = self.chunks.try_increment_at(&chunk_id, &place).await {
+-                hits.ids.push(chunk_id);
+                 landed.push(ChunkLanded {
+                     place,
+                     id: chunk_id,

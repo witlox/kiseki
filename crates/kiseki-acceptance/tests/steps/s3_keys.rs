@@ -591,6 +591,67 @@ async fn then_all_changes(w: &mut KisekiWorld) {
     on_each_mount(w, SOON, now, on_the_mount).await;
 }
 
+#[when("the tenant's admin lets anyone read that bucket and add to it, and no more")]
+async fn when_added(w: &mut KisekiWorld) {
+    set_rights(w, "allow anyone pass,read,add this,files,directories\n");
+}
+
+#[when("the tenant's admin lets anyone write there, and no longer add")]
+async fn when_written(w: &mut KisekiWorld) {
+    set_rights(w, "allow anyone pass,read,write this,files,directories\n");
+}
+
+/// A node refuses this.
+fn refuses(w: &KisekiWorld, node: u64, request: (&str, &str, Option<&str>)) {
+    let (status, told) = curl(w, node, Some(parts(&w.s3_keys.keys[0])), request);
+    let (method, path, _) = request;
+    assert_eq!(status, 403, "node {node}: {method} {path}: {told}");
+    assert!(told.contains("AccessDenied"), "node {node}: {told}");
+}
+
+#[then("within 60 seconds every node takes new objects, and refuses to replace one")]
+async fn then_only_added(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let object = format!("{bucket}/k");
+    for node in NODES {
+        // Until the node has the new list, this changes nothing: it is the same content.
+        let replace = ("PUT", object.as_str(), Some(CONTENT));
+        curl_until(w, node, key, replace, (403, RIGHTS_COUNT)).await;
+        // Who may add may know that the name is taken.
+        let (status, told) = curl(w, node, key, ("CREATE", &object, Some("another")));
+        assert_eq!(status, 412, "node {node}: {told}");
+        refuses(w, node, ("POST", &format!("{object}?uploads"), None));
+        let new = format!("{bucket}/new-{node}");
+        curl_until(w, node, key, ("PUT", &new, Some("new")), (200, SOON)).await;
+        let upload = format!("{bucket}/upload-{node}?uploads");
+        curl_until(w, node, key, ("POST", &upload, None), (200, SOON)).await;
+    }
+    let read = curl_until(w, 1, key, ("GET", &object, None), (200, SOON)).await;
+    assert_eq!(read, CONTENT);
+}
+
+#[then("within 60 seconds every node replaces that object, and takes no new one")]
+async fn then_only_written(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let object = format!("{bucket}/k");
+    for node in NODES {
+        let content = format!("from node {node}");
+        let replace = ("PUT", object.as_str(), Some(content.as_str()));
+        curl_until(w, node, key, replace, (200, RIGHTS_COUNT)).await;
+        let new = format!("{bucket}/late-{node}");
+        refuses(w, node, ("PUT", &new, Some("new")));
+        refuses(w, node, ("CREATE", &new, Some("new")));
+        refuses(w, node, ("CREATE", &object, Some("new")));
+        refuses(w, node, ("POST", &format!("{new}?uploads"), None));
+        // It was made with the list of its time, and goes on by that one.
+        let made = format!("{bucket}/new-{node}");
+        refuses(w, node, ("PUT", &made, Some("another")));
+        curl_until(w, node, key, ("GET", &new, None), (404, SOON)).await;
+    }
+}
+
 #[then("within 60 seconds every node hides the object, and refuses a listing")]
 async fn then_hidden(w: &mut KisekiWorld) {
     let key = Some(parts(&w.s3_keys.keys[0]));

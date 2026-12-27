@@ -15,9 +15,11 @@ use kiseki_log::error::LogError;
 use kiseki_log::traits::LogOps;
 
 use super::{
-    composition_error, gateway_read_retry_budget, same_tenant, unconfirmed_namespace,
+    append_error, composition_error, gateway_read_retry_budget, same_tenant, unconfirmed_namespace,
     InMemoryGateway, NOT_MAPPED,
 };
+
+const RIGHTS_BARRIER: &str = "ADR-059: rights barrier";
 use crate::error::GatewayError;
 use crate::ops::path_fits;
 
@@ -136,8 +138,6 @@ impl InMemoryGateway {
     /// refuses if it does not have it now. Then the control plane is asked and the
     /// names are routed anew.
     ///
-    /// No operation calls it yet: the step that decides does (ADR-059, step 3e).
-    ///
     /// # Errors
     /// `ServiceUnavailable` if that takes longer than a read may, or the
     /// tenant's key is missing, or this node does not know the namespace as one of
@@ -180,39 +180,45 @@ impl InMemoryGateway {
                     )
                 }
             });
+            let mut refused = None;
             for (keys, answer) in join_all(asked).await {
-                if answer? {
-                    left.retain(|key| !keys.contains(key));
+                match answer? {
+                    None => left.retain(|key| !keys.contains(key)),
+                    gone => refused = gone,
                 }
             }
-            if left.is_empty() {
+            let Some(refused) = refused else {
                 return Ok(());
+            };
+            // Without a map there is no other shard to ask, and none will come.
+            if !self.has_shard_map() {
+                return Err(append_error(RIGHTS_BARRIER, &refused));
             }
             self.await_new_map(deadline).await?;
         }
     }
 
-    /// One shard's part. `false`: it does not have one of the keys.
+    /// One shard's part. `Some`: how it said that it does not have one of the keys.
     async fn await_rights_of(
         &self,
         log: &(dyn LogOps + Send + Sync),
         shard: ShardId,
         keys: &[[u8; 32]],
         deadline: std::time::Instant,
-    ) -> Result<bool, GatewayError> {
-        let gone = std::sync::atomic::AtomicBool::new(false);
+    ) -> Result<Option<LogError>, GatewayError> {
+        let gone = std::sync::Mutex::new(None);
         let ask = || async {
             match log.rights_barrier(shard, keys).await {
-                Err(LogError::KeyOutOfRange(_) | LogError::ShardNotFound(_)) => {
-                    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(e @ (LogError::KeyOutOfRange(_) | LogError::ShardNotFound(_))) => {
+                    *gone.lock().lock_or_die("rights.gone") = Some(e);
                     Ok(SequenceNumber(0))
                 }
                 answer => answer,
             }
         };
-        let what = "ADR-059: rights barrier";
-        self.await_applied(shard, deadline, what, ask).await?;
-        Ok(!gone.into_inner())
+        self.await_applied(shard, deadline, RIGHTS_BARRIER, ask)
+            .await?;
+        Ok(gone.into_inner().lock_or_die("rights.gone"))
     }
 
     /// A shard was split or merged, and this node's map does not say so.
@@ -226,6 +232,9 @@ impl InMemoryGateway {
             self.confirm_control_now(control.as_ref(), deadline).await?;
         }
         // The map follows the log: the shard knows before the control plane does.
-        self.pause_before_again(deadline).await
+        self.pause_before_again(deadline).await.map_err(|_| {
+            let why = "this node does not know yet which shard has the name";
+            GatewayError::ServiceUnavailable(why.into())
+        })
     }
 }

@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 172cfc0a..a085d559 100644
+index f9911d87..b4c55b46 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1694,6 +1694,12 @@ impl InMemoryGateway {
+@@ -2187,6 +2187,12 @@ impl InMemoryGateway {
          env: &envelope::Envelope,
      ) -> Result<(Vec<u8>, std::time::Instant), GatewayError> {
          use kiseki_crypto::object_key::{open_object, unwrap_object_secret, wrapped_secret_epoch};
@@ -15,7 +15,11 @@ index 172cfc0a..a085d559 100644
          if chunk.wrapped_secret.is_empty() {
              return Err(GatewayError::Upstream(format!(
                  "chunk {:?} has no wrapped secret; only ADR-003 Rev 2 data is readable (GH #332)",
-@@ -3177,13 +3183,9 @@ impl InMemoryGateway {
+diff --git a/crates/kiseki-gateway/src/mem_gateway/seal.rs b/crates/kiseki-gateway/src/mem_gateway/seal.rs
+index 432ea80b..4ad83708 100644
+--- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
+@@ -140,13 +140,9 @@ impl InMemoryGateway {
              // seal + write_chunk path.
  
              let encrypt_started = std::time::Instant::now();

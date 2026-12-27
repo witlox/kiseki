@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5638,7 +5638,7 @@
+             let comp_id = match comp_id {
+                 Ok(id) => id,
+                 Err(e) => {
+-                    hits.give_up().await;
++                    hits.keep();
+                     return Err(e);
+                 }
+             };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/rights.rs
+@@ -191,7 +191,7 @@
+                 return Ok(());
+             };
+             // Without a map there is no other shard to ask, and none will come.
+-            if !self.has_shard_map() {
++            if !self.has_shard_map() && false {
+                 return Err(append_error(RIGHTS_BARRIER, &refused));
+             }
+             self.await_new_map(deadline).await?;

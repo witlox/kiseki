@@ -11,9 +11,9 @@ use kiseki_composition::rights::{JudgedBy, RightsNote};
 
 use super::asked::Counts;
 use super::judge::{Judge, Verdict, Wants};
-use super::{gateway_read_retry_budget, InMemoryGateway};
+use super::{gateway_read_retry_budget, same_tenant, InMemoryGateway};
 use crate::error::GatewayError;
-use crate::ops::FileRef;
+use crate::ops::{FileRef, Upload, WriteRequest};
 
 /// What a change that may be made was judged by.
 pub(super) struct Allowed {
@@ -24,6 +24,11 @@ pub(super) struct Allowed {
 /// The answer to whoever may not know that a thing is there: as if it were not.
 fn nothing_there() -> GatewayError {
     GatewayError::NotFound("nothing has the name".into())
+}
+
+fn no_namespace(id: NamespaceId) -> GatewayError {
+    let missing = kiseki_composition::CompositionError::NamespaceNotFound(id);
+    GatewayError::NamespaceNotFound(missing.to_string())
 }
 
 /// By when a judgement has to be there. What a change is judged by does not become
@@ -249,5 +254,109 @@ impl InMemoryGateway {
             judged_by,
             ..RightsNote::default()
         })
+    }
+
+    /// Whether `who` may store an object under `name`, whatever has it now, and what
+    /// its Create says of rights. If the log takes it only where nothing is
+    /// (`condition`), it makes something, and is no new content.
+    ///
+    /// A refusal does not say what is there (`I-Acc5`: for a PUT it is always 403).
+    ///
+    /// # Errors
+    /// `AccessDenied`. `ServiceUnavailable`: this node cannot tell.
+    pub(super) async fn rights_to_store(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+        name: &str,
+        condition: NameCondition,
+    ) -> Result<RightsNote, GatewayError> {
+        // A PUT is acknowledged before it is in the log, so I-V3's barrier is not
+        // enough of an answer, and more than is needed.
+        self.await_rights_barrier(who.tenant(), namespace, name)
+            .await?;
+        self.may_store(who, namespace, name, condition).await
+    }
+
+    /// The same, for a caller that has met the barrier.
+    async fn may_store(
+        &self,
+        who: &Requester,
+        namespace: NamespaceId,
+        name: &str,
+        condition: NameCondition,
+    ) -> Result<RightsNote, GatewayError> {
+        let wants = if condition == NameCondition::Absent {
+            Wants::Create
+        } else {
+            Wants::Store
+        };
+        let allowed = self.may_change(who, namespace, FileRef::Name(name), wants);
+        let Some(allowed) = allowed.await? else {
+            return Ok(RightsNote::default());
+        };
+        Ok(RightsNote {
+            list: super::made::list_of_new(who, &allowed, false, condition)?,
+            judged_by: self.positions(&allowed, false)?,
+            ..RightsNote::default()
+        })
+    }
+
+    /// Whether whoever started `upload` may still complete it. A part, or an end of
+    /// the upload, changes nothing that others see, so what this node has at hand
+    /// says yes. Only after the barrier it says no.
+    pub(super) async fn rights_to_go_on(&self, upload: &Upload) -> Result<(), GatewayError> {
+        let Some(name) = self.compositions.upload_name(&upload.id) else {
+            return Ok(());
+        };
+        let (who, namespace) = (&upload.who, upload.namespace_id);
+        let at_hand = self.may_store(who, namespace, &name, NameCondition::Any);
+        if at_hand.await.is_ok() {
+            return Ok(());
+        }
+        self.rights_to_store(who, namespace, &name, NameCondition::Any)
+            .await
+            .map(|_| ())
+    }
+
+    /// Whether this write may be made, and what its Create says of rights. It meets
+    /// the floor that such a write needs.
+    pub(super) async fn rights_of_write(
+        &self,
+        req: &WriteRequest,
+        condition: NameCondition,
+        decoupled: bool,
+    ) -> Result<RightsNote, GatewayError> {
+        let namespace = req.namespace_id;
+        match (&req.continues, &req.name) {
+            // The log knows the file, and its list stays.
+            (Some(next), _) => self.rights_to_write(&req.who, namespace, next.file).await,
+            // I-V1: this node judges a condition too, so that a write that cannot get
+            // the name stores nothing. A PUT of the name that was acknowledged before
+            // it, and enters the log after it, would take the name back. As for a
+            // delete, that PUT may be on a shard this node has not heard of.
+            (None, Some(name)) if !decoupled => {
+                if !self.await_floor_of_now(namespace).await? {
+                    // Confirmed unknown: the answer `create` gives without a condition.
+                    return Err(no_namespace(namespace));
+                }
+                self.may_store(&req.who, namespace, name, condition).await
+            }
+            // A name that is a directory's is judged by this, too.
+            (None, Some(name)) => {
+                let here = || {
+                    let ns = self.compositions.namespace(namespace);
+                    ns.is_some_and(|ns| same_tenant(ns.tenant_id, req.who.tenant()))
+                };
+                // It may have been made on another node just now. If not, the answer is
+                // that of another tenant's namespace (I-T1).
+                if !here() && (!self.await_floor_of_now(namespace).await? || !here()) {
+                    return Err(no_namespace(namespace));
+                }
+                self.rights_to_store(&req.who, namespace, name, condition)
+                    .await
+            }
+            (None, None) => Ok(RightsNote::default()),
+        }
     }
 }

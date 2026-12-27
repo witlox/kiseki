@@ -182,6 +182,28 @@ async fn a_change_says_what_it_was_judged_by() {
     assert_eq!(shards(&by), all);
     let above = shard_of(&gw, d);
 
+    // Objects, however they are sent.
+    let mut shards_of_objects = std::collections::HashSet::new();
+    for n in 0..40 {
+        let name = format!("d/object-{n}");
+        let id = if n % 2 == 0 {
+            put(&gw, &name).await
+        } else {
+            let whom = Requester::unidentified(TENANT);
+            let upload = gw.start_multipart(&whom, NS, &name).await.unwrap();
+            gw.upload_part(&upload, 1, b"part").await.unwrap();
+            gw.complete_multipart(&upload, Some(&name)).await.unwrap()
+        };
+        nfs.lookup_by_name(&name).await.unwrap().unwrap();
+        let (stored, by) = judged_by(&name);
+        assert_eq!((stored, shards(&by)), (id, vec![above]), "{name}");
+        shards_of_objects.insert((n % 2, shard_of(&gw, id)));
+        if shards_of_objects.len() > 3 {
+            break;
+        }
+    }
+    assert!(shards_of_objects.len() > 3, "all in one shard");
+
     // Each file, whatever shard it is in itself.
     let mut elsewhere = None;
     for n in 0..40 {
@@ -1184,6 +1206,23 @@ async fn a_node_with_an_old_map_asks_the_shard_that_has_the_name_now() {
     gw.await_rights_barrier(TENANT, NS, "f").await.unwrap();
     // Asked for that, and not for every change.
     assert_eq!(control.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A gateway without a shard map has one shard, and no news of another will come. What
+/// that shard says of a key that is not its own is the answer, at once (ADV-033-3).
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_map_the_shards_refusal_is_the_answer() {
+    let cluster = Cluster::new();
+    let gw = cluster.live();
+    gw.clear_shard_map();
+    (cluster.log).update_shard_range(HOME, [0; 32], [0; 32]);
+    for refused in [
+        gw.await_rights_barrier(TENANT, NS, "f").await,
+        gw.write(write(Some("f"), WriteSurface::S3)).await.map(drop),
+    ] {
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("key out of range"), "{refused}");
+    }
 }
 
 /// @lemma I-Acc3. ADR-059 D7: a directory shuts people out of what is below it, and that

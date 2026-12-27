@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5643,7 +5643,6 @@
+                 }
+             };
+             if !held {
+-                hits.keep(); // The row is stored.
+             }
+             // The four params for the Raft delta are knowable without
+             // re-reading the composition we just wrote: shard_id and

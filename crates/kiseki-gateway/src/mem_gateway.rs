@@ -188,12 +188,14 @@ use crate::ops::{
 };
 use judge::Wants;
 use kiseki_common::locks::LockOrDie;
+use seal::Sealed;
 
 mod asked;
 mod changes;
 pub mod judge;
 mod made;
 pub mod rights;
+mod seal;
 pub mod unnamed;
 pub use unnamed::UnnamedObject;
 
@@ -388,8 +390,8 @@ use kiseki_composition::multipart::MultipartState;
 enum Completion {
     /// Nothing: that one made this object.
     Done(kiseki_common::ids::CompositionId),
-    /// Send what that one sent.
-    Repeat(Box<kiseki_log::intent::WriteIntent>),
+    /// Send what that one sent, if it may still say what it says about rights.
+    Repeat(Box<kiseki_composition::multipart::SentCompletion>),
     /// Write the object.
     New,
 }
@@ -1436,9 +1438,11 @@ impl InMemoryGateway {
             .namespace(namespace_id)
             .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
             .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
+        self.rights_to_store(who, namespace_id, name, NameCondition::Any)
+            .await?;
         let id = self
             .compositions
-            .start_upload(namespace_id, name)
+            .start_upload(who, namespace_id, name)
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
         Ok(Upload {
             who: who.clone(),
@@ -1449,7 +1453,8 @@ impl InMemoryGateway {
     }
 
     /// The id of `upload`, if it is open in that namespace, under that name,
-    /// and the namespace is that tenant's (I-T1, ADR-058 D6, ADR-059 D6).
+    /// whoever asks started it, and the namespace is that tenant's (I-T1, ADR-058
+    /// D6, ADR-059 D6).
     fn own_upload<'a>(&self, upload: &'a Upload) -> Result<&'a str, GatewayError> {
         let open_in = self.compositions.multipart_namespace(&upload.id);
         open_in
@@ -1460,6 +1465,7 @@ impl InMemoryGateway {
                 let name = self.compositions.upload_name(&upload.id);
                 upload.name.is_none() || upload.name == name
             })
+            .filter(|_| self.compositions.started_upload(&upload.who, &upload.id))
             .map(|_| upload.id.as_str())
             .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {}", upload.id)))
     }
@@ -1472,6 +1478,7 @@ impl InMemoryGateway {
         data: &[u8],
     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
         let upload_id = self.own_upload(upload)?;
+        self.rights_to_go_on(upload).await?;
         // As S3 has it, for every surface.
         if !(1..=10_000).contains(&part_number) {
             return Err(GatewayError::InvalidArgument(
@@ -1567,10 +1574,6 @@ impl InMemoryGateway {
                 self.compositions
                     .seal_name(ns_id, n, key.as_ref())
                     .map_err(|e| name_error(&e))?;
-                // As a PUT: the name may be a directory's on another node.
-                if self.may_have_directories(ns_id)? && !self.await_posix_read_floor(ns_id).await? {
-                    return Err(GatewayError::NamespaceNotFound(ns_id.0.to_string()));
-                }
                 Some(key)
             }
             None => None,
@@ -1582,7 +1585,7 @@ impl InMemoryGateway {
             .compositions
             .begin_completion(upload_id, name, listed.as_deref());
         let (parts, tried) = begun.map_err(|e| name_error(&e))?;
-        let sent = match self.settle_completion(upload_id, tried).await? {
+        let mut sent = match self.settle_completion(upload_id, tried).await? {
             Completion::Done(id) => {
                 self.compositions
                     .retire_multipart(upload_id, MultipartState::InProgress);
@@ -1594,11 +1597,22 @@ impl InMemoryGateway {
         let rights = match name {
             Some(name) => {
                 let (who, ns) = (&upload.who, upload.namespace_id);
-                self.rights_of_new(who, ns, name, false, NameCondition::Any)
+                self.rights_to_store(who, ns, name, NameCondition::Any)
                     .await?
             }
             None => RightsNote::default(),
         };
+        // What was sealed cannot be changed. If it was judged by something else than
+        // this request, the log must not take it for this one (ADR-059 D7).
+        if let Some(old) = sent.take_if(|old| old.rights != rights) {
+            let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+            if self.end_completion(upload_id, &old, deadline).await? {
+                return Err(GatewayError::ServiceUnavailable(
+                    "the completion before this one was just applied".into(),
+                ));
+            }
+        }
+        let sent = sent.and_then(|sent| sent.intent);
 
         let relied_since = Stopwatch::start();
         // Wherever the parts were sent: this is what the row will say.
@@ -1774,7 +1788,7 @@ impl InMemoryGateway {
                     let sealed = log.seal_intent(intent).await;
                     let sealed = sealed.map_err(|e| append_error("multipart intent", &e))?;
                     self.compositions
-                        .completion_sent(upload_id, comp_id, &sealed);
+                        .completion_sent(upload_id, comp_id, &sealed, rights);
                     Ok::<_, GatewayError>(sealed)
                 }
             };
@@ -1864,9 +1878,8 @@ impl InMemoryGateway {
                 self.compositions.completion_failed(upload_id, sent.object);
                 Ok(Completion::New)
             }
-            Outcome::Open => Ok(sent
-                .intent
-                .map_or(Completion::New, |i| Completion::Repeat(Box::new(i)))),
+            Outcome::Open if sent.intent.is_none() => Ok(Completion::New),
+            Outcome::Open => Ok(Completion::Repeat(Box::new(sent))),
         }
     }
 
@@ -1909,39 +1922,56 @@ impl InMemoryGateway {
     /// `NotFound` if there is no such upload, or it is complete;
     /// `ServiceUnavailable` while a try is open.
     pub async fn abort_multipart_internal(&self, upload: &Upload) -> Result<(), GatewayError> {
+        // It takes away only what the starter sent, so no right is asked (ADR-059 D6).
         let upload_id = self.own_upload(upload)?;
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
         for sent in self.compositions.completions_sent(upload_id) {
-            let mut given_up = false;
-            loop {
-                match self.outcome_of(&sent, deadline).await? {
-                    Outcome::Logged => {
-                        self.compositions
-                            .retire_multipart(upload_id, MultipartState::InProgress);
-                        return Err(GatewayError::NotFound(format!(
-                            "multipart upload is complete: {upload_id}"
-                        )));
-                    }
-                    Outcome::Never => break,
-                    Outcome::Open if std::time::Instant::now() >= deadline => {
-                        return Err(GatewayError::ServiceUnavailable(
-                            "a completion of this upload is not decided yet".into(),
-                        ))
-                    }
-                    Outcome::Open => {
-                        if !given_up {
-                            self.give_up(sent.shard_id, sent.seq, deadline).await;
-                            given_up = true;
-                        }
-                        tokio::time::sleep(POSIX_FLOOR_POLL_MAX).await;
-                    }
-                }
+            if self.end_completion(upload_id, &sent, deadline).await? {
+                self.compositions
+                    .retire_multipart(upload_id, MultipartState::InProgress);
+                return Err(GatewayError::NotFound(format!(
+                    "multipart upload is complete: {upload_id}"
+                )));
             }
-            self.compositions.completion_failed(upload_id, sent.object);
         }
         self.compositions
             .abort_multipart(upload_id)
             .map_err(|e| name_error(&e))
+    }
+
+    /// Give up the try `sent` of a completion, and wait until it cannot get into the
+    /// log any more. `true`: it is in there.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` if that is not decided by `deadline`.
+    async fn end_completion(
+        &self,
+        upload_id: &str,
+        sent: &kiseki_composition::multipart::SentCompletion,
+        deadline: std::time::Instant,
+    ) -> Result<bool, GatewayError> {
+        let mut given_up = false;
+        loop {
+            match self.outcome_of(sent, deadline).await? {
+                Outcome::Logged => return Ok(true),
+                Outcome::Never => {
+                    self.compositions.completion_failed(upload_id, sent.object);
+                    return Ok(false);
+                }
+                Outcome::Open if std::time::Instant::now() >= deadline => {
+                    return Err(GatewayError::ServiceUnavailable(
+                        "a completion of this upload is not decided yet".into(),
+                    ))
+                }
+                Outcome::Open => {
+                    if !given_up {
+                        self.give_up(sent.shard_id, sent.seq, deadline).await;
+                        given_up = true;
+                    }
+                    tokio::time::sleep(POSIX_FLOOR_POLL_MAX).await;
+                }
+            }
+        }
     }
 
     /// Attach a shared view store for staleness enforcement (I-K9).
@@ -3320,15 +3350,6 @@ impl InMemoryGateway {
         }
     }
 
-    /// Whether an object's name can be a directory's.
-    fn may_have_directories(
-        &self,
-        namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<bool, GatewayError> {
-        let may = self.compositions.may_have_directories(namespace_id);
-        may.map_err(|e| composition_error(&e))
-    }
-
     /// Whether this node has the row, for a caller that waited until its own
     /// change was applied. That is all it needs: asking the leader for a newer
     /// position could refuse an outcome that is known.
@@ -3615,7 +3636,8 @@ impl InMemoryGateway {
         }
     }
 
-    /// Give up the references of an object that a gateway without a log removed.
+    /// Give up the references of an object that a gateway without a log removed. With a
+    /// log, its shard counts them.
     async fn release_references(&self, released: &[kiseki_common::ids::ChunkId]) {
         for chunk_id in released {
             let _ = self.chunks.decrement_refcount(chunk_id).await;
@@ -3834,17 +3856,18 @@ impl InMemoryGateway {
         deadline: std::time::Instant,
     ) -> Option<kiseki_common::ids::ShardId> {
         use kiseki_log::error::LogError::KeyOutOfRange;
-        let mapped = || {
-            self.shard_map
-                .read()
-                .lock_or_die("mem_gateway.unknown")
-                .is_some()
-        };
-        if !matches!(refused, KeyOutOfRange(_)) || !mapped() {
+        if !matches!(refused, KeyOutOfRange(_)) || !self.has_shard_map() {
             return None;
         }
         self.pause_before_again(deadline).await.ok()?;
         self.shard_by(route).ok()
+    }
+
+    fn has_shard_map(&self) -> bool {
+        self.shard_map
+            .read()
+            .lock_or_die("mem_gateway.unknown")
+            .is_some()
     }
 
     fn shard_by(&self, route: &Route) -> Result<kiseki_common::ids::ShardId, GatewayError> {
@@ -4793,52 +4816,6 @@ impl GatewayOps for InMemoryGateway {
     }
 
     // I-L7: no object name in a span; spans reach the node's logs.
-    #[tracing::instrument(
-        skip(self, who, name),
-        fields(
-            tenant_id = %who.tenant().0,
-            namespace_id = %namespace_id.0,
-            composition_id = %composition_id.0,
-        ),
-    )]
-    async fn bind_object_name(
-        &self,
-        who: &Requester,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        name: &str,
-        composition_id: kiseki_common::ids::CompositionId,
-    ) -> Result<(), GatewayError> {
-        crate::ops::path_fits(name)?;
-        let tenant_id = who.tenant();
-        // Tenant guard mirrors lookup: refuse to bind a name when
-        // the composition belongs to a different tenant. Without
-        // this a misrouted CompleteMultipartUpload could let one
-        // tenant rebind another tenant's composition under its own
-        // bucket — defense in depth even if S3 routing is correct.
-        let comps = self.compositions.as_ref();
-        if let Ok(comp) = comps.get_written(composition_id) {
-            if !same_tenant(comp.tenant_id, tenant_id) {
-                tracing::warn!(
-                    expected_tenant = %tenant_id.0,
-                    actual_tenant = %comp.tenant_id.0,
-                    "gateway bind_object_name: tenant mismatch — refusing",
-                );
-                return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
-            }
-        }
-        let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
-            return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
-        };
-        comps
-            .bind_name(namespace_id, name, composition_id, key.as_ref())
-            .map_err(|e| {
-                tracing::warn!(error = %e, "gateway bind_object_name: bind_name failed");
-                name_error(&e)
-            })?;
-        tracing::debug!("gateway bind_object_name: bound");
-        Ok(())
-    }
-
     async fn current_name(
         &self,
         who: &Requester,
@@ -5400,40 +5377,6 @@ impl InMemoryGateway {
         let decoupled = req.surface.is_async_ack_eligible()
             && req.continues.is_none()
             && condition == NameCondition::Any;
-        // I-V1: this node judges it too, so that a write that cannot get the
-        // name stores nothing. On a store behind the log it would refuse, or
-        // send, the wrong ones: the shard leader's barrier comes first.
-        // The same for a name that may be a directory's, on any node, and for
-        // a write that has no sequence: a PUT of the name that was
-        // acknowledged before it, and enters the log after it, would take the
-        // name back.
-        let named = req.name.is_some() && req.continues.is_none();
-        let known = if named && !decoupled {
-            // As a delete: that PUT may be on a shard this node has not heard of.
-            self.await_floor_of_now(req.namespace_id).await?
-        } else if named && self.may_have_directories(req.namespace_id)? {
-            self.await_posix_read_floor(req.namespace_id).await?
-        } else {
-            true
-        };
-        if !known {
-            // Confirmed unknown: the answer `create` gives without a condition.
-            return Err(no_such_namespace());
-        }
-        let rights = match &req.name {
-            Some(name) if named => {
-                self.rights_of_new(&req.who, req.namespace_id, name, false, condition)
-                    .await?
-            }
-            // The log knows the file, and its list stays.
-            _ => match &req.continues {
-                Some(next) => {
-                    self.rights_to_write(&req.who, req.namespace_id, next.file)
-                        .await?
-                }
-                None => RightsNote::default(),
-            },
-        };
         // (B6: the conditional check used to live here in its own
         // composition-mutex critical section, then drop, then encrypt,
         // then re-acquire for create+bind_name. Two issues with that:
@@ -5448,48 +5391,6 @@ impl InMemoryGateway {
         // chunks are sent after the check. Conditional failures are the
         // minority path, so this is a fair trade for atomicity + one
         // fewer lock.)
-        let bytes_written = req.data.len() as u64;
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
-        self.bytes_written
-            .fetch_add(bytes_written, Ordering::Relaxed);
-        if let Some(c) = self
-            .chunk_write_bytes_metric
-            .read()
-            .lock_or_die("mem_gateway.chunk_write_bytes_metric")
-            .as_ref()
-        {
-            c.inc_by(bytes_written);
-        }
-
-        // Bug 4 fix: split payloads larger than MAX_PLAINTEXT_PER_CHUNK
-        // across multiple chunks. Smaller payloads (the common case)
-        // get a single-chunk composition, identical to the pre-fix
-        // shape. The 0-byte case yields a 1-chunk composition with an
-        // empty-payload chunk (POSIX `touch` / NFSv4 OPEN-CREATE).
-        let raw_pieces: Vec<&[u8]> = pieces_of(&req.data).collect();
-        let pieces_len = raw_pieces.len();
-
-        let mut landed: Vec<ChunkLanded> = Vec::with_capacity(pieces_len);
-        let relied_since = Stopwatch::start();
-        // Envelopes are staged here and sent once the write is known to go
-        // ahead, before anything in the log refers to them (I-L5).
-        //
-        // Staged envelopes alongside `landed`, indexed by piece. For
-        // dedup-hit chunks the slot is `None` (no write to issue).
-        let mut staged_envelopes: Vec<Option<envelope::Envelope>> = Vec::with_capacity(pieces_len);
-        // #129 — inline small-file ciphertexts collected during the
-        // per-piece loop. When non-empty these ride on the
-        // `AppendChunkAndDeltaRequest.inline_payloads` field; each
-        // replica's state-machine apply writes them to its local
-        // SmallObjectStore (ADR-022 rev-5) keyed by `chunk_id`
-        // (ADR-030 §2 canonical key). Multi-node-correct: a GET on
-        // any replica resolves the bytes from its local small store.
-        let mut inline_payloads_for_delta: Vec<(kiseki_common::ids::ChunkId, Vec<u8>)> = Vec::new();
-
-        // GH #109: no key, no write — inline pieces included. GH #332: no
-        // tenant keys, no write either.
-        let master_key = self.master_key()?;
-        let chunk_keys = self.chunk_keys(req.who.tenant()).await?;
         // I-L7: and no name key, no write, before any chunk is stored. The
         // namespace's owner is `req.who.tenant()` (checked above).
         let named = match (req.name.as_deref(), req.comp_id_override) {
@@ -5519,206 +5420,56 @@ impl InMemoryGateway {
             }
             (None, None) => None,
         };
-        // Each piece's secret wrapped under the tenant KEK, parallel to
-        // `landed`; it rides on the chunk reference (ADR-003 Rev 2).
-        let mut wrapped_secrets: Vec<Vec<u8>> = Vec::with_capacity(pieces_len);
-        for piece in raw_pieces {
-            // ADR-047 hot-path timer (per-piece chunk-id derivation —
-            // HMAC-SHA256, ~100 µs/64 KiB localhost). Guard form emits
-            // NO statement when `hot-path-trace` is OFF. The brief
-            // says this should cover only the `derive_chunk_id` call;
-            // since the guard lives until end-of-iter, we narrow the
-            // measured region with an explicit inner scope.
-            let (chunk_id, secret, wrapped) = {
-                kiseki_tracing::hot_timer_guard!(_ht_derive = "gw.derive_chunk_id");
-                self.chunk_identity(&chunk_keys, piece)?
-            };
-            wrapped_secrets.push(wrapped);
-
-            // Inline-eligibility is decided up front (hoisted from
-            // the inline branch below; routing-neutral — all pool
-            // inputs are loop-invariant). NOTE: the dedup preflight
-            // below must run for inline-bound pieces TOO — the
-            // adversary review of the #226 100k attempt refuted the
-            // "inline content never enters the chunk store" premise
-            // via the ADR-030 spillover arm in this very function
-            // (small tier over budget → inline-eligible bytes land in
-            // the chunk tier). Skipping the preflight then breaks
-            // refcount symmetry: a later inline comp referencing the
-            // same chunk_id never increments, and ITS delete
-            // decrements an unowned count → GC frees another
-            // object's data. A lock-free presence probe (bloom /
-            // negative cache) is the sanctioned way to cut this cost.
-            let piece_len = piece.len() as u64;
-            let pool_selector_ran = !pool_snapshot.is_empty();
-            let shard_inline_threshold = ns_for_pool.as_ref().map_or(self.inline_threshold, |ns| {
+        // The answer to whether this may be done at all, beside the sealing: neither
+        // has an effect that anybody sees. The sealing takes references on what is
+        // stored, and `hits` gives them back if this comes to nothing.
+        let may_inline = if pool_snapshot.is_empty() {
+            let limit = ns_for_pool.as_ref().map_or(self.inline_threshold, |ns| {
                 self.effective_inline_threshold(ns.shard_id)
             });
-            let inline_eligible = if pool_selector_ran {
-                pool_is_inline
-            } else {
-                piece_len <= shard_inline_threshold
-            };
-            let will_inline = pieces_len == 1 && inline_eligible && self.small_store.is_some();
-
-            // Dedup short-circuit: if the chunk already exists, skip
-            // the per-write HKDF + AEAD seal + nonce-RNG and just
-            // bump the refcount. `try_increment_if_exists` does this
-            // in ONE critical section (one SyncBridge round-trip)
-            // instead of the two-step `refcount` + `increment_refcount`
-            // pattern, which dominated the post-dedup-fix flamegraph.
-            //
-            // Also fixes the long-standing double-increment that
-            // happened in the legacy seal-then-dedup path: chunk
-            // store's `write_chunk` ALREADY increments on dedup
-            // (returns is_new=false); the gateway's `else` branch
-            // would then increment AGAIN. This pre-seal route
-            // increments exactly once.
-            let place = self.placement_of(&chunk_id);
-            if let Ok(Some(_)) = self.chunks.try_increment_at(&chunk_id, &place).await {
-                landed.push(ChunkLanded {
-                    place,
-                    id: chunk_id,
-                    // The tag is stored apart: as long as the plaintext.
-                    ciphertext_len: piece_len,
-                    in_chunk_store: true,
-                });
-                staged_envelopes.push(None);
-                continue;
-            }
-            // Either the chunk didn't exist (Ok(None)) or the
-            // try-increment errored — fall through to the normal
-            // seal + write_chunk path.
-
-            let encrypt_started = std::time::Instant::now();
-            let env = kiseki_crypto::object_key::seal_object(
-                &self.aead,
-                &master_key,
-                &chunk_id,
-                &secret,
-                piece,
-            )
-            .map_err(|e| {
-                tracing::warn!(?chunk_id, error = %e, "gateway write: seal_object failed");
-                GatewayError::Upstream(e.to_string())
-            })?;
-            self.observe_put_phase("encrypt", encrypt_started.elapsed());
-            let ciphertext_len = env.ciphertext.len() as u64;
-
-            // Inline path eligibility is per-chunk: a multi-chunk PUT
-            // never goes inline (each chunk is large by definition).
-            // Single-chunk PUTs ≤ inline_threshold still take the
-            // fast path so small-object storage is unchanged.
-            //
-            // ADR-048 §"Decision" + ADR-024 amendment §"three-tier"
-            // routing and the ADR-030 §3 per-shard threshold are
-            // decided in `will_inline` ABOVE the dedup preflight (so
-            // inline-bound pieces skip the global-mutex probe that
-            // can only miss for them).
-            let mut in_chunk_store = false;
-            // Try the inline (small-tier) path for single small pieces.
-            // ADR-030 spillover: if the small tier can't take it (system
-            // disk over budget / small/objects full), fall through to the
-            // chunk tier rather than failing the write — the small tier
-            // is an optimization, not the only home for the bytes.
-            let mut took_inline = false;
-            if will_inline {
-                // GH #196: postcard, not JSON. The inline path's
-                // `env_bytes` rides into SmallObjectStore AND fans
-                // out via the Raft delta; JSON used to inflate each
-                // ciphertext byte to ~4 chars + comma through
-                // `itoa::write` (~8% of node1 CPU on the 2026-06-03
-                // flamegraph). postcard is length-prefix + memcpy.
-                let env_bytes = postcard::to_stdvec(&env).map_err(|e| {
-                    tracing::warn!(?chunk_id, error = %e, "gateway write: inline encode failed");
-                    GatewayError::Upstream(e.to_string())
-                })?;
-                if self.decrypt_cache.lock().is_enabled() {
-                    // The ack-path `small_store.put` (the #212-timed
-                    // serial fsync) is gone: the durable copy rides
-                    // the delta (`inline_payloads_for_delta` below) —
-                    // EVERY replica's state-machine apply, leader
-                    // included, writes it to its local
-                    // SmallObjectStore under group commit (ADR-030
-                    // §2, keyed by `chunk_id`). Pre-apply
-                    // read-your-writes is served by the decrypt
-                    // cache: `piece` IS the full chunk plaintext (the
-                    // `pieces_len == 1` gate above), keyed exactly as
-                    // the GET cache hit expects.
-                    //
-                    // `to_vec` runs BEFORE taking the cache lock so
-                    // the memcpy never serializes concurrent GET
-                    // readers (same discipline as the GET miss path).
-                    let plaintext = piece.to_vec();
-                    let inline_cache_started = std::time::Instant::now();
-                    self.decrypt_cache
-                        .lock()
-                        .insert(chunk_id, plaintext, chunk_keys.not_after);
-                    self.observe_put_phase("inline_cache_insert", inline_cache_started.elapsed());
-                    tracing::debug!(
-                        ?chunk_id,
-                        inline_threshold = self.inline_threshold,
-                        "gateway write: inline path (cache insert + staged for delta)",
-                    );
-                    inline_payloads_for_delta.push((chunk_id, env_bytes));
-                    took_inline = true;
-                } else if let Some(ref store) = self.small_store {
-                    // KISEKI_DECRYPT_CACHE_TTL_MS=0 — `insert` above
-                    // would be a no-op, leaving async-ack inline PUTs
-                    // unreadable until the SM apply lands. Keep the
-                    // synchronous put: the operator chose zero
-                    // plaintext exposure over ack-path latency.
-                    let inline_put_started = std::time::Instant::now();
-                    let inline_put_res = store.put(&chunk_id.0, &env_bytes);
-                    self.observe_put_phase("inline_store_put", inline_put_started.elapsed());
-                    match inline_put_res {
-                        Ok(_) => {
-                            tracing::debug!(
-                                ?chunk_id,
-                                inline_threshold = self.inline_threshold,
-                                "gateway write: inline path (local put + staged for delta)",
-                            );
-                            // #129 — ALSO stage the inline ciphertext on
-                            // the delta so non-leader replicas write it
-                            // to their local SmallObjectStore via SM
-                            // apply (keyed by `chunk_id`, ADR-030 §2).
-                            inline_payloads_for_delta.push((chunk_id, env_bytes));
-                            took_inline = true;
-                        }
-                        Err(e) => {
-                            // Small tier full / over budget → spill to
-                            // the chunk tier (ADR-030 emergency response:
-                            // disable inline, route to data tier).
-                            tracing::warn!(
-                                ?chunk_id,
-                                error = %e,
-                                "gateway write: small tier rejected put — spilling to chunk tier",
-                            );
-                        }
-                    }
+            total_data_size <= limit
+        } else {
+            pool_is_inline
+        };
+        let (rights, sealed) = futures::future::join(
+            self.rights_of_write(&req, condition, decoupled),
+            self.seal_pieces(req.who.tenant(), &req.data, may_inline),
+        )
+        .await;
+        let (rights, mut sealed) = match (rights, sealed) {
+            (Ok(rights), Ok(sealed)) => (rights, sealed),
+            (Err(refused), sealed) => {
+                if let Ok(sealed) = sealed {
+                    sealed.hits.give_up().await;
                 }
+                return Err(refused);
             }
-            if took_inline {
-                // Inline tier: bytes ride the delta (and, cache
-                // enabled, sit in the decrypt cache for pre-apply
-                // reads); no chunk-fan needed.
-                staged_envelopes.push(None);
-            } else {
-                tracing::debug!(
-                    ?chunk_id,
-                    ciphertext_len,
-                    "gateway write: chunk path → staged",
-                );
-                in_chunk_store = true;
-                staged_envelopes.push(Some(env));
-            }
-            landed.push(ChunkLanded {
-                place,
-                id: chunk_id,
-                ciphertext_len,
-                in_chunk_store,
-            });
+            (Ok(_), Err(e)) => return Err(e),
+        };
+        self.keep_inline(&mut sealed)?;
+        let bytes_written = req.data.len() as u64;
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.bytes_written
+            .fetch_add(bytes_written, Ordering::Relaxed);
+        if let Some(c) = self
+            .chunk_write_bytes_metric
+            .read()
+            .lock_or_die("mem_gateway.chunk_write_bytes_metric")
+            .as_ref()
+        {
+            c.inc_by(bytes_written);
         }
+
+        let Sealed {
+            master_key,
+            chunk_keys,
+            relied_since,
+            mut hits,
+            landed,
+            wrapped_secrets,
+            staged: mut staged_envelopes,
+            inline_payloads: mut inline_payloads_for_delta,
+        } = sealed;
         let new_chunk_ids: Vec<kiseki_common::ids::ChunkId> = landed.iter().map(|l| l.id).collect();
 
         // GH #332: each reference carries its chunk's wrapped secret.
@@ -5884,7 +5635,17 @@ impl InMemoryGateway {
                 } else {
                     name_error(&e)
                 }
-            })?;
+            });
+            let comp_id = match comp_id {
+                Ok(id) => id,
+                Err(e) => {
+                    hits.give_up().await;
+                    return Err(e);
+                }
+            };
+            if !held {
+                hits.keep(); // The row is stored.
+            }
             // The four params for the Raft delta are knowable without
             // re-reading the composition we just wrote: shard_id and
             // tenant_id come from the namespace metadata snapshot we
@@ -6008,6 +5769,8 @@ impl InMemoryGateway {
                 })?;
             }
             self.observe_put_phase("chunk_write", chunk_write_started.elapsed());
+            // From here on the log may have it.
+            hits.keep();
             let keep_whole = || {
                 let (data, keys) = (&req.data, &chunk_keys);
                 self.keep_whole(relied_since, &landed, data, keys, &master_key, &pool)
@@ -6939,7 +6702,6 @@ mod chunking_tests {
             gw.start_multipart(&who, namespace, &too_long)
                 .await
                 .map(drop),
-            gw.bind_object_name(&who, namespace, &too_long, id).await,
             gw.change_name(&who, rename, &Sends::default()).await,
             gw.await_rights_barrier(tenant, namespace, &too_long).await,
         ] {
@@ -7569,6 +7331,7 @@ mod inline_ack_path_tests {
     #[derive(Default)]
     struct MemInlineStore {
         map: parking_lot::Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
+        full: std::sync::atomic::AtomicBool,
     }
 
     impl MemInlineStore {
@@ -7579,6 +7342,9 @@ mod inline_ack_path_tests {
 
     impl kiseki_common::inline_store::InlineStore for MemInlineStore {
         fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
             Ok(self.map.lock().insert(*key, data.to_vec()).is_none())
         }
         fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
@@ -7701,6 +7467,66 @@ mod inline_ack_path_tests {
             got, payload,
             "GET must resolve via the small-store inline hit"
         );
+    }
+
+    /// Nobody can tell what rights count.
+    struct NotKnown;
+
+    #[async_trait::async_trait]
+    impl rights::RightsSource for NotKnown {
+        async fn namespace(
+            &self,
+            _: OrgId,
+            _: NamespaceId,
+            _: std::time::Duration,
+        ) -> Result<rights::NamespaceNow, rights::RightsUnavailable> {
+            Err(rights::RightsUnavailable)
+        }
+
+        async fn new_namespace(
+            &self,
+            _: &Requester,
+        ) -> Result<rights::MayMake, rights::RightsUnavailable> {
+            Err(rights::RightsUnavailable)
+        }
+    }
+
+    /// A write that may not be made leaves nothing in the small store: nothing would
+    /// take it out again.
+    #[tokio::test]
+    async fn a_refused_put_leaves_nothing_in_the_small_store() {
+        let (gw, store, tenant, namespace) = build_gateway(std::time::Duration::ZERO).await;
+        gw.set_rights_source(Arc::new(NotKnown));
+        let put = gw.write(write_req(tenant, namespace, vec![1; 1024], "f"));
+        let refused = put.await;
+        assert!(matches!(refused, Err(GatewayError::ServiceUnavailable(_))));
+        assert_eq!(store.len(), 0);
+    }
+
+    /// ADR-030: what the small tier has no room for goes to the chunk tier.
+    #[tokio::test]
+    async fn a_full_small_store_sends_an_inline_put_to_the_chunks() {
+        let (gw, store, tenant, namespace) = build_gateway(std::time::Duration::ZERO).await;
+        store.full.store(true, Ordering::SeqCst);
+        let payload = vec![0xA5u8; 1024];
+        let put = gw.write(write_req(tenant, namespace, payload.clone(), "f"));
+        let id = put.await.unwrap().composition_id;
+        let chunk = gw.compositions.get(id).unwrap().chunks[0].chunk_id;
+        assert_eq!(gw.chunks.refcount(&chunk).await.unwrap(), 1);
+        assert_eq!(read_back(&gw, tenant, namespace, id, 1024).await, payload);
+    }
+
+    /// I-C2: each object that is stored has its own reference on a chunk that they share.
+    #[tokio::test]
+    async fn the_same_content_twice_has_two_references() {
+        let (gw, _, tenant, namespace) = build_gateway(std::time::Duration::ZERO).await;
+        for (name, count) in [("a", 1), ("b", 2)] {
+            let put = gw.write(write_req(tenant, namespace, vec![7; 8192], name));
+            let id = put.await.unwrap().composition_id;
+            let chunk = gw.compositions.get(id).unwrap().chunks[0].chunk_id;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(gw.chunks.refcount(&chunk).await.unwrap(), count);
+        }
     }
 
     /// Duplicate-content PUT stays idempotent: the second insert is a

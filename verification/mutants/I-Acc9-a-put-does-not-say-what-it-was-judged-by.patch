@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -297,7 +297,6 @@
+         };
+         Ok(RightsNote {
+             list: super::made::list_of_new(who, &allowed, false, condition)?,
+-            judged_by: self.positions(&allowed, false)?,
+             ..RightsNote::default()
+         })
+     }

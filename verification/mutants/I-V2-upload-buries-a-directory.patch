@@ -1,12 +1,28 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index f9911d87..dc0e2606 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1500,7 +1500,7 @@
-                     .seal_name(ns_id, n, key.as_ref())
-                     .map_err(|e| name_error(&e))?;
-                 // As a PUT: the name may be a directory's on another node.
--                if self.may_have_directories(ns_id)? && !self.await_posix_read_floor(ns_id).await? {
-+                if false { // MUTANT
-                     return Err(GatewayError::NamespaceNotFound(ns_id.0.to_string()));
-                 }
-                 Some(key)
+@@ -1438,8 +1438,8 @@ impl InMemoryGateway {
+             .namespace(namespace_id)
+             .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
+             .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
+-        self.rights_to_store(who, namespace_id, name, NameCondition::Any)
+-            .await?;
++        self.may_store(who, namespace_id, name, NameCondition::Any)
++            .await?; // MUTANT
+         let id = self
+             .compositions
+             .start_upload(who, namespace_id, name)
+diff --git a/crates/kiseki-gateway/src/mem_gateway/changes.rs b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+index 66ffa0b4..20b043c5 100644
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -279,7 +279,7 @@ impl InMemoryGateway {
+     }
+ 
+     /// The same, for a caller that has met the barrier.
+-    async fn may_store(
++    pub(super) async fn may_store(
+         &self,
+         who: &Requester,
+         namespace: NamespaceId,

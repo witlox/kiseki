@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1597,8 +1597,8 @@
+         let rights = match name {
+             Some(name) => {
+                 let (who, ns) = (&upload.who, upload.namespace_id);
+-                self.rights_to_store(who, ns, name, NameCondition::Any)
+-                    .await?
++                let _ = (who, ns, name);
++                RightsNote::default()
+             }
+             None => RightsNote::default(),
+         };

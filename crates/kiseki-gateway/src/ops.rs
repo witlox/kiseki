@@ -638,26 +638,6 @@ pub trait GatewayOps: Send + Sync {
         Ok(None)
     }
 
-    /// Bind `name` to an existing composition in the per-bucket name
-    /// index. Used by `CompleteMultipartUpload` so a multipart-
-    /// uploaded object is addressable by its URL key just like a
-    /// plain `PutObject`. Overwrites any existing binding for the
-    /// same name (the caller is responsible for conditional checks).
-    ///
-    /// Default: `Err(NotSupported)`.
-    async fn bind_object_name(
-        &self,
-        who: &Requester,
-        namespace_id: NamespaceId,
-        name: &str,
-        composition_id: CompositionId,
-    ) -> Result<(), GatewayError> {
-        let _ = (who, namespace_id, name, composition_id);
-        Err(GatewayError::OperationNotSupported(
-            "bind_object_name not supported".into(),
-        ))
-    }
-
     /// Delete a composition by name. Returns `true` if a binding
     /// existed (and was removed); `false` if the name wasn't bound.
     /// The underlying composition is also removed (chunk refcounts
@@ -1121,17 +1101,6 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     ) -> Result<Option<CompositionId>, GatewayError> {
         (**self)
             .lookup_object_by_name(who, namespace_id, name)
-            .await
-    }
-    async fn bind_object_name(
-        &self,
-        who: &Requester,
-        namespace_id: NamespaceId,
-        name: &str,
-        composition_id: CompositionId,
-    ) -> Result<(), GatewayError> {
-        (**self)
-            .bind_object_name(who, namespace_id, name, composition_id)
             .await
     }
     async fn delete_by_name(

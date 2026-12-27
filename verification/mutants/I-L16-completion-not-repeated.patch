@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 1c93cfa4..bb7086c9 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1796,7 +1796,7 @@ impl InMemoryGateway {
+@@ -1879,7 +1879,7 @@
+                 Ok(Completion::New)
              }
-             Outcome::Open => Ok(sent
-                 .intent
--                .map_or(Completion::New, |i| Completion::Repeat(Box::new(i)))),
-+                .map_or(Completion::New, |_| Completion::New)),
+             Outcome::Open if sent.intent.is_none() => Ok(Completion::New),
+-            Outcome::Open => Ok(Completion::Repeat(Box::new(sent))),
++            Outcome::Open => Ok(Completion::New),
          }
      }
  

@@ -4,9 +4,11 @@
 //! Finalized (visible to readers) or Aborted.
 
 use kiseki_common::ids::{ChunkId, CompositionId, ShardId};
+use kiseki_common::rights::Requester;
 use kiseki_log::intent::{PerspectiveSeq, WriteIntent};
 
 use crate::error::CompositionError;
+use crate::rights::RightsNote;
 
 /// Multipart upload state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -26,6 +28,8 @@ pub struct MultipartUpload {
     pub upload_id: String,
     /// What the object is going to be called.
     pub name: Option<String>,
+    /// Who started it. Nobody else goes on with it (ADR-059 D6).
+    pub by: Option<Requester>,
     /// Current state.
     pub state: MultipartState,
     /// Parts uploaded so far, in the order of their numbers, each number once.
@@ -52,6 +56,8 @@ pub struct SentCompletion {
     /// What was sent, as it was sealed, to send it again. `None` once a part
     /// was changed: the next completion is another write.
     pub intent: Option<WriteIntent>,
+    /// What `intent` says about rights.
+    pub rights: RightsNote,
 }
 
 /// A single part of a multipart upload.
@@ -75,6 +81,7 @@ impl MultipartUpload {
         Self {
             upload_id,
             name: None,
+            by: None,
             state: MultipartState::InProgress,
             parts: Vec::new(),
             object: None,

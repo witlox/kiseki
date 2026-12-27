@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1453,7 +1453,7 @@
-     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
+@@ -1480,7 +1480,7 @@
          let upload_id = self.own_upload(upload)?;
+         self.rights_to_go_on(upload).await?;
          // As S3 has it, for every surface.
 -        if !(1..=10_000).contains(&part_number) {
 +        if false {

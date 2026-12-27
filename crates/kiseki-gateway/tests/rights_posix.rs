@@ -422,6 +422,7 @@ async fn the_access_bits_are_the_rights() {
             lets(who("bob"), &[Right::Read], BELOW),
             lets(who("carol"), &[Right::Write, Right::Read], FILES),
             lets(who("dave"), &[Right::Delete, Right::Read], FILES),
+            makes("alice"),
         ],
         Source::Stored,
     )));
