@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/policy_text.rs
++++ b/crates/kiseki-control/src/policy_text.rs
+@@ -324,7 +324,7 @@
+ /// Why it is refused, for whoever wrote it.
+ pub fn read(text: &str, bucket: &str) -> Result<Policy, String> {
+     let too_long = || format!("a policy has at most {MAX_BYTES} bytes, white space aside");
+-    if text.len() > MAX_TEXT {
++    if text.len() > MAX_BYTES {
+         return Err(too_long());
+     }
+     let said: SaidPolicy = serde_json::from_str(text).map_err(|e| e.to_string())?;

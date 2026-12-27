@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use kiseki_common::ids::NamespaceId;
 use kiseki_common::rights::{
     entry_fault, maker_fault, AppliesTo, Entry, Right, Rights, Source, TenantRights, Who,
 };
@@ -12,6 +13,7 @@ use uuid::Uuid;
 use super::authz::require_tenant_admin;
 use super::control_service::{asked_namespace, control_actor, ControlGrpc};
 use crate::control_audit::{audited, ControlAuditAction};
+use crate::policy_text;
 use crate::rights::{RightsRegistry, Set};
 
 const RIGHTS: [(pb::Right, Right); 7] = [
@@ -189,6 +191,60 @@ impl ControlGrpc {
         });
         let change = change.await?.to_string();
         Ok(Response::new(pb::SetNamespaceRightsResponse { change }))
+    }
+
+    pub(super) async fn namespace_policy(
+        &self,
+        request: Request<pb::GetNamespacePolicyRequest>,
+    ) -> Result<Response<pb::GetNamespacePolicyResponse>, Status> {
+        let tenant = require_tenant_admin(&request)?;
+        let bucket = request.into_inner().bucket;
+        let registry = self.ready_rights().await?;
+        let set = registry.policy(tenant, NamespaceId::named(&bucket)).await?;
+        let (policy, change) = told(set);
+        let policy = policy.flatten().map(|p| policy_text::write(&p, &bucket));
+        Ok(Response::new(pb::GetNamespacePolicyResponse {
+            policy,
+            change,
+        }))
+    }
+
+    pub(super) async fn change_namespace_policy(
+        &self,
+        request: Request<pb::SetNamespacePolicyRequest>,
+    ) -> Result<Response<pb::SetNamespacePolicyResponse>, Status> {
+        use pb::set_namespace_policy_request::What;
+        let tenant = require_tenant_admin(&request)?;
+        let actor = control_actor(&request);
+        let req = request.into_inner();
+        let namespace = NamespaceId::named(&req.bucket);
+        let policy = match req.what {
+            Some(What::Policy(text)) => {
+                let policy = policy_text::read(&text, &req.bucket);
+                Some(policy.map_err(Status::invalid_argument)?)
+            }
+            Some(What::Remove(true)) => None,
+            _ => return Err(Status::invalid_argument("a policy is missing")),
+        };
+        let note = policy.as_ref().map(policy_text::note).unwrap_or_default();
+        let replaces = asked_replaces(&req.replaces)?;
+        let recorder = Arc::clone(self.require_audit("SetNamespacePolicy")?);
+        let registry = self.ready_rights().await?;
+        let action = ControlAuditAction::ChangePolicy {
+            tenant,
+            namespace,
+            remove: policy.is_none(),
+            by: None,
+        };
+        let change = audited(recorder, actor, action, move || async move {
+            let set = registry.set_policy(tenant, namespace, policy, replaces);
+            set.await
+        });
+        let change = change.await?.to_string();
+        Ok(Response::new(pb::SetNamespacePolicyResponse {
+            change,
+            note,
+        }))
     }
 
     pub(super) async fn tenant_rights(

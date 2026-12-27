@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -184,6 +184,7 @@
+         let set = self.set_for(tenant, namespace, sealed.as_ref()).await;
+         let set = set.map_err(|e| unavailable(tenant, Some(namespace), e))?;
+         let (rights, judged_by) = set.map(|set| set.what).unzip();
++        let rights = rights.map(|r: NamespaceRights| NamespaceRights { policy: None, ..r });
+         let (rights, source) = in_force(rights, self.unset(&state, tenant).await);
+         Ok(NamespaceNow {
+             rights,

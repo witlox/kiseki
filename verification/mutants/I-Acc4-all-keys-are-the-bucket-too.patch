@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -436,7 +436,7 @@
+                 right == Right::List || (right == Right::ChangeRights && name.is_empty())
+             }
+             Self::Exactly(n) => n == name,
+-            Self::StartingWith(p) => !name.is_empty() && name.starts_with(p.as_str()),
++            Self::StartingWith(p) => name.starts_with(p.as_str()),
+         }
+     }
+ 

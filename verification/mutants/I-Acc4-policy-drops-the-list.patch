@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -501,7 +501,7 @@
+                 "somebody else changed the rights of this bucket",
+             ));
+         }
+-        let list = set.what.list;
++        let list = Vec::new();
+         let rights = NamespaceRights { list, policy };
+         self.put(tenant, namespace, rights, Some(set.change)).await
+     }

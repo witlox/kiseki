@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -496,7 +496,7 @@
+                 "the bucket has no policy"
+             })
+         })?;
+-        if replaces.is_some_and(|seen| seen != set.change) {
++        if replaces.is_some_and(|_| false) {
+             return Err(Status::failed_precondition(
+                 "somebody else changed the rights of this bucket",
+             ));

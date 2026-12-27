@@ -145,6 +145,19 @@ pub enum ControlAuditAction {
         /// The namespace whose list it is. `None`: the tenant's own settings.
         namespace: Option<kiseki_common::ids::NamespaceId>,
     },
+    /// `SetNamespacePolicy` of this service, or the same over S3 (a policy change: what
+    /// narrows a bucket's rights; ADR-059 D9). Never whom or what it names.
+    ChangePolicy {
+        /// The tenant whose bucket it is.
+        tenant: OrgId,
+        /// The bucket.
+        namespace: kiseki_common::ids::NamespaceId,
+        /// Taken away, or set.
+        remove: bool,
+        /// Who does it, where the actor does not say: sealed under the tenant's key
+        /// (`I-Acc8`).
+        by: Option<String>,
+    },
     /// `ChangeIdentityProviders` (a policy change: whose word counts for who somebody
     /// is; ADR-059 D10). Never which provider.
     ChangeProviders {

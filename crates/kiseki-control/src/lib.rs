@@ -33,6 +33,7 @@ pub mod namespace;
 pub mod node_drain_kernel;
 pub mod node_lifecycle;
 pub mod policy;
+pub mod policy_text;
 pub mod replication;
 pub mod retention;
 pub mod rights;

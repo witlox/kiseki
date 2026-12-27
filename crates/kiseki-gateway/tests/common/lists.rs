@@ -8,7 +8,7 @@ use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::rights::{
-    AppliesTo, Entry, Identity, NamespaceRights, Requester, Right, Rights, Source, Who,
+    AppliesTo, Entry, Identity, NamespaceRights, Policy, Requester, Right, Rights, Source, Who,
 };
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
@@ -38,6 +38,7 @@ pub const SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
 #[derive(Default)]
 pub struct Kept {
     pub now: Mutex<Option<(Vec<Entry>, Source)>>,
+    pub policy: Mutex<Option<Policy>>,
     pub judged_by: Mutex<JudgedBy>,
     /// What happens elsewhere while the next one who asks is waiting.
     pub meanwhile: Mutex<Option<Elsewhere>>,
@@ -72,7 +73,10 @@ impl RightsSource for Kept {
         let now = self.now.lock().unwrap().clone();
         let (list, source) = now.ok_or(RightsUnavailable)?;
         Ok(NamespaceNow {
-            rights: NamespaceRights { list, policy: None },
+            rights: NamespaceRights {
+                list,
+                policy: self.policy.lock().unwrap().clone(),
+            },
             source,
             judged_by: self.judged_by.lock().unwrap().clone(),
         })

@@ -311,6 +311,9 @@ kiseki-admin rights show <bucket>
 kiseki-admin rights set <bucket> <file>
 kiseki-admin rights show --tenant
 kiseki-admin rights set --tenant <file>
+kiseki-admin rights policy show <bucket>
+kiseki-admin rights policy set <bucket> <file>
+kiseki-admin rights policy remove <bucket>
 ```
 
 Who may do what inside a tenant
@@ -379,8 +382,47 @@ were made over S3 since names are kept. A server of a single node can keep neith
 settings nor names: there everybody in a tenant may make buckets, and `ListBuckets` shows
 those made since it started.
 
+**A bucket policy only narrows what the list gives, which differs from AWS**, where one can also
+give rights. So a policy that was written for AWS may let fewer people in here. Both have to
+allow a request, whether it comes over S3, NFS, a mount or the native API. A bucket without a
+policy has no further limit.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Principal": "*", "Action": "s3:*",
+     "Resource": ["arn:aws:s3:::lab", "arn:aws:s3:::lab/*"]},
+    {"Effect": "Deny", "Principal": {"Kiseki": "group/https://idp.example#interns"},
+     "Action": "s3:GetObject", "Resource": "arn:aws:s3:::lab/patients/*"}
+  ]
+}
+```
+
+- A statement that denies wins. Otherwise one has to allow, so a policy that only denies
+  lets nobody in.
+- `Principal` is `"*"`, for anyone in the tenant, or `{"Kiseki": [...]}` with `every`,
+  `identity/ISSUER#SUBJECT` or `group/ISSUER#NAME`. Nobody here is a principal of AWS.
+- `Action` is `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`,
+  `kiseki:ChangeRights`, or `s3:*` or `*` for all of them.
+- `Resource` is the bucket or keys in it, with `*` only at the end. `s3:ListBucket` on the
+  bucket is for all directories in it, and on keys for the directories among them, whose names
+  end with a slash. As in AWS, `lab/*` is not the bucket itself: without `lab` nobody lists its
+  root or changes its rights.
+- `s3:GetObject` is about content. Size, time and type of an object are also for whoever may
+  list its directory, over S3 too, where AWS refuses the `HEAD`.
+- **A statement that denies counts for every request without an identity too**, whomever it
+  names: over NFS, with a long-lived access key, and with a certificate but no token. `set`
+  says whom a policy shuts out.
+- What is not understood is refused, and the answer names it: `Condition`, `NotPrincipal`,
+  `NotAction`, `NotResource`, an action that Kiseki does not have. Nothing is left out silently.
+- At most 20 KiB, white space aside, and 100 statements. The bucket needs a list first.
+- `show` prints what `set` reads, or with `--json` the last change besides. `set` takes the
+  place of whatever policy is there, and leaves the list. The tenant's admin can always
+  change both.
+
 Only the tenant's own admin may use these commands. A change is in the audit log, with
-the bucket and without whom the list names. They take the same options as `access-key`.
+the bucket and without whom the list or the policy names. They take the same options as `access-key`.
 
 ### tenant
 

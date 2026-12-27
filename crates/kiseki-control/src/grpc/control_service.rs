@@ -998,6 +998,22 @@ impl ControlService for ControlGrpc {
         self.change_namespace_rights(request).await
     }
 
+    async fn get_namespace_policy(
+        &self,
+        request: Request<pb::GetNamespacePolicyRequest>,
+    ) -> Result<Response<pb::GetNamespacePolicyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetNamespacePolicy");
+        self.namespace_policy(request).await
+    }
+
+    async fn set_namespace_policy(
+        &self,
+        request: Request<pb::SetNamespacePolicyRequest>,
+    ) -> Result<Response<pb::SetNamespacePolicyResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetNamespacePolicy");
+        self.change_namespace_policy(request).await
+    }
+
     async fn get_tenant_rights(
         &self,
         request: Request<pb::GetTenantRightsRequest>,

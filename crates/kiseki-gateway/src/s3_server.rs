@@ -1578,7 +1578,9 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
     StatusCode::OK.into_response()
 }
 
-/// AWS's rules for a new bucket's name. One that exists under another name is served.
+/// AWS's rules for a new bucket's name, and no UUID: the control plane takes that for a
+/// namespace's id, so the admin could not say which rights the bucket has. One that exists
+/// under another name is served.
 fn is_bucket_name(name: &str) -> bool {
     let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     let bytes = name.as_bytes();
@@ -1589,6 +1591,7 @@ fn is_bucket_name(name: &str) -> bool {
             .flatten()
             .all(|c| plain(*c))
         && !name.contains("..")
+        && uuid::Uuid::parse_str(name).is_err()
 }
 
 /// `DELETE /<bucket>`: whoever may is told that it is not built.
@@ -2127,6 +2130,7 @@ mod tests {
             "-ab",
             "ab.",
             "a..b",
+            "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
             "a%20b",
         ] {
             let told = status(bad.to_owned()).await;

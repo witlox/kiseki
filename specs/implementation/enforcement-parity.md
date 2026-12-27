@@ -20318,3 +20318,53 @@ is half made"), so the first shard answered no read until node-3 was back. The s
 without rights is open to nobody" and the three whose steps the review changed. Unit tests kill
 13 mutants: seven of 5b, one of 5c, five of the review's findings. The load tool writes to three nodes again,
 over the native API and over S3. Clippy 1.101, the feature matrix and all Python gates pass.
+The scenario kills I-Acc2-unset-is-open (a bucket whose list nobody set was listed). `make` rc=0
+(4149 and 166 tests, 242 smoke scenarios), the slow tests (6 passed), and the full CI run
+52165384523. Merged as #644.
+
+### Step 6a: bucket policies over the control API and `kiseki-admin` (2026-12-27)
+
+`SetNamespacePolicy`, `GetNamespacePolicy` and `kiseki-admin rights policy show|set|remove`. The
+text is that of a bucket policy; S3's own calls are step 6b. Lemma: `I-Acc4`.
+
+*Defaults (architect; the owner may reverse any):*
+- *The server reads the text and refuses what it does not understand*, so every way to set a policy
+  refuses the same. It keeps what it understood, with `Sid` and `Id`, and not the text.
+- *List and policy are one sealed record with one change id.* A change of the one keeps the other.
+  A policy needs a list first: the record would have an empty one that nobody set.
+- *`replaces` may be left out*, and then the last one to set a policy wins, as in AWS.
+- *`Version` is `2012-10-17`, `2008-10-17` or missing. Actions are the same in upper and lower case.*
+  Wildcards inside, `?` and `${…}` are refused, and an action that can apply to none of the
+  resources of its statement.
+- *Key names are literal*: `secret//k` is another key than `secret/k`, and `secret/*` covers both.
+- *`bucket/*` is not the bucket itself*, as in AWS (see M2).
+- *The limit of 20 KiB is without white space* (see M4).
+- *There is no native verb for list and policy*, which D6 names. **Owed**, with step 7.
+
+**Adversary review of 6a (2026-12-27): 0 Critical, 0 High, 5 Medium, 5 Low.** It found no surface
+on which a stored policy goes unasked. Fixed before merge, but for what is named:
+- M1 a statement that denies `s3:ListBucket` on a key that is no directory was taken, and denied
+  nothing. It is refused. M2 `bucket/*` spoke of the bucket's root as well, so what somebody who
+  knows AWS took for "all keys" let people list the root and change the rights.
+- M3 the note about who is shut out left cases out. It is put together from its parts now, and says
+  who they are. M4 a policy could be shown and then not be set again, for its length.
+- M5 the evidence was one scenario about reading. There is a test over NFS and the gateway under a
+  stored policy now (read, list, write, remove, rename to and from, delete), and the scenario
+  tries a write over S3 and on a mount.
+- Low: the documentation says that `HEAD` needs less than `s3:GetObject`; the audit log tells a
+  change of a policy from one of a list; a list of values in place of a statement, and an object
+  for an effect, are refused; a bucket with a name that is a UUID is not made over S3, since the
+  control plane takes that for an id.
+- *Left, with a default:* a note when a principal's issuer is not one of the tenant's providers
+  (it never matches, which shuts out and does not let in). *Not checked:* what a policy of the
+  greatest length costs per request, and how long a mount's kernel goes on after a change.
+
+**Evidence of 6a (2026-12-27).** The scenario "A bucket's policy narrows what its list gives, over every
+protocol" passes on a 3-node cluster with TLS, over gRPC, framed TCP, S3 and a mount. It kills
+I-Acc4-policy-is-not-kept and I-Acc4-policy-is-not-asked: with either, Alice read what the policy
+denies her. Unit tests kill 15 mutants, those two among them. `make` rc=0 (4164 and 166 tests, 242
+smoke scenarios); the slow tests passed in CI run 52171934003. The first run of the scenario failed
+for a step of mine: Alice may neither read nor list there, so she hears "not there", as designed.
+
+**`I-Acc4` WIRED → ENFORCED.** Its one obstacle was that nothing stored a policy, so half of the
+proven rule had never decided anything in a server.

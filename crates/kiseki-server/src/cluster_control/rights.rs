@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
     in_force, may_make_namespace, of_new_namespace, on_one_node, Entry, Identity, NamespaceRights,
-    Requester, Source, TenantRights, Unset,
+    Policy, Requester, Source, TenantRights, Unset,
 };
 use kiseki_composition::naming::NameKeySource;
 use kiseki_composition::rights::{JudgedBy, ListError, RecordError, SealedRecord, StoredList};
@@ -377,6 +377,36 @@ impl RightsAdmin {
         }
     }
 
+    /// Makes `rights` the namespace's instead of what the change `replaces` set.
+    async fn put(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        rights: NamespaceRights,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        let seen = self.seen.seen_now(tenant, namespace).await.map_err(|e| {
+            Status::unavailable(format!("not sure what is in the namespace now: {e}"))
+        })?;
+        let key = self.kept.keys.name_key(tenant).await;
+        let key = key.map_err(|e| told(e.into()))?;
+        let change = Uuid::new_v4();
+        let sealed = SealedRecord::of_namespace(namespace, &rights, &seen, change, key.as_ref());
+        let cmd = ControlCommand::SetNamespaceRights {
+            tenant_id: tenant,
+            namespace_id: namespace,
+            replaces,
+            rights: sealed.map_err(|e| match e {
+                RecordError::List(ListError::TooLarge) => Status::invalid_argument(
+                    "the bucket's list and its policy take too much room together",
+                ),
+                e => told(e),
+            })?,
+        };
+        self.registry.at_leader("SetNamespaceRights", cmd).await?;
+        Ok(change)
+    }
+
     async fn set_now(
         &self,
         state: &ControlStateMachine,
@@ -432,21 +462,48 @@ impl RightsRegistry for RightsAdmin {
         let set = self.set_now(&state, tenant, namespace).await?;
         let policy = set.and_then(|set| set.what.policy);
         let rights = NamespaceRights { list, policy };
-        let seen = self.seen.seen_now(tenant, namespace).await.map_err(|e| {
-            Status::unavailable(format!("not sure what is in the namespace now: {e}"))
+        self.put(tenant, namespace, rights, replaces).await
+    }
+
+    async fn policy(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<Option<Set<Option<Policy>>>, Status> {
+        let state = self.now().await?;
+        let set = self.set_now(&state, tenant, namespace).await?;
+        Ok(set.map(|Set { what, change }| Set {
+            what: what.policy,
+            change,
+        }))
+    }
+
+    async fn set_policy(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        policy: Option<Policy>,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        let state = self.now().await?;
+        let set = self.set_now(&state, tenant, namespace).await?;
+        // With a policy stored for it, it would have an empty list, that nobody set.
+        let set = set.ok_or_else(|| {
+            Status::failed_precondition(if policy.is_some() {
+                "nobody set rights for this bucket, and a policy only narrows them: \
+                 set its list first"
+            } else {
+                "the bucket has no policy"
+            })
         })?;
-        let key = self.kept.keys.name_key(tenant).await;
-        let key = key.map_err(|e| told(e.into()))?;
-        let change = Uuid::new_v4();
-        let sealed = SealedRecord::of_namespace(namespace, &rights, &seen, change, key.as_ref());
-        let cmd = ControlCommand::SetNamespaceRights {
-            tenant_id: tenant,
-            namespace_id: namespace,
-            replaces,
-            rights: sealed.map_err(told)?,
-        };
-        self.registry.at_leader("SetNamespaceRights", cmd).await?;
-        Ok(change)
+        if replaces.is_some_and(|seen| seen != set.change) {
+            return Err(Status::failed_precondition(
+                "somebody else changed the rights of this bucket",
+            ));
+        }
+        let list = set.what.list;
+        let rights = NamespaceRights { list, policy };
+        self.put(tenant, namespace, rights, Some(set.change)).await
     }
 
     async fn tenant(&self, tenant: OrgId) -> Result<Option<Set<TenantRights>>, Status> {

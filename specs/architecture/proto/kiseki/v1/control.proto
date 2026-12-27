@@ -55,6 +55,9 @@ service ControlService {
   // certificate says which tenant. Asked of the node that leads the control plane.
   rpc GetNamespaceRights(GetNamespaceRightsRequest) returns (GetNamespaceRightsResponse);
   rpc SetNamespaceRights(SetNamespaceRightsRequest) returns (SetNamespaceRightsResponse);
+  // A namespace's policy only narrows what the lists give (ADR-059 D9).
+  rpc GetNamespacePolicy(GetNamespacePolicyRequest) returns (GetNamespacePolicyResponse);
+  rpc SetNamespacePolicy(SetNamespacePolicyRequest) returns (SetNamespacePolicyResponse);
   rpc GetTenantRights(GetTenantRightsRequest) returns (GetTenantRightsResponse);
   rpc SetTenantRights(SetTenantRightsRequest) returns (SetTenantRightsResponse);
 
@@ -394,6 +397,38 @@ message SetNamespaceRightsRequest {
 
 message SetNamespaceRightsResponse {
   string change = 1;
+}
+
+message GetNamespacePolicyRequest {
+  // The bucket's name, since a policy names it, or the namespace's id if it has none.
+  string bucket = 1;
+}
+
+message GetNamespacePolicyResponse {
+  // An S3 bucket policy. Unset if there is none.
+  optional string policy = 1;
+  // The change that set the list and the policy. Empty if nobody set any.
+  string change = 2;
+}
+
+message SetNamespacePolicyRequest {
+  // As in GetNamespacePolicyRequest.
+  string bucket = 1;
+  oneof what {
+    // An S3 bucket policy. Refused if any part of it is not understood.
+    string policy = 2;
+    // Take the policy away. Always true.
+    bool remove = 3;
+  }
+  // The change that this one is based on. Refused if there is another one by now. If it
+  // is empty, whatever policy there is now is replaced.
+  string replaces = 4;
+}
+
+message SetNamespacePolicyResponse {
+  string change = 1;
+  // What whoever sets it may not expect. Empty if there is nothing to say.
+  string note = 2;
 }
 
 message TenantRights {

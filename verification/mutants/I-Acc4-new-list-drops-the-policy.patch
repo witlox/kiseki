@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -460,7 +460,7 @@
+         // The policy stays as it is. If it is another one by the time that this is
+         // committed, `replaces` no longer fits.
+         let set = self.set_now(&state, tenant, namespace).await?;
+-        let policy = set.and_then(|set| set.what.policy);
++        let policy = set.and_then(|_| None);
+         let rights = NamespaceRights { list, policy };
+         self.put(tenant, namespace, rights, replaces).await
+     }

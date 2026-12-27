@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/policy_text.rs
++++ b/crates/kiseki-control/src/policy_text.rs
+@@ -329,7 +329,7 @@
+     }
+     let said: SaidPolicy = serde_json::from_str(text).map_err(|e| e.to_string())?;
+     let shape = serde_json::from_str(text).map_err(|e| e.to_string())?;
+-    if !has_shape(&shape) {
++    if has_shape(&shape) && false {
+         return Err("a policy and each statement are objects, and an effect is a word".into());
+     }
+     if let Some(version) = &said.version {

@@ -223,6 +223,24 @@ pub(crate) fn describe(
                 audit_text!["SetTenantRights: ", outcome]
             },
         ),
+        ControlAuditAction::ChangePolicy {
+            tenant,
+            namespace,
+            remove,
+            by,
+        } => (
+            AuditEventType::PolicyChange,
+            Some(*tenant),
+            audit_text![
+                "bucket policy of namespace ",
+                namespace,
+                if *remove { " removed" } else { " set" },
+                if by.is_some() { " by " } else { "" },
+                Named(by.as_deref().unwrap_or_default()),
+                ": ",
+                outcome
+            ],
+        ),
         ControlAuditAction::ChangeProviders { tenant, what } => (
             AuditEventType::PolicyChange,
             Some(*tenant),
@@ -853,6 +871,29 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "SetTenantRights: applied",
+            ),
+            (
+                ControlAuditAction::ChangePolicy {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    remove: false,
+                    by: None,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "bucket policy of namespace 00000000-0000-0000-0000-000000000008 set: applied",
+            ),
+            (
+                ControlAuditAction::ChangePolicy {
+                    tenant: t,
+                    namespace: NamespaceId(uuid::Uuid::from_u128(8)),
+                    remove: true,
+                    by: Some("c2VhbGVk".into()),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "bucket policy of namespace 00000000-0000-0000-0000-000000000008 removed by \
+                 c2VhbGVk: applied",
             ),
             (
                 ControlAuditAction::GiveSessionKey {
