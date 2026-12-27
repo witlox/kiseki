@@ -19,7 +19,7 @@ use kiseki_composition::rights::JudgedBy;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::ops::{GatewayOps as _, WriteConditional, WriteRequest};
 use lists::{
-    entry, list_of, mkdir, person, put, remove, rename, request, who, write, Cluster, Kept,
+    entry, list_of, makes, mkdir, person, put, remove, rename, request, who, write, Cluster, Kept,
     ALL_OF_IT, BELOW, FILES, NS, SHARD, TENANT,
 };
 
@@ -54,9 +54,13 @@ fn everybody_reads() -> Entry {
 #[tokio::test]
 async fn what_is_made_has_its_maker_and_what_it_inherits() {
     let cluster = Cluster::new();
-    let lets_through = entry(Who::Every, Right::Pass, BELOW);
-    let own = entry(who("bob"), Right::Add, AppliesTo::ITSELF);
-    let rights = Kept::stored(vec![everybody_reads(), lets_through.clone(), own]);
+    let lets_through = Entry {
+        rights: Rights::of(&[Right::Pass, Right::Add]),
+        ..entry(Who::Every, Right::Pass, BELOW)
+    };
+    let [alices, bobs] = ["alice", "bob"].map(makes);
+    let list = vec![everybody_reads(), lets_through.clone(), alices, bobs];
+    let rights = Kept::stored(list);
     let gw = cluster.live(&rights);
     let [alice, bob] = ["alice", "bob"].map(person);
     let itself = |e: Entry| Entry {
@@ -129,7 +133,8 @@ async fn what_denies_the_maker_something_stays() {
         ..entry(who("bob"), Right::Read, BELOW)
     };
     let anyone = entry(Who::Anyone, Right::Read, BELOW);
-    let list = vec![not_bob, anyone, entry(who("bob"), Right::List, BELOW)];
+    let lists = entry(who("bob"), Right::List, BELOW);
+    let list = vec![not_bob, anyone, lists, makes("bob")];
     let gw = cluster.live(&Kept::stored(list));
     let bob = person("bob");
     // Its length stays the same all the way down.
@@ -161,7 +166,7 @@ fn list_step_by_step(who: &Requester, list: &[Entry]) -> bool {
 #[tokio::test]
 async fn who_makes_a_directory_in_their_own_has_one_entry() {
     let cluster = Cluster::new();
-    let gw = cluster.live(&Kept::stored(vec![everybody_reads()]));
+    let gw = cluster.live(&Kept::stored(vec![everybody_reads(), makes("alice")]));
     let alice = person("alice");
     let once = [made_directory("alice"), everybody_reads()];
     for name in ["a", "a/b", "a/b/c"] {
@@ -187,7 +192,7 @@ async fn new_content_leaves_the_list_as_it_is() {
 #[tokio::test]
 async fn new_content_of_a_file_that_is_gone_makes_nobody_its_maker() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![everybody_reads()]);
+    let rights = Kept::stored(vec![everybody_reads(), makes("alice")]);
     let gw = cluster.live(&rights);
     let behind = cluster.node();
     behind.set_rights_source(Arc::clone(&rights) as _);
@@ -209,7 +214,7 @@ async fn new_content_of_a_file_that_is_gone_makes_nobody_its_maker() {
 #[tokio::test]
 async fn what_is_made_only_where_nothing_is_has_its_maker() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![everybody_reads()]);
+    let rights = Kept::stored(vec![everybody_reads(), makes("alice"), makes("bob")]);
     let gw = Arc::new(cluster.live(&rights));
     let node = cluster.node();
     node.set_rights_source(Arc::clone(&rights) as _);
@@ -249,13 +254,18 @@ async fn a_file_from_before_lists_takes_what_it_had_along() {
         None,
         "nothing keeps lists yet"
     );
-    let rights = Kept::stored(vec![entry(who("carol"), Right::Read, FILES)]);
+    let bob_takes = |applies_to| entry(who("bob"), Right::Delete, applies_to);
+    let rights = Kept::stored(vec![
+        entry(who("carol"), Right::Read, FILES),
+        bob_takes(FILES),
+        makes("bob"),
+    ]);
     gw.set_rights_source(Arc::clone(&rights) as _);
     mkdir(&gw, &bob, "bobs").await;
     rename(&gw, &bob, "old", "bobs/old").await;
     let carols = entry(who("carol"), Right::Read, AppliesTo::ITSELF);
     let has = list_of(&gw, "bobs/old", None).await.unwrap();
-    assert_eq!(has, [carols]);
+    assert_eq!(has, [carols, bob_takes(AppliesTo::ITSELF)]);
 
     // A directory takes along what is for the things below it, too.
     rights.set(None);
@@ -263,17 +273,22 @@ async fn a_file_from_before_lists_takes_what_it_had_along() {
     cluster.follow(&from_before);
     assert_eq!(mkdir(&from_before, &alice, "dir").await, None);
     rights.set(Some((
-        vec![entry(who("carol"), Right::Read, BELOW)],
+        vec![
+            entry(who("carol"), Right::Read, BELOW),
+            bob_takes(BELOW),
+            makes("bob"),
+        ],
         Source::Stored,
     )));
     list_of(&gw, "dir", None).await;
     rename(&gw, &bob, "dir", "bobs/dir").await;
     let has = list_of(&gw, "bobs/dir", None).await.unwrap();
-    assert_eq!(has, [entry(who("carol"), Right::Read, ALL_OF_IT)]);
+    let carols = entry(who("carol"), Right::Read, ALL_OF_IT);
+    assert_eq!(has, [carols, bob_takes(ALL_OF_IT)]);
 
     // One that has a list keeps it.
     let made = put(&gw, &alice, "new").await.unwrap();
-    rights.set(Some((Vec::new(), Source::Stored)));
+    rights.set(Some((vec![makes("bob")], Source::Stored)));
     rename(&gw, &bob, "new", "bobs/new").await;
     assert_eq!(list_of(&gw, "bobs/new", None).await.unwrap(), made);
 }
@@ -283,7 +298,10 @@ async fn a_file_from_before_lists_takes_what_it_had_along() {
 #[tokio::test]
 async fn without_a_provider_no_list_is_written() {
     let cluster = Cluster::new();
-    let anyone = entry(Who::Anyone, Right::Read, ALL_OF_IT);
+    let anyone = Entry {
+        rights: Rights::ALL.without(Right::ChangeRights),
+        ..entry(Who::Anyone, Right::Read, ALL_OF_IT)
+    };
     let rights = Kept::stored(vec![]);
     rights.set(Some((vec![anyone.clone()], Source::NoProvider)));
     let gw = cluster.live(&rights);
@@ -295,7 +313,10 @@ async fn without_a_provider_no_list_is_written() {
 
     // The rights of a cluster for development are copied, as D8 says.
     rights.set(Some((vec![anyone.clone()], Source::Development)));
-    let itself = entry(Who::Anyone, Right::Read, AppliesTo::ITSELF);
+    let itself = Entry {
+        applies_to: AppliesTo::ITSELF,
+        ..anyone
+    };
     assert_eq!(put(&gw, &nobody, "g").await.unwrap(), [itself]);
     // Nobody has any rights: neither has anybody in what is made.
     rights.set(Some((Vec::new(), Source::Nothing)));
@@ -350,7 +371,7 @@ async fn nothing_is_made_when_the_rights_are_not_known() {
 #[tokio::test]
 async fn a_node_that_is_behind_makes_nothing() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![everybody_reads()]);
+    let rights = Kept::stored(vec![everybody_reads(), makes("alice")]);
     let gw = cluster.live(&rights);
     let [alice, bob] = ["alice", "bob"].map(person);
     let behind = cluster.node();

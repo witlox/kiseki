@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-composition/src/look.rs b/crates/kiseki-composition/src/look.rs
 --- a/crates/kiseki-composition/src/look.rs
 +++ b/crates/kiseki-composition/src/look.rs
-@@ -102,7 +102,7 @@
-         let names: Vec<&str> = names_above(name).chain([name]).collect();
+@@ -106,7 +106,7 @@
          let tokens: Vec<_> = names.iter().map(|name| key.token(ns, name)).collect();
-         let NamedRows { rows, behind } = self.storage.rows_named(ns, &tokens, seen, shards)?;
+         let NamedRows { rows, behind, seen } =
+             self.storage.rows_named(ns, &tokens, seen, shards)?;
 -        if behind != JudgedBy::default() {
 +        if behind != JudgedBy::default() && false {
              return Ok(Looked::Behind(behind));

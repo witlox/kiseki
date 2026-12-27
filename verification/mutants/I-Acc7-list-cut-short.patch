@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway/made.rs b/crates/kiseki-gateway/src/mem_gateway/made.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -16,7 +16,7 @@
+@@ -17,7 +17,7 @@
  use crate::error::GatewayError;
  
- fn note(list: &[Entry]) -> Result<RightsNote, GatewayError> {
+ fn stored(list: &[Entry]) -> Result<Option<StoredList>, GatewayError> {
 -    let list = StoredList::of(list).map_err(|_| GatewayError::RightsListFull)?;
 +    let list = StoredList::of(&list[..list.len().min(64)]).map_err(|_| GatewayError::RightsListFull)?;
-     Ok(RightsNote {
-         list: Some(list),
-         ..RightsNote::default()
+     Ok(Some(list))
+ }
+ 

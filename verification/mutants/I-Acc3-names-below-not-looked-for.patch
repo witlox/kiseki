@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -69,7 +69,7 @@
+         // This reads every name of the namespace, so it comes last.
+         let prefix = format!("{}/", look.name);
+         let below = self.below(counts, &prefix, until).await?;
+-        Ok(if below.things.is_empty() {
++        Ok(if below.things.len() < 99 {
+             Verdict::Yes
+         } else {
+             over_names

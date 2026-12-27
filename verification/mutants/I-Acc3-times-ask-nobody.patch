@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1708,7 +1708,6 @@
+             return self.getattr_changed(fh).await;
+         }
+         // Times and modes are not kept. Whoever may not set them learns that.
+-        self.may_with(fh, Right::Write).await?;
+         self.getattr_changed(fh).await
+     }
+ 

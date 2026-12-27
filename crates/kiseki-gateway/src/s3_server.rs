@@ -2549,6 +2549,7 @@ mod tests {
                 stuck_state: Some(None),
                 halted: Some(true),
                 migrated_chunk_evictions: Vec::new(),
+                gone: kiseki_composition::rights::JudgedBy::default(),
             })
             .unwrap();
         let comp_store = CompositionStore::with_storage(Box::new(storage));

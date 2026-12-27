@@ -1,0 +1,15 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -829,7 +829,11 @@
+         for _ in 0..3 {
+             match make(CreateMode::Exclusive) {
+                 Err(libc::EEXIST) => {}
+-                answer => return answer,
++                answer => {
++                    let there = answer?;
++                    self.may_open(there.0.ino, flags)?;
++                    return Ok(there);
++                }
+             }
+             match self.lookup_in(parent, name) {
+                 Ok(there) if there.kind == FileKind::Regular => {

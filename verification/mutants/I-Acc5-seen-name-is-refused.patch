@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -580,7 +580,7 @@
+     /// The answer to whoever wants to make something where something is. That there
+     /// is, they may know if they see it, or if they may make things there.
+     async fn taken(&self, name: &str, wants: Wants) -> Result<GatewayError, GatewayError> {
+-        if !matches!(self.seen_at(name).await, Ok(Some(_))) {
++        if !matches!(self.seen_at(name).await, Err(_)) {
+             self.named_for(name, wants).await?;
+         }
+         Ok(GatewayError::AlreadyExists(name.to_owned()))

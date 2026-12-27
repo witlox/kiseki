@@ -23,8 +23,8 @@ use kiseki_gateway::nfs_ops::NfsContext;
 use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::{GatewayOps as _, ReadRequest, ReadSurface};
 use lists::{
-    entry, list_of, mkdir, person, put, rename, who, write, Cluster, Kept, ALL_OF_IT, BELOW, NS,
-    SHARD, TENANT,
+    entry, list_of, makes, mkdir, person, put, rename, who, write, Cluster, Kept, ALL_OF_IT, BELOW,
+    NS, SHARD, TENANT,
 };
 
 fn lets(whom: Who, rights: &[Right]) -> Entry {
@@ -132,7 +132,7 @@ async fn who_may_list_a_directory_is_told_no() {
 #[tokio::test]
 async fn a_way_that_is_shut_hides_what_is_behind_it() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![]);
+    let rights = Kept::stored(vec![makes("alice")]);
     let gw = cluster.live(&rights);
     let [alice, bob] = ["alice", "bob"].map(person);
     // Only Alice gets into `d`, and everybody may read what is in it.
@@ -164,10 +164,10 @@ async fn an_id_is_judged_by_the_name_it_has_now() {
     let [alice, bob] = ["alice", "bob"].map(person);
     let id = made(&gw, &alice, "f").await;
     assert!(read(&gw, &bob, id, ReadSurface::Object).await.is_ok());
-    let shut = Kept::stored(vec![]);
+    let shut = Kept::stored(vec![makes("alice")]);
     gw.set_rights_source(Arc::clone(&shut) as _);
     mkdir(&gw, &alice, "alices").await;
-    let open = Kept::stored(vec![through()]);
+    let open = Kept::stored(vec![through(), makes("alice")]);
     gw.set_rights_source(open as _);
     rename(&gw, &alice, "f", "alices/f").await;
     list_of(&gw, "alices/f", Some(id)).await;
@@ -179,12 +179,15 @@ async fn an_id_is_judged_by_the_name_it_has_now() {
 #[tokio::test]
 async fn a_listing_shows_what_each_directory_lets_it() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![]);
+    let rights = Kept::stored(vec![makes("alice")]);
     let gw = cluster.live(&rights);
     let [alice, bob] = ["alice", "bob"].map(person);
     mkdir(&gw, &alice, "a").await;
     rights.set(Some((
-        vec![lets(Who::Every, &[Right::Pass, Right::List])],
+        vec![
+            lets(Who::Every, &[Right::Pass, Right::List]),
+            makes("alice"),
+        ],
         Source::Stored,
     )));
     mkdir(&gw, &alice, "b").await;
@@ -244,10 +247,8 @@ async fn nothing_is_answered_when_the_rights_are_not_known() {
 #[tokio::test]
 async fn a_node_that_is_behind_does_not_answer() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![lets(
-        Who::Every,
-        &[Right::Pass, Right::Read, Right::List],
-    )]);
+    let every = lets(Who::Every, &[Right::Pass, Right::Read, Right::List]);
+    let rights = Kept::stored(vec![every, makes("alice")]);
     let gw = cluster.live(&rights);
     let alice = person("alice");
     let id = made(&gw, &alice, "f").await;
@@ -294,8 +295,8 @@ async fn who_may_only_write_changes_a_part_of_a_file() {
     assert_eq!(read.data, b"dUTa");
 }
 
-/// Until changes ask too: that a name is hidden from somebody does not turn their
-/// DELETE into one that says "done" and does nothing.
+/// That a name is hidden from somebody who may delete it does not turn their DELETE
+/// into one that says "done" and does nothing.
 #[tokio::test]
 async fn a_delete_does_not_look_as_a_reader_does() {
     let cluster = Cluster::new();

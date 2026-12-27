@@ -31,6 +31,9 @@ pub struct Look {
     /// The directories above it that somebody made, from the top, with their names.
     /// A file that has such a name is none.
     pub directories: Vec<(String, There)>,
+    /// Up to where each shard of the namespace is applied in it: what a change that
+    /// is judged by this look has seen (ADR-059 D7).
+    pub seen: JudgedBy,
 }
 
 /// All that a listing is judged by, likewise.
@@ -101,7 +104,8 @@ impl CompositionStore {
         self.check_name_key(ns, key, false)?;
         let names: Vec<&str> = names_above(name).chain([name]).collect();
         let tokens: Vec<_> = names.iter().map(|name| key.token(ns, name)).collect();
-        let NamedRows { rows, behind } = self.storage.rows_named(ns, &tokens, seen, shards)?;
+        let NamedRows { rows, behind, seen } =
+            self.storage.rows_named(ns, &tokens, seen, shards)?;
         if behind != JudgedBy::default() {
             return Ok(Looked::Behind(behind));
         }
@@ -117,6 +121,7 @@ impl CompositionStore {
             name: name.to_owned(),
             there: last.map(|row| there(row, key)).transpose()?,
             directories,
+            seen,
         })))
     }
 
@@ -156,7 +161,7 @@ impl CompositionStore {
         if let Some(e) = unread {
             return Err(e.into());
         }
-        let NamedRows { rows, behind } = found;
+        let NamedRows { rows, behind, .. } = found;
         if behind != JudgedBy::default() {
             return Ok(Looked::Behind(behind));
         }

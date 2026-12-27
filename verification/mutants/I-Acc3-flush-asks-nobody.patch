@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -219,7 +219,7 @@
+         file: CompositionId,
+     ) -> Result<RightsNote, GatewayError> {
+         let which = FileRef::Id(file);
+-        let allowed = self.may_change(who, namespace, which, Wants::Write);
++        let allowed = self.may_change(who, namespace, which, Wants::Attributes);
+         let judged_by = match allowed.await? {
+             Some(allowed) => self.positions(&allowed, false)?,
+             None => JudgedBy::default(),

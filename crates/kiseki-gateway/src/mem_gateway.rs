@@ -190,6 +190,7 @@ use judge::Wants;
 use kiseki_common::locks::LockOrDie;
 
 mod asked;
+mod changes;
 pub mod judge;
 mod made;
 pub mod rights;
@@ -4648,6 +4649,10 @@ impl GatewayOps for InMemoryGateway {
             .ok_or_else(unknown)?;
         let key = self.name_key(tenant_id, namespace_id).await?;
         let key = key.ok_or_else(unknown)?;
+        let directory = node.kind == kiseki_composition::node::NodeKind::Directory;
+        let rights = self
+            .rights_to_make(who, namespace_id, name, directory, node.condition)
+            .await?;
         let id = kiseki_common::ids::CompositionId(uuid::Uuid::new_v4());
         let Some(log) = self.compositions.log() else {
             self.compositions
@@ -4661,10 +4666,6 @@ impl GatewayOps for InMemoryGateway {
             home: ns.shard_id,
             key: key.token(namespace_id, name).0,
         };
-        let directory = node.kind == kiseki_composition::node::NodeKind::Directory;
-        let rights = self
-            .rights_of_new(who, namespace_id, name, directory, node.condition)
-            .await?;
         let payload =
             kiseki_composition::encode_node_create_payload(id, namespace_id, name, &node, &rights);
         let payload = payload.map_err(|e| name_error(&e))?;
@@ -4779,11 +4780,14 @@ impl GatewayOps for InMemoryGateway {
         let tenant_id = who.tenant();
         self.writable(requested_ns)?;
         let ReadFloor { confirmed, until } = self.await_delete_floor(requested_ns).await?;
-        self.await_incorporated(&[composition_id], until).await?;
+        self.await_incorporated(&[composition_id], most_of(until))
+            .await?;
         let row = self.compositions.get(composition_id);
         if row.is_ok_and(|r| !r.node.is_file()) {
             return Err(composition_missing(composition_id));
         }
+        self.may_change_object(who, requested_ns, composition_id, judge::Wants::Remove)
+            .await?;
         self.delete_confirmed(tenant_id, requested_ns, composition_id, confirmed)
             .await
     }
@@ -4902,7 +4906,20 @@ impl GatewayOps for InMemoryGateway {
         // that this node has not applied yet.
         let confirmed = self.await_delete_floor(namespace_id).await?.confirmed;
         // Not the lookup of a reader: who may only delete it is not told of it.
-        let named = self.named_row(tenant_id, namespace_id, name).await?;
+        let which = FileRef::Name(name);
+        let named = match self
+            .may_change(who, namespace_id, which, judge::Wants::Remove)
+            .await
+        {
+            // What was judged is what is deleted.
+            Ok(Some(allowed)) => {
+                let there = allowed.look.there;
+                there.map(|there| (there.object.id, there.object.node.is_file()))
+            }
+            Ok(None) => self.named_row(tenant_id, namespace_id, name).await?,
+            Err(GatewayError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
         let Some((comp_id, _)) = named.filter(|(_, file)| *file) else {
             tracing::debug!("gateway delete_by_name: name not bound");
             return Ok(false);
@@ -4961,6 +4978,7 @@ impl GatewayOps for InMemoryGateway {
             Tells::Nothing => None,
             Tells::Attributes => Some(judge::Wants::Attributes),
             Tells::Content => Some(judge::Wants::Read),
+            Tells::May(wants) => Some(wants),
         };
         if let Some(wants) = wants {
             // Also if nothing is there: a directory that lets nobody through does
@@ -5028,6 +5046,8 @@ impl GatewayOps for InMemoryGateway {
         let Some(mut object) = find(unsure)? else {
             return Ok(());
         };
+        let (from, to) = (FileRef::Id(change.file), change.to.as_deref());
+        let rights = self.rights_to_rename(who, ns, from, to).await?;
         let Some(log) = self.compositions.log() else {
             let comps = self.compositions.as_ref();
             if let Some(to) = &change.to {
@@ -5039,10 +5059,6 @@ impl GatewayOps for InMemoryGateway {
                 self.release_references(&released).await;
             }
             return Ok(());
-        };
-        let rights = match change.to {
-            Some(_) => self.rights_to_move(who, ns, &change.name).await?,
-            None => RightsNote::default(),
         };
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
         loop {
@@ -5410,7 +5426,13 @@ impl InMemoryGateway {
                     .await?
             }
             // The log knows the file, and its list stays.
-            _ => RightsNote::default(),
+            _ => match &req.continues {
+                Some(next) => {
+                    self.rights_to_write(&req.who, req.namespace_id, next.file)
+                        .await?
+                }
+                None => RightsNote::default(),
+            },
         };
         // (B6: the conditional check used to live here in its own
         // composition-mutex critical section, then drop, then encrypt,
@@ -5949,6 +5971,7 @@ impl InMemoryGateway {
                     name,
                     bytes_written,
                     &node,
+                    &rights,
                 )
                 .map_err(|e| name_error(&e))?
             } else {
@@ -6432,6 +6455,7 @@ mod halt_mode_tests {
                 stuck_state: Some(None),
                 halted: Some(true),
                 migrated_chunk_evictions: Vec::new(),
+                gone: kiseki_composition::rights::JudgedBy::default(),
             })
             .expect("apply halt batch");
         CompositionStore::with_storage(Box::new(storage))

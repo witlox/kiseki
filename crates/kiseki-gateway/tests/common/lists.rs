@@ -163,6 +163,14 @@ pub fn entry(who: Who, right: Right, applies_to: AppliesTo) -> Entry {
     }
 }
 
+/// What lets somebody make and rename things in the namespace. It is not handed down.
+pub fn makes(name: &str) -> Entry {
+    Entry {
+        rights: Rights::of(&[Right::Pass, Right::Add]),
+        ..entry(who(name), Right::Add, AppliesTo::ITSELF)
+    }
+}
+
 pub const FILES: AppliesTo = AppliesTo {
     itself: false,
     files: true,

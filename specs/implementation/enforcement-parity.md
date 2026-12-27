@@ -19854,3 +19854,37 @@ Of e3b (architect defaults, 2026-12-27):
 | e4b | Object writes: PUT, conditional PUT, native writes, multipart with who started it, sealed. The rights barrier starts with the headers and runs beside the sealing, and returns its positions for `judged_by`. The look comes after it (F5 of e2) | the rights barrier; the cost is measured before the merge |
 
 `I-Acc3`, `I-Acc2` and `I-Acc5` are decided after e4b.
+
+**e4a (2026-12-27, implementer).** `mem_gateway/changes.rs` judges: `may_change`, `rights_to_make`, `rights_to_rename`, `rights_to_write`. The gateway asks at each change, whoever calls it. The NFS and native handlers ask before that, where they would otherwise say something of the name first.
+- *Found while building:* `encode_flush_payload` took no note, so a new version of a file would have kept the positions of the version before it, and a node could have shown it before the change of rights that allowed it. It takes one now (test `a_change_says_what_it_was_judged_by`).
+- *Found while building:* a gateway without a log answered `create_node` and `change_name` before it asked. Only tests have such a gateway. They ask first now.
+- *Architect defaults, in ADR-059 D6 and D7:* COMMIT and Fsync ask for nothing. SETATTR of owner and mode asks `write` until step 7. A name that is taken is told to whoever may make a thing of that name or see what has it. The removal of a file carries no positions (that of a directory does, see H2 below). A directory whose list leaves no room for a maker is refused.
+- *A mount* asks `Access` for what a file is opened for, `write` included.
+
+**e4a, adversary review (2026-12-27): nothing Critical, two High, two Medium, five Low**
+
+| Finding | What it was | Outcome |
+|---|---|---|
+| H1 high | a WRITE of zero bytes was answered before anybody asked. After a change a COMPOUND shows the file, so WRITE and GETATTR in one COMPOUND showed the attributes of a hidden file | fixed: it asks as any other write |
+| H2 high | "a removal carries no positions" is wrong for a directory. With several shards, a node that had applied the removal of the directory and not the earlier one of the file in it showed that file to somebody whom the directory had shut out. A rename of the directory did the same | fixed: such a change carries the positions of all shards, and the store keeps them for the directory's shard (ADR-059 D7). The transfer of a shard's base has version 6 |
+| M1 medium | when a writer had lost the right to the file, the next reader was told that the file is gone | fixed: the writer's data is dropped, the reader gets what is stored |
+| M2 medium | MKDIR, and a rename of a directory, by somebody without `rights` reads every name of the namespace, to see whether something is below the name: 70 ms and more for 10 of them with 5,000 names, 690 ms with 20,000 | **owed**, *architect default:* stop at the first name found, by an index of the names by their directory. No answer is wrong |
+| L1 low | the eight bytes by which a client knows its own CREATE again let anybody who sent them have the handle | fixed: the file is given only to who sees it; anybody else learns that the name is taken, if they may make one there. *Limit:* who may add and not see, without an identity, is told "exists" when they repeat a CREATE |
+| L2 low | `create_node` without the condition that nothing is there would have replaced a file for whoever may only add. No protocol calls it so | fixed: it asks as a PUT does |
+| L3 low | an open for writing with `O_CREAT` made the file and could then be refused | fixed: whoever makes a file has it open |
+| L4 low | while D8's exception for a tenant without a provider holds, a directory with a list from another time can be moved over names without the right to change rights | **owed**, *architect default:* judge it by the directory's own list. Only a tenant that had a provider before can have one |
+| L5 low | if the shard map changed between the look and the routing, a change could name no shard at all | fixed: it names all that the look saw. No test holds this: the change has to come between two lines of one call |
+
+*A mutant that changes nothing (2026-12-27).* `I-Acc5-native-create-shows-what-was-there` survived: before the native `Create` answers for a file that was there, the open has asked for its attributes already. It is not kept.
+
+**e4a, second review, of the fix of H2 (2026-12-27): nothing Critical or High, one Medium, two Low, all fixed**
+
+| Finding | What it was | Outcome |
+|---|---|---|
+| Medium | a node can have applied a cut and not know the new shard from the control plane. A look then did not ask what that shard says of removed directories | fixed: a look follows the cuts that its own snapshot has. *Limit, as recorded for e3:* a map that no longer names a merged shard while the join is not applied here; the floors cover it |
+| Low | in a merge two hydrators add to what the store keeps for the same shard, and one could overwrite the other's (fjall only) | fixed: a lock from the read to the commit |
+| Low | the positions in the row that is removed were lost. Nothing can change a list yet, so it could not happen | fixed, for the removal, the rename and the directory that a rename replaces |
+
+The review also found that ADR-059 speaks of a restore that is not built. The ADR says so now.
+
+*Mutants (2026-12-27).* 23 of the fixes of both reviews, all killed. 43 older ones no longer applied to the moved code: 42 are written anew, one is gone with its code (`I-Acc3-mount-creates-for-writing-unasked`). Of those, `I-V2-creator-told-it-exists` survived: no test had the first try of a CREATE get into the log while the second one is being made on another node. One does now, at each moment at which the second try asks for the rights.

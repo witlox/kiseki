@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
 --- a/crates/kiseki-composition/src/hydrator.rs
 +++ b/crates/kiseki-composition/src/hydrator.rs
-@@ -2112,7 +2112,7 @@
-         }
+@@ -2127,7 +2127,7 @@
+         staging.gone.and(&moved.node.judged_by);
      }
      // The store drops the name the object had, and its file goes along.
 -    staging.bind_name(ns, to, object, object, None);

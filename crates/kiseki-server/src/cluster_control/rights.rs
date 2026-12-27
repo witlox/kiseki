@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
-    in_force, made_by, may_make_namespace, Entry, Identity, NamespaceRights, Requester, Source,
-    TenantRights, Unset,
+    in_force, may_make_namespace, Entry, NamespaceRights, Requester, Source, TenantRights, Unset,
 };
 use kiseki_composition::naming::NameKeySource;
 use kiseki_composition::rights::{JudgedBy, RecordError, SealedRecord, StoredList};
@@ -207,10 +206,6 @@ fn told(e: RecordError) -> Status {
     }
 }
 
-/// Longer than a provider makes an issuer or a subject. `OpenID` Connect allows a
-/// subject 255 bytes.
-const LONG_NAME: usize = 255;
-
 /// A list in the control plane is as long as one in a directory at the most.
 fn sized(list: &[Entry]) -> Result<(), Status> {
     let stored = StoredList::of(list);
@@ -222,13 +217,7 @@ fn sized(list: &[Entry]) -> Result<(), Status> {
 /// Without this, nobody could make anything there.
 fn leaves_room(list: &[Entry]) -> Result<(), Status> {
     sized(list)?;
-    let maker = Identity {
-        issuer: format!("https://{}", "i".repeat(LONG_NAME)),
-        subject: "s".repeat(LONG_NAME),
-        groups: Vec::new(),
-    };
-    let fits = StoredList::of(&made_by(Some(&maker), list, true)).is_ok();
-    fits.then_some(()).ok_or_else(|| {
+    StoredList::leaves_room(list).then_some(()).ok_or_else(|| {
         let why = "the list leaves no room for the entry of whoever makes a file or directory: \
                    it needs fewer or shorter entries for files and directories";
         Status::invalid_argument(why)

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/made.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
+@@ -48,7 +48,7 @@
+     } else {
+         made_by(who.identity(), above, directory)
+     };
+-    if directory && !StoredList::leaves_room(&list) {
++    if directory && list.len() > 64 {
+         return Err(GatewayError::RightsListFull);
+     }
+     stored(&list)

@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -788,7 +788,6 @@
+             applied.push((shard, at));
+             let cut = cut.unwrap_or(SequenceNumber(0));
+             asked.and(&JudgedBy::of([(shard, cut)]));
+-            asked.and(&state.gone(shard)?);
+         }
+         let mut behind = Vec::new();
+         for &(shard, at) in asked.positions() {

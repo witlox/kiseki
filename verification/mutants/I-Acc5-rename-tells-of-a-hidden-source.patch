@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1659,7 +1659,7 @@
+         };
+         self.check_parent(&from).await?;
+         self.check_parent(&to).await?;
+-        let Some(source) = self.named_for(old_name, Wants::GiveName).await? else {
++        let Some(source) = self.named(old_name).await? else {
+             return self.gone(&names, by, again.is_some()).await;
+         };
+         if old_name == new_name {

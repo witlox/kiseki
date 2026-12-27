@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -846,8 +846,7 @@
+@@ -840,8 +840,7 @@
                  Err(e) => return Err(e),
              }
          }
@@ -9,4 +10,4 @@
 +        Err(libc::ENOENT)
      }
  
-     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
+     /// `EACCES` if they may not do with the file what they open it for. The program

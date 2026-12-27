@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1508,7 +1508,7 @@
+             Asked::New => None,
+         };
+         self.check_parent(&at).await?;
+-        let Some(there) = self.named_for(name, Wants::Remove).await? else {
++        let Some(there) = self.named(name).await? else {
+             return self.gone(&names, by, again.is_some()).await;
+         };
+         if is_directory(&there) {

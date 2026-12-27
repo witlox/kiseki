@@ -4,7 +4,7 @@
              ..crate::nfs_ops::directory_attrs(&fh)
          }
      } else {
--        let attrs = if state.made == Some(fh) {
+-        let attrs = if state.changed == Some(fh) {
 +        let attrs = if false {
              ctx.getattr_changed(&fh).await
          } else {

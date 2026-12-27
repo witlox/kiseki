@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -203,7 +203,7 @@
+         let target = self.may_change(who, namespace, FileRef::Name(to), wants);
+         let target = target.await?.ok_or_else(nothing_there)?;
+         let mut judged_by = self.positions(&source, directory)?;
+-        judged_by.and(&self.positions(&target, directory)?);
++        let _ = self.positions(&target, directory)?;
+         Ok(RightsNote {
+             list: super::made::list_to_take_along(who, &source)?,
+             judged_by,

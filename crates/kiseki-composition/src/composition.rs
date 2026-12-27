@@ -606,9 +606,7 @@ pub fn encode_node_create_payload(
     node: &NodeCreate,
     rights: &RightsNote,
 ) -> Result<Vec<u8>, CompositionError> {
-    let mut out = encode_flush_payload(comp_id, namespace_id, name, 0, node)?;
-    rights.append_to(&mut out)?;
-    Ok(out)
+    encode_flush_payload(comp_id, namespace_id, name, 0, node, rights)
 }
 
 /// The same with data, for a file that has its name on a condition.
@@ -621,15 +619,15 @@ pub fn encode_flush_payload(
     name: &str,
     size: u64,
     node: &NodeCreate,
+    rights: &RightsNote,
 ) -> Result<Vec<u8>, CompositionError> {
     let mut out =
         encode_composition_create_payload(comp_id, namespace_id, size, Some(name), &[], None);
-    let node = postcard::to_stdvec(node).map_err(crate::persistent::PersistentStoreError::from)?;
-    out.extend_from_slice(&node);
+    describe_object(&mut out, node, rights)?;
     Ok(out)
 }
 
-/// Say in the Create payload of an S3 object what `node` says of it, and `rights`
+/// Say in the Create payload of an object what `node` says of it, and `rights`
 /// of who may do what with it.
 ///
 /// # Errors

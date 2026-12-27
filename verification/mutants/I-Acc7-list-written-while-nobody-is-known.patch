@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -88,7 +88,7 @@
-         name: &str,
-     ) -> Result<Option<(NamespaceNow, Look)>, GatewayError> {
-         let counts = self.what_counts(tenant, namespace).await?;
--        let counts = counts.filter(|counts| counts.now.source != Source::NoProvider);
-+        let counts = counts.filter(|counts| counts.now.source != Source::NoProvider || true);
-         let Some(counts) = counts else {
-             return Ok(None);
-         };
+@@ -24,7 +24,7 @@
+ /// Whether lists are not written down now. Nobody in the tenant can be identified, so
+ /// what would be written would leave everything open once somebody can (D8).
+ fn unwritten(now: &NamespaceNow) -> bool {
+-    now.source == Source::NoProvider
++    now.source == Source::NoProvider && false
+ }
+ 
+ /// The list of what is made at a name, if the log finds nothing there. If something

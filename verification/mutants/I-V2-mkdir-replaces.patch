@@ -1,9 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
-index 6dedc6df..baeda64f 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1422,7 +1422,7 @@ impl<G: GatewayOps> NfsContext<G> {
-         }
+@@ -1842,7 +1842,7 @@
+         let made_kind = kind.clone();
          let node = NodeCreate {
              kind,
 -            condition: NameCondition::Absent,

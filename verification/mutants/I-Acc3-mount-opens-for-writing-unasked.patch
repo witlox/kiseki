@@ -1,0 +1,13 @@
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -858,8 +858,8 @@
+         const ACCESS_MODIFY: u32 = 0x04;
+         let needs = match flags & libc::O_ACCMODE {
+             libc::O_RDONLY => ACCESS_READ,
+-            libc::O_WRONLY => ACCESS_MODIFY,
+-            _ => ACCESS_READ | ACCESS_MODIFY,
++            libc::O_WRONLY => 0,
++            _ => ACCESS_READ,
+         };
+         let (control, namespace_id) = self.remote.header();
+         let request = np::AccessRequest {

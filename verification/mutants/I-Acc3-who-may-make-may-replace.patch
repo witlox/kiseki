@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -165,7 +165,7 @@
+     ) -> Result<RightsNote, GatewayError> {
+         let wants = if directory {
+             Wants::CreateDirectory { over_names: false }
+-        } else if condition == NameCondition::Absent {
++        } else if true {
+             Wants::Create
+         } else {
+             // It would take the place of what is there.

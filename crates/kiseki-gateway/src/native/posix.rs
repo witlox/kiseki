@@ -297,7 +297,9 @@ impl ServerImpl {
             attr_resized(&by.files, &fh, size).await?
         } else {
             let fh = handle(&by.files, req.node.as_ref())?;
-            attr_now(&by.files, &fh).await?
+            let set = by.files.setattr(&fh, None, None).await;
+            set.map_err(refused)?;
+            attr_after(&by.files, &fh).await?
         };
         Ok(np::SetattrResponse { attr: Some(attr) })
     }
@@ -344,13 +346,16 @@ impl ServerImpl {
         let (control, ns) = (req.control.as_ref(), req.namespace_id.as_ref());
         let by = self.admit(principal, control, ns, true).await?;
         let at = place(&by.files, req.parent.as_ref(), &req.name).await?;
-        let made = by.files.open_or_create(at, how).await;
-        let fh = made.map_err(refused_name)?;
+        let made = by.files.open_or_make(at, how).await;
+        let (fh, new) = made.map_err(refused_name)?;
         self.done(&by);
         let attr = if let CreateHow::Unchecked { size: Some(size) } = how {
             attr_resized(&by.files, &fh, size).await?
-        } else {
+        } else if new {
             attr_after(&by.files, &fh).await?
+        } else {
+            // They have not changed it.
+            attr_now(&by.files, &fh).await?
         };
         Ok(np::CreateResponse { attr: Some(attr) })
     }

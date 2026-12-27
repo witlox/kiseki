@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1350,7 +1350,7 @@
+         // An earlier try of the same request made it.
+         let ours = is_file
+             && now.verifier == Some(verifier)
+-            && (!matches!(how, CreateHow::Exclusive(_)) || self.seen_at(name).await?.is_some());
++            && true;
+         if ours || (is_file && matches!(how, CreateHow::Unchecked { .. })) {
+             return Ok((now, ours));
+         }

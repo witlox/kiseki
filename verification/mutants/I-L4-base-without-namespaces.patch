@@ -1,12 +1,11 @@
 diff --git a/crates/kiseki-composition/src/base_transfer.rs b/crates/kiseki-composition/src/base_transfer.rs
-index 16985289..b8f6800e 100644
 --- a/crates/kiseki-composition/src/base_transfer.rs
 +++ b/crates/kiseki-composition/src/base_transfer.rs
-@@ -272,6 +272,7 @@ impl BaseExportService {
+@@ -282,6 +282,7 @@
                  .namespaces
                  .iter()
                  .map(|ns| encode_namespace_create_payload(ns).into())
 +                .take(0)
                  .collect(),
              given: base.given,
-             pages,
+             gone: base.gone,

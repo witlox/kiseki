@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4954,7 +4954,7 @@
-             Tells::Attributes => Some(judge::Wants::Attributes),
+@@ -4980,7 +4980,7 @@
              Tells::Content => Some(judge::Wants::Read),
+             Tells::May(wants) => Some(wants),
          };
 -        if let Some(wants) = wants {
 +        if let Some(wants) = wants.filter(|_| found.is_some()) {

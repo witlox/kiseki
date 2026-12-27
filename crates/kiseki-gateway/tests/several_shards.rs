@@ -8,6 +8,8 @@ use std::sync::Arc;
 #[allow(dead_code)] // `apply` is for tests whose log is a spy
 mod hydrate;
 
+#[path = "common/lists.rs"]
+mod lists;
 #[path = "common/who.rs"]
 mod who;
 use kiseki_common::rights::Requester;
@@ -19,8 +21,10 @@ use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::{CompositionOps as _, CompositionStore};
 use kiseki_composition::hydrator::CompositionHydrator;
+use kiseki_composition::look::Looked;
 use kiseki_composition::naming::NameKeySource as _;
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
+use kiseki_composition::rights::JudgedBy;
 use kiseki_composition::HydratorRegistry;
 use kiseki_control::shard_topology::{NamespaceShardMapStore, ShardTopologyConfig};
 use kiseki_crypto::keys::SystemMasterKey;
@@ -137,6 +141,102 @@ impl Cluster {
             .unwrap();
         [two.remove(0), two.remove(0), other.1[0].clone()]
     }
+}
+
+/// @lemma I-Acc3. ADR-059 D7: a change says up to where each other shard was seen that
+/// had a say in it, so that no node shows it before it has as much. For a file these
+/// are the shards of the directories above it. A directory has a say in all that is
+/// below it, which can be in any shard.
+#[tokio::test]
+async fn a_change_says_what_it_was_judged_by() {
+    use kiseki_common::rights::{Entry, Right, Rights, Who};
+    let cluster = Cluster::new();
+    let gw = Arc::new(cluster.live());
+    let anyone = Entry {
+        rights: Rights::ALL,
+        ..lists::entry(Who::Anyone, Right::Read, lists::ALL_OF_IT)
+    };
+    gw.set_rights_source(lists::Kept::stored(vec![anyone]) as _);
+    let nfs = kiseki_gateway::nfs_ops::NfsContext::new(
+        kiseki_gateway::nfs::NfsGateway::new(Arc::clone(&gw)),
+        Requester::unidentified(TENANT),
+        NS,
+    );
+    let key = hydrate::tenant_keys().name_key(TENANT).await.unwrap();
+    let store = gw.compositions_handle();
+    let judged_by = |name: &str| {
+        let none = JudgedBy::default();
+        let look = store.look(NS, name, &none, &cluster.shards, key.as_ref());
+        let Looked::All(look) = look.unwrap() else {
+            panic!("{name} is not all there")
+        };
+        let there = look.there.unwrap();
+        (there.object.id, there.object.node.judged_by.clone())
+    };
+    let shards = |by: &JudgedBy| by.positions().iter().map(|(s, _)| *s).collect::<Vec<_>>();
+
+    nfs.mkdir("d").await.unwrap();
+    let (d, by) = judged_by("d");
+    let mut all = cluster.shards.clone();
+    all.sort_by_key(|s| s.0);
+    assert_eq!(shards(&by), all);
+    let above = shard_of(&gw, d);
+
+    // Each file, whatever shard it is in itself.
+    let mut elsewhere = None;
+    for n in 0..40 {
+        let name = format!("d/{n}");
+        let make = NodeCreate {
+            kind: NodeKind::File,
+            ..NodeCreate::default()
+        };
+        let whom = Requester::unidentified(TENANT);
+        gw.create_node(&whom, NS, &name, make).await.unwrap();
+        let (id, by) = judged_by(&name);
+        assert_eq!(shards(&by), [above], "{name}");
+        if shard_of(&gw, id) != above {
+            elsewhere = Some(name);
+            break;
+        }
+    }
+    let name = elsewhere.unwrap();
+
+    // New content is judged by what is there then.
+    let (fh, _) = nfs.lookup_by_name(&name).await.unwrap().unwrap();
+    nfs.mkdir("d/sub").await.unwrap();
+    let mut n = 0;
+    let now = loop {
+        let id = put(&gw, &format!("more-{n}")).await;
+        if shard_of(&gw, id) == above {
+            break store.applied(above).unwrap();
+        }
+        n += 1;
+    };
+    nfs.write_at(&fh, 0, b"new", 2).await.unwrap();
+    // Which waits until this node has it.
+    assert_eq!(nfs.getattr(&fh).await.unwrap().size, 3);
+    let (_, written) = judged_by(&name);
+    assert_eq!(shards(&written), [above]);
+    assert!(written.positions()[0].1 >= now, "{written:?} {now:?}");
+
+    // At a new place it is judged by what is above that place as well.
+    let (sub, _) = judged_by("d/sub");
+    let both = [above, shard_of(&gw, sub)];
+    let mut moved = false;
+    for n in 0..200 {
+        let to = format!("d/sub/{n}");
+        match nfs.rename_file(&name, &to).await {
+            // It would be in another shard.
+            Err(GatewayError::CrossShardRename) => continue,
+            answer => answer.unwrap(),
+        }
+        nfs.lookup_by_name(&to).await.unwrap().unwrap();
+        let (_, by) = judged_by(&to);
+        assert!(both.iter().all(|s| shards(&by).contains(s)), "{by:?}");
+        moved = true;
+        break;
+    }
+    assert!(moved);
 }
 
 /// Every name with its object and file.
@@ -838,6 +938,7 @@ async fn only_a_halt_in_the_namespace_hides_a_name() {
             stuck_state: None,
             halted: Some(true),
             migrated_chunk_evictions: Vec::new(),
+            gone: JudgedBy::default(),
         };
         let store = gw.compositions_handle();
         store
@@ -1083,4 +1184,75 @@ async fn a_node_with_an_old_map_asks_the_shard_that_has_the_name_now() {
     gw.await_rights_barrier(TENANT, NS, "f").await.unwrap();
     // Asked for that, and not for every change.
     assert_eq!(control.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// @lemma I-Acc3. ADR-059 D7: a directory shuts people out of what is below it, and that
+/// can be in another shard. A node that has seen it go away, and not yet what was removed
+/// from it before, goes on hiding that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_that_is_gone_goes_on_hiding_what_was_in_it() {
+    use kiseki_common::rights::{Entry, Right, Rights};
+    let bobs = |right, applies_to| lists::entry(lists::who("bob"), right, applies_to);
+    let rights = lists::Kept::stored(vec![
+        Entry {
+            rights: Rights::ALL,
+            ..lists::entry(lists::who("alice"), Right::Read, lists::ALL_OF_IT)
+        },
+        bobs(Right::Pass, kiseki_common::rights::AppliesTo::ITSELF),
+        bobs(Right::Read, lists::FILES),
+    ]);
+    for renamed in [false, true] {
+        let cluster = Cluster::new();
+        let gw = Arc::new(cluster.live());
+        gw.set_rights_source(Arc::clone(&rights) as _);
+        let alice = kiseki_gateway::nfs_ops::NfsContext::new(
+            kiseki_gateway::nfs::NfsGateway::new(Arc::clone(&gw)),
+            lists::person("alice"),
+            NS,
+        );
+        let shard = |name: &str| cluster.shard_of_key(&key_of(name));
+        let mut names = (0..200).map(|n| format!("a/{n}"));
+        let name = names.find(|name| shard(name) != shard("a")).unwrap();
+        alice.mkdir("a").await.unwrap();
+        let id = write(Some(&name), WriteSurface::S3);
+        let id = WriteRequest {
+            who: lists::person("alice"),
+            ..id
+        };
+        let id = gw.write(id).await.unwrap().composition_id;
+        alice.lookup_by_name(&name).await.unwrap().unwrap();
+
+        let slow = cluster.node();
+        slow.set_rights_source(Arc::clone(&rights) as _);
+        for shard in &cluster.shards {
+            cluster.apply(&slow, *shard).await;
+        }
+        let reads = |who: &str| {
+            slow.read(ReadRequest {
+                who: lists::person(who),
+                namespace_id: NS,
+                composition_id: id,
+                offset: 0,
+                length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
+            })
+        };
+        reads("alice").await.unwrap();
+        assert!(reads("bob").await.is_err());
+
+        alice.remove_file(&name).await.unwrap();
+        if renamed {
+            let mut to = (0..200).map(|n| format!("b{n}"));
+            let to = to.find(|name| shard(name) == shard("a")).unwrap();
+            alice.rename_file("a", &to).await.unwrap();
+        } else {
+            alice.rmdir("a").await.unwrap();
+        }
+        cluster.apply(&slow, shard("a")).await;
+        assert!(reads("bob").await.is_err(), "renamed: {renamed}");
+        // Once it has seen that too, there is nothing to hide.
+        cluster.apply(&slow, shard(&name)).await;
+        let gone = reads("bob").await.map(|_| ());
+        assert!(matches!(gone, Err(GatewayError::NotFound(_))), "{gone:?}");
+    }
 }

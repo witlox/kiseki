@@ -793,9 +793,7 @@ impl KisekiFuse {
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
     fn open_file(&self, ino: Ino, flags: i32) -> Result<(FileAttr, (u64, bool)), i32> {
         // First: who is refused has not cut the file.
-        if flags & libc::O_ACCMODE != libc::O_WRONLY && !self.may_read(ino)? {
-            return Err(libc::EACCES);
-        }
+        self.may_open(ino, flags)?;
         let attr = if flags & libc::O_TRUNC != 0 {
             self.set_size(ino, 0)?
         } else {
@@ -823,14 +821,10 @@ impl KisekiFuse {
         if flags & libc::O_EXCL != 0 {
             return make(CreateMode::Exclusive);
         }
-        if flags & libc::O_ACCMODE == libc::O_WRONLY {
-            return make(if flags & libc::O_TRUNC != 0 {
-                CreateMode::Truncate
-            } else {
-                CreateMode::Open
-            });
+        if flags & libc::O_ACCMODE == libc::O_WRONLY && flags & libc::O_TRUNC != 0 {
+            return make(CreateMode::Truncate);
         }
-        // Who makes a file may read it through this handle, whatever its list says.
+        // Who makes a file may use it through this handle, whatever its list says.
         // One that is there after all is opened as any other.
         for _ in 0..3 {
             match make(CreateMode::Exclusive) {
@@ -850,10 +844,18 @@ impl KisekiFuse {
         Err(libc::EACCES)
     }
 
+    /// `EACCES` if they may not do with the file what they open it for. The program
+    /// learns it here: what it writes is sent later, and may be refused at `close`.
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
-    fn may_read(&self, ino: Ino) -> Result<bool, i32> {
+    fn may_open(&self, ino: Ino, flags: i32) -> Result<(), i32> {
         /// RFC 1813 §3.3.4.
         const ACCESS_READ: u32 = 0x01;
+        const ACCESS_MODIFY: u32 = 0x04;
+        let needs = match flags & libc::O_ACCMODE {
+            libc::O_RDONLY => ACCESS_READ,
+            libc::O_WRONLY => ACCESS_MODIFY,
+            _ => ACCESS_READ | ACCESS_MODIFY,
+        };
         let (control, namespace_id) = self.remote.header();
         let request = np::AccessRequest {
             control,
@@ -861,7 +863,8 @@ impl KisekiFuse {
             node: Some(self.node(ino)?.proto()),
         };
         let answer: np::AccessResponse = self.ask("access", &request)?;
-        Ok(answer.granted & ACCESS_READ != 0)
+        let may = answer.granted & needs == needs;
+        may.then_some(()).ok_or(libc::EACCES)
     }
 
     #[cfg_attr(not(feature = "fuse"), allow(dead_code))]
@@ -2775,7 +2778,8 @@ mod tests {
     }
 
     /// `I-Acc2`. The kernel shows the pages that it has without asking, so who may not
-    /// read any more is refused when they open the file. Who only writes is not asked.
+    /// read any more is refused when they open the file. What a program writes is sent
+    /// when it has gone on, so that is asked at the same time.
     #[test]
     fn who_may_not_read_cannot_open_for_reading() {
         use kiseki_common::rights::{Right, Rights};
@@ -2796,8 +2800,18 @@ mod tests {
         ] {
             assert_eq!(fs.open(ino, flags).unwrap_err(), libc::EACCES);
         }
-        assert_eq!(fs.getattr(ino).unwrap().size, 7, "refused, and cut");
         fs.open(ino, libc::O_WRONLY).unwrap();
+        *rights.0.lock().unwrap() = Rights::ALL.without(Right::Write);
+        for flags in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_WRONLY | libc::O_TRUNC,
+            libc::O_RDONLY | libc::O_TRUNC,
+        ] {
+            assert_eq!(fs.open(ino, flags).unwrap_err(), libc::EACCES);
+        }
+        fs.open(ino, libc::O_RDONLY).unwrap();
+        assert_eq!(fs.getattr(ino).unwrap().size, 7, "refused, and cut");
     }
 
     /// The same for an open with `O_CREAT`, which the kernel sends as a `create` when a
@@ -2813,7 +2827,10 @@ mod tests {
         gateway.set_rights_source(Arc::clone(&rights) as _);
         let fs = mount(&gateway);
         let open = |name, flags| fs.make_or_open(ROOT, name, flags | libc::O_CREAT);
-        let refused = |name, flags, why| assert_eq!(open(name, flags).unwrap_err(), why);
+        let refused = |name, flags, why| {
+            let answer = open(name, flags).map(|_| ());
+            assert_eq!(answer, Err(why), "{name} {flags:o}");
+        };
         let size = |name| there.lookup(name).unwrap().size;
 
         // One may not know that it is there, the other one may.
@@ -2826,6 +2843,17 @@ mod tests {
         }
         // Who makes a file has it open, whatever they may do later.
         open("new", libc::O_RDWR).unwrap();
+
+        *rights.0.lock().unwrap() = Rights::ALL.without(Right::Write);
+        for flags in [libc::O_WRONLY, libc::O_RDWR, libc::O_WRONLY | libc::O_TRUNC] {
+            refused("f", flags, libc::EACCES);
+        }
+        // It is made and open, or neither.
+        open("log", libc::O_WRONLY).unwrap();
+        // Nobody asks whether they may make one: it is there.
+        *rights.0.lock().unwrap() = Rights::ALL.without(Right::Add);
+        assert_eq!(open("f", libc::O_RDONLY).unwrap().0.size, 7);
+        refused("none", libc::O_RDONLY, libc::EACCES);
 
         *rights.0.lock().unwrap() = Rights::ALL;
         assert_eq!(size("f"), 7, "refused, and cut");

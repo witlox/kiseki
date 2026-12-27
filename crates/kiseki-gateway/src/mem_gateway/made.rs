@@ -10,17 +10,82 @@ use kiseki_composition::look::Look;
 use kiseki_composition::node::NameCondition;
 use kiseki_composition::rights::{RightsNote, StoredList};
 
+use super::changes::Allowed;
 use super::judge::Judge;
 use super::rights::{NamespaceNow, RightsSource};
 use super::{gateway_read_retry_budget, InMemoryGateway};
 use crate::error::GatewayError;
 
-fn note(list: &[Entry]) -> Result<RightsNote, GatewayError> {
+fn stored(list: &[Entry]) -> Result<Option<StoredList>, GatewayError> {
     let list = StoredList::of(list).map_err(|_| GatewayError::RightsListFull)?;
-    Ok(RightsNote {
-        list: Some(list),
-        ..RightsNote::default()
-    })
+    Ok(Some(list))
+}
+
+/// Whether lists are not written down now. Nobody in the tenant can be identified, so
+/// what would be written would leave everything open once somebody can (D8).
+fn unwritten(now: &NamespaceNow) -> bool {
+    now.source == Source::NoProvider
+}
+
+/// The list of what is made at a name, if the log finds nothing there. If something
+/// has the name now, this is new content for it, and whoever writes that is not its
+/// maker. If the log is to take it only where nothing is (`condition`), whoever asks
+/// makes it.
+fn list_at(
+    who: &Requester,
+    now: &NamespaceNow,
+    look: &Look,
+    directory: bool,
+    condition: NameCondition,
+) -> Result<Option<StoredList>, GatewayError> {
+    if unwritten(now) {
+        return Ok(None);
+    }
+    let judge = Judge::new(who, &now.rights, look);
+    let above = judge.list_above();
+    let list = if judge.list().is_some() && condition != NameCondition::Absent {
+        inherited(above, directory)
+    } else {
+        made_by(who.identity(), above, directory)
+    };
+    if directory && !StoredList::leaves_room(&list) {
+        return Err(GatewayError::RightsListFull);
+    }
+    stored(&list)
+}
+
+/// The same for a change that was judged.
+pub(super) fn list_of_new(
+    who: &Requester,
+    allowed: &Allowed,
+    directory: bool,
+    condition: NameCondition,
+) -> Result<Option<StoredList>, GatewayError> {
+    list_at(
+        who,
+        &allowed.counts.now,
+        &allowed.look,
+        directory,
+        condition,
+    )
+}
+
+/// The list that counts for what is renamed, if it has none of its own: at its new
+/// place it would inherit another one.
+pub(super) fn list_to_take_along(
+    who: &Requester,
+    source: &Allowed,
+) -> Result<Option<StoredList>, GatewayError> {
+    let Allowed { counts, look } = source;
+    let has_none = look
+        .there
+        .as_ref()
+        .is_some_and(|there| there.list.is_none());
+    if !has_none || unwritten(&counts.now) {
+        return Ok(None);
+    }
+    let judge = Judge::new(who, &counts.now.rights, look);
+    judge.list().map_or(Ok(None), stored)
 }
 
 impl InMemoryGateway {
@@ -33,10 +98,8 @@ impl InMemoryGateway {
             .lock_or_die("mem_gateway.rights_source") = Some(source);
     }
 
-    /// What a Create of `name` says of the thing's rights: the list that it gets if
-    /// the log finds nothing of that name. If something has the name now, this is
-    /// new content for it, and whoever writes that is not its maker. If the log is to
-    /// take it only where nothing is (`condition`), whoever asks makes it.
+    /// What a Create of `name` says of the thing's rights, see [`list_at`]. A write of
+    /// an object is not judged yet: that comes with slice e4b.
     pub(super) async fn rights_of_new(
         &self,
         who: &Requester,
@@ -48,39 +111,14 @@ impl InMemoryGateway {
         let Some((now, look)) = self.looked_at(who.tenant(), namespace, name).await? else {
             return Ok(RightsNote::default());
         };
-        let judge = Judge::new(who, &now.rights, &look);
-        let above = judge.list_above();
-        if judge.list().is_some() && condition != NameCondition::Absent {
-            note(&inherited(above, directory))
-        } else {
-            note(&made_by(who.identity(), above, directory))
-        }
-    }
-
-    /// What a rename of `name` says: the list that counts for it here, if it has none
-    /// of its own. At its new place it would inherit another one.
-    pub(super) async fn rights_to_move(
-        &self,
-        who: &Requester,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Result<RightsNote, GatewayError> {
-        let Some((now, look)) = self.looked_at(who.tenant(), namespace, name).await? else {
-            return Ok(RightsNote::default());
-        };
-        let has_none = look
-            .there
-            .as_ref()
-            .is_some_and(|there| there.list.is_none());
-        match Judge::new(who, &now.rights, &look).list() {
-            Some(list) if has_none => note(list),
-            _ => Ok(RightsNote::default()),
-        }
+        Ok(RightsNote {
+            list: list_at(who, &now, &look, directory, condition)?,
+            ..RightsNote::default()
+        })
     }
 
     /// The namespace's rights, and what is at `name` and above it. `None`: lists are
-    /// not written down now. Nobody in the tenant can be identified, so what would be
-    /// written would leave everything open once somebody can (D8).
+    /// not written down now.
     async fn looked_at(
         &self,
         tenant: OrgId,
@@ -88,7 +126,7 @@ impl InMemoryGateway {
         name: &str,
     ) -> Result<Option<(NamespaceNow, Look)>, GatewayError> {
         let counts = self.what_counts(tenant, namespace).await?;
-        let counts = counts.filter(|counts| counts.now.source != Source::NoProvider);
+        let counts = counts.filter(|counts| !unwritten(&counts.now));
         let Some(counts) = counts else {
             return Ok(None);
         };

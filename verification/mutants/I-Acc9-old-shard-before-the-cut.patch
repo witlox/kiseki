@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-composition/src/persistent/storage.rs b/crates/kiseki-composition/src/persistent/storage.rs
 --- a/crates/kiseki-composition/src/persistent/storage.rs
 +++ b/crates/kiseki-composition/src/persistent/storage.rs
-@@ -761,7 +761,7 @@
-         // The rows that a new shard has here were next to later ones of the old
-         // shard than this node has, and do not say so.
-         for &shard in shards {
--            let cut = state.applied(shard)?.1.unwrap_or(SequenceNumber(0));
-+            let cut = state.applied(shard)?.1.filter(|_| false).unwrap_or(SequenceNumber(0));
+@@ -795,7 +795,7 @@
+             }
+             let (at, cut) = state.applied(shard)?;
+             applied.push((shard, at));
+-            let cut = cut.unwrap_or(SequenceNumber(0));
++            let cut = cut.filter(|_| false).unwrap_or(SequenceNumber(0));
              asked.and(&JudgedBy::of([(shard, cut)]));
+             asked.and(&state.gone(shard)?);
          }
-         let mut behind = Vec::new();

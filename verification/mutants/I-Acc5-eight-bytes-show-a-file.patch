@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1277,7 +1277,7 @@
+                     if now.kind == NodeKind::File && now.verifier == Some(by) =>
+                 {
+                     // Anybody can send eight bytes. Who made it sees it.
+-                    if self.seen_at(name).await?.is_none() {
++                    if false {
+                         return Err(self.taken(name, Wants::Create).await?);
+                     }
+                     (now, true)

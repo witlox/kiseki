@@ -99,6 +99,8 @@ struct Staging {
     outcomes: Vec<(Judged, Outcome)>,
     /// The references that go with the rows those removed.
     removed: Vec<(Judged, Removed)>,
+    /// See `HydrationBatch::gone`.
+    gone: JudgedBy,
 }
 
 type NameKeyOf = (NamespaceId, NameToken);
@@ -250,6 +252,7 @@ impl Staging {
             migrated_chunk_evictions: Vec::new(),
             outcomes: Vec::new(),
             removed: Vec::new(),
+            gone: JudgedBy::default(),
         }
     }
 
@@ -1424,6 +1427,7 @@ impl CompositionHydrator {
             stuck_state: stuck_state_update,
             halted: None,
             migrated_chunk_evictions: std::mem::take(&mut staging.migrated_chunk_evictions),
+            gone: staging.gone,
         };
 
         // §D10: time the atomic backend commit, labeled by shard. The
@@ -1753,6 +1757,7 @@ impl CompositionHydrator {
             stuck_state: None,
             halted: Some(true),
             migrated_chunk_evictions: Vec::new(),
+            gone: JudgedBy::default(),
         };
         // #374 item 2: halted only once the flag is durable. If the write
         // fails the hydrator stays un-halted in memory; the gap is still
@@ -2085,6 +2090,10 @@ fn try_change(
         // A flush may have been first in the log: then this removes what that
         // stored, and not the object that the sender saw.
         if let Some(row) = staging.view(store, object)? {
+            if row.node.is_directory() {
+                staging.gone.and(&judged_by);
+                staging.gone.and(&row.node.judged_by);
+            }
             staging.remove_by(store, Judged::Change(id), &row);
         }
         return Ok(Outcome::Made);
@@ -2108,8 +2117,14 @@ fn try_change(
         }
         // A directory or a symlink exists only by its name.
         if !gone.node.is_file() {
+            staging.gone.and(&gone.node.judged_by);
             staging.remove(gone.id);
         }
+    }
+    // At its old name it shut people out, too.
+    if moved.node.is_directory() {
+        staging.gone.and(&judged_by);
+        staging.gone.and(&moved.node.judged_by);
     }
     // The store drops the name the object had, and its file goes along.
     staging.bind_name(ns, to, object, object, None);
@@ -4223,6 +4238,7 @@ mod tests {
                         stuck_state: Some(None),
                         halted: None,
                         migrated_chunk_evictions: Vec::new(),
+                        gone: crate::rights::JudgedBy::default(),
                     })
                 })
                 .unwrap();
@@ -4665,7 +4681,9 @@ mod tests {
                 condition: continues(file, from),
                 ..Default::default()
             };
-            crate::composition::encode_flush_payload(id(new), ns_id, "a", size, &node).unwrap()
+            let rights = RightsNote::default();
+            crate::composition::encode_flush_payload(id(new), ns_id, "a", size, &node, &rights)
+                .unwrap()
         };
         // 2 is the file's version and no file; 9 never was. 5 was made from a
         // version that 3 replaced. The last one is applied again: it does not

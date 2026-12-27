@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/base_transfer.rs
++++ b/crates/kiseki-composition/src/base_transfer.rs
+@@ -362,7 +362,7 @@
+             } => {
+                 if page == 0 {
+                     base.given = given;
+-                    base.gone = gone;
++                    drop(gone);
+                     if last_applied < at_least.0 {
+                         return Err(format!(
+                             "its base ends at {last_applied}, {} is needed",

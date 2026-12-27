@@ -772,3 +772,146 @@ async fn a_look_is_from_one_instant() {
         });
     }
 }
+
+/// ADR-059 D7: what the removal of a directory was judged by counts for all that its
+/// shard says, since it no longer has a row. That of a file does not.
+#[tokio::test]
+async fn a_removed_directory_leaves_what_it_was_judged_by() {
+    let third = ShardId(uuid::Uuid::from_u128(0x5003));
+    let remove = |file, name, by| {
+        let payload = noted(enc_change(file, name, None), None, by);
+        (OperationType::Rename, payload)
+    };
+    let away = |file, from, to, by| {
+        let payload = noted(enc_change(file, from, Some(to)), None, by);
+        (OperationType::Rename, payload)
+    };
+    let (_dir, stores) = replicas(vec![
+        mkdir(1, "d", "alice"),
+        mkdir(2, "e", "alice"),
+        made(3, "f", NameCondition::Any, None),
+        remove(3, "f", seen(N, 9)),
+    ])
+    .await;
+    let nothing = JudgedBy::default();
+    for store in &stores {
+        assert_eq!(behind(store, "none", &nothing), nothing);
+    }
+    let (_dir, stores) = replicas(vec![
+        mkdir(1, "d", "alice"),
+        mkdir(2, "e", "alice"),
+        remove(1, "d", seen(N, 7)),
+        away(2, "e", "g", seen(third, 5)),
+    ])
+    .await;
+    let (_more, receivers) = self::stores();
+    let base = stores[1].with_storage_locked(|s| s.export_shard_base(S).unwrap());
+    let all = JudgedBy::of([(N, SequenceNumber(7)), (third, SequenceNumber(5))]);
+    assert_eq!(base.gone, all);
+    let fetched = super::in_process_fetch(Arc::clone(&stores[1]));
+    let fetched = fetched(S, SequenceNumber(4)).await.unwrap();
+    assert_eq!(fetched.gone, base.gone);
+    for store in &receivers {
+        store.with_storage_locked(|s| s.install_shard_base(fetched.clone(), &[]).unwrap());
+    }
+    for store in stores.iter().chain(&receivers) {
+        // `g` has the positions of its rename in its own row, too.
+        for name in ["none", "g/x"] {
+            assert_eq!(behind(store, name, &nothing), all, "{name}");
+        }
+        // Nor does a look that has no business with the shard ask for it.
+        let other = store.look(NS, "none", &nothing, &[N], &key()).unwrap();
+        assert!(matches!(other, Looked::All(_)));
+    }
+}
+
+/// Its list may have been changed after somebody else's removal of it was judged. So
+/// what its row was judged by counts as well.
+#[tokio::test]
+async fn a_removed_directory_leaves_what_its_row_was_judged_by() {
+    let directory = |file, name, at| {
+        let node = NodeKind::Directory;
+        let payload = noted(enc_node(id(file), name, node), None, seen(N, at));
+        (OperationType::Create, payload)
+    };
+    let change = |file, from, to| {
+        let payload = noted(enc_change(file, from, to), None, seen(N, 7));
+        (OperationType::Rename, payload)
+    };
+    for (last, at) in [
+        (change(1, "d", None), 9),
+        (change(1, "d", Some("free")), 9),
+        (change(1, "d", Some("e")), 11),
+    ] {
+        let made = vec![directory(1, "d", 9), directory(2, "e", 11), last];
+        let (_dir, stores) = replicas(made).await;
+        for store in &stores {
+            let left = behind(store, "none", &JudgedBy::default());
+            assert_eq!(left, seen(N, at));
+        }
+    }
+}
+
+/// A node can have applied a cut before it hears from the control plane that there is a
+/// new shard. Whoever looks then names the old one only.
+#[tokio::test]
+async fn a_look_asks_a_new_shard_that_its_caller_has_not_heard_of() {
+    let (op, make) = mkdir(1, "d", "alice");
+    let log = vec![delta(1, op, [0; 32], make), cut(2, N, MID)];
+    let log = node(vec![log_of(S, &[], log)]);
+    let (_dir, stores) = stores();
+    for store in &stores {
+        let mut hydrator = hydrator(store, S);
+        while hydrator.last_applied().0 < 2 {
+            hydrator.poll(&log).await;
+        }
+        let looked = |store: &CompositionStore| {
+            let look = store.look(NS, "none", &JudgedBy::default(), &[S], &key());
+            look.unwrap()
+        };
+        let Looked::All(look) = looked(store) else {
+            panic!("nothing is missing yet")
+        };
+        assert_eq!(look.seen.positions().len(), 2, "both are named");
+        // The new shard removes a directory that was judged by a later position of the
+        // old one.
+        let base = store.with_storage_locked(|s| s.export_shard_base(N).unwrap());
+        let gone = crate::persistent::ShardBase {
+            gone: seen(S, 9),
+            ..base
+        };
+        store.with_storage_locked(|s| s.install_shard_base(gone, &[]).unwrap());
+        let Looked::Behind(behind) = looked(store) else {
+            panic!("it does not ask the new shard")
+        };
+        assert_eq!(behind, seen(S, 9));
+    }
+}
+
+/// The shard that takes rows over says of them what the old one did.
+#[tokio::test]
+async fn a_new_shard_remembers_the_directories_that_were_removed() {
+    let third = ShardId(uuid::Uuid::from_u128(0x5003));
+    let (op, make) = mkdir(1, "d", "alice");
+    let gone = noted(enc_change(1, "d", None), None, seen(third, 7));
+    let log = vec![
+        delta(1, op, [0; 32], make),
+        delta(2, OperationType::Rename, [0; 32], gone),
+        cut(3, N, MID),
+    ];
+    let log = node(vec![log_of(S, &[], log)]);
+    let (_dir, stores) = stores();
+    for store in &stores {
+        let mut hydrator = hydrator(store, S);
+        while hydrator.last_applied().0 < 3 {
+            hydrator.poll(&log).await;
+        }
+        for shard in [S, N] {
+            let look = store.look(NS, "none", &JudgedBy::default(), &[shard], &key());
+            let Looked::Behind(behind) = look.unwrap() else {
+                panic!("{shard:?} says nothing")
+            };
+            assert_eq!(behind, seen(third, 7));
+        }
+    }
+}

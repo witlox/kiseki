@@ -494,6 +494,8 @@ pub struct ShardBase {
     pub namespaces: Vec<Namespace>,
     /// The parts that the shard gave away up to `last_applied`.
     pub given: Vec<GivenPart>,
+    /// See [`HydrationBatch::gone`], for all that is applied.
+    pub gone: JudgedBy,
 }
 
 /// What a cut gives to another shard (ADR-033 §3a).
@@ -703,6 +705,11 @@ pub struct HydrationBatch {
     /// chunk-GC sweep reclaims the bytes (I-SE4). Empty on every
     /// pre-ADR-048 batch.
     pub migrated_chunk_evictions: Vec<kiseki_common::ids::ChunkId>,
+    /// What the removals of directories in this batch were judged by, and their
+    /// renames. A directory shuts people out of what is below it, and that can be in
+    /// other shards. Its row says how much of them has to be there, and when the row
+    /// is gone, this does (ADR-059 D7).
+    pub gone: JudgedBy,
 }
 
 /// A name leads to an object that has no row.
@@ -717,6 +724,8 @@ pub struct NamedRows {
     pub rows: Vec<Option<(CompositionId, Composition)>>,
     /// The positions that this node would have to have applied, and has not.
     pub behind: JudgedBy,
+    /// Up to where the shards that were asked about are applied.
+    pub seen: JudgedBy,
 }
 
 /// The state of the store at the instant of a look.
@@ -730,6 +739,9 @@ pub(super) trait Instant {
 
     /// What the shard has given away.
     fn given(&self, shard: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError>;
+
+    /// What the removals of the shard's directories were judged by.
+    fn gone(&self, shard: ShardId) -> Result<JudgedBy, PersistentStoreError>;
 
     /// What this node has not applied yet of all that `shard` had at `at`. The shard
     /// may have given some of it away since, and one that was merged into another
@@ -770,16 +782,32 @@ impl NamedRows {
         }
         // The rows that a new shard has here were next to later ones of the old
         // shard than this node has, and do not say so.
-        for &shard in shards {
-            let cut = state.applied(shard)?.1.unwrap_or(SequenceNumber(0));
+        let mut applied = Vec::with_capacity(shards.len());
+        let mut asking = shards.to_vec();
+        let mut next = 0;
+        while let Some(&shard) = asking.get(next) {
+            next += 1;
+            // Whoever asks may not have heard of a split that this node has applied.
+            for part in state.given(shard)? {
+                if !asking.contains(&part.to) {
+                    asking.push(part.to);
+                }
+            }
+            let (at, cut) = state.applied(shard)?;
+            applied.push((shard, at));
+            let cut = cut.unwrap_or(SequenceNumber(0));
             asked.and(&JudgedBy::of([(shard, cut)]));
+            asked.and(&state.gone(shard)?);
         }
         let mut behind = Vec::new();
         for &(shard, at) in asked.positions() {
             behind.extend(state.missing(shard, at)?);
         }
-        let behind = JudgedBy::of(behind);
-        Ok(Self { rows, behind })
+        Ok(Self {
+            rows,
+            behind: JudgedBy::of(behind),
+            seen: JudgedBy::of(applied),
+        })
     }
 }
 
@@ -800,6 +828,7 @@ impl HydrationBatch {
             stuck_state: Some(None),
             halted: None,
             migrated_chunk_evictions: Vec::new(),
+            gone: JudgedBy::default(),
         }
     }
 
@@ -935,6 +964,8 @@ pub struct MemoryStorage {
     halted: parking_lot::Mutex<HashMap<ShardId, bool>>,
     /// See [`CompositionStorage::given`].
     given: parking_lot::Mutex<HashMap<ShardId, Vec<GivenPart>>>,
+    /// See [`HydrationBatch::gone`].
+    gone: parking_lot::Mutex<HashMap<ShardId, JudgedBy>>,
     /// See [`CompositionStorage::base_from`].
     base_from: parking_lot::Mutex<HashMap<ShardId, SequenceNumber>>,
     /// ADR-040 §D6.2: the log shard whose hydrator last wrote each row.
@@ -966,6 +997,7 @@ impl MemoryStorage {
             halted: parking_lot::Mutex::new(HashMap::new()),
             base_from: parking_lot::Mutex::new(HashMap::new()),
             given: parking_lot::Mutex::new(HashMap::new()),
+            gone: parking_lot::Mutex::new(HashMap::new()),
             owner: parking_lot::Mutex::new(HashMap::new()),
             namespaces: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -1006,6 +1038,11 @@ impl Instant for InMemory<'_> {
 
     fn given(&self, shard: ShardId) -> Result<Vec<GivenPart>, PersistentStoreError> {
         CompositionStorage::given(self.store, shard)
+    }
+
+    fn gone(&self, shard: ShardId) -> Result<JudgedBy, PersistentStoreError> {
+        let gone = self.store.gone.lock().get(&shard).cloned();
+        Ok(gone.unwrap_or_default())
     }
 }
 
@@ -1292,6 +1329,11 @@ impl CompositionStorage for MemoryStorage {
                 NameOp::Unbind(id) => names.unbind_object(id),
             }
         }
+        self.gone
+            .lock()
+            .entry(batch.shard_id)
+            .or_default()
+            .and(&batch.gone);
         self.last_applied_seq
             .lock()
             .insert(batch.shard_id, batch.new_last_applied_seq);
@@ -1339,6 +1381,9 @@ impl CompositionStorage for MemoryStorage {
                 }
             }
         }
+        let mut gone = self.gone.lock();
+        let of_old = gone.get(&part.from).cloned().unwrap_or_default();
+        gone.entry(part.to).or_default().and(&of_old);
         let mut positions = self.last_applied_seq.lock();
         let from = positions.get(&part.from).copied();
         for (shard, to) in part.moves(from.unwrap_or(SequenceNumber(0))) {
@@ -1393,6 +1438,7 @@ impl CompositionStorage for MemoryStorage {
                 .get(&shard_id)
                 .cloned()
                 .unwrap_or_default(),
+            gone: self.gone.lock().get(&shard_id).cloned().unwrap_or_default(),
         })
     }
 
@@ -1469,6 +1515,7 @@ impl CompositionStorage for MemoryStorage {
         self.stuck_state.lock().insert(shard, None);
         self.halted.lock().insert(shard, false);
         given.insert(shard, base.given);
+        self.gone.lock().entry(shard).or_default().and(&base.gone);
         for b in merged {
             let part = GivenPart::whole(b.of, shard, b.cut, Some(b.at));
             note_given(given.entry(b.of).or_default(), part);
@@ -1663,6 +1710,7 @@ mod lww_guard_tests {
             stuck_state: None,
             halted: None,
             migrated_chunk_evictions: Vec::new(),
+            gone: crate::rights::JudgedBy::default(),
         };
         store.apply_hydration_batch(batch).unwrap();
         assert_eq!(store.name_lookup(ns, &token(ns, "k")).unwrap(), Some(id(1)));

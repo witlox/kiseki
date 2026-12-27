@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
 --- a/crates/kiseki-client/src/fuse_fs.rs
 +++ b/crates/kiseki-client/src/fuse_fs.rs
-@@ -823,7 +823,7 @@
-         if flags & libc::O_EXCL != 0 {
-             return make(CreateMode::Exclusive);
-         }
--        if flags & libc::O_ACCMODE == libc::O_WRONLY {
-+        if true {
-             return make(if flags & libc::O_TRUNC != 0 {
-                 CreateMode::Truncate
-             } else {
+@@ -833,7 +833,8 @@
+             }
+             match self.lookup_in(parent, name) {
+                 Ok(there) if there.kind == FileKind::Regular => {
+-                    return self.open_file(there.ino, flags);
++                    let opened = self.opened(&there);
++                    return Ok((there, opened));
+                 }
+                 Ok(_) => return Err(libc::EEXIST),
+                 Err(libc::ENOENT) => {}
