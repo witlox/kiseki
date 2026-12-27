@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-client/src/native_remote.rs b/crates/kiseki-client/src/native_remote.rs
 --- a/crates/kiseki-client/src/native_remote.rs
 +++ b/crates/kiseki-client/src/native_remote.rs
-@@ -133,13 +133,14 @@
-         pool: usize,
+@@ -148,13 +148,14 @@
+         tokens: Option<Arc<TokenFile>>,
      ) -> std::io::Result<Self> {
          let files = crate::tls_files::Reader::new(files, tenant);
 +        let once = files.config().await?;

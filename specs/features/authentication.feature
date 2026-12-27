@@ -157,6 +157,24 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin ends the sessions of that provider
     Then within 60 seconds no node takes Alice's token, and every node takes one that is issued later
 
+  # ADR-059 D3, D11: a mount is one identity, that of the token file it was started with,
+  # for as long as that file has a token of the same one. Mutants: I-Acc1-any-token-in-the-file,
+  # I-Acc1-token-file-read-once, I-CC12-token-hides-the-shred.
+  @integration @lemma:I-Acc1
+  Scenario: A mount is whom its token file names, and stays that one (I-Acc1)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's identity provider vouches for Alice, whom the admin lets read there
+    Then within 60 seconds every node serves Alice, over gRPC and over framed TCP
+    And a mount with Alice's token reads the object, and one with Bob's or with none does not
+    When Bob's token is put in the file of Alice's mount
+    Then that mount goes on as Alice
+    When the tenant's admin ends the sessions of that provider
+    Then within 60 seconds the mount is refused, and goes on once its file has a new token
+    When a program has written what it has not synced there, and one on another mount of hers
+    And the keys of that mount's tenant are destroyed
+    Then within 90 seconds neither mount's client has what was written, and both say why
+
   # Whom the tenant's settings let make a bucket, and what the bucket lets others do
   # from its first moment (ADR-059 D6, D8). Mutants: I-Acc3-anybody-makes-a-namespace,
   # I-Acc3-a-new-namespace-has-no-list.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native/tcp_framed/client.rs
++++ b/crates/kiseki-client/src/native/tcp_framed/client.rs
+@@ -375,7 +375,7 @@
+     /// As [`Self::call_ok`]. That the token does not hold is not one of them:
+     /// each request is told so.
+     pub(crate) async fn show(&self, tokens: &TokenFile) -> Result<(), TcpFramedClientError> {
+-        if self.shown.load(Ordering::Acquire) == tokens.turn() {
++        if self.shown.load(Ordering::Acquire) != 0 {
+             return Ok(());
+         }
+         let _one = self.showing.lock().await;

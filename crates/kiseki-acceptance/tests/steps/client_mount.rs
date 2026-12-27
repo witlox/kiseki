@@ -12,13 +12,13 @@ use cucumber::{given, then, when};
 
 use crate::KisekiWorld;
 
-const CONTENT: &[u8] = b"cc12: what the tenant wrote on its mount";
+pub(super) const CONTENT: &[u8] = b"cc12: what the tenant wrote on its mount";
 const NAME: &str = "cc12-what-the-tenant-called-it.txt";
 
 /// A `kiseki-client mount` process and its mountpoint.
 #[derive(Debug)]
 pub struct ClientMount {
-    process: std::process::Child,
+    pub(super) process: std::process::Child,
     dir: tempfile::TempDir,
     connection: u64,
     /// The file the program keeps open after reading it.
@@ -29,6 +29,8 @@ pub struct ClientMount {
     unsent: Option<std::fs::File>,
     /// The client's certificate and key. It reads them at each connection.
     certs: Option<tempfile::TempDir>,
+    /// What the client prints.
+    log: std::fs::File,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +89,16 @@ impl Drop for ClientMount {
 }
 
 impl ClientMount {
+    /// What the client has printed until now.
+    pub(super) fn said(&self) -> String {
+        use std::os::unix::fs::FileExt as _;
+        let length = self.log.metadata().expect("client log").len();
+        let mut said = vec![0; usize::try_from(length).expect("a length")];
+        // Not from where the client writes.
+        let read = self.log.read_at(&mut said, 0).expect("client log");
+        String::from_utf8_lossy(&said[..read]).into_owned()
+    }
+
     pub(super) fn path(&self) -> PathBuf {
         self.dir.path().to_path_buf()
     }
@@ -155,18 +167,14 @@ async fn try_mount(
         map: None,
         unsent: None,
         certs: None,
+        log,
     };
     let outside = device(at.parent().expect("parent"));
     let start = Instant::now();
     let dev = loop {
         let ended = m.process.try_wait().expect("client status");
         if ended.is_some() || start.elapsed() > Duration::from_secs(20) {
-            use std::io::Seek as _;
-            let mut log = log;
-            let mut said = String::new();
-            let _ = log.rewind();
-            let _ = log.read_to_string(&mut said);
-            return Err(format!("exit {ended:?}: {said}"));
+            return Err(format!("exit {ended:?}: {}", m.said()));
         }
         let p: PathBuf = at.clone();
         let dev = on_mount(move || device(&p)).await;
@@ -217,15 +225,30 @@ pub(super) async fn mount_bucket(
     tenant: uuid::Uuid,
     bucket: &str,
 ) -> ClientMount {
+    let mounted = mount_showing(w, node, tenant, bucket, None).await;
+    mounted.unwrap_or_else(|why| panic!("no mount over TLS: {why}"))
+}
+
+/// As [`mount_bucket`], and as whom the token in that file names; if the client ends
+/// instead, what it said.
+pub(super) async fn mount_showing(
+    w: &KisekiWorld,
+    node: u64,
+    tenant: uuid::Uuid,
+    bucket: &str,
+    token: Option<&Path>,
+) -> Result<ClientMount, String> {
     let (dir, [ca, cert, key]) = certificate(w, tenant);
     let args = ["--ca", &ca, "--cert", &cert, "--key", &key];
-    let args = [&args[..], &["--namespace", bucket]].concat();
+    let mut args = [&args[..], &["--namespace", bucket]].concat();
+    if let Some(token) = token {
+        args.extend(["--token-file", token.to_str().expect("a path")]);
+    }
     let port = tls_cluster(w).node(node).ports.native_tcp;
-    let mut mount = try_mount(port, &args, &[])
-        .await
-        .unwrap_or_else(|why| panic!("no mount over TLS: {why}"));
+    let env = [("KISEKI_KEY_HEALTH_INTERVAL_MS", "1000".to_owned())];
+    let mut mount = try_mount(port, &args, &env).await?;
     mount.certs = Some(dir);
-    mount
+    Ok(mount)
 }
 
 const OWNER: uuid::Uuid = uuid::Uuid::from_u128(1);
@@ -403,7 +426,7 @@ async fn when_program_writes(w: &mut KisekiWorld) {
 }
 
 #[when("it has written to another file that it has not synced")]
-async fn when_program_writes_on(w: &mut KisekiWorld) {
+pub(super) async fn when_program_writes_on(w: &mut KisekiWorld) {
     let path = mount(w).dir.path().join("unsent");
     let file = on_mount(move || {
         let mut f = std::fs::File::create(path).expect("create on the mount");
@@ -499,7 +522,7 @@ async fn then_file_gone(w: &mut KisekiWorld) {
 
 /// How often `process`, a child of this one, has each of `words` in the memory
 /// that it can write to.
-fn in_memory(process: u32, words: [&[u8]; 2]) -> [usize; 2] {
+pub(super) fn in_memory(process: u32, words: [&[u8]; 2]) -> [usize; 2] {
     use std::os::unix::fs::FileExt as _;
     let maps = std::fs::read_to_string(format!("/proc/{process}/maps")).expect("client's maps");
     let memory = std::fs::File::open(format!("/proc/{process}/mem")).expect("client's memory");

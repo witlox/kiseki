@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/bin/kiseki_client.rs
++++ b/crates/kiseki-client/src/bin/kiseki_client.rs
+@@ -445,6 +445,8 @@
+         }
+     }
+ 
++    #[cfg(feature = "fuse")]
++    evict_stale_fuse_mount(&mountpoint);
+     // Native ADR-042 path: --endpoint is kiseki://… and `native` feature
+     // is compiled in. Connects a pool of TCP-framed-postcard connections
+     // to the server's TCP-framed listener (default port 9103 since the

@@ -37,6 +37,7 @@ remote-nfs = []
 # Bindings are always-compiled when the `native` feature is on;
 # runtime selection picks per-edge per ADR-042 §3.2.
 native = [
+    "dep:base64",
     "dep:tonic",
     "dep:dashmap",
     "dep:tokio-rustls",
@@ -59,6 +60,7 @@ kiseki-proto = { workspace = true }
 # `KISEKI_NATIVE_TRANSPORT` semantics — same pin shape applies to
 # both server-side and client-side selection.
 kiseki-transport = { workspace = true }
+base64 = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
 dashmap = { version = "6", optional = true }
 postcard = { workspace = true }
@@ -76,6 +78,7 @@ tokio = { workspace = true }
 serde_json = "1"
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 

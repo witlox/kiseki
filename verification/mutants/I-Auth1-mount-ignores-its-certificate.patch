@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-client/src/bin/kiseki_client.rs b/crates/kiseki-client/src/bin/kiseki_client.rs
-index 6db16d52..e62ab9e8 100644
+index e39aa2d3..85758b44 100644
 --- a/crates/kiseki-client/src/bin/kiseki_client.rs
 +++ b/crates/kiseki-client/src/bin/kiseki_client.rs
-@@ -229,7 +229,7 @@ async fn connected(
-     pool: usize,
+@@ -240,7 +240,7 @@ async fn connected(
+     tokens: Option<std::sync::Arc<TokenFile>>,
  ) -> std::io::Result<NativeRemoteGateway> {
      let gw = match tls {
--        Some(files) => NativeRemoteGateway::connect_tls(addr, files, tenant, pool).await?,
+-        Some(files) => NativeRemoteGateway::connect_tls(addr, files, tenant, pool, tokens).await?,
 +        Some(_) => NativeRemoteGateway::connect_plaintext(addr, pool).await?,
          None => NativeRemoteGateway::connect_plaintext(addr, pool).await?,
      };

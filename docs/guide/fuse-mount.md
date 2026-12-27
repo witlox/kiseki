@@ -85,6 +85,7 @@ The Docker Compose stack does not publish port 9103.
 | `--seeds h1,h2,...` | Multi-seed dial; takes precedence over `--endpoint` |
 | `--mountpoint <path>` | Required |
 | `--ca`, `--cert`, `--key <file>` | For a cluster that has TLS, see [TLS](#tls) |
+| `--token-file <file>` | As whom the mount acts inside the tenant, see [Who the mount is](#who-the-mount-is) |
 | `--namespace <name>` | Bucket to mount (default `default`) |
 | `--in-memory` | In-process sandbox; mutually exclusive with `--endpoint` / `--seeds` |
 | `--read-only` | Mount read-only (default is read-write); writes fail with `EROFS` |
@@ -132,6 +133,41 @@ kiseki-client mount \
 There are no `-o key=value` mount options, and no
 `KISEKI_CACHE_META_TTL_MS` / `KISEKI_CACHE_POOL_ID` environment
 variables.
+
+### Who the mount is
+
+The certificate says which tenant is mounted. Who it is inside the tenant says a token of
+the tenant's own identity provider
+([`kiseki-admin identity-provider`](../api/cli.md#identity-provider)), which the client
+reads from a file:
+
+```bash
+kiseki-client mount \
+    --endpoint kiseki://storage-1.example.org:9103 \
+    --ca /etc/kiseki/ca.pem --cert /etc/kiseki/tenant.pem --key /etc/kiseki/tenant.key \
+    --token-file /run/user/1000/kiseki.token \
+    --mountpoint /mnt/kiseki
+# or KISEKI_TOKEN_FILE
+```
+
+- Without a token the mount has what the lists of rights give `anyone`, and everything
+  that they deny to somebody is denied to it.
+- It needs TLS: whoever sees a token on the network could use it.
+- **The mount is one identity for everybody who reaches it.** Only the user who mounted
+  it reaches it.
+- The file is read again every 10 seconds. Replace it at least that long before the token
+  expires: write the new one beside it and rename it, so that the client never reads half
+  of one.
+- The mount stays whom it started as. If the file names somebody else, the client says so
+  on its standard error and keeps the token that it has. Mount again to be somebody else.
+- A token that does not hold when the mount starts ends the client, with the reason. If it
+  ends holding later (it has expired, or the tenant's admin has ended it), programs are told
+  "permission denied" until the file has one that holds. What a program has written before
+  that waits up to 30 seconds for it; after that the `close` or `fsync` fails, and the data
+  that was not stored is lost, as after any failed `fsync`.
+- After 300 seconds without a token that holds, the mount drops what it has read and answers
+  every program with an I/O error. It goes on within 30 seconds of a good token.
+- Only the owner should be able to read the file. The client does not check that.
 
 ### Client diagnostics
 

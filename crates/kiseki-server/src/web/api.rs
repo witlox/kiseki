@@ -1155,13 +1155,16 @@ async fn admin_test_control_leader(State(state): State<UiState>) -> impl IntoRes
     if !test_knobs_enabled() {
         return test_knobs_disabled_response();
     }
-    let leader = match state.cluster_control_store {
-        Some(ref ctrl) => ctrl.raft().current_leader().await,
-        None => None,
+    let (leader, voters) = match state.cluster_control_store {
+        Some(ref ctrl) => {
+            let voters = ctrl.voters().into_iter().map(|(id, _)| id);
+            (ctrl.raft().current_leader().await, voters.collect())
+        }
+        None => (None, Vec::new()),
     };
     (
         axum::http::StatusCode::OK,
-        axum::Json(serde_json::json!({ "leader_id": leader })),
+        axum::Json(serde_json::json!({ "leader_id": leader, "voters": voters })),
     )
 }
 

@@ -1112,7 +1112,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Given a 3-node kiseki cluster of its own for split routing
     And a 3-shard namespace "lost-disk" with leaders distributed across the cluster
     When a client writes 20 objects and node-2 comes back with an empty disk
-    Then every shard of the namespace has node-2 as a voter again within 60 seconds
+    Then every shard that the namespace needs, and the control plane, has node-2 as a voter again within 60 seconds
     And with node-3 stopped a client writes 20 more objects through node-1 and reads all of them on node-2
 
   # GH #99: `topology namespace-create` fans out the per-shard Raft

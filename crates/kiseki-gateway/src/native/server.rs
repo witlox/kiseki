@@ -195,17 +195,7 @@ impl ServerImpl {
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         payload_tenant: OrgId,
     ) -> Result<Requester, Status> {
-        // I-Acc1: a connection can outlive the certificate that it was opened with.
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_or(u128::MAX, |now| now.as_millis());
-        if principal
-            .valid_until_ms()
-            .is_some_and(|until| now > u128::from(until))
-        {
-            return Err(Status::unauthenticated(
-                "the client's certificate has expired: connect with a new one",
-            ));
-        }
+        still_valid(principal)?;
         let Err(refusal) = enforce_san_payload_tenant_match(principal, &payload_tenant) else {
             return self.who_of(principal, payload_tenant).await;
         };
@@ -680,6 +670,21 @@ impl Drop for StreamGuard {
             }
         }
     }
+}
+
+/// I-Acc1: a connection can outlive the certificate that it was opened with.
+fn still_valid(
+    principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+) -> Result<(), Status> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(u128::MAX, |now| now.as_millis());
+    let until = principal.valid_until_ms().map(u128::from);
+    if until.is_some_and(|until| now > until) {
+        return Err(Status::unauthenticated(
+            "the client's certificate has expired: connect with a new one",
+        ));
+    }
+    Ok(())
 }
 
 fn enforce_san_payload_tenant_match(
@@ -1531,18 +1536,32 @@ impl ServerImpl {
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         req: np::GetTenantKeyStateRequest,
     ) -> Result<np::GetTenantKeyStateResponse, Status> {
+        use crate::ops::TenantKeyState;
         let tenant = org_from_proto(req.tenant_id.as_ref())?;
-        let who = self.requester(principal, tenant).await?;
-        let (state, age) = match self
-            .ops
-            .tenant_key_state(&who)
-            .await
-            .map_err(map_gateway_error)?
-        {
-            crate::ops::TenantKeyState::Healthy { age } => (np::TenantKeyState::Healthy, age),
-            crate::ops::TenantKeyState::Destroyed => {
-                (np::TenantKeyState::Destroyed, std::time::Duration::ZERO)
+        let state = match self.requester(principal, tenant).await {
+            Ok(who) => {
+                let state = self.ops.tenant_key_state(&who).await;
+                state.map_err(map_gateway_error)?
             }
+            // I-CC12: nobody has an identity in a tenant whose keys were destroyed, and
+            // a client that shows a token has to hear of that all the same. What the
+            // certificate says is enough for it.
+            Err(refused) => {
+                let own = still_valid(principal)
+                    .and_then(|()| enforce_san_payload_tenant_match(principal, &tenant));
+                if own.is_err() {
+                    return Err(refused);
+                }
+                let nobody = Requester::unidentified(tenant);
+                match self.ops.tenant_key_state(&nobody).await {
+                    Ok(TenantKeyState::Destroyed) => TenantKeyState::Destroyed,
+                    _ => return Err(refused),
+                }
+            }
+        };
+        let (state, age) = match state {
+            TenantKeyState::Healthy { age } => (np::TenantKeyState::Healthy, age),
+            TenantKeyState::Destroyed => (np::TenantKeyState::Destroyed, std::time::Duration::ZERO),
         };
         Ok(np::GetTenantKeyStateResponse {
             state: state as i32,
@@ -1663,6 +1682,38 @@ mod tests {
     fn principal_with_san(san: &str) -> super::super::grpc::TonicPrincipal {
         use kiseki_proto::native_contract::ConnectionId;
         super::super::grpc::TonicPrincipal::new(san.into(), ConnectionId(0))
+    }
+
+    /// I-CC12: nobody has an identity in a tenant whose keys were destroyed. A client
+    /// that shows a token has to hear why.
+    #[tokio::test]
+    async fn whoever_shows_a_token_hears_that_the_keys_are_gone() {
+        use crate::native::shown::Shown;
+        use kiseki_composition::sealing::DeltaCodecError;
+        let (gw, keys) = crate::test_keys::gateway(ns());
+        let tenant = crate::test_keys::tenant().0;
+        let svc = Arc::new(ServerImpl::new(Arc::new(gw), make_server().1.signing_keys));
+        let ask = |by: uuid::Uuid| {
+            let mut shown = Shown::default();
+            shown.show(b"no longer good");
+            let by = principal_with_san(&format!("spiffe://kiseki/tenant/{by}")).showing(shown);
+            let value = tenant.to_string();
+            let tenant_id = Some(kiseki_proto::v1::OrgId { value });
+            let svc = Arc::clone(&svc);
+            async move {
+                let ask = np::GetTenantKeyStateRequest { tenant_id };
+                let told = svc.get_tenant_key_state(&by, ask).await;
+                told.map(|told| told.state()).map_err(|e| e.code())
+            }
+        };
+        let refused = Err(tonic::Code::Unauthenticated);
+        assert_eq!(ask(tenant).await, refused, "it has its keys");
+        keys.set(Some(DeltaCodecError::KeyUnavailable));
+        assert_eq!(ask(tenant).await, refused, "nobody knows");
+        keys.set(Some(DeltaCodecError::TenantShredded));
+        assert_eq!(ask(tenant).await, Ok(np::TenantKeyState::Destroyed));
+        let other = Err(tonic::Code::PermissionDenied);
+        assert_eq!(ask(uuid::Uuid::max()).await, other);
     }
 
     /// I-CC12, I-T1: whether a tenant was shredded is its own business.

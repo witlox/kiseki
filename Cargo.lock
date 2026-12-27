@@ -2171,6 +2171,7 @@ name = "kiseki-client"
 version = "2026.43.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "dashmap",
  "kiseki-chunk",
  "kiseki-chunk-cluster",
@@ -2199,6 +2200,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "zeroize",
 ]

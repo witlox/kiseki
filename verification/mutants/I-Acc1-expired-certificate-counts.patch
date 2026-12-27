@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -200,7 +200,7 @@
-         let now = now.map_or(u128::MAX, |now| now.as_millis());
-         if principal
-             .valid_until_ms()
--            .is_some_and(|until| now > u128::from(until))
-+            .is_some_and(|until| now > u128::from(until) && until == 0)
-         {
-             return Err(Status::unauthenticated(
-                 "the client's certificate has expired: connect with a new one",
+@@ -679,7 +679,7 @@
+     let now = SystemTime::now().duration_since(UNIX_EPOCH);
+     let now = now.map_or(u128::MAX, |now| now.as_millis());
+     let until = principal.valid_until_ms().map(u128::from);
+-    if until.is_some_and(|until| now > until) {
++    if until.is_some_and(|until| now > until && until == 0) {
+         return Err(Status::unauthenticated(
+             "the client's certificate has expired: connect with a new one",
+         ));

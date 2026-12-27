@@ -20,6 +20,9 @@ use serde::Serialize;
 pub enum CallError {
     /// The server said so.
     Refused(PosixErrno),
+    /// The server does not believe who the client says it is, and did nothing. The
+    /// file with the token may have a new one in a moment.
+    NotBelieved,
     /// There was no answer. Whether the server did it is not known.
     NoAnswer,
     /// It did not go out, so the server did not do it.
@@ -32,6 +35,7 @@ impl CallError {
     #[must_use]
     pub fn refused(status: WireStatus, reason: &str) -> Self {
         let other = match status {
+            WireStatus::Unauthenticated => return Self::NotBelieved,
             WireStatus::Unavailable => PosixErrno::Again,
             _ => PosixErrno::Io,
         };
@@ -109,6 +113,10 @@ impl PosixServer for Embedded {
 
 /// For how long a request is sent again that had no answer, or "not now".
 const ASK_AGAIN_FOR: Duration = Duration::from_secs(30);
+
+/// What a mount asks for when a program was already told that its write is done. If it
+/// gave up here because a token ran out before the next one came, the data would be lost.
+const STORES: [&str; 2] = ["write", "fsync"];
 
 /// How long one answer may take. A server waits up to 10 s for some.
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
@@ -195,6 +203,7 @@ impl Remote {
             let again = match e {
                 CallError::NoAnswer => twice,
                 CallError::NotSent | CallError::Refused(PosixErrno::Again) => true,
+                CallError::NotBelieved => STORES.contains(&verb),
                 CallError::Refused(_) => false,
             };
             if !again || began.elapsed() + pause > ASK_AGAIN_FOR {
@@ -211,8 +220,10 @@ pub(crate) type ProtoNamespace = kiseki_proto::v1::NamespaceId;
 
 fn errno(e: CallError) -> i32 {
     use PosixErrno as P;
-    let CallError::Refused(e) = e else {
-        return libc::EIO;
+    let e = match e {
+        CallError::Refused(e) => e,
+        CallError::NotBelieved => return libc::EACCES,
+        CallError::NoAnswer | CallError::NotSent => return libc::EIO,
     };
     match e {
         P::NoEntry => libc::ENOENT,

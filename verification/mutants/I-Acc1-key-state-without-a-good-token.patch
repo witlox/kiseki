@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1554,8 +1554,8 @@
+                 }
+                 let nobody = Requester::unidentified(tenant);
+                 match self.ops.tenant_key_state(&nobody).await {
+-                    Ok(TenantKeyState::Destroyed) => TenantKeyState::Destroyed,
+-                    _ => return Err(refused),
++                    Ok(state) => state,
++                    Err(_) => return Err(refused),
+                 }
+             }
+         };

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/posix.rs
++++ b/crates/kiseki-client/src/posix.rs
+@@ -203,7 +203,7 @@
+             let again = match e {
+                 CallError::NoAnswer => twice,
+                 CallError::NotSent | CallError::Refused(PosixErrno::Again) => true,
+-                CallError::NotBelieved => STORES.contains(&verb),
++                CallError::NotBelieved => true,
+                 CallError::Refused(_) => false,
+             };
+             if !again || began.elapsed() + pause > ASK_AGAIN_FOR {

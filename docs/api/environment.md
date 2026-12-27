@@ -134,6 +134,17 @@ background and serves once the key arrives.
 
 ---
 
+## Mount
+
+`kiseki-client mount` reads the three files with the names that a storage node uses
+(`KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH`), and:
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `KISEKI_TOKEN_FILE` | `PathBuf` | (none) | A file with a token of the tenant's identity provider: as whom the mount acts (as `--token-file`; [FUSE Mount](../guide/fuse-mount.md#who-the-mount-is)). Needs TLS. |
+
+---
+
 ## Client cache configuration
 
 Read by the `kiseki-client` CLI's `stage` and `cache` subcommands only.

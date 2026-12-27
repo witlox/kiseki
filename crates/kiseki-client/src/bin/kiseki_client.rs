@@ -22,6 +22,8 @@ use kiseki_client::native_remote::NativeRemoteGateway;
 use kiseki_client::staging::{StagingConfig, StagingManager};
 #[cfg(all(feature = "fuse", feature = "native"))]
 use kiseki_client::tls_files::TlsFiles;
+#[cfg(all(feature = "fuse", feature = "native"))]
+use kiseki_client::token_file::TokenFile;
 use kiseki_common::ids::OrgId;
 
 /// I-CC12: nothing that a tenant wrote or read stays in freed memory.
@@ -45,6 +47,9 @@ static ALLOC: kiseki_client::overwriting_alloc::Overwriting<std::alloc::System> 
 /// even if the mountpoint has pending operations, so a wedged
 /// zombie clears in ~ms. If nothing is mounted, fusermount3 exits
 /// non-zero with "not a mountpoint" or similar; we ignore that.
+///
+/// Only once everything else is ready: a wrong option, or a cluster that does
+/// not answer, must not take away a mount that works.
 ///
 /// Tested by `tests/fuse_mount_cleanup.rs` against a real path
 /// (no FUSE state required — the spawn semantics are what matters).
@@ -142,6 +147,10 @@ MOUNT OPTIONS:
     --key <file>             and its key (readable by its owner only). All three,
                              or none: without them the
                              connection is not encrypted (development only).
+    --token-file <file>      A token of the tenant's identity provider: the mount
+                             is that identity. Without it, it has the rights that
+                             the tenant gives anyone. Read again every 10 seconds,
+                             so renew it there. Needs --ca, --cert and --key.
     --namespace <name>       Bucket to mount (default: default)
     --mountpoint <path>      Local mount path (required)
     --in-memory              Run against an in-process sandbox (dev only)
@@ -166,6 +175,7 @@ CACHE OPTIONS:
 ENVIRONMENT:
     KISEKI_CA_PATH, KISEKI_CERT_PATH, KISEKI_KEY_PATH
                          Defaults of --ca, --cert and --key
+    KISEKI_TOKEN_FILE    Default of --token-file
     KISEKI_CACHE_DIR     Cache directory (default: /tmp/kiseki-cache)
     KISEKI_CACHE_MODE    Cache mode: pinned, organic, bypass (default: organic)
     KISEKI_CACHE_L1_MAX  L1 max bytes (default: 268435456 = 256 MB)
@@ -227,9 +237,10 @@ async fn connected(
     tls: Option<TlsFiles>,
     tenant: OrgId,
     pool: usize,
+    tokens: Option<std::sync::Arc<TokenFile>>,
 ) -> std::io::Result<NativeRemoteGateway> {
     let gw = match tls {
-        Some(files) => NativeRemoteGateway::connect_tls(addr, files, tenant, pool).await?,
+        Some(files) => NativeRemoteGateway::connect_tls(addr, files, tenant, pool, tokens).await?,
         None => NativeRemoteGateway::connect_plaintext(addr, pool).await?,
     };
     gw.accepted(tenant).await?;
@@ -238,6 +249,11 @@ async fn connected(
 
 #[allow(clippy::too_many_lines)] // mount has lots of CLI flag wiring
 fn handle_mount(args: &[String]) {
+    // What goes wrong while it is mounted has no answer to go into.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::io::stderr)
+        .init();
     let mut endpoint: Option<String> = None;
     let mut seeds: Vec<String> = Vec::new();
     let mut mountpoint: Option<String> = None;
@@ -256,6 +272,7 @@ fn handle_mount(args: &[String]) {
     let mut ca = file("KISEKI_CA_PATH");
     let mut cert = file("KISEKI_CERT_PATH");
     let mut key = file("KISEKI_KEY_PATH");
+    let mut token = file("KISEKI_TOKEN_FILE");
 
     let mut i = 0;
     while i < args.len() {
@@ -280,7 +297,7 @@ fn handle_mount(args: &[String]) {
                     .collect();
                 i += 2;
             }
-            option @ ("--ca" | "--cert" | "--key" | "--namespace") => {
+            option @ ("--ca" | "--cert" | "--key" | "--token-file" | "--namespace") => {
                 let Some(value) = args.get(i + 1) else {
                     eprintln!("Error: {option} requires a value");
                     std::process::exit(2);
@@ -289,6 +306,7 @@ fn handle_mount(args: &[String]) {
                     "--ca" => ca = Some(value.into()),
                     "--cert" => cert = Some(value.into()),
                     "--key" => key = Some(value.into()),
+                    "--token-file" => token = Some(value.into()),
                     _ => bucket.clone_from(value),
                 }
                 i += 2;
@@ -403,8 +421,15 @@ fn handle_mount(args: &[String]) {
             std::process::exit(2);
         })
     };
+    #[cfg(all(feature = "fuse", feature = "native"))]
+    if token.is_some() && tls.is_none() {
+        eprintln!(
+            "Error: --token-file needs TLS (--ca, --cert, --key): whoever sees a token can use it"
+        );
+        std::process::exit(2);
+    }
     #[cfg(not(all(feature = "fuse", feature = "native")))]
-    let _ = (ca, cert, key);
+    let _ = (ca, cert, key, token);
     // The rule by which the S3 gateway names a bucket.
     let namespace = kiseki_common::ids::NamespaceId(uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_DNS,
@@ -418,19 +443,6 @@ fn handle_mount(args: &[String]) {
             eprintln!("Error: {why}");
             std::process::exit(2);
         }
-    }
-
-    // Bug #3 fix (GCP 2026-05-09): evict any stale FUSE mount left
-    // over from a prior daemon that died without unmounting. If
-    // nothing is there, this is a fast no-op. Applies regardless
-    // of `in_memory` mode — even sandbox runs can land on a path
-    // that has a leftover from a previous mount. Without this,
-    // a SIGKILL'd kiseki-client leaves the kernel with a
-    // registered-but-orphaned FUSE mount and subsequent stat/access
-    // blocks indefinitely.
-    #[cfg(feature = "fuse")]
-    {
-        evict_stale_fuse_mount(&mountpoint);
     }
 
     // Native ADR-042 path: --endpoint is kiseki://… and `native` feature
@@ -497,11 +509,19 @@ fn handle_mount(args: &[String]) {
                 if tls.is_none() {
                     println!("warn: the connection is not encrypted; a cluster that has TLS refuses it (--ca, --cert, --key)");
                 }
+                let tokens = token.map(|file| {
+                    let opened = rt_handle.block_on(TokenFile::open(file));
+                    opened.unwrap_or_else(|e| {
+                        eprintln!("Error: --token-file: {e}");
+                        std::process::exit(2);
+                    })
+                });
                 let mut last_err: Option<std::io::Error> = None;
                 let mut gw_opt = None;
                 for candidate in &candidates {
                     let addr = candidate.trim_end_matches('/').to_owned();
-                    match rt_handle.block_on(connected(addr, tls.clone(), tenant, pool)) {
+                    let tokens = tokens.clone();
+                    match rt_handle.block_on(connected(addr, tls.clone(), tenant, pool, tokens)) {
                         Ok(g) => {
                             if candidates.len() > 1 {
                                 println!("info: dialled seed {candidate}");
@@ -520,6 +540,7 @@ fn handle_mount(args: &[String]) {
                     eprintln!("Error: native connect failed (all seeds): {msg}");
                     std::process::exit(1);
                 });
+                evict_stale_fuse_mount(&mountpoint);
                 println!("Connected; attaching FUSE session at {mountpoint}…");
                 let fuse = kiseki_client::fuse_fs::KisekiFuse::connected(gw, tenant, namespace);
                 kiseki_client::fuse_daemon::mount(fuse, Path::new(&mountpoint), read_write)
@@ -537,6 +558,7 @@ fn handle_mount(args: &[String]) {
         // case, and the not(remote-http) branch exited if the
         // operator didn't ask for sandbox).
         assert!(in_memory, "unmountable() let {endpoint:?} through");
+        evict_stale_fuse_mount(&mountpoint);
         println!("Mounting at {mountpoint} via in-memory sandbox (cache_mode: {cache_mode})");
         let shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
         let compositions = kiseki_composition::composition::CompositionStore::new();
