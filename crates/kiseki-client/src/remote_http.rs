@@ -37,7 +37,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::ops::{
     GatewayOps, ListedPart, ReadRequest, ReadResponse, Upload, WriteRequest, WriteResponse,
@@ -222,9 +222,10 @@ impl GatewayOps for RemoteHttpGateway {
 
     async fn list(
         &self,
-        tenant_id: OrgId,
+        who: &kiseki_common::rights::Requester,
         namespace_id: NamespaceId,
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
+        let tenant_id = who.tenant();
         // An empty list would say that there is nothing.
         let _ = (tenant_id, namespace_id);
         Err(GatewayError::OperationNotSupported(
@@ -234,7 +235,7 @@ impl GatewayOps for RemoteHttpGateway {
 
     async fn delete(
         &self,
-        _tenant_id: OrgId,
+        _who: &kiseki_common::rights::Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
@@ -257,7 +258,7 @@ impl GatewayOps for RemoteHttpGateway {
 
     async fn start_multipart(
         &self,
-        tenant_id: OrgId,
+        who: &kiseki_common::rights::Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Upload, GatewayError> {
@@ -282,7 +283,7 @@ impl GatewayOps for RemoteHttpGateway {
         let id = body.split_once("<UploadId>").and_then(|(_, rest)| {
             let (id, _) = rest.split_once("</UploadId>")?;
             Some(Upload {
-                tenant_id,
+                who: who.clone(),
                 namespace_id,
                 id: id.to_owned(),
                 name: Some(name.to_owned()),
@@ -392,7 +393,7 @@ impl GatewayOps for RemoteHttpGateway {
 
     async fn ensure_namespace(
         &self,
-        _tenant_id: OrgId,
+        _who: &kiseki_common::rights::Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         // PUT /{bucket} — CreateBucket

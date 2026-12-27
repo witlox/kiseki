@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use kiseki_audit::{audit_text, AuditText, Principal, Reported};
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::rights::Requester;
 use kiseki_proto::v1::native as np;
 use tonic::Status;
 
@@ -199,17 +200,31 @@ impl ServerImpl {
     /// record is system-scoped: the probed tenant's own trail is owed
     /// (D31b). A refusal has no effect to withhold, so a failed append is
     /// logged and the request is refused either way.
-    pub(super) async fn enforce_tenant(
+    ///
+    /// Who asks is what the certificate says: a tenant, and nobody in it until
+    /// a request can show an identity (ADR-059 D3).
+    pub(super) async fn requester(
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
-        payload_tenant: &OrgId,
+        payload_tenant: OrgId,
+    ) -> Result<Requester, Status> {
+        self.enforce_tenant(principal, payload_tenant).await?;
+        Ok(Requester::unidentified(payload_tenant))
+    }
+
+    /// [`Self::requester`] for a call that does not say yet who asks. What it needs
+    /// (ADR-059 D6) comes with the decision.
+    async fn enforce_tenant(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        payload_tenant: OrgId,
     ) -> Result<(), Status> {
-        let Err(refusal) = enforce_san_payload_tenant_match(principal, payload_tenant) else {
+        let Err(refusal) = enforce_san_payload_tenant_match(principal, &payload_tenant) else {
             return Ok(());
         };
         if let Some(audit) = self.audit.as_ref() {
             let mut event = Self::lease_event(
-                *payload_tenant,
+                payload_tenant,
                 principal.cert_san_canonical(),
                 audit_text!["native request refused: ", Reported(refusal.message())],
             );
@@ -496,26 +511,31 @@ impl ServerImpl {
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         wire: &str,
-        tenant: &OrgId,
+        who: &Requester,
     ) -> Result<Upload, Status> {
         use base64::Engine as _;
         let verified = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(wire)
             .map_err(|_| "not a signed upload id".to_owned())
             .and_then(|bytes| {
-                super::multipart_upload_id::verify_and_decode(&self.signing_keys, &bytes, tenant)
-                    .map_err(|e| match e {
-                        // Not a forgery: the id was minted under a key epoch
-                        // whose rotation grace has passed (adversary F2).
-                        super::multipart_upload_id::MultipartUploadIdError::KeyEpochUnknown(_) => {
-                            "stale key epoch".to_owned()
-                        }
-                        other => other.to_string(),
-                    })
+                super::multipart_upload_id::verify_and_decode(
+                    &self.signing_keys,
+                    &bytes,
+                    &who.tenant(),
+                )
+                .map_err(|e| match e {
+                    // Not a forgery: the id was minted under a key epoch
+                    // whose rotation grace has passed (adversary F2).
+                    super::multipart_upload_id::MultipartUploadIdError::KeyEpochUnknown(_) => {
+                        "stale key epoch".to_owned()
+                    }
+                    other => other.to_string(),
+                })
             });
         match verified {
             Ok(inner) => Ok(Upload {
-                tenant_id: inner.tenant_id,
+                // The id is of this tenant, as was just checked.
+                who: who.clone(),
                 namespace_id: inner.namespace_id,
                 id: uuid::Uuid::from_bytes(inner.internal_handle).to_string(),
                 // The client does not say it again.
@@ -525,7 +545,7 @@ impl ServerImpl {
                 tracing::warn!(reason = %why, "native multipart: upload_id refused");
                 if let Some(audit) = self.audit.as_ref() {
                     let mut event = Self::lease_event(
-                        *tenant,
+                        who.tenant(),
                         principal.cert_san_canonical(),
                         if why == "stale key epoch" {
                             "native multipart refused: upload_id key epoch past rotation grace"
@@ -907,7 +927,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let conditional = write_conditional_from(cf)?;
         let workflow_ref = workflow_ref_bytes(&cf.workflow_ref)?;
@@ -945,7 +965,7 @@ impl ServerImpl {
             // the leader (or single-leader backend) records both the
             // originating tenant AND the proxying node in audit.
             let wreq = WriteRequest {
-                tenant_id: tenant,
+                who: who.clone(),
                 namespace_id: ns,
                 data: req.data,
                 name,
@@ -1024,7 +1044,7 @@ impl ServerImpl {
             }
         } else {
             let wreq = WriteRequest {
-                tenant_id: tenant,
+                who: who.clone(),
                 namespace_id: ns,
                 data: req.data,
                 name,
@@ -1085,7 +1105,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let length = if req.range_end == 0 || req.range_end <= req.range_start {
             u64::MAX
@@ -1094,7 +1114,7 @@ impl ServerImpl {
         };
         let read = |composition_id| {
             self.ops.read(ReadRequest {
-                tenant_id: tenant,
+                who: who.clone(),
                 namespace_id: ns,
                 composition_id,
                 offset: req.range_start,
@@ -1107,7 +1127,7 @@ impl ServerImpl {
                 let comp = comp_from_proto(Some(&id))?;
                 (
                     comp,
-                    self.while_named((tenant, ns), comp, surface, read(comp))
+                    self.while_named((&who, ns), comp, surface, read(comp))
                         .await?,
                 )
             }
@@ -1115,7 +1135,7 @@ impl ServerImpl {
                 if name.is_empty() {
                     return Err(Status::invalid_argument("name must be non-empty"));
                 }
-                let lookup = || self.ops.lookup_object_by_name(tenant, ns, &name);
+                let lookup = || self.ops.lookup_object_by_name(&who, ns, &name);
                 crate::ops::read_named(lookup, read)
                     .await
                     .map_err(map_gateway_error)?
@@ -1143,7 +1163,7 @@ impl ServerImpl {
     /// time: any of them may still be on its way to this node.
     async fn while_named<T>(
         &self,
-        (tenant, ns): (OrgId, NamespaceId),
+        (who, ns): (&Requester, NamespaceId),
         id: CompositionId,
         surface: crate::ops::ReadSurface,
         read: impl std::future::Future<Output = Result<T, GatewayError>>,
@@ -1152,7 +1172,7 @@ impl ServerImpl {
         let mut floor = surface;
         let mut until = None;
         loop {
-            let name = self.ops.current_name(tenant, ns, id, floor).await;
+            let name = self.ops.current_name(who, ns, id, floor).await;
             if name.map_err(map_gateway_error)?.is_some() {
                 // What an id leads to does not change.
                 return read.await.map_err(map_gateway_error);
@@ -1189,17 +1209,17 @@ impl ServerImpl {
         validate_idempotency_key(&cf.idempotency_key)?;
         refuse_condition(cf)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let comp = comp_from_proto(req.composition_id.as_ref())?;
         // On a node that has every change acknowledged before: what was
         // replaced since the client looked is not there any more.
         let floor = crate::ops::ReadSurface::Posix;
-        let name = self.ops.current_name(tenant, ns, comp, floor).await;
+        let name = self.ops.current_name(&who, ns, comp, floor).await;
         if name.map_err(map_gateway_error)?.is_none() {
             return Ok(np::DeleteObjectResponse { removed: false });
         }
-        match self.ops.delete(tenant, ns, comp).await {
+        match self.ops.delete(&who, ns, comp).await {
             Ok(()) => Ok(np::DeleteObjectResponse { removed: true }),
             Err(GatewayError::NotFound(_)) => Ok(np::DeleteObjectResponse { removed: false }),
             Err(e) => Err(map_gateway_error(e)),
@@ -1224,13 +1244,13 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         // HEAD is implemented as a 0-length GET so we get content_type
         // + size without reading the bytes.
         let read = |composition_id| {
             self.ops.read(ReadRequest {
-                tenant_id: tenant,
+                who: who.clone(),
                 namespace_id: ns,
                 composition_id,
                 offset: 0,
@@ -1244,12 +1264,12 @@ impl ServerImpl {
                 let surface = crate::ops::ReadSurface::Object;
                 (
                     comp,
-                    self.while_named((tenant, ns), comp, surface, read(comp))
+                    self.while_named((&who, ns), comp, surface, read(comp))
                         .await?,
                 )
             }
             Some(np::head_object_request::Key::Name(name)) => {
-                let lookup = || self.ops.lookup_object_by_name(tenant, ns, &name);
+                let lookup = || self.ops.lookup_object_by_name(&who, ns, &name);
                 crate::ops::read_named(lookup, read)
                     .await
                     .map_err(map_gateway_error)?
@@ -1282,7 +1302,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let prefix = if req.prefix.is_empty() {
             None
@@ -1291,7 +1311,7 @@ impl ServerImpl {
         };
         let mut entries = self
             .ops
-            .list_named(tenant, ns, prefix)
+            .list_named(&who, ns, prefix)
             .await
             .map_err(map_gateway_error)?;
         if req.limit > 0 && entries.len() > req.limit as usize {
@@ -1331,14 +1351,14 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         if req.name.is_empty() {
             return Err(Status::invalid_argument("name required"));
         }
         let comp = self
             .ops
-            .lookup_object_by_name(tenant, ns, &req.name)
+            .lookup_object_by_name(&who, ns, &req.name)
             .await
             .map_err(map_gateway_error)?
             .ok_or_else(|| Status::not_found(format!("name not found: {}", req.name)))?;
@@ -1366,7 +1386,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         // I-NG19: refused at init, before any part is buffered
         // (adversary F1: multipart bypassed the policy).
         self.apply_workflow_ref_policy(
@@ -1381,7 +1401,7 @@ impl ServerImpl {
         }
         let raw = self
             .ops
-            .start_multipart(tenant, ns, &req.name)
+            .start_multipart(&who, ns, &req.name)
             .await
             .map_err(map_gateway_error)?;
         Ok(np::InitMultipartResponse {
@@ -1412,9 +1432,9 @@ impl ServerImpl {
         // signed upload_id must belong to it (it checked neither before).
         let cf = require_control(&header.control)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let upload = self
-            .open_upload_id(principal, &header.upload_id, &tenant)
+            .open_upload_id(principal, &header.upload_id, &who)
             .await?;
         let etag = self
             .ops
@@ -1448,7 +1468,7 @@ impl ServerImpl {
         validate_idempotency_key(&cf.idempotency_key)?;
         refuse_condition(cf)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         // I-NG19: the call that creates the object is gated on its own
         // `workflow_ref`, and counted once it succeeds (adversary F1).
         let unattributed = self
@@ -1458,9 +1478,7 @@ impl ServerImpl {
                 workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
             )
             .await?;
-        let upload = self
-            .open_upload_id(principal, &req.upload_id, &tenant)
-            .await?;
+        let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
         // A client that lists nothing means every part.
         let listed = |part: np::PartEtag| {
             let etag = part.etag.unwrap_or_default().value;
@@ -1502,10 +1520,8 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
-        let upload = self
-            .open_upload_id(principal, &req.upload_id, &tenant)
-            .await?;
+        let who = self.requester(principal, tenant).await?;
+        let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
         self.ops
             .abort_multipart(&upload)
             .await
@@ -1534,7 +1550,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        self.enforce_tenant(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         // Cap TTL at 5 min (300_000 ms) per ADR-042 §7.
         let ttl_ms = req.requested_ttl_ms.min(300_000);
@@ -1654,7 +1670,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        self.enforce_tenant(principal, tenant).await?;
         let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
         if req.lease_id.len() != 16 {
             return Err(Status::invalid_argument("lease_id must be 16 bytes"));
@@ -1708,7 +1724,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        self.enforce_tenant(principal, tenant).await?;
         let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
         if req.lease_id.len() != 16 {
             return Err(Status::invalid_argument("lease_id must be 16 bytes"));
@@ -1771,7 +1787,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        self.enforce_tenant(principal, tenant).await?;
         let outcome = match super::dek_fetch_ticket::verify_and_decode(
             &self.signing_keys,
             &req.dek_fetch_ticket,
@@ -1812,7 +1828,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        self.enforce_tenant(principal, tenant).await?;
         if req.dek_fetch_tickets.len() > MAX_BATCH_DEK_TICKETS {
             return Err(Status::invalid_argument(format!(
                 "batch_too_large: max {MAX_BATCH_DEK_TICKETS} tickets per request"
@@ -1858,10 +1874,10 @@ impl ServerImpl {
         req: np::GetTenantKeyStateRequest,
     ) -> Result<np::GetTenantKeyStateResponse, Status> {
         let tenant = org_from_proto(req.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let (state, age) = match self
             .ops
-            .tenant_key_state(tenant)
+            .tenant_key_state(&who)
             .await
             .map_err(map_gateway_error)?
         {
@@ -1893,7 +1909,7 @@ impl ServerImpl {
         req: np::GetTopologyRequest,
     ) -> Result<np::TopologyInfo, Status> {
         let tenant = org_from_proto(req.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        self.enforce_tenant(principal, tenant).await?;
         let current = self.topology.version.load(Ordering::SeqCst);
         if req.known_topology_version > 0 && req.known_topology_version == current {
             // 304-equivalent — empty payload, just the version stamp.
@@ -2382,7 +2398,10 @@ mod tests {
             id,
         );
         assert_eq!(object.unwrap().size, 10);
-        let named = gw.lookup_object_by_name(org(), ns(), "mp").await.unwrap();
+        let named = gw
+            .lookup_object_by_name(&Requester::unidentified(org()), ns(), "mp")
+            .await
+            .unwrap();
         assert_eq!(named, Some(id), "the name that it was started with");
     }
 
@@ -2404,7 +2423,10 @@ mod tests {
             let made = server.put_object(&who, put).await.unwrap();
             ids.push(made.composition_id.unwrap());
         }
-        let nameless = gw.unnamed_objects(org(), ns(), None, 9).await.unwrap();
+        let nameless = gw
+            .unnamed_objects(&Requester::unidentified(org()), ns(), None, 9)
+            .await
+            .unwrap();
         let nameless: Vec<_> = nameless.into_iter().map(|o| comp_to_proto(o.id)).collect();
         assert_eq!(nameless, ids[..1]);
 
@@ -2439,7 +2461,10 @@ mod tests {
         assert_eq!(refused.code(), tonic::Code::NotFound);
         let gone = server.delete_object(&who, remove(&ids[0])).await.unwrap();
         assert!(!gone.removed);
-        let still = gw.unnamed_objects(org(), ns(), None, 9).await.unwrap();
+        let still = gw
+            .unnamed_objects(&Requester::unidentified(org()), ns(), None, 9)
+            .await
+            .unwrap();
         assert_eq!(still.len(), 1, "the tenant's admin decides over it");
 
         let now = server.get_object(&who, read(&ids[1])).await.unwrap();
@@ -2471,7 +2496,12 @@ mod tests {
         };
         let refused = server.init_multipart(&who, init).await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-        assert_eq!(gw.list(org(), ns()).await.unwrap(), []);
+        assert_eq!(
+            gw.list(&Requester::unidentified(org()), ns())
+                .await
+                .unwrap(),
+            []
+        );
     }
 
     /// I-NG19 on multipart (adversary F1): a required tenant's upload
@@ -2640,7 +2670,7 @@ mod tests {
 
         // An unsigned gateway id is not accepted, even from its tenant.
         let raw = gw
-            .start_multipart(org(), ns(), "obj")
+            .start_multipart(&Requester::unidentified(org()), ns(), "obj")
             .await
             .expect("raw upload");
         let err = server

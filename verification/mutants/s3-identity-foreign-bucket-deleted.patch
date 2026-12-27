@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
+index 1e582bcf..b4824a1c 100644
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1621,7 +1621,7 @@
+@@ -1599,7 +1599,7 @@ async fn delete_bucket<G: GatewayOps + Send + Sync + 'static>(
      Path(bucket): Path<String>,
  ) -> impl IntoResponse {
      let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
--    if buckets.get(&bucket) == Some(&caller.tenant) {
+-    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
 +    if buckets.contains_key(&bucket) {
          buckets.remove(&bucket);
          StatusCode::NO_CONTENT

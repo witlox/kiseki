@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::locks::LockOrDie;
+use kiseki_common::rights::Requester;
 use kiseki_composition::hydration_signal::KeptOutcome;
 use kiseki_log::intent::PerspectiveSeq;
 
@@ -69,8 +70,8 @@ pub struct ListedObject {
 /// A read request from a protocol client.
 #[derive(Clone, Debug)]
 pub struct ReadRequest {
-    /// Tenant making the request.
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     /// Target namespace.
     pub namespace_id: NamespaceId,
     /// Target composition (file or object).
@@ -150,10 +151,10 @@ impl WriteSurface {
 }
 
 /// A write request from a protocol client.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct WriteRequest {
-    /// Tenant making the request.
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     /// Target namespace.
     pub namespace_id: NamespaceId,
     /// Plaintext data (will be encrypted by the gateway, I-K1).
@@ -194,7 +195,7 @@ pub struct WriteRequest {
     /// `Some(node_id)` when the request reached this gateway via the
     /// ADR-042 §4 server-side proxy fallback — the value is the
     /// `NodeId` of the proxying node. The leader's audit record for
-    /// this write MUST carry both the originating tenant (`tenant_id`)
+    /// this write MUST carry both the originating tenant (`who`)
     /// AND `forwarded_from_node` so an audit reviewer can distinguish
     /// a "client-direct" write from one routed via another gateway.
     /// `None` for client-direct writes (no proxy hop).
@@ -237,6 +238,28 @@ pub struct WriteRequest {
     /// The Content-Type of an S3 object (RFC 6838). It goes into the log with
     /// the object, so every node answers with it.
     pub content_type: Option<String>,
+}
+
+impl WriteRequest {
+    /// Of `who`, with nothing that a request may leave out.
+    #[must_use]
+    pub fn new(who: Requester, namespace_id: NamespaceId, data: Vec<u8>) -> Self {
+        Self {
+            who,
+            namespace_id,
+            data,
+            name: None,
+            conditional: None,
+            workflow_ref: None,
+            idempotency_key: None,
+            forwarded_from_node: None,
+            comp_id_override: None,
+            tier: None,
+            surface: WriteSurface::default(),
+            continues: None,
+            content_type: None,
+        }
+    }
 }
 
 /// See [`WriteRequest::continues`].
@@ -399,8 +422,8 @@ pub struct ListedPart {
 /// (I-T1); otherwise there is no such upload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Upload {
-    /// Whose it is.
-    pub tenant_id: OrgId,
+    /// Who asks. Nobody else than its tenant has the upload.
+    pub who: Requester,
     /// Where its object goes.
     pub namespace_id: NamespaceId,
     /// What [`GatewayOps::start_multipart`] made for it.
@@ -469,11 +492,11 @@ pub trait GatewayOps: Send + Sync {
     /// List compositions in a namespace. Returns `(composition_id, size)` pairs.
     async fn list(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
         // Default: empty list (override in implementations that support it).
-        let _ = (tenant_id, namespace_id);
+        let _ = (who, namespace_id);
         Ok(Vec::new())
     }
 
@@ -481,11 +504,11 @@ pub trait GatewayOps: Send + Sync {
     /// composition of this tenant.
     async fn object_size(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<Option<u64>, GatewayError> {
-        let all = self.list(tenant_id, namespace_id).await?;
+        let all = self.list(who, namespace_id).await?;
         Ok(all
             .into_iter()
             .find(|(id, _)| *id == composition_id)
@@ -495,11 +518,11 @@ pub trait GatewayOps: Send + Sync {
     /// Delete a composition by ID.
     async fn delete(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
-        let _ = (tenant_id, namespace_id, composition_id);
+        let _ = (who, namespace_id, composition_id);
         Err(GatewayError::ProtocolError("delete not supported".into()))
     }
 
@@ -511,12 +534,12 @@ pub trait GatewayOps: Send + Sync {
     /// `ServiceUnavailable`: the floor is not met yet.
     async fn current_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
         surface: ReadSurface,
     ) -> Result<Option<String>, GatewayError> {
-        let _ = (tenant_id, namespace_id, composition_id, surface);
+        let _ = (who, namespace_id, composition_id, surface);
         Ok(None)
     }
 
@@ -528,11 +551,11 @@ pub trait GatewayOps: Send + Sync {
     /// Default: returns `None` (backends without name index).
     async fn lookup_object_by_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Option<CompositionId>, GatewayError> {
-        let _ = (tenant_id, namespace_id, name);
+        let _ = (who, namespace_id, name);
         Ok(None)
     }
 
@@ -545,12 +568,12 @@ pub trait GatewayOps: Send + Sync {
     /// Default: `Err(NotSupported)`.
     async fn bind_object_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
-        let _ = (tenant_id, namespace_id, name, composition_id);
+        let _ = (who, namespace_id, name, composition_id);
         Err(GatewayError::OperationNotSupported(
             "bind_object_name not supported".into(),
         ))
@@ -564,11 +587,11 @@ pub trait GatewayOps: Send + Sync {
     /// Default: `Err(NotSupported)`.
     async fn delete_by_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<bool, GatewayError> {
-        let _ = (tenant_id, namespace_id, name);
+        let _ = (who, namespace_id, name);
         Err(GatewayError::OperationNotSupported(
             "delete_by_name not supported".into(),
         ))
@@ -587,11 +610,11 @@ pub trait GatewayOps: Send + Sync {
     /// Default: refused, as nothing would move the name.
     async fn change_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         change: NamedChange,
         sends: &Sends,
     ) -> Result<(), GatewayError> {
-        let _ = (tenant_id, change, sends);
+        let _ = (who, change, sends);
         Err(GatewayError::OperationNotSupported(
             "this gateway cannot change a name".into(),
         ))
@@ -617,11 +640,11 @@ pub trait GatewayOps: Send + Sync {
     /// Default: empty list.
     async fn list_named(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         prefix: Option<&str>,
     ) -> Result<Vec<ListedObject>, GatewayError> {
-        let _ = (tenant_id, namespace_id, prefix);
+        let _ = (who, namespace_id, prefix);
         Ok(Vec::new())
     }
 
@@ -633,22 +656,22 @@ pub trait GatewayOps: Send + Sync {
     /// `ServiceUnavailable`: this node does not know yet.
     async fn file_now(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         which: FileRef<'_>,
         surface: ReadSurface,
     ) -> Result<Option<FileNow>, GatewayError> {
-        let _ = (tenant_id, namespace_id, which, surface);
+        let _ = (who, namespace_id, which, surface);
         Ok(None)
     }
 
     /// [`Self::list_named`] of everything, with directories and symlinks.
     async fn list_files(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<Vec<ListedFile>, GatewayError> {
-        let _ = (tenant_id, namespace_id);
+        let _ = (who, namespace_id);
         Ok(Vec::new())
     }
 
@@ -661,29 +684,29 @@ pub trait GatewayOps: Send + Sync {
     /// Default: refused.
     async fn create_node(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
         node: NodeCreate,
     ) -> Result<CompositionId, GatewayError> {
-        let _ = (tenant_id, namespace_id, name, node);
+        let _ = (who, namespace_id, name, node);
         Err(GatewayError::OperationNotSupported(
             "this gateway makes no directories".into(),
         ))
     }
 
     /// Start the multipart upload of the object `name` into a namespace of
-    /// `tenant_id`.
+    /// `who`.
     ///
     /// # Errors
     /// `NamespaceNotFound` also if the namespace is another tenant's.
     async fn start_multipart(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Upload, GatewayError> {
-        let _ = (tenant_id, namespace_id, name);
+        let _ = (who, namespace_id, name);
         Err(GatewayError::OperationNotSupported(
             "multipart not supported".into(),
         ))
@@ -767,10 +790,10 @@ pub trait GatewayOps: Send + Sync {
     /// [`GatewayError::NamespaceNotFound`], and as the floor.
     async fn posix_namespace(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
-        let _ = tenant_id;
+        let _ = who;
         self.posix_read_floor(namespace_id).await
     }
 
@@ -830,7 +853,7 @@ pub trait GatewayOps: Send + Sync {
         Ok(())
     }
 
-    /// I-CC12: whether `tenant_id` still has its keys, for a client that
+    /// I-CC12: whether `who` still has its keys, for a client that
     /// caches its plaintext (ADR-031 §7).
     ///
     /// Default: unknown. A client that never gets an answer drops its cache
@@ -838,8 +861,8 @@ pub trait GatewayOps: Send + Sync {
     ///
     /// # Errors
     /// [`GatewayError::ServiceUnavailable`] when nobody can tell.
-    async fn tenant_key_state(&self, tenant_id: OrgId) -> Result<TenantKeyState, GatewayError> {
-        let _ = tenant_id;
+    async fn tenant_key_state(&self, who: &Requester) -> Result<TenantKeyState, GatewayError> {
+        let _ = who;
         Err(GatewayError::ServiceUnavailable(
             "this gateway cannot tell the state of a tenant's key".into(),
         ))
@@ -851,10 +874,10 @@ pub trait GatewayOps: Send + Sync {
     /// object writes target it. Default is a no-op (namespace already exists).
     async fn ensure_namespace(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
-        let _ = (tenant_id, namespace_id);
+        let _ = (who, namespace_id);
         Ok(())
     }
 }
@@ -879,40 +902,36 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn list(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
-        (**self).list(tenant_id, namespace_id).await
+        (**self).list(who, namespace_id).await
     }
     async fn object_size(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<Option<u64>, GatewayError> {
         (**self)
-            .object_size(tenant_id, namespace_id, composition_id)
+            .object_size(who, namespace_id, composition_id)
             .await
     }
     async fn delete(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
-        (**self)
-            .delete(tenant_id, namespace_id, composition_id)
-            .await
+        (**self).delete(who, namespace_id, composition_id).await
     }
     async fn start_multipart(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Upload, GatewayError> {
-        (**self)
-            .start_multipart(tenant_id, namespace_id, name)
-            .await
+        (**self).start_multipart(who, namespace_id, name).await
     }
     async fn upload_part(
         &self,
@@ -935,23 +954,23 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn ensure_namespace(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
-        (**self).ensure_namespace(tenant_id, namespace_id).await
+        (**self).ensure_namespace(who, namespace_id).await
     }
-    async fn tenant_key_state(&self, tenant_id: OrgId) -> Result<TenantKeyState, GatewayError> {
-        (**self).tenant_key_state(tenant_id).await
+    async fn tenant_key_state(&self, who: &Requester) -> Result<TenantKeyState, GatewayError> {
+        (**self).tenant_key_state(who).await
     }
     async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).posix_read_floor(namespace_id).await
     }
     async fn posix_namespace(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
-        (**self).posix_namespace(tenant_id, namespace_id).await
+        (**self).posix_namespace(who, namespace_id).await
     }
     async fn presented_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).presented_read_floor(namespace_id).await
@@ -970,51 +989,51 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn current_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
         surface: ReadSurface,
     ) -> Result<Option<String>, GatewayError> {
         (**self)
-            .current_name(tenant_id, namespace_id, composition_id, surface)
+            .current_name(who, namespace_id, composition_id, surface)
             .await
     }
     async fn lookup_object_by_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Option<CompositionId>, GatewayError> {
         (**self)
-            .lookup_object_by_name(tenant_id, namespace_id, name)
+            .lookup_object_by_name(who, namespace_id, name)
             .await
     }
     async fn bind_object_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
         (**self)
-            .bind_object_name(tenant_id, namespace_id, name, composition_id)
+            .bind_object_name(who, namespace_id, name, composition_id)
             .await
     }
     async fn delete_by_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<bool, GatewayError> {
-        (**self).delete_by_name(tenant_id, namespace_id, name).await
+        (**self).delete_by_name(who, namespace_id, name).await
     }
     async fn change_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         change: NamedChange,
         sends: &Sends,
     ) -> Result<(), GatewayError> {
-        (**self).change_name(tenant_id, change, sends).await
+        (**self).change_name(who, change, sends).await
     }
     fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
         (**self).outcome(change)
@@ -1024,46 +1043,43 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     }
     async fn list_named(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         prefix: Option<&str>,
     ) -> Result<Vec<ListedObject>, GatewayError> {
-        (**self).list_named(tenant_id, namespace_id, prefix).await
+        (**self).list_named(who, namespace_id, prefix).await
     }
     async fn file_now(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         which: FileRef<'_>,
         surface: ReadSurface,
     ) -> Result<Option<FileNow>, GatewayError> {
-        (**self)
-            .file_now(tenant_id, namespace_id, which, surface)
-            .await
+        (**self).file_now(who, namespace_id, which, surface).await
     }
     async fn list_files(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<Vec<ListedFile>, GatewayError> {
-        (**self).list_files(tenant_id, namespace_id).await
+        (**self).list_files(who, namespace_id).await
     }
     async fn create_node(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
         node: NodeCreate,
     ) -> Result<CompositionId, GatewayError> {
-        (**self)
-            .create_node(tenant_id, namespace_id, name, node)
-            .await
+        (**self).create_node(who, namespace_id, name, node).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kiseki_common::ids::OrgId;
 
     /// I-K9: an object read that took longer than the strictest bound was
     /// found under a name looked up before that. The name may have moved.
@@ -1113,7 +1129,7 @@ mod tests {
     #[test]
     fn write_request_carries_idempotency_key() {
         let req = WriteRequest {
-            tenant_id: OrgId(uuid::Uuid::nil()),
+            who: Requester::unidentified(OrgId(uuid::Uuid::nil())),
             namespace_id: NamespaceId(uuid::Uuid::nil()),
             data: b"payload".to_vec(),
             name: Some("k".into()),
@@ -1144,10 +1160,10 @@ mod tests {
     #[test]
     fn write_request_carries_forwarded_from_node() {
         let req = WriteRequest {
-            tenant_id: OrgId(uuid::Uuid::nil()),
+            who: Requester::unidentified(OrgId(uuid::Uuid::nil())),
             namespace_id: NamespaceId(uuid::Uuid::nil()),
             data: b"payload".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: Some(vec![1, 2, 3]),

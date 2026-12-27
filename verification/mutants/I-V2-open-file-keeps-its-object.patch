@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -453,7 +453,7 @@
+@@ -575,7 +575,7 @@
              .read(NfsReadRequest {
-                 tenant_id: self.tenant_id,
+                 who: self.who.clone(),
                  namespace_id: self.namespace_id,
 -                composition_id: now.object,
 +                composition_id: now.file, // MUTANT

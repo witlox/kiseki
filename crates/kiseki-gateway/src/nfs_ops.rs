@@ -8,9 +8,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use aws_lc_rs::digest;
 use futures::StreamExt;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::rights::Requester;
 use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
@@ -154,20 +156,42 @@ impl Handles {
     }
 }
 
-/// NFS operations context: the gateway, and what one server remembers.
+/// The file layer of a namespace, as one requester has it (ADR-059 D1).
+///
+/// What the server remembers is the same for all of them: [`NfsShared`].
 ///
 /// Methods are async-native: they `.await` gateway ops directly
 /// instead of `block_on`-ing into a sub-runtime. Lifts NFS PUT from
 /// the per-request `block_on` coordination tax (~6 k op/s ceiling)
 /// to native-equivalent throughput.
 pub struct NfsContext<G: GatewayOps> {
+    shared: Arc<NfsShared<G>>,
+    who: Requester,
+}
+
+impl<G: GatewayOps> std::ops::Deref for NfsContext<G> {
+    type Target = NfsShared<G>;
+
+    fn deref(&self) -> &NfsShared<G> {
+        &self.shared
+    }
+}
+
+/// When a requester's stable edit of a file, by its hash, was stored.
+type StoredSince = HashMap<(Requester, CompositionId, [u8; 32]), Instant>;
+
+/// The gateway, and what one server remembers of a namespace, whoever asks.
+pub struct NfsShared<G: GatewayOps> {
     pub gateway: NfsGateway<G>,
     pub handles: Handles,
     /// Held by whoever changes what a name leads to, or stores a file.
     names: NameLocks,
     /// Changes of names that were sent and had no answer, by the old and the
     /// new name: the client asks again.
-    unanswered: Mutex<HashMap<ChangedName, Unanswered>>,
+    unanswered: Mutex<HashMap<(Requester, ChangedName), Unanswered>>,
+    /// Changes of a file's data that had no answer, and were stored after that by a
+    /// flush for something else. By their hash, since when.
+    stored_since: Mutex<StoredSince>,
     pub locks: LockManager,
     /// NFSv4 session/state tracker (OPEN, CLOSE, lock stateids).
     pub sessions: Arc<SessionManager>,
@@ -199,7 +223,7 @@ fn answered<T>(result: Result<T, GatewayError>) -> Result<Option<T>, GatewayErro
     }
 }
 
-impl<G: GatewayOps> NfsContext<G> {
+impl<G: GatewayOps> NfsShared<G> {
     /// I-V3: wait for this namespace's POSIX read floor before a name or
     /// attribute is resolved, so a file acked through any surface on any
     /// node is not answered `NOENT` here.
@@ -245,19 +269,122 @@ impl<G: GatewayOps> NfsContext<G> {
         }
     }
 
+    /// The files, as `who` has them.
+    ///
+    /// # Panics
+    /// `who` is of another tenant.
+    #[must_use]
+    pub fn asked_by(self: &Arc<Self>, who: Requester) -> NfsContext<G> {
+        assert_eq!(who.tenant(), self.tenant_id, "another tenant's files");
+        NfsContext {
+            shared: Arc::clone(self),
+            who,
+        }
+    }
+
+    /// Store what is held of `file`, as a change of whoever wrote it. Whatever
+    /// comes of it, the next request says so.
+    async fn store_held(self: &Arc<Self>, file: CompositionId) {
+        let by = self.buffers().get(&file).map(|b| b.by.clone());
+        if let Some(by) = by {
+            let _ = self.asked_by(by).store_written(&file_handle(file)).await;
+        }
+    }
+
+    fn buffers(&self) -> std::sync::MutexGuard<'_, HashMap<CompositionId, WriteBuffer>> {
+        self.write_buffers.lock().lock_or_die("nfs_ops.buffers")
+    }
+
+    /// Before the data goes that a client has to send again.
+    fn renew_verifier(&self) {
+        *self
+            .write_verifier
+            .lock()
+            .lock_or_die("nfs_ops.write_verifier") = new_write_verifier();
+    }
+
+    /// The verifier for WRITE and COMMIT. A WRITE reads it before it writes
+    /// and a COMMIT after it stored, so that data that is dropped in between
+    /// is noticed.
+    pub fn write_verifier(&self) -> WriteVerifier {
+        *self
+            .write_verifier
+            .lock()
+            .lock_or_die("nfs_ops.write_verifier")
+    }
+
+    /// Store what clients wrote longer ago than `age` and did not commit, so
+    /// that it is not held for ever when they are gone.
+    pub(crate) async fn store_old(self: &Arc<Self>, age: Duration) {
+        let old =
+            |(file, b): (&CompositionId, &WriteBuffer)| (b.since.elapsed() >= age).then_some(*file);
+        let old: Vec<_> = self.buffers().iter().filter_map(old).collect();
+        for file in old {
+            self.store_held(file).await;
+        }
+    }
+
+    /// While a write waits for room: store what is held, oldest first.
+    pub(crate) async fn make_room(self: &Arc<Self>) {
+        const AT_ONCE: usize = 8;
+        let mut held: Vec<_> = {
+            let buffers = self.buffers();
+            buffers.iter().map(|(file, b)| (b.since, *file)).collect()
+        };
+        held.sort_unstable_by_key(|(since, _)| *since);
+        let store = |(_, file)| async move {
+            // One that is locked is being stored, or read.
+            if self.names.is_held(&lock_of(file)) {
+                return;
+            }
+            let Some(by) = self.memory.is_wanted_from(self.tenant_id) else {
+                return;
+            };
+            match self.buffers().get_mut(&file) {
+                Some(buffer) if buffer.may_go(by) => buffer.room.set_leaving(true),
+                _ => return,
+            }
+            self.store_held(file).await;
+            if let Some(buffer) = self.buffers().get_mut(&file) {
+                buffer.room.set_leaving(false);
+            }
+            self.memory.look_again();
+        };
+        futures::stream::iter(held)
+            .for_each_concurrent(AT_ONCE, store)
+            .await;
+    }
+
+    /// The node's memory for unstored writes.
+    pub(crate) fn memory(&self) -> &Arc<WriteMemory> {
+        &self.memory
+    }
+
+    fn unanswered(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(Requester, ChangedName), Unanswered>> {
+        self.unanswered.lock().lock_or_die("nfs_ops.unanswered")
+    }
+
+    fn stored_since(&self) -> std::sync::MutexGuard<'_, StoredSince> {
+        self.stored_since.lock().lock_or_die("nfs_ops.stored_since")
+    }
+}
+
+impl<G: GatewayOps> NfsContext<G> {
     /// Create a new NFS context with default (empty) pNFS layout manager.
-    pub fn new(gateway: NfsGateway<G>, tenant_id: OrgId, namespace_id: NamespaceId) -> Self {
-        Self::with_storage_nodes(gateway, tenant_id, namespace_id, Vec::new())
+    pub fn new(gateway: NfsGateway<G>, who: Requester, namespace_id: NamespaceId) -> Self {
+        Self::with_storage_nodes(gateway, who, namespace_id, Vec::new())
     }
 
     /// Create a new NFS context with pNFS storage node addresses.
     pub fn with_storage_nodes(
         gateway: NfsGateway<G>,
-        tenant_id: OrgId,
+        who: Requester,
         namespace_id: NamespaceId,
         storage_nodes: Vec<String>,
     ) -> Self {
-        Self::with_storage_nodes_and_mgr(gateway, tenant_id, namespace_id, storage_nodes, None)
+        Self::with_storage_nodes_and_mgr(gateway, who, namespace_id, storage_nodes, None)
     }
 
     /// Phase 15c.4 — same as `with_storage_nodes` plus an optional
@@ -267,26 +394,50 @@ impl<G: GatewayOps> NfsContext<G> {
     /// fallback. Required for kernel pNFS dispatch to work.
     pub fn with_storage_nodes_and_mgr(
         gateway: NfsGateway<G>,
-        tenant_id: OrgId,
+        who: Requester,
         namespace_id: NamespaceId,
         storage_nodes: Vec<String>,
         mds_layout_manager: Option<Arc<crate::pnfs::MdsLayoutManager>>,
     ) -> Self {
-        Self {
+        let shared = NfsShared {
             memory: gateway.write_memory(),
             gateway,
             handles: Handles { namespace_id },
             names: NameLocks::default(),
             unanswered: Mutex::default(),
+            stored_since: Mutex::default(),
             locks: LockManager::default(),
             sessions: Arc::new(SessionManager::new()),
             layouts: Mutex::new(crate::pnfs::LayoutManager::new(storage_nodes)),
             mds_layout_manager,
-            tenant_id,
+            tenant_id: who.tenant(),
             namespace_id,
             write_buffers: Mutex::new(HashMap::new()),
             write_verifier: Mutex::new(new_write_verifier()),
+        };
+        Self {
+            shared: Arc::new(shared),
+            who,
         }
+    }
+
+    /// The same files, for somebody else of the tenant.
+    ///
+    /// # Panics
+    /// `who` is of another tenant.
+    #[must_use]
+    pub fn asked_by(&self, who: Requester) -> Self {
+        NfsShared::asked_by(&self.shared, who)
+    }
+
+    /// What all who use these files have together.
+    pub const fn shared(&self) -> &Arc<NfsShared<G>> {
+        &self.shared
+    }
+
+    /// Who asks.
+    pub const fn who(&self) -> &Requester {
+        &self.who
     }
 
     /// Get attributes for a file handle.
@@ -364,8 +515,10 @@ impl<G: GatewayOps> NfsContext<G> {
         which: FileRef<'_>,
         surface: ReadSurface,
     ) -> Result<Option<FileNow>, GatewayError> {
-        let (tenant, ns) = (self.tenant_id, self.namespace_id);
-        let found = self.gateway.file_now(tenant, ns, which, surface).await;
+        let found = self
+            .gateway
+            .file_now(&self.who, self.namespace_id, which, surface)
+            .await;
         Ok(answered(found)?.flatten())
     }
 
@@ -408,9 +561,7 @@ impl<G: GatewayOps> NfsContext<G> {
         if now.size == 0 {
             return Ok(None);
         }
-        let (ns, tenant, id) = (self.namespace_id, self.tenant_id, now.object);
-        let name = self.gateway.current_name(tenant, ns, id, floor).await?;
-        Ok(name.map(|_| (ns, tenant, id)))
+        Ok(Some((self.namespace_id, self.tenant_id, now.object)))
     }
 
     async fn read_with_surface(
@@ -432,7 +583,7 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         self.gateway
             .read(NfsReadRequest {
-                tenant_id: self.tenant_id,
+                who: self.who.clone(),
                 namespace_id: self.namespace_id,
                 composition_id: now.object,
                 offset,
@@ -484,7 +635,7 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     async fn edit_buffered(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
-        if self.edit_held(file, edit)? {
+        if matches!(self.edit_held(file, edit)?, Held::Changed) {
             return Ok(());
         }
         // A flush takes the same lock, so none comes between what is loaded and
@@ -537,39 +688,49 @@ impl<G: GatewayOps> NfsContext<G> {
         self.edit_stored(fh, Edit::Size(len)).await
     }
 
-    fn buffers(&self) -> std::sync::MutexGuard<'_, HashMap<CompositionId, WriteBuffer>> {
-        self.write_buffers.lock().lock_or_die("nfs_ops.buffers")
-    }
-
     /// Held while the file's buffer is made or stored.
     async fn lock_file(&self, file: CompositionId) -> NamesLocked<'_> {
         self.names.lock(&lock_of(file)).await
     }
 
-    /// Change the file's buffer if there is one. Whether there was.
-    fn edit_held(&self, file: CompositionId, edit: &Edit<'_>) -> Result<bool, Full> {
+    /// Change the file's buffer if there is one of this requester's.
+    fn edit_held(&self, file: CompositionId, edit: &Edit<'_>) -> Result<Held, Full> {
         let mut buffers = self.buffers();
         let Some(buffer) = buffers.get_mut(&file) else {
-            return Ok(false);
+            return Ok(Held::Nothing);
         };
+        if buffer.handed_over || buffer.by != self.who {
+            buffer.handed_over = true;
+            return Ok(Held::OfOthers);
+        }
         buffer.grow(edit)?;
         buffer.apply(edit);
-        Ok(true)
+        Ok(Held::Changed)
     }
 
     /// Change the file's buffer, which starts as what the file holds now, for a
     /// caller that has locked the file. It does not wait for room: the file may
     /// have to be stored for that.
     async fn edit_locked(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
-        if self.edit_held(file, edit)? {
-            return Ok(());
+        match self.edit_held(file, edit)? {
+            Held::Changed => return Ok(()),
+            Held::Nothing => {}
+            Held::OfOthers => {
+                // Nobody adds to it now, so this stores all of it, or drops it. The
+                // other one may be gone, and somebody may have stored the file since.
+                let stored = self.flush_locked(file, &For::Others).await;
+                self.keep_or_drop(file, &stored);
+                if let Err(e @ GatewayError::ServiceUnavailable(_)) = stored {
+                    return Err(e.into());
+                }
+            }
         }
         let mut room = self.memory.room(self.tenant_id, file);
         let mut now = self.now(file).await?;
         room.grow(edit.needs(now.size))?;
         now.size = edit.keeps(now.size);
         let data = self.contents(&now).await?;
-        let buffer = WriteBuffer::new(&now, data, room, edit);
+        let buffer = WriteBuffer::new(self.who.clone(), &now, data, room, edit);
         self.buffers().insert(file, buffer);
         Ok(())
     }
@@ -596,12 +757,14 @@ impl<G: GatewayOps> NfsContext<G> {
 
     async fn edit_and_flush(&self, file: CompositionId, edit: &Edit<'_>) -> Result<(), Stop> {
         let _file = self.lock_file(file).await;
+        if self.is_stored_since(file, edit) {
+            return Ok(());
+        }
         let again = self.buffers().get(&file).is_some_and(|b| {
             let sent = b.sent.as_ref();
-            sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
+            b.by == self.who && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
         });
         if !again {
-            // Without room nothing happens to what others wrote.
             self.edit_locked(file, edit).await?;
         }
         let who = For::Edit(edit.clone().into_owned());
@@ -609,6 +772,31 @@ impl<G: GatewayOps> NfsContext<G> {
         self.keep_or_drop(file, &stored);
         stored?;
         Ok(())
+    }
+
+    /// The client was told to ask for the change again, or had no answer, and it is
+    /// stored now without that.
+    fn remember_stored(&self, file: CompositionId, edit: &Edit<'_>) {
+        let mut stored = self.stored_since();
+        if stored.len() >= MAX_UNANSWERED {
+            stored.retain(|_, since| since.elapsed() < REPEATED_WITHIN);
+            let oldest = stored.iter().min_by_key(|(_, since)| **since);
+            if let Some(oldest) = oldest.map(|(own, _)| own.clone()) {
+                stored.remove(&oldest);
+            }
+        }
+        stored.insert((self.who.clone(), file, edit.hash()), Instant::now());
+    }
+
+    /// Whether this is such a change that is asked for again. Once: the next one
+    /// like it is a change of its own.
+    fn is_stored_since(&self, file: CompositionId, edit: &Edit<'_>) -> bool {
+        let mut stored = self.stored_since();
+        if stored.is_empty() {
+            return false;
+        }
+        let since = stored.remove(&(self.who.clone(), file, edit.hash()));
+        since.is_some_and(|since| since.elapsed() < REPEATED_WITHIN)
     }
 
     /// The version of the file to change: it is there, and not too large.
@@ -629,7 +817,7 @@ impl<G: GatewayOps> NfsContext<G> {
         while (data.len() as u64) < size {
             let offset = data.len() as u64;
             let part = self.gateway.read(NfsReadRequest {
-                tenant_id: self.tenant_id,
+                who: self.who.clone(),
                 namespace_id: self.namespace_id,
                 composition_id: now.object,
                 offset,
@@ -646,24 +834,6 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(data)
     }
 
-    /// Before the data goes that a client has to send again.
-    fn renew_verifier(&self) {
-        *self
-            .write_verifier
-            .lock()
-            .lock_or_die("nfs_ops.write_verifier") = new_write_verifier();
-    }
-
-    /// The verifier for WRITE and COMMIT. A WRITE reads it before it writes
-    /// and a COMMIT after it stored, so that data that is dropped in between
-    /// is noticed.
-    pub(crate) fn write_verifier(&self) -> WriteVerifier {
-        *self
-            .write_verifier
-            .lock()
-            .lock_or_die("nfs_ops.write_verifier")
-    }
-
     /// Store what was written to the file since it was last stored, as a new
     /// object with all of the file in it. `None` if there was nothing to store.
     ///
@@ -676,12 +846,31 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         fh: &FileHandle,
     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
-        if let Ok(file) = self.file_of(fh) {
-            if let Some(buffer) = self.buffers().get_mut(&file) {
-                buffer.asked = buffer.writes;
-            }
+        let ours = self.file_of(fh).is_ok_and(|file| {
+            let mut buffers = self.buffers();
+            let buffer = buffers.get_mut(&file).filter(|b| b.by == self.who);
+            buffer.map(|b| b.asked = b.writes).is_some()
+        });
+        if !ours {
+            return self.flush_of_others(fh).await;
         }
         self.flush_for(fh, &For::Writer).await
+    }
+
+    /// Of this requester's own nothing waits: it was stored before the other one's
+    /// write began. A client that wrote for both and asks as one of them learns of
+    /// what is dropped by the verifier.
+    async fn flush_of_others(
+        &self,
+        fh: &FileHandle,
+    ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        match self.flush_for(fh, &For::Others).await {
+            Err(e) if !matches!(e, GatewayError::ServiceUnavailable(_)) => {
+                tracing::debug!(error = %e, "a held write of somebody else was dropped");
+                Ok(None)
+            }
+            stored => stored,
+        }
     }
 
     async fn flush_for(
@@ -716,56 +905,24 @@ impl<G: GatewayOps> NfsContext<G> {
         }
     }
 
-    /// Store what clients wrote longer ago than `age` and did not commit, so
-    /// that it is not held for ever when they are gone.
-    pub(crate) async fn store_old(&self, age: Duration) {
-        let old =
-            |(file, b): (&CompositionId, &WriteBuffer)| (b.since.elapsed() >= age).then_some(*file);
-        let old: Vec<_> = self.buffers().iter().filter_map(old).collect();
-        for file in old {
-            // Whatever comes of it, the next request says so.
-            let _ = self.store_written(&file_handle(file)).await;
-        }
-    }
-
-    /// While a write waits for room: store what is held, oldest first.
-    pub(crate) async fn make_room(&self) {
-        const AT_ONCE: usize = 8;
-        let mut held: Vec<_> = {
-            let buffers = self.buffers();
-            buffers.iter().map(|(file, b)| (b.since, *file)).collect()
-        };
-        held.sort_unstable_by_key(|(since, _)| *since);
-        let store = |(_, file)| async move {
-            // One that is locked is being stored, or read.
-            if self.names.is_held(&lock_of(file)) {
-                return;
-            }
-            let Some(by) = self.memory.is_wanted_from(self.tenant_id) else {
-                return;
-            };
-            match self.buffers().get_mut(&file) {
-                Some(buffer) if buffer.may_go(by) => buffer.room.set_leaving(true),
-                _ => return,
-            }
-            let _ = self.store_written(&file_handle(file)).await;
-            if let Some(buffer) = self.buffers().get_mut(&file) {
-                buffer.room.set_leaving(false);
-            }
-            self.memory.look_again();
-        };
-        futures::stream::iter(held)
-            .for_each_concurrent(AT_ONCE, store)
-            .await;
-    }
-
-    /// The node's memory for unstored writes.
-    pub(crate) fn memory(&self) -> &Arc<WriteMemory> {
-        &self.memory
-    }
-
-    /// [`Self::flush_writes`] for a caller that has locked the file.
+    /// [`Self::flush_writes`] for a caller that has locked the file. Whoever that
+    /// is, the file is changed by the one who wrote to it.
     async fn flush_locked(
+        &self,
+        file: CompositionId,
+        who: &For,
+    ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+        let by = self.buffers().get(&file).map(|b| b.by.clone());
+        let Some(by) = by else { return Ok(None) };
+        // Somebody else may have begun to write since the writer asked.
+        let who = match who {
+            For::Writer if by != self.who => &For::Others,
+            who => who,
+        };
+        self.asked_by(by).flush_own(file, who).await
+    }
+
+    async fn flush_own(
         &self,
         file: CompositionId,
         who: &For,
@@ -780,7 +937,14 @@ impl<G: GatewayOps> NfsContext<G> {
         let began = std::time::Instant::now();
         while let Some((sent, again)) = self.to_send(file, edit.as_ref()) {
             match self.send(file, &sent, again).await {
-                Ok(stored) => last = Some(stored),
+                Ok(stored) => {
+                    if let Some(late) = &sent.edit {
+                        if !matches!(who, For::Edit(edit) if edit == late) {
+                            self.remember_stored(file, late);
+                        }
+                    }
+                    last = Some(stored);
+                }
                 Err(GatewayError::FileChanged)
                     if refused < MAX_REFUSED && began.elapsed() < MAX_CONTESTED =>
                 {
@@ -841,7 +1005,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 if old.writes > 1 {
                     self.renew_verifier();
                 }
-                buffers.insert(file, WriteBuffer::new(&now, data, old.room, edit));
+                buffers.insert(file, WriteBuffer::new(old.by, &now, data, old.room, edit));
                 return Ok(());
             }
             buffers.insert(file, old);
@@ -936,7 +1100,7 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         self.gateway
             .write(NfsWriteRequest {
-                tenant_id: self.tenant_id,
+                who: self.who.clone(),
                 namespace_id: self.namespace_id,
                 data: sent.data.to_vec(),
                 // The same data is sent again under the same id: if both get
@@ -1021,7 +1185,7 @@ impl<G: GatewayOps> NfsContext<G> {
         };
         let made = self
             .gateway
-            .create_node(self.tenant_id, self.namespace_id, name, node)
+            .create_node(&self.who, self.namespace_id, name, node)
             .await;
         // Another node may have renamed or removed it by now.
         let moved = || GatewayError::ServiceUnavailable("the name changed meanwhile".into());
@@ -1046,7 +1210,7 @@ impl<G: GatewayOps> NfsContext<G> {
     async fn write_as(&self, data: Vec<u8>, name: &str) -> Result<NfsWriteResponse, GatewayError> {
         self.gateway
             .write(NfsWriteRequest {
-                tenant_id: self.tenant_id,
+                who: self.who.clone(),
                 namespace_id: self.namespace_id,
                 data,
                 comp_id_override: None,
@@ -1142,7 +1306,7 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     async fn list_files(&self) -> Result<Vec<crate::ops::ListedFile>, GatewayError> {
-        let files = self.gateway.list_files(self.tenant_id, self.namespace_id);
+        let files = self.gateway.list_files(&self.who, self.namespace_id);
         Ok(answered(files.await)?.unwrap_or_default())
     }
 
@@ -1186,10 +1350,6 @@ impl<G: GatewayOps> NfsContext<G> {
         self.change_name(names, by, there, again).await
     }
 
-    fn unanswered(&self) -> std::sync::MutexGuard<'_, HashMap<ChangedName, Unanswered>> {
-        self.unanswered.lock().lock_or_die("nfs_ops.unanswered")
-    }
-
     /// Whether a client repeats a change of names that had no answer, for a
     /// caller that has locked the names.
     ///
@@ -1212,10 +1372,11 @@ impl<G: GatewayOps> NfsContext<G> {
         names: &ChangedName,
         by: Option<[u8; 8]>,
     ) -> Result<Asked, GatewayError> {
-        let before = self.unanswered().get(names).cloned();
+        let own = (self.who.clone(), names.clone());
+        let before = self.unanswered().get(&own).cloned();
         let before = before.filter(|u| u.is_recent() && u.by == by);
         let Some(Unanswered { change, sends, .. }) = before else {
-            self.unanswered().remove(names);
+            self.unanswered().remove(&own);
             return Ok(Asked::New);
         };
         let made = match self.gateway.outcome(change.id) {
@@ -1234,7 +1395,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 }
             },
         };
-        self.unanswered().remove(names);
+        self.unanswered().remove(&own);
         Ok(if made { Asked::Done } else { Asked::New })
     }
 
@@ -1261,7 +1422,9 @@ impl<G: GatewayOps> NfsContext<G> {
         there: FileNow,
         again: Option<(NamedChange, Sends)>,
     ) -> Result<(), GatewayError> {
+        let own = (self.who.clone(), names);
         let (change, sends) = again.unwrap_or_else(|| {
+            let names = &own.1;
             let change = NamedChange {
                 id: uuid::Uuid::new_v4(),
                 namespace_id: self.namespace_id,
@@ -1277,7 +1440,7 @@ impl<G: GatewayOps> NfsContext<G> {
             if unanswered.len() >= MAX_UNANSWERED {
                 unanswered.retain(|_, u| u.is_recent());
                 let oldest = unanswered.iter().min_by_key(|(_, u)| u.since);
-                if let Some(oldest) = oldest.map(|(names, _)| names.clone()) {
+                if let Some(oldest) = oldest.map(|(own, _)| own.clone()) {
                     unanswered.remove(&oldest);
                 }
             }
@@ -1287,14 +1450,11 @@ impl<G: GatewayOps> NfsContext<G> {
                 since: Instant::now(),
                 by,
             };
-            unanswered.insert(names.clone(), sent);
+            unanswered.insert(own.clone(), sent);
         }
-        let answer = self
-            .gateway
-            .change_name(self.tenant_id, change, &sends)
-            .await;
+        let answer = self.gateway.change_name(&self.who, change, &sends).await;
         if !matches!(answer, Err(GatewayError::ServiceUnavailable(_))) {
-            self.unanswered().remove(&names);
+            self.unanswered().remove(&own);
         }
         answer
     }
@@ -1488,8 +1648,10 @@ impl<G: GatewayOps> NfsContext<G> {
             verifier: by,
             ..NodeCreate::default()
         };
-        let (tenant, ns) = (self.tenant_id, self.namespace_id);
-        let made = self.gateway.create_node(tenant, ns, name, node).await;
+        let made = self
+            .gateway
+            .create_node(&self.who, self.namespace_id, name, node)
+            .await;
         let now = match made {
             Err(e @ GatewayError::AlreadyExists(_)) => {
                 let now = self.named(name).await?;
@@ -1611,6 +1773,21 @@ fn lock_of(file: CompositionId) -> String {
 }
 
 impl Edit<'_> {
+    /// What tells it from every other one.
+    fn hash(&self) -> [u8; 32] {
+        let mut hash = digest::Context::new(&digest::SHA256);
+        let (kind, at, bytes) = match self {
+            Self::Write(at, bytes) => (0, at, &**bytes),
+            Self::Size(size) => (1, size, &[][..]),
+        };
+        hash.update(&[kind]);
+        hash.update(&(*at as u64).to_be_bytes());
+        hash.update(bytes);
+        let mut out = [0; 32];
+        out.copy_from_slice(hash.finish().as_ref());
+        out
+    }
+
     /// How large the file is while a file of `size` bytes is changed.
     fn needs(&self, size: u64) -> u64 {
         match self {
@@ -1715,7 +1892,16 @@ impl Changes {
 }
 
 /// What clients wrote to a file and the server holds until it is stored.
+///
+/// It is all of one requester's: a write of another one has it stored first
+/// (ADR-059 D6). So each is stored as a change of whoever made it, and what is
+/// refused lies over nobody else's bytes.
 struct WriteBuffer {
+    /// Whose writes are in it.
+    by: Requester,
+    /// Another requester waits to write to the file. Until this is stored nobody
+    /// adds to it.
+    handed_over: bool,
     /// The object that the file was when it was loaded.
     from: CompositionId,
     /// The whole file.
@@ -1745,6 +1931,15 @@ fn ask_again(e: GatewayError) -> GatewayError {
         GatewayError::Upstream(why) => GatewayError::ServiceUnavailable(why),
         e => e,
     }
+}
+
+/// What [`NfsContext::edit_held`] found.
+enum Held {
+    /// The requester's own writes, and it is changed.
+    Changed,
+    Nothing,
+    /// Another requester's writes, which are to be stored first.
+    OfOthers,
 }
 
 /// Why a file was not changed.
@@ -1798,10 +1993,12 @@ struct Sent {
 
 impl WriteBuffer {
     /// The file as it is `now`, with the `data` in it, and one change.
-    fn new(now: &FileNow, data: Vec<u8>, mut room: Room, edit: &Edit<'_>) -> Self {
+    fn new(by: Requester, now: &FileNow, data: Vec<u8>, mut room: Room, edit: &Edit<'_>) -> Self {
         // It is no longer the buffer that was about to go.
         room.set_leaving(false);
         let mut buffer = Self {
+            by,
+            handed_over: false,
             from: now.object,
             data: Arc::new(data),
             room,
@@ -2085,7 +2282,11 @@ mod tests {
     }
 
     fn context_over<G: GatewayOps>(gw: G) -> NfsContext<G> {
-        NfsContext::new(NfsGateway::new(gw), tenant(), namespace())
+        NfsContext::new(
+            NfsGateway::new(gw),
+            Requester::unidentified(tenant()),
+            namespace(),
+        )
     }
 
     fn tenant() -> OrgId {
@@ -2126,9 +2327,9 @@ mod tests {
         let fh = writer.open_or_create("f", CreateHow::Guarded);
         let fh = fh.await.unwrap();
         writer.buffer_write(&fh, 0, b"data").await.unwrap();
-        writer.store_old(Duration::from_secs(60)).await;
+        writer.shared.store_old(Duration::from_secs(60)).await;
         assert!(writer.holds_clear_text());
-        writer.store_old(Duration::ZERO).await;
+        writer.shared.store_old(Duration::ZERO).await;
         assert!(!writer.holds_clear_text());
         let other = context_over(gw);
         assert_eq!(other.getattr(&fh).await.unwrap().size, 4);
@@ -2204,7 +2405,7 @@ mod tests {
         let gw = gateway_over(Arc::clone(&slow) as _).with_write_memory(bytes);
         let gw = Arc::new(gw);
         let files = Arc::new(context_over(Arc::clone(&gw)));
-        crate::nfs_server::watch(&files);
+        crate::nfs_server::watch(files.shared());
         (slow, gw.write_memory(), files)
     }
 
@@ -2378,6 +2579,8 @@ mod tests {
     fn buffer_with(data: Vec<u8>) -> WriteBuffer {
         let file = CompositionId(uuid::Uuid::nil());
         WriteBuffer {
+            by: Requester::unidentified(tenant()),
+            handed_over: false,
             from: file,
             data: Arc::new(data),
             room: WriteMemory::new(0).room(tenant(), file),
@@ -2425,10 +2628,10 @@ mod tests {
         at.buffer_write(&fh, 0, b"x").await.unwrap();
         let mut next = memory.room(tenant(), CompositionId(uuid::Uuid::new_v4()));
         assert!(next.grow(500).is_err());
-        at.make_room().await;
+        at.shared.make_room().await;
         assert!(at.buffers().contains_key(&file));
         at.buffers().get_mut(&file).unwrap().last = ago(1);
-        at.make_room().await;
+        at.shared.make_room().await;
         assert!(!at.buffers().contains_key(&file));
         next.grow(500).unwrap();
     }
@@ -2635,7 +2838,7 @@ mod tests {
         large.grow(800).unwrap();
         assert!(large.grow_over(1_000));
         assert!(next.grow(1).is_err());
-        at.make_room().await;
+        at.shared.make_room().await;
         assert!(at.buffers().contains_key(&file));
         at.buffer_write(&fh, 0, b"x").await.unwrap();
     }
@@ -2730,7 +2933,7 @@ mod tests {
     async fn the_server_makes_room() {
         let (memory, both) = two_with_room(2_000);
         for at in &both {
-            crate::nfs_server::watch(at);
+            crate::nfs_server::watch(at.shared());
         }
         let mut files = Vec::new();
         for i in 0..12_u8 {
@@ -2789,7 +2992,7 @@ mod tests {
     /// A PUT of the name through S3, or on another node.
     fn elsewhere(name: &str, data: Vec<u8>) -> NfsWriteRequest {
         NfsWriteRequest {
-            tenant_id: tenant(),
+            who: Requester::unidentified(tenant()),
             namespace_id: namespace(),
             data,
             comp_id_override: None,
@@ -2942,10 +3145,38 @@ mod tests {
                 since,
                 by: None,
             };
-            ctx.unanswered().insert(names.clone(), sent);
+            ctx.unanswered()
+                .insert((ctx.who.clone(), names.clone()), sent);
             assert_eq!(ctx.remove_file("f").await.is_ok(), done);
             assert!(ctx.unanswered().is_empty());
         }
+    }
+
+    /// The same for a change of a file's data, which others do not repeat, and
+    /// which is no other change of the same length.
+    #[tokio::test]
+    async fn a_change_that_was_stored_late_is_forgotten_after_a_while() {
+        let ctx = ctx();
+        let file = CompositionId(uuid::Uuid::from_u128(2));
+        let edit = |at, byte| Edit::Write(at, vec![byte; 3].into());
+        for (age, done) in [(Duration::from_secs(1), true), (REPEATED_WITHIN, false)] {
+            ctx.remember_stored(file, &edit(0, 1));
+            for since in ctx.stored_since().values_mut() {
+                *since = Instant::now().checked_sub(age).unwrap();
+            }
+            for other in [edit(0, 2), edit(1, 1), Edit::Size(0), Edit::Size(3)] {
+                assert!(!ctx.is_stored_since(file, &other));
+            }
+            assert!(!ctx.is_stored_since(CompositionId(uuid::Uuid::from_u128(3)), &edit(0, 1)));
+            assert_eq!(ctx.is_stored_since(file, &edit(0, 1)), done);
+            assert!(!ctx.is_stored_since(file, &edit(0, 1)));
+        }
+        for n in 0..=MAX_UNANSWERED {
+            ctx.remember_stored(file, &Edit::Size(n));
+        }
+        assert_eq!(ctx.stored_since().len(), MAX_UNANSWERED);
+        assert!(!ctx.is_stored_since(file, &Edit::Size(0)));
+        assert!(ctx.is_stored_since(file, &Edit::Size(MAX_UNANSWERED)));
     }
 
     /// A client that gave up on its answer and has made a new file since means
@@ -2971,7 +3202,7 @@ mod tests {
                     since: Instant::now(),
                     by: first,
                 };
-                ctx.unanswered().insert(names, sent);
+                ctx.unanswered().insert((ctx.who.clone(), names), sent);
                 match to {
                     None => ctx.remove("f".into(), Some(false), by).await.unwrap(),
                     Some(to) => ctx
@@ -2998,7 +3229,7 @@ mod tests {
         let resp = ctx
             .gateway
             .write(crate::nfs::NfsWriteRequest {
-                tenant_id: ctx.tenant_id,
+                who: Requester::unidentified(ctx.tenant_id),
                 namespace_id: ctx.namespace_id,
                 data: vec![b'B'; 2048],
                 comp_id_override: None,
@@ -3042,7 +3273,7 @@ mod tests {
         let resp = ctx
             .gateway
             .write(crate::nfs::NfsWriteRequest {
-                tenant_id: ctx.tenant_id,
+                who: Requester::unidentified(ctx.tenant_id),
                 namespace_id: ctx.namespace_id,
                 data: data.clone(),
                 comp_id_override: None,
@@ -3189,7 +3420,13 @@ mod tests {
             master_key,
         ));
         (0..n)
-            .map(|_| NfsContext::new(NfsGateway::new(Arc::clone(&gw)), tenant, ns))
+            .map(|_| {
+                NfsContext::new(
+                    NfsGateway::new(Arc::clone(&gw)),
+                    Requester::unidentified(tenant),
+                    ns,
+                )
+            })
             .collect()
     }
 

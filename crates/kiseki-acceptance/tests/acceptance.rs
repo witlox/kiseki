@@ -641,9 +641,9 @@ impl KisekiWorld {
             .gateway
             .write(WriteRequest {
                 namespace_id: ns_id,
-                tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(tenant_id),
                 data: data.to_vec(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -673,7 +673,7 @@ impl KisekiWorld {
         self.legacy
             .gateway
             .read(ReadRequest {
-                tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(tenant_id),
                 namespace_id: ns_id,
                 composition_id,
                 offset: 0,

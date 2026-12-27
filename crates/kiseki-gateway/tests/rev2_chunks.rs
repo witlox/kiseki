@@ -12,6 +12,7 @@ use std::time::Duration;
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{ChunkRef, CompositionId, NamespaceId, OrgId, ShardId};
+use kiseki_common::rights::Requester;
 use kiseki_common::tenancy::{DedupPolicy, KeyEpoch};
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::{Namespace, NamespaceSizeBandPools};
@@ -97,10 +98,10 @@ fn fixture() -> Fixture {
 
 async fn put(gw: &InMemoryGateway, tenant: OrgId, data: &[u8]) -> CompositionId {
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: tenant,
+        who: Requester::unidentified(tenant),
         namespace_id: ns(tenant),
         data: data.to_vec(),
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -122,7 +123,7 @@ async fn get(
     comp: CompositionId,
 ) -> Result<Vec<u8>, GatewayError> {
     gw.read(kiseki_gateway::ReadRequest {
-        tenant_id: tenant,
+        who: Requester::unidentified(tenant),
         namespace_id: ns(tenant),
         composition_id: comp,
         offset: 0,

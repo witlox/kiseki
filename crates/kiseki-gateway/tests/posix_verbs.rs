@@ -4,7 +4,9 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::oneshot;
 
 #[path = "common/hydrate.rs"]
 #[allow(dead_code)]
@@ -13,6 +15,7 @@ mod hydrate;
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
+use kiseki_common::rights::{Identity, Requester};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::node::{NamedChange, NodeCreate};
@@ -530,8 +533,12 @@ async fn another_tenant_gets_nothing() {
 async fn nfs_on_the_same_server_sees_what_a_mount_wrote() {
     let [m, _] = servers();
     let gateway = Arc::clone(&m.gateway) as Arc<dyn GatewayOps>;
-    let nfs = Arc::new(NfsContext::new(NfsGateway::new(gateway), TENANT, NS));
-    m.server.files().insert(Arc::clone(&nfs));
+    let nfs = Arc::new(NfsContext::new(
+        NfsGateway::new(gateway),
+        Requester::unidentified(TENANT),
+        NS,
+    ));
+    m.server.files().insert(&nfs);
     let file = m.create(root(), "f", CreateMode::Open, 0).await;
     let file = file.unwrap().node;
     m.write(file.clone(), 0, b"mount", false).await.unwrap();
@@ -545,23 +552,15 @@ async fn nfs_on_the_same_server_sees_what_a_mount_wrote() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_without_a_name_is_not_listed() {
     let [m, _] = servers();
-    let object = WriteRequest {
-        tenant_id: TENANT,
-        namespace_id: NS,
-        data: b"x".to_vec(),
-        name: None,
-        conditional: None,
-        workflow_ref: None,
-        idempotency_key: None,
-        forwarded_from_node: None,
-        comp_id_override: None,
-        tier: None,
+    let write = || WriteRequest {
+        name: Some("f".into()),
         surface: WriteSurface::Nfs,
-        continues: None,
-        content_type: None,
+        ..WriteRequest::new(Requester::unidentified(TENANT), NS, b"x".to_vec())
     };
-    let id = m.gateway.write(object).await.unwrap().composition_id;
-    assert_eq!(m.list(root()).await, []);
+    let id = m.gateway.write(write()).await.unwrap().composition_id;
+    m.gateway.write(write()).await.unwrap();
+    let listed = m.list(root()).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
     is(m.lookup(root(), &id.0.to_string()).await, "ENOENT");
 }
 
@@ -569,7 +568,11 @@ async fn an_object_without_a_name_is_not_listed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_directory_comes_in_parts() {
     let [m, _] = servers();
-    let nfs = NfsContext::new(NfsGateway::new(Arc::clone(&m.gateway)), TENANT, NS);
+    let nfs = NfsContext::new(
+        NfsGateway::new(Arc::clone(&m.gateway)),
+        Requester::unidentified(TENANT),
+        NS,
+    );
     let names: Vec<_> = (0..8200).map(|i| format!("{i:05}")).collect();
     let made = names.iter().map(|n| nfs.symlink(n.as_str(), "x"));
     for made in futures::future::join_all(made).await {
@@ -622,6 +625,16 @@ struct Lossy {
     armed: AtomicBool,
     /// The next node is made, and the answer is "ask again".
     create_unanswered: AtomicBool,
+    /// The next write is made, and the answer is "ask again".
+    write_unanswered: AtomicBool,
+    /// The next change of a name is made, and the answer is "ask again".
+    change_unanswered: AtomicBool,
+    /// Who asked for each write, and what it had.
+    asked: Mutex<Vec<(Requester, Vec<u8>)>>,
+    /// The next write says that it is here, and waits to be let on.
+    held_up: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Somebody who may not write.
+    refused: Mutex<Option<Requester>>,
 }
 
 #[async_trait::async_trait]
@@ -633,7 +646,20 @@ impl GatewayOps for Lossy {
         self.inner.read(req).await
     }
     async fn write(&self, req: WriteRequest) -> Result<WriteResponse, GatewayError> {
+        if self.refused.lock().unwrap().as_ref() == Some(&req.who) {
+            return Err(GatewayError::ReadOnlyNamespace);
+        }
+        let held_up = self.held_up.lock().unwrap().take();
+        if let Some((here, go_on)) = held_up {
+            here.send(()).unwrap();
+            go_on.await.unwrap();
+        }
+        let asked = (req.who.clone(), req.data.clone());
+        self.asked.lock().unwrap().push(asked);
         let done = self.inner.write(req).await;
+        if done.is_ok() && self.write_unanswered.swap(false, SeqCst) {
+            return Err(GatewayError::ServiceUnavailable("no answer".into()));
+        }
         if done.is_ok() && self.floor_after_write.swap(false, SeqCst) {
             self.armed.store(true, SeqCst);
         }
@@ -641,12 +667,17 @@ impl GatewayOps for Lossy {
     }
     async fn list(
         &self,
-        t: OrgId,
+        t: &Requester,
         n: NamespaceId,
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
         self.inner.list(t, n).await
     }
-    async fn delete(&self, t: OrgId, n: NamespaceId, c: CompositionId) -> Result<(), GatewayError> {
+    async fn delete(
+        &self,
+        t: &Requester,
+        n: NamespaceId,
+        c: CompositionId,
+    ) -> Result<(), GatewayError> {
         self.inner.delete(t, n, c).await
     }
     async fn posix_read_floor(&self, n: NamespaceId) -> Result<(), GatewayError> {
@@ -655,33 +686,46 @@ impl GatewayOps for Lossy {
         }
         self.inner.posix_read_floor(n).await
     }
-    async fn posix_namespace(&self, t: OrgId, n: NamespaceId) -> Result<(), GatewayError> {
+    async fn posix_namespace(&self, t: &Requester, n: NamespaceId) -> Result<(), GatewayError> {
         self.inner.posix_namespace(t, n).await
     }
     async fn names_readable(&self, n: NamespaceId) -> Result<(), GatewayError> {
         self.inner.names_readable(n).await
     }
-    async fn change_name(&self, t: OrgId, c: NamedChange, s: &Sends) -> Result<(), GatewayError> {
-        self.inner.change_name(t, c, s).await
+    async fn change_name(
+        &self,
+        t: &Requester,
+        c: NamedChange,
+        s: &Sends,
+    ) -> Result<(), GatewayError> {
+        self.inner.change_name(t, c, s).await?;
+        if self.change_unanswered.swap(false, SeqCst) {
+            return Err(GatewayError::ServiceUnavailable("no answer".into()));
+        }
+        Ok(())
     }
     fn outcome(&self, change: uuid::Uuid) -> Option<bool> {
         self.inner.outcome(change)
     }
     async fn file_now(
         &self,
-        t: OrgId,
+        t: &Requester,
         n: NamespaceId,
         w: FileRef<'_>,
         s: ReadSurface,
     ) -> Result<Option<FileNow>, GatewayError> {
         self.inner.file_now(t, n, w, s).await
     }
-    async fn list_files(&self, t: OrgId, n: NamespaceId) -> Result<Vec<ListedFile>, GatewayError> {
+    async fn list_files(
+        &self,
+        t: &Requester,
+        n: NamespaceId,
+    ) -> Result<Vec<ListedFile>, GatewayError> {
         self.inner.list_files(t, n).await
     }
     async fn create_node(
         &self,
-        t: OrgId,
+        t: &Requester,
         n: NamespaceId,
         name: &str,
         node: NodeCreate,
@@ -701,6 +745,11 @@ fn lossy(m: &Mount) -> (Mount, Arc<Lossy>) {
         floor_after_write: AtomicBool::new(false),
         armed: AtomicBool::new(false),
         create_unanswered: AtomicBool::new(false),
+        write_unanswered: AtomicBool::new(false),
+        change_unanswered: AtomicBool::new(false),
+        asked: Mutex::default(),
+        held_up: Mutex::default(),
+        refused: Mutex::default(),
     });
     let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
     let signing = Arc::new(SigningKeys::new(&key, 60_000));
@@ -924,8 +973,12 @@ async fn a_request_that_learns_of_the_shred_wipes() {
         key: None,
     };
     let dynamic = Arc::clone(&m.gateway) as Arc<dyn GatewayOps>;
-    let files = Arc::new(NfsContext::new(NfsGateway::new(dynamic), TENANT, NS));
-    m.server.files().insert(Arc::clone(&files));
+    let files = NfsContext::new(
+        NfsGateway::new(dynamic),
+        Requester::unidentified(TENANT),
+        NS,
+    );
+    m.server.files().insert(&files);
     let f = m
         .create(root(), "f", CreateMode::Open, 0)
         .await
@@ -978,4 +1031,238 @@ async fn the_largest_read_fits_into_a_grpc_message() {
     };
     let most = client.read(req).await;
     assert_eq!(most.unwrap().into_inner().data.len(), MAX);
+}
+
+/// The files of a node, as two people of the tenant have them.
+fn files_of_two() -> ([NfsContext<Arc<Lossy>>; 2], Arc<Lossy>) {
+    let [m, _] = servers();
+    let (_, gw) = lossy(&m);
+    let who = |subject: &str| {
+        let identity = Identity {
+            issuer: "https://idp".into(),
+            subject: subject.into(),
+            groups: Vec::new(),
+        };
+        Requester::identified(TENANT, identity)
+    };
+    let ann = NfsContext::new(NfsGateway::new(Arc::clone(&gw)), who("ann"), NS);
+    let bob = ann.asked_by(who("bob"));
+    ([ann, bob], gw)
+}
+
+/// ADR-059 D6: what one wrote is stored as theirs before another one's write goes
+/// into the file, whoever has it stored in the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_write_stays_its_writers() {
+    let ([ann, bob], gw) = files_of_two();
+    let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+    gw.asked.lock().unwrap().clear();
+    ann.buffer_write(&fh, 0, b"a").await.unwrap();
+    ann.buffer_write(&fh, 1, b"a").await.unwrap();
+    assert_eq!(gw.asked.lock().unwrap().len(), 0);
+    bob.buffer_write(&fh, 2, b"b").await.unwrap();
+    let asked = |who: &NfsContext<_>, data: &[u8]| (who.who().clone(), data.to_vec());
+    assert_eq!(*gw.asked.lock().unwrap(), [asked(&ann, b"aa..")]);
+    // A reader has it stored, and it is still a change of the one who wrote it.
+    assert_eq!(ann.read(&fh, 0, 9).await.unwrap().data, b"aab.");
+    // So is one that the other one asks to be stored.
+    ann.buffer_write(&fh, 3, b"a").await.unwrap();
+    bob.commit_writes(&fh).await.unwrap();
+    // A stable write goes the same way.
+    ann.buffer_write(&fh, 0, b"A").await.unwrap();
+    bob.write_at(&fh, 1, b"B", 2).await.unwrap();
+    let all = [
+        asked(&ann, b"aa.."),
+        asked(&bob, b"aab."),
+        asked(&ann, b"aaba"),
+        asked(&ann, b"Aaba"),
+        asked(&bob, b"ABba"),
+    ];
+    assert_eq!(*gw.asked.lock().unwrap(), all);
+}
+
+/// Somebody lost the right to write. What they wrote is left out, and nothing of
+/// anybody else goes with it. The verifier tells them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_held_write_takes_nobody_elses_with_it() {
+    let ([ann, bob], gw) = files_of_two();
+    let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+    ann.buffer_write(&fh, 0, b"aaaa").await.unwrap();
+    *gw.refused.lock().unwrap() = Some(ann.who().clone());
+    bob.buffer_write(&fh, 1, b"b").await.unwrap();
+    bob.commit_writes(&fh).await.unwrap();
+    assert_eq!(bob.read(&fh, 0, 9).await.unwrap().data, b".b..");
+}
+
+/// While what somebody wrote is stored for another one's write, they write again.
+/// That has to wait: the other one's write takes the place of what is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_during_the_hand_over_is_not_lost() {
+    let ([ann, bob], gw) = files_of_two();
+    let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+    ann.buffer_write(&fh, 0, b"a").await.unwrap();
+    let (here, stored) = oneshot::channel();
+    let (go_on, wait) = oneshot::channel();
+    *gw.held_up.lock().unwrap() = Some((here, wait));
+    let again = async {
+        stored.await.unwrap();
+        let write = ann.buffer_write(&fh, 1, b"a");
+        let go_on = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            go_on.send(()).unwrap();
+        };
+        tokio::join!(write, go_on).0
+    };
+    let (others, again) = tokio::join!(bob.buffer_write(&fh, 2, b"b"), again);
+    others.unwrap();
+    again.unwrap();
+    assert_eq!(bob.read(&fh, 0, 9).await.unwrap().data, b"aab.");
+}
+
+/// The files of one server, and of another one over the same log, which no read of
+/// the first knows of.
+fn files_on_two_nodes() -> [NfsContext<Arc<dyn GatewayOps>>; 3] {
+    let two = servers();
+    let who = |subject: &str| {
+        let identity = Identity {
+            issuer: "https://idp".into(),
+            subject: subject.into(),
+            groups: Vec::new(),
+        };
+        Requester::identified(TENANT, identity)
+    };
+    let [here, there] = two.map(|m| {
+        let gateway = Arc::clone(&m.gateway) as Arc<dyn GatewayOps>;
+        NfsContext::new(NfsGateway::new(gateway), who("ann"), NS)
+    });
+    let bob = here.asked_by(who("bob"));
+    let carol = there.asked_by(who("carol"));
+    [here, bob, carol]
+}
+
+/// Somebody wrote and went away, and the file was stored on another node since.
+/// Their old bytes are not laid over that when somebody else writes here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_left_behind_does_not_undo_a_newer_one() {
+    for stable in [0, 2] {
+        let [ann, bob, carol] = files_on_two_nodes();
+        let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+        let before = ann.write_verifier();
+        ann.buffer_write(&fh, 0, b"a").await.unwrap();
+        carol.write_at(&fh, 0, b"c", 2).await.unwrap();
+        bob.write_at(&fh, 2, b"b", stable).await.unwrap();
+        bob.commit_writes(&fh).await.unwrap();
+        assert_eq!(carol.read(&fh, 0, 9).await.unwrap().data, b"c.b.");
+        // Ann's client sends it again if it is still there.
+        assert_ne!(ann.write_verifier(), before);
+    }
+}
+
+/// The same when somebody else only asks for theirs to be stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_does_not_lay_somebody_elses_old_write_over_a_newer_one() {
+    let [ann, bob, carol] = files_on_two_nodes();
+    let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+    let before = ann.write_verifier();
+    ann.buffer_write(&fh, 0, b"a").await.unwrap();
+    carol.write_at(&fh, 0, b"c", 2).await.unwrap();
+    bob.commit_writes(&fh).await.unwrap();
+    assert_eq!(carol.read(&fh, 0, 9).await.unwrap().data, b"c...");
+    assert_ne!(ann.write_verifier(), before);
+}
+
+/// Theirs is stored when somebody lost the right to write, so their COMMIT is
+/// answered with success. Only the other one's is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_does_not_answer_with_somebody_elses_refusal() {
+    let ([ann, bob], gw) = files_of_two();
+    let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+    bob.buffer_write(&fh, 1, b"b").await.unwrap();
+    ann.buffer_write(&fh, 0, b"a").await.unwrap();
+    *gw.refused.lock().unwrap() = Some(ann.who().clone());
+    let before = ann.write_verifier();
+    bob.commit_writes(&fh).await.unwrap();
+    assert_ne!(ann.write_verifier(), before);
+    assert_eq!(bob.read(&fh, 0, 9).await.unwrap().data, b".b..");
+}
+
+/// A cut is stored, and its answer is lost. It is sent again after somebody else
+/// wrote, and does not take their bytes away, whether these are stored or not. The
+/// next one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_cut_leaves_what_was_written_since() {
+    for (stored, again) in [(false, false), (true, false), (false, true), (true, true)] {
+        let ([ann, bob], gw) = files_of_two();
+        let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+        gw.write_unanswered.store(true, SeqCst);
+        let lost = ann.set_size(&fh, 0).await;
+        assert!(matches!(lost, Err(GatewayError::ServiceUnavailable(_))));
+        bob.buffer_write(&fh, 0, b"b").await.unwrap();
+        if stored {
+            bob.commit_writes(&fh).await.unwrap();
+        }
+        ann.set_size(&fh, 0).await.unwrap();
+        if again {
+            ann.set_size(&fh, 0).await.unwrap();
+        }
+        let left = if again { &b""[..] } else { b"b" };
+        assert_eq!(bob.read(&fh, 0, 9).await.unwrap().data, left);
+    }
+}
+
+/// The same if the server itself stored the cut, before anybody else wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_cut_that_the_server_stored_is_not_made_twice() {
+    let ([ann, bob], gw) = files_of_two();
+    let (fh, _) = ann.write_named("f", b"....".to_vec()).await.unwrap();
+    gw.write_unanswered.store(true, SeqCst);
+    let lost = ann.set_size(&fh, 0).await;
+    assert!(matches!(lost, Err(GatewayError::ServiceUnavailable(_))));
+    bob.commit_writes(&fh).await.unwrap();
+    bob.write_at(&fh, 0, b"b", 2).await.unwrap();
+    ann.set_size(&fh, 0).await.unwrap();
+    assert_eq!(bob.read(&fh, 0, 9).await.unwrap().data, b"b");
+}
+
+/// Two who write to one file at the same time wait for each other, and nothing of
+/// either is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_writers_take_turns() {
+    const EACH: usize = 50;
+    let (two, _) = files_of_two();
+    let (fh, _) = two[0].write_named("f", vec![b'.'; 2 * EACH]).await.unwrap();
+    let turns = two.iter().zip([b"a", b"b"]).enumerate();
+    let writes = turns.map(|(n, (files, byte))| async move {
+        for i in 0..EACH {
+            files
+                .buffer_write(&fh, (2 * i + n) as u64, byte)
+                .await
+                .unwrap();
+        }
+    });
+    let all = futures::future::join_all(writes);
+    tokio::time::timeout(std::time::Duration::from_secs(30), all)
+        .await
+        .unwrap();
+    let got = two[0].read(&fh, 0, 1000).await.unwrap().data;
+    assert_eq!(got, b"ab".repeat(EACH));
+}
+
+/// A repeated removal is answered as before to the one who asked, and to nobody
+/// else (ADR-059 D6).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_without_an_answer_is_its_requesters() {
+    let ([ann, bob], gw) = files_of_two();
+    for (first, second) in [(&ann, &ann), (&ann, &bob)] {
+        ann.write_named("f", b"x".to_vec()).await.unwrap();
+        gw.change_unanswered.store(true, SeqCst);
+        let lost = first.remove_file("f").await;
+        assert!(matches!(lost, Err(GatewayError::ServiceUnavailable(_))));
+        let again = second.remove_file("f").await;
+        if first.who() == second.who() {
+            again.unwrap();
+        } else {
+            assert!(matches!(again, Err(GatewayError::NotFound(_))), "{again:?}");
+        }
+    }
 }

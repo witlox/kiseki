@@ -1,10 +1,11 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 946e22b9..9895e7f4 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4574,7 +4574,7 @@
+@@ -5352,7 +5352,7 @@ impl InMemoryGateway {
              }
              (Some(name), None) => {
-                 let key = self.tenant_name_key(req.tenant_id).await?;
+                 let key = self.tenant_name_key(req.who.tenant()).await?;
 -                Some(key.token(req.namespace_id, name).0)
 +                { let _ = key.token(req.namespace_id, name); None } // MUTANT
              }

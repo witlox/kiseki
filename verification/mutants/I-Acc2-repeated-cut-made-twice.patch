@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -936,7 +936,7 @@
+                 Ok(stored) => {
+                     if let Some(late) = &sent.edit {
+                         if !matches!(who, For::Edit(edit) if edit == late) {
+-                            self.remember_stored(file, late);
++                            let _ = late; // MUTANT
+                         }
+                     }
+                     last = Some(stored);

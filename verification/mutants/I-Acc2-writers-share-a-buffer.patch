@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -689,7 +689,7 @@
+         let Some(buffer) = buffers.get_mut(&file) else {
+             return Ok(Held::Nothing);
+         };
+-        if buffer.handed_over || buffer.by != self.who {
++        if buffer.handed_over {
+             buffer.handed_over = true;
+             return Ok(Held::OfOthers);
+         }

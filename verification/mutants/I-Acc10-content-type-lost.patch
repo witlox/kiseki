@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-@@ -101,7 +101,7 @@
+@@ -118,7 +118,7 @@
              // In the log before the old one goes.
              surface: WriteSurface::Fuse,
              continues: None,
@@ -8,4 +9,4 @@
 +            content_type: None,
          };
          let made = self.write(made).await?.composition_id;
-         let gone = self.delete_confirmed(tenant_id, namespace_id, id, true);
+         let gone = self.delete_confirmed(who.tenant(), namespace_id, id, true);

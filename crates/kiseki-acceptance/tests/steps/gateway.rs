@@ -161,7 +161,14 @@ async fn then_reads_dir_listing(w: &mut KisekiWorld) {
         .tenant_ids
         .get("org-pharma")
         .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await;
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await;
     assert!(listing.is_ok());
 }
 
@@ -266,10 +273,12 @@ async fn given_s3_getobject(w: &mut KisekiWorld, _key: String) {
     let s3 = w.server().s3_client();
     let resp = s3
         .write(WriteRequest {
-            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+                uuid::Uuid::from_u128(0),
+            )),
             namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
             data: b"s3-object-data".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -302,7 +311,9 @@ async fn then_decrypts_tenant_system(w: &mut KisekiWorld) {
     let comp_id = w.last_composition_id.expect("need composition_id");
     let resp = s3
         .read(ReadRequest {
-            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+                uuid::Uuid::from_u128(0),
+            )),
             namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
             composition_id: comp_id,
             offset: 0,
@@ -376,10 +387,12 @@ async fn then_gw_write_pipeline(w: &mut KisekiWorld) {
     let s3 = w.server().s3_client();
     let resp = s3
         .write(WriteRequest {
-            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+                uuid::Uuid::from_u128(0),
+            )),
             namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
             data: b"s3-put-object-body".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -412,7 +425,9 @@ async fn then_visible_after_consume(w: &mut KisekiWorld) {
     let comp_id = w.last_composition_id.expect("need composition_id");
     let resp = s3
         .read(ReadRequest {
-            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+                uuid::Uuid::from_u128(0),
+            )),
             namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
             composition_id: comp_id,
             offset: 0,
@@ -665,7 +680,7 @@ async fn then_lock_local(w: &mut KisekiWorld) {
     // the per-NfsContext LockManager that handled the original request.
     let other_ctx = kiseki_gateway::nfs_ops::NfsContext::new(
         kiseki_gateway::nfs::NfsGateway::new(Arc::clone(&w.legacy.gateway)),
-        w.legacy.nfs_ctx.tenant_id,
+        kiseki_common::rights::Requester::unidentified(w.legacy.nfs_ctx.tenant_id),
         w.legacy.nfs_ctx.namespace_id,
     );
     assert_eq!(
@@ -1085,7 +1100,9 @@ async fn then_nfs_detect_loss(_w: &mut KisekiWorld) {
                 ),
             ),
         )),
-        kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),
+        kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+            uuid::Uuid::from_u128(1),
+        )),
         kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)),
     );
     // Fresh gateway has no user files. As of 2026-05-04, readdir()
@@ -1435,7 +1452,14 @@ async fn then_auth_rejected(w: &mut KisekiWorld) {
     // Verify the gateway's tenant isolation via the composition store.
     let wrong_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(999));
     let ns_id = kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(999));
-    let listing = w.legacy.gateway.list(wrong_tenant, ns_id).await;
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(wrong_tenant),
+            ns_id,
+        )
+        .await;
     // Listing with a wrong tenant/namespace returns empty or error — no data exposed.
     match listing {
         Ok(items) => assert!(items.is_empty(), "wrong tenant should get no data"),
@@ -1450,7 +1474,14 @@ async fn then_no_data_exposed(w: &mut KisekiWorld, tenant: String) {
     // Verify the gateway doesn't expose data for a different tenant.
     let wrong_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(888));
     let ns_id = kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(888));
-    let listing = w.legacy.gateway.list(wrong_tenant, ns_id).await;
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(wrong_tenant),
+            ns_id,
+        )
+        .await;
     match listing {
         Ok(items) => assert!(
             items.is_empty(),

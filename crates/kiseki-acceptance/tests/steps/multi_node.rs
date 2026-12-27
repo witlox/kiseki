@@ -1940,7 +1940,7 @@ async fn then_the_handle_leads_to_the_file(w: &mut KisekiWorld) {
         let read = nfs_answer(|| {
             nfs.read(ReadRequest {
                 // The server's own: a handle says neither.
-                tenant_id: OrgId(uuid::Uuid::nil()),
+                who: kiseki_common::rights::Requester::unidentified(OrgId(uuid::Uuid::nil())),
                 namespace_id: NamespaceId(uuid::Uuid::nil()),
                 composition_id: file,
                 offset: 0,

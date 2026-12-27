@@ -968,7 +968,15 @@ async fn then_contents(w: &mut KisekiWorld, _a: String, _b: String) {
         .values()
         .next()
         .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert!(
         listing.len() >= 2,
         "expected at least 2 objects, got {}",
@@ -1018,7 +1026,15 @@ async fn then_empty_contents(w: &mut KisekiWorld) {
         .values()
         .next()
         .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert!(
         listing.is_empty(),
         "expected empty listing, got {} items",
@@ -1038,7 +1054,15 @@ async fn then_key_count_0(w: &mut KisekiWorld) {
         .values()
         .next()
         .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert_eq!(listing.len(), 0, "KeyCount should be 0");
 }
 
@@ -1071,7 +1095,15 @@ async fn then_prefix_filter(w: &mut KisekiWorld, _prefix: String) {
         .values()
         .next()
         .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert!(
         !listing.is_empty(),
         "should have objects for prefix filtering"
@@ -1196,7 +1228,15 @@ async fn then_three_keys(w: &mut KisekiWorld) {
         .get("default")
         .unwrap_or(&kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)));
     let tenant_id = w.gateway_tenant();
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert!(
         listing.len() >= 3,
         "expected 3 objects, got {}",
@@ -1251,7 +1291,15 @@ async fn then_object_list_empty(w: &mut KisekiWorld) {
         .values()
         .next()
         .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert!(
         listing.is_empty(),
         "expected empty, got {} items",
@@ -1281,7 +1329,15 @@ async fn then_is_truncated(w: &mut KisekiWorld) {
         .get("default")
         .unwrap_or(&kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)));
     let tenant_id = w.gateway_tenant();
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert!(
         listing.len() > 1,
         "listing should have more objects than max-keys"
@@ -1297,7 +1353,15 @@ async fn then_continuation_token(w: &mut KisekiWorld) {
         .get("default")
         .unwrap_or(&kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)));
     let tenant_id = w.gateway_tenant();
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     assert!(
         !listing.is_empty(),
         "listing should have items for continuation"
@@ -1314,7 +1378,15 @@ async fn then_only_two_returned(w: &mut KisekiWorld, _a: String, _b: String) {
         .get("default")
         .unwrap_or(&kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(1)));
     let tenant_id = w.gateway_tenant();
-    let listing = w.legacy.gateway.list(tenant_id, ns_id).await.unwrap();
+    let listing = w
+        .legacy
+        .gateway
+        .list(
+            &kiseki_common::rights::Requester::unidentified(tenant_id),
+            ns_id,
+        )
+        .await
+        .unwrap();
     // At least 3 objects exist (data/a, data/b, logs/c). Prefix filter at HTTP layer
     // would return 2. Here we verify the data is stored correctly.
     assert!(

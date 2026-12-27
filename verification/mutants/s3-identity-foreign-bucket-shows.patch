@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
+index 1e582bcf..8f01bbcc 100644
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1636,7 +1636,7 @@
+@@ -1614,7 +1614,7 @@ async fn head_bucket<G: GatewayOps + Send + Sync + 'static>(
      Path(bucket): Path<String>,
  ) -> impl IntoResponse {
      let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
--    if buckets.get(&bucket) == Some(&caller.tenant) {
+-    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
 +    if buckets.contains_key(&bucket) {
          StatusCode::OK
      } else {

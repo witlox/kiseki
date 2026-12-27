@@ -8,6 +8,11 @@ use std::sync::Arc;
 #[allow(dead_code)]
 mod hydrate;
 
+#[path = "common/who.rs"]
+mod who;
+use kiseki_common::rights::Requester;
+use who::unidentified;
+
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
@@ -91,7 +96,7 @@ fn node(log: &Arc<MemShardStore>, chunks: Arc<dyn AsyncChunkOps>) -> Node {
     let layouts = Arc::new(MdsLayoutManager::new(mac_key.clone(), config));
     let mds = NfsContext::with_storage_nodes_and_mgr(
         NfsGateway::new(Arc::clone(&gw)),
-        TENANT,
+        Requester::unidentified(TENANT),
         NS,
         vec![],
         Some(Arc::clone(&layouts)),
@@ -331,7 +336,9 @@ async fn a_layout_ends_with_its_file() {
         layouts.push(a.layout(fh, READ).await.unwrap().remove(0));
     }
     b.gw.write(put(NS, TENANT, Some("replaced"))).await.unwrap();
-    b.gw.delete_by_name(TENANT, NS, "removed").await.unwrap();
+    b.gw.delete_by_name(unidentified(TENANT), NS, "removed")
+        .await
+        .unwrap();
     b.mds.rename_file("renamed", "elsewhere").await.unwrap();
     assert_eq!(a.read(&layouts[0]).await, Err(STALE));
     assert_eq!(a.read(&layouts[1]).await, Err(STALE));
@@ -345,11 +352,7 @@ async fn a_layout_ends_with_its_file() {
     assert_eq!(a.mds.read(&renamed, 0, 99).await.unwrap().data, b"old");
 
     // No name leads to this one, so nobody could tell when it is replaced.
-    let id =
-        b.gw.write(put(NS, TENANT, None))
-            .await
-            .unwrap()
-            .composition_id;
+    let id = nameless(&b.gw).await;
     assert_eq!(a.layout(&handle(id), READ).await, Err(UNAVAILABLE));
 }
 
@@ -364,12 +367,16 @@ async fn an_open_file_is_the_one_that_is_there_now() {
     let replace = |name| b.gw.write(put(NS, TENANT, Some(name)));
 
     let removed = a.open("removed", b"old").await;
-    b.gw.delete_by_name(TENANT, NS, "removed").await.unwrap();
+    b.gw.delete_by_name(unidentified(TENANT), NS, "removed")
+        .await
+        .unwrap();
     assert_eq!(a.open_file(&removed).await, gone);
 
     let replaced = a.open("replaced", b"old").await;
     replace("replaced").await.unwrap();
-    b.gw.delete_by_name(TENANT, NS, "replaced").await.unwrap();
+    b.gw.delete_by_name(unidentified(TENANT), NS, "replaced")
+        .await
+        .unwrap();
     assert_eq!(a.open_file(&replaced).await, gone);
 
     // Another file takes the name it had.
@@ -380,7 +387,9 @@ async fn an_open_file_is_the_one_that_is_there_now() {
     replace("log").await.unwrap();
     assert_eq!(a.open_file(&renamed).await, old);
     replace("log.1").await.unwrap();
-    b.gw.delete_by_name(TENANT, NS, "log").await.unwrap();
+    b.gw.delete_by_name(unidentified(TENANT), NS, "log")
+        .await
+        .unwrap();
     assert_eq!(a.open_file(&renamed).await, theirs);
 
     // Created here, and written elsewhere only.
@@ -434,7 +443,8 @@ async fn a_made_up_handle_does_not_tell_of_a_file_elsewhere() {
         let read = a.mds.read(&fh, 0, 9).await;
         assert!(matches!(read, Err(GatewayError::NotFound(_))), "{read:?}");
         a.mds.buffer_write(&fh, 0, b"x").await.unwrap_err();
-        let name = a.gw.current_name(TENANT, NS, id, ReadSurface::Posix);
+        let name =
+            a.gw.current_name(unidentified(TENANT), NS, id, ReadSurface::Posix);
         assert_eq!(name.await.unwrap(), None);
     }
 }
@@ -444,8 +454,7 @@ async fn a_made_up_handle_does_not_tell_of_a_file_elsewhere() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_without_a_name_is_not_there() {
     let [a] = nodes();
-    let object = a.gw.write(put(NS, TENANT, None)).await.unwrap();
-    let id = object.composition_id;
+    let id = nameless(&a.gw).await;
     let mut fh = handle(id);
     for mark in 0..=u8::MAX {
         fh[16] = mark;
@@ -471,7 +480,7 @@ async fn a_layout_has_what_was_written_before_it() {
 
 fn put(namespace_id: NamespaceId, tenant_id: OrgId, name: Option<&str>) -> WriteRequest {
     WriteRequest {
-        tenant_id,
+        who: Requester::unidentified(tenant_id),
         namespace_id,
         data: b"theirs".to_vec(),
         name: name.map(str::to_owned),
@@ -485,6 +494,17 @@ fn put(namespace_id: NamespaceId, tenant_id: OrgId, name: Option<&str>) -> Write
         continues: None,
         content_type: None,
     }
+}
+
+/// An object that was replaced. The first one's id would do for nothing: the file
+/// is known by it.
+async fn nameless(gw: &InMemoryGateway) -> CompositionId {
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let stored = gw.write(put(NS, TENANT, Some("n"))).await;
+        ids.push(stored.unwrap().composition_id);
+    }
+    ids[1]
 }
 
 /// The handle under which a client opens an object by its id.

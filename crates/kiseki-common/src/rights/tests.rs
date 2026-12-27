@@ -21,8 +21,10 @@ fn id(subject: &str, groups: &[&str]) -> Identity {
     }
 }
 
+const TENANT: crate::ids::OrgId = crate::ids::OrgId(uuid::Uuid::nil());
+
 fn user(subject: &str) -> Requester {
-    Requester::identified(id(subject, &[]))
+    Requester::identified(TENANT, id(subject, &[]))
 }
 
 fn one(subject: &str) -> Who {
@@ -70,7 +72,10 @@ fn on(list: &[Entry], requester: &Requester, right: Right) -> bool {
 fn an_empty_list_gives_nobody_anything() {
     for right in RIGHTS {
         assert!(!on(&[], &user("alice"), right), "{right:?}");
-        assert!(!on(&[], &Requester::unidentified(), right), "{right:?}");
+        assert!(
+            !on(&[], &Requester::unidentified(TENANT), right),
+            "{right:?}"
+        );
     }
 }
 
@@ -90,7 +95,7 @@ fn a_group_is_for_its_members_and_a_provider_names_its_own() {
         entry(one("bob"), true, &[Right::Read]),
         entry(group("staff"), true, &[Right::Read]),
     ];
-    let reads = |who: Identity| on(&list, &Requester::identified(who), Right::Read);
+    let reads = |who: Identity| on(&list, &Requester::identified(TENANT, who), Right::Read);
     assert!(reads(id("bob", &[])));
     assert!(reads(id("alice", &["other", "staff"])));
     assert!(!reads(id("alice", &["other"])));
@@ -106,7 +111,7 @@ fn leaving_the_token_out_does_not_pass_a_deny() {
         entry(Who::Anyone, true, &[Right::Read]),
     ];
     assert!(!on(&list, &user("bob"), Right::Read));
-    assert!(!on(&list, &Requester::unidentified(), Right::Read));
+    assert!(!on(&list, &Requester::unidentified(TENANT), Right::Read));
     assert!(on(&list, &user("alice"), Right::Read));
 }
 
@@ -243,13 +248,13 @@ fn the_admin_may_change_rights_everywhere_and_do_nothing_else() {
         list: &[],
         directories: &[&[]],
     };
-    let admin = Requester::tenant_admin(id("root", &[]));
+    let admin = Requester::tenant_admin(TENANT, id("root", &[]));
     for place in [Place::Namespace, below] {
         for right in RIGHTS {
             let ask = |who: &Requester| granted(who, right, place, &closed, "x");
             assert_eq!(ask(&admin), right == Right::ChangeRights, "{right:?}");
             assert!(!ask(&user("root")), "{right:?}");
-            assert!(!ask(&Requester::unidentified()), "{right:?}");
+            assert!(!ask(&Requester::unidentified(TENANT)), "{right:?}");
         }
     }
 }
@@ -258,7 +263,7 @@ fn the_admin_may_change_rights_everywhere_and_do_nothing_else() {
 fn nothing_prints_whom_it_names() {
     let e = entry(one("alice"), true, &[Right::Read]);
     let n = Names::Exactly("salaries".into());
-    let who = Requester::identified(id("alice", &["board"]));
+    let who = Requester::identified(TENANT, id("alice", &["board"]));
     let all = format!("{who:?} {e:?} {n:?} {:?}", group("board"));
     for secret in ["alice", "board", "salaries", "idp"] {
         assert!(!all.contains(secret), "{all}");
@@ -391,9 +396,9 @@ fn requesters() -> impl Strategy<Value = Requester> {
         })
     };
     prop_oneof![
-        1 => Just(Requester::unidentified()),
-        3 => ids().prop_map(Requester::identified),
-        1 => ids().prop_map(Requester::tenant_admin),
+        1 => Just(Requester::unidentified(TENANT)),
+        3 => ids().prop_map(|id| Requester::identified(TENANT, id)),
+        1 => ids().prop_map(|id| Requester::tenant_admin(TENANT, id)),
     ]
 }
 
@@ -474,7 +479,7 @@ proptest! {
         for place in [Place::Namespace, below] {
             for right in RIGHTS {
                 let ask = |r: &Requester| granted(r, right, place, &namespace, &name);
-                prop_assert!(!ask(&Requester::unidentified()) || ask(&who));
+                prop_assert!(!ask(&Requester::unidentified(TENANT)) || ask(&who));
             }
         }
     }

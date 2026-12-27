@@ -37,7 +37,7 @@
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
         kernel-coverage invariant-attribution unit-source-integrity \
-        unbound-steps self-witnessing-steps adr-impl-refs adr-mirror absent-producers audit-sources docs-sync check-tools bdd-tmpdir
+        unbound-steps self-witnessing-steps adr-impl-refs adr-mirror absent-producers audit-sources requester-table docs-sync check-tools bdd-tmpdir
 
 SHELL := /bin/bash
 
@@ -219,6 +219,10 @@ kernel-coverage: ## Gate: every Anneal-verified kernel fn is reachable from prod
 	python3 verification/kernel-coverage.py --self-test
 	python3 verification/kernel-coverage.py
 
+requester-table: ## Gate: every operation has its row in ADR-059 D6, and who asks is decided at a listener only
+	python3 verification/requester-table.py --self-test
+	python3 verification/requester-table.py
+
 absent-producers: ## Gate: the I-A7 event classes nothing produces still have no producer
 	python3 verification/absent-producers.py --self-test
 	python3 verification/absent-producers.py
@@ -374,7 +378,7 @@ adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# baselined entry that no longer misses also fails.
 	python3 verification/adr-impl-refs.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index lemma-obligations kernel-bridge-sync absent-producers audit-sources ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index lemma-obligations kernel-bridge-sync absent-producers audit-sources requester-table ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 

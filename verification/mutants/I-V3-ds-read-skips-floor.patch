@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 569e563b..7cfd15b4 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4174,7 +4174,6 @@ impl GatewayOps for InMemoryGateway {
-         surface: crate::ops::ReadSurface,
+@@ -4761,7 +4761,6 @@
      ) -> Result<Option<String>, GatewayError> {
+         let tenant_id = who.tenant();
          if surface == crate::ops::ReadSurface::Posix {
 -            self.posix_read_floor(namespace_id).await?;
          } else if !self.await_object_read_floor(namespace_id).await?.confirmed {

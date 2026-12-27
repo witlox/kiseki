@@ -15,6 +15,11 @@ mod hydrate;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "common/who.rs"]
+mod who;
+use kiseki_common::rights::Requester;
+use who::unidentified;
+
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::{AsyncChunkOps, ChunkError};
 use kiseki_common::ids::{ChunkId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
@@ -553,7 +558,7 @@ async fn named(
 
 fn write_req(surface: WriteSurface, data: Vec<u8>) -> WriteRequest {
     WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data,
         name: Some("obj".to_owned()),
@@ -604,14 +609,14 @@ async fn a_content_type_is_on_every_node() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let spy = || Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>;
     let (here, there) = (Arc::new(setup(spy())), Arc::new(setup(spy())));
-    for key in [Some("page"), None] {
+    for key in ["page", "other"] {
         let s3 = S3Gateway::new(Arc::clone(&here));
         let put = s3.put_object(PutObjectRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             body: Vec::new(),
             content_type: Some("text/html".into()),
-            key: key.map(str::to_owned),
+            key: Some(key.to_owned()),
             conditional: None,
             workflow_ref: None,
         });
@@ -621,7 +626,7 @@ async fn a_content_type_is_on_every_node() {
             incorporated(&log, gw, id).await;
             let s3 = S3Gateway::new(Arc::clone(gw));
             let get = s3.get_object(GetObjectRequest {
-                tenant_id: test_tenant(),
+                who: Requester::unidentified(test_tenant()),
                 namespace_id: test_namespace(),
                 composition_id: id,
             });
@@ -665,7 +670,7 @@ async fn s3_decoupled_fast_acks_and_is_readable_once_incorporated() {
     incorporated(&log, &gw, resp.composition_id).await;
     let read = gw
         .read(ReadRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             composition_id: resp.composition_id,
             offset: 0,
@@ -704,7 +709,7 @@ async fn a_read_asks_another_member_for_a_small_objects_bytes() {
     incorporated(&log, &reader, id).await;
     let read = || {
         reader.read(ReadRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             composition_id: id,
             offset: 0,
@@ -739,7 +744,7 @@ async fn posix_read_waits_for_the_leaders_barrier() {
         .expect("S3 write must fast-ack");
     incorporated(&log, &gw, resp.composition_id).await;
     let read = |surface| ReadRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         composition_id: resp.composition_id,
         offset: 0,
@@ -809,14 +814,18 @@ async fn a_delete_waits_for_the_writes_before_it() {
     incorporated(&log, &gw, object).await;
 
     log.barrier.store(FAR, Ordering::SeqCst);
-    let by_id = gw.delete(tenant, ns, object).await;
+    let by_id = gw.delete(unidentified(tenant), ns, object).await;
     assert!(matches!(by_id, Err(GatewayError::ServiceUnavailable(_))));
-    let by_name = gw.delete_by_name(tenant, ns, "obj").await;
+    let by_name = gw.delete_by_name(unidentified(tenant), ns, "obj").await;
     assert!(matches!(by_name, Err(GatewayError::ServiceUnavailable(_))));
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 0, "no Delete landed");
 
     log.barrier.store(0, Ordering::SeqCst);
-    let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "obj"));
+    let deleted = hydrated(
+        &log,
+        &gw,
+        gw.delete_by_name(unidentified(tenant), ns, "obj"),
+    );
     assert!(deleted.await.unwrap());
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 1);
 }
@@ -914,16 +923,22 @@ async fn a_delete_is_not_judged_on_an_older_shard_map() {
     let (tenant, ns) = (test_tenant(), test_namespace());
     let control = Arc::new(SpyControl::default());
     gw.set_control_read_index(Arc::clone(&control) as _);
-    assert!(!gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+    assert!(!gw
+        .delete_by_name(unidentified(tenant), ns, "obj")
+        .await
+        .unwrap());
 
     control.index.store(3, Ordering::SeqCst);
-    let behind = gw.delete_by_name(tenant, ns, "obj").await;
+    let behind = gw.delete_by_name(unidentified(tenant), ns, "obj").await;
     assert!(
         matches!(behind, Err(GatewayError::ServiceUnavailable(_))),
         "{behind:?}"
     );
     control.applied.store(3, Ordering::SeqCst);
-    assert!(!gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+    assert!(!gw
+        .delete_by_name(unidentified(tenant), ns, "obj")
+        .await
+        .unwrap());
 }
 
 /// The hydrator can apply a Delete before the gateway that sent it gets to
@@ -939,7 +954,7 @@ async fn a_delete_the_hydrator_applied_first_succeeds() {
     *log.on_commit.lock().unwrap() = Some(Box::new(move || {
         futures::executor::block_on(last_incorporated(&entering, &hydrator));
     }));
-    gw.delete(test_tenant(), test_namespace(), object)
+    gw.delete(unidentified(test_tenant()), test_namespace(), object)
         .await
         .expect("deleted");
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 2, "PUT and DELETE");
@@ -1077,7 +1092,7 @@ async fn an_object_is_not_read_through_a_namespace_it_is_not_in() {
         .expect("S3 write must fast-ack");
     incorporated(&log, &gw, resp.composition_id).await;
     let read = |namespace_id, surface| ReadRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id,
         composition_id: resp.composition_id,
         offset: 0,
@@ -1115,7 +1130,7 @@ async fn a_row_whose_namespace_is_not_registered_is_not_served() {
         .expect("S3 write must fast-ack");
     incorporated(&log, &gw, resp.composition_id).await;
     let read = |surface| ReadRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         composition_id: resp.composition_id,
         offset: 0,
@@ -1133,22 +1148,29 @@ async fn a_row_whose_namespace_is_not_registered_is_not_served() {
         }
     }
     match gw
-        .lookup_object_by_name(test_tenant(), test_namespace(), "obj")
+        .lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "obj")
         .await
     {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("a name was answered with its namespace unknown: {other:?}"),
     }
-    match gw.list_named(test_tenant(), test_namespace(), None).await {
+    match gw
+        .list_named(unidentified(test_tenant()), test_namespace(), None)
+        .await
+    {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("a listing was answered with its namespace unknown: {other:?}"),
     }
-    match gw.list(test_tenant(), test_namespace()).await {
+    match gw.list(unidentified(test_tenant()), test_namespace()).await {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("ids were listed with their namespace unknown: {other:?}"),
     }
     match gw
-        .delete(test_tenant(), test_namespace(), resp.composition_id)
+        .delete(
+            unidentified(test_tenant()),
+            test_namespace(),
+            resp.composition_id,
+        )
         .await
     {
         Err(GatewayError::ServiceUnavailable(_)) => {}
@@ -1198,21 +1220,28 @@ async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
     log.barrier.store(FAR, Ordering::SeqCst);
     let absent = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
     for target in [id, absent] {
-        match gw.delete(test_tenant(), test_namespace(), target).await {
+        match gw
+            .delete(unidentified(test_tenant()), test_namespace(), target)
+            .await
+        {
             Err(GatewayError::ServiceUnavailable(_)) => {}
             got => panic!("a delete was judged on a store behind the log: {got:?}"),
         }
     }
     log.barrier.store(0, Ordering::SeqCst);
-    let got = gw.delete(test_tenant(), other, id).await;
+    let got = gw.delete(unidentified(test_tenant()), other, id).await;
     assert!(
         matches!(&got, Err(e) if e.to_string().contains("not found")),
         "a delete through another namespace must answer as missing: {got:?}"
     );
     assert!(gw.compositions_handle().get(id).is_ok(), "it was deleted");
-    hydrated(&log, &gw, gw.delete(test_tenant(), test_namespace(), id))
-        .await
-        .expect("deleted through its own namespace");
+    hydrated(
+        &log,
+        &gw,
+        gw.delete(unidentified(test_tenant()), test_namespace(), id),
+    )
+    .await
+    .expect("deleted through its own namespace");
     assert!(gw.compositions_handle().get(id).is_err());
 }
 
@@ -1239,7 +1268,7 @@ async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
     gw.set_control_read_index(Arc::clone(&control) as _);
     let ctx = NfsContext::new(
         NfsGateway::new(Arc::clone(&gw)),
-        test_tenant(),
+        Requester::unidentified(test_tenant()),
         test_namespace(),
     );
     // NFS's own floor confirms the control plane too, so it refuses before
@@ -1324,7 +1353,7 @@ async fn an_nfs_remove_on_a_store_behind_the_log_is_not_answered() {
     .await;
     let ctx = NfsContext::new(
         NfsGateway::new(Arc::clone(&gw)),
-        test_tenant(),
+        Requester::unidentified(test_tenant()),
         test_namespace(),
     );
     log.index.store(FAR, Ordering::SeqCst);
@@ -1533,7 +1562,7 @@ async fn an_object_read_refreshes_once_its_confirmation_is_older_than_the_bound(
         .expect("S3 write must fast-ack");
     incorporated(&log, &gw, resp.composition_id).await;
     let read = || ReadRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         composition_id: resp.composition_id,
         offset: 0,
@@ -1594,7 +1623,7 @@ async fn an_object_read_confirms_the_namespace_shard_as_well_as_the_mapped_ones(
     log.index_of.lock().unwrap().insert(test_shard(), FAR);
 
     match gw
-        .lookup_object_by_name(test_tenant(), test_namespace(), "k")
+        .lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "k")
         .await
     {
         Err(GatewayError::ServiceUnavailable(_)) => {}
@@ -1602,7 +1631,7 @@ async fn an_object_read_confirms_the_namespace_shard_as_well_as_the_mapped_ones(
     }
     log.index_of.lock().unwrap().insert(test_shard(), 0);
     let found = gw
-        .lookup_object_by_name(test_tenant(), test_namespace(), "k")
+        .lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "k")
         .await
         .expect("confirmed on both shards");
     assert_eq!(found, None);
@@ -1631,7 +1660,7 @@ async fn a_confirmation_from_before_a_merge_does_not_serve_the_keys_it_brought()
     for shard in [lower, upper, test_shard()] {
         log.index_of.lock().unwrap().insert(shard, 0);
     }
-    let look = || gw.lookup_object_by_name(test_tenant(), test_namespace(), "k");
+    let look = || gw.lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "k");
     assert_eq!(look().await.expect("confirmed"), None);
 
     // The upper shard's hydrator is not at the join yet.
@@ -1674,7 +1703,10 @@ async fn a_namespace_learned_during_the_bootstrap_confirm_meets_its_own_floor() 
     }));
     log.index_of.lock().unwrap().insert(own, FAR);
 
-    match gw.lookup_object_by_name(test_tenant(), late, "k").await {
+    match gw
+        .lookup_object_by_name(unidentified(test_tenant()), late, "k")
+        .await
+    {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("a namespace behind on its own shard must not answer, got {other:?}"),
     }
@@ -1732,7 +1764,7 @@ async fn a_tag_in_the_control_plane_bounds_every_read() {
         )
     };
     let read = || async {
-        gw.lookup_object_by_name(test_tenant(), test_namespace(), "k")
+        gw.lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "k")
             .await
             .expect("answered");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1763,7 +1795,9 @@ async fn a_tag_in_the_control_plane_bounds_every_read() {
     // Nothing is known about it, so neither is that no tag binds it.
     let unknown = NamespaceId(uuid::Uuid::from_u128(0xdead));
     for _ in 0..2 {
-        let found = gw.lookup_object_by_name(test_tenant(), unknown, "k").await;
+        let found = gw
+            .lookup_object_by_name(unidentified(test_tenant()), unknown, "k")
+            .await;
         assert_eq!(found.expect("confirmed absent"), None);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -1810,16 +1844,18 @@ async fn the_key_of_names_is_fetched_before_the_floor() {
         let (tenant, namespace) = (test_tenant(), test_namespace());
         match call {
             "look up" => {
-                let found = gw.lookup_object_by_name(tenant, namespace, "k").await;
+                let found = gw
+                    .lookup_object_by_name(unidentified(tenant), namespace, "k")
+                    .await;
                 found.expect("looked up");
             }
             "list" => {
-                let listed = gw.list_named(tenant, namespace, None).await;
+                let listed = gw.list_named(unidentified(tenant), namespace, None).await;
                 listed.expect("listed");
             }
             _ => {
                 let read = gw.read(ReadRequest {
-                    tenant_id: tenant,
+                    who: Requester::unidentified(tenant),
                     namespace_id: namespace,
                     composition_id: kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(1)),
                     offset: 0,
@@ -1849,7 +1885,7 @@ async fn reads_at_the_strictest_bound_share_a_confirmation() {
         .map(|_| {
             let gw = Arc::clone(&gw);
             tokio::spawn(async move {
-                gw.lookup_object_by_name(test_tenant(), test_namespace(), "k")
+                gw.lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "k")
                     .await
             })
         })
@@ -1875,7 +1911,10 @@ async fn an_unknown_namespace_is_absent_only_once_confirmed() {
 
     // The control-plane leader has committed past what this node applied.
     control.index.store(3, Ordering::SeqCst);
-    match gw.lookup_object_by_name(test_tenant(), unknown, "k").await {
+    match gw
+        .lookup_object_by_name(unidentified(test_tenant()), unknown, "k")
+        .await
+    {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("an unconfirmed registry must not report absence, got {other:?}"),
     }
@@ -1883,7 +1922,10 @@ async fn an_unknown_namespace_is_absent_only_once_confirmed() {
     // Control plane confirmed, but the bootstrap shard is behind its tip.
     control.applied.store(3, Ordering::SeqCst);
     log.index.store(FAR, Ordering::SeqCst);
-    match gw.lookup_object_by_name(test_tenant(), unknown, "k").await {
+    match gw
+        .lookup_object_by_name(unidentified(test_tenant()), unknown, "k")
+        .await
+    {
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("an unconfirmed bootstrap shard must not report absence, got {other:?}"),
     }
@@ -1891,7 +1933,7 @@ async fn an_unknown_namespace_is_absent_only_once_confirmed() {
     // Both confirmed: the absence is backed.
     log.index.store(0, Ordering::SeqCst);
     let found = gw
-        .lookup_object_by_name(test_tenant(), unknown, "k")
+        .lookup_object_by_name(unidentified(test_tenant()), unknown, "k")
         .await
         .expect("a confirmed absence is answered");
     assert_eq!(found, None);
@@ -1991,7 +2033,7 @@ async fn a_read_waits_for_a_pending_write_and_never_shows_it() {
     let id = put.expect("S3 write must fast-ack").composition_id;
     let read = || {
         gw.read(ReadRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: id,
             offset: 0,
@@ -2001,9 +2043,9 @@ async fn a_read_waits_for_a_pending_write_and_never_shows_it() {
     };
     let (by_id, by_name, names, ids) = tokio::join!(
         read(),
-        gw.lookup_object_by_name(tenant, ns, "obj"),
-        gw.list_named(tenant, ns, None),
-        gw.list(tenant, ns),
+        gw.lookup_object_by_name(unidentified(tenant), ns, "obj"),
+        gw.list_named(unidentified(tenant), ns, None),
+        gw.list(unidentified(tenant), ns),
     );
     assert!(matches!(by_id, Err(GatewayError::NotFound(_))), "{by_id:?}");
     assert_eq!(by_name.unwrap(), None);
@@ -2018,9 +2060,9 @@ async fn a_read_waits_for_a_pending_write_and_never_shows_it() {
     });
     let (by_id, by_name, names, ids) = tokio::join!(
         read(),
-        gw.lookup_object_by_name(tenant, ns, "obj"),
-        gw.list_named(tenant, ns, None),
-        gw.list(tenant, ns),
+        gw.lookup_object_by_name(unidentified(tenant), ns, "obj"),
+        gw.list_named(unidentified(tenant), ns, None),
+        gw.list(unidentified(tenant), ns),
     );
     assert_eq!(by_id.unwrap().data, vec![0x5A; 64]);
     assert_eq!(by_name.unwrap(), Some(id));
@@ -2038,7 +2080,7 @@ async fn an_object_is_not_current_once_its_replacement_is_acknowledged() {
     let put = |byte| gw.write(write_req(WriteSurface::S3, vec![byte; 64]));
     let old = put(1).await.unwrap().composition_id;
     incorporated(&log, &gw, old).await;
-    let name = |id| gw.current_name(tenant, ns, id, ReadSurface::Posix);
+    let name = |id| gw.current_name(unidentified(tenant), ns, id, ReadSurface::Posix);
     assert_eq!(name(old).await.unwrap().as_deref(), Some("obj"));
 
     let new = put(2).await.unwrap().composition_id;
@@ -2065,7 +2107,7 @@ async fn no_write_is_stored_before_the_log_has_it() {
         }));
     };
     let flush = WriteRequest {
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         comp_id_override: Some(kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(77))),
         ..write_req(WriteSurface::Nfs, vec![1; 64])
     };
@@ -2076,7 +2118,7 @@ async fn no_write_is_stored_before_the_log_has_it() {
         let s3 = gw.write(write_req(WriteSurface::S3, vec![2; 64])).await;
         watch("multipart");
         let upload = gw
-            .start_multipart(test_tenant(), test_namespace(), "obj")
+            .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
             .await
             .unwrap();
         gw.upload_part(&upload, 1, b"part").await.unwrap();
@@ -2127,7 +2169,7 @@ async fn failed_fan_discards_volatile_row() {
         "rollback must discard the volatile row from the overlay"
     );
     assert_eq!(
-        gw.lookup_object_by_name(test_tenant(), test_namespace(), "obj")
+        gw.lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "obj")
             .await
             .unwrap(),
         None,
@@ -2160,7 +2202,9 @@ async fn an_append_refused_for_a_missing_key_is_retriable() {
         .write(write_req(WriteSurface::Nfs, b"new".to_vec()))
         .await;
     assert!(matches!(write, Err(ServiceUnavailable(_))), "{write:?}");
-    let delete = gw.delete(test_tenant(), test_namespace(), stored).await;
+    let delete = gw
+        .delete(unidentified(test_tenant()), test_namespace(), stored)
+        .await;
     assert!(matches!(delete, Err(ServiceUnavailable(_))), "{delete:?}");
 
     log.intent_ok.store(false, Ordering::SeqCst);
@@ -2182,20 +2226,29 @@ async fn a_refused_multipart_completion_can_be_retried() {
         .unwrap()
         .composition_id;
     incorporated(&log, &gw, before).await;
-    let upload = gw.start_multipart(test_tenant(), ns, "obj").await.unwrap();
+    let upload = gw
+        .start_multipart(unidentified(test_tenant()), ns, "obj")
+        .await
+        .unwrap();
     gw.upload_part(&upload, 1, b"part").await.unwrap();
 
     log.intent_ok.store(false, Ordering::SeqCst);
     let refused = gw.complete_multipart(&upload, Some("obj")).await;
     assert!(matches!(refused, Err(ServiceUnavailable(_))), "{refused:?}");
-    let held = gw.lookup_object_by_name(tenant, ns, "obj").await.unwrap();
+    let held = gw
+        .lookup_object_by_name(unidentified(tenant), ns, "obj")
+        .await
+        .unwrap();
     assert_eq!(held, Some(before), "the name's earlier object is back");
-    assert_eq!(gw.list(tenant, ns).await.unwrap().len(), 1);
+    assert_eq!(gw.list(unidentified(tenant), ns).await.unwrap().len(), 1);
 
     log.intent_ok.store(true, Ordering::SeqCst);
     let made = gw.complete_multipart(&upload, Some("obj")).await.unwrap();
     incorporated(&log, &gw, made).await;
-    let held = gw.lookup_object_by_name(tenant, ns, "obj").await.unwrap();
+    let held = gw
+        .lookup_object_by_name(unidentified(tenant), ns, "obj")
+        .await
+        .unwrap();
     assert_eq!(held, Some(made));
     let ids: Vec<String> = log
         .intents
@@ -2219,7 +2272,10 @@ async fn a_retried_completion_is_one_object_and_is_released_once() {
     let (tenant, ns) = (test_tenant(), test_namespace());
     let survivor = || log.intents.lock().unwrap().last().unwrap().append.clone();
 
-    let up = gw.start_multipart(test_tenant(), ns, "obj").await.unwrap();
+    let up = gw
+        .start_multipart(unidentified(test_tenant()), ns, "obj")
+        .await
+        .unwrap();
     gw.upload_part(&up, 1, b"shared bytes").await.unwrap();
     gw.complete_multipart(&up, None).await.unwrap_err();
     hydrate::apply(&gw, survivor()).await;
@@ -2229,15 +2285,20 @@ async fn a_retried_completion_is_one_object_and_is_released_once() {
     assert_eq!(gw.compositions_handle().pending_len(), 0);
 
     let mut req = write_req(WriteSurface::S3, b"shared bytes".to_vec());
-    req.name = None;
+    req.name = Some("other".into());
     let other = gw.write(req).await.unwrap().composition_id;
     incorporated(&log, &gw, other).await;
-    let both = async { tokio::join!(gw.delete(tenant, ns, made), gw.delete(tenant, ns, made)) };
+    let both = async {
+        tokio::join!(
+            gw.delete(unidentified(tenant), ns, made),
+            gw.delete(unidentified(tenant), ns, made)
+        )
+    };
     let (a, b) = hydrated(&log, &gw, both).await;
     assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
     let left = gw
         .read(ReadRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: other,
             offset: 0,
@@ -2271,7 +2332,7 @@ async fn refused_completion(
     gw: &InMemoryGateway,
 ) -> kiseki_gateway::ops::Upload {
     let up = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&up, 1, b"part").await.unwrap();
@@ -2293,7 +2354,7 @@ async fn a_part_that_arrives_during_a_completion_is_not_taken() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
     let up = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     let etag = gw.upload_part(&up, 1, b"meant").await.unwrap();
@@ -2325,7 +2386,7 @@ async fn a_retried_list_sends_the_same_intent() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
     let up = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&up, 1, b"one").await.unwrap();
@@ -2391,14 +2452,21 @@ async fn a_completion_in_the_log_is_not_written_again() {
         let up = refused_completion(&log, &gw).await;
         hydrate::apply(&gw, sent(&log)[0].append.clone()).await;
         if deleted {
-            let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "obj"));
+            let deleted = hydrated(
+                &log,
+                &gw,
+                gw.delete_by_name(unidentified(tenant), ns, "obj"),
+            );
             assert!(deleted.await.unwrap());
         }
         gw.complete_multipart(&up, Some("other")).await.unwrap_err();
         let made = gw.complete_multipart(&up, Some("obj")).await.unwrap();
         assert_eq!(sent(&log).len(), 1, "written again; deleted: {deleted}");
         assert_eq!(gw.compositions_handle().pending_len(), 0);
-        let found = gw.lookup_object_by_name(tenant, ns, "obj").await.unwrap();
+        let found = gw
+            .lookup_object_by_name(unidentified(tenant), ns, "obj")
+            .await
+            .unwrap();
         assert_eq!(found, (!deleted).then_some(made));
         let again = gw.complete_multipart(&up, Some("obj")).await;
         assert!(matches!(again, Err(GatewayError::NotFound(_))), "{again:?}");
@@ -2484,7 +2552,7 @@ async fn a_try_the_shard_did_not_take_is_forgotten() {
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
     for aborted in [false, true] {
         let up = gw
-            .start_multipart(test_tenant(), test_namespace(), "obj")
+            .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
             .await
             .unwrap();
         gw.upload_part(&up, 1, b"part").await.unwrap();
@@ -2605,8 +2673,10 @@ async fn delete_in_the_log(
     id: kiseki_common::ids::CompositionId,
 ) -> tokio::task::JoinHandle<Result<(), GatewayError>> {
     let here = Arc::clone(gw);
-    let deleting =
-        tokio::spawn(async move { here.delete(test_tenant(), test_namespace(), id).await });
+    let deleting = tokio::spawn(async move {
+        here.delete(unidentified(test_tenant()), test_namespace(), id)
+            .await
+    });
     while !gw.compositions_handle().awaits_delete(id) {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
@@ -2636,19 +2706,32 @@ async fn a_read_waits_for_an_acknowledged_delete() {
             last_incorporated(&entering, &hydrator).await;
         });
         let gone = match way {
-            "name" => (gw.lookup_object_by_name(tenant, ns, "obj").await)
+            "name" => (gw
+                .lookup_object_by_name(unidentified(tenant), ns, "obj")
+                .await)
                 .unwrap()
                 .is_none(),
-            "size" => gw.object_size(tenant, ns, id).await.unwrap().is_none(),
-            "list" => gw.list_named(tenant, ns, None).await.unwrap().is_empty(),
-            "delete" => !gw.delete_by_name(tenant, ns, "obj").await.unwrap(),
+            "size" => gw
+                .object_size(unidentified(tenant), ns, id)
+                .await
+                .unwrap()
+                .is_none(),
+            "list" => gw
+                .list_named(unidentified(tenant), ns, None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "delete" => !gw
+                .delete_by_name(unidentified(tenant), ns, "obj")
+                .await
+                .unwrap(),
             "current" => {
-                let name = gw.current_name(tenant, ns, id, ReadSurface::Posix);
+                let name = gw.current_name(unidentified(tenant), ns, id, ReadSurface::Posix);
                 name.await.unwrap().is_none()
             }
             _ => {
                 let req = ReadRequest {
-                    tenant_id: tenant,
+                    who: Requester::unidentified(tenant),
                     namespace_id: ns,
                     composition_id: id,
                     offset: 0,
@@ -2676,7 +2759,7 @@ async fn a_read_is_refused_while_a_delete_is_not_applied() {
     incorporated(&log, &gw, id).await;
     let deleting = delete_in_the_log(&gw, id).await;
     let read = ReadRequest {
-        tenant_id: tenant,
+        who: Requester::unidentified(tenant),
         namespace_id: ns,
         composition_id: id,
         offset: 0,
@@ -2684,10 +2767,10 @@ async fn a_read_is_refused_while_a_delete_is_not_applied() {
         surface: ReadSurface::Object,
     };
     let (name, size, read, list) = tokio::join!(
-        gw.lookup_object_by_name(tenant, ns, "obj"),
-        gw.object_size(tenant, ns, id),
+        gw.lookup_object_by_name(unidentified(tenant), ns, "obj"),
+        gw.object_size(unidentified(tenant), ns, id),
         gw.read(read),
-        gw.list_named(tenant, ns, None),
+        gw.list_named(unidentified(tenant), ns, None),
     );
     let got = [name.err(), size.err(), read.err(), list.err()];
     let refused = |e: &Option<_>| matches!(e, Some(GatewayError::ServiceUnavailable(_)));
@@ -2711,7 +2794,7 @@ async fn a_refused_overwrite_does_not_hide_the_write_before_it() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         incorporated(&entering, &hydrator, acked).await;
     });
-    let got = gw.lookup_object_by_name(test_tenant(), test_namespace(), "obj");
+    let got = gw.lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "obj");
     assert_eq!(got.await.unwrap(), Some(acked));
 }
 
@@ -2721,7 +2804,7 @@ async fn a_cancelled_completion_leaves_the_upload_open() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
     let up = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&up, 1, b"part").await.unwrap();
@@ -2743,7 +2826,7 @@ async fn a_slow_write_delays_no_listing_and_no_getattr() {
     let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
     let nfs = NfsContext::new(
         NfsGateway::new(Arc::clone(&gw)),
-        test_tenant(),
+        Requester::unidentified(test_tenant()),
         test_namespace(),
     );
     let fh = kiseki_gateway::nfs_ops::file_handle(named(&log, &gw, "other", 64).await);
@@ -2785,7 +2868,7 @@ async fn an_nfs_rename_goes_through_the_log() {
     let nfs = || {
         NfsContext::new(
             NfsGateway::new(Arc::clone(&gw)),
-            test_tenant(),
+            Requester::unidentified(test_tenant()),
             test_namespace(),
         )
     };
@@ -2834,7 +2917,11 @@ async fn a_condition_is_not_judged_on_a_write_that_never_entered_the_log() {
     assert!(matches!(on_lost, Err(GatewayError::PreconditionFailed(_))));
     let on_logged = put(Some(WriteConditional::IfMatch(logged)));
     hydrated(&log, &gw, on_logged).await.unwrap();
-    let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "obj"));
+    let deleted = hydrated(
+        &log,
+        &gw,
+        gw.delete_by_name(unidentified(tenant), ns, "obj"),
+    );
     assert!(deleted.await.unwrap());
     let on_none = put(Some(WriteConditional::IfNoneMatch));
     hydrated(&log, &gw, on_none).await.unwrap();
@@ -2888,7 +2975,8 @@ async fn a_conditional_write_that_this_node_did_not_judge() {
                 let (theirs, ours) = tokio::join!(put(&there, first), put(&here, first));
                 (ours, theirs)
             };
-            let name = here.lookup_object_by_name(test_tenant(), test_namespace(), "obj");
+            let name =
+                here.lookup_object_by_name(unidentified(test_tenant()), test_namespace(), "obj");
             let name = name.await.unwrap().expect("one of them has the name");
             match (ours, theirs) {
                 (Ok(ours), Err(GatewayError::PreconditionFailed(_))) => {
@@ -2901,7 +2989,7 @@ async fn a_conditional_write_that_this_node_did_not_judge() {
                 }
                 other => panic!("race {first}: {other:?}"),
             }
-            let gone = there.delete_by_name(test_tenant(), test_namespace(), "obj");
+            let gone = there.delete_by_name(unidentified(test_tenant()), test_namespace(), "obj");
             assert!(gone.await.unwrap());
         }
         (made, unknown)
@@ -3044,7 +3132,7 @@ async fn of_two_conditional_writes_on_two_nodes_one_is_made() {
             };
             for gw in &nodes {
                 let name = format!("k{i}");
-                let named = gw.lookup_object_by_name(owner, test_namespace(), &name);
+                let named = gw.lookup_object_by_name(unidentified(owner), test_namespace(), &name);
                 assert_eq!(named.await.unwrap(), Some(made), "name {i}, round {round}");
             }
             on = WriteConditional::IfMatch(made);
@@ -3074,7 +3162,11 @@ mod nfs_names {
 
     fn node(gw: &Gw) -> Node {
         let gateway = NfsGateway::new(Arc::clone(gw));
-        Arc::new(NfsContext::new(gateway, test_tenant(), test_namespace()))
+        Arc::new(NfsContext::new(
+            gateway,
+            Requester::unidentified(test_tenant()),
+            test_namespace(),
+        ))
     }
 
     /// As [`env`], with a log and a hydrator behind it: what is acknowledged
@@ -3138,7 +3230,9 @@ mod nfs_names {
     /// The name that the file of a handle has now.
     async fn name_of(n: &Node, fh: &[u8; 32]) -> Option<String> {
         let (tenant, ns, file) = (test_tenant(), test_namespace(), FileRef::Id(id_of(fh)));
-        let now = n.gateway.file_now(tenant, ns, file, ReadSurface::Posix);
+        let now = n
+            .gateway
+            .file_now(unidentified(tenant), ns, file, ReadSurface::Posix);
         now.await.unwrap().map(|f| f.name)
     }
 
@@ -3234,7 +3328,10 @@ mod nfs_names {
             ..Default::default()
         };
         falls_behind();
-        let id = gw.create_node(tenant, ns, "d", node).await.unwrap();
+        let id = gw
+            .create_node(unidentified(tenant), ns, "d", node)
+            .await
+            .unwrap();
         falls_behind();
         let change = |name: &str, to: Option<&str>| NamedChange {
             id: uuid::Uuid::new_v4(),
@@ -3243,11 +3340,15 @@ mod nfs_names {
             name: name.into(),
             to: to.map(str::to_owned),
         };
-        gw.change_name(tenant, change("d", Some("e")), &Sends::default())
-            .await
-            .unwrap();
+        gw.change_name(
+            unidentified(tenant),
+            change("d", Some("e")),
+            &Sends::default(),
+        )
+        .await
+        .unwrap();
         falls_behind();
-        gw.change_name(tenant, change("e", None), &Sends::default())
+        gw.change_name(unidentified(tenant), change("e", None), &Sends::default())
             .await
             .unwrap();
         assert!(!stored(&gw, id));
@@ -3286,7 +3387,11 @@ mod nfs_names {
         put(&log, &gw, &a, "old", 64).await;
         let other = put(&log, &gw, &a, "other", 32).await;
         let (tenant, ns) = (test_tenant(), test_namespace());
-        let deleted = hydrated(&log, &gw, gw.delete_by_name(tenant, ns, "old"));
+        let deleted = hydrated(
+            &log,
+            &gw,
+            gw.delete_by_name(unidentified(tenant), ns, "old"),
+        );
         assert!(deleted.await.unwrap());
         let refused = a.rename_file("old", "other").await;
         assert!(matches!(refused, Err(GatewayError::NotFound(_))));
@@ -3976,7 +4081,9 @@ mod nfs_names {
         };
         let sends = Sends::default();
         log.delay.store(true, Ordering::SeqCst);
-        let sent = gw.change_name(a.tenant_id, change.clone(), &sends).await;
+        let sent = gw
+            .change_name(unidentified(a.tenant_id), change.clone(), &sends)
+            .await;
         sent.unwrap_err();
         let (late, seq) = log.delayed.lock().unwrap().take().unwrap();
         b.rename_file("f", "h").await.unwrap();
@@ -3984,7 +4091,9 @@ mod nfs_names {
         b.rename_file("h", "f").await.unwrap();
         log.overtaken.store(true, Ordering::SeqCst);
         let logged = operations(&log).len();
-        let again = gw.change_name(a.tenant_id, change, &sends).await;
+        let again = gw
+            .change_name(unidentified(a.tenant_id), change, &sends)
+            .await;
         assert_eq!(operations(&log).len(), logged, "{again:?}");
         again.unwrap_err();
         assert_eq!(data(&a, "f").await, b"data");
@@ -4053,20 +4162,28 @@ mod nfs_names {
             };
             let sends = Sends::default();
             log.delay.store(true, Ordering::SeqCst);
-            let sent = gw.change_name(a.tenant_id, change.clone(), &sends).await;
+            let sent = gw
+                .change_name(unidentified(a.tenant_id), change.clone(), &sends)
+                .await;
             sent.unwrap_err();
             log.dropped.store(true, Ordering::SeqCst);
             let same = NamedChange {
                 id: uuid::Uuid::new_v4(),
                 ..change.clone()
             };
-            let made = gw.change_name(a.tenant_id, same, &Sends::default()).await;
+            let made = gw
+                .change_name(unidentified(a.tenant_id), same, &Sends::default())
+                .await;
             made.unwrap();
             let logged = operations(&log).len();
             let new = Sends::default();
-            let first = gw.change_name(a.tenant_id, change.clone(), &new).await;
+            let first = gw
+                .change_name(unidentified(a.tenant_id), change.clone(), &new)
+                .await;
             assert!(matches!(first, Err(GatewayError::NotFound(_))), "{first:?}");
-            let again = gw.change_name(a.tenant_id, change, &sends).await;
+            let again = gw
+                .change_name(unidentified(a.tenant_id), change, &sends)
+                .await;
             assert!(again.is_ok(), "{to:?}: {again:?}");
             assert_eq!(operations(&log).len(), logged, "{to:?}");
         }
@@ -4087,18 +4204,20 @@ mod nfs_names {
             to: Some("g".into()),
         };
         let sends = Sends::default();
-        gw.change_name(a.tenant_id, change.clone(), &sends)
+        gw.change_name(unidentified(a.tenant_id), change.clone(), &sends)
             .await
             .unwrap();
         let logged = operations(&log).len();
-        gw.change_name(a.tenant_id, change.clone(), &sends)
+        gw.change_name(unidentified(a.tenant_id), change.clone(), &sends)
             .await
             .unwrap();
         assert_eq!(operations(&log).len(), logged);
         assert_eq!(size(&a, "g").await, Some(4));
         // Also when the file has gone on to another name.
         a.rename_file("g", "h").await.unwrap();
-        gw.change_name(a.tenant_id, change, &sends).await.unwrap();
+        gw.change_name(unidentified(a.tenant_id), change, &sends)
+            .await
+            .unwrap();
         assert_eq!(size(&a, "h").await, Some(4));
     }
 }
@@ -4237,7 +4356,7 @@ mod across_a_cut {
                 to: to.map(str::to_owned),
             };
             self.gw
-                .change_name(test_tenant(), change, &Sends::default())
+                .change_name(unidentified(test_tenant()), change, &Sends::default())
                 .await
         }
 
@@ -4317,7 +4436,9 @@ mod across_a_cut {
             env.cut_before_the_next_entry();
             let before = env.log.appended.lock().unwrap().len();
             if by_id {
-                let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+                let deleted =
+                    env.gw
+                        .delete(unidentified(test_tenant()), test_namespace(), env.file);
                 deleted.await.unwrap();
             } else {
                 env.change(&env.upper[0], None).await.unwrap();
@@ -4374,7 +4495,7 @@ mod across_a_cut {
                 shards.update_shard_range(N, MID, END);
                 tokio::task::block_in_place(|| {
                     let sends = Sends::default();
-                    let other = gw.change_name(test_tenant(), change, &sends);
+                    let other = gw.change_name(unidentified(test_tenant()), change, &sends);
                     tokio::runtime::Handle::current().block_on(other).unwrap();
                 });
             }));
@@ -4400,12 +4521,16 @@ mod across_a_cut {
             };
             let sends = Sends::default();
             env.log.delay.store(true, Ordering::SeqCst);
-            let sent = env.gw.change_name(test_tenant(), change.clone(), &sends);
+            let sent = env
+                .gw
+                .change_name(unidentified(test_tenant()), change.clone(), &sends);
             sent.await.unwrap_err();
             let (late, seq) = env.log.delayed.lock().unwrap().take().unwrap();
             env.log.enter_once(late, seq).await.unwrap();
             if asks_again {
-                let again = env.gw.change_name(test_tenant(), change, &sends);
+                let again = env
+                    .gw
+                    .change_name(unidentified(test_tenant()), change, &sends);
                 again.await.unwrap();
             }
             let released = || env.log.released.lock().unwrap().clone();
@@ -4443,7 +4568,9 @@ mod across_a_cut {
             *log.on_judging.lock().unwrap() = Some(Box::new(second));
         }));
         let sends = Sends::default();
-        let made = env.gw.change_name(test_tenant(), change, &sends);
+        let made = env
+            .gw
+            .change_name(unidentified(test_tenant()), change, &sends);
         made.await.unwrap();
         assert_eq!(*known.lock().unwrap(), Some(None));
     }
@@ -4454,7 +4581,9 @@ mod across_a_cut {
     async fn a_delete_does_not_fail_over_its_references() {
         let env = env().await;
         env.log.releases_hang.store(true, Ordering::SeqCst);
-        let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+        let deleted = env
+            .gw
+            .delete(unidentified(test_tenant()), test_namespace(), env.file);
         deleted.await.unwrap();
         assert!(env.row().is_none());
         assert_eq!(env.log.released.lock().unwrap().len(), 1);
@@ -4474,7 +4603,9 @@ mod across_a_cut {
             assert_eq!(made.shard_id, N);
             made.chunk_refs[0].chunk_id
         };
-        let deleted = env.gw.delete(test_tenant(), test_namespace(), made);
+        let deleted = env
+            .gw
+            .delete(unidentified(test_tenant()), test_namespace(), made);
         deleted.await.unwrap();
         let released = env.log.released.lock().unwrap().clone();
         assert_eq!(released, [(N, chunk)]);
@@ -4488,13 +4619,15 @@ mod across_a_cut {
         let gw = Arc::clone(&env.gw);
         let file = env.file;
         *env.log.on_commit.lock().unwrap() = Some(Box::new(move || {
-            let first = gw.delete(test_tenant(), test_namespace(), file);
+            let first = gw.delete(unidentified(test_tenant()), test_namespace(), file);
             // Its own task may be on this thread.
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(first).unwrap();
             });
         }));
-        let later = env.gw.delete(test_tenant(), test_namespace(), file);
+        let later = env
+            .gw
+            .delete(unidentified(test_tenant()), test_namespace(), file);
         later.await.unwrap();
         let released = env.log.released.lock().unwrap().clone();
         assert_eq!(released, [(test_shard(), env.chunk)]);
@@ -4509,7 +4642,9 @@ mod across_a_cut {
             env.cut(true)();
             let before = env.log.appended.lock().unwrap().len();
             if by_id {
-                let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+                let deleted =
+                    env.gw
+                        .delete(unidentified(test_tenant()), test_namespace(), env.file);
                 deleted.await.unwrap();
             } else {
                 env.change(&env.name, None).await.unwrap();
@@ -4527,7 +4662,9 @@ mod across_a_cut {
         env.map_the_new_shard();
         *env.log.on_commit.lock().unwrap() = Some(Box::new(env.cut(false)));
         let before = env.log.appended.lock().unwrap().len();
-        let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+        let deleted = env
+            .gw
+            .delete(unidentified(test_tenant()), test_namespace(), env.file);
         deleted.await.unwrap();
         assert_eq!(env.sent_to(before), [N]);
         let released = env.log.released.lock().unwrap().clone();
@@ -4547,7 +4684,7 @@ mod across_a_cut {
         assert_eq!(row.refs_in, Some(test_shard()));
         let found = env
             .gw
-            .lookup_object_by_name(test_tenant(), test_namespace(), next)
+            .lookup_object_by_name(unidentified(test_tenant()), test_namespace(), next)
             .await;
         assert_eq!(found.unwrap(), Some(env.file));
     }
@@ -4565,7 +4702,7 @@ mod across_a_cut {
             };
             let upload = env
                 .gw
-                .start_multipart(test_tenant(), test_namespace(), &env.upper[1])
+                .start_multipart(unidentified(test_tenant()), test_namespace(), &env.upper[1])
                 .await
                 .unwrap();
             env.gw.upload_part(&upload, 1, b"part").await.unwrap();
@@ -4585,14 +4722,18 @@ mod across_a_cut {
                     done.await.unwrap();
                 }
                 3 => {
-                    let deleted = env.gw.delete(test_tenant(), test_namespace(), env.file);
+                    let deleted =
+                        env.gw
+                            .delete(unidentified(test_tenant()), test_namespace(), env.file);
                     deleted.await.unwrap();
                     assert!(env.row().is_none());
                 }
                 _ => {
                     let node = kiseki_composition::node::NodeCreate::default();
                     let (tenant, ns) = (test_tenant(), test_namespace());
-                    let made = env.gw.create_node(tenant, ns, &env.upper[1], node);
+                    let made = env
+                        .gw
+                        .create_node(unidentified(tenant), ns, &env.upper[1], node);
                     made.await.unwrap();
                 }
             }
@@ -4648,12 +4789,12 @@ mod across_a_cut {
         let env = env().await;
         let size = || {
             env.gw
-                .object_size(test_tenant(), test_namespace(), env.file)
+                .object_size(unidentified(test_tenant()), test_namespace(), env.file)
         };
         // This one meets the POSIX floor and no other.
         let posix = || {
             env.gw.read(ReadRequest {
-                tenant_id: test_tenant(),
+                who: Requester::unidentified(test_tenant()),
                 namespace_id: test_namespace(),
                 composition_id: env.file,
                 offset: 0,

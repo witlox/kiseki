@@ -1,6 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! End-to-end data path tests: write via gateway → encrypt → store → read back → decrypt.
 
+#[path = "common/who.rs"]
+mod who;
+use kiseki_common::rights::Requester;
+use who::unidentified;
+
 use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
@@ -47,10 +52,10 @@ async fn write_then_read_roundtrip() {
     // Write via gateway — plaintext is encrypted and stored.
     let write_resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: plaintext.to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -70,7 +75,7 @@ async fn write_then_read_roundtrip() {
     // Read back — encrypted chunks are decrypted, plaintext returned.
     let read_resp = gw
         .read(kiseki_gateway::ReadRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             composition_id: write_resp.composition_id,
             offset: 0,
@@ -91,10 +96,10 @@ async fn read_with_offset_and_length() {
 
     let write_resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: plaintext.to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -112,7 +117,7 @@ async fn read_with_offset_and_length() {
     // Read middle portion.
     let read_resp = gw
         .read(kiseki_gateway::ReadRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             composition_id: write_resp.composition_id,
             offset: 4,
@@ -132,10 +137,10 @@ async fn read_past_eof_returns_empty() {
 
     let write_resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: b"short".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -152,7 +157,7 @@ async fn read_past_eof_returns_empty() {
 
     let read_resp = gw
         .read(kiseki_gateway::ReadRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             composition_id: write_resp.composition_id,
             offset: 100,
@@ -172,10 +177,10 @@ async fn tenant_mismatch_rejected() {
 
     let write_resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: b"secret".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -195,7 +200,7 @@ async fn tenant_mismatch_rejected() {
     let began = std::time::Instant::now();
     let err = gw
         .read(kiseki_gateway::ReadRequest {
-            tenant_id: wrong_tenant,
+            who: Requester::unidentified(wrong_tenant),
             namespace_id: test_namespace(),
             composition_id: write_resp.composition_id,
             offset: 0,
@@ -254,10 +259,10 @@ async fn bucket_isolation_list_returns_only_own_objects() {
 
     // Write to ns1.
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: tenant,
+        who: Requester::unidentified(tenant),
         namespace_id: ns1,
         data: b"object-in-bucket1".to_vec(),
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -274,10 +279,10 @@ async fn bucket_isolation_list_returns_only_own_objects() {
 
     // Write to ns2.
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: tenant,
+        who: Requester::unidentified(tenant),
         namespace_id: ns2,
         data: b"object-in-bucket2".to_vec(),
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -293,11 +298,11 @@ async fn bucket_isolation_list_returns_only_own_objects() {
     .unwrap();
 
     // List ns1 — should see only its object.
-    let list1 = gw.list(tenant, ns1).await.unwrap();
+    let list1 = gw.list(unidentified(tenant), ns1).await.unwrap();
     assert_eq!(list1.len(), 1, "ns1 should have exactly 1 object");
 
     // List ns2 — should see only its object.
-    let list2 = gw.list(tenant, ns2).await.unwrap();
+    let list2 = gw.list(unidentified(tenant), ns2).await.unwrap();
     assert_eq!(list2.len(), 1, "ns2 should have exactly 1 object");
 
     // The composition IDs should be different.
@@ -316,11 +321,11 @@ mod s3_tests {
 
         let put_resp = s3
             .put_object(PutObjectRequest {
-                tenant_id: test_tenant(),
+                who: Requester::unidentified(test_tenant()),
                 namespace_id: test_namespace(),
                 body: b"s3 object data".to_vec(),
                 content_type: None,
-                key: None,
+                key: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
             })
@@ -335,7 +340,7 @@ mod s3_tests {
 
         let get_resp = s3
             .get_object(GetObjectRequest {
-                tenant_id: test_tenant(),
+                who: Requester::unidentified(test_tenant()),
                 namespace_id: test_namespace(),
                 composition_id: comp_id,
             })
@@ -361,11 +366,11 @@ mod nfs_tests {
 
         let write_resp = nfs
             .write(NfsWriteRequest {
-                tenant_id: test_tenant(),
+                who: Requester::unidentified(test_tenant()),
                 namespace_id: test_namespace(),
                 data: b"nfs file content".to_vec(),
                 comp_id_override: None,
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 continues: None,
             })
             .await
@@ -375,7 +380,7 @@ mod nfs_tests {
 
         let read_resp = nfs
             .read(NfsReadRequest {
-                tenant_id: test_tenant(),
+                who: Requester::unidentified(test_tenant()),
                 namespace_id: test_namespace(),
                 composition_id: write_resp.composition_id,
                 offset: 0,
@@ -392,7 +397,11 @@ mod nfs_tests {
     fn setup_nfs_ctx() -> NfsContext<Arc<InMemoryGateway>> {
         let gw = Arc::new(setup_gateway());
         let nfs_gw = NfsGateway::new(Arc::clone(&gw));
-        NfsContext::new(nfs_gw, test_tenant(), test_namespace())
+        NfsContext::new(
+            nfs_gw,
+            Requester::unidentified(test_tenant()),
+            test_namespace(),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -569,7 +578,11 @@ mod nfs_tests {
         let gw = setup_gateway();
         let comps = gw.compositions_handle();
         let nfs_gw = NfsGateway::new(Arc::new(gw));
-        let ctx = NfsContext::new(nfs_gw, test_tenant(), test_namespace());
+        let ctx = NfsContext::new(
+            nfs_gw,
+            Requester::unidentified(test_tenant()),
+            test_namespace(),
+        );
 
         // Write a named file — mints a fresh composition.
         ctx.write_named("doomed.dat", b"GC me please".to_vec())

@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+index 44b5a1ad..6224ac72 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-@@ -88,7 +88,7 @@
+@@ -89,7 +89,7 @@ impl InMemoryGateway {
          name: &str,
      ) -> Result<(CompositionId, bool), GatewayError> {
-         let size = self.unnamed_now(tenant_id, namespace_id, id).await?;
+         let size = self.unnamed_now(who, namespace_id, id).await?;
 -        if size > NAMED_AGAIN_MAX {
 +        if size == u64::MAX { // MUTANT
              return Err(GatewayError::InvalidArgument(format!(

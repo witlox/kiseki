@@ -536,14 +536,16 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
         // names the object from before.
         let id = fh.composition_id;
         let posix = crate::ops::ReadSurface::Posix;
-        let name = ctx
-            .gateway
-            .current_name(fh.tenant_id, fh.namespace_id, id, posix);
+        // The handle says what it is for, not who may (ADR-059 D6). Its tenant is
+        // the listener's, which takes no other one's certificate. The connection
+        // will say who asks once NFS can show an identity (D3).
+        let who = kiseki_common::rights::Requester::unidentified(fh.tenant_id);
+        let name = ctx.gateway.current_name(&who, fh.namespace_id, id, posix);
         if name.await?.is_none() {
             return Err(GatewayError::NotFound("replaced or removed".into()));
         }
         let req = ReadRequest {
-            tenant_id: fh.tenant_id,
+            who: who.clone(),
             namespace_id: fh.namespace_id,
             composition_id: id,
             offset: abs_offset,
@@ -642,7 +644,7 @@ mod tests {
         }
         async fn current_name(
             &self,
-            _tenant: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace: kiseki_common::ids::NamespaceId,
             _id: kiseki_common::ids::CompositionId,
             _surface: crate::ops::ReadSurface,

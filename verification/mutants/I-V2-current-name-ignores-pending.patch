@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4776,7 +4776,7 @@
-             // As every reader finds it: a write that is acknowledged and
-             // not applied yet may have taken the name.
-             let now = self.named_row(tenant_id, ns, &name).await?;
--            if now.map(|(id, _)| id) == Some(composition_id) {
-+            if now.is_some() || now.is_none() { // MUTANT
-                 return Ok(Some(name));
-             }
-             // Or it was renamed since.
+@@ -4805,7 +4805,7 @@
+         // yet may have taken the name.
+         let leads_to_it = |name: String| async move {
+             let now = self.named_row(tenant_id, namespace_id, &name).await?;
+-            Ok(now.map(|(id, _)| id) == Some(composition_id))
++            Ok(now.is_some() || now.is_none())
+         };
+         name_that_leads(name_now, leads_to_it).await
+     }

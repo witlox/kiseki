@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
+index 1e582bcf..f64ce4b5 100644
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1655,7 +1655,7 @@
-          <ListAllMyBucketsResult>\
-          <Buckets>",
+@@ -1635,7 +1635,7 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
      );
--    let own = buckets.iter().filter(|(_, owner)| **owner == caller.tenant);
-+    let own = buckets.iter().filter(|(_, _owner)| true);
+     let own = buckets
+         .iter()
+-        .filter(|(_, owner)| **owner == caller.who.tenant());
++        .filter(|(_, _owner)| true);
      let mut sorted: Vec<&String> = own.map(|(name, _)| name).collect();
      sorted.sort();
      for name in sorted {

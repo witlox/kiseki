@@ -15,6 +15,7 @@
 
 use kiseki_chunk::dying::Stopwatch;
 use kiseki_chunk::Held;
+use kiseki_common::rights::Requester;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::sync::Arc;
@@ -1415,21 +1416,21 @@ impl InMemoryGateway {
     /// Start a multipart upload.
     pub async fn start_multipart_internal(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<Upload, GatewayError> {
         let missing = kiseki_composition::error::CompositionError::NamespaceNotFound(namespace_id);
         self.compositions
             .namespace(namespace_id)
-            .filter(|ns| same_tenant(ns.tenant_id, tenant_id))
+            .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
             .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
         let id = self
             .compositions
             .start_upload(namespace_id, name)
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
         Ok(Upload {
-            tenant_id,
+            who: who.clone(),
             namespace_id,
             id,
             name: Some(name.to_owned()),
@@ -1443,7 +1444,7 @@ impl InMemoryGateway {
         open_in
             .filter(|ns| *ns == upload.namespace_id)
             .and_then(|ns| self.compositions.namespace(ns))
-            .filter(|ns| same_tenant(ns.tenant_id, upload.tenant_id))
+            .filter(|ns| same_tenant(ns.tenant_id, upload.who.tenant()))
             .filter(|_| {
                 let name = self.compositions.upload_name(&upload.id);
                 upload.name.is_none() || upload.name == name
@@ -1467,7 +1468,7 @@ impl InMemoryGateway {
             ));
         }
         let master_key = self.master_key()?;
-        let keys = self.chunk_keys(upload.tenant_id).await?;
+        let keys = self.chunk_keys(upload.who.tenant()).await?;
         let (chunk_id, secret, wrapped) = self.chunk_identity(&keys, data)?;
 
         let env = kiseki_crypto::object_key::seal_object(
@@ -1551,7 +1552,7 @@ impl InMemoryGateway {
         let name_key = match name {
             Some(n) => {
                 let ns_id = upload.namespace_id;
-                let key = self.tenant_name_key(upload.tenant_id).await?;
+                let key = self.tenant_name_key(upload.who.tenant()).await?;
                 self.compositions
                     .seal_name(ns_id, n, key.as_ref())
                     .map_err(|e| name_error(&e))?;
@@ -3863,6 +3864,25 @@ fn composition_missing(composition_id: kiseki_common::ids::CompositionId) -> Gat
 
 /// A failed lookup of a composition by id. Only the store saying that it
 /// holds none is "not found"; a surface answers that as absence.
+/// The name of an object, as `name_now` has it, if it `leads` to the object. It may
+/// be renamed between the two looks, and has a name all the time.
+async fn name_that_leads<F>(
+    name_now: impl Fn() -> Result<Option<String>, GatewayError>,
+    leads: impl Fn(String) -> F,
+) -> Result<Option<String>, GatewayError>
+where
+    F: std::future::Future<Output = Result<bool, GatewayError>>,
+{
+    let mut named = name_now()?;
+    while let Some(name) = named {
+        if leads(name.clone()).await? {
+            return Ok(Some(name));
+        }
+        named = name_now()?.filter(|new| *new != name);
+    }
+    Ok(None)
+}
+
 fn composition_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
     match e {
         kiseki_composition::error::CompositionError::CompositionNotFound(_) => {
@@ -3891,9 +3911,10 @@ impl GatewayOps for InMemoryGateway {
 
     async fn posix_namespace(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<(), GatewayError> {
+        let tenant_id = who.tenant();
         let absent = || GatewayError::NamespaceNotFound("no such namespace".into());
         // I-T1: another tenant's is looked for as one that is nowhere, so the
         // answer, and how long it takes, are the same.
@@ -3955,9 +3976,10 @@ impl GatewayOps for InMemoryGateway {
 
     async fn tenant_key_state(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
     ) -> Result<crate::ops::TenantKeyState, GatewayError> {
         use kiseki_composition::sealing::DeltaCodecError;
+        let tenant_id = who.tenant();
         let unknown = || GatewayError::ServiceUnavailable("no key source answers".into());
         let keys = self.tenant_keys.as_ref().ok_or_else(unknown)?;
         match keys.key_age(tenant_id).await {
@@ -4014,7 +4036,7 @@ impl GatewayOps for InMemoryGateway {
             crate::ops::ReadSurface::Object => {
                 // I-K9: the keys first, as in `named_floor`. What the read
                 // opens below finds them in the cache.
-                self.name_key(req.tenant_id, req.namespace_id).await?;
+                self.name_key(req.who.tenant(), req.namespace_id).await?;
                 self.await_object_read_floor(req.namespace_id).await?
             }
             // The caller met `posix_read_floor`, which refuses a namespace
@@ -4070,7 +4092,7 @@ impl GatewayOps for InMemoryGateway {
                 let of_the_tenant = row
                     .as_ref()
                     .ok()
-                    .filter(|c| same_tenant(c.tenant_id, req.tenant_id));
+                    .filter(|c| same_tenant(c.tenant_id, req.who.tenant()));
                 if let Some(c) = of_the_tenant {
                     if let Some(ref m) = self.retry_metrics {
                         m.read_retry_total.inc();
@@ -4124,7 +4146,7 @@ impl GatewayOps for InMemoryGateway {
                         .hydration()
                         .wait_until(next, || {
                             let row = self.compositions.get(req.composition_id);
-                            row.is_ok_and(|c| same_tenant(c.tenant_id, req.tenant_id))
+                            row.is_ok_and(|c| same_tenant(c.tenant_id, req.who.tenant()))
                         })
                         .await;
                 }
@@ -4433,7 +4455,7 @@ impl GatewayOps for InMemoryGateway {
 
             let decrypt_started = std::time::Instant::now();
             let (decrypted, key_not_after) = self
-                .open_chunk(req.tenant_id, &chunk_ref, &env)
+                .open_chunk(req.who.tenant(), &chunk_ref, &env)
                 .await
                 .inspect_err(|e| {
                     tracing::warn!(?chunk_id, error = %e, "gateway read: open_chunk failed");
@@ -4502,14 +4524,15 @@ impl GatewayOps for InMemoryGateway {
     }
 
     #[tracing::instrument(
-        skip(self),
-        fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0),
+        skip(self, who),
+        fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0),
     )]
     async fn list(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<Vec<(kiseki_common::ids::CompositionId, u64)>, GatewayError> {
+        let tenant_id = who.tenant();
         // I-CS2: as `list_named`, a listing meets the object read floor.
         let ReadFloor { confirmed, until } = self.await_object_read_floor(namespace_id).await?;
         // Filter by tenant_id to prevent cross-tenant composition ID leak.
@@ -4535,21 +4558,23 @@ impl GatewayOps for InMemoryGateway {
 
     async fn object_size(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<Option<u64>, GatewayError> {
+        let tenant_id = who.tenant();
         let row = self.row(tenant_id, namespace_id, composition_id).await?;
         Ok(row.filter(|r| r.node.is_file()).map(|r| r.size))
     }
 
     async fn create_node(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
         node: NodeCreate,
     ) -> Result<kiseki_common::ids::CompositionId, GatewayError> {
+        let tenant_id = who.tenant();
         self.writable(namespace_id)?;
         // As a rename: a write acknowledged before this must be in the log
         // before it, or that write takes the name from it.
@@ -4602,15 +4627,15 @@ impl GatewayOps for InMemoryGateway {
         Err(self.name_refused(tenant_id, namespace_id, name).await?)
     }
 
-    #[tracing::instrument(skip(self), fields(namespace_id = %namespace_id.0))]
+    #[tracing::instrument(skip(self, who, name), fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0))]
     async fn start_multipart(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<Upload, GatewayError> {
         let upload = self
-            .start_multipart_internal(tenant_id, namespace_id, name)
+            .start_multipart_internal(who, namespace_id, name)
             .await?;
         tracing::debug!(upload_id = %upload.id, "gateway start_multipart: success");
         Ok(upload)
@@ -4669,24 +4694,26 @@ impl GatewayOps for InMemoryGateway {
     }
 
     #[tracing::instrument(
-        skip(self),
-        fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0),
+        skip(self, who),
+        fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0),
     )]
     async fn ensure_namespace(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<(), GatewayError> {
+        let tenant_id = who.tenant();
         self.ensure_namespace_exists(tenant_id, namespace_id).await
     }
 
     // tracing::instrument removed from delete (B3 — same rationale).
     async fn delete(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         requested_ns: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
+        let tenant_id = who.tenant();
         self.writable(requested_ns)?;
         let ReadFloor { confirmed, until } = self.await_delete_floor(requested_ns).await?;
         self.await_incorporated(&[composition_id], until).await?;
@@ -4700,20 +4727,21 @@ impl GatewayOps for InMemoryGateway {
 
     // I-L7: no object name in a span; spans reach the node's logs.
     #[tracing::instrument(
-        skip(self, name),
+        skip(self, who, name),
         fields(
-            tenant_id = %tenant_id.0,
+            tenant_id = %who.tenant().0,
             namespace_id = %namespace_id.0,
             composition_id = %composition_id.0,
         ),
     )]
     async fn bind_object_name(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
+        let tenant_id = who.tenant();
         // Tenant guard mirrors lookup: refuse to bind a name when
         // the composition belongs to a different tenant. Without
         // this a misrouted CompleteMultipartUpload could let one
@@ -4745,11 +4773,12 @@ impl GatewayOps for InMemoryGateway {
 
     async fn current_name(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
         surface: crate::ops::ReadSurface,
     ) -> Result<Option<String>, GatewayError> {
+        let tenant_id = who.tenant();
         if surface == crate::ops::ReadSurface::Posix {
             self.posix_read_floor(namespace_id).await?;
         } else if !self.await_object_read_floor(namespace_id).await?.confirmed {
@@ -4769,46 +4798,41 @@ impl GatewayOps for InMemoryGateway {
         let name_now = || {
             let named = self.compositions.name_for(composition_id, key.as_ref());
             let named = named.map_err(|e| name_error(&e))?;
-            Ok::<_, GatewayError>(named.filter(|(ns, _)| *ns == namespace_id))
+            let here = named.filter(|(ns, _)| *ns == namespace_id);
+            Ok(here.map(|(_, name)| name))
         };
-        let mut named = name_now()?;
-        while let Some((ns, name)) = named {
-            // As every reader finds it: a write that is acknowledged and
-            // not applied yet may have taken the name.
-            let now = self.named_row(tenant_id, ns, &name).await?;
-            if now.map(|(id, _)| id) == Some(composition_id) {
-                return Ok(Some(name));
-            }
-            // Or it was renamed since.
-            named = name_now()?.filter(|(_, new)| *new != name);
-        }
-        Ok(None)
+        // As every reader finds it: a write that is acknowledged and not applied
+        // yet may have taken the name.
+        let leads_to_it = |name: String| async move {
+            let now = self.named_row(tenant_id, namespace_id, &name).await?;
+            Ok(now.map(|(id, _)| id) == Some(composition_id))
+        };
+        name_that_leads(name_now, leads_to_it).await
     }
 
-    #[tracing::instrument(skip(self, name), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
+    #[tracing::instrument(skip(self, who, name), fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0))]
     async fn lookup_object_by_name(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<Option<kiseki_common::ids::CompositionId>, GatewayError> {
+        let tenant_id = who.tenant();
         let named = self.named_row(tenant_id, namespace_id, name).await?;
         Ok(named.filter(|(_, file)| *file).map(|(id, _)| id))
     }
 
     async fn delete_by_name(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<bool, GatewayError> {
+        let tenant_id = who.tenant();
         // The floor comes first: the name may be bound to a newer object
         // that this node has not applied yet.
         let confirmed = self.await_delete_floor(namespace_id).await?.confirmed;
-        let Some(comp_id) = self
-            .lookup_object_by_name(tenant_id, namespace_id, name)
-            .await?
-        else {
+        let Some(comp_id) = self.lookup_object_by_name(who, namespace_id, name).await? else {
             tracing::debug!("gateway delete_by_name: name not bound");
             return Ok(false);
         };
@@ -4819,11 +4843,12 @@ impl GatewayOps for InMemoryGateway {
 
     async fn file_now(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         which: FileRef<'_>,
         surface: ReadSurface,
     ) -> Result<Option<FileNow>, GatewayError> {
+        let tenant_id = who.tenant();
         if surface == ReadSurface::Posix {
             self.posix_read_floor(namespace_id).await?;
         }
@@ -4880,13 +4905,14 @@ impl GatewayOps for InMemoryGateway {
     }
 
     // I-L7: no object name in a span; spans reach the node's logs.
-    #[tracing::instrument(skip(self, change), fields(file = %change.file.0))]
+    #[tracing::instrument(skip(self, who, change), fields(tenant_id = %who.tenant().0, file = %change.file.0))]
     async fn change_name(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         change: NamedChange,
         sends: &Sends,
     ) -> Result<(), GatewayError> {
+        let tenant_id = who.tenant();
         let ns = change.namespace_id;
         self.writable(ns)?;
         // As a delete: a write acknowledged before this must be in the log
@@ -5007,13 +5033,14 @@ impl GatewayOps for InMemoryGateway {
         }
     }
 
-    #[tracing::instrument(skip(self, prefix), fields(tenant_id = %tenant_id.0, namespace_id = %namespace_id.0))]
+    #[tracing::instrument(skip(self, who, prefix), fields(tenant_id = %who.tenant().0, namespace_id = %namespace_id.0))]
     async fn list_named(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         prefix: Option<&str>,
     ) -> Result<Vec<ListedObject>, GatewayError> {
+        let tenant_id = who.tenant();
         let rows = self.named_rows(tenant_id, namespace_id, prefix).await?;
         let files = rows.into_iter().filter(|(_, row)| row.node.is_file());
         let listed = files.map(|(file, row)| ListedObject {
@@ -5027,9 +5054,10 @@ impl GatewayOps for InMemoryGateway {
 
     async fn list_files(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<Vec<ListedFile>, GatewayError> {
+        let tenant_id = who.tenant();
         let rows = self.named_rows(tenant_id, namespace_id, None).await?;
         Ok(rows.into_iter().map(|(file, _)| file).collect())
     }
@@ -5050,6 +5078,13 @@ impl InMemoryGateway {
         req: WriteRequest,
         with_forwarding: bool,
     ) -> Result<WriteResponse, GatewayError> {
+        // ADR-059 D1: nobody could reach what is stored without a name. A later
+        // version of a file (`continues`) has the file's.
+        if req.name.is_none() && req.continues.is_none() {
+            return Err(GatewayError::InvalidArgument(
+                "an object needs a name".into(),
+            ));
+        }
         // ADR-024 2026-05-31 amendment §"three-tier durability" +
         // ADR-045 §D4/D5: pick the pool that should receive this
         // write. Resolution chain:
@@ -5083,7 +5118,7 @@ impl InMemoryGateway {
         // sooner than the missing-namespace path, which fails only at
         // `create` after the chunk writes: a timing difference, recorded.
         if let Some(ns) = ns_for_pool.as_ref() {
-            if !same_tenant(ns.tenant_id, req.tenant_id) {
+            if !same_tenant(ns.tenant_id, req.who.tenant()) {
                 tracing::warn!("gateway write: rejected — namespace belongs to another tenant");
                 return Err(no_such_namespace());
             }
@@ -5306,12 +5341,12 @@ impl InMemoryGateway {
         // GH #109: no key, no write — inline pieces included. GH #332: no
         // tenant keys, no write either.
         let master_key = self.master_key()?;
-        let chunk_keys = self.chunk_keys(req.tenant_id).await?;
+        let chunk_keys = self.chunk_keys(req.who.tenant()).await?;
         // I-L7: and no name key, no write, before any chunk is stored. The
-        // namespace's owner is `req.tenant_id` (checked above).
+        // namespace's owner is `req.who.tenant()` (checked above).
         let named = match (req.name.as_deref(), req.comp_id_override) {
             (Some(name), None) if req.continues.is_none() => {
-                Some((name, self.tenant_name_key(req.tenant_id).await?))
+                Some((name, self.tenant_name_key(req.who.tenant()).await?))
             }
             _ => None,
         };
@@ -5331,7 +5366,7 @@ impl InMemoryGateway {
                 )
             }
             (Some(name), None) => {
-                let key = self.tenant_name_key(req.tenant_id).await?;
+                let key = self.tenant_name_key(req.who.tenant()).await?;
                 Some(key.token(req.namespace_id, name).0)
             }
             (None, None) => None,
@@ -5592,7 +5627,7 @@ impl InMemoryGateway {
             // here holds for the row, its name and the delta.
             let ns = ns_for_pool
                 .or_else(|| comps.namespace(req.namespace_id))
-                .filter(|ns| same_tenant(ns.tenant_id, req.tenant_id))
+                .filter(|ns| same_tenant(ns.tenant_id, req.who.tenant()))
                 .ok_or_else(no_such_namespace)?;
             let comp_res = {
                 kiseki_tracing::hot_timer_guard!(_ht_comp = "gw.comp_create");
@@ -6060,7 +6095,7 @@ impl InMemoryGateway {
                         // Use the tenant id as the workload key — production
                         // deployments will swap this for the workflow_ref
                         // once ADR-021 hint headers reach the data path.
-                        let workload = req.tenant_id.0.to_string();
+                        let workload = req.who.tenant().0.to_string();
                         self.report_backpressure(
                             &workload,
                             kiseki_advisory::BackpressureSeverity::Soft,
@@ -6284,7 +6319,7 @@ mod halt_mode_tests {
         );
 
         let req = ReadRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            who: Requester::unidentified(OrgId(uuid::Uuid::from_u128(1))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
@@ -6324,7 +6359,7 @@ mod halt_mode_tests {
         std::env::set_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS", "50");
 
         let req = ReadRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            who: Requester::unidentified(OrgId(uuid::Uuid::from_u128(1))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
@@ -6355,7 +6390,7 @@ mod halt_mode_tests {
         // Upstream(NotFound) within ≈ budget, not the 1 s default.
         std::env::set_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS", "75");
         let req = ReadRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            who: Requester::unidentified(OrgId(uuid::Uuid::from_u128(1))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
@@ -6401,7 +6436,7 @@ mod halt_mode_tests {
 
         std::env::set_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS", "not-a-number");
         let req = ReadRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            who: Requester::unidentified(OrgId(uuid::Uuid::from_u128(1))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
@@ -6442,7 +6477,7 @@ mod halt_mode_tests {
 
         std::env::set_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS", "30");
         let req = ReadRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            who: Requester::unidentified(OrgId(uuid::Uuid::from_u128(1))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
@@ -6492,6 +6527,28 @@ mod chunking_tests {
         (gw, tenant, namespace)
     }
 
+    /// ADR-059 D1: an object that is renamed between the look at its name and the
+    /// one at what the name leads to is not taken for one without a name.
+    #[tokio::test]
+    async fn a_name_that_changes_meanwhile_is_looked_up_again() {
+        let ask = |names: &'static [&'static str], leads: &'static str| async move {
+            let looks = std::cell::Cell::new(0);
+            let name_now = || {
+                let name = names.get(looks.get()).or(names.last());
+                looks.set(looks.get() + 1);
+                Ok(name.map(ToString::to_string))
+            };
+            let leads = |name: String| async move { Ok(name == leads) };
+            super::name_that_leads(name_now, leads).await.unwrap()
+        };
+        assert_eq!(ask(&["a"], "a").await.as_deref(), Some("a"));
+        assert_eq!(ask(&["a", "b"], "b").await.as_deref(), Some("b"));
+        assert_eq!(ask(&["a", "b", "c"], "c").await.as_deref(), Some("c"));
+        // Another object has the name.
+        assert_eq!(ask(&["a"], "z").await, None);
+        assert_eq!(ask(&[], "z").await, None);
+    }
+
     struct RefusingProvisioner;
 
     #[async_trait::async_trait]
@@ -6523,7 +6580,7 @@ mod chunking_tests {
         use crate::ops::GatewayOps as _;
         let (gw, tenant, namespace) = build_gateway().await;
         let put = crate::ops::WriteRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: namespace,
             data: b"data".to_vec(),
             name: Some("f".into()),
@@ -6561,7 +6618,7 @@ mod chunking_tests {
         use crate::ops::GatewayOps as _;
         let (gw, tenant, namespace) = build_gateway().await;
         let put = |name: &str| crate::ops::WriteRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: namespace,
             data: name.as_bytes().to_vec(),
             name: Some(name.into()),
@@ -6659,7 +6716,7 @@ mod chunking_tests {
         }
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data,
                 name: Some("big-object".to_owned()),
@@ -6686,6 +6743,20 @@ mod chunking_tests {
         );
     }
 
+    /// ADR-059 D1: nobody could reach what is stored without a name.
+    #[tokio::test]
+    async fn a_write_needs_a_name() {
+        let (gw, tenant, namespace) = build_gateway().await;
+        let who = Requester::unidentified(tenant);
+        let write = WriteRequest::new(who, namespace, b"data".to_vec());
+        for refused in [
+            gw.write(write.clone()).await,
+            gw.write_with_forwarding(write).await,
+        ] {
+            assert!(matches!(refused, Err(GatewayError::InvalidArgument(_))));
+        }
+    }
+
     /// Bug 6 (GCP 2026-05-04): NFS READ measured exactly 5.12 s
     /// per call regardless of object size, capping NFS read
     /// throughput at <1 MB/s. The fixed timing strongly implies a
@@ -6710,10 +6781,10 @@ mod chunking_tests {
         }
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: data.clone(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -6730,7 +6801,7 @@ mod chunking_tests {
         let start = std::time::Instant::now();
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 0,
@@ -6753,10 +6824,10 @@ mod chunking_tests {
 
     fn put_req(tenant: OrgId, namespace: NamespaceId, data: Vec<u8>) -> WriteRequest {
         WriteRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: namespace,
             data,
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -6818,7 +6889,7 @@ mod chunking_tests {
             .unwrap();
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 0,
@@ -6843,10 +6914,10 @@ mod chunking_tests {
         let original = data.clone();
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data,
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -6862,7 +6933,7 @@ mod chunking_tests {
 
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 0,
@@ -6896,10 +6967,10 @@ mod chunking_tests {
         }
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: data.clone(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -6916,7 +6987,7 @@ mod chunking_tests {
         // 1 MiB read at offset 1 MiB — entirely inside chunk 0.
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 1024 * 1024,
@@ -6942,10 +7013,10 @@ mod chunking_tests {
         }
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: data.clone(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -6964,7 +7035,7 @@ mod chunking_tests {
         let chunk = MAX_PLAINTEXT_PER_CHUNK;
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: u64::try_from(chunk - 1024 * 1024).unwrap(),
@@ -6994,10 +7065,10 @@ mod chunking_tests {
         }
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: data.clone(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -7014,7 +7085,7 @@ mod chunking_tests {
         let chunk = MAX_PLAINTEXT_PER_CHUNK;
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: u64::try_from(chunk + 4 * 1024 * 1024).unwrap(),
@@ -7035,10 +7106,10 @@ mod chunking_tests {
         let data = vec![0x55u8; 1024 * 1024];
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: data.clone(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -7054,7 +7125,7 @@ mod chunking_tests {
 
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: data.len() as u64,
@@ -7075,10 +7146,10 @@ mod chunking_tests {
         let data = vec![0x77u8; 1024 * 1024];
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: data.clone(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -7094,7 +7165,7 @@ mod chunking_tests {
 
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 0,
@@ -7115,10 +7186,10 @@ mod chunking_tests {
         let data = vec![0x33u8; 100 * 1024];
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: data.clone(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -7134,7 +7205,7 @@ mod chunking_tests {
 
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 50 * 1024,
@@ -7154,16 +7225,18 @@ mod chunking_tests {
     async fn an_upload_is_only_there_for_its_tenant_and_in_its_namespace() {
         let (gw, tenant, namespace) = build_gateway().await;
         let stranger = OrgId(uuid::Uuid::from_u128(0xBAD));
-        let refused = gw.start_multipart(stranger, namespace, "obj").await;
+        let refused = gw
+            .start_multipart(&Requester::unidentified(stranger), namespace, "obj")
+            .await;
         assert!(matches!(refused, Err(GatewayError::NamespaceNotFound(_))));
 
         let upload = gw
-            .start_multipart(tenant, namespace, "obj")
+            .start_multipart(&Requester::unidentified(tenant), namespace, "obj")
             .await
             .expect("start");
         gw.upload_part(&upload, 1, b"mine").await.expect("part");
         let not_theirs = Upload {
-            tenant_id: stranger,
+            who: Requester::unidentified(stranger),
             ..upload.clone()
         };
         let not_there = Upload {
@@ -7184,7 +7257,7 @@ mod chunking_tests {
 
         let made = gw.complete_multipart(&upload, None).await.expect("done");
         let read = ReadRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: namespace,
             composition_id: made,
             offset: 0,
@@ -7207,7 +7280,7 @@ mod chunking_tests {
         let (gw, tenant, namespace) = build_gateway().await;
 
         let upload_id = gw
-            .start_multipart_internal(tenant, namespace, "obj")
+            .start_multipart_internal(&Requester::unidentified(tenant), namespace, "obj")
             .await
             .expect("start_multipart");
 
@@ -7233,7 +7306,7 @@ mod chunking_tests {
         let expected: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
         let read = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: comp_id,
                 offset: 0,
@@ -7251,7 +7324,7 @@ mod chunking_tests {
         // tail of part 1 + head of part 2.
         let range = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: comp_id,
                 offset: 8,
@@ -7265,7 +7338,7 @@ mod chunking_tests {
         // Range entirely inside part 3: bytes 25..33.
         let tail = gw
             .read(crate::ops::ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: comp_id,
                 offset: 25,
@@ -7349,7 +7422,7 @@ mod inline_ack_path_tests {
 
     fn write_req(tenant: OrgId, namespace: NamespaceId, data: Vec<u8>, name: &str) -> WriteRequest {
         WriteRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: namespace,
             data,
             name: Some(name.to_owned()),
@@ -7373,7 +7446,7 @@ mod inline_ack_path_tests {
         len: u64,
     ) -> Vec<u8> {
         gw.read(ReadRequest {
-            tenant_id: tenant,
+            who: Requester::unidentified(tenant),
             namespace_id: namespace,
             composition_id: comp_id,
             offset: 0,
@@ -7515,7 +7588,7 @@ mod phase_duration_tests {
         let payload = vec![0x42u8; 1024];
         let resp = gw
             .write(WriteRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 data: payload.clone(),
                 name: Some("phase-test".to_owned()),
@@ -7535,7 +7608,7 @@ mod phase_duration_tests {
         // GET.
         let _ = gw
             .read(ReadRequest {
-                tenant_id: tenant,
+                who: Requester::unidentified(tenant),
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 0,

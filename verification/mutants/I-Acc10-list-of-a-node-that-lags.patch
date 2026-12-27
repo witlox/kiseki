@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+index 44b5a1ad..56e14031 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-@@ -44,7 +44,7 @@
+@@ -45,7 +45,7 @@ impl InMemoryGateway {
          after: Option<CompositionId>,
          limit: usize,
      ) -> Result<Vec<UnnamedObject>, GatewayError> {
--        self.posix_namespace(tenant_id, namespace_id).await?;
+-        self.posix_namespace(who, namespace_id).await?;
 +        // MUTANT
          // The rows first: what gets its name after that is not in them, and
          // what loses it has none.

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -719,7 +719,7 @@
+             Held::OfOthers => {
+                 // Nobody adds to it now, so this stores all of it, or drops it. The
+                 // other one may be gone, and somebody may have stored the file since.
+-                let stored = self.flush_locked(file, &For::Others).await;
++                let stored = self.flush_locked(file, &For::Writer).await; // MUTANT
+                 self.keep_or_drop(file, &stored);
+                 if let Err(e @ GatewayError::ServiceUnavailable(_)) = stored {
+                     return Err(e.into());

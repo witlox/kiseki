@@ -1545,7 +1545,9 @@ mod tests {
             Ok(answer)
         }
         async fn tenant_key_state(&self, t: OrgId) -> Result<TenantKeyState, GatewayError> {
-            self.gateway.tenant_key_state(t).await
+            self.gateway
+                .tenant_key_state(&kiseki_common::rights::Requester::unidentified(t))
+                .await
         }
     }
 
@@ -2200,7 +2202,8 @@ mod tests {
         let gateway = gateway(false);
         let fs = mount(&gateway);
         let stored = || {
-            let listed = gateway.list(test_tenant(), test_namespace());
+            let who = kiseki_common::rights::Requester::unidentified(test_tenant());
+            let listed = gateway.list(&who, test_namespace());
             fs.runtime().block_on(listed).unwrap().len()
         };
         fs.create("removeme.txt", b"payload".to_vec()).unwrap();

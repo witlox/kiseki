@@ -18,6 +18,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, put};
 use axum::Router;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::rights::Requester;
 
 use crate::error::GatewayError;
 use crate::ops::{GatewayOps, ListedPart};
@@ -563,7 +564,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     // If uploadId + partNumber present, this is UploadPart.
     if let (Some(upload_id), Some(part_number)) = (params.upload_id, params.part_number) {
         let req = UploadPartRequest {
-            tenant_id: caller.tenant,
+            who: caller.who.clone(),
             namespace_id: ns_id,
             key,
             upload_id,
@@ -640,7 +641,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
     let result = state
         .gateway
         .put_object(PutObjectRequest {
-            tenant_id: caller.tenant,
+            who: caller.who.clone(),
             namespace_id: ns_id,
             body: body.to_vec(),
             content_type,
@@ -852,7 +853,7 @@ fn last_modified(written_ms: Option<u64>) -> Option<axum::http::HeaderValue> {
 /// the `ETag` of a version that was replaced does not reach it (ADR-059 D1).
 async fn read_by_key<G, T, R>(
     state: &S3State<G>,
-    (tenant, ns_id): (OrgId, NamespaceId),
+    (who, ns_id): (&Requester, NamespaceId),
     key: &str,
     read: impl Fn(CompositionId) -> R,
 ) -> Result<Option<(CompositionId, T)>, GatewayError>
@@ -860,7 +861,7 @@ where
     G: GatewayOps + Send + Sync + 'static,
     R: std::future::Future<Output = Result<T, GatewayError>>,
 {
-    let lookup = || state.gateway.lookup_object_by_name(tenant, ns_id, key);
+    let lookup = || state.gateway.lookup_object_by_name(who, ns_id, key);
     crate::ops::read_named(lookup, &read).await
 }
 
@@ -875,20 +876,20 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
     let read = |id: CompositionId| {
         let unmet = read_condition_unmet(&headers, &format!("\"{}\"", id.0));
         let gateway = &state.gateway;
-        let tenant_id = caller.tenant;
+        let who = caller.who.clone();
         async move {
             if let Some(status) = unmet {
                 return Ok(Err(status));
             }
             let request = GetObjectRequest {
-                tenant_id,
+                who,
                 namespace_id: ns_id,
                 composition_id: id,
             };
             gateway.get_object(request).await.map(Ok)
         }
     };
-    let (comp_id, answer) = match read_by_key(&state, (caller.tenant, ns_id), &key, read).await {
+    let (comp_id, answer) = match read_by_key(&state, (&caller.who, ns_id), &key, read).await {
         Ok(Some(found)) => found,
         // Clause (R): only the store saying there is no such object is "no
         // such key". One whose data cannot be read is not absent.
@@ -1083,14 +1084,14 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
     let ns_id = namespace_from_bucket(&bucket);
     let read = |composition_id| {
         state.gateway.get_object(GetObjectRequest {
-            tenant_id: caller.tenant,
+            who: caller.who.clone(),
             namespace_id: ns_id,
             composition_id,
         })
     };
     // I-CS2 / clause (R): a node that cannot answer says so, never
     // "absent". Nor does a failed lookup (I-L7).
-    match read_by_key(&state, (caller.tenant, ns_id), &key, read).await {
+    match read_by_key(&state, (&caller.who, ns_id), &key, read).await {
         Ok(Some((id, resp))) => {
             let etag = format!("\"{}\"", id.0);
             let unmet = read_condition_unmet(&asked, &etag);
@@ -1326,7 +1327,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
     // POST ?uploads → CreateMultipartUpload
     if params.uploads.is_some() {
         let req = CreateMultipartUploadRequest {
-            tenant_id: caller.tenant,
+            who: caller.who.clone(),
             namespace_id: ns_id,
             key: key.clone(),
         };
@@ -1359,7 +1360,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
             return self::refused(&refusal);
         }
         let req = CompleteMultipartUploadRequest {
-            tenant_id: caller.tenant,
+            who: caller.who.clone(),
             namespace_id: ns_id,
             upload_id,
             key: Some(key.clone()),
@@ -1452,7 +1453,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     // DELETE ?uploadId=X → AbortMultipartUpload
     if let Some(upload_id) = params.upload_id {
         let upload = AbortMultipartUploadRequest {
-            tenant_id: caller.tenant,
+            who: caller.who.clone(),
             namespace_id: ns_id,
             key,
             upload_id,
@@ -1473,7 +1474,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     // returns 204. A key is a name, also if it looks like an id (ADR-059 D1).
     let deleted = state
         .gateway
-        .delete_by_name(caller.tenant, ns_id, &key)
+        .delete_by_name(&caller.who, ns_id, &key)
         .await
         .map(|_| ());
 
@@ -1531,7 +1532,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
     // the 404s and the bug looked like a perf measurement until a
     // canary HEAD revealed empty objects.
     let ns_id = namespace_from_bucket(&bucket);
-    if let Err(e) = state.gateway.ensure_namespace(caller.tenant, ns_id).await {
+    if let Err(e) = state.gateway.ensure_namespace(&caller.who, ns_id).await {
         return match e {
             GatewayError::LeaderUnavailable {
                 shard_id,
@@ -1576,7 +1577,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
         let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
         let place = buckets.entry(bucket);
         let free = matches!(place, std::collections::hash_map::Entry::Vacant(_));
-        place.or_insert(caller.tenant);
+        place.or_insert(caller.who.tenant());
         free
     };
 
@@ -1598,7 +1599,7 @@ async fn delete_bucket<G: GatewayOps + Send + Sync + 'static>(
     Path(bucket): Path<String>,
 ) -> impl IntoResponse {
     let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-    if buckets.get(&bucket) == Some(&caller.tenant) {
+    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
         buckets.remove(&bucket);
         StatusCode::NO_CONTENT
     } else {
@@ -1613,7 +1614,7 @@ async fn head_bucket<G: GatewayOps + Send + Sync + 'static>(
     Path(bucket): Path<String>,
 ) -> impl IntoResponse {
     let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-    if buckets.get(&bucket) == Some(&caller.tenant) {
+    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
@@ -1632,7 +1633,9 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
          <ListAllMyBucketsResult>\
          <Buckets>",
     );
-    let own = buckets.iter().filter(|(_, owner)| **owner == caller.tenant);
+    let own = buckets
+        .iter()
+        .filter(|(_, owner)| **owner == caller.who.tenant());
     let mut sorted: Vec<&String> = own.map(|(name, _)| name).collect();
     sorted.sort();
     for name in sorted {
@@ -1666,7 +1669,7 @@ async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
     let prefix = Some(listing.prefix.as_str()).filter(|p| !p.is_empty());
     let namespace = namespace_from_bucket(&bucket);
     let gateway = &state.gateway;
-    let listed = gateway.list_objects(caller.tenant, namespace, prefix);
+    let listed = gateway.list_objects(&caller.who, namespace, prefix);
     match listed.await {
         Ok(objects) => match listing.answer(objects) {
             Ok(xml) => xml_response(xml),
@@ -1825,7 +1828,7 @@ mod tests {
         }
         async fn delete_by_name(
             &self,
-            _: OrgId,
+            _who: &kiseki_common::rights::Requester,
             _: NamespaceId,
             _: &str,
         ) -> Result<bool, crate::error::GatewayError> {
@@ -1970,7 +1973,7 @@ mod tests {
             }
             async fn delete_by_name(
                 &self,
-                _: OrgId,
+                _who: &kiseki_common::rights::Requester,
                 _: NamespaceId,
                 _: &str,
             ) -> Result<bool, crate::error::GatewayError> {
@@ -1978,7 +1981,7 @@ mod tests {
             }
             async fn lookup_object_by_name(
                 &self,
-                _: OrgId,
+                _who: &kiseki_common::rights::Requester,
                 _: NamespaceId,
                 _: &str,
             ) -> Result<Option<CompositionId>, crate::error::GatewayError> {
@@ -2810,7 +2813,7 @@ mod tests {
         }
         async fn ensure_namespace(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
         ) -> Result<(), crate::error::GatewayError> {
             Ok(())
@@ -2963,7 +2966,7 @@ mod tests {
         }
         async fn delete_by_name(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<bool, crate::error::GatewayError> {
@@ -2974,7 +2977,7 @@ mod tests {
         }
         async fn lookup_object_by_name(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<Option<kiseki_common::ids::CompositionId>, crate::error::GatewayError> {
@@ -2986,7 +2989,7 @@ mod tests {
         }
         async fn ensure_namespace(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
         ) -> Result<(), crate::error::GatewayError> {
             Err(GatewayError::ForwardToLeader {
@@ -2996,7 +2999,7 @@ mod tests {
         }
         async fn start_multipart(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<crate::ops::Upload, crate::error::GatewayError> {
@@ -3052,7 +3055,7 @@ mod tests {
         }
         async fn delete_by_name(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<bool, crate::error::GatewayError> {
@@ -3063,7 +3066,7 @@ mod tests {
         }
         async fn lookup_object_by_name(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<Option<kiseki_common::ids::CompositionId>, crate::error::GatewayError> {
@@ -3073,7 +3076,7 @@ mod tests {
         }
         async fn ensure_namespace(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
         ) -> Result<(), crate::error::GatewayError> {
             Err(GatewayError::LeaderUnavailable {
@@ -3083,7 +3086,7 @@ mod tests {
         }
         async fn start_multipart(
             &self,
-            _tenant_id: kiseki_common::ids::OrgId,
+            _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
             _name: &str,
         ) -> Result<crate::ops::Upload, crate::error::GatewayError> {
@@ -3440,7 +3443,11 @@ mod tests {
         };
         assert_eq!(send("PUT", "/b/known".into()).await, StatusCode::OK);
         let upload = gw
-            .start_multipart(crate::test_keys::tenant(), ns, "mp")
+            .start_multipart(
+                &Requester::unidentified(crate::test_keys::tenant()),
+                ns,
+                "mp",
+            )
             .await
             .unwrap();
         gw.upload_part(&upload, 1, b"part").await.unwrap();

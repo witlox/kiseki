@@ -1,6 +1,8 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index a7c194cb..68895f7c 100644
 --- a/crates/kiseki-server/src/drain_driver.rs
 +++ b/crates/kiseki-server/src/drain_driver.rs
-@@ -174,7 +174,7 @@
+@@ -174,7 +174,7 @@ pub(crate) fn plan_keeping_base(
      holders: &BTreeSet<u64>,
  ) -> DrainStep {
      let mut view = view.clone();

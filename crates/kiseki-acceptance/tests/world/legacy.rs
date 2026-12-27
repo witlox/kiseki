@@ -185,7 +185,11 @@ impl LegacyState {
         );
         gateway.set_telemetry_bus(Arc::clone(&telemetry_bus));
         let nfs_gw = NfsGateway::new(Arc::clone(&gateway));
-        let nfs_ctx = Arc::new(NfsContext::new(nfs_gw, default_tenant, default_ns));
+        let nfs_ctx = Arc::new(NfsContext::new(
+            nfs_gw,
+            kiseki_common::rights::Requester::unidentified(default_tenant),
+            default_ns,
+        ));
 
         let mut state = Self {
             log_store,

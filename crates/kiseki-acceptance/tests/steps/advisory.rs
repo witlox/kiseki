@@ -741,10 +741,10 @@ async fn when_client_reads_writes(w: &mut KisekiWorld, _comp: String) {
         .legacy
         .gateway
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: payload.clone(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -761,7 +761,7 @@ async fn when_client_reads_writes(w: &mut KisekiWorld, _comp: String) {
         .legacy
         .gateway
         .read(ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: write_resp.composition_id,
             offset: 0,

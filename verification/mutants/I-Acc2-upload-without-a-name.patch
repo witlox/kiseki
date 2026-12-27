@@ -1,6 +1,7 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1365,9 +1365,6 @@
+@@ -1385,9 +1385,6 @@
          )
          .await?;
          let ns = ns_from_proto(req.namespace_id.as_ref())?;
@@ -9,4 +10,4 @@
 -        }
          let raw = self
              .ops
-             .start_multipart(tenant, ns, &req.name)
+             .start_multipart(&who, ns, &req.name)

@@ -45,6 +45,7 @@
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
+use kiseki_common::rights::Requester;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
@@ -183,7 +184,11 @@ fn make_ctx() -> NfsContext<InMemoryGateway> {
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     let gw = InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
     let nfs_gw = NfsGateway::new(gw);
-    NfsContext::new(nfs_gw, test_tenant(), test_namespace())
+    NfsContext::new(
+        nfs_gw,
+        Requester::unidentified(test_tenant()),
+        test_namespace(),
+    )
 }
 
 /// Build the full ONC-RPC v2 call frame for a given NFSv3 procedure.

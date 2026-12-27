@@ -245,7 +245,9 @@ async fn then_nfs_read_sequential(w: &mut KisekiWorld, expected_len: usize, expe
     use kiseki_gateway::ops::{GatewayOps, ReadRequest};
     let resp = nfs
         .read(ReadRequest {
-            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+                uuid::Uuid::from_u128(0),
+            )),
             namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
             composition_id: comp_id,
             offset: 0,
@@ -292,9 +294,11 @@ async fn when_nfs_write_10kb_chunks(w: &mut KisekiWorld) {
     use kiseki_gateway::ops::GatewayOps;
     let upload_id = nfs
         .start_multipart(
-            kiseki_common::ids::OrgId(uuid::Uuid::nil()),
+            &kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+                uuid::Uuid::nil(),
+            )),
             kiseki_common::ids::NamespaceId(uuid::Uuid::nil()),
-            "",
+            &format!("ten-kb-{}", uuid::Uuid::new_v4()),
         )
         .await
         .expect("start multipart");
@@ -339,7 +343,9 @@ async fn then_nfs_read_10kb(w: &mut KisekiWorld) {
     use kiseki_gateway::ops::{GatewayOps, ReadRequest};
     let resp = nfs
         .read(ReadRequest {
-            tenant_id: kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(kiseki_common::ids::OrgId(
+                uuid::Uuid::from_u128(0),
+            )),
             namespace_id: kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0)),
             composition_id: comp_id,
             offset: 0,
@@ -405,7 +411,7 @@ async fn when_nfs_read_cross(w: &mut KisekiWorld) {
 
     match nfs
         .read(ReadRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(OrgId(uuid::Uuid::from_u128(0))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(0)),
             composition_id: comp_id,
             offset: 0,
@@ -452,7 +458,7 @@ async fn given_nfs_write_cross(w: &mut KisekiWorld, payload: String) {
 
     match nfs
         .write(WriteRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(OrgId(uuid::Uuid::from_u128(0))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(0)),
             data: payload.into_bytes(),
             name: Some(NFS_FILE.into()),
@@ -563,7 +569,7 @@ async fn nfs3_write_helper(w: &mut KisekiWorld, data: Vec<u8>) {
     let nfs = w.server().nfs3_client();
     let resp = nfs
         .write(WriteRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(OrgId(uuid::Uuid::from_u128(0))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(0)),
             data: data.clone(),
             name: Some(NFS_FILE.into()),
@@ -619,7 +625,7 @@ async fn nfs3_read_back(w: &KisekiWorld) -> Vec<u8> {
     let nfs = w.server().nfs3_client();
     let resp = nfs
         .read(ReadRequest {
-            tenant_id: OrgId(uuid::Uuid::from_u128(0)),
+            who: kiseki_common::rights::Requester::unidentified(OrgId(uuid::Uuid::from_u128(0))),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(0)),
             composition_id: comp_id,
             offset: 0,

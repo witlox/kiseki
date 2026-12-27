@@ -4,16 +4,17 @@
 //! Full implementation requires S3 signature verification and HTTP routing;
 //! this provides the domain-level `GetObject`/`PutObject` path.
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
+use kiseki_common::rights::Requester;
 
 use crate::error::GatewayError;
 use crate::ops::{GatewayOps, ListedObject, ListedPart, ReadRequest, Upload, WriteRequest};
 
 /// S3 `GetObject` request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GetObjectRequest {
-    /// Tenant (derived from S3 bucket or auth).
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     /// Namespace (S3 bucket).
     pub namespace_id: NamespaceId,
     /// Object key (mapped to composition ID).
@@ -36,8 +37,8 @@ pub struct GetObjectResponse {
 /// S3 `PutObject` request.
 #[derive(Clone, Debug)]
 pub struct PutObjectRequest {
-    /// Tenant.
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     /// Namespace (S3 bucket).
     pub namespace_id: NamespaceId,
     /// Object body (plaintext).
@@ -118,7 +119,7 @@ impl<G: GatewayOps> S3Gateway<G> {
         let read_resp = self
             .inner
             .read(ReadRequest {
-                tenant_id: req.tenant_id,
+                who: req.who.clone(),
                 namespace_id: req.namespace_id,
                 composition_id: req.composition_id,
                 offset: 0,
@@ -156,7 +157,7 @@ impl<G: GatewayOps> S3Gateway<G> {
         let write_resp = self
             .inner
             .write_with_forwarding(WriteRequest {
-                tenant_id: req.tenant_id,
+                who: req.who.clone(),
                 namespace_id: req.namespace_id,
                 data: req.body,
                 name: req.key,
@@ -188,23 +189,23 @@ impl<G: GatewayOps> S3Gateway<G> {
     /// content that an overwrite replaced, is not among them.
     pub async fn list_objects(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         prefix: Option<&str>,
     ) -> Result<Vec<ListedObject>, GatewayError> {
-        self.inner.list_named(tenant_id, namespace_id, prefix).await
+        self.inner.list_named(who, namespace_id, prefix).await
     }
 
     /// Resolve a URL key to a `composition_id` via the per-bucket name
     /// index. Returns `None` when no composition is bound to the key.
     pub async fn lookup_object_by_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Option<CompositionId>, GatewayError> {
         self.inner
-            .lookup_object_by_name(tenant_id, namespace_id, name)
+            .lookup_object_by_name(who, namespace_id, name)
             .await
     }
 
@@ -214,22 +215,20 @@ impl<G: GatewayOps> S3Gateway<G> {
     /// emitted normally.
     pub async fn delete_by_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<bool, GatewayError> {
-        self.inner
-            .delete_by_name(tenant_id, namespace_id, name)
-            .await
+        self.inner.delete_by_name(who, namespace_id, name).await
     }
 
     /// Ensure a namespace exists for a bucket.
     pub async fn ensure_namespace(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
-        self.inner.ensure_namespace(tenant_id, namespace_id).await
+        self.inner.ensure_namespace(who, namespace_id).await
     }
 
     /// S3 `HeadObject` — gets object metadata without the body.
@@ -241,7 +240,7 @@ impl<G: GatewayOps> S3Gateway<G> {
         let resp = self
             .inner
             .read(ReadRequest {
-                tenant_id: req.tenant_id,
+                who: req.who.clone(),
                 namespace_id: req.namespace_id,
                 composition_id: req.composition_id,
                 offset: 0,
@@ -268,7 +267,8 @@ pub struct HeadObjectResponse {
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct CreateMultipartUploadRequest {
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     pub namespace_id: NamespaceId,
     pub key: String,
 }
@@ -284,7 +284,8 @@ pub struct CreateMultipartUploadResponse {
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct UploadPartRequest {
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     pub namespace_id: NamespaceId,
     pub key: String,
     pub upload_id: String,
@@ -303,7 +304,8 @@ pub struct UploadPartResponse {
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct CompleteMultipartUploadRequest {
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     pub namespace_id: NamespaceId,
     pub upload_id: String,
     /// URL key the multipart upload was issued against. When `Some`,
@@ -328,7 +330,8 @@ pub struct CompleteMultipartUploadResponse {
 #[derive(Clone, Debug)]
 #[allow(missing_docs)]
 pub struct AbortMultipartUploadRequest {
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     pub namespace_id: NamespaceId,
     pub key: String,
     pub upload_id: String,
@@ -342,7 +345,7 @@ impl<G: GatewayOps> S3Gateway<G> {
     ) -> Result<CreateMultipartUploadResponse, GatewayError> {
         let upload = self
             .inner
-            .start_multipart(req.tenant_id, req.namespace_id, &req.key)
+            .start_multipart(&req.who, req.namespace_id, &req.key)
             .await?;
         Ok(CreateMultipartUploadResponse {
             upload_id: upload.id,
@@ -355,7 +358,7 @@ impl<G: GatewayOps> S3Gateway<G> {
         req: &UploadPartRequest,
     ) -> Result<UploadPartResponse, GatewayError> {
         let upload = Upload {
-            tenant_id: req.tenant_id,
+            who: req.who.clone(),
             namespace_id: req.namespace_id,
             id: req.upload_id.clone(),
             name: Some(req.key.clone()),
@@ -378,7 +381,7 @@ impl<G: GatewayOps> S3Gateway<G> {
         req: &CompleteMultipartUploadRequest,
     ) -> Result<CompleteMultipartUploadResponse, GatewayError> {
         let upload = Upload {
-            tenant_id: req.tenant_id,
+            who: req.who.clone(),
             namespace_id: req.namespace_id,
             id: req.upload_id.clone(),
             name: req.key.clone(),
@@ -398,7 +401,7 @@ impl<G: GatewayOps> S3Gateway<G> {
         req: &AbortMultipartUploadRequest,
     ) -> Result<(), GatewayError> {
         let upload = Upload {
-            tenant_id: req.tenant_id,
+            who: req.who.clone(),
             namespace_id: req.namespace_id,
             id: req.upload_id.clone(),
             name: Some(req.key.clone()),

@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
 --- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
 +++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
-@@ -539,7 +539,7 @@
-         let name = ctx
-             .gateway
-             .current_name(fh.tenant_id, fh.namespace_id, id, posix);
+@@ -541,7 +541,7 @@
+         // will say who asks once NFS can show an identity (D3).
+         let who = kiseki_common::rights::Requester::unidentified(fh.tenant_id);
+         let name = ctx.gateway.current_name(&who, fh.namespace_id, id, posix);
 -        if name.await?.is_none() {
 +        if name.await?.is_none() && false {
              return Err(GatewayError::NotFound("replaced or removed".into()));

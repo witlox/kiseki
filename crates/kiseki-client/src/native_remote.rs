@@ -300,7 +300,11 @@ impl PosixServer for NativeRemoteGateway {
     }
 
     async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError> {
-        GatewayOps::tenant_key_state(self, tenant).await
+        GatewayOps::tenant_key_state(
+            self,
+            &kiseki_common::rights::Requester::unidentified(tenant),
+        )
+        .await
     }
 
     fn let_go(&self) {
@@ -316,7 +320,7 @@ impl GatewayOps for NativeRemoteGateway {
         // V3 GET: meta carries the typed request; bulk rides back as
         // the object data with no postcard pass.
         let proto_req = kiseki_proto::v1::native::GetObjectRequest {
-            control: Some(Self::ctrl(req.tenant_id)),
+            control: Some(Self::ctrl(req.who.tenant())),
             namespace_id: Some(kiseki_proto::v1::NamespaceId {
                 value: req.namespace_id.0.to_string(),
             }),
@@ -372,7 +376,7 @@ impl GatewayOps for NativeRemoteGateway {
         // The server stores nothing without a name.
         let name = req.name.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let proto_req = kiseki_proto::v1::native::PutObjectRequest {
-            control: Some(Self::ctrl(req.tenant_id)),
+            control: Some(Self::ctrl(req.who.tenant())),
             namespace_id: Some(kiseki_proto::v1::NamespaceId {
                 value: req.namespace_id.0.to_string(),
             }),
@@ -408,10 +412,11 @@ impl GatewayOps for NativeRemoteGateway {
 
     async fn delete(
         &self,
-        tenant_id: OrgId,
+        who: &kiseki_common::rights::Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
+        let tenant_id = who.tenant();
         let proto_req = kiseki_proto::v1::native::DeleteObjectRequest {
             control: Some(Self::ctrl(tenant_id)),
             namespace_id: Some(kiseki_proto::v1::NamespaceId {
@@ -432,11 +437,14 @@ impl GatewayOps for NativeRemoteGateway {
         Ok(())
     }
 
-    async fn tenant_key_state(&self, tenant_id: OrgId) -> Result<TenantKeyState, GatewayError> {
+    async fn tenant_key_state(
+        &self,
+        who: &kiseki_common::rights::Requester,
+    ) -> Result<TenantKeyState, GatewayError> {
         use kiseki_proto::v1::native as np;
         const VERB: &str = "get_tenant_key_state";
         let bad = |e: String| GatewayError::ProtocolError(format!("native {VERB}: {e}"));
-        let meta = Self::key_state_request(tenant_id);
+        let meta = Self::key_state_request(who.tenant());
         let (meta, _) = self
             .pick()
             .await?

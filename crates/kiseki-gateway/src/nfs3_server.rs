@@ -1171,7 +1171,11 @@ mod tests {
             master_key,
         );
         let nfs_gw = NfsGateway::new(gw);
-        NfsContext::new(nfs_gw, tenant, ns)
+        NfsContext::new(
+            nfs_gw,
+            kiseki_common::rights::Requester::unidentified(tenant),
+            ns,
+        )
     }
 
     /// Build an XDR body for dispatch_nfs3 — the reader is positioned

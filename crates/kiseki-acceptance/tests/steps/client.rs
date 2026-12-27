@@ -309,10 +309,10 @@ async fn then_no_plaintext(_w: &mut KisekiWorld) {
     let plaintext = b"secret-data-must-not-leak";
     let resp = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: plaintext.to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -329,7 +329,7 @@ async fn then_no_plaintext(_w: &mut KisekiWorld) {
     // Read back — the gateway decrypts in-process.
     let read = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: resp.composition_id,
             offset: 0,
@@ -675,10 +675,10 @@ async fn then_fetch_encrypted(_w: &mut KisekiWorld) {
     .await;
     let resp = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"encrypted-on-wire".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -694,7 +694,7 @@ async fn then_fetch_encrypted(_w: &mut KisekiWorld) {
         .unwrap();
     let read = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: resp.composition_id,
             offset: 0,
@@ -739,10 +739,10 @@ async fn then_decrypt_inprocess(_w: &mut KisekiWorld) {
     let plain = b"plaintext-roundtrip-check";
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: plain.to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -758,7 +758,7 @@ async fn then_decrypt_inprocess(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -818,10 +818,10 @@ async fn then_no_plaintext_leak(_w: &mut KisekiWorld) {
     .await;
     let resp = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"no-leak-test".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -837,7 +837,7 @@ async fn then_no_plaintext_leak(_w: &mut KisekiWorld) {
         .unwrap();
     let read = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: resp.composition_id,
             offset: 0,
@@ -898,10 +898,10 @@ async fn then_ryw(_w: &mut KisekiWorld) {
     let data = b"read-your-writes-data";
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: data.to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -917,7 +917,7 @@ async fn then_ryw(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -988,10 +988,10 @@ async fn then_no_fuse_overhead(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"native-api".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1007,7 +1007,7 @@ async fn then_no_fuse_overhead(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -1041,10 +1041,10 @@ async fn then_lower_latency(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"sm".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1060,7 +1060,7 @@ async fn then_lower_latency(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -1093,10 +1093,10 @@ async fn then_buffer(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"buffer-contents".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1112,7 +1112,7 @@ async fn then_buffer(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -1191,10 +1191,10 @@ async fn then_plaintext_only_mem(_w: &mut KisekiWorld) {
     let secret = b"in-memory-only";
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: secret.to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1210,7 +1210,7 @@ async fn then_plaintext_only_mem(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -1244,10 +1244,10 @@ async fn then_encrypted_wire(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"wire-encrypted".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1549,10 +1549,10 @@ async fn then_decrypt_inprocess2(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"rdma-decrypt".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1568,7 +1568,7 @@ async fn then_decrypt_inprocess2(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -1614,10 +1614,10 @@ async fn then_pre_encrypted(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"pre-encrypted-wire".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1673,10 +1673,10 @@ async fn then_committed_durable(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"committed-durable".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1693,7 +1693,7 @@ async fn then_committed_durable(_w: &mut KisekiWorld) {
     // Read back — committed write is durable.
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -1737,10 +1737,10 @@ async fn then_others_unaffected(_w: &mut KisekiWorld) {
     // Client 2 can still use the gateway.
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"from-client2".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2090,10 +2090,10 @@ async fn then_serialized(_w: &mut KisekiWorld) {
     .await;
     let w1 = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"client-a".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2109,10 +2109,10 @@ async fn then_serialized(_w: &mut KisekiWorld) {
         .unwrap();
     let w2 = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"client-b".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2153,10 +2153,10 @@ async fn then_total_order(_w: &mut KisekiWorld) {
     .await;
     let w1 = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"first".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2172,10 +2172,10 @@ async fn then_total_order(_w: &mut KisekiWorld) {
         .unwrap();
     let w2 = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"second".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2191,7 +2191,7 @@ async fn then_total_order(_w: &mut KisekiWorld) {
         .unwrap();
     let r1 = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: w1.composition_id,
             offset: 0,
@@ -2202,7 +2202,7 @@ async fn then_total_order(_w: &mut KisekiWorld) {
         .unwrap();
     let r2 = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: w2.composition_id,
             offset: 0,
@@ -2236,10 +2236,10 @@ async fn then_no_write_loss(_w: &mut KisekiWorld) {
     .await;
     let w1 = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"write-a".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2255,10 +2255,10 @@ async fn then_no_write_loss(_w: &mut KisekiWorld) {
         .unwrap();
     let w2 = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"write-b".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2275,7 +2275,7 @@ async fn then_no_write_loss(_w: &mut KisekiWorld) {
     // Both must be readable.
     assert!(gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: w1.composition_id,
             offset: 0,
@@ -2286,7 +2286,7 @@ async fn then_no_write_loss(_w: &mut KisekiWorld) {
         .is_ok());
     assert!(gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: w2.composition_id,
             offset: 0,
@@ -2326,10 +2326,10 @@ async fn then_reads_ok(_w: &mut KisekiWorld) {
     .await;
     let wr = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"readable".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2345,7 +2345,7 @@ async fn then_reads_ok(_w: &mut KisekiWorld) {
         .unwrap();
     let rd = gw
         .read(kiseki_gateway::ops::ReadRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             composition_id: wr.composition_id,
             offset: 0,
@@ -2378,10 +2378,10 @@ async fn then_erofs(_w: &mut KisekiWorld) {
     .await;
     let result = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"should-fail".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -2651,10 +2651,10 @@ async fn then_quota_enforcement(_w: &mut KisekiWorld) {
     .await;
     let result = gw
         .write(WriteRequest {
-            tenant_id: tenant,
+            who: kiseki_common::rights::Requester::unidentified(tenant),
             namespace_id: ns,
             data: b"over-quota".to_vec(),
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,

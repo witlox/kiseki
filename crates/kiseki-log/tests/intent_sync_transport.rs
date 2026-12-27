@@ -427,8 +427,12 @@ fn a_member_fetches_the_payloads_it_lacks_and_does_not_count_until_then() {
             let holders = node.base_holders(shard, &[1, 2, 3]).await.unwrap();
             assert_eq!(holders, [1, 2].into(), "node 1 lacks none");
         }
+        // The repair can end between a read's look here and its question.
         let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]));
-        assert_eq!(one.await.unwrap(), None, "nothing to ask for");
+        assert_eq!(one.await.unwrap().as_deref(), Some(&b"seven"[..]));
+        stores[0].delete(&[7; 32]).unwrap();
+        let one = lacking.fetch_inline_payload(shard, ChunkId([7; 32]));
+        assert_eq!(one.await.unwrap(), None, "nobody is asked");
     });
 }
 

@@ -55,7 +55,14 @@ pub fn tenant() -> OrgId {
 pub fn nfs_ctx() -> (NfsContext<InMemoryGateway>, Arc<KeySwitch>) {
     let ns = NamespaceId(uuid::Uuid::from_u128(1));
     let (gw, switch) = gateway(ns);
-    (NfsContext::new(NfsGateway::new(gw), tenant(), ns), switch)
+    (
+        NfsContext::new(
+            NfsGateway::new(gw),
+            kiseki_common::rights::Requester::unidentified(tenant()),
+            ns,
+        ),
+        switch,
+    )
 }
 
 /// A gateway with `ns`, owned by [`tenant`], and its key switch.

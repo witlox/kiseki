@@ -54,16 +54,15 @@ async fn a_file_is_written_read_and_removed() {
     ));
 
     let written = client
-        .write(WriteRequest {
-            tenant_id: TENANT,
-            namespace_id: NS,
-            data: b"data".to_vec(),
-            ..WriteRequest::default()
-        })
+        .write(WriteRequest::new(
+            kiseki_common::rights::Requester::unidentified(TENANT),
+            NS,
+            b"data".to_vec(),
+        ))
         .await
         .unwrap();
     let read = |composition_id| ReadRequest {
-        tenant_id: TENANT,
+        who: kiseki_common::rights::Requester::unidentified(TENANT),
         namespace_id: NS,
         composition_id,
         offset: 0,
@@ -76,11 +75,12 @@ async fn a_file_is_written_read_and_removed() {
     // A file keeps its id when it is overwritten, over whatever protocol. S3
     // answers with the object's id, which is no way in (ADR-059 D1).
     let named = |data: &[u8]| WriteRequest {
-        tenant_id: TENANT,
-        namespace_id: NS,
-        data: data.to_vec(),
         name: Some("name".into()),
-        ..WriteRequest::default()
+        ..WriteRequest::new(
+            kiseki_common::rights::Requester::unidentified(TENANT),
+            NS,
+            data.to_vec(),
+        )
     };
     let file = client.write(named(b"longer")).await.unwrap().composition_id;
     let again = client.write(named(b"nfs")).await.unwrap().composition_id;

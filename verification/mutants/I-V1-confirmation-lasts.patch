@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 87af727e..f958342e 100644
+index 946e22b9..e241f075 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2304,7 +2304,7 @@ fn read_bound_ms(terms: StalenessTerms) -> u64 {
+@@ -2599,7 +2599,7 @@ fn read_bound_ms(terms: StalenessTerms) -> u64 {
      // promise that no confirmation is used longer than this (GH #540).
      let max = kiseki_log::member_watch::READ_CONFIRMATION_MAX.as_millis();
      kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, terms.has_hipaa)

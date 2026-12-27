@@ -1,11 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+index bb2f645b..a144879d 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -1172,7 +1172,7 @@
-         by: Option<[u8; 8]>,
+@@ -1305,7 +1305,7 @@ impl<G: GatewayOps> NfsContext<G> {
      ) -> Result<Asked, GatewayError> {
-         let before = self.unanswered().get(names).cloned();
+         let own = (self.who.clone(), names.clone());
+         let before = self.unanswered().get(&own).cloned();
 -        let before = before.filter(|u| u.is_recent() && u.by == by);
 +        let before = before.filter(|u| u.is_recent() && (u.by == by || true));
          let Some(Unanswered { change, sends, .. }) = before else {
-             self.unanswered().remove(names);
+             self.unanswered().remove(&own);
              return Ok(Asked::New);

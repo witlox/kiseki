@@ -19586,9 +19586,54 @@ Step 3 of ADR-059 is too much for one review. Each slice is a pull request with 
 | F11 low | two namings of one id at once: the second was told that the old one is still there | fixed |
 | F12 low | texts that were not true | fixed |
 
-**Mutants, all killed 2026-12-26:** `I-Acc2-` read-by-a-replaced-id, delete-by-a-replaced-id, stored-without-a-name, upload-without-a-name, key-taken-for-an-id, upload-under-another-key, part-under-another-key, halted-node-says-missing, renamed-object-missing, nameless-answers-at-once; `I-Acc10-` object-with-a-name-taken, renamed-object-taken, name-read-in-two-steps, link-taken, link-listed, list-of-a-node-that-lags, removed-on-a-node-that-lags, name-of-another-taken, content-type-lost, named-whatever-its-size, page-from-the-start, last-page-not-told, list-for-anybody, named-by-anybody, removed-by-anybody, removed-without-a-record; `I-A3-taken-name-is-told`; `halt-elsewhere-hides-a-name`. Ten older patches made again. `I-V2-gone-object-is-empty`, `I-V2-object-written-by-its-id` and `s3-identity-foreign-id-shows` removed: the code they changed is gone.
+**Mutants, all killed 2026-12-26:** `I-Acc2-` read-by-a-replaced-id, delete-by-a-replaced-id, upload-without-a-name, key-taken-for-an-id, upload-under-another-key, part-under-another-key, halted-node-says-missing, renamed-object-missing, nameless-answers-at-once; `I-Acc10-` object-with-a-name-taken, renamed-object-taken, name-read-in-two-steps, link-taken, link-listed, list-of-a-node-that-lags, removed-on-a-node-that-lags, name-of-another-taken, content-type-lost, named-whatever-its-size, page-from-the-start, last-page-not-told, list-for-anybody, named-by-anybody, removed-by-anybody, removed-without-a-record; `I-A3-taken-name-is-told`; `halt-elsewhere-hides-a-name`. Ten older patches made again. `I-V2-gone-object-is-empty`, `I-V2-object-written-by-its-id` and `s3-identity-foreign-id-shows` removed: the code they changed is gone.
+
+(`stored-without-a-name` was among them until slice b, where the gateway itself refuses a write without a name; `I-Acc2-write-without-a-name` has its place.)
 
 **Owed, seen on the way:** native `HeadObject` answers size 0 for every object (it is the length of a read of 0 bytes, and `ReadResponse` has no size); older than this slice.
+
+**Slice b, what was decided while building it (architect defaults):**
+
+- *The requester has the tenant in it* (`kiseki_common::rights::Requester`), so an operation takes one thing that says who asks, and the tenant can't be another one's than the identity's.
+- *Where it is made:* in the listeners of S3, NFS, the pNFS data server, the native service and the admin's calls for objects without a name. All of them make one **without an identity** today: no surface can show one before steps 4 to 9. So nothing that a client sees changes in this slice.
+- *The gate* `verification/requester-table.py` holds D6 against the code: 135 operations of `GatewayOps`, S3, the native service, NFSv4 and NFSv3 have a row, and nothing but a listener makes a requester, in as many places as were looked at. (It found six places in the first build where a request would have lost who asked, and clippy a seventh, in a listener; since then it counts.) The review found ways round it, which are closed. D6 has a second table with the code's names for that. The client library is not looked at: what it says there is not sent.
+- *Bytes that the server holds back* (D6) belong to one requester at a time. A write of another one has what is there stored first, as a change of whoever wrote it. That is stricter than D6, which asks for it only where the ranges touch, and simpler: a refusal takes nobody else's bytes with it, and no ranges have to be kept by requester. The cost is one flush each time that the writer of a file changes. Two people who write to one file in turns pay it; processes of one job have one identity and don't.
+- *The memory of changes without an answer* (rename, remove) is per requester, as D6 says.
+- *Work of the node itself* (storing what is old, making room) stores each file as its writer.
+- *What is handed over* is stored as for anybody who did not write it: if the file was stored elsewhere since, the old writes are dropped, and the verifier tells their client. Only a COMMIT of the writer lays them over the newer file.
+- *A COMMIT for what somebody else wrote* stores it, and a refusal of theirs is not its answer. "Ask again" is, because one client can send for two people.
+- *A stable write or a cut whose answer was lost*, sent again after somebody else began to write, is found and not made twice.
+
+**Adversary review of slice b (2026-12-26, read only): 14 findings. No new harm that a client can meet today, since nobody can show an identity yet.** "Latent" is what would begin with identities.
+
+| # | Finding | Outcome |
+|---|---|---|
+| F1 high, latent | a write of somebody who had gone was laid over what another node had stored since, when a third one wrote | fixed, tests `a_write_left_behind_does_not_undo_a_newer_one`, `a_commit_does_not_lay_somebody_elses_old_write_over_a_newer_one` |
+| F2 medium, latent | a COMMIT answered with the refusal of what somebody else wrote; and no call says who asks for a COMMIT | the first fixed, test `a_commit_does_not_answer_with_somebody_elses_refusal`; the second is **slice e's** |
+| F3 medium, latent | a cut sent again after somebody else wrote was made twice | fixed, test `a_repeated_cut_leaves_what_was_written_since` |
+| F4 medium, latent | six native calls made a requester and threw it away; some answers of S3 and NFS ask nobody | the six say so (`enforce_tenant`), the gate counts them, and the compiler warns of the next one; the judgement is **slice e's**, list below |
+| F5 medium, latent | the server's own looks (is a directory empty, the old bytes under a partial write, the list of what has no name) go through calls that will be judged for the asker | **slice e** |
+| F6 medium, latent, old | who started an upload is not kept | **slice e** |
+| F7 medium, latent, old | the tenant's admin is made as nobody, and D3 says that they are somebody | **slice e**, and the wrong comment is gone |
+| F8 medium | the gate could be passed in several ways | closed: any other way to make a requester (constructor, trait, derive, second name for the type), every kind of S3 route, a requester that may be missing, the data server's operations. Left, and said in the gate: the framed TCP listener's calls outside the service definition, and methods of the gateway beside the trait |
+| F9 medium, old | the name of an upload was in a trace in clear (I-L7) | fixed |
+| F10 low, latent, old | sending a client's whole request on to the leader is still in the code; D3 says that it is removed | **slice e** removes it |
+| F11 low, latent | a refreshed token with other groups is another requester, so a repeated request is not known | **step 5**: the memory goes by issuer and subject |
+| F12 low, latent, old | the memory of a repeated exclusive CREATE, MKDIR and SYMLINK is per tenant and by the client's key | **step 5**: the requester goes into the mark |
+| F13 low, latent | a writer that waits for memory can lose its place when it hands over somebody else's buffer | **owed**, costs time only |
+| F14 low, latent | the data server takes the tenant from the handle, not from its connection | **step 8**, which gives that connection an identity |
+
+**What slice e has to ask besides `GatewayOps`** (F2, F4 to F7 and F10): COMMIT and Fsync; an unstable WRITE when it arrives, before anything is stored for it; ACCESS; `AcquireLease`, `RenewLease`, `ReleaseLease` with the holder; `FetchDek`, `BatchFetchDek`; `GetTopology`, HeadBucket, ListBuckets, DeleteBucket; the starter of an upload, sealed; the tenant's admin as a requester of their own; the server's own looks apart from the client's; a request is never sent on whole.
+
+**Mutants of slice b, all killed 2026-12-26:** `I-Acc2-` another-ones-refusal-told, buffer-of-nobody, commit-for-another-as-its-writer, handed-over-buffer-grows, late-change-is-everybodys, late-change-lasts, left-behind-undoes-a-newer-one, next-cut-taken-for-the-last, refused-write-stops-others, repeated-cut-made-twice, stored-as-who-asks, unanswered-is-everybodys, write-without-a-name, writers-share-a-buffer.
+
+About 75 older patches no longer applied, were made again and run again. That found four rules without a test that sees them, and each has one now: an upload completed under a name that it was not started for as its first try; a name that changes while it is looked up (`name_that_leads`, tested without a race); and two whose test had been left out of the run by mistake. `I-V2-layout-of-an-unnamed-object` is gone with its code: what an open handle leads to has a name, since slice a, so a layout asked for that twice.
+
+**What slice b's first CI run found (2026-12-27, BDD run 52027817817 and the unit tests of PR #627).** Two scenarios and two tests failed:
+- *I-SF5, an old race.* A read that found a small object's bytes missing asked another member only while this node was marked as lacking some. If the repair fetched them and took the mark away between the look and the question, the read answered 500 for an object that was there. The node now looks once more. The log's test had the wrong answer as the expected one; corrected, it failed before the fix. Mutant `I-SF5-no-second-look`, killed.
+- *The scenario of a 10 KB file over NFSv4* named its file `""`. The client dropped the name of an upload until slice b and passes it on now, and the server refuses an empty one. The scenario gives a name.
+- *`an_object_that_is_being_renamed_has_a_name`* hung on a machine with four cores or fewer: its four askers never gave up their threads. They do now.
+- *`concurrent_barriers_coalesce_into_fewer_fsyncs`* needed threads to overlap by luck. It now makes them wait for one fsync, and expects exactly one. Mutant `fsync-for-each-barrier`, killed.
 
 ### Owner decision, 2026-12-26: a dead node can be forced out, by two operators
 

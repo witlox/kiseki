@@ -2832,7 +2832,11 @@ mod tests {
             master_key,
         );
         let nfs_gw = NfsGateway::new(gw);
-        NfsContext::new(nfs_gw, tenant, ns)
+        NfsContext::new(
+            nfs_gw,
+            kiseki_common::rights::Requester::unidentified(tenant),
+            ns,
+        )
     }
 
     fn test_sessions() -> SessionManager {
@@ -4384,7 +4388,7 @@ mod tests {
     async fn compound_reply(ops: &[u32]) -> Vec<u8> {
         let ctx = NfsContext::new(
             NfsGateway::new(FloorRefusingGateway),
-            OrgId(uuid::Uuid::nil()),
+            kiseki_common::rights::Requester::unidentified(OrgId(uuid::Uuid::nil())),
             NamespaceId(uuid::Uuid::from_u128(1)),
         );
         let mut w = XdrWriter::new();

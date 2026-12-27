@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use kiseki_common::ids::OrgId;
+use kiseki_common::rights::Requester;
 use zeroize::Zeroizing;
 
 use crate::s3_auth::{AccessKeyStore, AuthError, SignedBody};
@@ -72,8 +73,8 @@ impl PeerTenant {
 /// Whose a request is, and what its signature says of the body.
 #[derive(Clone, Debug)]
 pub struct Caller {
-    /// The tenant that the handlers act for.
-    pub tenant: OrgId,
+    /// Whom the handlers act for.
+    pub who: Requester,
     signed: Option<(String, SignedBody)>,
     /// The request came over TLS.
     over_tls: bool,
@@ -134,7 +135,7 @@ impl S3Access {
         let keys = match self {
             Self::Everybody(tenant) => {
                 return Ok(Caller {
-                    tenant: *tenant,
+                    who: Requester::unidentified(*tenant),
                     signed: None,
                     over_tls: peer.is_some(),
                 })
@@ -149,7 +150,8 @@ impl S3Access {
                 "the request has no signature and no tenant's certificate",
             ))?;
             return Ok(Caller {
-                tenant,
+                // A certificate names a tenant and nobody in it (ADR-059 D3).
+                who: Requester::unidentified(tenant),
                 signed: None,
                 over_tls,
             });
@@ -163,7 +165,8 @@ impl S3Access {
             ));
         }
         Ok(Caller {
-            tenant,
+            // As an access key does (ADR-058).
+            who: Requester::unidentified(tenant),
             signed: Some((id.to_owned(), body)),
             over_tls,
         })
@@ -179,7 +182,7 @@ impl S3Access {
             return Ok(());
         };
         match keys.find(id).await? {
-            Some((_, tenant)) if tenant == caller.tenant => Ok(()),
+            Some((_, tenant)) if tenant == caller.who.tenant() => Ok(()),
             _ => Err(AuthError::UnknownAccessKey.into()),
         }
     }
@@ -195,7 +198,7 @@ impl Caller {
     /// The tenant if the request showed whose it is, for a metric.
     #[must_use]
     pub fn known_as(&self) -> Option<OrgId> {
-        (self.over_tls || self.signed.is_some()).then_some(self.tenant)
+        (self.over_tls || self.signed.is_some()).then_some(self.who.tenant())
     }
 
     /// Whether the request came over TLS (ADR-058 D3): what this connection
