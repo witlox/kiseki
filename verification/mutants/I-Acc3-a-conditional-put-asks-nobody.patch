@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -319,7 +319,8 @@
+                     // Confirmed unknown: the answer `create` gives without a condition.
+                     return Err(no_namespace(namespace));
+                 }
+-                self.may_store(&req.who, namespace, name, condition).await
++                let _ = name;
++                Ok(RightsNote::default())
+             }
+             // A name that is a directory's is judged by this, too.
+             (None, Some(name)) => {

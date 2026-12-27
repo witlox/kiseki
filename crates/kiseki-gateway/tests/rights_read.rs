@@ -34,6 +34,12 @@ fn lets(whom: Who, rights: &[Right]) -> Entry {
     }
 }
 
+/// This list, and Alice may make things.
+fn kept(mut list: Vec<Entry>) -> Arc<Kept> {
+    list.push(makes("alice"));
+    Kept::stored(list)
+}
+
 /// Anyone gets as far as a name. What they may do there, a list has to say.
 fn through() -> Entry {
     lets(Who::Anyone, &[Right::Pass])
@@ -92,7 +98,7 @@ fn denied<T: std::fmt::Debug>(answer: Result<T, GatewayError>) {
 #[tokio::test]
 async fn who_has_no_right_to_an_object_does_not_learn_of_it() {
     let cluster = Cluster::new();
-    let gw = cluster.live(&Kept::stored(vec![through()]));
+    let gw = cluster.live(&kept(vec![through()]));
     let [alice, bob] = ["alice", "bob"].map(person);
     let id = made(&gw, &alice, "f").await;
     for whom in [&bob, &Requester::unidentified(TENANT)] {
@@ -119,7 +125,7 @@ async fn who_has_no_right_to_an_object_does_not_learn_of_it() {
 async fn who_may_list_a_directory_is_told_no() {
     let cluster = Cluster::new();
     let list = vec![through(), lets(who("bob"), &[Right::List])];
-    let gw = cluster.live(&Kept::stored(list));
+    let gw = cluster.live(&kept(list));
     let [alice, bob] = ["alice", "bob"].map(person);
     let id = made(&gw, &alice, "f").await;
     for surface in SURFACES {
@@ -157,10 +163,7 @@ async fn a_way_that_is_shut_hides_what_is_behind_it() {
 #[tokio::test]
 async fn an_id_is_judged_by_the_name_it_has_now() {
     let cluster = Cluster::new();
-    let gw = cluster.live(&Kept::stored(vec![lets(
-        Who::Every,
-        &[Right::Pass, Right::Read],
-    )]));
+    let gw = cluster.live(&kept(vec![lets(Who::Every, &[Right::Pass, Right::Read])]));
     let [alice, bob] = ["alice", "bob"].map(person);
     let id = made(&gw, &alice, "f").await;
     assert!(read(&gw, &bob, id, ReadSurface::Object).await.is_ok());
@@ -226,7 +229,7 @@ async fn an_object_without_a_list_has_what_it_would_inherit() {
 #[tokio::test]
 async fn nothing_is_answered_when_the_rights_are_not_known() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![lets(Who::Every, &[Right::Pass, Right::List])]);
+    let rights = kept(vec![lets(Who::Every, &[Right::Pass, Right::List])]);
     let gw = cluster.live(&rights);
     let alice = person("alice");
     let id = made(&gw, &alice, "f").await;
@@ -284,7 +287,7 @@ async fn a_node_that_is_behind_does_not_answer() {
 async fn who_may_only_write_changes_a_part_of_a_file() {
     let cluster = Cluster::new();
     let bobs = lets(who("bob"), &[Right::List, Right::Write]);
-    let gw = Arc::new(cluster.live(&Kept::stored(vec![through(), bobs])));
+    let gw = Arc::new(cluster.live(&kept(vec![through(), bobs])));
     let [alice, bob] = ["alice", "bob"].map(person);
     made(&gw, &alice, "f").await;
     let bobs = NfsContext::new(NfsGateway::new(Arc::clone(&gw)), bob, NS);
@@ -301,7 +304,7 @@ async fn who_may_only_write_changes_a_part_of_a_file() {
 async fn a_delete_does_not_look_as_a_reader_does() {
     let cluster = Cluster::new();
     let list = vec![through(), lets(who("bob"), &[Right::Delete])];
-    let gw = cluster.live(&Kept::stored(list));
+    let gw = cluster.live(&kept(list));
     let [alice, bob] = ["alice", "bob"].map(person);
     made(&gw, &alice, "f").await;
     assert_eq!(gw.lookup_object_by_name(&bob, NS, "f").await.unwrap(), None);
@@ -317,7 +320,7 @@ async fn a_delete_does_not_look_as_a_reader_does() {
 #[tokio::test]
 async fn an_nfs_read_finds_a_file_that_is_replaced_meanwhile() {
     let cluster = Cluster::new();
-    let rights = Kept::stored(vec![lets(Who::Every, &[Right::Pass, Right::Read])]);
+    let rights = kept(vec![lets(Who::Every, &[Right::Pass, Right::Read])]);
     let gw = Arc::new(cluster.live(&rights));
     let alice = person("alice");
     made(&gw, &alice, "f").await;
@@ -338,7 +341,7 @@ async fn an_nfs_read_finds_a_file_that_is_replaced_meanwhile() {
 #[tokio::test]
 async fn a_foreign_namespace_is_listed_as_one_that_is_not_there() {
     let cluster = Cluster::new();
-    let gw = cluster.live(&Kept::stored(vec![lets(
+    let gw = cluster.live(&kept(vec![lets(
         Who::Anyone,
         &[Right::Pass, Right::List, Right::Read],
     )]));
@@ -383,7 +386,7 @@ const ACCESS: u32 = 13;
 async fn an_nfs_client_is_told_that_it_may_not_read() {
     let cluster = Cluster::new();
     let bobs = lets(who("bob"), &[Right::List]);
-    let gw = Arc::new(cluster.live(&Kept::stored(vec![through(), bobs])));
+    let gw = Arc::new(cluster.live(&kept(vec![through(), bobs])));
     let [alice, bob] = ["alice", "bob"].map(person);
     made(&gw, &alice, "f").await;
     let bobs = NfsContext::new(NfsGateway::new(Arc::clone(&gw)), bob, NS);

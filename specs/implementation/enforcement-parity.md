@@ -19888,3 +19888,52 @@ Of e3b (architect defaults, 2026-12-27):
 The review also found that ADR-059 speaks of a restore that is not built. The ADR says so now.
 
 *Mutants (2026-12-27).* 23 of the fixes of both reviews, all killed. 43 older ones no longer applied to the moved code: 42 are written anew, one is gone with its code (`I-Acc3-mount-creates-for-writing-unasked`). Of those, `I-V2-creator-told-it-exists` survived: no test had the first try of a CREATE get into the log while the second one is being made on another node. One does now, at each moment at which the second try asks for the rights.
+
+**e4b, object writes ask (2026-12-27, implementer).** A PUT, a native write and a completion ask the rights barrier beside the sealing (`mem_gateway/seal.rs`), then look once, and a refusal gives up the references that sealing took on chunks that were there already. A chunk that was not there is left alone: somebody else can have stored it since.
+- *Architect defaults, in ADR-059 D6 and D7:* a PUT that is to make something only (`If-None-Match: *`) asks for `add`, any other condition asks as a PUT does; a refused PUT is always 403; an upload is its starter's, by issuer and subject and not by groups; a part or an abort is judged by what the node has, and the barrier is asked before a no.
+- *A PUT on a node that is behind answers 503.* It took one before.
+- *The rights barrier takes the place of the POSIX floor* for a PUT into a namespace with directories. It gives what that floor was there for: that the name is not a directory, as of all that was acknowledged before.
+- `bind_object_name` is gone. Nothing but tests called it, and it gave a name to whatever it was told.
+- *Uploads are in the memory of one node*, so who started one is not sealed. Once they are stored it has to be (D6).
+- *Owed, low:* to judge the headers of a PUT before its body arrives (D7).
+- *Owed, low:* a write that the log refuses leaks its references, as before. The part before the log is closed.
+
+**e4b, adversary review (2026-12-27): nothing Critical or High, no write that is not judged**
+
+| Finding | What it was | Outcome |
+|---|---|---|
+| F1 medium | a PUT to a bucket that nobody has was answered 503 for ever, and one to a bucket of another tenant 404. That told the two apart (`I-T1`), and `s3-api.feature` promises 404. The tests had a gateway without a log, or a condition | fixed: a namespace that this node does not know is asked of the control plane, as for a PUT with a condition. Both are 404 with the same words, and a bucket that was made on another node just now takes the PUT |
+| F2 low to medium | a completion that is sent again is judged again, but sent what the first try had sealed: the list and the positions of the first judgement | fixed: if it is judged by something else, the first try is given up in the log, and the completion is a new write once that is decided. Until then the answer is 503 |
+| F3 low | without the decrypt cache a refused small PUT left its bytes in the small store, and nothing takes them out | fixed: they are stored when the answer is there |
+| F4 low | references that the sealing took were lost if a later piece could not be sealed or the client went away | fixed: they are given back whichever way the write ends, up to the moment when the log may have it. What is still owed: a write that the log refuses |
+| F5 low | whoever started an upload and lost the right could not abort it, and nobody else can | changed (*architect default*): the starter may always abort. That takes away only what they sent |
+| F6 low | the ADR says that the barrier starts with the headers. It starts beside the sealing, when the body is there | the ADR is corrected, with the measurement (D7, "Measured as built"): median +22 to +26 % with 8 writers and 3.6 times with 64; 28 to 37 % fewer writes per second. An earlier start would gain nothing for a small body |
+| F7 test gap | no test held that a PUT or a completion says what it was judged by | test and mutant added |
+
+**Read ahead for e5 (2026-12-27, from the code, nothing built)**
+
+- **S3 buckets are known per process.** `s3_server.rs` keeps a map that only a CreateBucket on the same node and in the same life fills. HeadBucket and ListBuckets answer from it, so on another node, or after a restart, a bucket that is there is reported missing. **DeleteBucket takes the name out of the map, answers 204, and removes nothing.** ADR-059 D6 says of it "it is empty (as today)"; nothing looks at that today.
+- *Consequence:* these operations cannot be judged on that map. e5 answers them from the control plane's namespaces, and the map goes. A removal of a namespace is not a command there yet. e5 either builds it or answers DeleteBucket as not implemented; it does not go on answering 204.
+- A lease names a 64-bit inode and an holder text that comes from the tenant, not from who asks. e5 names the file by its handle and the holder by the requester. A lease that somebody else holds tells its holder's name: only to who may see the file.
+- `new_namespace` (who may make one, and its first list) is answered by the server and asked by nobody.
+
+**`make` found one more (2026-12-27).** A gateway without a shard map asked its one shard, was told that the key is not in its range, and waited a second for a map that nobody would send. The answer was then "does not know the outcome", of a write that was never sent (scenario ADV-033-3). The shard's refusal is the answer now, at once, as it already was behind the append. With a map, a wait that ends without one says that this node does not know yet which shard has the name. Mutant `ADV-033-3-waits-for-a-map-that-never-comes`.
+
+**Verdicts after e4b (2026-12-27): `I-Acc2`, `I-Acc3` and `I-Acc5` stay UNBUILT.** Each of them speaks of every answer, every creation and removal, and every refusal, and e5 has the last of these: who may make a namespace, DeleteBucket, and what a lease tells. WIRED now would be a claim with known gaps. They are decided after e5.
+
+**Design of e5 (architect, 2026-12-27; from the code).** Two parts, each with its review.
+
+| | What | Default taken |
+|---|---|---|
+| e5a | **A namespace is made with its first list.** `ensure_namespace` asks `RightsSource::new_namespace`; a no is `AccessDenied`. The list and the bucket's name go in with the namespace, in one new command at the end of `ControlCommand` (an existing variant gets no field) | the name is tenant data (`I-Acc8`, `I-L7`), so it is sealed as names are. Its id is a hash of the name, so nothing else can tell it: a namespace made before this, or not over S3, is not in ListBuckets, and HeadBucket finds it |
+| e5a | **HeadBucket and ListBuckets** answer from the control plane, confirmed as for a read. The map per process goes | to see one, the requester has an identity, or `anyone` has an entry in its list (D6). Anybody else: 404, and it is left out |
+| e5a | **DeleteBucket** needs `delete` on the namespace | then 501. To remove a namespace, every shard has to agree that it is empty and take no write from then on, as in a merge. That is work of its own, and owed. 204 for nothing done is worse than a no |
+| e5a | a bucket that is there already | 409 to whoever asks for it, of whichever tenant, as today. That tells that the name is taken, which S3 cannot avoid with names that all tenants share |
+| e5b | **Leases** name a file, by its handle, and the requester as holder. `read` for a shared, `write` for an exclusive one; to renew one, both that and to hold it; to release it, to hold it | the holder's name is told to nobody. Who asks learns that it is held, and for how long |
+| e5b | **The tenant's admin is a requester of their own:** `rights` everywhere by office, nothing else (`I-Acc10`). `unnamed name` gives the object the list that the directory hands down, without an entry for a maker | |
+| e5b | **A request is never sent on whole** (F10): the way in `write_with_forwarding` goes | the client of a node that cannot write is told where the leader is, or gets 503 |
+| e5b | GetTopology is judged as HeadBucket. The gate `requester-table` demands that each operation asks; the notice in `rights set` goes | |
+
+**Owed from e4b:** the loop of a shard's Raft group waits for the disk at each append, and the rights barrier waits behind it. With 64 writers of 4 KiB a PUT takes 21 ms instead of 6. This raises the priority of "speed of the Raft log" on the owed list: first after the rights are complete (*architect default*).
+
+**The map's line references have drifted (found 2026-12-27, older than 2026-12-24).** The row of `I-L2` said that writes go through `put_intent_and_fan` at a line that spoke of tenant keys, and so did every state of `main` back to #574. The gate `lemma-obligations` checks that a cited file is there, not what the line says, and a remap from a wrong state carries a wrong line on faithfully. Two references are corrected here. *Next, as a PR of its own before e5:* caller evidence names the call (`path:line` with the text that has to be there), the gate reads the line, and each reference is looked up once more. No verdict rests on a line number alone: each has its test and its mutant, which run.

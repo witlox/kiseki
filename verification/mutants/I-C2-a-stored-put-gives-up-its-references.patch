@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5768,8 +5768,6 @@
+                 })?;
+             }
+             self.observe_put_phase("chunk_write", chunk_write_started.elapsed());
+-            // From here on the log may have it.
+-            hits.keep();
+             let keep_whole = || {
+                 let (data, keys) = (&req.data, &chunk_keys);
+                 self.keep_whole(relied_since, &landed, data, keys, &master_key, &pool)

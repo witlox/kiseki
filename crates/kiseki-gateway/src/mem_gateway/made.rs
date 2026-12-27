@@ -1,19 +1,17 @@
 //! The rights list of what is made, and of what moves (ADR-059 D5, `I-Acc7`).
 
 use std::sync::Arc;
-use std::time::Instant;
 
-use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{inherited, made_by, Entry, Requester, Source};
 use kiseki_composition::look::Look;
 use kiseki_composition::node::NameCondition;
-use kiseki_composition::rights::{RightsNote, StoredList};
+use kiseki_composition::rights::StoredList;
 
 use super::changes::Allowed;
 use super::judge::Judge;
 use super::rights::{NamespaceNow, RightsSource};
-use super::{gateway_read_retry_budget, InMemoryGateway};
+use super::InMemoryGateway;
 use crate::error::GatewayError;
 
 fn stored(list: &[Entry]) -> Result<Option<StoredList>, GatewayError> {
@@ -96,42 +94,5 @@ impl InMemoryGateway {
             .rights_source
             .write()
             .lock_or_die("mem_gateway.rights_source") = Some(source);
-    }
-
-    /// What a Create of `name` says of the thing's rights, see [`list_at`]. A write of
-    /// an object is not judged yet: that comes with slice e4b.
-    pub(super) async fn rights_of_new(
-        &self,
-        who: &Requester,
-        namespace: NamespaceId,
-        name: &str,
-        directory: bool,
-        condition: NameCondition,
-    ) -> Result<RightsNote, GatewayError> {
-        let Some((now, look)) = self.looked_at(who.tenant(), namespace, name).await? else {
-            return Ok(RightsNote::default());
-        };
-        Ok(RightsNote {
-            list: list_at(who, &now, &look, directory, condition)?,
-            ..RightsNote::default()
-        })
-    }
-
-    /// The namespace's rights, and what is at `name` and above it. `None`: lists are
-    /// not written down now.
-    async fn looked_at(
-        &self,
-        tenant: OrgId,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> Result<Option<(NamespaceNow, Look)>, GatewayError> {
-        let counts = self.what_counts(tenant, namespace).await?;
-        let counts = counts.filter(|counts| !unwritten(&counts.now));
-        let Some(counts) = counts else {
-            return Ok(None);
-        };
-        let until = Instant::now() + gateway_read_retry_budget();
-        let look = self.look(&counts, name, until).await?;
-        Ok(Some((counts.now, look)))
     }
 }

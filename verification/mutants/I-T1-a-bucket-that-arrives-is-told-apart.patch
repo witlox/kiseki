@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -350,7 +350,7 @@
+                 };
+                 // It may have been made on another node just now. If not, the answer is
+                 // that of another tenant's namespace (I-T1).
+-                if !here() && (!self.await_floor_of_now(namespace).await? || !here()) {
++                if !here() && (!self.await_floor_of_now(namespace).await?) {
+                     return Err(no_namespace(namespace));
+                 }
+                 self.rights_to_store(&req.who, namespace, name, condition)

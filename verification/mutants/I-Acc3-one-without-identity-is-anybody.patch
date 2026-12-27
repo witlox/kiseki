@@ -1,0 +1,12 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -92,8 +92,7 @@
+     pub fn is_who(&self, other: &Self) -> bool {
+         let same = match (&self.identity, &other.identity) {
+             (Some(a), Some(b)) => a.issuer == b.issuer && a.subject == b.subject,
+-            (None, None) => true,
+-            _ => false,
++            _ => true,
+         };
+         self.tenant == other.tenant && same
+     }

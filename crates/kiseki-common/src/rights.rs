@@ -86,6 +86,18 @@ impl Requester {
         self.tenant_admin
     }
 
+    /// Whether `other` is a request of the same one: of the same identity, whatever
+    /// groups the provider names today, or neither has one.
+    #[must_use]
+    pub fn is_who(&self, other: &Self) -> bool {
+        let same = match (&self.identity, &other.identity) {
+            (Some(a), Some(b)) => a.issuer == b.issuer && a.subject == b.subject,
+            (None, None) => true,
+            _ => false,
+        };
+        self.tenant == other.tenant && same
+    }
+
     /// Whom the provider vouched for.
     #[must_use]
     pub fn identity(&self) -> Option<&Identity> {

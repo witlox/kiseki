@@ -1,11 +1,12 @@
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5140,7 +5140,7 @@
-         let known = if named && !decoupled {
-             // As a delete: that PUT may be on a shard this node has not heard of.
-             self.await_floor_of_now(req.namespace_id).await?
--        } else if named && self.may_have_directories(req.namespace_id)? {
-+        } else if named && false {
-             self.await_posix_read_floor(req.namespace_id).await?
-         } else {
-             true
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -353,8 +353,7 @@
+                 if !here() && (!self.await_floor_of_now(namespace).await? || !here()) {
+                     return Err(no_namespace(namespace));
+                 }
+-                self.rights_to_store(&req.who, namespace, name, condition)
+-                    .await
++                self.may_store(&req.who, namespace, name, condition).await
+             }
+             (None, None) => Ok(RightsNote::default()),
+         }

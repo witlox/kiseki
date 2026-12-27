@@ -1,11 +1,12 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/rights.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/rights.rs
-@@ -103,7 +103,7 @@
+@@ -218,7 +218,8 @@
          };
-         let what = "ADR-059: rights barrier";
-         self.await_applied(shard, deadline, what, ask).await?;
--        Ok(!gone.into_inner())
-+        Ok(!gone.into_inner() || true)
+         self.await_applied(shard, deadline, RIGHTS_BARRIER, ask)
+             .await?;
+-        Ok(gone.into_inner().lock_or_die("rights.gone"))
++        let _ = gone; // MUTANT
++        Ok(None)
      }
  
      /// A shard was split or merged, and this node's map does not say so.

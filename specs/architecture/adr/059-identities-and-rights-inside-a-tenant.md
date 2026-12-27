@@ -334,7 +334,8 @@ or not.
 | times, size as in truncate | | SETATTR | `write` | `write` on the name |
 | read the list | GetObjectAcl | ACL attribute, native verb | `read` on the object, or `rights` | the same right, on the name |
 | change the list, mode, owner | | SETATTR, native verb | `rights` on the object | `rights` on the name |
-| upload a part, abort, list parts | UploadPart, Abort, ListParts | PutPart, AbortMultipart | what completing it needs, and that the requester started it; of an unidentified one any other unidentified request may go on | as completing it |
+| upload a part, list parts | UploadPart, ListParts | PutPart | what completing it needs, and that the requester started it; of an unidentified one any other unidentified request may go on | as completing it |
+| abort an upload | Abort | AbortMultipart | that the requester started it, and nothing else: it takes away only what they sent | for somebody else there is no such upload |
 | lock | | LOCK, LOCKU, LOCKT | `read` for a shared lock, `write` for an exclusive one | the same right, on the name |
 | renew or give back a lease, a lock or a layout | | RenewLease, ReleaseLease, LAYOUTRETURN, CLOSE, LAYOUTCOMMIT | that the requester holds it; to renew it, also what getting it needs | as getting it |
 | the namespace's list and policy | Get/Put/DeleteBucketPolicy | native verb, `kiseki-admin` | `rights` on the namespace | `rights` on the root |
@@ -351,13 +352,14 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` `AcquireLease` `FetchDek` `BatchFetchDek` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
 | attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` `file_rights` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` `Access` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
 | names | `list` `list_named` `list_files` `list_directory` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
-| new object | `write` `write_with_forwarding` `create_node` `bind_object_name` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
+| new object | `write` `write_with_forwarding` `create_node` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
 | new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `Fsync` `AcquireLease` | `WRITE` `COMMIT` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` `COMMIT` |
 | remove | `delete` `delete_by_name` `change_name` | `delete_or_abort` | `DeleteObject` `Unlink` `Rmdir` | `REMOVE` | `REMOVE` `RMDIR` |
 | rename | `change_name` | | `RenameWithinShard` | `RENAME` | `RENAME` |
 | times, size as in truncate | `write` | | `Setattr` | `SETATTR` | `SETATTR` |
-| upload a part, abort, list parts | `upload_part` `abort_multipart` | `put_or_upload_part` `delete_or_abort` | `PutPart` `AbortMultipart` | | |
+| upload a part, list parts | `upload_part` | `put_or_upload_part` | `PutPart` | | |
+| abort an upload | `abort_multipart` | `delete_or_abort` | `AbortMultipart` | | |
 | lock | | | | `LOCK` | |
 | renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `CLOSE` `LAYOUTRETURN` | |
 | make a namespace | `ensure_namespace` | `create_bucket` | | | |
@@ -451,7 +453,16 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
   first and answers as it did then. Otherwise a second DELETE would be refused, since what
   is gone gives nobody a right. The memory of what was done is kept per requester, not
   per tenant.
-- An upload is judged when it starts and again when it is completed.
+- An upload is judged when it starts and again when it is completed. A part
+  is judged by what the node has at hand; if that says no, the barrier is asked, and only
+  its no is an answer. A completion that is sent again is judged again. If it is judged by
+  something else than the try before it, that try is given up first, since what it says of
+  rights was sealed with it. **An upload is its starter's**: the same issuer and subject,
+  whatever groups the token names by then, or both without an identity. To everybody else
+  there is no such upload.
+- **A PUT under a condition.** "Only if nothing has the name" can only make something, so it
+  asks for `add`, whatever is there, and whoever may `add` learns that the name is taken.
+  Any other condition asks as a plain PUT does. The answer to a refused PUT is always 403.
 
 **A refusal** (`I-Acc5`) is told to whoever may know that the thing is there: who may
 `read` it, `list` the dir of what refused, or `pass` it if it is a directory. S3: 403 `AccessDenied`; POSIX: `EACCES`.
@@ -548,7 +559,11 @@ references are given up if the answer is no, as a write that failed for another 
 does today. So what a right that is withdrawn while a long
 upload runs still permits is one barrier long. In addition, the request's headers are
 judged by what the node has at hand, to spare a hopeless body: if that says no, the
-barrier is asked, and only its no is an answer.
+barrier is asked, and only its no is an answer. (That about the headers is not built:
+today a refused body is received first.)
+
+A node that cannot meet the barrier in time answers a PUT with 503, as it does a read. It
+took one before that, behind its log or not.
 
 - POSIX changes and deletes meet I-V3's barrier already, which covers more. An NFS WRITE
   that is held back does not, so it is given the floor when it arrives (D6).
@@ -589,9 +604,8 @@ median of three runs, in milliseconds.
 | 64 writers, 1 shard | 5.7 | 20.7 (3.7 times) | 180 | 110 |
 
 - Writes per second fall by 19 to 33 %.
-- One case with 8 writers is over the quarter. So **the barrier starts with the headers**
-  for bodies that are complete by then, and runs beside the sealing. That is built and
-  measured again in the step that switches it on.
+- One case with 8 writers is over the quarter, so the barrier was to start with the
+  headers for bodies that are complete by then. See below for what became of that.
 - Half of the rounds take 0.5 ms. About one in twenty waits 10 to 15 ms for a disk: the
   loop of a shard's Raft group does nothing else while it stores entries. With 64 writers
   most of them meet such a round. Two ways out were tried and brought too little to keep
@@ -599,6 +613,27 @@ median of three runs, in milliseconds.
   later that its entries are stored (15 ms).
 - Three nodes that share one disk stall each other. On hardware of their own it was not
   measured.
+
+**Measured as built** (2026-12-27, slice e4b): the same cases for 4 s, the whole judgement
+(barrier, look, list) beside the sealing, against the same program with the judgement
+switched off. Median of three runs, in milliseconds.
+
+| Case | median without | median with | p99 without | p99 with | writes per second |
+|---|---|---|---|---|---|
+| 8 writers, 1 shard, depth 1 | 3.2 | 3.9 (+22 %) | 27 | 35 | -34 % |
+| 8 writers, 4 shards, depth 1 | 3.2 | 4.0 (+22 %) | 29 | 35 | -30 % |
+| 8 writers, 4 shards, depth 5 | 3.2 | 4.0 (+25 %) | 32 | 34 | -28 % |
+| 8 writers, 1 shard, a voter down | 3.1 | 3.9 (+26 %) | 27 | 30 | -37 % |
+| 64 writers, 1 shard | 5.9 | 21.4 (3.6 times) | 119 | 82 | -37 % |
+
+- Running beside the sealing gains next to nothing: a small body is sealed much faster than a
+  leader answers. **The barrier does not start with the headers** (*architect default*): a
+  body of 4 KiB arrives with them, so that would gain as little, and a judgement would
+  begin before the body is there.
+- What is left is the round to the leader itself, and under many writers the wait for the
+  disk in the loop of the Raft group. The way out is there, and not in the barrier; it is
+  owed. Until then this is the price of `I-Acc3`: a node must not judge by what it had
+  a moment ago.
 
 **The namespace's list and policy** come from the node's copy of the control plane,
 confirmed no more than `δ_Z` = 60 s before the request began; for reads, the stricter

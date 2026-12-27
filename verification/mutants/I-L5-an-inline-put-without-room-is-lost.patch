@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
+@@ -88,7 +88,7 @@
+             let env = postcard::from_bytes(bytes);
+             let env = env.map_err(|e| GatewayError::Upstream(e.to_string()))?;
+             sealed.inline_payloads.clear();
+-            sealed.staged = vec![Some(env)];
++            let _: envelope::Envelope = env;
+             for landed in &mut sealed.landed {
+                 landed.in_chunk_store = true;
+             }

@@ -258,6 +258,18 @@ impl LogOps for DecoupledSpyLog {
         Ok(SequenceNumber(self.barrier.load(Ordering::SeqCst)))
     }
 
+    /// What it takes to judge a write: as [`Self::read_barrier`], for some names.
+    async fn rights_barrier(
+        &self,
+        shard_id: ShardId,
+        keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
+        if let Some(log) = self.behind.get() {
+            return log.rights_barrier(shard_id, keys).await;
+        }
+        Ok(SequenceNumber(self.barrier.load(Ordering::SeqCst)))
+    }
+
     async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.index_calls.fetch_add(1, Ordering::SeqCst);
         let hook = self.on_index.lock().unwrap().take();
@@ -961,9 +973,6 @@ async fn a_synchronous_write_of_a_name_waits_for_the_writes_before_it() {
         );
     }
     assert_eq!(log.sync_calls.load(Ordering::SeqCst), 0, "nothing landed");
-    // One that is acknowledged by its intent has its place by its sequence.
-    let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
-    put.expect("an S3 PUT does not wait");
     log.barrier.store(0, Ordering::SeqCst);
     // The PUT may be on a shard that this node has not heard of.
     let control = Arc::new(SpyControl::default());
@@ -999,7 +1008,11 @@ async fn a_namespace_that_arrives_during_a_write_is_still_its_owners() {
         read_staleness_pref_ms: None,
     };
     let absent = WriteConditional::IfNoneMatch;
-    for (surface, conditional) in [(WriteSurface::Fuse, None), (WriteSurface::S3, Some(absent))] {
+    for (surface, conditional) in [
+        (WriteSurface::Fuse, None),
+        (WriteSurface::S3, Some(absent)),
+        (WriteSurface::S3, None),
+    ] {
         for owner in [OrgId(uuid::Uuid::from_u128(0x7E2)), test_tenant()] {
             let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
             let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
@@ -1531,25 +1544,54 @@ async fn a_conditional_write_is_not_judged_on_a_store_behind_the_log() {
         0,
         "a refused write reached the log"
     );
-    // A bucket confirmed unknown answers as it does without a condition.
+    // A bucket confirmed unknown is reported as such, as one of another tenant is.
     log.barrier.store(0, Ordering::SeqCst);
-    let unknown = WriteRequest {
-        namespace_id: NamespaceId(uuid::Uuid::from_u128(202)),
-        ..conditional(WriteConditional::IfNoneMatch)
-    };
-    match gw.write(unknown).await {
-        Err(GatewayError::NamespaceNotFound(_)) => {}
-        other => panic!("an unknown bucket must be reported as such: {other:?}"),
+    let unknown = NamespaceId(uuid::Uuid::from_u128(202));
+    let mut answers = Vec::new();
+    for theirs in [false, true] {
+        if theirs {
+            let namespace = Namespace {
+                id: unknown,
+                tenant_id: OrgId(uuid::Uuid::from_u128(0x7E2)),
+                shard_id: test_shard(),
+                read_only: false,
+                versioning_enabled: false,
+                compliance_tags: Vec::new(),
+                tier_policy: Vec::new(),
+                size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+                read_staleness_pref_ms: None,
+            };
+            gw.add_namespace(namespace).await;
+        }
+        for (surface, conditional) in [
+            (WriteSurface::S3, Some(WriteConditional::IfNoneMatch)),
+            (WriteSurface::S3, None),
+            (WriteSurface::Native, None),
+        ] {
+            let write = WriteRequest {
+                namespace_id: unknown,
+                conditional,
+                ..write_req(surface, vec![1; 64])
+            };
+            match gw.write(write).await {
+                Err(GatewayError::NamespaceNotFound(told)) => answers.push(told),
+                other => panic!("{surface:?}: {other:?}"),
+            }
+        }
     }
+    assert!(
+        answers.iter().all(|told| *told == answers[0]),
+        "{answers:?}"
+    );
     log.barrier.store(FAR, Ordering::SeqCst);
-    // An unconditional write reads nothing, so it does not wait.
-    let put = gw
-        .write(write_req(WriteSurface::S3, vec![2; 64]))
-        .await
-        .expect("an unconditional write is not gated");
-    incorporated(&log, &gw, put.composition_id).await;
+    // I-Acc3: whether it may be made is judged on what was acknowledged before it.
+    let put = gw.write(write_req(WriteSurface::S3, vec![2; 64])).await;
+    assert!(matches!(put, Err(GatewayError::ServiceUnavailable(_))));
+    assert_eq!(log.intent_calls.load(Ordering::SeqCst), 0);
     // At the barrier the condition is judged on what is there.
     log.barrier.store(0, Ordering::SeqCst);
+    let put = gw.write(write_req(WriteSurface::S3, vec![2; 64])).await;
+    incorporated(&log, &gw, put.unwrap().composition_id).await;
     match gw.write(conditional(WriteConditional::IfNoneMatch)).await {
         Err(GatewayError::PreconditionFailed(_)) => {}
         other => panic!("the name exists, so If-None-Match must fail: {other:?}"),
@@ -2551,6 +2593,47 @@ async fn a_retried_completion_sends_the_same_intent() {
         unreachable!()
     };
     assert!(first.perspective_seq < second.perspective_seq);
+}
+
+/// @lemma I-Acc9 (ADR-059 D7). What an open try says about rights was sealed with it. A
+/// completion that is judged by something else is another write, and only one of the two
+/// may get into the log.
+#[tokio::test]
+async fn a_retried_completion_says_what_it_was_judged_by() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = refused_completion(&log, &gw).await;
+    let anyone = kiseki_common::rights::Entry {
+        rights: kiseki_common::rights::Rights::ALL,
+        ..lists::entry(
+            kiseki_common::rights::Who::Anyone,
+            kiseki_common::rights::Right::Read,
+            lists::ALL_OF_IT,
+        )
+    };
+    gw.set_rights_source(lists::Kept::stored(vec![anyone]) as _);
+
+    // The first try may still get into the log.
+    let open = gw.complete_multipart(&up, Some("obj")).await;
+    assert!(
+        matches!(open, Err(GatewayError::ServiceUnavailable(_))),
+        "{open:?}"
+    );
+    let first = sent(&log)[0].perspective_seq;
+    assert_eq!(*log.given_up.lock().unwrap(), [first]);
+    assert_eq!(sent(&log).len(), 1);
+    // It cannot any more, which this completion finds out while it waits.
+    let decided = Arc::clone(&log);
+    let later = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        *decided.decided.lock().unwrap() = Some(0);
+    });
+    gw.complete_multipart(&up, Some("obj")).await.unwrap();
+    later.await.unwrap();
+    let [_, second] = &sent(&log)[..] else {
+        panic!("{} intents", sent(&log).len());
+    };
+    assert!(first < second.perspective_seq);
 }
 
 /// @lemma I-L16 (ADR-047 R3-6). A try that got into the log is the

@@ -117,6 +117,17 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin lets anyone write, add and delete there too
     Then within 60 seconds programs on every mount change the file, and have files of their own
 
+  # The same for whole objects. Mutants: I-Acc3-a-put-asks-nobody,
+  # I-Acc3-anybody-starts-an-upload.
+  @integration @s3 @lemma:I-Acc3
+  Scenario: Nobody stores an object without the right to (I-Acc3)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's admin lets anyone read that bucket and add to it, and no more
+    Then within 60 seconds every node takes new objects, and refuses to replace one
+    When the tenant's admin lets anyone write there, and no longer add
+    Then within 60 seconds every node replaces that object, and takes no new one
+
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
   # plaintext and unauthenticated: any host that reached it could speak

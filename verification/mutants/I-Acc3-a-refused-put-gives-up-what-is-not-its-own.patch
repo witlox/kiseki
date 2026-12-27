@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/seal.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/seal.rs
+@@ -273,6 +273,7 @@
+                     "gateway write: chunk path → staged",
+                 );
+                 staged.push(Some(env));
++                hits.ids.push(chunk_id);
+             }
+             landed.push(ChunkLanded {
+                 place,

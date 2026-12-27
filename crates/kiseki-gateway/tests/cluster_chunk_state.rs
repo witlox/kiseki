@@ -261,6 +261,14 @@ impl LogOps for RecordingLog {
         Ok(SequenceNumber(0))
     }
 
+    async fn rights_barrier(
+        &self,
+        _shard_id: ShardId,
+        _keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+
     async fn read_index(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         Ok(SequenceNumber(0))
     }
@@ -1128,6 +1136,13 @@ impl LogOps for ForwardToLeaderLog {
         })
     }
     async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+    async fn rights_barrier(
+        &self,
+        _shard_id: ShardId,
+        _keys: &[[u8; 32]],
+    ) -> Result<SequenceNumber, LogError> {
         Ok(SequenceNumber(0))
     }
     async fn increment_chunk_refcount(

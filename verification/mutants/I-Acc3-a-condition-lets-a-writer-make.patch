@@ -1,0 +1,15 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -265,11 +265,7 @@
+         name: &str,
+         condition: NameCondition,
+     ) -> Result<RightsNote, GatewayError> {
+-        let wants = if condition == NameCondition::Absent {
+-            Wants::Create
+-        } else {
+-            Wants::Store
+-        };
++        let wants = Wants::Store;
+         let allowed = self.may_change(who, namespace, FileRef::Name(name), wants);
+         let Some(allowed) = allowed.await? else {
+             return Ok(RightsNote::default());

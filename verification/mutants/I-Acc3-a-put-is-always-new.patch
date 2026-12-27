@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -268,7 +268,7 @@
+         let wants = if condition == NameCondition::Absent {
+             Wants::Create
+         } else {
+-            Wants::Store
++            Wants::Create
+         };
+         let allowed = self.may_change(who, namespace, FileRef::Name(name), wants);
+         let Some(allowed) = allowed.await? else {
