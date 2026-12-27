@@ -225,6 +225,7 @@ fn errno(e: CallError) -> i32 {
         P::NameTooLong => libc::ENAMETOOLONG,
         P::FileTooLarge => libc::EFBIG,
         P::NoSpace => libc::ENOSPC,
+        P::AccessDenied => libc::EACCES,
         P::ReadOnly => libc::EROFS,
         P::Invalid => libc::EINVAL,
         P::NotSupported => libc::EOPNOTSUPP,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -53,7 +53,7 @@
+ ) -> Option<Verdict> {
+     let there = look.there.as_ref();
+     let is_it = there.is_some_and(|there| there.object.id == id);
+-    is_it.then(|| Judge::new(who, &counts.now.rights, look).says(wants))
++    (is_it || there.is_some()).then(|| Judge::new(who, &counts.now.rights, look).says(wants))
+ }
+ 
+ impl InMemoryGateway {

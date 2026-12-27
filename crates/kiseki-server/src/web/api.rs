@@ -1285,7 +1285,7 @@ mod cluster_info_rev2_tests {
         // Synthesise the state machine's inner map directly — avoids
         // dragging in a full openraft store for a unit test.
         {
-            let mut inner = state.inner.lock().await;
+            let mut inner = state.inner.write().await;
             for (ns_id, tenant_id, shards) in namespaces {
                 let snapshots: Vec<crate::cluster_control::state_machine::ShardSnapshot> = shards
                     .into_iter()

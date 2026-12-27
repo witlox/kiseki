@@ -1,11 +1,11 @@
 --- a/crates/kiseki-composition/src/look.rs
 +++ b/crates/kiseki-composition/src/look.rs
-@@ -85,7 +85,7 @@
-                 let list = sealed.open(key)?.entries();
-                 list.map_err(|e| CompositionError::Storage(e.to_string()))
-             });
--            let list = list.transpose()?;
-+            let list = list.transpose().unwrap_or_default();
-             Ok::<_, CompositionError>(There { file, object, list })
-         };
-         let mut rows = names.into_iter().zip(rows);
+@@ -75,7 +75,7 @@
+         let list = sealed.open(key)?.entries();
+         list.map_err(|e| CompositionError::Storage(e.to_string()))
+     });
+-    let list = list.transpose()?;
++    let list = list.transpose().unwrap_or_default();
+     Ok(There { file, object, list })
+ }
+ 

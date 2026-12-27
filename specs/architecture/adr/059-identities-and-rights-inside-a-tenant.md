@@ -325,7 +325,7 @@ or not.
 |---|---|---|---|---|
 | read content | GET | READ, SEEK, READLINK, GetObject, a layout for reading, a key for client-side decryption | `read` on the object | `read` on its name |
 | attributes | HEAD | GETATTR, LOOKUP, ACCESS, HeadObject, LookupByName, PathLookup | `read` on the object, or `list` on its dir; **of a directory, the root included, also `pass` on it** | the same right, on the name or the dir; for `pass` nothing |
-| names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix |
+| names | ListObjects, ListUploads | READDIR, ListObjects | `list` on each dir whose names are shown, **and `pass` on it if sizes and times are shown too**, as over S3 and in the native ListObjects; what is in a dir that does not let the requester is left out **before the page is made up**, so that neither its size nor the mark for the next page tells of it | `list` on the name of **every** directory between what is listed and the name shown, by the names alone; for a common prefix, on that prefix, which is shown only if something below it is |
 | new object | PUT, start and complete an upload | CREATE, OPEN with create, SYMLINK, PutObject | `add` on dir | `add` on the new name |
 | new directory | | MKDIR | `add` on dir; `rights` too, if something is below the name | the same, on the new name with a slash |
 | new content | PUT, start and complete an upload | WRITE, truncate, COMMIT, Fsync, ALLOCATE, a write lease, a layout for writing | `write` on the object | `write` on its name |
@@ -349,7 +349,7 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 | Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
 |---|---|---|---|---|---|
 | read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` `AcquireLease` `FetchDek` `BatchFetchDek` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
-| attributes | `object_size` `current_name` `lookup_object_by_name` `file_now` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
+| attributes | `attributes` `current_name` `lookup_object_by_name` `file_now` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
 | names | `list` `list_named` `list_files` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
 | new object | `write` `write_with_forwarding` `create_node` `bind_object_name` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
 | new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
@@ -377,6 +377,12 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
   up the root and `d` first. If those were hidden, what S3 permits could not be reached
   over NFS or FUSE. What is shown of a directory to somebody who may only pass is that it
   is there, its owner, mode and times, and not its entries.
+- **Why a listing over S3 asks for `pass` too.** It tells of each object what HEAD does,
+  and HEAD asks for `pass` on every directory above. READDIR tells names only.
+  A namespace that lets somebody `list` but not `pass` refuses them the listing over S3,
+  and what is in such a directory further down is left out.
+- **A namespace of another tenant is answered as one that is not there** (`I-T1`): a
+  listing of either is `NoSuchBucket` over S3.
 - Uploads and leases get the name that they are for, and the requester, both sealed. An
   S3 upload has a name when it starts; the native API gets one, and an upload without
   a name is refused. A lease names the tenant and an inode number today.
@@ -569,7 +575,10 @@ request, **and without `rights`**: lists and policies are the tenant admin's alo
 in this time. Otherwise a workload could write itself into a list and stay there. It is not inherited into rows: an object made in this time gets no list, and by
 D5's rule for a row without one it has what the namespace gives at the time that it is
 asked. So nothing stays open when the defaults come into force, and what is there from
-before is the tenant admin's to give. With step 5 the exception goes. NFS clients are
+before is the tenant admin's to give. With step 5 the exception goes, except on **a server
+of one node**: it has no control plane that could keep a provider, a list or settings, so
+everybody of a tenant may do everything there but change rights, and it says so at each
+start. An object with a list of its own is judged by that list there too. NFS clients are
 unidentified until steps 8 and 9, and need an entry for `anyone` from then on.
 
 The tenant's admin may make namespaces and has no right to what is in them. An

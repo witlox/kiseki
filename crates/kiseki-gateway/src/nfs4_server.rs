@@ -107,6 +107,7 @@ pub mod nfs4_status {
     pub const NFS4ERR_INVAL: u32 = 22;
     pub const NFS4ERR_FBIG: u32 = 27;
     pub const NFS4ERR_NOSPC: u32 = 28;
+    pub const NFS4ERR_ACCESS: u32 = 13;
     pub const NFS4ERR_ROFS: u32 = 30;
     pub const NFS4ERR_NAMETOOLONG: u32 = 63;
     pub const NFS4ERR_NOTEMPTY: u32 = 66;
@@ -378,6 +379,7 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::DirectoryNotEmpty => nfs4_status::NFS4ERR_NOTEMPTY,
         E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,
         E::RightsListFull => nfs4_status::NFS4ERR_NOSPC,
+        E::AccessDenied => nfs4_status::NFS4ERR_ACCESS,
         E::OperationNotSupported(_) => nfs4_status::NFS4ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
@@ -419,6 +421,15 @@ fn open_failure(e: &crate::error::GatewayError) -> u32 {
     }
 }
 
+/// The status of a READ that failed.
+fn read_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+        crate::error::GatewayError::AccessDenied => nfs4_status::NFS4ERR_ACCESS,
+        e => io_or_retry(e),
+    }
+}
+
 /// The status of a change of a file that failed.
 fn write_failure(e: &crate::error::GatewayError) -> u32 {
     use crate::error::GatewayError as E;
@@ -431,6 +442,7 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::ReadOnlyNamespace => nfs4_status::NFS4ERR_ROFS,
         E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,
         E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,
+        E::AccessDenied => nfs4_status::NFS4ERR_ACCESS,
         E::OperationNotSupported(_) => nfs4_status::NFS4ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
@@ -1309,10 +1321,7 @@ async fn op_read<G: GatewayOps>(
         // I-V3: a POSIX read whose floor is not reached is retried, not
         // failed.
         Err(e) => {
-            let status = match e {
-                crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
-                e => io_or_retry(&e),
-            };
+            let status = read_failure(&e);
             w.write_u32(status);
             status
         }

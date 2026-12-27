@@ -491,6 +491,11 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
             "KeyTooLongError",
             &e.to_string(),
         ),
+        GatewayError::AccessDenied => s3_error_response(
+            axum::http::StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "Access Denied",
+        ),
         e @ GatewayError::RightsListFull => s3_error_response(
             axum::http::StatusCode::BAD_REQUEST,
             "InvalidRequest",
@@ -1092,13 +1097,7 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
     asked: HeaderMap,
 ) -> impl IntoResponse {
     let ns_id = namespace_from_bucket(&bucket);
-    let read = |composition_id| {
-        state.gateway.get_object(GetObjectRequest {
-            who: caller.who.clone(),
-            namespace_id: ns_id,
-            composition_id,
-        })
-    };
+    let read = |id| state.gateway.attributes(&caller.who, ns_id, id);
     // I-CS2 / clause (R): a node that cannot answer says so, never
     // "absent". Nor does a failed lookup (I-L7).
     match read_by_key(&state, (&caller.who, ns_id), &key, read).await {
@@ -1108,10 +1107,7 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
             if let Some(status) = unmet.or_else(|| read_date_unmet(&asked, resp.written_ms)) {
                 return status.into_response();
             }
-            let headers = [
-                ("content-length", resp.content_length.to_string()),
-                ("etag", etag),
-            ];
+            let headers = [("content-length", resp.size.to_string()), ("etag", etag)];
             let mut answer = (StatusCode::OK, headers).into_response();
             if let Some(modified) = last_modified(resp.written_ms) {
                 let header = axum::http::header::LAST_MODIFIED;

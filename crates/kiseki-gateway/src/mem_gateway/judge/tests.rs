@@ -483,3 +483,114 @@ fn a_policy_that_hides_names_hides_what_is_there() {
         assert_eq!(told, Verdict::Refused, "{name}");
     }
 }
+
+/// The names that a listing of `prefix` shows to somebody.
+fn shows(
+    open: &NamespaceRights,
+    prefix: &str,
+    directories: Vec<(String, There)>,
+    things: Vec<(String, There)>,
+) -> Result<Vec<String>, Verdict> {
+    let below = Below {
+        prefix: prefix.into(),
+        directories,
+        things,
+    };
+    let shown = things_shown(&user(), open, below)?;
+    Ok(shown.into_iter().map(|(name, _)| name).collect())
+}
+
+fn file(name: &str) -> (String, There) {
+    (name.into(), there(false, None))
+}
+
+const SEES: [Right; 2] = [Right::Pass, Right::List];
+
+/// D6: a listing has sizes and times, so it asks to get through as an attribute does.
+#[test]
+fn a_listing_shows_only_what_the_way_leads_to() {
+    let open = space(gives(&SEES));
+    let (list_only, pass_only) = (gives(&[Right::List]), gives(&[Right::Pass]));
+
+    assert_eq!(shows(&open, "", vec![], vec![file("f")]).unwrap(), ["f"]);
+    let shut = shows(&space(list_only.clone()), "", vec![], vec![file("f")]);
+    assert_eq!(shut.unwrap_err(), Verdict::Refused);
+    let of_d = |list: &Vec<Entry>| {
+        let above = vec![dir("d", list.clone())];
+        shows(&open, "d/", above, vec![file("d/f")])
+    };
+    assert_eq!(of_d(&gives(&SEES)).unwrap(), ["d/f"]);
+    for list in [&list_only, &pass_only] {
+        assert_eq!(of_d(list).unwrap_err(), Verdict::Refused);
+    }
+
+    // Below, each directory counts, not only the last.
+    let deep = |of_a: &Vec<Entry>, of_b: &Vec<Entry>| {
+        let things = vec![
+            dir("a", of_a.clone()),
+            dir("a/b", of_b.clone()),
+            file("a/b/f"),
+            file("a/g"),
+            file("h"),
+        ];
+        shows(&open, "", vec![], things).unwrap()
+    };
+    let sees = gives(&SEES);
+    assert_eq!(deep(&sees, &sees), ["a", "a/b", "a/b/f", "a/g", "h"]);
+    for list in [&list_only, &pass_only] {
+        assert_eq!(deep(list, &sees), ["a", "h"]);
+        assert_eq!(deep(&sees, list), ["a", "a/b", "a/g", "h"]);
+    }
+}
+
+/// What nobody made has the rights that it would inherit.
+#[test]
+fn a_listing_goes_through_directories_that_nobody_made() {
+    let below = |rights: &[Right]| {
+        let only_directories = AppliesTo {
+            itself: false,
+            files: false,
+            directories: true,
+        };
+        let mut list = gives(&SEES);
+        list.push(entry(true, rights, only_directories));
+        list
+    };
+    let things = || vec![file("a/b/f"), file("h")];
+    let shown = shows(&space(below(&SEES)), "", vec![], things());
+    assert_eq!(shown.unwrap(), ["a/b/f", "h"]);
+    // `a` was made and hides it, however open the namespace is.
+    let mut with_a = things();
+    with_a.insert(0, dir("a", vec![]));
+    let shown = shows(&space(below(&SEES)), "", vec![], with_a);
+    assert_eq!(shown.unwrap(), ["a", "h"]);
+}
+
+/// D9: a policy hides what is in a directory, at any depth, by the names alone.
+#[test]
+fn a_policy_hides_names_in_a_listing() {
+    let things = || {
+        let all = |name| dir(name, gives(&ALL));
+        vec![all("a"), all("a/b"), file("a/b/f"), file("a/g"), file("h")]
+    };
+    let hides = |on: &str| all_but(&[Right::List], &[Names::Exactly(on.into())]);
+    let shown = |on| shows(&hides(on), "", vec![], things());
+    assert_eq!(shown("none/").unwrap(), ["a", "a/b", "a/b/f", "a/g", "h"]);
+    assert_eq!(shown("a/b/").unwrap(), ["a", "a/b", "a/g", "h"]);
+    assert_eq!(shown("a/").unwrap(), ["a", "h"]);
+    assert!(shown("").is_err());
+}
+
+/// A key may begin with a slash. To a policy it is in "/", whichever prefix it is
+/// listed by.
+#[test]
+fn a_policy_hides_the_keys_that_begin_with_a_slash() {
+    let things = || vec![file("/f"), file("/g")];
+    let hides = |on: &str| all_but(&[Right::List], &[Names::Exactly(on.into())]);
+    let mut all = things();
+    all.push(file("h"));
+    assert_eq!(shows(&hides("/"), "", vec![], all).unwrap(), ["h"]);
+    let of_slash = |open: &NamespaceRights| shows(open, "/", vec![], things());
+    assert_eq!(of_slash(&hides("/")).unwrap_err(), Verdict::NotThere);
+    assert_eq!(of_slash(&hides("none/")).unwrap(), ["/f", "/g"]);
+}

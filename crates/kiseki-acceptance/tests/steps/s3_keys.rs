@@ -26,6 +26,8 @@ pub struct S3Keys {
     bucket: String,
     /// The object's id that was replaced.
     replaced: String,
+    /// The change that set the bucket's rights last.
+    rights: String,
 }
 
 const CONTENT: &str = "what the key's tenant stored";
@@ -354,4 +356,104 @@ async fn then_both(w: &mut KisekiWorld) {
         }
     }
     assert!(unnamed(w, 2).is_empty());
+}
+
+/// How long a change of a bucket's rights may take to count everywhere (I-Acc9).
+const RIGHTS_COUNT: Duration = Duration::from_secs(60);
+
+/// `kiseki-admin rights set` with these entries in the place of what is there.
+fn set_rights(w: &mut KisekiWorld, entries: &str) {
+    let (tenant, bucket) = (&w.s3_keys.keys[0].tenant, &w.s3_keys.bucket);
+    let mut file = tempfile::NamedTempFile::new().expect("a file");
+    let change = &w.s3_keys.rights;
+    let text = if change.is_empty() {
+        entries.to_owned()
+    } else {
+        format!("change {change}\n{entries}")
+    };
+    std::io::Write::write_all(&mut file, text.as_bytes()).expect("written");
+    let path = file.path().to_str().expect("a path");
+    let set = admin(w, tenant, 1, &["rights", "set", bucket, path]).expect("rights set");
+    w.s3_keys.rights = set["change"].as_str().expect("a change").to_owned();
+}
+
+#[when("a tenant stores an S3 object that every node serves")]
+async fn when_stored(w: &mut KisekiWorld) {
+    let tenant = uuid::Uuid::new_v4().to_string();
+    w.s3_keys.keys = vec![new_key(w, &tenant, 0)];
+    w.s3_keys.bucket = format!("rights-{}", uuid::Uuid::new_v4().simple());
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let object = format!("{bucket}/k");
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    curl_until(w, 1, key, ("PUT", &bucket, None), (200, SOON)).await;
+    let put = ("PUT", object.as_str(), Some(CONTENT));
+    curl_until(w, 1, key, put, (200, SOON)).await;
+    for node in NODES {
+        let read = curl_until(w, node, key, ("GET", &object, None), (200, SOON)).await;
+        assert_eq!(read, CONTENT, "from node {node}");
+    }
+}
+
+#[when("the tenant's admin lets anyone pass through that bucket, and every identity read")]
+async fn when_only_through(w: &mut KisekiWorld) {
+    let entries = "allow anyone pass this,files,directories\n\
+                   allow every read,list this,files,directories\n";
+    set_rights(w, entries);
+}
+
+#[when("the tenant's admin lets anyone list that bucket too")]
+async fn when_listed(w: &mut KisekiWorld) {
+    set_rights(w, "allow anyone pass,list this,files,directories\n");
+}
+
+#[when("the tenant's admin lets anyone read what is in that bucket")]
+async fn when_read(w: &mut KisekiWorld) {
+    set_rights(w, "allow anyone pass,read this,files,directories\n");
+}
+
+#[then("within 60 seconds every node hides the object, and refuses a listing")]
+async fn then_hidden(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let [object, nothing] = ["k", "nothing"].map(|name| format!("{bucket}/{name}"));
+    for node in NODES {
+        let get = ("GET", object.as_str(), None);
+        let hidden = curl_until(w, node, key, get, (404, RIGHTS_COUNT)).await;
+        let absent = curl(w, node, key, ("GET", &nothing, None));
+        assert_eq!((404, hidden), absent, "node {node}");
+        let looked = [&object, &nothing].map(|path| curl(w, node, key, ("HEAD", path, None)).0);
+        assert_eq!(looked, [404, 404], "node {node}");
+        let (status, listed) = curl(w, node, key, ("GET", &bucket, None));
+        assert_eq!(status, 403, "node {node}: {listed}");
+        assert!(listed.contains("AccessDenied"), "node {node}: {listed}");
+    }
+}
+
+#[then("within 60 seconds every node lists the object, and refuses its content")]
+async fn then_only_listed(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let bucket = format!("/{}", w.s3_keys.bucket);
+    let object = format!("{bucket}/k");
+    let size = format!("content-length: {}", CONTENT.len());
+    for node in NODES {
+        let list = ("GET", bucket.as_str(), None);
+        let listed = curl_until(w, node, key, list, (200, RIGHTS_COUNT)).await;
+        assert!(listed.contains("<Key>k</Key>"), "node {node}: {listed}");
+        let looked = curl_until(w, node, key, ("HEAD", &object, None), (200, SOON)).await;
+        assert!(looked.contains(&size), "node {node}: {looked}");
+        let (status, told) = curl(w, node, key, ("GET", &object, None));
+        assert_eq!(status, 403, "node {node}: {told}");
+        assert!(told.contains("AccessDenied"), "node {node}: {told}");
+    }
+}
+
+#[then("within 60 seconds every node serves the object again")]
+async fn then_served(w: &mut KisekiWorld) {
+    let key = Some(parts(&w.s3_keys.keys[0]));
+    let object = format!("/{}/k", w.s3_keys.bucket);
+    for node in NODES {
+        let get = ("GET", object.as_str(), None);
+        let read = curl_until(w, node, key, get, (200, RIGHTS_COUNT)).await;
+        assert_eq!(read, CONTENT, "from node {node}");
+    }
 }

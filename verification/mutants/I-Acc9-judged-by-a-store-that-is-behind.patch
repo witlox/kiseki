@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -100,7 +100,7 @@
+         let Counts { now, ns, key } = counts;
+         let look = |shards: &[ShardId]| {
+             let comps = self.compositions.as_ref();
+-            comps.look(ns.id, name, &now.judged_by, shards, key.as_ref())
++            comps.look(ns.id, name, &kiseki_composition::rights::JudgedBy::default(), shards, key.as_ref())
+         };
+         self.look_until_whole(ns, until, look).await
+     }

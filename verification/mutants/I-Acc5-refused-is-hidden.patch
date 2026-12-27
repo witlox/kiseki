@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -179,7 +179,7 @@
+             match says_of(id, who, &counts, &look, wants) {
+                 None => {}
+                 Some(Verdict::Yes) => return Ok(()),
+-                Some(Verdict::Refused) => return Err(GatewayError::AccessDenied),
++                Some(Verdict::Refused) => return Err(composition_missing(id)),
+                 Some(Verdict::NotThere) => return Err(composition_missing(id)),
+             }
+         }

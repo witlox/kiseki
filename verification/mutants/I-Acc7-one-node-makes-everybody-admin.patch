@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -169,7 +169,7 @@
+             has_settings: false,
+             has_provider: false,
+         };
+-        let (rights, source) = in_force(None, unset);
++        let (rights, source) = in_force(None, Unset { development: true, ..unset });
+         Ok(NamespaceNow {
+             rights,
+             source,

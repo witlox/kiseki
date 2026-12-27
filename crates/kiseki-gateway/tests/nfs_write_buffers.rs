@@ -1691,10 +1691,8 @@ mod directories {
                 .lookup_object_by_name(unidentified(TENANT), NS, name)
                 .await;
             assert_eq!(named.unwrap(), None);
-            assert_eq!(
-                gw.object_size(unidentified(TENANT), NS, id).await.unwrap(),
-                None
-            );
+            let gone = gw.attributes(unidentified(TENANT), NS, id).await;
+            assert!(matches!(gone, Err(GatewayError::NotFound(_))));
             assert!(!gw
                 .delete_by_name(unidentified(TENANT), NS, name)
                 .await

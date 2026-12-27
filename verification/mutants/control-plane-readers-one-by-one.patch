@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1039,7 +1039,7 @@
+         &self,
+         namespace: NamespaceId,
+     ) -> (Option<OrgId>, Option<SealedRecord>) {
+-        let inner = self.inner.read().await;
++        let inner = self.inner.write().await;
+         let rights = inner.rights.namespaces.get(&namespace.0);
+         (inner.namespace_tenant(namespace), rights.cloned())
+     }

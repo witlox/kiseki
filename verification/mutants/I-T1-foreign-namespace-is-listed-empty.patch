@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -231,7 +231,7 @@
+             GatewayError::NamespaceNotFound(missing.to_string())
+         };
+         if key.is_none() {
+-            return Err(missing());
++            return Ok(Some(Vec::new()));
+         }
+         if self.compositions.namespace(namespace).is_none() {
+             // The floor confirmed that there is none. But a node can have rows from

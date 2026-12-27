@@ -3,7 +3,10 @@
 //! rights an operation needs, and on what.
 
 use kiseki_common::rights::{granted, inherited, Entry, NamespaceRights, Place, Requester, Right};
-use kiseki_composition::look::{Look, There};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use kiseki_composition::look::{Below, Look, There};
 
 /// What a request wants of a name: the rows of D6's table that are about one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,16 +119,27 @@ fn directory_of(thing: &Thing) -> &str {
     name.rfind('/').map_or("", |at| &name[..=at])
 }
 
+/// The directories on the way to a name, given from the top, each with the entries
+/// that count for it.
+fn way(namespace: &NamespaceRights, directories: &[(String, There)]) -> Vec<Arc<Thing>> {
+    let mut way: Vec<Arc<Thing>> = Vec::with_capacity(directories.len());
+    for (name, there) in directories {
+        let above = way.last().map_or(&namespace.list, |d| &d.list);
+        way.push(Arc::new(Thing::of(name, there, above)));
+    }
+    way
+}
+
 /// One request's view of a name and of what is above it.
 pub struct Judge<'a> {
     who: &'a Requester,
     namespace: &'a NamespaceRights,
     name: &'a str,
     /// From the top. The namespace's root is not among them.
-    directories: Vec<Thing>,
+    directories: Vec<Arc<Thing>>,
     /// `None`: nothing has the name. For the root, whose name is empty, it is the
     /// namespace itself.
-    there: Option<Thing>,
+    there: Option<Arc<Thing>>,
 }
 
 impl<'a> Judge<'a> {
@@ -134,28 +148,34 @@ impl<'a> Judge<'a> {
     /// what it has to have seen.
     #[must_use]
     pub fn new(who: &'a Requester, namespace: &'a NamespaceRights, look: &'a Look) -> Self {
-        let mut directories: Vec<Thing> = Vec::with_capacity(look.directories.len());
-        for (name, there) in &look.directories {
-            let above = directories.last().map_or(&namespace.list, |d| &d.list);
-            directories.push(Thing::of(name, there, above));
-        }
+        let way = way(namespace, &look.directories);
+        Self::on(who, namespace, way, &look.name, look.there.as_ref())
+    }
+
+    /// The same, for what is below `directories`.
+    fn on(
+        who: &'a Requester,
+        namespace: &'a NamespaceRights,
+        directories: Vec<Arc<Thing>>,
+        name: &'a str,
+        there: Option<&There>,
+    ) -> Self {
         let above = directories.last().map_or(&namespace.list, |d| &d.list);
-        let there = if look.name.is_empty() {
+        let there = if name.is_empty() {
             Some(Thing {
                 name: String::new(),
                 directory: true,
                 list: namespace.list.clone(),
             })
         } else {
-            let there = look.there.as_ref();
-            there.map(|there| Thing::of(&look.name, there, above))
+            there.map(|there| Thing::of(name, there, above))
         };
         Self {
             who,
             namespace,
-            name: &look.name,
+            name,
+            there: there.map(Arc::new),
             directories,
-            there,
         }
     }
 
@@ -204,6 +224,13 @@ impl<'a> Judge<'a> {
             Some(_) if self.name.is_empty() => self.has_above(right, 0, ""),
             Some(there) => self.has(right, &there.list, self.directories.len(), &there.name),
         }
+    }
+
+    /// Whether the directory of this name lets the requester through to what is in
+    /// it. One that nobody made is in nobody's way.
+    fn lets_in(&self) -> bool {
+        let made = self.there.as_ref().is_some_and(|there| there.directory);
+        !made || self.has_it(Right::Pass)
     }
 
     /// Whether the requester may know that `thing` is there.
@@ -270,7 +297,7 @@ impl<'a> Judge<'a> {
                     let policy = self.namespace;
                     policy.policy_allows(self.who, Right::Read, &there.name)
                 };
-                self.has_it(Right::Delete) && self.there.as_ref().is_some_and(read)
+                self.has_it(Right::Delete) && self.there.as_deref().is_some_and(read)
             }
             Wants::TakeName {
                 directory,
@@ -315,6 +342,120 @@ impl<'a> Judge<'a> {
             Verdict::NotThere if wants.makes() => Verdict::Refused,
             verdict => verdict,
         }
+    }
+}
+
+/// What a listing of `below` shows to `who`, in the order of the names, with sizes
+/// and times. A thing is shown to whoever may see what is in each directory between
+/// the one that is listed and the thing, and gets through each of them.
+///
+/// # Errors
+/// What a listing of a directory that `who` may not list is answered.
+pub fn things_shown(
+    who: &Requester,
+    namespace: &NamespaceRights,
+    mut below: Below,
+) -> Result<Vec<(String, There)>, Verdict> {
+    let mut shown = shown(who, namespace, &below)?.into_iter();
+    below.things.retain(|_| shown.next().unwrap_or(false));
+    Ok(below.things)
+}
+
+/// For each thing whether it is shown.
+fn shown(
+    who: &Requester,
+    namespace: &NamespaceRights,
+    below: &Below,
+) -> Result<Vec<bool>, Verdict> {
+    let listed = below.prefix.rfind('/').map_or("", |at| &below.prefix[..at]);
+    let (above, itself): (Vec<_>, Vec<_>) = {
+        let directories = below.directories.iter().cloned();
+        directories.partition(|(name, _)| name != listed)
+    };
+    let itself = itself.first().map(|(_, there)| there);
+    let listed_from = below.prefix.rfind('/').map_or(0, |at| at + 1);
+    let judge = Judge::on(who, namespace, way(namespace, &above), listed, itself);
+    match judge.says(Wants::Names) {
+        // Their names are no secret, but what they are.
+        Verdict::Yes if !judge.lets_in() => return Err(Verdict::Refused),
+        Verdict::Yes => {}
+        no => return Err(no),
+    }
+    let made = below.things.iter();
+    let made = made.filter(|(_, there)| there.object.node.is_directory());
+    let mut open = Open {
+        who,
+        namespace,
+        made: made.map(|(name, there)| (name.as_str(), there)).collect(),
+        listed_from,
+        root: way(namespace, &below.directories),
+        ways: HashMap::new(),
+    };
+    if listed.is_empty() && listed_from > 0 && !open.beyond_the_first_slash() {
+        return Err(Verdict::NotThere);
+    }
+    let shown = below.things.iter().map(|(name, _)| {
+        let directory = name[listed_from..].rfind('/');
+        directory.is_none_or(|at| open.way_to(&name[..listed_from + at]).is_some())
+    });
+    Ok(shown.collect())
+}
+
+/// The directories below the one that is listed, as far as they were asked about.
+struct Open<'r, 'b> {
+    who: &'r Requester,
+    namespace: &'r NamespaceRights,
+    made: HashMap<&'b str, &'b There>,
+    /// Where a name goes on below the directory that is listed.
+    listed_from: usize,
+    root: Vec<Arc<Thing>>,
+    /// `None`: what is in it is not shown. Otherwise the way to what is.
+    ways: HashMap<&'b str, Option<Vec<Arc<Thing>>>>,
+}
+
+impl<'b> Open<'_, 'b> {
+    /// The way to what is in `directory`, if the requester may see that. The
+    /// directory need not have been made.
+    fn way_to(&mut self, directory: &'b str) -> Option<&Vec<Arc<Thing>>> {
+        if !self.ways.contains_key(directory) {
+            // A name can have thousands of directories: no recursion.
+            let below = directory[self.listed_from..].match_indices('/');
+            let mut each: Vec<&'b str> = below
+                .map(|(at, _)| &directory[..self.listed_from + at])
+                .collect();
+            each.push(directory);
+            let known = each.iter().rposition(|d| self.ways.contains_key(d));
+            let mut way = match known {
+                Some(at) => self.ways[each[at]].clone(),
+                None => Some(self.root.clone()),
+            };
+            for &directory in &each[known.map_or(0, |at| at + 1)..] {
+                way = way.and_then(|way| self.further(way, directory));
+                self.ways.insert(directory, way.clone());
+            }
+        }
+        self.ways[directory].as_ref()
+    }
+
+    /// Whether keys that begin with a slash are shown. Only a policy can tell the
+    /// directory that they are in from the root.
+    fn beyond_the_first_slash(&self) -> bool {
+        self.namespace.policy_allows(self.who, Right::List, "/")
+    }
+
+    /// From the way to what is beside `directory` to what is in it.
+    fn further(&self, way: Vec<Arc<Thing>>, directory: &str) -> Option<Vec<Arc<Thing>>> {
+        if directory.is_empty() {
+            return self.beyond_the_first_slash().then_some(way);
+        }
+        let there = self.made.get(directory).copied();
+        let judge = Judge::on(self.who, self.namespace, way, directory, there);
+        if judge.says(Wants::Names) != Verdict::Yes || !judge.lets_in() {
+            return None;
+        }
+        let mut way = judge.directories;
+        way.extend(judge.there);
+        Some(way)
     }
 }
 

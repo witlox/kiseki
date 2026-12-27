@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -110,7 +110,7 @@
-             let why = "ADR-059: this node cannot tell now which rights count here";
-             GatewayError::ServiceUnavailable(why.into())
-         })?;
--        if now.source == Source::NoProvider {
-+        if now.source == Source::NoProvider && false {
+@@ -88,7 +88,7 @@
+         name: &str,
+     ) -> Result<Option<(NamespaceNow, Look)>, GatewayError> {
+         let counts = self.what_counts(tenant, namespace).await?;
+-        let counts = counts.filter(|counts| counts.now.source != Source::NoProvider);
++        let counts = counts.filter(|counts| counts.now.source != Source::NoProvider || true);
+         let Some(counts) = counts else {
              return Ok(None);
-         }
-         let key = self.tenant_name_key(tenant).await?;
+         };

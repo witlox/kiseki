@@ -1,0 +1,12 @@
+--- a/crates/kiseki-composition/src/look.rs
++++ b/crates/kiseki-composition/src/look.rs
+@@ -172,8 +172,7 @@
+                 }
+             } else if is_below {
+                 let (file, object) = row;
+-                let list = None;
+-                things.push((name, There { file, object, list }));
++                things.push((name, there((file, object), key)?));
+             }
+         }
+         // Each of those above begins with the one before it.

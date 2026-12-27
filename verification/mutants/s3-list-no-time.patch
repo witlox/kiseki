@@ -1,8 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4942,7 +4942,7 @@
-             key: file.name,
-             object: file.object,
+@@ -5127,7 +5127,7 @@
+             key,
+             object: row.id,
              size: row.size,
 -            written_ms: row.node.at_ms,
 +            written_ms: 0 * row.node.at_ms,

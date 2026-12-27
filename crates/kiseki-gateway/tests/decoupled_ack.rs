@@ -2777,11 +2777,10 @@ async fn a_read_waits_for_an_acknowledged_delete() {
                 .await)
                 .unwrap()
                 .is_none(),
-            "size" => gw
-                .object_size(unidentified(tenant), ns, id)
-                .await
-                .unwrap()
-                .is_none(),
+            "size" => {
+                let gone = gw.attributes(unidentified(tenant), ns, id).await;
+                matches!(gone, Err(GatewayError::NotFound(_)))
+            }
             "list" => gw
                 .list_named(unidentified(tenant), ns, None)
                 .await
@@ -2834,7 +2833,7 @@ async fn a_read_is_refused_while_a_delete_is_not_applied() {
     };
     let (name, size, read, list) = tokio::join!(
         gw.lookup_object_by_name(unidentified(tenant), ns, "obj"),
-        gw.object_size(unidentified(tenant), ns, id),
+        gw.attributes(unidentified(tenant), ns, id),
         gw.read(read),
         gw.list_named(unidentified(tenant), ns, None),
     );
@@ -4855,7 +4854,7 @@ mod across_a_cut {
         let env = env().await;
         let size = || {
             env.gw
-                .object_size(unidentified(test_tenant()), test_namespace(), env.file)
+                .attributes(unidentified(test_tenant()), test_namespace(), env.file)
         };
         // This one meets the POSIX floor and no other.
         let posix = || {
@@ -4870,7 +4869,7 @@ mod across_a_cut {
         };
         // Nothing is read from the shard before it is one of the namespace's.
         env.log.index_of.lock().unwrap().insert(N, FAR);
-        assert_eq!(size().await.unwrap(), Some(64));
+        assert_eq!(size().await.unwrap().size, 64);
         assert_eq!(posix().await.unwrap().data.len(), 64);
 
         env.cut(false)();
@@ -4878,7 +4877,7 @@ mod across_a_cut {
         assert!(size().await.is_err_and(|e| refused(&e)));
         assert!(posix().await.is_err_and(|e| refused(&e)));
         env.log.index_of.lock().unwrap().clear();
-        assert_eq!(size().await.unwrap(), Some(64));
+        assert_eq!(size().await.unwrap().size, 64);
         assert_eq!(posix().await.unwrap().data.len(), 64);
     }
 }

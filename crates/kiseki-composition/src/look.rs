@@ -33,11 +33,24 @@ pub struct Look {
     pub directories: Vec<(String, There)>,
 }
 
+/// All that a listing is judged by, likewise.
+#[derive(Clone, Debug)]
+pub struct Below {
+    /// What the names begin with.
+    pub prefix: String,
+    /// The directories above, as [`Look::directories`]: the one that is listed, if
+    /// somebody made it, is the last.
+    pub directories: Vec<(String, There)>,
+    /// All whose name begins with it, by their names in their order. Only what is a
+    /// directory comes with its list: it alone decides what a listing shows.
+    pub things: Vec<(String, There)>,
+}
+
 /// What came of a look.
 #[derive(Clone, Debug)]
-pub enum Looked {
+pub enum Looked<T = Look> {
     /// Everything that whoever wrote one of the rows had seen is here.
-    All(Box<Look>),
+    All(Box<T>),
     /// This node has to apply this first, and then to look again. Nothing that
     /// it has may be judged by or shown.
     Behind(JudgedBy),
@@ -52,6 +65,18 @@ pub const LONGEST_NAME: usize = 4096;
 pub fn names_above(name: &str) -> impl Iterator<Item = &str> {
     let above = name.match_indices('/').map(|(at, _)| &name[..at]);
     above.filter(|dir| !dir.is_empty())
+}
+
+fn there(
+    (file, object): (CompositionId, Composition),
+    key: &dyn NameKey,
+) -> Result<There, CompositionError> {
+    let list = object.node.rights.as_ref().map(|sealed| {
+        let list = sealed.open(key)?.entries();
+        list.map_err(|e| CompositionError::Storage(e.to_string()))
+    });
+    let list = list.transpose()?;
+    Ok(There { file, object, list })
 }
 
 impl CompositionStore {
@@ -80,26 +105,84 @@ impl CompositionStore {
         if behind != JudgedBy::default() {
             return Ok(Looked::Behind(behind));
         }
-        let there = |(file, object): (CompositionId, Composition)| {
-            let list = object.node.rights.as_ref().map(|sealed| {
-                let list = sealed.open(key)?.entries();
-                list.map_err(|e| CompositionError::Storage(e.to_string()))
-            });
-            let list = list.transpose()?;
-            Ok::<_, CompositionError>(There { file, object, list })
-        };
         let mut rows = names.into_iter().zip(rows);
         let last = rows.next_back().and_then(|(_, row)| row);
         let mut directories = Vec::new();
         for (name, row) in rows {
             if let Some(row) = row.filter(|(_, object)| object.node.is_directory()) {
-                directories.push((name.to_owned(), there(row)?));
+                directories.push((name.to_owned(), there(row, key)?));
             }
         }
         Ok(Looked::All(Box::new(Look {
             name: name.to_owned(),
-            there: last.map(there).transpose()?,
+            there: last.map(|row| there(row, key)).transpose()?,
             directories,
+        })))
+    }
+
+    /// Look at everything whose name begins with `prefix`, and at the directories
+    /// above that. The rest as for [`Self::look`].
+    ///
+    /// # Errors
+    /// As [`Self::look`].
+    pub fn look_below(
+        &self,
+        ns: NamespaceId,
+        prefix: &str,
+        seen: &JudgedBy,
+        shards: &[ShardId],
+        key: &dyn NameKey,
+    ) -> Result<Looked<Below>, CompositionError> {
+        if prefix.len() > LONGEST_NAME {
+            return Err(CompositionError::NameTooLong);
+        }
+        self.check_name_key(ns, key, false)?;
+        // Tokens carry no order or prefix, so every name is opened.
+        let above: Vec<&str> = names_above(prefix).collect();
+        let mut names = Vec::new();
+        let mut unread = None;
+        let mut wanted = |sealed| match key.open(&sealed) {
+            Ok(name) if name.starts_with(prefix) || above.contains(&name.as_str()) => {
+                names.push(name);
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                unread.get_or_insert(e);
+                false
+            }
+        };
+        let found = self.storage.rows_wanted(ns, &mut wanted, seen, shards)?;
+        if let Some(e) = unread {
+            return Err(e.into());
+        }
+        let NamedRows { rows, behind } = found;
+        if behind != JudgedBy::default() {
+            return Ok(Looked::Behind(behind));
+        }
+        let (mut directories, mut things) = (Vec::new(), Vec::new());
+        for (name, row) in names.into_iter().zip(rows.into_iter().flatten()) {
+            let is_below = name.starts_with(prefix);
+            if row.1.node.is_directory() {
+                let directory = (name, there(row, key)?);
+                if is_below {
+                    things.push(directory);
+                } else {
+                    directories.push(directory);
+                }
+            } else if is_below {
+                let (file, object) = row;
+                let list = None;
+                things.push((name, There { file, object, list }));
+            }
+        }
+        // Each of those above begins with the one before it.
+        directories.sort_by(|a: &(String, There), b| a.0.cmp(&b.0));
+        things.sort_by(|a: &(String, There), b| a.0.cmp(&b.0));
+        Ok(Looked::All(Box::new(Below {
+            prefix: prefix.to_owned(),
+            directories,
+            things,
         })))
     }
 }

@@ -781,6 +781,7 @@ pub fn map_gateway_error(e: GatewayError) -> Status {
         | GatewayError::DirectoryNotEmpty
         | GatewayError::RightsListFull) => Status::failed_precondition(e.to_string()),
         e @ GatewayError::NameTooLong => Status::invalid_argument(e.to_string()),
+        e @ GatewayError::AccessDenied => Status::permission_denied(e.to_string()),
         GatewayError::InsufficientStorage(m) => Status::resource_exhausted(m),
         GatewayError::ServiceUnavailable(m) => Status::unavailable(m),
         GatewayError::PreconditionFailed(m) | GatewayError::TenantShredded(m) => {
@@ -1113,7 +1114,7 @@ impl ServerImpl {
         } else {
             req.range_end - req.range_start
         };
-        let read = |composition_id| {
+        let read_after = |composition_id, surface| {
             self.ops.read(ReadRequest {
                 who: who.clone(),
                 namespace_id: ns,
@@ -1123,12 +1124,13 @@ impl ServerImpl {
                 surface,
             })
         };
+        let read = |composition_id| read_after(composition_id, surface);
         let (comp, resp) = match req.key {
             Some(np::get_object_request::Key::CompositionId(id)) => {
                 let comp = comp_from_proto(Some(&id))?;
                 (
                     comp,
-                    self.while_named((&who, ns), comp, surface, read(comp))
+                    self.while_named((&who, ns), comp, surface, |met| read_after(comp, met))
                         .await?,
                 )
             }
@@ -1160,23 +1162,35 @@ impl ServerImpl {
     /// What `read` says of the object `id`, if a name leads to it. An id is
     /// not a way in: whoever remembers the one of a version that was replaced
     /// does not reach it (ADR-059 D1). One that has no name, one of another
-    /// tenant and one that is not there are answered alike, and after the same
-    /// time: any of them may still be on its way to this node.
-    async fn while_named<T>(
+    /// tenant, one that they may not know of and one that is not there are answered
+    /// alike, and after the same time: any of them may still be on its way to this
+    /// node. `read` gets the floor that is left for it to meet.
+    async fn while_named<T, R>(
         &self,
         (who, ns): (&Requester, NamespaceId),
         id: CompositionId,
         surface: crate::ops::ReadSurface,
-        read: impl std::future::Future<Output = Result<T, GatewayError>>,
-    ) -> Result<T, Status> {
+        read: impl Fn(crate::ops::ReadSurface) -> R,
+    ) -> Result<T, Status>
+    where
+        R: std::future::Future<Output = Result<T, GatewayError>>,
+    {
         use crate::ops::ReadSurface;
         let mut floor = surface;
         let mut until = None;
         loop {
             let name = self.ops.current_name(who, ns, id, floor).await;
+            // That was the floor's one round for this request.
+            if surface == ReadSurface::Posix {
+                floor = ReadSurface::PosixFloorMet;
+            }
             if name.map_err(map_gateway_error)?.is_some() {
-                // What an id leads to does not change.
-                return read.await.map_err(map_gateway_error);
+                // What an id leads to does not change. One that `who` may not know
+                // of is "not found" too, and must not be so any sooner.
+                match read(floor).await {
+                    Err(GatewayError::NotFound(_)) => {}
+                    answer => return answer.map_err(map_gateway_error),
+                }
             }
             let now = std::time::Instant::now();
             let until = *until.get_or_insert_with(|| now + gateway_read_retry_budget());
@@ -1184,9 +1198,6 @@ impl ServerImpl {
                 let missing = kiseki_composition::CompositionError::CompositionNotFound(id);
                 let missing = GatewayError::NotFound(missing.to_string());
                 return Err(map_gateway_error(missing));
-            }
-            if surface == ReadSurface::Posix {
-                floor = ReadSurface::PosixFloorMet;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
@@ -1247,25 +1258,14 @@ impl ServerImpl {
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        // HEAD is implemented as a 0-length GET so we get content_type
-        // + size without reading the bytes.
-        let read = |composition_id| {
-            self.ops.read(ReadRequest {
-                who: who.clone(),
-                namespace_id: ns,
-                composition_id,
-                offset: 0,
-                length: 0,
-                surface: crate::ops::ReadSurface::Object,
-            })
-        };
+        let read = |id| self.ops.attributes(&who, ns, id);
         let (comp, resp) = match req.key {
             Some(np::head_object_request::Key::CompositionId(id)) => {
                 let comp = comp_from_proto(Some(&id))?;
                 let surface = crate::ops::ReadSurface::Object;
                 (
                     comp,
-                    self.while_named((&who, ns), comp, surface, read(comp))
+                    self.while_named((&who, ns), comp, surface, |_| read(comp))
                         .await?,
                 )
             }
@@ -1279,7 +1279,7 @@ impl ServerImpl {
             None => return Err(Status::invalid_argument("key required")),
         };
         Ok(np::HeadObjectResponse {
-            size: resp.data.len() as u64,
+            size: resp.size,
             content_type: resp.content_type.unwrap_or_default(),
             etag: Some(etag_for(comp)),
             last_modified_millis_since_epoch: resp.written_ms.unwrap_or(0),
@@ -2406,6 +2406,169 @@ mod tests {
         assert_eq!(named, Some(id), "the name that it was started with");
     }
 
+    /// A namespace in which everybody gets as far as a name, and no further.
+    struct Hidden;
+
+    #[async_trait::async_trait]
+    impl crate::mem_gateway::rights::RightsSource for Hidden {
+        async fn namespace(
+            &self,
+            _: OrgId,
+            _: NamespaceId,
+            _: std::time::Duration,
+        ) -> Result<
+            crate::mem_gateway::rights::NamespaceNow,
+            crate::mem_gateway::rights::RightsUnavailable,
+        > {
+            use kiseki_common::rights as r;
+            let through = r::Entry {
+                who: r::Who::Anyone,
+                allow: true,
+                rights: r::Rights::of(&[r::Right::Pass]),
+                applies_to: r::AppliesTo::ITSELF,
+            };
+            Ok(crate::mem_gateway::rights::NamespaceNow {
+                rights: r::NamespaceRights {
+                    list: vec![through],
+                    policy: None,
+                },
+                source: r::Source::Stored,
+                judged_by: kiseki_composition::rights::JudgedBy::default(),
+            })
+        }
+
+        async fn new_namespace(
+            &self,
+            _: &Requester,
+        ) -> Result<
+            crate::mem_gateway::rights::MayMake,
+            crate::mem_gateway::rights::RightsUnavailable,
+        > {
+            Err(crate::mem_gateway::rights::RightsUnavailable)
+        }
+    }
+
+    /// Has a name for everything, and nothing to read. It keeps the floors that it was
+    /// asked to meet.
+    #[derive(Default)]
+    struct NothingToRead(parking_lot::Mutex<Vec<crate::ops::ReadSurface>>);
+
+    #[async_trait::async_trait]
+    impl GatewayOps for NothingToRead {
+        async fn read(
+            &self,
+            req: ReadRequest,
+        ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
+            self.0.lock().push(req.surface);
+            Err(GatewayError::NotFound("hidden".into()))
+        }
+
+        async fn write(
+            &self,
+            _: crate::ops::WriteRequest,
+        ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
+            unreachable!("nobody writes")
+        }
+
+        async fn current_name(
+            &self,
+            _: &Requester,
+            _: NamespaceId,
+            _: CompositionId,
+            surface: crate::ops::ReadSurface,
+        ) -> Result<Option<String>, GatewayError> {
+            self.0.lock().push(surface);
+            Ok(Some("k".into()))
+        }
+    }
+
+    /// I-V3's barrier is a round among a shard's voters. An id that stays hidden costs
+    /// one, not one for each try.
+    #[tokio::test]
+    async fn a_hidden_object_costs_one_barrier() {
+        use crate::ops::ReadSurface;
+        let ops = Arc::new(NothingToRead::default());
+        let master = SystemMasterKey::new([0xCC; 32], KeyEpoch(1));
+        let signing = Arc::new(SigningKeys::new(&master, 60_000));
+        let server = ServerImpl::new(Arc::clone(&ops) as _, signing);
+        let id = comp_to_proto(CompositionId(uuid::Uuid::from_u128(1)));
+        let get = np::GetObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            range_start: 0,
+            range_end: 0,
+            key: Some(np::get_object_request::Key::CompositionId(id)),
+        };
+        let who = anon_principal();
+        let asked = server.get_object_as(&who, get, ReadSurface::Posix);
+        assert_eq!(asked.await.unwrap_err().code(), tonic::Code::NotFound);
+        let met = ops.0.lock();
+        assert!(met.len() > 2, "{met:?}");
+        assert_eq!(met[0], ReadSurface::Posix);
+        assert!(met[1..].iter().all(|m| *m == ReadSurface::PosixFloorMet));
+    }
+
+    /// @lemma I-Acc5. Neither the words nor the time of the answer tell an object that
+    /// is hidden from the requester from one that is not there.
+    #[tokio::test]
+    async fn a_hidden_object_is_answered_as_one_that_is_not_there() {
+        let (gw, server) = make_server();
+        register_namespace(&gw).await;
+        let who = anon_principal();
+        let put = np::PutObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: "k".into(),
+            data: b"data".to_vec(),
+        };
+        let made = server.put_object(&who, put).await.unwrap();
+        let hidden = made.composition_id.unwrap();
+        gw.set_rights_source(Arc::new(Hidden));
+        let none = comp_to_proto(CompositionId(uuid::Uuid::from_u128(1)));
+        let get = |key| np::GetObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            range_start: 0,
+            range_end: 0,
+            key: Some(key),
+        };
+        let head = |key| np::HeadObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            key: Some(key),
+        };
+        let mut told = Vec::new();
+        for id in [&hidden, &none] {
+            use np::{get_object_request::Key as Get, head_object_request::Key as Head};
+            let began = std::time::Instant::now();
+            let got = server.get_object(&who, get(Get::CompositionId(id.clone())));
+            let got = got.await.unwrap_err();
+            assert!(began.elapsed() >= gateway_read_retry_budget());
+            let looked = server.head_object(&who, head(Head::CompositionId(id.clone())));
+            let looked = looked.await.unwrap_err();
+            assert!(began.elapsed() >= 2 * gateway_read_retry_budget());
+            told.push([got, looked].map(|s| (s.code(), s.message().replace(&id.value, "it"))));
+        }
+        assert_eq!(told[0], told[1]);
+        assert_eq!(told[0][0].0, tonic::Code::NotFound);
+
+        let mut told = Vec::new();
+        for name in ["k", "nothing"] {
+            use np::{get_object_request::Key as Get, head_object_request::Key as Head};
+            let got = server.get_object(&who, get(Get::Name(name.into())));
+            let looked = server.head_object(&who, head(Head::Name(name.into())));
+            let lookup = np::LookupByNameRequest {
+                control: Some(ctrl()),
+                namespace_id: Some(ns_to_proto(ns())),
+                name: name.into(),
+            };
+            let found = server.lookup_by_name(&who, lookup).await.unwrap_err();
+            let all = [got.await.unwrap_err(), looked.await.unwrap_err(), found];
+            told.push(all.map(|s| (s.code(), s.message().replace(name, "it"))));
+        }
+        assert_eq!(told[0], told[1]);
+    }
+
     /// @lemma I-Acc2. An id counts while a name leads to it. A version that was
     /// replaced is not read, looked at or removed by whoever remembers its id.
     #[tokio::test]
@@ -2472,6 +2635,7 @@ mod tests {
         assert_eq!(now.data, b"new");
         let looked = server.head_object(&who, head(&ids[1])).await.unwrap();
         assert_ne!(looked.last_modified_millis_since_epoch, 0);
+        assert_eq!(looked.size, 3);
         let gone = server.delete_object(&who, remove(&ids[1])).await.unwrap();
         assert!(gone.removed);
     }

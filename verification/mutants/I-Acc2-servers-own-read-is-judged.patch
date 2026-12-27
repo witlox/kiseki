@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -834,7 +834,7 @@
+                 composition_id: now.object,
+                 offset,
+                 count: u32::try_from((size - offset).min(PART)).unwrap_or(u32::MAX),
+-                surface: ReadSurface::ServersOwn,
++                surface: ReadSurface::PosixFloorMet,
+             });
+             let part = part.await?.data;
+             if part.is_empty() {

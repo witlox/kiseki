@@ -864,6 +864,32 @@ impl CompositionStorage for FjallStorage {
         NamedRows::of(rows, seen, shards, &state)
     }
 
+    fn rows_wanted(
+        &self,
+        ns: NamespaceId,
+        wanted: &mut dyn FnMut(SealedName) -> bool,
+        seen: &JudgedBy,
+        shards: &[ShardId],
+    ) -> Result<NamedRows, PersistentStoreError> {
+        use fjall::Readable as _;
+        let snap = self.db.snapshot();
+        let mut rows = Vec::new();
+        for entry in snap.prefix(&self.names, ns.0.as_bytes()) {
+            let (k, v) = entry.into_inner()?;
+            let (_, token) = decode_name_key(&k)?;
+            let NameRow { id, file, sealed } = decode_name_row(&v)?;
+            if wanted(SealedName { token, sealed }) {
+                let object = snap.get(&self.comps, id.0.as_bytes())?.ok_or_else(no_row)?;
+                rows.push(Some((file, decode_composition(&object)?)));
+            }
+        }
+        let state = InSnapshot {
+            snap: &snap,
+            meta: &self.meta,
+        };
+        NamedRows::of(rows, seen, shards, &state)
+    }
+
     fn name_insert(
         &self,
         ns: NamespaceId,

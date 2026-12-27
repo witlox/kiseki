@@ -1,183 +1,26 @@
 //! @lemma I-Acc7. What is made gets a rights list, and keeps it. ADR-059 D5.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "common/hydrate.rs"]
 #[allow(dead_code)] // The rest is for tests whose log is a spy
 mod hydrate;
 
-use kiseki_chunk::store::ChunkStore;
-use kiseki_chunk::AsyncChunkOps;
-use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
+#[path = "common/lists.rs"]
+mod lists;
+
 use kiseki_common::rights::{
-    granted, AppliesTo, Entry, Identity, NamespaceRights, Place, Requester, Right, Rights, Source,
-    Who,
+    granted, AppliesTo, Entry, NamespaceRights, Place, Requester, Right, Rights, Source, Who,
 };
-use kiseki_common::tenancy::KeyEpoch;
-use kiseki_composition::composition::CompositionStore;
-use kiseki_composition::look::Looked;
-use kiseki_composition::naming::NameKeySource as _;
-use kiseki_composition::node::{NameCondition, NamedChange, NodeCreate, NodeKind};
+use kiseki_composition::node::{NameCondition, NodeCreate, NodeKind};
 use kiseki_composition::rights::JudgedBy;
-use kiseki_composition::HydratorRegistry;
-use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
-use kiseki_gateway::mem_gateway::rights::{MayMake, NamespaceNow, RightsSource, RightsUnavailable};
-use kiseki_gateway::mem_gateway::InMemoryGateway;
-use kiseki_gateway::ops::{GatewayOps as _, Sends, WriteConditional, WriteRequest, WriteSurface};
-use kiseki_log::shard::ShardConfig;
-use kiseki_log::traits::LogOps;
-use kiseki_log::MemShardStore;
-
-const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(1));
-const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
-const SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
-
-/// The namespace's rights, as the control plane would have them.
-#[derive(Default)]
-struct Kept {
-    now: Mutex<Option<(Vec<Entry>, Source)>>,
-    judged_by: Mutex<JudgedBy>,
-    /// What happens elsewhere while the next one who asks is waiting.
-    meanwhile: Mutex<Option<Elsewhere>>,
-}
-
-type Elsewhere = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-
-impl Kept {
-    fn stored(list: Vec<Entry>) -> Arc<Self> {
-        let kept = Self::default();
-        kept.set(Some((list, Source::Stored)));
-        Arc::new(kept)
-    }
-
-    fn set(&self, now: Option<(Vec<Entry>, Source)>) {
-        *self.now.lock().unwrap() = now;
-    }
-}
-
-#[async_trait::async_trait]
-impl RightsSource for Kept {
-    async fn namespace(
-        &self,
-        _: OrgId,
-        _: NamespaceId,
-        _: Duration,
-    ) -> Result<NamespaceNow, RightsUnavailable> {
-        let meanwhile = self.meanwhile.lock().unwrap().take();
-        if let Some(meanwhile) = meanwhile {
-            meanwhile.await;
-        }
-        let now = self.now.lock().unwrap().clone();
-        let (list, source) = now.ok_or(RightsUnavailable)?;
-        Ok(NamespaceNow {
-            rights: NamespaceRights { list, policy: None },
-            source,
-            judged_by: self.judged_by.lock().unwrap().clone(),
-        })
-    }
-
-    async fn new_namespace(&self, _: &Requester) -> Result<MayMake, RightsUnavailable> {
-        Err(RightsUnavailable)
-    }
-}
-
-/// One log, and chunks that all of its nodes reach.
-struct Cluster {
-    log: Arc<MemShardStore>,
-    chunks: Arc<dyn AsyncChunkOps>,
-}
-
-impl Cluster {
-    fn new() -> Self {
-        let log = Arc::new(MemShardStore::new());
-        log.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default());
-        let chunks = kiseki_chunk::arc_async(ChunkStore::new());
-        Self { log, chunks }
-    }
-
-    /// A node that applies nothing until it is told to follow.
-    fn node(&self) -> InMemoryGateway {
-        let log = Arc::clone(&self.log) as Arc<dyn LogOps + Send + Sync>;
-        let store = CompositionStore::new().with_log(log);
-        store.add_namespace(kiseki_composition::namespace::Namespace {
-            id: NS,
-            tenant_id: TENANT,
-            shard_id: SHARD,
-            read_only: false,
-            versioning_enabled: false,
-            compliance_tags: Vec::new(),
-            tier_policy: Vec::new(),
-            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-            read_staleness_pref_ms: None,
-        });
-        let key = SystemMasterKey::new([0; 32], KeyEpoch(1));
-        InMemoryGateway::new(store, Arc::clone(&self.chunks), key)
-            .with_tenant_keys(hydrate::tenant_keys())
-    }
-
-    fn follow(&self, gw: &InMemoryGateway) {
-        HydratorRegistry::new(gw.compositions_handle(), Arc::clone(&self.log) as _, None)
-            .with_name_keys(hydrate::tenant_keys())
-            .register(SHARD);
-    }
-
-    /// Apply what the log has now, and no more.
-    async fn catch_up(&self, gw: &InMemoryGateway) {
-        let store = gw.compositions_handle();
-        let mut hydrator = kiseki_composition::CompositionHydrator::new(store, SHARD)
-            .with_name_keys(hydrate::tenant_keys());
-        while hydrator.poll(self.log.as_ref()).await > 0 {}
-    }
-
-    /// A node that follows the log and goes by `rights`.
-    fn live(&self, rights: &Arc<Kept>) -> InMemoryGateway {
-        let gw = self.node();
-        self.follow(&gw);
-        gw.set_rights_source(Arc::clone(rights) as _);
-        gw
-    }
-}
-
-fn person(name: &str) -> Requester {
-    let identity = Identity {
-        issuer: "https://login.example".into(),
-        subject: name.into(),
-        groups: Vec::new(),
-    };
-    Requester::identified(TENANT, identity)
-}
-
-fn who(name: &str) -> Who {
-    Who::Identity {
-        issuer: "https://login.example".into(),
-        subject: name.into(),
-    }
-}
-
-fn entry(who: Who, right: Right, applies_to: AppliesTo) -> Entry {
-    Entry {
-        who,
-        allow: true,
-        rights: Rights::of(&[right]),
-        applies_to,
-    }
-}
-
-const FILES: AppliesTo = AppliesTo {
-    itself: false,
-    files: true,
-    directories: false,
-};
-const BELOW: AppliesTo = AppliesTo {
-    directories: true,
-    ..FILES
-};
-const ALL_OF_IT: AppliesTo = AppliesTo {
-    itself: true,
-    ..BELOW
+use kiseki_gateway::ops::{GatewayOps as _, WriteConditional, WriteRequest};
+use lists::{
+    entry, list_of, mkdir, person, put, remove, rename, request, who, write, Cluster, Kept,
+    ALL_OF_IT, BELOW, FILES, NS, SHARD, TENANT,
 };
 
 /// The entry of whoever made a file.
@@ -202,92 +45,6 @@ fn made_directory(name: &str) -> Entry {
         applies_to: ALL_OF_IT,
         ..made_file(name)
     }
-}
-
-/// The list that the row of `name` has, once this node has applied `id`.
-async fn list_of(
-    gw: &InMemoryGateway,
-    name: &str,
-    id: Option<CompositionId>,
-) -> Option<Vec<Entry>> {
-    let store = gw.compositions_handle();
-    let key = hydrate::tenant_keys().name_key(TENANT).await.unwrap();
-    for _ in 0..500 {
-        let look = store.look(NS, name, &JudgedBy::default(), &[SHARD], key.as_ref());
-        if let Looked::All(look) = look.unwrap() {
-            let there = look.there.filter(|t| id.is_none_or(|id| t.object.id == id));
-            if let Some(there) = there {
-                return there.list;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{name} was never applied");
-}
-
-async fn write(
-    gw: &InMemoryGateway,
-    who: &Requester,
-    name: &str,
-    content_type: Option<&str>,
-) -> Result<CompositionId, GatewayError> {
-    let written = gw.write(request(who, name, content_type));
-    written.await.map(|w| w.composition_id)
-}
-
-fn request(who: &Requester, name: &str, content_type: Option<&str>) -> WriteRequest {
-    WriteRequest {
-        who: who.clone(),
-        namespace_id: NS,
-        data: b"data".to_vec(),
-        name: Some(name.to_owned()),
-        conditional: None,
-        workflow_ref: None,
-        idempotency_key: None,
-        forwarded_from_node: None,
-        comp_id_override: None,
-        tier: None,
-        surface: WriteSurface::S3,
-        continues: None,
-        content_type: content_type.map(str::to_owned),
-    }
-}
-
-/// A PUT, and the list that its row has.
-async fn put(gw: &InMemoryGateway, who: &Requester, name: &str) -> Option<Vec<Entry>> {
-    let id = write(gw, who, name, None).await.unwrap();
-    list_of(gw, name, Some(id)).await
-}
-
-async fn mkdir(gw: &InMemoryGateway, who: &Requester, name: &str) -> Option<Vec<Entry>> {
-    let node = NodeCreate {
-        kind: NodeKind::Directory,
-        ..NodeCreate::default()
-    };
-    gw.create_node(who, NS, name, node).await.unwrap();
-    list_of(gw, name, None).await
-}
-
-async fn rename(gw: &InMemoryGateway, who: &Requester, from: &str, to: &str) {
-    change(gw, who, from, Some(to)).await;
-}
-
-async fn remove(gw: &InMemoryGateway, who: &Requester, name: &str) {
-    change(gw, who, name, None).await;
-}
-
-async fn change(gw: &InMemoryGateway, who: &Requester, from: &str, to: Option<&str>) {
-    let files = gw.list_files(who, NS).await.unwrap();
-    let file = files.iter().find(|f| f.name == from).unwrap().file;
-    let change = NamedChange {
-        id: uuid::Uuid::new_v4(),
-        namespace_id: NS,
-        file,
-        name: from.into(),
-        to: to.map(str::to_owned),
-    };
-    let sends = Sends::default();
-    gw.change_name(who, change, &sends).await.unwrap();
 }
 
 fn everybody_reads() -> Entry {

@@ -147,6 +147,46 @@ impl RightsSource for KeptRights {
     }
 }
 
+/// The rights on a server without a control plane, which is one of a single node.
+/// Nothing can keep a provider, settings or lists there, so it is always as D8 has it
+/// for a tenant without a provider. An object that has a list of its own, from
+/// another life of the store, is judged by it.
+pub(crate) struct NothingKept {
+    /// As in [`KeptRights`].
+    pub(crate) development: Option<OrgId>,
+}
+
+#[tonic::async_trait]
+impl RightsSource for NothingKept {
+    async fn namespace(
+        &self,
+        tenant: OrgId,
+        _: NamespaceId,
+        _: Duration,
+    ) -> Result<NamespaceNow, RightsUnavailable> {
+        let unset = Unset {
+            development: self.development == Some(tenant),
+            has_settings: false,
+            has_provider: false,
+        };
+        let (rights, source) = in_force(None, unset);
+        Ok(NamespaceNow {
+            rights,
+            source,
+            judged_by: JudgedBy::default(),
+        })
+    }
+
+    async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable> {
+        let development = self.development == Some(requester.tenant());
+        Ok(if may_make_namespace(requester, None, development) {
+            MayMake::Unset
+        } else {
+            MayMake::No
+        })
+    }
+}
+
 /// [`RightsRegistry`] over this node's control-plane Raft.
 pub(crate) struct RightsAdmin {
     pub(crate) registry: Arc<ControlRaftRegistry>,

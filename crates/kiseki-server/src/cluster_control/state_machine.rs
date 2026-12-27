@@ -267,7 +267,10 @@ pub enum ShardOwner {
 /// Inner state shared between the `RaftStateMachine` impl and
 /// outside readers (e.g. routing).
 ///
-/// **`tokio::sync::Mutex` because it is FIFO-fair.** This was
+/// **`tokio::sync::RwLock` because it is FIFO-fair and lets readers in side by
+/// side.** Every read of an object asks for its namespace's bounds and rights
+/// here, several times; behind a mutex they queue for each other. This was a
+/// `tokio::sync::Mutex` until 2026-12-27, and
 /// `futures::lock::Mutex` until 2026-12-13, justified here as being "for
 /// compatibility with the openraft `apply` future" — which was never the
 /// real constraint; a tokio guard is equally usable in an async trait
@@ -769,7 +772,7 @@ fn may_block(f: impl FnOnce()) {
 /// with the namespace shard map mutation.
 #[derive(Clone)]
 pub struct ControlStateMachine {
-    pub(crate) inner: Arc<tokio::sync::Mutex<StateMachineInner>>,
+    pub(crate) inner: Arc<tokio::sync::RwLock<StateMachineInner>>,
     /// Apply hook fired AFTER each command has been applied to
     /// `inner`. `None` for unit tests that don't wire side effects.
     apply_hook: Option<Arc<dyn ApplyHook>>,
@@ -801,14 +804,14 @@ impl ControlStateMachine {
     /// Apply `cmd` with no Raft group.
     #[cfg(test)]
     pub(crate) async fn apply_for_tests(&self, cmd: &ControlCommand) -> ControlResponse {
-        self.inner.lock().await.apply_command(cmd)
+        self.inner.write().await.apply_command(cmd)
     }
 
     /// Build a fresh state machine with no apply hook (tests).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(tokio::sync::Mutex::new(StateMachineInner::new())),
+            inner: Arc::new(tokio::sync::RwLock::new(StateMachineInner::new())),
             apply_hook: None,
             metrics: None,
             shard_map: None,
@@ -823,7 +826,7 @@ impl ControlStateMachine {
     #[must_use]
     pub fn with_apply_hook(hook: Arc<dyn ApplyHook>) -> Self {
         Self {
-            inner: Arc::new(tokio::sync::Mutex::new(StateMachineInner::new())),
+            inner: Arc::new(tokio::sync::RwLock::new(StateMachineInner::new())),
             apply_hook: Some(hook),
             metrics: None,
             shard_map: None,
@@ -877,7 +880,7 @@ impl ControlStateMachine {
         hold_id: &str,
     ) -> Option<super::commands::RetentionHoldRecord> {
         self.inner
-            .lock()
+            .read()
             .await
             .retention_holds
             .get(hold_id)
@@ -890,7 +893,7 @@ impl ControlStateMachine {
         request_id: &str,
     ) -> Option<kiseki_control::iam::AccessRequest> {
         self.inner
-            .lock()
+            .read()
             .await
             .access_requests
             .get(request_id)
@@ -902,7 +905,7 @@ impl ControlStateMachine {
     pub async fn retention_holds(
         &self,
     ) -> std::collections::BTreeMap<String, super::commands::RetentionHoldRecord> {
-        self.inner.lock().await.retention_holds.clone()
+        self.inner.read().await.retention_holds.clone()
     }
 
     /// Mirror one `ControlCommand` into the gateway-readable
@@ -1012,7 +1015,7 @@ impl ControlStateMachine {
 
     /// ADR-058: whose the S3 access key `id` is, if there is one.
     pub(crate) async fn access_key_tenant(&self, id: &str) -> Option<OrgId> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.access_keys.get(id).map(|key| key.tenant)
     }
 
@@ -1021,7 +1024,7 @@ impl ControlStateMachine {
         &self,
         tenant: OrgId,
     ) -> Vec<kiseki_control::access_keys::AccessKey> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let own = inner.access_keys.iter();
         let own = own.filter(|(_, key)| key.tenant == tenant);
         let keys = own.map(|(id, key)| kiseki_control::access_keys::AccessKey {
@@ -1036,14 +1039,14 @@ impl ControlStateMachine {
         &self,
         namespace: NamespaceId,
     ) -> (Option<OrgId>, Option<SealedRecord>) {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let rights = inner.rights.namespaces.get(&namespace.0);
         (inner.namespace_tenant(namespace), rights.cloned())
     }
 
     /// ADR-059 D8: the settings of `tenant`.
     pub(crate) async fn tenant_rights(&self, tenant: OrgId) -> Option<SealedRecord> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.rights.tenants.get(&tenant.0).cloned()
     }
 
@@ -1057,7 +1060,7 @@ impl ControlStateMachine {
         tenant: OrgId,
     ) -> kiseki_gateway::mem_gateway::StalenessTerms {
         use kiseki_composition::namespace::ComplianceTag::Hipaa;
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let own = inner.namespaces.get(&namespace.0.to_string());
         if own.is_none() && namespace != bootstrap_namespace() {
             return kiseki_gateway::mem_gateway::StalenessTerms::UNKNOWN;
@@ -1073,23 +1076,23 @@ impl ControlStateMachine {
     /// ADR-035 §2 / #342: the nodes currently draining (evicted ones
     /// included).
     pub async fn draining_nodes(&self) -> std::collections::BTreeSet<NodeId> {
-        self.inner.lock().await.draining_nodes.clone()
+        self.inner.read().await.draining_nodes.clone()
     }
 
     /// The cluster's recorded deployment profile, if any.
     pub async fn cluster_profile(&self) -> Option<String> {
-        self.inner.lock().await.cluster_profile.clone()
+        self.inner.read().await.cluster_profile.clone()
     }
 
     /// ADR-035 phase 3: the evicted nodes.
     pub async fn evicted_nodes(&self) -> std::collections::BTreeSet<NodeId> {
-        self.inner.lock().await.evicted_nodes.clone()
+        self.inner.read().await.evicted_nodes.clone()
     }
 
     /// Snapshot of the full state — for tests and read-side admin RPCs.
     #[allow(dead_code)] // exposed for future read-side admin RPCs
     pub async fn snapshot(&self) -> ControlSnapshot {
-        self.inner.lock().await.image()
+        self.inner.read().await.image()
     }
 
     /// Read-only catalog snapshot — used by the ADR-049 resolver,
@@ -1097,44 +1100,44 @@ impl ControlStateMachine {
     /// whole `ControlSnapshot` when only the catalog is needed.
     #[allow(dead_code)]
     pub async fn catalog(&self) -> ClusterDeviceCatalog {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.catalog.clone()
     }
 
     /// Where `source` lives, for naming a split's namespace (D41 architect
     /// verdict). The same function apply checks the claim against.
     pub async fn split_owner(&self, source: ShardId) -> ShardOwner {
-        self.inner.lock().await.owner_of(source)
+        self.inner.read().await.owner_of(source)
     }
 
     /// I-L17: where `source` is split. By the map: the range that its log
     /// knows contains the map's, and can be larger.
     pub(crate) async fn split_midpoint(&self, source: ShardId) -> Option<[u8; 32]> {
-        self.inner.lock().await.shard_record(source)?.midpoint()
+        self.inner.read().await.shard_record(source)?.midpoint()
     }
 
     /// I-L17: the split of `source` that is in progress.
     pub async fn prepared_split(&self, source: ShardId) -> Option<PreparedSplit> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.prepared_splits.get(&source.0).cloned()
     }
 
     /// Whether nothing has the id `shard`, or had it.
     pub(crate) async fn is_new_shard(&self, shard: ShardId) -> bool {
-        self.inner.lock().await.is_new(shard)
+        self.inner.read().await.is_new(shard)
     }
 
     /// Call `f` with each shard that a split is about to make. None of the
     /// splits is given up meanwhile.
     pub(crate) async fn for_each_prepared(&self, mut f: impl FnMut(ShardId)) {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.prepared_splits.values().for_each(|p| f(p.new));
     }
 
     /// The shards that are in a map or merged, and the splits in progress, at
     /// one moment.
     pub(crate) async fn shards_and_splits(&self) -> (Vec<ShardId>, Vec<PreparedSplit>) {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let mapped = inner.namespaces.values().flat_map(|ns| &ns.shards);
         let merged = inner.merged_shards.values().map(|m| &m.record);
         let shards = mapped.chain(merged).map(|s| s.shard_id).collect();
@@ -1143,7 +1146,7 @@ impl ControlStateMachine {
 
     /// I-L17: the splits in progress.
     pub async fn prepared_splits(&self) -> Vec<PreparedSplit> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.prepared_splits.values().cloned().collect()
     }
 
@@ -1152,7 +1155,7 @@ impl ControlStateMachine {
     /// on it belongs in). `None` if the control plane knows no such namespace.
     pub async fn namespace_tenant(&self, named: &str) -> Option<OrgId> {
         let id = namespace_uuid(named);
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         if let Some(ns) = [named, &id.to_string()]
             .iter()
             .find_map(|n| inner.namespaces.get(*n))
@@ -1165,7 +1168,7 @@ impl ControlStateMachine {
     /// Get a single namespace's shard map. `None` if the namespace
     /// has not been created via `CreateNamespace` yet.
     pub async fn namespace(&self, namespace_id: &str) -> Option<NamespaceShardMapSnapshot> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.namespaces.get(namespace_id).cloned()
     }
 }
@@ -1178,7 +1181,7 @@ impl Default for ControlStateMachine {
 
 impl RaftSnapshotBuilder<C> for ControlStateMachine {
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C>, io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let snap = inner.image();
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
@@ -1212,7 +1215,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogIdOf<C>>, StoredMembershipOf<C>), io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         Ok((inner.last_applied_log, inner.last_membership.clone()))
     }
 
@@ -1233,7 +1236,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         let mut made: Vec<(ShardId, BTreeMap<u64, kiseki_raft::DiskId>)> = Vec::new();
         let namespaces_after: usize;
         {
-            let mut inner = self.inner.lock().await;
+            let mut inner = self.inner.write().await;
             while let Some((entry, responder)) = entries.try_next().await? {
                 inner.last_applied_log = Some(entry.log_id);
                 let response = match &entry.payload {
@@ -1393,7 +1396,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         // the hook misses it finds here.
         let given_up: Vec<ShardId>;
         {
-            let mut inner = self.inner.lock().await;
+            let mut inner = self.inner.write().await;
             let before = inner.prepared_splits.values().map(|p| p.new);
             given_up = before
                 .filter(|new| snap.given_up_shards.contains(&new.0))
@@ -1459,7 +1462,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C>>, io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let Some(ref last) = inner.last_applied_log else {
             // An empty machine is a restart: openraft restores this, then
             // applies the log after it.
@@ -1738,7 +1741,7 @@ pub(super) mod tests {
         }
         impl Calls {
             fn note(&self, call: String) {
-                let inner = self.state.get().unwrap().inner.try_lock().unwrap();
+                let inner = self.state.get().unwrap().inner.try_write().unwrap();
                 assert!(inner.namespaces.contains_key(&ns()), "{call}: no state");
                 self.calls.lock().unwrap().push(call);
             }
@@ -2531,7 +2534,7 @@ mod split_rule_tests {
         let m = mid(full.0, full.1);
         let mut leader = ControlStateMachine::new();
         {
-            let mut inner = leader.inner.lock().await;
+            let mut inner = leader.inner.write().await;
             *inner = mapped();
             // The ids go down, so that no order of ids gives the right one.
             assert!(recorded(&mut inner, &split("ns", 10, 9, m)).1);
@@ -2560,7 +2563,7 @@ mod split_rule_tests {
 
         // A node that has opened the last one learns of its end the same way.
         {
-            let mut inner = leader.inner.lock().await;
+            let mut inner = leader.inner.write().await;
             assert!(inner.abandon_split(sid(8), sid(7)));
             inner.last_applied_log = Some(at_index(6));
         }
@@ -2737,6 +2740,22 @@ mod split_rule_tests {
         ]
     }
 
+    /// Every read of an object asks these. Behind each other, they halved what a node
+    /// serves.
+    #[tokio::test]
+    async fn reads_do_not_wait_for_each_other() {
+        let sm = ControlStateMachine::new();
+        let (ns, tenant) = (bootstrap_namespace(), OrgId(uuid::Uuid::from_u128(7)));
+        let _reading = sm.inner.read().await;
+        let ask = async {
+            sm.staleness_terms(ns, tenant).await;
+            sm.namespace_rights(ns).await;
+            sm.tenant_rights(tenant).await;
+        };
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), ask).await;
+        assert!(asked.is_ok(), "a reader waits for another one");
+    }
+
     /// I-K9: a namespace is bound by its own tags and by its organisation's.
     /// Nothing takes a tag away; a preference can return to the default.
     #[tokio::test]
@@ -2767,7 +2786,7 @@ mod split_rule_tests {
             });
         }
         let apply = |commands: Vec<ControlCommand>| async move {
-            let mut inner = sm.inner.lock().await;
+            let mut inner = sm.inner.write().await;
             for cmd in &commands {
                 inner.apply_outcome(cmd);
             }
@@ -2809,7 +2828,7 @@ mod split_rule_tests {
         let cmd = split("ns", 10, 11, mid([0u8; 32], [0xFFu8; 32]));
         let mut leader = ControlStateMachine::new();
         {
-            let mut inner = leader.inner.lock().await;
+            let mut inner = leader.inner.write().await;
             *inner = mapped();
             assert!(inner.apply_outcome(&preparing(&cmd)).1);
             let request = kiseki_control::iam::AccessRequest::new(
@@ -2861,7 +2880,7 @@ mod split_rule_tests {
             let tenant = OrgId(uuid::Uuid::from_u128(1));
             let settings = follower.tenant_rights(tenant).await;
             assert_eq!((by(list), by(settings)), (Some(5), Some(6)), "ADR-059 D8");
-            let mut inner = follower.inner.lock().await;
+            let mut inner = follower.inner.write().await;
             assert!(inner.access_requests.get("r1").is_some(), "I-T4");
             assert!(
                 inner.apply_outcome(&cmd).1,

@@ -8,7 +8,9 @@ use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_common::rights::Requester;
 
 use crate::error::GatewayError;
-use crate::ops::{GatewayOps, ListedObject, ListedPart, ReadRequest, Upload, WriteRequest};
+use crate::ops::{
+    GatewayOps, ListedObject, ListedPart, ObjectAttributes, ReadRequest, Upload, WriteRequest,
+};
 
 /// S3 `GetObject` request.
 #[derive(Clone, Debug)]
@@ -231,36 +233,20 @@ impl<G: GatewayOps> S3Gateway<G> {
         self.inner.ensure_namespace(who, namespace_id).await
     }
 
-    /// S3 `HeadObject` — gets object metadata without the body.
-    pub async fn head_object(
+    /// See [`GatewayOps::attributes`].
+    ///
+    /// # Errors
+    /// See there.
+    pub async fn attributes(
         &self,
-        req: GetObjectRequest,
-    ) -> Result<HeadObjectResponse, GatewayError> {
-        // Full read to get size (in production, metadata-only path).
-        let resp = self
-            .inner
-            .read(ReadRequest {
-                who: req.who.clone(),
-                namespace_id: req.namespace_id,
-                composition_id: req.composition_id,
-                offset: 0,
-                length: u64::MAX,
-                surface: crate::ops::ReadSurface::Object,
-            })
-            .await?;
-        Ok(HeadObjectResponse {
-            content_length: resp.data.len() as u64,
-            etag: req.composition_id.0.to_string(),
-        })
+        who: &Requester,
+        namespace_id: NamespaceId,
+        composition_id: CompositionId,
+    ) -> Result<ObjectAttributes, GatewayError> {
+        self.inner
+            .attributes(who, namespace_id, composition_id)
+            .await
     }
-}
-
-/// S3 `HeadObject` response.
-#[derive(Clone, Debug)]
-#[allow(missing_docs)]
-pub struct HeadObjectResponse {
-    pub content_length: u64,
-    pub etag: String,
 }
 
 /// S3 `CreateMultipartUpload` request.

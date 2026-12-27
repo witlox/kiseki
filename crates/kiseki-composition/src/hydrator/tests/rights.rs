@@ -477,6 +477,11 @@ fn look(store: &CompositionStore, name: &str) -> crate::look::Look {
     }
 }
 
+/// The same for all whose names begin with `prefix`.
+fn below(store: &CompositionStore, prefix: &str, seen: &JudgedBy) -> Looked<crate::look::Below> {
+    store.look_below(NS, prefix, seen, &[S, N], &key()).unwrap()
+}
+
 fn list_of(there: &crate::look::There) -> Option<String> {
     let list = there.list.as_ref()?;
     Some(whose(&StoredList::of(list).unwrap()))
@@ -518,6 +523,51 @@ async fn a_look_has_the_lists_from_the_top_down() {
     }
 }
 
+#[tokio::test]
+async fn a_look_below_has_the_things_and_what_is_above_them() {
+    let (_dir, stores) = replicas(vec![
+        made(5, "d/z", NameCondition::Any, Some("eve")),
+        mkdir(1, "d", "alice"),
+        mkdir(2, "d/e", "bob"),
+        made(3, "d/e/f", NameCondition::Any, None),
+        made(4, "dd", NameCondition::Any, Some("carol")),
+        // Over S3, below a file.
+        made(6, "dd/n", NameCondition::Any, None),
+    ])
+    .await;
+    for store in stores {
+        let all = |prefix| {
+            let Looked::All(below) = below(&store, prefix, &JudgedBy::default()) else {
+                panic!("{prefix}: something is missing");
+            };
+            assert_eq!(below.prefix, prefix);
+            [below.directories, below.things].map(|rows| {
+                let rows = rows.iter();
+                let rows = rows.map(|(name, t)| {
+                    let list = list_of(t).unwrap_or_default();
+                    format!("{name} {} {list}", t.object.id.0.as_u128())
+                });
+                rows.collect::<Vec<_>>()
+            })
+        };
+        let none: [String; 0] = [];
+        let (d, e) = ("d 1 alice", "d/e 2 bob");
+        // Of what is no directory the list does not count here.
+        let (f, z) = ("d/e/f 3 ", "d/z 5 ");
+        assert_eq!(all("d/"), [&[d][..], &[e, f, z]]);
+        assert_eq!(all("d/e/"), [&[d, e][..], &[f]]);
+        assert_eq!(all("d/e"), [&[d][..], &[e, f]]);
+        assert_eq!(all("")[0], none);
+        assert_eq!(all("")[1], [d, e, f, z, "dd 4 ", "dd/n 6 "]);
+        // `dd` is no directory, and `none` is not there.
+        assert_eq!(all("dd/"), [&[][..], &["dd/n 6 "]]);
+        assert_eq!(all("none/"), [none.clone(), none]);
+        let longest = "/".repeat(crate::look::LONGEST_NAME + 1);
+        let longer = store.look_below(NS, &longest, &JudgedBy::default(), &[S], &key());
+        assert!(matches!(longer, Err(crate::CompositionError::NameTooLong)));
+    }
+}
+
 /// D7: whoever wrote the row, its directory or the namespace's rights had seen
 /// something that is not here.
 #[tokio::test]
@@ -543,6 +593,16 @@ async fn a_look_says_what_is_missing_here() {
         assert_eq!(behind("none", &seen(S, 3)), nothing);
         assert_eq!(behind("none", &seen(S, 4)), seen(S, 4));
         assert_eq!(behind("d/f", &seen(N, 9)), seen(N, 9));
+
+        let behind = |prefix, by: &JudgedBy| match below(&store, prefix, by) {
+            Looked::Behind(behind) => behind,
+            Looked::All(_) => nothing.clone(),
+        };
+        // Of what it does not show it says nothing.
+        assert_eq!(behind("d/", &nothing), seen(N, 7));
+        assert_eq!(behind("e", &nothing), seen(S, 4));
+        assert_eq!(behind("none", &nothing), nothing);
+        assert_eq!(behind("none", &seen(S, 4)), seen(S, 4));
     }
 }
 
@@ -561,10 +621,17 @@ async fn a_look_waits_for_the_old_shard_to_reach_the_cut() {
             // The shard of another namespace is none of its business.
             let other = store.look(NS, name, &nothing, &[N], &key()).unwrap();
             assert!(matches!(other, Looked::All(_)), "{name}");
+            let below = below(&store, name, &nothing);
+            assert!(
+                matches!(below, Looked::Behind(b) if b == seen(S, 4)),
+                "{name}"
+            );
         }
         let batch = HydrationBatch::advance(S, SequenceNumber(4));
         store.with_storage_locked(|s| s.apply_hydration_batch(batch).unwrap());
         assert_eq!(look(&store, "f").name, "f");
+        let all = below(&store, "", &nothing);
+        assert!(matches!(all, Looked::All(_)));
     }
 }
 
@@ -604,6 +671,35 @@ async fn a_look_at_a_list_that_cannot_be_read_is_an_error() {
                 "{name}"
             );
         }
+        for prefix in ["", "d", "d/"] {
+            let below = store.look_below(NS, prefix, &JudgedBy::default(), &[S], &key());
+            assert!(
+                matches!(below, Err(crate::CompositionError::Storage(_))),
+                "{prefix}"
+            );
+        }
+    }
+}
+
+/// It would be the same for everybody who lists the namespace.
+#[tokio::test]
+async fn a_list_of_a_file_that_cannot_be_read_spoils_no_listing() {
+    let later: StoredList =
+        postcard::from_bytes(&postcard::to_stdvec(&vec![9_u8, 0]).unwrap()).unwrap();
+    let mut payload = enc_file(id(1), "f", NameCondition::Any);
+    let note = RightsNote {
+        list: Some(later),
+        ..RightsNote::default()
+    };
+    note.append_to(&mut payload).unwrap();
+    let (_dir, stores) = replicas(vec![(OperationType::Create, payload)]).await;
+    for store in stores {
+        let Looked::All(all) = below(&store, "", &JudgedBy::default()) else {
+            panic!("something is missing");
+        };
+        assert_eq!(all.things.len(), 1);
+        let look = store.look(NS, "f", &JudgedBy::default(), &[S], &key());
+        assert!(look.is_err());
     }
 }
 
@@ -662,6 +758,15 @@ async fn a_look_is_from_one_instant() {
                     assert_eq!(above, its);
                     at = its.unwrap().parse().unwrap();
                     assert!(at >= asked, "{at} of {asked}");
+
+                    let Looked::All(all) = below(&store, "d/", &seen) else {
+                        continue;
+                    };
+                    let above = list_of(&all.directories[0].1).unwrap();
+                    let its = &all.things[0].1.object.node.judged_by;
+                    let above_is_of = SequenceNumber(above.parse().unwrap());
+                    assert_eq!(*its, JudgedBy::of([(S, above_is_of)]));
+                    assert!(above.parse::<u64>().unwrap() >= at);
                 }
             }
         });

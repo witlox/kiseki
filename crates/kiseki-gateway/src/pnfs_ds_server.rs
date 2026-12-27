@@ -561,6 +561,7 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
         Err(GatewayError::ServiceUnavailable(_)) => nfs4_status::NFS4ERR_DELAY,
         // The client returns the layout and asks the metadata server.
         Err(GatewayError::NotFound(_)) => nfs4_status::NFS4ERR_STALE,
+        Err(GatewayError::AccessDenied) => nfs4_status::NFS4ERR_ACCESS,
         Err(_) => nfs4_status::NFS4ERR_IO,
     };
     w.write_u32(status);

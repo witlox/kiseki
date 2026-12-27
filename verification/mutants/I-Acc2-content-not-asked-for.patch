@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4214,7 +4214,7 @@
+         }
+         // I-Acc2: what an object's id leads to never changes, so this judges the
+         // content that is fetched below.
+-        if req.surface != crate::ops::ReadSurface::ServersOwn {
++        if false && req.surface != crate::ops::ReadSurface::ServersOwn {
+             let (who, ns) = (&req.who, comp.namespace_id);
+             self.may(who, ns, comp.id, Wants::Read, deadline).await?;
+         }

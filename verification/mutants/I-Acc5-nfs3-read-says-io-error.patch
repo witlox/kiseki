@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs3_server.rs
++++ b/crates/kiseki-gateway/src/nfs3_server.rs
+@@ -403,7 +403,6 @@
+         Err(e) => {
+             w.write_u32(match e {
+                 crate::error::GatewayError::NotFound(_) => status::NFS3ERR_STALE,
+-                crate::error::GatewayError::AccessDenied => status::NFS3ERR_ACCES,
+                 e => io_or_retry(&e),
+             });
+             w.write_bool(false); // post-op attributes

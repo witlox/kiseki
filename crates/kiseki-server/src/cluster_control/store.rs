@@ -1619,7 +1619,7 @@ mod tests {
         });
         submit.await.unwrap().expect("applied");
         let applied = store.raft().wait(Some(std::time::Duration::from_secs(20)));
-        let last = store.state().inner.lock().await.last_applied_log;
+        let last = store.state().inner.read().await.last_applied_log;
         let applied = applied.metrics(|m| m.last_applied >= last, "applied").await;
         applied.expect("the hook came back");
     }

@@ -211,34 +211,34 @@ impl StateMachineInner {
 impl ControlStateMachine {
     /// The reserved merge that `lower` gives itself away in.
     pub(crate) async fn prepared_merge(&self, lower: ShardId) -> Option<PreparedMerge> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         inner.prepared_merges.get(&lower.0).cloned()
     }
 
     /// The reserved merge that `upper` takes something in.
     pub(crate) async fn merge_into(&self, upper: ShardId) -> Option<PreparedMerge> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let mut merges = inner.prepared_merges.values();
         merges.find(|p| p.upper == upper).cloned()
     }
 
     /// The shards that `upper` has taken.
     pub(crate) async fn merged_into(&self, upper: ShardId) -> Vec<ShardId> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let merged = inner.merged_shards.values().filter(|m| m.into == upper);
         merged.map(|m| m.record.shard_id).collect()
     }
 
     /// The range that the map gives `shard`.
     pub(crate) async fn mapped_range(&self, shard: ShardId) -> Option<([u8; 32], [u8; 32])> {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let record = inner.shard_record(shard)?;
         Some((record.range_start, record.range_end))
     }
 
     /// Whether the range of `shard` is above that of `other`.
     pub(crate) async fn is_above(&self, shard: ShardId, other: ShardId) -> bool {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.read().await;
         let start = |id| inner.shard_record(id).map(|s| s.range_start);
         start(shard) > start(other)
     }
@@ -490,11 +490,11 @@ mod tests {
         // 10 into 9, 9 into 11: a merged shard that a merged one was split
         // from.
         for (lower, upper) in [(10, 9), (9, 11)] {
-            let merge = reserved(&mut *leader.inner.lock().await, lower, upper);
+            let merge = reserved(&mut *leader.inner.write().await, lower, upper);
             leader.apply_for_tests(&merge.record()).await;
             ControlStateMachine::hydrate_shard_map(&live, &merge.record());
         }
-        let last = reserved(&mut *leader.inner.lock().await, 11, 12);
+        let last = reserved(&mut *leader.inner.write().await, 11, 12);
         let snap = leader.build_snapshot().await.unwrap();
 
         let hook = Arc::new(Opened::default());

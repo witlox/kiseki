@@ -117,6 +117,11 @@ pub enum GatewayError {
     #[error("the rights list that this would inherit is too long")]
     RightsListFull,
 
+    /// The requester does not have the right to it, and may know that it is there
+    /// (`I-Acc5`). To anybody else the answer is what a missing name is answered.
+    #[error("access denied")]
+    AccessDenied,
+
     /// I-L8: a rename that more than one shard would have to agree on. The
     /// client copies and deletes instead, as POSIX callers do on `EXDEV`.
     #[error("cross-shard rename (EXDEV)")]
