@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -623,6 +623,7 @@
+ ) -> Result<Vec<u8>, CompositionError> {
+     let mut out =
+         encode_composition_create_payload(comp_id, namespace_id, size, Some(name), &[], None);
++    let rights = if size > 0 { &RightsNote::default() } else { rights };
+     describe_object(&mut out, node, rights)?;
+     Ok(out)
+ }

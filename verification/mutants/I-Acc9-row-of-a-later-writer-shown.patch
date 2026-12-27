@@ -1,11 +1,12 @@
+diff --git a/crates/kiseki-composition/src/persistent/storage.rs b/crates/kiseki-composition/src/persistent/storage.rs
 --- a/crates/kiseki-composition/src/persistent/storage.rs
 +++ b/crates/kiseki-composition/src/persistent/storage.rs
-@@ -766,7 +766,7 @@
+@@ -792,7 +792,7 @@
          }
          let mut behind = Vec::new();
          for &(shard, at) in asked.positions() {
 -            behind.extend(state.missing(shard, at)?);
 +            behind.extend(state.missing(shard, at)?.filter(|_| false));
          }
-         let behind = JudgedBy::of(behind);
-         Ok(Self { rows, behind })
+         Ok(Self {
+             rows,

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2295,7 +2295,7 @@
+ 
+     // A lock says that somebody reads or writes the file.
+     if let Some(fh) = &state.current_fh {
+-        if let Err(e) = ctx.may_lock(fh, write).await {
++        if let (true, Err(e)) = (write && !write, ctx.may_lock(fh, write).await) {
+             return failed(w, failure_on(ctx, fh, &e));
+         }
+     }

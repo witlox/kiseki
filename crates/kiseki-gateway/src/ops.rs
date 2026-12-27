@@ -11,6 +11,7 @@ use kiseki_log::intent::PerspectiveSeq;
 use kiseki_composition::node::{NamedChange, NodeCreate, NodeKind};
 
 use crate::error::GatewayError;
+pub use crate::mem_gateway::judge::Wants;
 
 /// What has a name now, for NFS: a file, a directory or a symlink. The other
 /// calls of [`GatewayOps`] see files only, as S3 does.
@@ -44,6 +45,9 @@ pub enum Tells {
     /// Nothing: the server looks for itself, on the way to something that is
     /// asked for by itself.
     Nothing,
+    /// That the requester may do this. Asked before anything else is said of the
+    /// name, and again by the change itself, which is what counts.
+    May(Wants),
 }
 
 /// How a caller of [`GatewayOps::file_now`] knows the file.

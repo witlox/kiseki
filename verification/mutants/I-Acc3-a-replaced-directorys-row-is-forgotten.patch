@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -2117,7 +2117,6 @@
+         }
+         // A directory or a symlink exists only by its name.
+         if !gone.node.is_file() {
+-            staging.gone.and(&gone.node.judged_by);
+             staging.remove(gone.id);
+         }
+     }

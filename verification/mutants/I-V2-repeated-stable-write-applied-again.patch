@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -763,7 +763,7 @@
+@@ -881,7 +881,7 @@
          }
          let again = self.buffers().get(&file).is_some_and(|b| {
              let sent = b.sent.as_ref();
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nf
 +            b.by == self.who && sent.is_some_and(|s| s.edit.as_ref() == Some(edit) && false)
          });
          if !again {
-             self.edit_locked(file, edit).await?;
+             // Before anything of somebody else's is stored for it.

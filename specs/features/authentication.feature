@@ -106,6 +106,17 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin lets anyone read what is in that bucket
     Then within 60 seconds every mount reads the file, and refuses a listing
 
+  # Mutants: I-Acc3-no-change-is-refused.
+  @integration @native @lemma:I-Acc3 @lemma:I-Acc5
+  Scenario: Nobody changes what is in a mounted bucket without the right to (I-Acc3, I-Acc5)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And a client mounts that bucket from each node
+    And the tenant's admin lets anyone read and list that bucket, and no more
+    Then within 60 seconds every mount refuses every change, and nothing has changed
+    When the tenant's admin lets anyone write, add and delete there too
+    Then within 60 seconds programs on every mount change the file, and have files of their own
+
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
   # plaintext and unauthenticated: any host that reached it could speak

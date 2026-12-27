@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -172,6 +172,7 @@
+             Wants::Store
+         };
+         let which = FileRef::Name(name);
++        let wants = if name.is_empty() { wants } else { Wants::Attributes };
+         let Some(allowed) = self.may_change(who, namespace, which, wants).await? else {
+             return Ok(RightsNote::default());
+         };

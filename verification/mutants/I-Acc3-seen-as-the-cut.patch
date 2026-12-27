@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-composition/src/persistent/storage.rs b/crates/kiseki-composition/src/persistent/storage.rs
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -794,8 +794,8 @@
+                 }
+             }
+             let (at, cut) = state.applied(shard)?;
+-            applied.push((shard, at));
+             let cut = cut.unwrap_or(SequenceNumber(0));
++            applied.push((shard, cut.min(at)));
+             asked.and(&JudgedBy::of([(shard, cut)]));
+             asked.and(&state.gone(shard)?);
+         }

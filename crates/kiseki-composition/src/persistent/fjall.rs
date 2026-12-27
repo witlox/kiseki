@@ -154,6 +154,11 @@ mod meta_keys {
         [b"given:".as_slice(), shard_id.0.as_bytes()].concat()
     }
 
+    /// `b"gone:" || shard_uuid_bytes`, see `HydrationBatch::gone`.
+    pub fn gone(shard_id: ShardId) -> Vec<u8> {
+        [b"gone:".as_slice(), shard_id.0.as_bytes()].concat()
+    }
+
     /// `b"base_from:" || shard_uuid_bytes`.
     pub fn base_from(shard_id: ShardId) -> Vec<u8> {
         [b"base_from:".as_slice(), shard_id.0.as_bytes()].concat()
@@ -284,6 +289,9 @@ pub struct FjallStorage {
     meta: Keyspace,
     owner: Keyspace,
     owner_rev: Keyspace,
+    /// Held from reading what a `gone` entry has until the batch with more of it is
+    /// committed: in a merge two hydrators add to the same one.
+    noting_gone: parking_lot::Mutex<()>,
     /// When set, every write commits with `PersistMode::SyncAll`
     /// inline — POSIX-fsync semantics, slow. When unset, writes
     /// commit with `PersistMode::Buffer` (queued, no fsync); the
@@ -568,6 +576,7 @@ impl FjallStorage {
             meta,
             owner,
             owner_rev,
+            noting_gone: parking_lot::Mutex::new(()),
             sync_per_write: true,
             #[cfg(test)]
             write_ops: std::sync::atomic::AtomicU64::new(0),
@@ -694,6 +703,13 @@ impl super::storage::Instant for InSnapshot<'_> {
         let given = self.snap.get(self.meta, meta_keys::given(shard))?;
         let given = given.map(|bytes| postcard::from_bytes(&bytes));
         Ok(given.transpose()?.unwrap_or_default())
+    }
+
+    fn gone(&self, shard: ShardId) -> Result<JudgedBy, PersistentStoreError> {
+        use fjall::Readable as _;
+        let gone = self.snap.get(self.meta, meta_keys::gone(shard))?;
+        let gone = gone.map(|bytes| postcard::from_bytes(&bytes));
+        Ok(gone.transpose()?.unwrap_or_default())
     }
 }
 
@@ -1042,6 +1058,7 @@ impl CompositionStorage for FjallStorage {
                 NameOp::Unbind(id) => names.unbind_object(&mut wb, id)?,
             }
         }
+        let noting = self.note_gone(&mut wb, batch.shard_id, &batch.gone)?;
 
         // Meta updates ride the same batch so the apply is atomic
         // wrt the rest of the hydration writes (I-CP1).
@@ -1072,6 +1089,7 @@ impl CompositionStorage for FjallStorage {
             );
         }
         wb.commit()?;
+        drop(noting);
         // Hydration batch always fsyncs — the durability barrier is
         // load-bearing for `last_applied_seq` correctness on
         // restart. It is NOT gated on `sync_per_write`: a rolled-back
@@ -1134,6 +1152,7 @@ impl CompositionStorage for FjallStorage {
         }
         let key = meta_keys::given(part.from);
         wb.insert(&self.meta, key, postcard::to_stdvec(&given)?);
+        let noting = self.note_gone(&mut wb, part.to, &self.gone(part.from)?)?;
         for (shard, to) in part.moves(self.last_applied_seq(part.from)?) {
             let to = to.0.to_le_bytes().to_vec();
             wb.insert(&self.meta, meta_keys::last_applied_seq(shard), to);
@@ -1142,6 +1161,7 @@ impl CompositionStorage for FjallStorage {
             wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
         }
         wb.commit()?;
+        drop(noting);
         self.hydration_sync.barrier(&self.db)?;
         Ok(())
     }
@@ -1204,6 +1224,10 @@ impl CompositionStorage for FjallStorage {
             given: match snap.get(&self.meta, meta_keys::given(shard_id))? {
                 Some(given) => postcard::from_bytes(&given)?,
                 None => Vec::new(),
+            },
+            gone: match snap.get(&self.meta, meta_keys::gone(shard_id))? {
+                Some(gone) => postcard::from_bytes(&gone)?,
+                None => JudgedBy::default(),
             },
         })
     }
@@ -1307,6 +1331,7 @@ impl CompositionStorage for FjallStorage {
         wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
         let given = postcard::to_stdvec(&base.given)?;
         wb.insert(&self.meta, meta_keys::given(shard), given);
+        let noting = self.note_gone(&mut wb, shard, &base.gone)?;
         for b in merged {
             let mut given = self.given(b.of)?;
             let part = GivenPart::whole(b.of, shard, b.cut, Some(b.at));
@@ -1321,6 +1346,7 @@ impl CompositionStorage for FjallStorage {
             wb.insert(&self.meta, key, from.0.to_le_bytes().to_vec());
         }
         wb.commit()?;
+        drop(noting);
         self.db.persist(PersistMode::SyncAll)?;
         Ok(())
     }
@@ -1351,6 +1377,36 @@ impl CompositionStorage for FjallStorage {
         names.bind(&mut batch, ns, name, comp.id, file, None)?;
         batch.commit()?;
         self.persist_after_write()
+    }
+}
+
+impl FjallStorage {
+    fn gone(&self, shard: ShardId) -> Result<JudgedBy, PersistentStoreError> {
+        let gone = self.meta.get(meta_keys::gone(shard))?;
+        let gone = gone.map(|bytes| postcard::from_bytes(&bytes));
+        Ok(gone.transpose()?.unwrap_or_default())
+    }
+
+    /// Add `more` to what the removals of the shard's directories were judged by.
+    /// What is returned is kept until `wb` is committed.
+    fn note_gone(
+        &self,
+        wb: &mut fjall::OwnedWriteBatch,
+        shard: ShardId,
+        more: &JudgedBy,
+    ) -> Result<Option<parking_lot::MutexGuard<'_, ()>>, PersistentStoreError> {
+        if more.positions().is_empty() {
+            return Ok(None);
+        }
+        let noting = self.noting_gone.lock();
+        let mut gone = self.gone(shard)?;
+        gone.and(more);
+        wb.insert(
+            &self.meta,
+            meta_keys::gone(shard),
+            postcard::to_stdvec(&gone)?,
+        );
+        Ok(Some(noting))
     }
 }
 
@@ -1764,6 +1820,7 @@ mod tests {
                     stuck_state: Some(None),
                     halted: None,
                     migrated_chunk_evictions: Vec::new(),
+                    gone: crate::rights::JudgedBy::default(),
                 };
                 let t = Instant::now();
                 real.apply_hydration_batch(real_batch).unwrap();
@@ -2575,6 +2632,52 @@ mod tests {
         store.give_rows(&part).unwrap();
         assert_eq!(syncs(), first + 1);
         assert_eq!(store.given(part.from).unwrap(), [part]);
+    }
+
+    /// In a merge the hydrator of the shard that ends and that of the one that takes
+    /// its rows over both add to what the latter knows of removed directories.
+    #[test]
+    fn two_hydrators_note_removed_directories_for_the_same_shard() {
+        const EACH: u128 = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStorage::open(dir.path()).unwrap();
+        let shard = |n: u128| ShardId(uuid::Uuid::from_u128(n));
+        let taker = shard(1);
+        let batch = |of: ShardId, judged_by: ShardId, seq: u128| HydrationBatch {
+            shard_id: of,
+            puts: Vec::new(),
+            owned: Vec::new(),
+            removes: Vec::new(),
+            name_ops: Vec::new(),
+            namespaces: Vec::new(),
+            new_last_applied_seq: SequenceNumber(u64::try_from(seq).unwrap()),
+            stuck_state: None,
+            halted: None,
+            migrated_chunk_evictions: Vec::new(),
+            gone: JudgedBy::of([(judged_by, SequenceNumber(1))]),
+        };
+        for n in 0..EACH {
+            let ends = batch(shard(1000 + n), shard(2000 + n), 1);
+            store.apply_hydration_batch(ends).unwrap();
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for n in 0..EACH {
+                    let ends = shard(1000 + n);
+                    let part = GivenPart::whole(ends, taker, SequenceNumber(2), None);
+                    store.give_rows(&part).unwrap();
+                }
+            });
+            s.spawn(|| {
+                for n in 0..EACH {
+                    let own = batch(taker, shard(3000 + n), n + 1);
+                    store.apply_hydration_batch(own).unwrap();
+                }
+            });
+        });
+        let noted = CompositionStorage::export_shard_base(&store, taker).unwrap();
+        let every = usize::try_from(2 * EACH).unwrap();
+        assert_eq!(noted.gone.positions().len(), every);
     }
 
     #[test]

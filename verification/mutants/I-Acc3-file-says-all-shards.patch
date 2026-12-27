@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -127,7 +127,7 @@
+         if look.seen.positions().len() < 2 {
+             return Ok(JudgedBy::default());
+         }
+-        if directory {
++        if directory || !directory {
+             return Ok(look.seen.clone());
+         }
+         let ns = &counts.ns;

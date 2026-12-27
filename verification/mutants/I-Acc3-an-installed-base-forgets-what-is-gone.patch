@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1331,7 +1331,7 @@
+         wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
+         let given = postcard::to_stdvec(&base.given)?;
+         wb.insert(&self.meta, meta_keys::given(shard), given);
+-        let noting = self.note_gone(&mut wb, shard, &base.gone)?;
++        let noting = None::<()>;
+         for b in merged {
+             let mut given = self.given(b.of)?;
+             let part = GivenPart::whole(b.of, shard, b.cut, Some(b.at));

@@ -28,8 +28,8 @@ const OLDEST_RIGHTS: Duration = Duration::from_secs(60);
 /// What a request in a namespace is judged by, beside what the store has.
 pub(super) struct Counts {
     pub(super) now: NamespaceNow,
-    ns: Namespace,
-    key: Arc<dyn NameKey>,
+    pub(super) ns: Namespace,
+    pub(super) key: Arc<dyn NameKey>,
 }
 
 /// What a look that could not be taken is answered.
@@ -220,7 +220,7 @@ impl InMemoryGateway {
 
     /// A look at a file that a client knows by its name or by its id. `None`: no name
     /// leads to that id.
-    async fn look_at(
+    pub(super) async fn look_at(
         &self,
         counts: &Counts,
         which: FileRef<'_>,
@@ -261,7 +261,7 @@ impl InMemoryGateway {
         let Some(look) = self.look_at(&counts, which, until).await? else {
             return Ok(None);
         };
-        match Judge::new(who, &counts.now.rights, &look).says(wants) {
+        match self.decide(who, &counts, &look, wants, until).await? {
             Verdict::Yes => {}
             Verdict::Refused => return Err(GatewayError::AccessDenied),
             Verdict::NotThere => return Ok(None),
@@ -357,7 +357,7 @@ impl InMemoryGateway {
         Ok((counts, until))
     }
 
-    async fn below(
+    pub(super) async fn below(
         &self,
         counts: &Counts,
         prefix: &str,

@@ -21,7 +21,8 @@ use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
 use crate::ops::{
-    Directory, FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends, Tells, FIND_TRIES,
+    Directory, FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends, Tells, Wants,
+    FIND_TRIES,
 };
 use crate::write_memory::{no_room, Full, Patience, Room, Wanted, WriteMemory};
 use kiseki_common::locks::LockOrDie;
@@ -509,10 +510,11 @@ impl<G: GatewayOps> NfsContext<G> {
     async fn store_written(&self, fh: &FileHandle) -> Result<bool, GatewayError> {
         match self.flush_for(fh, &For::Others).await {
             Ok(stored) => Ok(stored.is_some()),
-            Err(e @ (GatewayError::ServiceUnavailable(_) | GatewayError::NotFound(_))) => Err(e),
+            Err(e @ GatewayError::ServiceUnavailable(_)) => Err(e),
             Err(e) => {
                 // Dropped. Whoever wrote it sees that on COMMIT, and this
-                // reader gets what is stored.
+                // reader gets what is stored. That there is no such file may be
+                // true for that one only.
                 tracing::warn!(error = %e, "nfs: buffered writes not stored");
                 Ok(true)
             }
@@ -532,6 +534,57 @@ impl<G: GatewayOps> NfsContext<G> {
         let which = FileRef::Name(name);
         self.find(which, ReadSurface::PosixFloorMet, Tells::Nothing)
             .await
+    }
+
+    /// What has the name, if whoever asks may do this with it. The gateway asks
+    /// again when the change is made; this comes before anything else is said.
+    async fn named_for(&self, name: &str, wants: Wants) -> Result<Option<FileNow>, GatewayError> {
+        let which = FileRef::Name(name);
+        self.find(which, ReadSurface::PosixFloorMet, Tells::May(wants))
+            .await
+    }
+
+    /// Whether whoever asks may do this with what has the id. The request has met
+    /// the floor.
+    async fn may(&self, id: CompositionId, wants: Wants) -> Result<(), GatewayError> {
+        let tells = Tells::May(wants);
+        let now = self.find(FileRef::Id(id), ReadSurface::PosixFloorMet, tells);
+        now.await?.map(|_| ()).ok_or_else(gone)
+    }
+
+    /// The same for what a client has a handle of.
+    async fn may_with(&self, fh: &FileHandle, right: Right) -> Result<(), GatewayError> {
+        let wants = match right {
+            Right::Write => Wants::Write,
+            _ => Wants::Read,
+        };
+        match self.handles.kind(fh) {
+            Some(HandleKind::File(id) | HandleKind::Directory(id) | HandleKind::Symlink(id)) => {
+                self.may(id, wants).await
+            }
+            Some(HandleKind::PseudoRoot | HandleKind::Root) => {
+                // `None`: there is no namespace yet, and nothing says no.
+                let rights = self.rights(FileRef::Name("")).await?;
+                let may = rights.is_none_or(|rights| rights.has(right));
+                may.then_some(()).ok_or(GatewayError::AccessDenied)
+            }
+            None => Err(GatewayError::ProtocolError("stale file handle".into())),
+        }
+    }
+
+    /// Whether whoever asks may lock the file, to write to it or to read it.
+    pub(crate) async fn may_lock(&self, fh: &FileHandle, write: bool) -> Result<(), GatewayError> {
+        let right = if write { Right::Write } else { Right::Read };
+        self.may_with(fh, right).await
+    }
+
+    /// The answer to whoever wants to make something where something is. That there
+    /// is, they may know if they see it, or if they may make things there.
+    async fn taken(&self, name: &str, wants: Wants) -> Result<GatewayError, GatewayError> {
+        if !matches!(self.seen_at(name).await, Ok(Some(_))) {
+            self.named_for(name, wants).await?;
+        }
+        Ok(GatewayError::AlreadyExists(name.to_owned()))
     }
 
     /// What has the name, for whoever asks.
@@ -679,10 +732,13 @@ impl<G: GatewayOps> NfsContext<G> {
         data: &[u8],
     ) -> Result<(), GatewayError> {
         let end = end_of(offset, data)?;
+        let file = self.file_of(fh)?;
+        // It is asked again when it is stored. The client learns it here, also of a
+        // write of nothing: that one is answered as if there were a file.
+        self.may(file, Wants::Write).await?;
         if data.is_empty() {
             return Ok(());
         }
-        let file = self.file_of(fh)?;
         let edit = Edit::Write(end, Cow::Borrowed(data));
         let mut patience = Patience::new(&self.memory, self.tenant_id, file, data.len());
         loop {
@@ -722,6 +778,7 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         let end = end_of(offset, data)?;
         if data.is_empty() {
+            self.may(self.file_of(fh)?, Wants::Write).await?;
             self.commit_writes(fh).await?;
         } else {
             let edit = Edit::Write(end, Cow::Borrowed(data));
@@ -827,6 +884,8 @@ impl<G: GatewayOps> NfsContext<G> {
             b.by == self.who && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
         });
         if !again {
+            // Before anything of somebody else's is stored for it.
+            self.may(file, Wants::Write).await?;
             self.edit_locked(file, edit).await?;
         }
         let who = For::Edit(edit.clone().into_owned());
@@ -1201,7 +1260,6 @@ impl<G: GatewayOps> NfsContext<G> {
         how: CreateHow,
     ) -> Result<(FileHandle, bool), GatewayError> {
         let name = &*at;
-        let exists = || GatewayError::AlreadyExists(name.to_owned());
         let size = match how {
             CreateHow::Unchecked { size } => size,
             CreateHow::Guarded | CreateHow::Exclusive(_) => None,
@@ -1211,17 +1269,34 @@ impl<G: GatewayOps> NfsContext<G> {
             self.check_parent(&at).await?;
             let (now, new) = match (self.named(name).await?, how) {
                 (None, _) => self.create_locked(name, how).await?,
-                (Some(now), _) if now.kind != NodeKind::File => return Err(exists()),
-                (Some(now), CreateHow::Unchecked { .. }) => (now, false),
+                (Some(now), CreateHow::Unchecked { .. }) if now.kind == NodeKind::File => {
+                    (now, false)
+                }
                 // The client asks again, because it had no answer.
-                (Some(now), CreateHow::Exclusive(by)) if now.verifier == Some(by) => (now, true),
-                (Some(_), _) => return Err(exists()),
+                (Some(now), CreateHow::Exclusive(by))
+                    if now.kind == NodeKind::File && now.verifier == Some(by) =>
+                {
+                    // Anybody can send eight bytes. Who made it sees it.
+                    if self.seen_at(name).await?.is_none() {
+                        return Err(self.taken(name, Wants::Create).await?);
+                    }
+                    (now, true)
+                }
+                (Some(_), _) => return Err(self.taken(name, Wants::Create).await?),
             };
             (file_handle(now.file), new)
         };
-        if let Some(size) = size.filter(|s| !new || *s > 0) {
-            self.set_size(&fh, size).await?;
-        }
+        let opened = match size.filter(|s| !new || *s > 0) {
+            Some(size) => self.set_size(&fh, size).await,
+            None if new => Ok(()),
+            // As LOOKUP: whether it may be read or written is asked by each of these.
+            None => self.getattr(&fh).await.map(|_| ()),
+        };
+        // They asked to make it, so "no such file" would be no answer.
+        opened.map_err(|e| match e {
+            GatewayError::NotFound(_) => GatewayError::AccessDenied,
+            e => e,
+        })?;
         Ok((fh, new))
     }
 
@@ -1273,7 +1348,9 @@ impl<G: GatewayOps> NfsContext<G> {
         let now = self.named(name).await?.ok_or_else(moved)?;
         let is_file = now.kind == NodeKind::File;
         // An earlier try of the same request made it.
-        let ours = is_file && now.verifier == Some(verifier);
+        let ours = is_file
+            && now.verifier == Some(verifier)
+            && (!matches!(how, CreateHow::Exclusive(_)) || self.seen_at(name).await?.is_some());
         if ours || (is_file && matches!(how, CreateHow::Unchecked { .. })) {
             return Ok((now, ours));
         }
@@ -1440,7 +1517,7 @@ impl<G: GatewayOps> NfsContext<G> {
             Asked::New => None,
         };
         self.check_parent(&at).await?;
-        let Some(there) = self.named(name).await? else {
+        let Some(there) = self.named_for(name, Wants::Remove).await? else {
             return self.gone(&names, by, again.is_some()).await;
         };
         if is_directory(&there) {
@@ -1591,7 +1668,7 @@ impl<G: GatewayOps> NfsContext<G> {
         };
         self.check_parent(&from).await?;
         self.check_parent(&to).await?;
-        let Some(source) = self.named(old_name).await? else {
+        let Some(source) = self.named_for(old_name, Wants::GiveName).await? else {
             return self.gone(&names, by, again.is_some()).await;
         };
         if old_name == new_name {
@@ -1599,7 +1676,11 @@ impl<G: GatewayOps> NfsContext<G> {
         }
         // RFC 8881 §18.26.3: a directory and a file do not replace each other.
         let from_dir = is_directory(&source);
-        let target = self.named(new_name).await?;
+        let wants = Wants::TakeName {
+            directory: from_dir,
+            over_names: false,
+        };
+        let target = self.named_for(new_name, wants).await?;
         if target.as_ref().is_some_and(|t| is_directory(t) != from_dir) {
             return Err(if from_dir {
                 GatewayError::NotADirectory
@@ -1635,9 +1716,9 @@ impl<G: GatewayOps> NfsContext<G> {
             self.set_size(fh, size).await?;
             return self.getattr_changed(fh).await;
         }
-        // In-memory store: attrs are computed, not stored.
-        // Return current attrs (mode update is advisory for now).
-        self.getattr(fh).await
+        // Times and modes are not kept. Whoever may not set them learns that.
+        self.may_with(fh, Right::Write).await?;
+        self.getattr_changed(fh).await
     }
 
     /// The path of a directory from the namespace root, empty for the root.
@@ -1746,11 +1827,19 @@ impl<G: GatewayOps> NfsContext<G> {
         let _name = self.names.lock(name).await;
         self.check_parent(&at).await?;
         if let Some(now) = self.named(name).await? {
-            if by.is_some() && now.verifier == by {
-                return Ok(seen(&now));
+            let wants = match kind {
+                NodeKind::Directory => Wants::CreateDirectory { over_names: false },
+                _ => Wants::Create,
+            };
+            // As in `open_or_make`.
+            if by.is_some() && now.verifier == by && now.kind == kind {
+                if let Some(ours) = self.seen_at(name).await? {
+                    return Ok(ours);
+                }
             }
-            return Err(GatewayError::AlreadyExists(name.to_owned()));
+            return Err(self.taken(name, wants).await?);
         }
+        let made_kind = kind.clone();
         let node = NodeCreate {
             kind,
             condition: NameCondition::Absent,
@@ -1765,8 +1854,11 @@ impl<G: GatewayOps> NfsContext<G> {
             Err(e @ GatewayError::AlreadyExists(_)) => {
                 let now = self.named(name).await?;
                 // The send before this one got there first.
-                let ours = now.filter(|now| by.is_some() && now.verifier == by);
-                return ours.map(|now| seen(&now)).ok_or(e);
+                let ours = |now: &FileNow| now.verifier == by && now.kind == made_kind;
+                if by.is_some() && now.is_some_and(|now| ours(&now)) {
+                    return self.seen_at(name).await?.ok_or(e);
+                }
+                return Err(e);
             }
             made => self.node(made?).await?,
         };

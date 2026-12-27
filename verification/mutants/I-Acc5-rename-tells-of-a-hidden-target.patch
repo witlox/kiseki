@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1671,7 +1671,8 @@
+             directory: from_dir,
+             over_names: false,
+         };
+-        let target = self.named_for(new_name, wants).await?;
++        let _ = wants;
++        let target = self.named(new_name).await?;
+         if target.as_ref().is_some_and(|t| is_directory(t) != from_dir) {
+             return Err(if from_dir {
+                 GatewayError::NotADirectory

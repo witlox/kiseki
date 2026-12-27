@@ -497,6 +497,100 @@ async fn then_read_again(w: &mut KisekiWorld) {
     on_each_mount(w, RIGHTS_COUNT, wanted, on_the_mount).await;
 }
 
+#[when("the tenant's admin lets anyone read and list that bucket, and no more")]
+async fn when_nothing_changes(w: &mut KisekiWorld) {
+    set_rights(w, "allow anyone pass,read,list this,files,directories\n");
+}
+
+#[when("the tenant's admin lets anyone write, add and delete there too")]
+async fn when_all_changes(w: &mut KisekiWorld) {
+    let entries = "allow anyone pass,read,list,write,add,delete this,files,directories\n";
+    set_rights(w, entries);
+}
+
+/// Whether the file can be opened for writing. It changes nothing.
+fn opens(dir: PathBuf) -> Found<()> {
+    let file = std::fs::OpenOptions::new().append(true).open(dir.join("k"));
+    file.map(|_| ()).map_err(|e| e.kind())
+}
+
+#[then("within 60 seconds every mount refuses every change, and nothing has changed")]
+async fn then_no_change(w: &mut KisekiWorld) {
+    // A node that refuses this has the new list, and goes by it from then on.
+    let denied = ErrorKind::PermissionDenied;
+    on_each_mount(w, RIGHTS_COUNT, Err(denied), opens).await;
+    for (mount, node) in w.client_mounts.iter().zip(NODES) {
+        let dir = mount.path();
+        let changes = client_mount::on_mount(move || {
+            let [k, new] = ["k", "new"].map(|name| dir.join(name));
+            let mut cut = std::fs::OpenOptions::new();
+            cut.write(true).truncate(true);
+            [
+                ("truncate", cut.open(&k).map(|_| ())),
+                ("remove", std::fs::remove_file(&k)),
+                ("rename", std::fs::rename(&k, &new)),
+                ("make a file", std::fs::File::create_new(&new).map(|_| ())),
+                ("make a directory", std::fs::create_dir(&new)),
+                ("make a link", std::os::unix::fs::symlink("k", &new)),
+            ]
+            .map(|(what, done)| (what, done.map_err(|e| e.kind())))
+        });
+        for (what, done) in changes.await {
+            assert_eq!(done, Err(denied), "{what} on the mount from node {node}");
+        }
+    }
+    let as_it_was = (
+        Ok(vec!["k".to_owned()]),
+        Ok(CONTENT.len() as u64),
+        Ok(CONTENT.to_owned()),
+        Err(ErrorKind::NotFound),
+    );
+    on_each_mount(w, SOON, as_it_was, on_the_mount).await;
+}
+
+/// A line for the file, and a file of its own that a program makes, renames, reads
+/// and removes.
+fn at_work(dir: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("k"))?;
+    file.write_all(b"+")?;
+    file.sync_all()?;
+    let draft = dir.join("draft");
+    std::fs::write(&draft, "its own")?;
+    // A name that is in another shard is refused, and `mv` copies the file.
+    let mut names = (0..100).map(|n| dir.join(format!("done-{n}")));
+    let done = loop {
+        let name = names.next().expect("a name in the same shard");
+        match std::fs::rename(&draft, &name) {
+            Err(e) if e.kind() == ErrorKind::CrossesDevices => {}
+            renamed => break renamed.map(|()| name)?,
+        }
+    };
+    let read = std::fs::read_to_string(&done)?;
+    std::fs::remove_file(&done)?;
+    Ok(read)
+}
+
+#[then("within 60 seconds programs on every mount change the file, and have files of their own")]
+async fn then_all_changes(w: &mut KisekiWorld) {
+    on_each_mount(w, RIGHTS_COUNT, Ok(()), opens).await;
+    for (mount, node) in w.client_mounts.iter().zip(NODES) {
+        let dir = mount.path();
+        let done = client_mount::on_mount(move || at_work(&dir)).await;
+        assert_eq!(done.expect("may do all of it"), "its own", "node {node}");
+    }
+    let content = format!("{CONTENT}{}", "+".repeat(NODES.len()));
+    let now = (
+        Ok(vec!["k".to_owned()]),
+        Ok(content.len() as u64),
+        Ok(content),
+        Err(ErrorKind::NotFound),
+    );
+    on_each_mount(w, SOON, now, on_the_mount).await;
+}
+
 #[then("within 60 seconds every node hides the object, and refuses a listing")]
 async fn then_hidden(w: &mut KisekiWorld) {
     let key = Some(parts(&w.s3_keys.keys[0]));

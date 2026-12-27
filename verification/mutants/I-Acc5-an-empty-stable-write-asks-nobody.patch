@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -778,7 +778,6 @@
+         }
+         let end = end_of(offset, data)?;
+         if data.is_empty() {
+-            self.may(self.file_of(fh)?, Wants::Write).await?;
+             self.commit_writes(fh).await?;
+         } else {
+             let edit = Edit::Write(end, Cow::Borrowed(data));

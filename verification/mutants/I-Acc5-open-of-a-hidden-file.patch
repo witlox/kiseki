@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1283,7 +1283,7 @@
+             Some(size) => self.set_size(&fh, size).await,
+             None if new => Ok(()),
+             // As LOOKUP: whether it may be read or written is asked by each of these.
+-            None => self.getattr(&fh).await.map(|_| ()),
++            None => Ok(()),
+         };
+         // They asked to make it, so "no such file" would be no answer.
+         opened.map_err(|e| match e {

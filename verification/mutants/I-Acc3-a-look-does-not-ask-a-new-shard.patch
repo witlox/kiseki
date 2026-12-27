@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/storage.rs
++++ b/crates/kiseki-composition/src/persistent/storage.rs
+@@ -789,7 +789,7 @@
+             next += 1;
+             // Whoever asks may not have heard of a split that this node has applied.
+             for part in state.given(shard)? {
+-                if !asking.contains(&part.to) {
++                if !asking.contains(&part.to) && false {
+                     asking.push(part.to);
+                 }
+             }

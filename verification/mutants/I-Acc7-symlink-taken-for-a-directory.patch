@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4623,7 +4623,7 @@
-             home: ns.shard_id,
-             key: key.token(namespace_id, name).0,
-         };
+@@ -4649,7 +4649,7 @@
+             .ok_or_else(unknown)?;
+         let key = self.name_key(tenant_id, namespace_id).await?;
+         let key = key.ok_or_else(unknown)?;
 -        let directory = node.kind == kiseki_composition::node::NodeKind::Directory;
 +        let directory = node.kind != kiseki_composition::node::NodeKind::File;
          let rights = self
-             .rights_of_new(who, namespace_id, name, directory, node.condition)
+             .rights_to_make(who, namespace_id, name, directory, node.condition)
              .await?;

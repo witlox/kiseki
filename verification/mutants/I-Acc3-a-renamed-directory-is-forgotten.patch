@@ -1,0 +1,10 @@
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -2123,7 +2123,6 @@
+     }
+     // At its old name it shut people out, too.
+     if moved.node.is_directory() {
+-        staging.gone.and(&judged_by);
+         staging.gone.and(&moved.node.judged_by);
+     }
+     // The store drops the name the object had, and its file goes along.

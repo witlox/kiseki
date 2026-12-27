@@ -3,6 +3,7 @@ use kiseki_common::rights::{AppliesTo, Identity, Names, Policy, Rights, Statemen
 use kiseki_composition::composition::{Composition, CompositionOps as _, CompositionStore};
 use kiseki_composition::namespace::Namespace;
 use kiseki_composition::node::NodeKind;
+use kiseki_composition::rights::JudgedBy;
 
 use super::*;
 
@@ -86,6 +87,7 @@ fn dir(name: &str, list: Vec<Entry>) -> (String, There) {
 
 fn look(name: &str, directories: Vec<(String, There)>, there: Option<There>) -> Look {
     Look {
+        seen: JudgedBy::default(),
         name: name.into(),
         there,
         directories,

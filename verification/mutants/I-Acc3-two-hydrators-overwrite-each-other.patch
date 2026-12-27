@@ -1,0 +1,20 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1398,7 +1398,7 @@
+         if more.positions().is_empty() {
+             return Ok(None);
+         }
+-        let noting = self.noting_gone.lock();
++        drop(self.noting_gone.lock());
+         let mut gone = self.gone(shard)?;
+         gone.and(more);
+         wb.insert(
+@@ -1406,7 +1406,7 @@
+             meta_keys::gone(shard),
+             postcard::to_stdvec(&gone)?,
+         );
+-        Ok(Some(noting))
++        Ok(None)
+     }
+ }
+ 

@@ -251,9 +251,13 @@ const fn floor_refusal_attrs(procedure: u32) -> Option<usize> {
         | proc::READ
         | proc::READDIR
         | proc::READDIRPLUS => Some(1),
-        proc::SETATTR | proc::CREATE | proc::MKDIR | proc::SYMLINK | proc::REMOVE | proc::RMDIR => {
-            Some(2)
-        }
+        proc::SETATTR
+        | proc::WRITE
+        | proc::CREATE
+        | proc::MKDIR
+        | proc::SYMLINK
+        | proc::REMOVE
+        | proc::RMDIR => Some(2),
         proc::LINK => Some(3),
         proc::RENAME => Some(4),
         _ => None,
@@ -272,8 +276,9 @@ async fn dispatch_nfs3<G: GatewayOps>(
     );
     // I-V3, I-L7: a procedure on names or attributes first meets the POSIX
     // read floor, which needs the tenant's key. Each NFSv3 RPC is one
-    // procedure, so no mutation can precede the refusal. WRITE and COMMIT
-    // are not here: they carry a handle, and the flush needs the key.
+    // procedure, so no mutation can precede the refusal. A WRITE is judged
+    // when it arrives (ADR-059 D6). COMMIT is not here: it tells nothing, and
+    // the flush meets the floor.
     if let Some(absent) = floor_refusal_attrs(header.procedure) {
         if let Err(e) = ctx.posix_read_floor().await {
             let mut w = XdrWriter::new();

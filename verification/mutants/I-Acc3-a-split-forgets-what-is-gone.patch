@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1152,7 +1152,7 @@
+         }
+         let key = meta_keys::given(part.from);
+         wb.insert(&self.meta, key, postcard::to_stdvec(&given)?);
+-        let noting = self.note_gone(&mut wb, part.to, &self.gone(part.from)?)?;
++        let noting = None::<()>;
+         for (shard, to) in part.moves(self.last_applied_seq(part.from)?) {
+             let to = to.0.to_le_bytes().to_vec();
+             wb.insert(&self.meta, meta_keys::last_applied_seq(shard), to);

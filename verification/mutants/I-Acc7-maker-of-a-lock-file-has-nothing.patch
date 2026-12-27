@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -54,7 +54,7 @@
-         };
-         let judge = Judge::new(who, &now.rights, &look);
-         let above = judge.list_above();
--        if judge.list().is_some() && condition != NameCondition::Absent {
-+        if judge.list().is_some() {
-             note(&inherited(above, directory))
-         } else {
-             note(&made_by(who.identity(), above, directory))
+@@ -43,7 +43,7 @@
+     }
+     let judge = Judge::new(who, &now.rights, look);
+     let above = judge.list_above();
+-    let list = if judge.list().is_some() && condition != NameCondition::Absent {
++    let list = if judge.list().is_some() {
+         inherited(above, directory)
+     } else {
+         made_by(who.identity(), above, directory)

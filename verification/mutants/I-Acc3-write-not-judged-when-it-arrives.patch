@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -735,7 +735,7 @@
+         let file = self.file_of(fh)?;
+         // It is asked again when it is stored. The client learns it here, also of a
+         // write of nothing: that one is answered as if there were a file.
+-        self.may(file, Wants::Write).await?;
++        let _ = file;
+         if data.is_empty() {
+             return Ok(());
+         }

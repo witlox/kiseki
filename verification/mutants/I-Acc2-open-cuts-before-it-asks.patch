@@ -8,6 +8,6 @@ diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse
 +        if flags & libc::O_TRUNC != 0 {
 +            self.set_size(ino, 0)?;
 +        }
-         if flags & libc::O_ACCMODE != libc::O_WRONLY && !self.may_read(ino)? {
-             return Err(libc::EACCES);
-         }
+         self.may_open(ino, flags)?;
+         let attr = if flags & libc::O_TRUNC != 0 {
+             self.set_size(ino, 0)?

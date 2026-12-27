@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -207,7 +207,7 @@
+             // A file that is gone shows nothing that somebody could be too early for.
+             // A directory has shut people out of what was below it, which can still
+             // be there on a node that is behind.
+-            let judged_by = if directory {
++            let judged_by = if false {
+                 self.positions(&source, true)?
+             } else {
+                 JudgedBy::default()

@@ -22,8 +22,8 @@ use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_gateway::ops::{FileRef, GatewayOps as _, ReadSurface, Tells};
 use kiseki_gateway::pnfs::{MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
 use lists::{
-    entry, list_of, mkdir, person, put, rename, who, Cluster, Kept, ALL_OF_IT, BELOW, FILES, NS,
-    SHARD, TENANT,
+    entry, list_of, makes, mkdir, person, put, rename, who, Cluster, Kept, ALL_OF_IT, BELOW, FILES,
+    NS, SHARD, TENANT,
 };
 
 type Nfs = NfsContext<Arc<InMemoryGateway>>;
@@ -61,8 +61,9 @@ struct Files {
     bob: Nfs,
 }
 
-/// Files of Alice's, in a namespace with this list.
-fn files(list: Vec<Entry>) -> Files {
+/// Files of Alice's, in a namespace with this list, and where she may make things.
+fn files(mut list: Vec<Entry>) -> Files {
+    list.push(makes("alice"));
     let cluster = Cluster::new();
     let rights = Kept::stored(list);
     let gw = Arc::new(cluster.live(&rights));
@@ -318,7 +319,7 @@ async fn who_makes_a_thing_is_shown_it() {
         let answer = v4_all(&nobody, &root, 4, &made).await;
         assert_eq!(answer[..3], [0, 0, 4], "{answer:?}");
     }
-    // One that was there already is not theirs.
+    // One that was there already is not theirs, and they may not know of it.
     let mut again = XdrWriter::new();
     again.write_opaque(&root);
     again.write_string("v3-8");
@@ -327,7 +328,7 @@ async fn who_makes_a_thing_is_shown_it() {
     }
     let (header, bytes) = call(3, 8, &again.into_bytes());
     let answer = words(&handle_nfs3_first_message(&header, &bytes, &nobody).await);
-    assert_eq!(answer[11..], [0, 0, 0]);
+    assert_eq!(answer, [ACCES, 0, 0]);
 }
 
 /// I-Acc9: a node that has not seen the latest change of a file does not say what
@@ -379,7 +380,7 @@ async fn the_root_shows_itself_to_who_may_get_into_it() {
     there.alice.getattr(&root).await.unwrap();
     denied(there.bob.getattr(&root).await);
     denied(there.bob.access(&root).await);
-    assert_eq!(there.alice.access(&root).await.unwrap(), 0x22);
+    assert_eq!(there.alice.access(&root).await.unwrap(), 0x3E);
     // PATHCONF leaves the attributes out instead of making them up.
     assert_eq!(v3(&there.alice, 20, &root, 0).await[..2], [0, 1]);
     assert_eq!(v3(&there.bob, 20, &root, 0).await[..2], [0, 0]);
@@ -437,7 +438,7 @@ async fn the_access_bits_are_the_rights() {
 async fn a_handle_leads_to_its_own_file_after_a_rename() {
     let cluster = Cluster::new();
     let every = lets(Who::Every, &[Right::Pass, Right::List], ALL_OF_IT);
-    let rights = Kept::stored(vec![every]);
+    let rights = Kept::stored(vec![every, makes("alice")]);
     let there = cluster.live(&rights);
     let alice = person("alice");
     put(&there, &alice, "f").await;
@@ -480,7 +481,9 @@ async fn the_answer_to_a_change_shows_what_was_changed() {
     let f = there.file("f").await;
     let size = there.bob.setattr(&f, None, Some(2)).await.unwrap().size;
     assert_eq!(size, 2);
-    gone(there.bob.setattr(&f, Some(0o600), None).await);
+    let of_mode = there.bob.setattr(&f, Some(0o600), None).await.unwrap();
+    assert_eq!(of_mode.size, 2);
+    gone(there.bob.getattr(&f).await);
 }
 
 /// I-Acc9: a node that does not know the rights does not answer.
@@ -602,6 +605,84 @@ async fn v4_all(nfs: &Nfs, fh: &FileHandle, ops: u32, after: &[u8]) -> Vec<u32> 
     words(&handle_nfs4_first_compound(&header, &bytes, nfs, &sessions).await)
 }
 
+/// D6: a lock needs what the reads or the writes need that it is for.
+#[tokio::test]
+async fn a_lock_needs_the_right_to_what_it_is_for() {
+    let there = files(vec![
+        through(),
+        lets(who("bob"), &[Right::Read], FILES),
+        lets(who("dave"), &[Right::Write], FILES),
+    ]);
+    let f = there.file("f").await;
+    let args = |write: bool| {
+        let mut w = XdrWriter::new();
+        w.write_u32(1 + u32::from(write));
+        w.write_bool(false);
+        w.write_u64(0);
+        w.write_u64(u64::MAX);
+        w.write_bool(false);
+        w.write_opaque_fixed(&[0; 16]);
+        w.write_u32(1);
+        w.into_bytes()
+    };
+    for (name, reads, writes) in [
+        ("alice", 0, 0),
+        ("bob", 0, ACCES),
+        ("dave", STALE, 0),
+        ("carol", STALE, STALE),
+    ] {
+        let whom = there.bob.asked_by(person(name));
+        assert_eq!(v4_of(&whom, 12, &f, &args(false)).await[0], reads, "{name}");
+        assert_eq!(v4_of(&whom, 12, &f, &args(true)).await[0], writes, "{name}");
+    }
+}
+
+/// D6: a client asks in the same COMPOUND what came of its change. Bob may write to
+/// the file, and not see it.
+#[tokio::test]
+async fn who_changes_a_file_is_shown_it_in_the_same_compound() {
+    const HOW_LONG: [u32; 3] = [9, 1, 1 << 4]; // GETATTR of the size
+    let there = files(vec![through(), lets(who("bob"), &[Right::Write], FILES)]);
+    let f = there.file("f").await;
+    let then_ask = |mut w: XdrWriter| {
+        for word in HOW_LONG {
+            w.write_u32(word);
+        }
+        w.into_bytes()
+    };
+    let mut set = XdrWriter::new();
+    set.write_u32(34);
+    set.write_opaque_fixed(&[0; 16]);
+    set.write_u32(1);
+    set.write_u32(1 << 4);
+    set.write_opaque(&2_u64.to_be_bytes());
+    let mut write = XdrWriter::new();
+    write.write_u32(38);
+    write.write_opaque_fixed(&[0; 16]);
+    write.write_u64(0);
+    write.write_u32(2);
+    write.write_opaque(b"XX");
+    for change in [set, write].map(then_ask) {
+        let answer = v4_all(&there.bob, &f, 3, &change).await;
+        assert_eq!(answer[..3], [0, 0, 3], "{answer:?}");
+        assert_eq!(answer.last(), Some(&2), "the size: {answer:?}");
+    }
+    assert_eq!(v4(&there.bob, 9, &f, 0).await[0], STALE);
+    // `NFSv3`: refused when it arrives.
+    let mut w = XdrWriter::new();
+    w.write_opaque(&f);
+    w.write_u64(0);
+    w.write_u32(1);
+    w.write_u32(0);
+    w.write_opaque(b"X");
+    let (header, bytes) = call(3, 7, &w.into_bytes());
+    for (name, status) in [("bob", 0), ("carol", STALE)] {
+        let whom = there.bob.asked_by(person(name));
+        let answer = words(&handle_nfs3_first_message(&header, &bytes, &whom).await);
+        assert_eq!(answer[0], status, "{name}");
+    }
+}
+
 /// Both versions of the protocol: the bits, a file that is gone for whoever asks
 /// (`STALE`), and one that they may know of and not read (`ACCES`).
 #[tokio::test]
@@ -687,5 +768,36 @@ async fn a_layout_is_for_who_may_read() {
     for (name, status) in [("eve", 0), ("bob", 13), ("carol", NO_LAYOUT)] {
         let whom = mds.asked_by(person(name));
         assert_eq!(v4_of(&whom, 50, &f, &layoutget).await[0], status, "{name}");
+    }
+}
+
+/// `I-Acc5`: a WRITE of nothing is one, too. After a change a COMPOUND shows the file.
+#[tokio::test]
+async fn a_write_of_nothing_shows_nothing() {
+    let there = files(vec![through()]);
+    let f = there.file("f").await;
+    let carol = there.bob.asked_by(person("carol"));
+    for stable in [0, 2] {
+        let mut w = XdrWriter::new();
+        w.write_u32(38);
+        w.write_opaque_fixed(&[0; 16]);
+        w.write_u64(0);
+        w.write_u32(stable);
+        w.write_opaque(b"");
+        for word in [9, 1, 1 << 4] {
+            w.write_u32(word); // GETATTR of the size
+        }
+        let answer = v4_all(&carol, &f, 3, &w.into_bytes()).await;
+        assert_eq!(answer[0], STALE, "{answer:?}");
+        let mut w = XdrWriter::new();
+        w.write_opaque(&f);
+        w.write_u64(0);
+        w.write_u32(0);
+        w.write_u32(stable);
+        w.write_opaque(b"");
+        let (header, bytes) = call(3, 7, &w.into_bytes());
+        let answer = words(&handle_nfs3_first_message(&header, &bytes, &carol).await);
+        assert_eq!(answer[0], STALE, "{answer:?}");
+        there.alice.write_at(&f, 0, b"", stable).await.unwrap();
     }
 }

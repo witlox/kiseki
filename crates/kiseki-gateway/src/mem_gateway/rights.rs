@@ -16,7 +16,7 @@ use kiseki_log::traits::LogOps;
 
 use super::{
     composition_error, gateway_read_retry_budget, same_tenant, unconfirmed_namespace,
-    InMemoryGateway,
+    InMemoryGateway, NOT_MAPPED,
 };
 use crate::error::GatewayError;
 use crate::ops::path_fits;
@@ -115,7 +115,13 @@ impl InMemoryGateway {
     /// All shards that can have something of `ns`, as far as this node knows: also
     /// one that was split off and is not in the map yet.
     pub(super) fn shards_of(&self, ns: &Namespace) -> Vec<ShardId> {
-        let mut shards = self.namespace_read_shards(ns);
+        let shards = self.namespace_read_shards(ns).into_iter();
+        self.with_all_children(shards.map(|(shard, _)| shard).collect())
+    }
+
+    /// `shards`, and those that were split off from them.
+    pub(super) fn with_all_children(&self, shards: Vec<ShardId>) -> Vec<ShardId> {
+        let mut shards: Vec<_> = shards.into_iter().map(|s| (s, NOT_MAPPED)).collect();
         let mut next = 0;
         while let Some((shard, _)) = shards.get(next).copied() {
             self.with_children(shard, &mut shards);

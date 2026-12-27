@@ -5,7 +5,7 @@
 //! list sealed by itself ([`SealedRights`]).
 
 use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
-use kiseki_common::rights::{Entry, NamespaceRights, TenantRights};
+use kiseki_common::rights::{made_by, Entry, Identity, NamespaceRights, TenantRights};
 use serde::{Deserialize, Serialize};
 
 use crate::naming::NameKey;
@@ -15,6 +15,10 @@ use crate::sealing::DeltaCodecError;
 pub const MAX_ENTRIES: usize = 64;
 /// How many bytes a list may have as it is stored.
 pub const MAX_BYTES: usize = 8 * 1024;
+
+/// Longer than a provider makes an issuer or a subject. `OpenID` Connect allows a
+/// subject 255 bytes.
+const LONG_NAME: usize = 255;
 
 const LIST_VERSION: u8 = 1;
 const NOTE_VERSION: u8 = 1;
@@ -56,6 +60,18 @@ impl StoredList {
             Ok(out) if out.len() <= MAX_BYTES => Ok(Self(out)),
             _ => Err(ListError::TooLarge),
         }
+    }
+
+    /// Whether what is made under `list` has room for its maker's entry. Without
+    /// that, nobody could make anything there.
+    #[must_use]
+    pub fn leaves_room(list: &[Entry]) -> bool {
+        let maker = Identity {
+            issuer: format!("https://{}", "i".repeat(LONG_NAME)),
+            subject: "s".repeat(LONG_NAME),
+            groups: Vec::new(),
+        };
+        Self::of(&made_by(Some(&maker), list, true)).is_ok()
     }
 
     /// The entries, all of them.
@@ -269,7 +285,7 @@ impl JudgedBy {
     }
 
     /// The highest of both. A later delta may have been judged earlier.
-    pub(crate) fn and(&mut self, other: &Self) {
+    pub fn and(&mut self, other: &Self) {
         for (shard, at) in &other.0 {
             self.add(*shard, *at);
         }

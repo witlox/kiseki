@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4908,7 +4908,7 @@
+         // Not the lookup of a reader: who may only delete it is not told of it.
+         let which = FileRef::Name(name);
+         let named = match self
+-            .may_change(who, namespace_id, which, judge::Wants::Remove)
++            .may_change(who, namespace_id, which, judge::Wants::Attributes)
+             .await
+         {
+             // What was judged is what is deleted.

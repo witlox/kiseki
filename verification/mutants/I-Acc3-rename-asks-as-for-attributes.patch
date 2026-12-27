@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -184,7 +184,7 @@
+         to: Option<&str>,
+     ) -> Result<RightsNote, GatewayError> {
+         let wants = match to {
+-            Some(_) => Wants::GiveName,
++            Some(_) => Wants::Attributes,
+             None => Wants::Remove,
+         };
+         let Some(source) = self.may_change(who, namespace, from, wants).await? else {

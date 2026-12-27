@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/changes.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/changes.rs
+@@ -163,7 +163,7 @@
+         directory: bool,
+         condition: NameCondition,
+     ) -> Result<RightsNote, GatewayError> {
+-        let wants = if directory {
++        let wants = if directory && name.is_empty() {
+             Wants::CreateDirectory { over_names: false }
+         } else if condition == NameCondition::Absent {
+             Wants::Create

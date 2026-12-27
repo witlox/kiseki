@@ -402,11 +402,27 @@ The names that the code has for them. COPY, LINK and MKNOD are refused for every
 - **An OPEN of a file that is there** asks what LOOKUP asks. Whether it may be read or
   written is asked by each READ and WRITE, and ACCESS tells the client beforehand.
   The native API has an `Access` of its own, and a mount asks it when a program opens a
-  file for reading. The kernel has pages from earlier reads that it shows without asking
-  the server, and it tells of a refused read as an I/O error. An open with `O_CREAT`
+  file, for reading, for writing or for both. The kernel has pages from earlier reads that
+  it shows without asking the server, and it tells of a refused read as an I/O error; what
+  a program writes is sent later, so it would learn of a refusal only from `close`. An
+  open with `O_CREAT`
   makes the file only if nothing has the name, and else opens it as any other; if the
   user may not know that it is there, it is refused. *Limit:* what is open, or
   mapped, goes on showing the pages that the kernel has of it.
+- **A change is judged before anything is said of what is there**: that the name is
+  taken, that it is a directory or none, that something is in it. Whoever may not make a
+  thing of that name is refused, taken or not. Whoever may see what has the name is told
+  that it is there, whether or not they may make one: a program that opens a file with
+  `O_CREAT` then opens it as any other.
+- **COMMIT and Fsync ask for no right.** They store what others and the one who asks have
+  sent, each part judged as its sender's, and the answer tells nothing of the file. A
+  program may call `fsync` on a file that it has open for reading.
+- **SETATTR of owner and mode** asks for `write`, as for the times, until step 7. The
+  server keeps neither of them before that.
+- **A removal by id** is judged by the name that leads to the object now. An object without
+  a name is not there for anybody but the tenant's admin (`kiseki-admin unnamed`).
+- **A list that leaves no room** for the entry of whoever makes something below it is
+  refused when the directory is made (`NOSPC` over NFS), not when somebody makes that thing.
 - **A namespace of another tenant is answered as one that is not there** (`I-T1`): a
   listing of either is `NoSuchBucket` over S3.
 - Uploads and leases get the name that they are for, and the requester, both sealed. An
@@ -484,7 +500,8 @@ close a directory and then write into it, or clean a file and then open its dire
   have the new shard as well, up to where that one took the rows over: a base from after
   the cut comes without them. If the node does not know the shard, or
   what became of it, its map is old: it confirms the control plane first.
-- *A restore* clears the positions in the rows that it makes, since they are of other logs.
+- *A restore* clears the positions in the rows that it makes, and those that removed
+  directories left, since they are of other logs. (Not built: a restore makes no rows yet.)
 
 This uses no clock. A read waits longer only when the node is behind on something that a
 writer had already seen.
@@ -535,6 +552,17 @@ barrier is asked, and only its no is an answer.
 
 - POSIX changes and deletes meet I-V3's barrier already, which covers more. An NFS WRITE
   that is held back does not, so it is given the floor when it arrives (D6).
+- A change over POSIX is judged once, by one look after that barrier, and each delta says
+  where the look had the other shards (`judged_by`). For a new version of a file they are
+  read anew. The removal of a file carries none, since what is gone is shown to nobody.
+- **The removal of a directory carries those of all shards**, and so does its rename. It
+  shut people out of what was below it, and what was removed from it before can still be
+  there on a node that has not applied that shard. Its row is gone, so the store keeps the
+  highest position for each shard with the shard of the directory, and a look that asks
+  for that shard counts them. So do the positions in the row that goes. A look asks each
+  shard that was split off from one it was told of, too: the node can have applied a cut
+  before it hears of the new shard. The positions go along with a shard's base, and to the shard that
+  takes rows over in a split or a merge.
 - New objects are acknowledged early over S3 and by the native API's object calls.
 - Whether the object is new, by which it was judged, is not trusted by the log: the
   rules of D5 hold either way.

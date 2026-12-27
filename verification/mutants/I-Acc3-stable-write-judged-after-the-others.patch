@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -881,8 +881,6 @@
+             b.by == self.who && sent.is_some_and(|s| s.edit.as_ref() == Some(edit))
+         });
+         if !again {
+-            // Before anything of somebody else's is stored for it.
+-            self.may(file, Wants::Write).await?;
+             self.edit_locked(file, edit).await?;
+         }
+         let who = For::Edit(edit.clone().into_owned());

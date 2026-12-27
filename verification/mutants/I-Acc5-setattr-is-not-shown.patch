@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -2536,7 +2536,6 @@
+ 
+     let status = match ctx.setattr(&fh, None, size).await {
+         Ok(_) => {
+-            state.changed = Some(fh);
+             nfs4_status::NFS4_OK
+         }
+         Err(e) => failure_on(ctx, &fh, &e),

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -1220,7 +1220,7 @@
+                 None => Vec::new(),
+             },
+             gone: match snap.get(&self.meta, meta_keys::gone(shard_id))? {
+-                Some(gone) => postcard::from_bytes(&gone)?,
++                Some(_) => JudgedBy::default(),
+                 None => JudgedBy::default(),
+             },
+         })

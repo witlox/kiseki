@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4786,8 +4786,6 @@
+         if row.is_ok_and(|r| !r.node.is_file()) {
+             return Err(composition_missing(composition_id));
+         }
+-        self.may_change_object(who, requested_ns, composition_id, judge::Wants::Remove)
+-            .await?;
+         self.delete_confirmed(tenant_id, requested_ns, composition_id, confirmed)
+             .await
+     }

@@ -159,9 +159,9 @@ struct CompoundState {
     current_fh: Option<FileHandle>,
     saved_fh: Option<FileHandle>,
     current_stateid: Option<StateId>,
-    /// What this COMPOUND has made. Who made it is shown it, whatever else they may
+    /// What this COMPOUND has made or changed. Who did is shown it, whatever else they may
     /// see (ADR-059 D6), and the GETATTR after the change is how a client asks.
-    made: Option<FileHandle>,
+    changed: Option<FileHandle>,
 }
 
 /// NFSv4 session manager — tracks active sessions, stateids, and locks.
@@ -536,7 +536,7 @@ async fn dispatch_compound<G: GatewayOps>(
         current_fh: None,
         saved_fh: None,
         current_stateid: None,
-        made: None,
+        changed: None,
     };
     let mut op_codes: Vec<u32> = Vec::with_capacity(num_ops as usize);
 
@@ -646,7 +646,7 @@ async fn process_op<G: GatewayOps>(
         op::LOOKUP => op_lookup(reader, ctx, state).await,
         op::OPEN => op_open(reader, ctx, sessions, state).await,
         op::CLOSE => op_close(reader, ctx, sessions, state).await,
-        op::LOCK => op_lock(reader, sessions, state).await,
+        op::LOCK => op_lock(reader, ctx, sessions, state).await,
         op::READ => op_read(reader, ctx, state).await,
         op::WRITE => op_write(reader, ctx, sessions, state).await,
         op::REMOVE => op_remove(reader, ctx, state).await,
@@ -1074,7 +1074,7 @@ async fn op_getattr<G: GatewayOps>(
             ..crate::nfs_ops::directory_attrs(&fh)
         }
     } else {
-        let attrs = if state.made == Some(fh) {
+        let attrs = if state.changed == Some(fh) {
             ctx.getattr_changed(&fh).await
         } else {
             ctx.getattr(&fh).await
@@ -1385,6 +1385,7 @@ async fn op_write<G: GatewayOps>(
                 return (status, w.into_bytes());
             }
         };
+        state.changed = Some(fh);
         #[allow(clippy::cast_possible_truncation)]
         let count = data.len() as u32;
         w.write_u32(nfs4_status::NFS4_OK);
@@ -2109,7 +2110,7 @@ async fn op_open<G: GatewayOps>(
         tracing::debug!(name = %name, "nfs4 op_open: CREATE path");
         match ctx.open_or_make((&path).into(), how).await {
             Ok((fh, new)) => {
-                state.made = new.then_some(fh);
+                state.changed = new.then_some(fh);
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
                 state.current_stateid = Some(sid);
@@ -2252,8 +2253,9 @@ async fn op_close<G: GatewayOps>(
     (status, w.into_bytes())
 }
 
-async fn op_lock(
+async fn op_lock<G: GatewayOps>(
     reader: &mut XdrReader<'_>,
+    ctx: &NfsContext<G>,
     sessions: &SessionManager,
     state: &mut CompoundState,
 ) -> (u32, Vec<u8>) {
@@ -2290,6 +2292,13 @@ async fn op_lock(
 
     let mut w = XdrWriter::new();
     w.write_u32(op::LOCK);
+
+    // A lock says that somebody reads or writes the file.
+    if let Some(fh) = &state.current_fh {
+        if let Err(e) = ctx.may_lock(fh, write).await {
+            return failed(w, failure_on(ctx, fh, &e));
+        }
+    }
 
     let sid = state.current_stateid.unwrap_or(StateId([0; 16]));
     let status = match sessions.add_lock(sid, offset, length, write) {
@@ -2482,8 +2491,8 @@ async fn op_access<G: GatewayOps>(
 
     use crate::error::GatewayError as E;
     let granted = match ctx.access(fh).await {
-        // They made it, so that it is there is no secret. They may do nothing with it.
-        Err(E::NotFound(_) | E::AccessDenied) if state.made == Some(*fh) => Ok(0),
+        // They made it or changed it, so that it is there is no secret. They may do nothing with it.
+        Err(E::NotFound(_) | E::AccessDenied) if state.changed == Some(*fh) => Ok(0),
         granted => granted,
     };
     let status = match granted {
@@ -2510,7 +2519,7 @@ async fn op_access<G: GatewayOps>(
 async fn op_setattr<G: GatewayOps>(
     reader: &mut XdrReader<'_>,
     ctx: &NfsContext<G>,
-    state: &CompoundState,
+    state: &mut CompoundState,
 ) -> (u32, Vec<u8>) {
     // stateid + attrmask + attr_vals
     let _stateid = reader.read_opaque_fixed(16).unwrap_or_default();
@@ -2519,15 +2528,18 @@ async fn op_setattr<G: GatewayOps>(
     let mut w = XdrWriter::new();
     w.write_u32(op::SETATTR);
 
-    let Some(fh) = &state.current_fh else {
+    let Some(fh) = state.current_fh else {
         w.write_u32(nfs4_status::NFS4ERR_BADHANDLE);
         w.write_u32(0); // attrsset bitmap count
         return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
     };
 
-    let status = match ctx.setattr(fh, None, size).await {
-        Ok(_) => nfs4_status::NFS4_OK,
-        Err(e) => failure_on(ctx, fh, &e),
+    let status = match ctx.setattr(&fh, None, size).await {
+        Ok(_) => {
+            state.changed = Some(fh);
+            nfs4_status::NFS4_OK
+        }
+        Err(e) => failure_on(ctx, &fh, &e),
     };
     w.write_u32(status);
     // attrsset: what was set. The size is the only one that can be.
@@ -2695,7 +2707,7 @@ async fn op_create<G: GatewayOps>(
             match ctx.mkdir(&path).await {
                 Ok((fh, _)) => {
                     state.current_fh = Some(fh);
-                    state.made = Some(fh);
+                    state.changed = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
@@ -2711,7 +2723,7 @@ async fn op_create<G: GatewayOps>(
             match ctx.symlink(&path, &linkdata).await {
                 Ok((fh, _)) => {
                     state.current_fh = Some(fh);
-                    state.made = Some(fh);
+                    state.changed = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
@@ -2728,7 +2740,7 @@ async fn op_create<G: GatewayOps>(
             match ctx.open_or_create(&path, CreateHow::Guarded).await {
                 Ok(fh) => {
                     state.current_fh = Some(fh);
-                    state.made = Some(fh);
+                    state.changed = Some(fh);
                     write_create_resok(&mut w);
                     nfs4_status::NFS4_OK
                 }
@@ -3075,7 +3087,7 @@ mod tests {
             current_fh: None,
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         let (status, _) = op_putrootfh(&ctx, &mut state).await;
@@ -3103,7 +3115,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         // Request bitmap: TYPE (bit 1) + SIZE (bit 4) = 0x12.
@@ -3148,7 +3160,7 @@ mod tests {
             current_fh: None,
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3173,7 +3185,7 @@ mod tests {
             current_fh: Some(file),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         let data = b"nfs4 write";
@@ -3213,7 +3225,7 @@ mod tests {
             current_fh: Some(file),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
         let original_fh = state.current_fh;
 
@@ -3257,7 +3269,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3300,7 +3312,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3333,7 +3345,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3374,7 +3386,7 @@ mod tests {
             current_fh: Some(fh),
             saved_fh: None,
             current_stateid: Some(sid),
-            made: None,
+            changed: None,
         };
 
         let mut body = XdrWriter::new();
@@ -3733,7 +3745,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
         let args = make_readdir_args();
         let mut reader = XdrReader::new(&args);
@@ -3784,7 +3796,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
         // Request just SUPPORTED_ATTRS so the response is small
         // and the bitmap is at a known offset.
@@ -3851,7 +3863,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
         // Request word1 with bit 21 (TIME_MODIFY). Word 0 = 0.
         let mut args = XdrWriter::new();
@@ -3912,7 +3924,7 @@ mod tests {
             current_fh: Some(ctx.handles.root_handle()),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
         let args = make_readdir_args();
         let mut reader = XdrReader::new(&args);
@@ -4170,11 +4182,12 @@ mod tests {
         // LOCK4args. If op_lock leaves the locker unread, the
         // sentinel won't be readable at the reader's post-op cursor.
         let sessions = test_sessions();
+        let ctx = test_ctx();
         let mut state = CompoundState {
             current_fh: None,
             saved_fh: None,
             current_stateid: Some(StateId([0xCDu8; 16])),
-            made: None,
+            changed: None,
         };
 
         let mut w = XdrWriter::new();
@@ -4192,7 +4205,7 @@ mod tests {
 
         let bytes = w.into_bytes();
         let mut reader = XdrReader::new(&bytes);
-        let _ = op_lock(&mut reader, &sessions, &mut state).await;
+        let _ = op_lock(&mut reader, &ctx, &sessions, &mut state).await;
 
         // After op_lock returns, the next u32 in the reader MUST be
         // the sentinel — i.e. op_lock consumed exactly LOCK4args's
@@ -4259,7 +4272,7 @@ mod tests {
             current_fh: Some(root),
             saved_fh: None,
             current_stateid: None,
-            made: None,
+            changed: None,
         };
 
         // CREATE4args (RFC 7530 §16.4 + §3.3.13):
@@ -4350,7 +4363,7 @@ mod tests {
             current_fh: Some(ctx.handles.pseudo_root_handle()),
             saved_fh: Some(ctx.handles.pseudo_root_handle()),
             current_stateid: None,
-            made: None,
+            changed: None,
         };
         let (status, body) = op_remove(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
@@ -4398,7 +4411,7 @@ mod tests {
             current_fh: Some(ctx.handles.pseudo_root_handle()),
             saved_fh: Some(ctx.handles.pseudo_root_handle()),
             current_stateid: None,
-            made: None,
+            changed: None,
         };
         let (status, body) = op_rename(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
@@ -4586,7 +4599,7 @@ mod tests {
             current_fh: Some(fh),
             saved_fh: None,
             current_stateid: Some(sid),
-            made: None,
+            changed: None,
         };
 
         keys.set(NO_KEY);

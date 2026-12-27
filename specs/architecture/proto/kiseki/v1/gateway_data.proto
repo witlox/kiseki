@@ -710,7 +710,8 @@ message SymlinkResponse {
 }
 
 // What whoever asks may do with a file or directory (ADR-059 D6). A client asks when
-// a program opens a file: the kernel tells of a refusal to read as an I/O error.
+// a program opens a file: the kernel tells of a refusal to read as an I/O error, and
+// of one to write only when the file is closed.
 message AccessRequest {
   ControlFields control = 1;
   kiseki.v1.NamespaceId namespace_id = 2;
