@@ -11,6 +11,8 @@
 
 #[path = "common/hydrate.rs"]
 mod hydrate;
+#[path = "common/lists.rs"]
+mod lists;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -746,6 +748,41 @@ async fn s3_decoupled_fast_acks_and_is_readable_once_incorporated() {
         .await
         .expect("an incorporated write is readable");
     assert_eq!(read.data, plaintext, "decoupled write must round-trip");
+}
+
+/// I-V2: a listing waits for an acknowledged write that is not in the log yet, and
+/// then tells what is. It has to do so before its time is up: rights are not judged
+/// by what may be too old (ADR-059 D7).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_does_without_a_write_that_stays_out_of_the_log() {
+    use kiseki_common::rights::{AppliesTo, Entry, Rights, Who};
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let applies_to = AppliesTo {
+        itself: true,
+        files: true,
+        directories: true,
+    };
+    gw.set_rights_source(lists::Kept::stored(vec![Entry {
+        who: Who::Anyone,
+        allow: true,
+        rights: Rights::ALL,
+        applies_to,
+    }]));
+    let put = |name: &str| {
+        let mut req = write_req(WriteSurface::S3, vec![1; 64]);
+        req.name = Some(name.into());
+        gw.write(req)
+    };
+    let first = put("first").await.unwrap().composition_id;
+    incorporated(&log, &gw, first).await;
+    put("second").await.unwrap();
+    let who = unidentified(test_tenant());
+    let names = gw.list_named(who, test_namespace(), None).await.unwrap();
+    let names: Vec<_> = names.into_iter().map(|o| o.key).collect();
+    assert_eq!(names, ["first"]);
+    let ids = gw.list(who, test_namespace()).await.unwrap();
+    assert_eq!(ids, [(first, 64)]);
 }
 
 /// I-SF5: a node that caught up by a snapshot has an object's row and may not

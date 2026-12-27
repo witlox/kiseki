@@ -248,7 +248,11 @@ impl InMemoryGateway {
             return Ok(None);
         };
         let comps = self.compositions.as_ref();
-        self.await_incorporated(&comps.pending_in(namespace), until)
+        // A write may stay out of the log for as long as this waits. What is in it is
+        // shown then, so some of the time is left to look at that.
+        let left = until.saturating_duration_since(Instant::now());
+        let by = Instant::now() + left / 4 * 3;
+        self.await_incorporated(&comps.pending_in(namespace), by)
             .await?;
         let Counts { now, ns, key } = &counts;
         let look =
