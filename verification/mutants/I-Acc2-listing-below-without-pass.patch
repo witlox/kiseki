@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -450,7 +450,7 @@
+         }
+         let there = self.made.get(directory).copied();
+         let judge = Judge::on(self.who, self.namespace, way, directory, there);
+-        if judge.says(Wants::Names) != Verdict::Yes || !judge.lets_in() {
++        if judge.says(Wants::Names) != Verdict::Yes {
+             return None;
+         }
+         let mut way = judge.directories;

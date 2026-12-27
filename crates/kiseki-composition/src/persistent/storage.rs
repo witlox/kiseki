@@ -307,6 +307,16 @@ pub trait CompositionStorage: Send + Sync {
         shards: &[ShardId],
     ) -> Result<NamedRows, PersistentStoreError>;
 
+    /// The same of all the names in `ns` that `wanted` says yes to: it is given each
+    /// of them once, and the rows are in the order in which it was.
+    fn rows_wanted(
+        &self,
+        ns: NamespaceId,
+        wanted: &mut dyn FnMut(SealedName) -> bool,
+        seen: &JudgedBy,
+        shards: &[ShardId],
+    ) -> Result<NamedRows, PersistentStoreError>;
+
     /// Every `(name, object, file)` binding in a namespace, in no useful
     /// order: the store cannot read the names, so whoever opens them sorts
     /// and filters.
@@ -1116,6 +1126,34 @@ impl CompositionStorage for MemoryStorage {
             Ok::<_, PersistentStoreError>(Some((row.file, object.clone())))
         };
         let rows = names.iter().map(row).collect::<Result<_, _>>()?;
+        let base_from = self.base_from.lock();
+        let state = InMemory {
+            applied: &applied,
+            base_from: &base_from,
+            store: self,
+        };
+        NamedRows::of(rows, seen, shards, &state)
+    }
+
+    fn rows_wanted(
+        &self,
+        ns: NamespaceId,
+        wanted: &mut dyn FnMut(SealedName) -> bool,
+        seen: &JudgedBy,
+        shards: &[ShardId],
+    ) -> Result<NamedRows, PersistentStoreError> {
+        // As in `rows_named`.
+        let compositions = self.compositions.lock();
+        let bound = self.names.lock();
+        let applied = self.last_applied_seq.lock();
+        let mut rows = Vec::new();
+        for (&(_, token), row) in bound.rows.iter().filter(|((n, _), _)| *n == ns) {
+            let sealed = row.sealed.clone();
+            if wanted(SealedName { token, sealed }) {
+                let object = compositions.get(&row.id).ok_or_else(no_row)?;
+                rows.push(Some((row.file, object.clone())));
+            }
+        }
         let base_from = self.base_from.lock();
         let state = InMemory {
             applied: &applied,

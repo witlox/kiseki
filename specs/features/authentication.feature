@@ -77,6 +77,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin gives the replaced version a name with kiseki-admin
     Then every node serves both versions by their names, and no object is without one
 
+  # ADR-059 D6, D8. A key carries no identity yet, so what the bucket's list gives
+  # `anyone` is what its holder may do. An object from before there were rights has
+  # what it would inherit now. Mutants: I-Acc2-server-asks-nobody.
+  @integration @s3 @lemma:I-Acc2 @lemma:I-Acc5
+  Scenario: Every node answers a read by the rights that the tenant's admin has set (I-Acc2, I-Acc5)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant stores an S3 object that every node serves
+    And the tenant's admin lets anyone pass through that bucket, and every identity read
+    Then within 60 seconds every node hides the object, and refuses a listing
+    When the tenant's admin lets anyone list that bucket too
+    Then within 60 seconds every node lists the object, and refuses its content
+    When the tenant's admin lets anyone read what is in that bucket
+    Then within 60 seconds every node serves the object again
+
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
   # plaintext and unauthenticated: any host that reached it could speak

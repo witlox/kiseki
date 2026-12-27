@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -252,7 +252,7 @@
+             .await?;
+         let Counts { now, ns, key } = &counts;
+         let look =
+-            |shards: &[ShardId]| comps.look_below(ns.id, prefix, &now.judged_by, shards, &**key);
++            |shards: &[ShardId]| comps.look_below(ns.id, prefix, &kiseki_composition::rights::JudgedBy::default(), shards, &**key);
+         let below = self.look_until_whole(ns, until, look).await?;
+         if !below.things.is_empty() && !confirmed {
+             return Err(unconfirmed_namespace(namespace));

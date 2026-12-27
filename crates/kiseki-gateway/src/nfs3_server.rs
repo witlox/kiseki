@@ -73,6 +73,7 @@ mod status {
     pub const NFS3ERR_INVAL: u32 = 22;
     pub const NFS3ERR_FBIG: u32 = 27;
     pub const NFS3ERR_NOSPC: u32 = 28;
+    pub const NFS3ERR_ACCES: u32 = 13;
     pub const NFS3ERR_ROFS: u32 = 30;
     pub const NFS3ERR_STALE: u32 = 70;
     pub const NFS3ERR_NAMETOOLONG: u32 = 63;
@@ -144,6 +145,7 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::DirectoryNotEmpty => status::NFS3ERR_NOTEMPTY,
         E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
         E::RightsListFull => status::NFS3ERR_NOSPC,
+        E::AccessDenied => status::NFS3ERR_ACCES,
         E::OperationNotSupported(_) => status::NFS3ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
@@ -198,6 +200,7 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::ReadOnlyNamespace => status::NFS3ERR_ROFS,
         E::NotADirectory => status::NFS3ERR_NOTDIR,
         E::NameTooLong => status::NFS3ERR_NAMETOOLONG,
+        E::AccessDenied => status::NFS3ERR_ACCES,
         E::OperationNotSupported(_) => status::NFS3ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
@@ -400,6 +403,7 @@ async fn reply_read<G: GatewayOps>(
         Err(e) => {
             w.write_u32(match e {
                 crate::error::GatewayError::NotFound(_) => status::NFS3ERR_STALE,
+                crate::error::GatewayError::AccessDenied => status::NFS3ERR_ACCES,
                 e => io_or_retry(&e),
             });
             w.write_bool(false); // post-op attributes

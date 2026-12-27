@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -594,7 +594,7 @@
+             });
+             match read.await {
+                 // Replaced since. The file was there all the time (clause (R)).
+-                Err(GatewayError::NotFound(_)) if gone != Some(now.object) => {
++                Err(GatewayError::NotFound(_)) if false && gone != Some(now.object) => {
+                     gone = Some(now.object);
+                 }
+                 answer => return answer,

@@ -1,11 +1,11 @@
 --- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
-@@ -270,7 +270,7 @@
+@@ -297,7 +297,7 @@
                      let policy = self.namespace;
                      policy.policy_allows(self.who, Right::Read, &there.name)
                  };
--                self.has_it(Right::Delete) && self.there.as_ref().is_some_and(read)
-+                self.has_it(Right::Delete) && self.there.as_ref().map(read).is_some()
+-                self.has_it(Right::Delete) && self.there.as_deref().is_some_and(read)
++                self.has_it(Right::Delete) && self.there.as_deref().map(read).is_some()
              }
              Wants::TakeName {
                  directory,

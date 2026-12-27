@@ -20,7 +20,7 @@ use crate::nfs::{NfsGateway, NfsReadRequest, NfsReadResponse, NfsWriteRequest, N
 use crate::nfs4_server::SessionManager;
 use crate::nfs_dir::{parent_of, NameLocks, NamesLocked};
 use crate::nfs_lock::LockManager;
-use crate::ops::{FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends};
+use crate::ops::{FileNow, FileRef, GatewayOps, NextVersion, ReadSurface, Sends, FIND_TRIES};
 use crate::write_memory::{no_room, Full, Patience, Room, Wanted, WriteMemory};
 use kiseki_common::locks::LockOrDie;
 
@@ -572,25 +572,37 @@ impl<G: GatewayOps> NfsContext<G> {
         surface: ReadSurface,
     ) -> Result<NfsReadResponse, GatewayError> {
         let stored = self.store_written(fh).await?;
-        let surface = if stored { ReadSurface::Posix } else { surface };
-        let now = self.opened(fh, surface).await?;
-        if now.size == 0 {
-            // The object of an empty file goes when the file is written to.
-            return Ok(NfsReadResponse {
-                data: Vec::new(),
-                eof: true,
-            });
-        }
-        self.gateway
-            .read(NfsReadRequest {
+        let mut surface = if stored { ReadSurface::Posix } else { surface };
+        let mut gone = None;
+        for _ in 0..FIND_TRIES {
+            let now = self.opened(fh, surface).await?;
+            surface = ReadSurface::PosixFloorMet;
+            if now.size == 0 {
+                // The object of an empty file goes when the file is written to.
+                return Ok(NfsReadResponse {
+                    data: Vec::new(),
+                    eof: true,
+                });
+            }
+            let read = self.gateway.read(NfsReadRequest {
                 who: self.who.clone(),
                 namespace_id: self.namespace_id,
                 composition_id: now.object,
                 offset,
                 count,
-                surface: ReadSurface::PosixFloorMet,
-            })
-            .await
+                surface,
+            });
+            match read.await {
+                // Replaced since. The file was there all the time (clause (R)).
+                Err(GatewayError::NotFound(_)) if gone != Some(now.object) => {
+                    gone = Some(now.object);
+                }
+                answer => return answer,
+            }
+        }
+        Err(GatewayError::ServiceUnavailable(
+            "the file keeps changing".into(),
+        ))
     }
 
     /// The file that `fh` can change.
@@ -822,7 +834,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 composition_id: now.object,
                 offset,
                 count: u32::try_from((size - offset).min(PART)).unwrap_or(u32::MAX),
-                surface: ReadSurface::PosixFloorMet,
+                surface: ReadSurface::ServersOwn,
             });
             let part = part.await?.data;
             if part.is_empty() {

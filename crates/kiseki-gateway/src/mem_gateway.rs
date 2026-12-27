@@ -182,11 +182,14 @@ use kiseki_view::view::{ViewOps, ViewStore};
 
 use crate::error::GatewayError;
 use crate::ops::{
-    FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, NextVersion, ReadRequest,
-    ReadResponse, ReadSurface, Sends, Upload, WriteRequest, WriteResponse,
+    FileNow, FileRef, GatewayOps, ListedFile, ListedObject, ListedPart, NextVersion,
+    ObjectAttributes, ReadRequest, ReadResponse, ReadSurface, Sends, Upload, WriteRequest,
+    WriteResponse,
 };
+use judge::Wants;
 use kiseki_common::locks::LockOrDie;
 
+mod asked;
 pub mod judge;
 mod made;
 pub mod rights;
@@ -3343,13 +3346,26 @@ impl InMemoryGateway {
         })
     }
 
-    /// The row `id`, if the namespace has it and it is this tenant's.
+    async fn content_type(
+        &self,
+        row: &kiseki_composition::Composition,
+    ) -> Result<Option<String>, GatewayError> {
+        let Some(sealed) = &row.content_type else {
+            return Ok(None);
+        };
+        let key = self.tenant_name_key(row.tenant_id).await?;
+        let opened = key.open_attribute(row.id, sealed);
+        Ok(Some(opened.map_err(tenant_key_error)?))
+    }
+
+    /// The row `id`, if the namespace has it and it is this tenant's, and by when it
+    /// is to be shown ([`ReadFloor::until`]).
     async fn row(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         id: kiseki_common::ids::CompositionId,
-    ) -> Result<Option<kiseki_composition::Composition>, GatewayError> {
+    ) -> Result<Option<(kiseki_composition::Composition, std::time::Instant)>, GatewayError> {
         let ReadFloor { confirmed, until } = self.await_object_read_floor(namespace_id).await?;
         self.await_incorporated(&[id], until).await?;
         let row = match self.compositions.get(id) {
@@ -3362,7 +3378,7 @@ impl InMemoryGateway {
         if !confirmed {
             return Err(unconfirmed_namespace(namespace_id));
         }
-        Ok(Some(row))
+        Ok(Some((row, until)))
     }
 
     /// Whether this node stopped to follow a shard of the namespace. Of one
@@ -3881,6 +3897,10 @@ fn composition_missing(composition_id: kiseki_common::ids::CompositionId) -> Gat
     )
 }
 
+fn written_ms(row: &kiseki_composition::Composition) -> Option<u64> {
+    (row.node.at_ms != 0).then_some(row.node.at_ms)
+}
+
 /// The name of an object, as `name_now` has it, if it `leads` to the object. It may
 /// be renamed between the two looks, and has a name all the time.
 async fn name_that_leads<F>(
@@ -4060,7 +4080,9 @@ impl GatewayOps for InMemoryGateway {
             }
             // The caller met `posix_read_floor`, which refuses a namespace
             // it could not confirm.
-            crate::ops::ReadSurface::PosixFloorMet => one_budget(true),
+            crate::ops::ReadSurface::PosixFloorMet | crate::ops::ReadSurface::ServersOwn => {
+                one_budget(true)
+            }
         };
         let ReadFloor {
             confirmed,
@@ -4190,6 +4212,12 @@ impl GatewayOps for InMemoryGateway {
         if !confirmed {
             return Err(unconfirmed_namespace(req.namespace_id));
         }
+        // I-Acc2: what an object's id leads to never changes, so this judges the
+        // content that is fetched below.
+        if req.surface != crate::ops::ReadSurface::ServersOwn {
+            let (who, ns) = (&req.who, comp.namespace_id);
+            self.may(who, ns, comp.id, Wants::Read, deadline).await?;
+        }
 
         // Check view staleness and ReadYourWrites consistency (I-K9, I-V3).
         if let Some(ref vs) = self.view_store {
@@ -4233,14 +4261,11 @@ impl GatewayOps for InMemoryGateway {
         // window-only loop fixes that.
         //
         // I-L7: the attribute is opened only for a caller that returns it.
-        let written_ms = (comp.node.at_ms != 0).then_some(comp.node.at_ms);
-        let content_type = match (&comp.content_type, req.surface) {
-            (Some(sealed), crate::ops::ReadSurface::Object) => Some(
-                self.tenant_name_key(comp.tenant_id)
-                    .await?
-                    .open_attribute(comp.id, sealed)
-                    .map_err(tenant_key_error)?,
-            ),
+        let written_ms = written_ms(&comp);
+        let content_type = match req.surface {
+            crate::ops::ReadSurface::Object | crate::ops::ReadSurface::ServersOwn => {
+                self.content_type(&comp).await?
+            }
             _ => None,
         };
         let comp_size = usize::try_from(comp.size).unwrap_or(usize::MAX);
@@ -4552,6 +4577,11 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<Vec<(kiseki_common::ids::CompositionId, u64)>, GatewayError> {
         let tenant_id = who.tenant();
+        if let Some(shown) = self.names_for(who, namespace_id, "").await? {
+            let files = shown.into_iter().map(|(_, there)| there.object);
+            let files = files.filter(|object| object.node.is_file());
+            return Ok(files.map(|object| (object.id, object.size)).collect());
+        }
         // I-CS2: as `list_named`, a listing meets the object read floor.
         let ReadFloor { confirmed, until } = self.await_object_read_floor(namespace_id).await?;
         // Filter by tenant_id to prevent cross-tenant composition ID leak.
@@ -4575,15 +4605,19 @@ impl GatewayOps for InMemoryGateway {
         Ok(entries)
     }
 
-    async fn object_size(
+    async fn attributes(
         &self,
         who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
-    ) -> Result<Option<u64>, GatewayError> {
-        let tenant_id = who.tenant();
-        let row = self.row(tenant_id, namespace_id, composition_id).await?;
-        Ok(row.filter(|r| r.node.is_file()).map(|r| r.size))
+    ) -> Result<ObjectAttributes, GatewayError> {
+        let row = self.row_for(who, namespace_id, composition_id).await?;
+        let row = row.ok_or_else(|| composition_missing(composition_id))?;
+        Ok(ObjectAttributes {
+            size: row.size,
+            content_type: self.content_type(&row).await?,
+            written_ms: written_ms(&row),
+        })
     }
 
     async fn create_node(
@@ -4844,8 +4878,13 @@ impl GatewayOps for InMemoryGateway {
         name: &str,
     ) -> Result<Option<kiseki_common::ids::CompositionId>, GatewayError> {
         let tenant_id = who.tenant();
+        // I-K9: the key first, as in `named_floor`. Counted from here, the time is up
+        // before the floor below no longer holds ([`ReadFloor::until`]).
+        self.name_key(tenant_id, namespace_id).await?;
+        let until = std::time::Instant::now() + gateway_read_retry_budget() * 2;
         let named = self.named_row(tenant_id, namespace_id, name).await?;
-        Ok(named.filter(|(_, file)| *file).map(|(id, _)| id))
+        self.object_named(who, namespace_id, name, named, until)
+            .await
     }
 
     async fn delete_by_name(
@@ -4858,7 +4897,9 @@ impl GatewayOps for InMemoryGateway {
         // The floor comes first: the name may be bound to a newer object
         // that this node has not applied yet.
         let confirmed = self.await_delete_floor(namespace_id).await?.confirmed;
-        let Some(comp_id) = self.lookup_object_by_name(who, namespace_id, name).await? else {
+        // Not the lookup of a reader: who may only delete it is not told of it.
+        let named = self.named_row(tenant_id, namespace_id, name).await?;
+        let Some((comp_id, _)) = named.filter(|(_, file)| *file) else {
             tracing::debug!("gateway delete_by_name: name not bound");
             return Ok(false);
         };
@@ -5071,12 +5112,20 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         prefix: Option<&str>,
     ) -> Result<Vec<ListedObject>, GatewayError> {
-        let tenant_id = who.tenant();
-        let rows = self.named_rows(tenant_id, namespace_id, prefix).await?;
+        let shown = self.names_for(who, namespace_id, prefix.unwrap_or_default());
+        let rows: Vec<(String, _)> = if let Some(shown) = shown.await? {
+            let rows = shown.into_iter();
+            rows.map(|(name, there)| (name, there.object)).collect()
+        } else {
+            let rows = self.named_rows(who.tenant(), namespace_id, prefix).await?;
+            rows.into_iter()
+                .map(|(file, row)| (file.name, row))
+                .collect()
+        };
         let files = rows.into_iter().filter(|(_, row)| row.node.is_file());
-        let listed = files.map(|(file, row)| ListedObject {
-            key: file.name,
-            object: file.object,
+        let listed = files.map(|(key, row)| ListedObject {
+            key,
+            object: row.id,
             size: row.size,
             written_ms: row.node.at_ms,
         });

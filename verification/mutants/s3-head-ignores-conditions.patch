@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1094,8 +1094,8 @@
+@@ -1103,8 +1103,8 @@
      match read_by_key(&state, (&caller.who, ns_id), &key, read).await {
          Ok(Some((id, resp))) => {
              let etag = format!("\"{}\"", id.0);
@@ -11,4 +11,4 @@ diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/
 +            if let Some(status) = unmet.or_else(|| read_date_unmet(&HeaderMap::new(), resp.written_ms)) {
                  return status.into_response();
              }
-             let headers = [
+             let headers = [("content-length", resp.size.to_string()), ("etag", etag)];

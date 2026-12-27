@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4216,7 +4216,7 @@
+         // content that is fetched below.
+         if req.surface != crate::ops::ReadSurface::ServersOwn {
+             let (who, ns) = (&req.who, comp.namespace_id);
+-            self.may(who, ns, comp.id, Wants::Read, deadline).await?;
++            self.may(who, ns, comp.id, Wants::Attributes, deadline).await?;
+         }
+ 
+         // Check view staleness and ReadYourWrites consistency (I-K9, I-V3).

@@ -3252,15 +3252,24 @@ pub async fn run_main(
     let control_copy = cluster_control_store.as_ref();
     let control_copy =
         control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
+    let development = (dev && cfg.tls.is_none()).then_some(bootstrap_tenant);
     let kept_rights = control_copy.as_ref().map(|copy| {
         Arc::new(crate::cluster_control::rights::KeptRights::new(
             Arc::clone(copy),
             Arc::clone(&tenant_key_cache) as _,
-            (dev && cfg.tls.is_none()).then_some(bootstrap_tenant),
+            development,
         ))
     });
     if let Some(kept) = &kept_rights {
         gw.set_rights_source(Arc::clone(kept) as _);
+    } else {
+        gw.set_rights_source(
+            Arc::new(crate::cluster_control::rights::NothingKept { development }) as _,
+        );
+        tracing::warn!(
+            "ADR-059: a server of one node keeps no rights and no identity provider: \
+             whoever is of a tenant may read and change all that it has here"
+        );
     }
 
     // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):

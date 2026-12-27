@@ -100,8 +100,8 @@ impl InMemoryGateway {
             composition_id: id,
             offset: 0,
             length: u64::MAX,
-            // The only one that says the content type. The floor was met above.
-            surface: ReadSurface::Object,
+            // The floor was met above. The admin is not shown it (`I-Acc10`).
+            surface: ReadSurface::ServersOwn,
         };
         let content = self.read(content).await?;
         let made = WriteRequest {

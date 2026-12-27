@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -378,8 +378,7 @@
+     match judge.says(Wants::Names) {
+         // Their names are no secret, but what they are.
+         Verdict::Yes if !judge.lets_in() => return Err(Verdict::Refused),
+-        Verdict::Yes => {}
+-        no => return Err(no),
++        _ => {}
+     }
+     let made = below.things.iter();
+     let made = made.filter(|(_, there)| there.object.node.is_directory());

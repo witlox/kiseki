@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3248,7 +3248,7 @@
+@@ -4209,7 +4209,7 @@
          if !comp.node.is_file() {
              return Err(composition_missing(req.composition_id));
          }
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 +        if false && !confirmed { // MUTANT
              return Err(unconfirmed_namespace(req.namespace_id));
          }
- 
+         // I-Acc2: what an object's id leads to never changes, so this judges the

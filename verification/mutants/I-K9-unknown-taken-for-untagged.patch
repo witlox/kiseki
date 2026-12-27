@@ -1,9 +1,8 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
-index b1e18c84..ce906013 100644
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -995,7 +995,7 @@ impl ControlStateMachine {
-         let inner = self.inner.lock().await;
+@@ -1063,7 +1063,7 @@
+         let inner = self.inner.read().await;
          let own = inner.namespaces.get(&namespace.0.to_string());
          if own.is_none() && namespace != bootstrap_namespace() {
 -            return kiseki_gateway::mem_gateway::StalenessTerms::UNKNOWN;

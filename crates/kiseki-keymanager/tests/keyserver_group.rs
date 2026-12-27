@@ -220,9 +220,26 @@ async fn multi_member_group_without_mtls_is_refused() {
 }
 
 /// Members 1 and 2 are proper keyservers; member 3 uses `rogue_tls`.
-/// The two form the group, and member 3 never receives a key.
-async fn assert_member_3_excluded(ca: &TestCa, rogue_tls: KeyGroupTls, what: &str) {
-    let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
+/// The two form the group, and member 3 never receives a key. As in [`form`], a port
+/// can be taken by another process. A member that did not start for that says nothing
+/// about its certificate.
+async fn assert_member_3_excluded(ca: &TestCa, rogue_tls: impl Fn() -> KeyGroupTls, what: &str) {
+    for _ in 0..5 {
+        let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
+        if excluded(ca, &peers, rogue_tls(), what).await {
+            return;
+        }
+    }
+    panic!("no free ports in five attempts");
+}
+
+/// Whether member 3 waited for the key in vain. `false`: a member could not start.
+async fn excluded(
+    ca: &TestCa,
+    peers: &BTreeMap<u64, String>,
+    rogue_tls: KeyGroupTls,
+    what: &str,
+) -> bool {
     let good = |id: u64| {
         let peers = peers.clone();
         let tls = member_tls(ca, ca, &format!("keyserver-{id}"));
@@ -236,18 +253,36 @@ async fn assert_member_3_excluded(ca: &TestCa, rogue_tls: KeyGroupTls, what: &st
         )
         .await
     });
-    let (a, b) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(good(1), good(2))
-    })
-    .await
-    .expect("the two trusted members did not form a group within 20s");
-    let (a, b) = (a.unwrap(), b.unwrap());
-    assert!(
-        rogue.await.unwrap().is_err(),
-        "a member with {what} obtained the group's key"
-    );
+    let formed = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::try_join!(good(1), good(2))
+    });
+    let formed = formed.await;
+    let formed = formed.expect("the two trusted members did not form a group within 20s");
+    let waited = match rogue.await.unwrap() {
+        Ok(Ok(_)) => panic!("a member with {what} obtained the group's key"),
+        Ok(Err(e)) => {
+            eprintln!("trying other ports: {e}");
+            false
+        }
+        Err(_) => true,
+    };
+    let Ok((a, b)) = formed else {
+        return false;
+    };
     a.shutdown().await;
     b.shutdown().await;
+    waited
+}
+
+/// The check above does not take a member that cannot listen for one that is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_without_a_port_is_not_one_that_was_excluded() {
+    let ca = test_ca("kiseki test cluster CA");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peers: BTreeMap<u64, String> = (1..=2).map(|id| (id, free_addr())).collect();
+    peers.insert(3, taken.local_addr().unwrap().to_string());
+    let tls = member_tls(&test_ca("some other CA"), &ca, "keyserver-3");
+    assert!(!excluded(&ca, &peers, tls, "a foreign certificate").await);
 }
 
 /// A certificate the cluster CA did not sign cannot join.
@@ -255,7 +290,7 @@ async fn assert_member_3_excluded(ca: &TestCa, rogue_tls: KeyGroupTls, what: &st
 async fn member_with_a_foreign_certificate_gets_no_key() {
     let ca = test_ca("kiseki test cluster CA");
     let rogue_ca = test_ca("some other CA");
-    let rogue_tls = member_tls(&rogue_ca, &ca, "keyserver-3");
+    let rogue_tls = || member_tls(&rogue_ca, &ca, "keyserver-3");
     assert_member_3_excluded(&ca, rogue_tls, "a foreign certificate").await;
 }
 
@@ -265,7 +300,7 @@ async fn member_with_a_foreign_certificate_gets_no_key() {
 async fn member_with_a_storage_node_certificate_gets_no_key() {
     let ca = test_ca("kiseki test cluster CA");
     let (cert, key) = role_cert(&ca, "node-3", Some(ROLE_FABRIC));
-    let rogue_tls = tls_from(&ca, &cert, &key);
+    let rogue_tls = || tls_from(&ca, &cert, &key);
     assert_member_3_excluded(&ca, rogue_tls, "a storage-node certificate").await;
 }
 

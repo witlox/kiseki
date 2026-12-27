@@ -1,23 +1,19 @@
 //! The rights list of what is made, and of what moves (ADR-059 D5, `I-Acc7`).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{inherited, made_by, Entry, Requester, Source};
-use kiseki_composition::look::{Look, Looked};
+use kiseki_composition::look::Look;
 use kiseki_composition::node::NameCondition;
 use kiseki_composition::rights::{RightsNote, StoredList};
-use kiseki_composition::CompositionError;
 
 use super::judge::Judge;
 use super::rights::{NamespaceNow, RightsSource};
-use super::{gateway_read_retry_budget, name_error, same_tenant, InMemoryGateway};
+use super::{gateway_read_retry_budget, InMemoryGateway};
 use crate::error::GatewayError;
-
-/// `δ_Z`: how old this node's copy of the namespace's rights may be.
-const OLDEST_RIGHTS: Duration = Duration::from_secs(60);
 
 fn note(list: &[Entry]) -> Result<RightsNote, GatewayError> {
     let list = StoredList::of(list).map_err(|_| GatewayError::RightsListFull)?;
@@ -91,50 +87,13 @@ impl InMemoryGateway {
         namespace: NamespaceId,
         name: &str,
     ) -> Result<Option<(NamespaceNow, Look)>, GatewayError> {
-        let source = self
-            .rights_source
-            .read()
-            .lock_or_die("mem_gateway.rights_source")
-            .clone();
-        let Some(source) = source else {
+        let counts = self.what_counts(tenant, namespace).await?;
+        let counts = counts.filter(|counts| counts.now.source != Source::NoProvider);
+        let Some(counts) = counts else {
             return Ok(None);
         };
-        let ns = self.compositions.namespace(namespace);
-        let ns = ns.filter(|ns| same_tenant(ns.tenant_id, tenant));
-        let ns = ns.ok_or_else(|| {
-            let missing = CompositionError::NamespaceNotFound(namespace);
-            GatewayError::NamespaceNotFound(missing.to_string())
-        })?;
-        let now = source.namespace(tenant, namespace, OLDEST_RIGHTS).await;
-        let now = now.map_err(|_| {
-            let why = "ADR-059: this node cannot tell now which rights count here";
-            GatewayError::ServiceUnavailable(why.into())
-        })?;
-        if now.source == Source::NoProvider {
-            return Ok(None);
-        }
-        let key = self.tenant_name_key(tenant).await?;
-        let deadline = Instant::now() + gateway_read_retry_budget();
-        loop {
-            let shards = self.shards_of(&ns);
-            let look = self
-                .compositions
-                .look(namespace, name, &now.judged_by, &shards, key.as_ref())
-                .map_err(|e| match e {
-                    CompositionError::NameTooLong => GatewayError::NameTooLong,
-                    CompositionError::Name(_) => name_error(&e),
-                    // A list that this node cannot read could deny.
-                    _ => GatewayError::ServiceUnavailable(e.to_string()),
-                })?;
-            let behind = match look {
-                Looked::All(look) => return Ok(Some((now, *look))),
-                Looked::Behind(behind) => behind,
-            };
-            for &(shard, at) in behind.positions() {
-                let what = "ADR-059: a look at rights";
-                self.await_applied(shard, deadline, what, || async { Ok(at) })
-                    .await?;
-            }
-        }
+        let until = Instant::now() + gateway_read_retry_budget();
+        let look = self.look(&counts, name, until).await?;
+        Ok(Some((counts.now, look)))
     }
 }

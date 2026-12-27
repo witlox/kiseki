@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1187,7 +1187,7 @@
+             if name.map_err(map_gateway_error)?.is_some() {
+                 // What an id leads to does not change. One that `who` may not know
+                 // of is "not found" too, and must not be so any sooner.
+-                match read(floor).await {
++                match read(surface).await {
+                     Err(GatewayError::NotFound(_)) => {}
+                     answer => return answer.map_err(map_gateway_error),
+                 }

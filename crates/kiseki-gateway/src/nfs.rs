@@ -157,29 +157,6 @@ impl<G: GatewayOps> NfsGateway<G> {
         })
     }
 
-    /// List compositions in a namespace (Phase 15c.3 — drives the
-    /// NFS LOOKUP-by-UUID + READDIR enumeration paths). Returns
-    /// `(composition_id, size)` pairs for compositions that belong
-    /// to the requested tenant.
-    pub async fn list(
-        &self,
-        who: &Requester,
-        namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<Vec<(kiseki_common::ids::CompositionId, u64)>, GatewayError> {
-        self.inner.list(who, namespace_id).await
-    }
-    /// The size of one composition; see `GatewayOps::object_size`.
-    pub async fn object_size(
-        &self,
-        who: &Requester,
-        namespace_id: kiseki_common::ids::NamespaceId,
-        composition_id: kiseki_common::ids::CompositionId,
-    ) -> Result<Option<u64>, GatewayError> {
-        self.inner
-            .object_size(who, namespace_id, composition_id)
-            .await
-    }
-
     /// See [`GatewayOps::file_now`].
     ///
     /// # Errors

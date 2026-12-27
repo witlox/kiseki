@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -262,7 +262,6 @@
+                 shown.retain(|(_, there)| same_tenant(there.object.tenant_id, who.tenant()));
+                 Ok(Some(shown))
+             }
+-            Err(Verdict::Refused) => Err(GatewayError::AccessDenied),
+             Err(_) => Ok(Some(Vec::new())),
+         }
+     }

@@ -1,11 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
 --- a/crates/kiseki-gateway/src/nfs4_server.rs
 +++ b/crates/kiseki-gateway/src/nfs4_server.rs
-@@ -1287,7 +1287,6 @@
-         // failed.
-         Err(e) => {
-             let status = match e {
--                crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
-                 e => io_or_retry(&e),
-             };
-             w.write_u32(status);
+@@ -424,7 +424,6 @@
+ /// The status of a READ that failed.
+ fn read_failure(e: &crate::error::GatewayError) -> u32 {
+     match e {
+-        crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+         crate::error::GatewayError::AccessDenied => nfs4_status::NFS4ERR_ACCESS,
+         e => io_or_retry(e),
+     }

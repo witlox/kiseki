@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4898,8 +4898,8 @@
+         // that this node has not applied yet.
+         let confirmed = self.await_delete_floor(namespace_id).await?.confirmed;
+         // Not the lookup of a reader: who may only delete it is not told of it.
+-        let named = self.named_row(tenant_id, namespace_id, name).await?;
+-        let Some((comp_id, _)) = named.filter(|(_, file)| *file) else {
++        let named = self.lookup_object_by_name(who, namespace_id, name).await?;
++        let Some(comp_id) = named else {
+             tracing::debug!("gateway delete_by_name: name not bound");
+             return Ok(false);
+         };

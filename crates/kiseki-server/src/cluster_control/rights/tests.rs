@@ -360,3 +360,37 @@ async fn a_list_that_leaves_no_room_for_a_maker_is_refused() {
     let set = admin.set_namespace(TENANT, bootstrap_namespace(), of(64, below, 0), None);
     assert_eq!(set.await.unwrap_err().code(), Code::InvalidArgument);
 }
+
+/// ADR-059 D8 on a server of one node: nobody of a tenant can be identified there, so
+/// anyone may do everything but change rights. Only the tenant for development makes
+/// namespaces.
+#[tokio::test]
+async fn a_server_of_one_node_has_the_rights_of_a_tenant_without_a_provider() {
+    let ns = bootstrap_namespace();
+    let rights = NothingKept { development: None };
+    let own = NothingKept {
+        development: Some(TENANT),
+    };
+    let anyone = |now: NamespaceNow, rights: Rights| {
+        let [entry] = now.rights.list.as_slice() else {
+            panic!("{now:?}");
+        };
+        assert!(entry.allow && entry.rights == rights);
+        assert_eq!(entry.who, Who::Anyone);
+        assert!(entry.applies_to.files && entry.applies_to.directories);
+        assert_eq!(now.judged_by, JudgedBy::default());
+        now.source
+    };
+    let but_rights = Rights::ALL.without(Right::ChangeRights);
+    let now = rights.namespace(TENANT, ns, MAX_AGE).await.unwrap();
+    assert_eq!(anyone(now, but_rights), Source::NoProvider);
+    let now = own.namespace(OTHER, ns, MAX_AGE).await.unwrap();
+    assert_eq!(anyone(now, but_rights), Source::NoProvider);
+    let now = own.namespace(TENANT, ns, MAX_AGE).await.unwrap();
+    assert_eq!(anyone(now, Rights::ALL), Source::Development);
+
+    let [who, other] = [TENANT, OTHER].map(Requester::unidentified);
+    assert_eq!(rights.new_namespace(&who).await, Ok(MayMake::No));
+    assert_eq!(own.new_namespace(&who).await, Ok(MayMake::Unset));
+    assert_eq!(own.new_namespace(&other).await, Ok(MayMake::No));
+}

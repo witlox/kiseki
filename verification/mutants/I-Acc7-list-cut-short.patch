@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/made.rs b/crates/kiseki-gateway/src/mem_gateway/made.rs
 --- a/crates/kiseki-gateway/src/mem_gateway/made.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
-@@ -20,7 +20,7 @@
- const OLDEST_RIGHTS: Duration = Duration::from_secs(60);
+@@ -16,7 +16,7 @@
+ use crate::error::GatewayError;
  
  fn note(list: &[Entry]) -> Result<RightsNote, GatewayError> {
 -    let list = StoredList::of(list).map_err(|_| GatewayError::RightsListFull)?;

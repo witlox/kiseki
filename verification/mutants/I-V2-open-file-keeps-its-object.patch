@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -575,7 +575,7 @@
-             .read(NfsReadRequest {
+@@ -587,7 +587,7 @@
+             let read = self.gateway.read(NfsReadRequest {
                  who: self.who.clone(),
                  namespace_id: self.namespace_id,
 -                composition_id: now.object,
 +                composition_id: now.file, // MUTANT
                  offset,
                  count,
-                 surface: ReadSurface::PosixFloorMet,
+                 surface,

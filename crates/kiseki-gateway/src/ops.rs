@@ -98,6 +98,21 @@ pub enum ReadSurface {
     /// request (an `NFSv4` COMPOUND or `NFSv3` procedure checks it once,
     /// before its first reading op): no second floor.
     PosixFloorMet,
+    /// The server reads for itself what it shows to nobody, such as the rest of a
+    /// file that a client changes a part of. Its caller met the floor, and asked for
+    /// the right to what it does (ADR-059 D6).
+    ServersOwn,
+}
+
+/// What `HEAD` tells of an object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObjectAttributes {
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its Content-Type, if it was stored with one.
+    pub content_type: Option<String>,
+    /// See [`ReadResponse::written_ms`].
+    pub written_ms: Option<u64>,
 }
 
 /// A read response.
@@ -457,6 +472,13 @@ pub fn path_fits(name: &str) -> Result<(), GatewayError> {
 #[async_trait::async_trait]
 pub trait GatewayOps: Send + Sync {
     /// Read data from a composition (decrypt + return plaintext to client).
+    ///
+    /// A server's gateway asks for the right to read the object, by the name that
+    /// leads to it now (ADR-059 D7).
+    ///
+    /// # Errors
+    /// `AccessDenied`. `NotFound` also for an object that the requester may not know
+    /// of (`I-Acc5`), and for one that no name leads to.
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError>;
 
     /// Write data to a composition (encrypt plaintext from client → store).
@@ -516,19 +538,33 @@ pub trait GatewayOps: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// The size of one composition; `None` if the namespace has no such
-    /// composition of this tenant.
-    async fn object_size(
+    /// The size, type and time of an object, for somebody who may read it or see
+    /// what is in its directory.
+    ///
+    /// # Errors
+    /// As [`Self::read`].
+    ///
+    /// Default: by reading it.
+    async fn attributes(
         &self,
         who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
-    ) -> Result<Option<u64>, GatewayError> {
-        let all = self.list(who, namespace_id).await?;
-        Ok(all
-            .into_iter()
-            .find(|(id, _)| *id == composition_id)
-            .map(|(_, size)| size))
+    ) -> Result<ObjectAttributes, GatewayError> {
+        let all = ReadRequest {
+            who: who.clone(),
+            namespace_id,
+            composition_id,
+            offset: 0,
+            length: u64::MAX,
+            surface: ReadSurface::Object,
+        };
+        let read = self.read(all).await?;
+        Ok(ObjectAttributes {
+            size: read.data.len() as u64,
+            content_type: read.content_type,
+            written_ms: read.written_ms,
+        })
     }
 
     /// Delete a composition by ID.
@@ -923,15 +959,13 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
         (**self).list(who, namespace_id).await
     }
-    async fn object_size(
+    async fn attributes(
         &self,
         who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
-    ) -> Result<Option<u64>, GatewayError> {
-        (**self)
-            .object_size(who, namespace_id, composition_id)
-            .await
+    ) -> Result<ObjectAttributes, GatewayError> {
+        (**self).attributes(who, namespace_id, composition_id).await
     }
     async fn delete(
         &self,

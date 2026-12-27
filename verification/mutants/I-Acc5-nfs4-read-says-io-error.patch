@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -425,7 +425,6 @@
+ fn read_failure(e: &crate::error::GatewayError) -> u32 {
+     match e {
+         crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+-        crate::error::GatewayError::AccessDenied => nfs4_status::NFS4ERR_ACCESS,
+         e => io_or_retry(e),
+     }
+ }

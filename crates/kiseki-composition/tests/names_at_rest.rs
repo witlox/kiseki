@@ -339,3 +339,46 @@ fn measure_listing_a_hundred_thousand_names() {
     assert_eq!(opened[0].1, NAMES as usize);
     assert!(opened[1].1 < 200);
 }
+
+/// What asking for the rights costs a read (ADR-059 D7), beside what it did before.
+#[tokio::test]
+#[ignore = "slow: a measurement; run with --release"]
+async fn measure_a_look() {
+    use kiseki_composition::rights::JudgedBy;
+    const TIMES: u32 = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let key = key();
+    let store = open(dir.path());
+    let id = CompositionId(uuid::Uuid::from_u128(5));
+    let log = log_with_creates(&[id]).await;
+    let mut hydrator = CompositionHydrator::new(Arc::clone(&store), SHARD).with_name_keys(source());
+    while hydrator.poll(&log).await > 0 {}
+    let name = format!("{NAME}-0");
+    assert_eq!(store.lookup_by_name(NS, &name, &key).unwrap(), Some(id));
+    let shards: Vec<ShardId> = (101..=109)
+        .map(|n| ShardId(uuid::Uuid::from_u128(n)))
+        .collect();
+    for shard in &shards {
+        let batch = HydrationBatch::advance(*shard, SequenceNumber(7));
+        store
+            .with_storage_locked(|s| s.apply_hydration_batch(batch))
+            .unwrap();
+    }
+    let time = |what: &str, call: &dyn Fn()| {
+        let began = std::time::Instant::now();
+        (0..TIMES).for_each(|_| call());
+        println!("{what}: {:?}", began.elapsed() / TIMES);
+    };
+    let look = |shards: &[ShardId]| {
+        let look = store.look(NS, &name, &JudgedBy::default(), shards, &key);
+        assert!(look.is_ok());
+    };
+    time("get", &|| drop(store.get(id)));
+    time("lookup_by_name", &|| {
+        drop(store.lookup_by_name(NS, &name, &key));
+    });
+    time("name_for", &|| drop(store.name_for(id, &key)));
+    for n in [0, 1, 9] {
+        time(&format!("look, {n} shards"), &|| look(&shards[..n]));
+    }
+}

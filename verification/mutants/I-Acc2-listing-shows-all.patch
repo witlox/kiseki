@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -396,7 +396,7 @@
+     }
+     let shown = below.things.iter().map(|(name, _)| {
+         let directory = name[listed_from..].rfind('/');
+-        directory.is_none_or(|at| open.way_to(&name[..listed_from + at]).is_some())
++        directory.is_none_or(|at| open.way_to(&name[..listed_from + at]).is_some() || true)
+     });
+     Ok(shown.collect())
+ }

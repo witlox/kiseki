@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -251,7 +251,7 @@
+         // A write may stay out of the log for as long as this waits. What is in it is
+         // shown then, so some of the time is left to look at that.
+         let left = until.saturating_duration_since(Instant::now());
+-        let by = Instant::now() + left / 4 * 3;
++        let by = Instant::now() + left;
+         self.await_incorporated(&comps.pending_in(namespace), by)
+             .await?;
+         let Counts { now, ns, key } = &counts;

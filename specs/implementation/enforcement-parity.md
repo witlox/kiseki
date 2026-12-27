@@ -19769,3 +19769,51 @@ Slice e is the decision itself, and too much for one review. While nobody has st
 | F9 low | no test for a symlink, a directory without a list that is renamed, a denial, and the wiring in the server | the first three are there. The wiring shows from outside only when somebody asks: **e3**, a scenario on a cluster and a mutant that takes the source away |
 
 18 mutants of e2, all killed (2026-12-27). The one of F4 survived twice, since a conditional write and a CREATE both wait for what is in the log before they look. The test now removes the lock file after that wait and before the log has the new one, which is the only time that this can happen.
+
+**e3, reads ask: design (2026-12-27, architect defaults).** Two reviews are easier than one, so it is two parts.
+
+- **e3a, objects:** content, attributes and listings by name, on every surface that reads through the gateway's `read`.
+- **e3b, the POSIX side:** names, attributes and directories over NFS and the native verbs, ACCESS, READLINK, layouts, leases for reading, keys for client-side decryption, and the server's own looks told apart from a client's (F5 of slice b).
+
+Of e3a:
+
+- *`read` judges, not its callers.* The gateway has the object's row, asks which name leads to it now, looks at that name, and judges. If the look finds another object there, it asks for the name again. So no surface can forget to ask, and pNFS and NFS reads of content are covered by it already. What an id leads to never changes, so the judgement holds for the bytes that are fetched after it.
+- *The server's own reads* have a surface of their own, `ServersOwn`: the rest of a file that a client changes a part of, and an old object that gets a name. What they read is shown to nobody.
+- *Attributes* are an operation of their own. A HEAD read the whole object for its size, and the native one answered size 0. `object_size`, which nothing but tests used, is gone.
+- *A listing* is one snapshot of the names below the prefix, their lists and the directories above, and what is left out is left out before a page is made up. A common prefix is shown only if something below it is.
+- *No rights to go by.* A server of one node has no control plane, so it can have neither a provider nor lists, and D8's exception holds there for good. It has a source of rights that always answers so, and says at each start that everybody of a tenant may do everything there. The gateway always looks, also while the exception holds: an object can have a list from another time, and that one counts.
+- *Found while reading the callers:* a delete by name used the reader's lookup, and would have told "not there" to who may only delete; an id that is hidden was answered at once and a missing one after a second, so the native read now waits in both cases; an NFS read that an overwrite overlaps would have answered that the file is gone, and now looks again.
+- *A limit.* A node whose map no longer names a merged shard, while the shard that took it over has not applied the join here, still has the old rows, and a look does not see that by itself. The read floor and the rights barrier cover it, since they wait for the shard that took over.
+- *The answer* of a refusal is `AccessDenied` (S3 403, gRPC `PERMISSION_DENIED`, `EACCES`) where `I-Acc5` lets it be told, and otherwise that of a missing name.
+
+**Adversary review of e3a (2026-12-27): nothing high. Taken in:**
+
+- *F1.* A listing with sizes and times asked for `list` only, and HEAD asks for `pass` too. It now needs both on each directory whose entries it shows; READDIR keeps to `list` (D6).
+- *F2, `I-T1`.* A listing of another tenant's namespace was empty and that of an unknown one an error, so the two could be told apart. Both are `NamespaceNotFound` now. Listing a bucket that does not exist over S3 is therefore 404 `NoSuchBucket`, as with AWS, and was 200 and empty.
+- *F3.* An NFS READ that is refused said "I/O error" in both versions. It says `ACCES`.
+- *F4.* Learning which rights count can take seconds, and the store was then looked at after the read floor no longer held. The look has the floor's deadline now, and answers 503 after it. This holds for reads by id, by name, for attributes and for listings.
+- *F5.* A server of one node had no rights at all, so a list from another life of the store did not count there. Now as above.
+- *F6.* A policy that hides `/` was passed by listing with the prefix `/`.
+- *F7.* The native read of a hidden id met the POSIX barrier in each round of its wait, about 40 times. Once is enough.
+- *F9.* One file whose list this node cannot read made every listing of the namespace fail. The lists of files are not opened for a listing, since only those of directories decide it.
+- *F10, F11.* A listing no longer copies its rows. The tenant of the row itself is compared too, as everywhere else.
+
+Left: *F8*, an empty file is answered over NFS without asking, is fixed in e3b. *F13* is a limit: the time of an answer can tell how many lists were looked at. A long listing still occupies a worker of the runtime while it looks (owed: `spawn_blocking`).
+
+*What it costs a read, and what was found on the way (2026-12-27).* S3 GET of 4 KiB, 200 objects, 3 nodes on this machine, plaintext, 6 s each, two rounds that agree within 2%:
+
+| | 8 clients: reads/s, p50, p99 | 64 clients: reads/s, p50, p99 |
+|---|---|---|
+| `main` before e3a | 38,900, 193 µs, 351 µs | 38,000, 1.59 ms, 2.47 ms |
+| e3a at first | 21,500, 346 µs, 634 µs | 21,000, 2.87 ms, 4.50 ms |
+| e3a as it is now | 65,900, 114 µs, 219 µs | 117,700, 0.50 ms, 1.29 ms |
+
+The look itself takes 2 to 7 µs (`measure_a_look`, for 0 to 9 shards), so it was not the cause. Each read asks this node's copy of the control plane several times (the bound on its age, whose the namespace is, its rights), and that copy was behind one mutex, where all reads of the node queued for each other. e3a asks more often, so it queued longer. The copy is behind a `tokio::sync::RwLock` now, which is fair to the writer and lets readers in side by side. No answer changes. That queue was what limited `main` too.
+
+Owed, and not measured: the state of each shard's log and that of the keyserver are behind mutexes of the same kind. A POSIX read asks the first.
+
+*Checks of e3a.* The scenario "Every node answers a read by the rights that the tenant's admin has set" passes on three nodes with mTLS, and fails when the server takes its source of rights away (`I-Acc2-server-asks-nobody`), which no test in the gateway can see. `I-Acc2` and `I-Acc5` stay UNBUILT: they speak of every answer, and names over POSIX come with e3b.
+
+*A test that cried wolf.* `member_with_a_foreign_certificate_gets_no_key` failed once in a full `make` with "obtained the group's key". No key had left the group. The test counted every early return of the third member as success, also the error of one whose port another process had just taken. It now tells the two apart and tries other ports, and still fails if the member gets a certificate that the cluster's CA signed for a keyserver.
+
+*What the full scenario run found (52065127647, 448 of 449).* "A read never shows a write that is not in the log yet" failed: a listing answered 503. A listing waits up to its time for acknowledged writes that are not in the log, and then tells what is. Since e3a it looks at the rights after that wait, and its time was up by then, so every listing that waited to the end was refused. The wait now ends when a quarter of the time is left. Test `a_listing_does_without_a_write_that_stays_out_of_the_log`, mutant `I-V2-listing-leaves-no-time-to-look`. No gateway test had both rights and a write that stays out of the log. For e4: a delete waits in the same way before it judges.

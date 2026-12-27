@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/asked.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/asked.rs
+@@ -180,7 +180,7 @@
+                 None => {}
+                 Some(Verdict::Yes) => return Ok(()),
+                 Some(Verdict::Refused) => return Err(GatewayError::AccessDenied),
+-                Some(Verdict::NotThere) => return Err(composition_missing(id)),
++                Some(Verdict::NotThere) => return Err(GatewayError::AccessDenied),
+             }
+         }
+         Err(GatewayError::ServiceUnavailable(

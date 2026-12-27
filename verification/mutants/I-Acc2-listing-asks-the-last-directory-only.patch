@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/judge.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/judge.rs
+@@ -419,7 +419,7 @@
+     fn way_to(&mut self, directory: &'b str) -> Option<&Vec<Arc<Thing>>> {
+         if !self.ways.contains_key(directory) {
+             // A name can have thousands of directories: no recursion.
+-            let below = directory[self.listed_from..].match_indices('/');
++            let below = directory[directory.len()..].match_indices('/');
+             let mut each: Vec<&'b str> = below
+                 .map(|(at, _)| &directory[..self.listed_from + at])
+                 .collect();

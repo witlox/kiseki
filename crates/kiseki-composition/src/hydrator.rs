@@ -3609,6 +3609,15 @@ mod tests {
         ) -> Result<crate::persistent::NamedRows, crate::persistent::PersistentStoreError> {
             self.inner.rows_named(ns, names, seen, shards)
         }
+        fn rows_wanted(
+            &self,
+            ns: NamespaceId,
+            wanted: &mut dyn FnMut(crate::naming::SealedName) -> bool,
+            seen: &JudgedBy,
+            shards: &[ShardId],
+        ) -> Result<crate::persistent::NamedRows, crate::persistent::PersistentStoreError> {
+            self.inner.rows_wanted(ns, wanted, seen, shards)
+        }
         fn name_insert(
             &self,
             ns: NamespaceId,
