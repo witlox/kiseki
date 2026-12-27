@@ -496,3 +496,125 @@ proptest! {
         }
     }
 }
+
+fn unset(development: bool, has_settings: bool, has_provider: bool) -> Unset {
+    Unset {
+        development,
+        has_settings,
+        has_provider,
+    }
+}
+
+/// ADR-059 D8: what counts for a namespace that nobody has set rights for.
+#[test]
+fn what_nobody_set_is_open_only_where_it_is_said() {
+    let nobody = Requester::unidentified(TENANT);
+    let allowed = |stored: Option<NamespaceRights>, unset: Unset| {
+        let (namespace, source) = in_force(stored, unset);
+        let may = RIGHTS.map(|right| granted(&nobody, right, Place::Namespace, &namespace, ""));
+        (may, source)
+    };
+    let all = [true; 7];
+    let mut all_but_rights = all;
+    all_but_rights[6] = false;
+    for (state, may, source) in [
+        (unset(true, false, false), all, Source::Development),
+        (unset(true, false, true), all, Source::Development),
+        // Its settings end that, and then the other reason counts.
+        (unset(true, true, false), all_but_rights, Source::NoProvider),
+        (
+            unset(false, false, false),
+            all_but_rights,
+            Source::NoProvider,
+        ),
+        (
+            unset(false, true, false),
+            all_but_rights,
+            Source::NoProvider,
+        ),
+        (unset(false, false, true), [false; 7], Source::Nothing),
+        (unset(false, true, true), [false; 7], Source::Nothing),
+        (unset(true, true, true), [false; 7], Source::Nothing),
+    ] {
+        assert_eq!(allowed(None, state), (may, source), "{state:?}");
+        // One that is set counts, an empty one too.
+        let empty = NamespaceRights {
+            list: vec![],
+            policy: None,
+        };
+        assert_eq!(allowed(Some(empty), state), ([false; 7], Source::Stored));
+    }
+}
+
+#[test]
+fn a_namespace_is_made_by_whom_the_tenant_lets() {
+    let admin = Requester::tenant_admin(TENANT, id("admin", &[]));
+    let (alice, nobody) = (user("alice"), Requester::unidentified(TENANT));
+    let settings = TenantRights {
+        who_makes_namespaces: vec![entry(one("alice"), true, &[Right::Add])],
+        new_namespace: vec![],
+    };
+    for development in [false, true] {
+        assert!(may_make_namespace(&admin, None, development));
+        assert!(may_make_namespace(&admin, Some(&settings), development));
+        assert_eq!(may_make_namespace(&alice, None, development), development);
+        assert_eq!(may_make_namespace(&nobody, None, development), development);
+        assert!(may_make_namespace(&alice, Some(&settings), development));
+        assert!(!may_make_namespace(
+            &user("bob"),
+            Some(&settings),
+            development
+        ));
+        assert!(!may_make_namespace(&nobody, Some(&settings), development));
+    }
+    // Another right does not do.
+    let reads = TenantRights {
+        who_makes_namespaces: vec![entry(one("alice"), true, &[Right::Read])],
+        ..settings
+    };
+    assert!(!may_make_namespace(&alice, Some(&reads), true));
+}
+
+#[test]
+fn an_entry_that_does_nothing_is_a_fault() {
+    let good = entry(one("alice"), true, &[Right::Read]);
+    assert_eq!(entry_fault(&good), None);
+    assert_eq!(entry_fault(&entry(Who::Anyone, false, &RIGHTS)), None);
+    assert!(entry_fault(&entry(Who::Every, true, &[])).is_some());
+    let mut nowhere = good.clone();
+    nowhere.applies_to.itself = false;
+    assert!(entry_fault(&nowhere).is_some());
+    assert!(entry_fault(&entry(one(""), true, &[Right::Read])).is_some());
+    for (issuer, fits) in [
+        ("https://a", true),
+        ("https://a:8443/b", true),
+        ("certificate", true),
+        ("https://a#b", false),
+        ("https://a b", false),
+        ("https://", false),
+        ("https:///b", false),
+        ("http://a", false),
+        ("a", false),
+        ("", false),
+    ] {
+        let mut entry = good.clone();
+        entry.who = Who::Group {
+            issuer: issuer.into(),
+            name: "g".into(),
+        };
+        assert_eq!(entry_fault(&entry).is_none(), fits, "{issuer}");
+    }
+}
+
+/// `deny … add files` before `allow every add this` would let those in whom it
+/// is to keep out.
+#[test]
+fn an_entry_about_makers_is_about_making() {
+    let good = entry(one("alice"), false, &[Right::Add]);
+    assert_eq!(maker_fault(&good), None);
+    assert!(maker_fault(&entry(one("alice"), false, &[Right::Read])).is_some());
+    let mut below = good.clone();
+    (below.applies_to.itself, below.applies_to.files) = (false, true);
+    assert!(maker_fault(&below).is_some());
+    assert!(maker_fault(&entry(one(""), true, &[Right::Add])).is_some());
+}

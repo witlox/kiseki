@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/current.rs
++++ b/crates/kiseki-server/src/cluster_control/current.rs
+@@ -56,7 +56,7 @@
+     /// The copy, not older than [`MAX_AGE`].
+     pub(super) async fn recent(self: &Arc<Self>) -> Result<ControlStateMachine, Outdated> {
+         if !self.confirmed.is_recent() {
+-            self.confirm_now().await?;
++            let _ = self.confirm_now().await;
+         }
+         Ok(self.store.state())
+     }

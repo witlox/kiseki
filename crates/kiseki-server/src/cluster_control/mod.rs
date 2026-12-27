@@ -28,12 +28,14 @@
 pub mod access_keys;
 #[allow(missing_docs)] // internal Raft plumbing
 pub mod commands;
+pub mod current;
 pub mod hold_registry;
 pub mod merges;
 pub mod metrics;
 pub(crate) mod opener;
 pub mod profile_watch;
 #[allow(missing_docs)]
+pub(crate) mod rights;
 pub mod splits;
 pub mod state_machine;
 #[allow(missing_docs)]

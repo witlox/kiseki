@@ -19679,3 +19679,43 @@ Asked: may an operator force out a dead node while another one is away too or ma
 - *Who may:* the tenant's admin only, until step 5. Audited before the effect, with the namespace and without the names in the list.
 - *Reading:* a node uses its own copy, confirmed no more than 60 s before the request began, as for access keys. An older copy, a record that it cannot open and one of a later version all give 503.
 - *Defaults, worked out and never stored:* (1) a stored list counts, whatever else is so; (2) else, with the `dev` profile, in plaintext, for the bootstrap tenant, if it has no settings: `anyone`, everything; (3) else, until step 5, for a tenant without a provider: `anyone`, everything but `rights`; (4) else nobody. Which one was used can be asked, so that a client is told no more than yes or no and an admin sees why.
+
+### ADR-059 step 3, slice d: what is built (2026-12-26)
+
+- *Commands* `SetNamespaceRights` and `SetTenantRights` at the end of `ControlCommand`; the state and the snapshot have the sealed records, by namespace and by tenant. A node cannot forward them for another: the leader wants the certificate of the tenant's admin itself, as for access keys.
+- *Calls* on `ControlService`: get and set, for a namespace and for the tenant. An entry in which something is missing or not known is refused, since it could be the one that denies. An answer has the change that made the list, for `replaces`, and says where the rights that count now are from.
+- *Policy:* a new list keeps the policy that the namespace has.
+- *Reading:* `KeptRights` answers the gateway (`RightsSource`). It shares the check of the copy's age with the S3 access keys (`cluster_control/current.rs`, moved out of `access_keys.rs`; its mutants were made again). A namespace that the copy does not have is looked for once more after confirming, and then nobody can say which rights it has.
+- *Tool:* `kiseki-admin rights show|set <bucket>|--tenant`. What `show` prints `set` reads, with the change in its first line. `show` fails, and leaves nothing out, if the server has an entry that the tool does not know.
+- *Moved to slice e:* the command that makes a namespace together with its first list. Nothing would send it before the creator's entry is written, and it goes at the end of the enum all the same.
+- *No verdict moves:* no operation asks `RightsSource` before slice e.
+- *Adversary review (2026-12-26, read only): no hole between tenants.* What it found:
+
+| Finding | What became of it |
+|---|---|
+| F1 high, for slice e: the record of a namespace did not say up to where its maker had seen each shard, which D7 requires. Somebody cleans a file and then opens the bucket; a node that is behind on the file shows the old content under the new list | fixed before any record of version 1 was written: whoever takes the call asks for I-V3's barrier on every shard of the namespace, and the positions are sealed with the list. Slice e waits for them. If this node cannot tell, the call is refused with 503 |
+| F2 medium: a node of an older version passes over the rights in a snapshot, and gives a snapshot without them to others. Nothing stored then looks like nobody having set any | a snapshot with a field that a node does not know is refused from this version on, so it cannot happen at the next such change. For this one: all nodes first, then `rights set` (no cluster of an older version exists) |
+| F3 medium, for slice e: "no settings" and "settings with an empty list" for a new namespace were the same answer. Storing the empty list would shut out a maker without an identity | fixed: `MayMake::{No, Unset, With(list)}`; for `Unset` nothing is stored |
+| F4 medium: `rights set` with an empty or cut-off file, or with what `show` prints for a bucket that nobody set rights for, closed the bucket | fixed: a list without entries is the line `nobody`, and a file without entries is refused |
+| F5 medium-low: an entry whose issuer nobody can have, and one about files under `who-makes-buckets`, were taken and did nothing. A deny among them lets in whom it is to keep out | fixed: an issuer is an https URL or `certificate`; an entry about makers names `add` on the thing itself |
+| F6 low: the age that a copy may have cannot be made stricter for a read | **slice e**: `RightsSource` gets the bound with its first caller |
+| F7 low: a new field of an entry would be dropped by an older tool or server without a word | fixed: `RightsList.version`, now 1; any other is refused on both sides |
+| F8 low: `DELETE /bucket` only changes this node's memory, so a bucket that is made again keeps its old list; the warning about an unreadable record named nobody; two comments were on the wrong function | the last two fixed; DeleteBucket is in **slice e**'s list already |
+
+- *Mutants of slice d, all killed 2026-12-27:* `I-Acc2-` development-for-every-tenant, empty-list-for-a-new-namespace, everybody-makes-namespaces, maker-entry-about-files; `I-Acc3-` old-copy-of-the-rights, unreadable-rights-are-none, unreadable-settings-are-none; `I-Acc7-` any-issuer, cluster-admin-sets-rights, cut-off-file-closes-a-bucket, empty-heading-closes-it, half-the-settings, later-list-is-shown, later-list-is-taken, later-rights-are-read, later-snapshot-is-read, list-drops-the-policy, long-list, rights-not-in-the-snapshot, rights-not-installed, rights-of-a-foreign-namespace, set-for-a-foreign-namespace, set-over-another-change, set-without-a-record, shown-without-the-unknown-entry, unknown-effect-allows, unknown-right-passed-over; `I-Acc9-` list-does-not-say-what-was-seen, only-the-own-shard-is-seen, seen-without-a-barrier. Seven of the S3 keys' were made again.
+- *No command makes a bucket "unset" again.* That would give everybody access where the tenant has no provider. An admin writes such a list out (**architect default**).
+
+### ADR-059 step 3, slice e: cut into five (2026-12-27, architect defaults)
+
+Slice e is the decision itself, and too much for one review. While nobody has stored a list, D8's exception lets everybody through, so each part can ask the decision as soon as it is there and refuses nobody by surprise. Until e5 is in, `kiseki-admin rights set` says that **not every operation asks for rights yet**. A list that is set before then would be taken for more than it is.
+
+| | What | Its proof |
+|---|---|---|
+| e1 | **The look and the judgement.** One read of the composition store that takes from one snapshot the name, its row, its list and those of the directories above, and says which positions in `judged_by` this node has not applied. Over it one function for a read and one for a change, with the namespace's rights from `RightsSource` under a bound that the caller gives (F6 of slice d), and the answers of `I-Acc5`. Nothing calls it | tests against D6's table, row by row; mutants: two snapshots, a directory left out, an unapplied position passed over, an unreadable list taken for an empty one |
+| e2 | **Lists are made.** Creator's entry and inheriting in every Create; a Create judged as new content brings what is inherited only; a rename writes the list down, and nothing while D8's exception holds; `judged_by` in every delta | flips `I-Acc7`, except for the view of owner and mode (step 7) |
+| e3 | **Reads ask**, on S3, NFS, pNFS and native: content, attributes, names, keys, layouts, leases for reading, ACCESS. The server's own looks are told apart from a client's (F5) | `I-Acc2`, `I-Acc5` as far as the exception lets them |
+| e4 | **Changes ask**, after the body, with the rights barrier started at the headers and beside the sealing; the buffer of NFS writes; uploads with who started them, sealed. **The cost is measured again before the merge** | `I-Acc3` likewise |
+| e5 | **What is left:** leases with their holder, DeleteBucket, HeadBucket, ListBuckets, GetTopology; a namespace together with its first list; the tenant's admin as a requester of their own; a request is never sent on whole (F10). Then the notice in `rights set` goes | the gate `requester-table` also demands that each row's operation asks |
+
+- *Who makes the lists before who asks for them:* otherwise the objects made between e3 and e2 would have no creator.
+- *`I-Acc7` and owner and mode:* the lemma's last sentences are about the view for POSIX clients. Whether the row can say WIRED without it is decided at e2 with the text of the lemma at hand. If not, it flips at step 7.

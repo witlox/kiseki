@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/rights.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/rights.rs
+@@ -74,7 +74,7 @@
+         tenant: OrgId,
+         namespace: NamespaceId,
+     ) -> Result<JudgedBy, GatewayError> {
+-        let confirmed = self.await_floor_of_now(namespace).await?;
++        let confirmed = true; // MUTANT
+         let ns = self.compositions.namespace(namespace);
+         let ns = ns.filter(|ns| confirmed && same_tenant(ns.tenant_id, tenant));
+         let ns = ns.ok_or_else(|| unconfirmed_namespace(namespace))?;

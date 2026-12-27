@@ -193,6 +193,15 @@ pub(crate) fn describe(
                 outcome
             ],
         ),
+        ControlAuditAction::ChangeRights { tenant, namespace } => (
+            AuditEventType::PolicyChange,
+            Some(*tenant),
+            if let Some(namespace) = namespace {
+                audit_text!["SetNamespaceRights on namespace ", namespace, ": ", outcome]
+            } else {
+                audit_text!["SetTenantRights: ", outcome]
+            },
+        ),
         ControlAuditAction::RegisterPeer { site, endpoint } => (
             AuditEventType::PolicyChange,
             None,
@@ -735,6 +744,7 @@ mod tests {
     /// Access to a tenant's data is in that tenant's trail; what concerns
     /// the whole cluster is in the system's.
     #[test]
+    #[allow(clippy::too_many_lines)] // one table row per action
     fn each_remaining_action_lands_in_its_trail() {
         let t = OrgId(uuid::Uuid::from_u128(7));
         for (action, kind, tenant, text) in [
@@ -788,6 +798,24 @@ mod tests {
                 AuditEventType::PolicyChange,
                 Some(t),
                 "RevokeAccessKey KS1: applied",
+            ),
+            (
+                ControlAuditAction::ChangeRights {
+                    tenant: t,
+                    namespace: Some(NamespaceId(uuid::Uuid::from_u128(8))),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetNamespaceRights on namespace 00000000-0000-0000-0000-000000000008: applied",
+            ),
+            (
+                ControlAuditAction::ChangeRights {
+                    tenant: t,
+                    namespace: None,
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "SetTenantRights: applied",
             ),
             (
                 ControlAuditAction::ChangeUnnamedObject {

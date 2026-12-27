@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -114,7 +114,7 @@
+             return Err(RightsUnavailable);
+         }
+         let set = self.set_for(tenant, namespace, sealed.as_ref()).await;
+-        let set = set.map_err(|e| unavailable(tenant, Some(namespace), e))?;
++        let set = set.map_err(|e| unavailable(tenant, Some(namespace), e)).ok().flatten();
+         let (rights, judged_by) = set.map(|set| set.what).unzip();
+         let (rights, source) = in_force(rights, self.unset(&state, tenant).await);
+         Ok(NamespaceNow {

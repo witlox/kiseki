@@ -1,0 +1,274 @@
+//! ADR-059 D8: the rights inside a tenant that the control plane keeps, each
+//! record sealed under the tenant's key (`I-Acc8`). [`KeptRights`] reads them for
+//! the gateway, and [`RightsAdmin`] changes them for the tenant's admin.
+
+use std::sync::Arc;
+
+use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::rights::{
+    in_force, may_make_namespace, Entry, NamespaceRights, Requester, Source, TenantRights, Unset,
+};
+use kiseki_composition::naming::NameKeySource;
+use kiseki_composition::rights::{JudgedBy, RecordError, SealedRecord, StoredList};
+use kiseki_composition::sealing::DeltaCodecError;
+use kiseki_control::rights::{RightsRegistry, Set};
+use kiseki_gateway::mem_gateway::rights::{
+    MayMake, NamespaceNow, RightsSource, RightsUnavailable, SeenNow,
+};
+use tonic::Status;
+use uuid::Uuid;
+
+use super::current::{Current, CATCH_UP_WAIT};
+use super::hold_registry::ControlRaftRegistry;
+use super::{ControlCommand, ControlStateMachine, OpenRaftControlStore};
+
+/// The rights in this node's copy of the control plane.
+pub(crate) struct KeptRights {
+    copy: Arc<Current>,
+    keys: Arc<dyn NameKeySource>,
+    /// The bootstrap tenant, if the cluster is run for development without TLS.
+    development: Option<OrgId>,
+}
+
+impl KeptRights {
+    pub(crate) fn new(
+        copy: Arc<Current>,
+        keys: Arc<dyn NameKeySource>,
+        development: Option<OrgId>,
+    ) -> Self {
+        Self {
+            copy,
+            keys,
+            development,
+        }
+    }
+
+    /// The list and policy that somebody set for a namespace of `tenant`.
+    async fn set_for(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        sealed: Option<&SealedRecord>,
+    ) -> Result<Option<Set<(NamespaceRights, JudgedBy)>>, RecordError> {
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let key = self.keys.name_key(tenant).await?;
+        let what = sealed.open_namespace(namespace, key.as_ref())?;
+        let change = sealed.set_by();
+        Ok(Some(Set { what, change }))
+    }
+
+    async fn settings(
+        &self,
+        state: &ControlStateMachine,
+        tenant: OrgId,
+    ) -> Result<Option<Set<TenantRights>>, RecordError> {
+        let Some(sealed) = state.tenant_rights(tenant).await else {
+            return Ok(None);
+        };
+        let key = self.keys.name_key(tenant).await?;
+        let what = sealed.open_tenant(tenant, key.as_ref())?;
+        let change = sealed.set_by();
+        Ok(Some(Set { what, change }))
+    }
+
+    async fn unset(&self, state: &ControlStateMachine, tenant: OrgId) -> Unset {
+        Unset {
+            development: self.development == Some(tenant),
+            has_settings: state.tenant_rights(tenant).await.is_some(),
+            // Nobody can enter one before step 5 of ADR-059.
+            has_provider: false,
+        }
+    }
+}
+
+fn unavailable(tenant: OrgId, namespace: Option<NamespaceId>, e: RecordError) -> RightsUnavailable {
+    let (tenant, namespace) = (tenant.0, namespace.map(|ns| ns.0));
+    tracing::warn!(%tenant, ?namespace, error = %e, "rights that the control plane has cannot be read");
+    RightsUnavailable
+}
+
+#[tonic::async_trait]
+impl RightsSource for KeptRights {
+    async fn namespace(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<NamespaceNow, RightsUnavailable> {
+        let state = self.copy.recent().await.map_err(|_| RightsUnavailable)?;
+        let (mut owner, mut sealed) = state.namespace_rights(namespace).await;
+        if owner.is_none() {
+            // It may be so new that this node has not heard of it, nor of its list.
+            let now = self.copy.confirm_now().await;
+            now.map_err(|_| RightsUnavailable)?;
+            (owner, sealed) = state.namespace_rights(namespace).await;
+        }
+        if owner != Some(tenant) {
+            return Err(RightsUnavailable);
+        }
+        let set = self.set_for(tenant, namespace, sealed.as_ref()).await;
+        let set = set.map_err(|e| unavailable(tenant, Some(namespace), e))?;
+        let (rights, judged_by) = set.map(|set| set.what).unzip();
+        let (rights, source) = in_force(rights, self.unset(&state, tenant).await);
+        Ok(NamespaceNow {
+            rights,
+            source,
+            judged_by: judged_by.unwrap_or_default(),
+        })
+    }
+
+    async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable> {
+        let tenant = requester.tenant();
+        let state = self.copy.recent().await.map_err(|_| RightsUnavailable)?;
+        let settings = self.settings(&state, tenant).await;
+        let settings = settings.map_err(|e| unavailable(tenant, None, e))?;
+        let settings = settings.map(|set| set.what);
+        let unset = self.unset(&state, tenant).await;
+        if !may_make_namespace(requester, settings.as_ref(), unset.development) {
+            return Ok(MayMake::No);
+        }
+        Ok(match settings {
+            Some(settings) => MayMake::With(settings.new_namespace),
+            None if in_force(None, unset).1 == Source::Nothing => MayMake::With(Vec::new()),
+            None => MayMake::Unset,
+        })
+    }
+}
+
+/// [`RightsRegistry`] over this node's control-plane Raft.
+pub(crate) struct RightsAdmin {
+    pub(crate) registry: Arc<ControlRaftRegistry>,
+    pub(crate) store: Arc<OpenRaftControlStore>,
+    pub(crate) kept: Arc<KeptRights>,
+    pub(crate) seen: Arc<dyn SeenNow>,
+}
+
+fn told(e: RecordError) -> Status {
+    match e {
+        RecordError::Key(DeltaCodecError::TenantShredded) => {
+            Status::failed_precondition("the tenant's keys were destroyed")
+        }
+        RecordError::Key(e) => {
+            Status::unavailable(format!("the tenant's keys are not to be had: {e}"))
+        }
+        RecordError::List(e) => Status::failed_precondition(e.to_string()),
+    }
+}
+
+/// A list in the control plane is as long as one in a directory at the most.
+fn sized(list: &[Entry]) -> Result<(), Status> {
+    let stored = StoredList::of(list);
+    let stored = stored.map_err(|e| Status::invalid_argument(e.to_string()));
+    stored.map(drop)
+}
+
+impl RightsAdmin {
+    /// All that was committed until now.
+    async fn now(&self) -> Result<ControlStateMachine, Status> {
+        let current = self.store.catch_up(CATCH_UP_WAIT).await;
+        current.map_err(|e| Status::unavailable(e.to_string()))?;
+        Ok(self.store.state())
+    }
+
+    async fn set_now(
+        &self,
+        state: &ControlStateMachine,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<Option<Set<NamespaceRights>>, Status> {
+        let (owner, sealed) = state.namespace_rights(namespace).await;
+        if owner != Some(tenant) {
+            return Err(Status::not_found("the tenant has no such namespace"));
+        }
+        let set = self.kept.set_for(tenant, namespace, sealed.as_ref());
+        let set = set.await.map_err(told)?;
+        Ok(set.map(
+            |Set {
+                 what: (what, _),
+                 change,
+             }| Set { what, change },
+        ))
+    }
+}
+
+#[tonic::async_trait]
+impl RightsRegistry for RightsAdmin {
+    async fn ready(&self) -> Result<(), Status> {
+        self.registry.leads().await
+    }
+
+    async fn namespace(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<(Option<Set<Vec<Entry>>>, Source), Status> {
+        let state = self.now().await?;
+        let set = self.set_now(&state, tenant, namespace).await?;
+        let change = set.as_ref().map(|set| set.change);
+        let unset = self.kept.unset(&state, tenant).await;
+        let (rights, source) = in_force(set.map(|set| set.what), unset);
+        let what = rights.list;
+        Ok((change.map(|change| Set { what, change }), source))
+    }
+
+    async fn set_namespace(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        list: Vec<Entry>,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        sized(&list)?;
+        let state = self.now().await?;
+        // The policy stays as it is. If it is another one by the time that this is
+        // committed, `replaces` no longer fits.
+        let set = self.set_now(&state, tenant, namespace).await?;
+        let policy = set.and_then(|set| set.what.policy);
+        let rights = NamespaceRights { list, policy };
+        let seen = self.seen.seen_now(tenant, namespace).await.map_err(|e| {
+            Status::unavailable(format!("not sure what is in the namespace now: {e}"))
+        })?;
+        let key = self.kept.keys.name_key(tenant).await;
+        let key = key.map_err(|e| told(e.into()))?;
+        let change = Uuid::new_v4();
+        let sealed = SealedRecord::of_namespace(namespace, &rights, &seen, change, key.as_ref());
+        let cmd = ControlCommand::SetNamespaceRights {
+            tenant_id: tenant,
+            namespace_id: namespace,
+            replaces,
+            rights: sealed.map_err(told)?,
+        };
+        self.registry.at_leader("SetNamespaceRights", cmd).await?;
+        Ok(change)
+    }
+
+    async fn tenant(&self, tenant: OrgId) -> Result<Option<Set<TenantRights>>, Status> {
+        let state = self.now().await?;
+        self.kept.settings(&state, tenant).await.map_err(told)
+    }
+
+    async fn set_tenant(
+        &self,
+        tenant: OrgId,
+        settings: TenantRights,
+        replaces: Option<Uuid>,
+    ) -> Result<Uuid, Status> {
+        sized(&settings.who_makes_namespaces)?;
+        sized(&settings.new_namespace)?;
+        let key = self.kept.keys.name_key(tenant).await;
+        let key = key.map_err(|e| told(e.into()))?;
+        let change = Uuid::new_v4();
+        let sealed = SealedRecord::of_tenant(tenant, &settings, change, key.as_ref());
+        let cmd = ControlCommand::SetTenantRights {
+            tenant_id: tenant,
+            replaces,
+            rights: sealed.map_err(told)?,
+        };
+        self.registry.at_leader("SetTenantRights", cmd).await?;
+        Ok(change)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

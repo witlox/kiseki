@@ -1,0 +1,18 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -226,13 +226,13 @@
+         let set = self.set_now(&state, tenant, namespace).await?;
+         let policy = set.and_then(|set| set.what.policy);
+         let rights = NamespaceRights { list, policy };
+-        let seen = self.seen.seen_now(tenant, namespace).await.map_err(|e| {
++        let _seen = self.seen.seen_now(tenant, namespace).await.map_err(|e| {
+             Status::unavailable(format!("not sure what is in the namespace now: {e}"))
+         })?;
+         let key = self.kept.keys.name_key(tenant).await;
+         let key = key.map_err(|e| told(e.into()))?;
+         let change = Uuid::new_v4();
+-        let sealed = SealedRecord::of_namespace(namespace, &rights, &seen, change, key.as_ref());
++        let sealed = SealedRecord::of_namespace(namespace, &rights, &JudgedBy::default(), change, key.as_ref());
+         let cmd = ControlCommand::SetNamespaceRights {
+             tenant_id: tenant,
+             namespace_id: namespace,

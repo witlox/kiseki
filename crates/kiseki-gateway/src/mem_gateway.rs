@@ -3864,8 +3864,6 @@ fn composition_missing(composition_id: kiseki_common::ids::CompositionId) -> Gat
     )
 }
 
-/// A failed lookup of a composition by id. Only the store saying that it
-/// holds none is "not found"; a surface answers that as absence.
 /// The name of an object, as `name_now` has it, if it `leads` to the object. It may
 /// be renamed between the two looks, and has a name all the time.
 async fn name_that_leads<F>(
@@ -3885,6 +3883,8 @@ where
     Ok(None)
 }
 
+/// A failed lookup of a composition by id. Only the store saying that it
+/// holds none is "not found"; a surface answers that as absence.
 fn composition_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
     match e {
         kiseki_composition::error::CompositionError::CompositionNotFound(_) => {

@@ -244,6 +244,49 @@ may use these commands. Naming and removing are in the audit log, with the objec
 and without the name. They take the same options as `access-key`; any storage node
 answers.
 
+### rights
+
+```
+kiseki-admin rights show <bucket>
+kiseki-admin rights set <bucket> <file>
+kiseki-admin rights show --tenant
+kiseki-admin rights set --tenant <file>
+```
+
+Who may do what inside a tenant
+([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). **The
+server keeps these lists and does not go by them yet.** Until it does, everybody
+with a credential of the tenant can still do everything in its buckets.
+
+`show` prints what `set` reads, so a change is: show, edit the file, set.
+
+```
+change 1b4e28ba-2fa1-11d2-883f-0016d3cca427
+deny group:https://idp.example#interns delete this,files,directories
+allow every read,list,pass this,files,directories
+```
+
+- The first line names the change that made the list. If somebody has changed it since
+  you looked, `set` is refused: show it again. A bucket that nobody set a list for has
+  no such line, and `show` says what counts for it instead.
+- Every other line is an entry: `allow` or `deny`; whom it is for (`anyone` with a
+  credential of the tenant, `every` identity, `identity:ISSUER#SUBJECT` or
+  `group:ISSUER#NAME`, with `%20` for a space and `%25` for `%`); the rights, out of
+  `read`, `write`, `delete`, `list`, `add`, `pass` and `rights`, or `all`; and what for:
+  `this` bucket, the `files` and the `directories` that are made in it.
+- The first entry that is for whoever asks, and names the right, decides. If there is
+  none, the answer is no.
+- A list with no entries is the one line `nobody`. A file without any is refused, so
+  that one that was cut off does not close the bucket.
+- Lines that start with `//` are left out. `-` instead of a file is the standard input.
+
+With `--tenant` the file has two lists: under `who-makes-buckets:` whoever has `add`
+may make a bucket (each entry there names `add` and `this`), and under `new-bucket:` is what a new bucket's list has beside the
+entry of whoever made it.
+
+Only the tenant's own admin may use these commands. A change is in the audit log, with
+the bucket and without whom the list names. They take the same options as `access-key`.
+
 ### tenant
 
 ```

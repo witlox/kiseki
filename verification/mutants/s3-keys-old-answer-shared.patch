@@ -1,6 +1,6 @@
---- a/crates/kiseki-server/src/cluster_control/access_keys.rs
-+++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
-@@ -201,7 +201,7 @@
+--- a/crates/kiseki-server/src/cluster_control/current.rs
++++ b/crates/kiseki-server/src/cluster_control/current.rs
+@@ -100,7 +100,7 @@
      {
          let mut last = self.last.lock().await;
          if let Some((began, confirmed)) = *last {

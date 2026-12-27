@@ -7,12 +7,105 @@ use std::collections::{BTreeSet, HashMap};
 use futures::future::join_all;
 use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::locks::LockOrDie as _;
+use kiseki_common::rights::{Entry, NamespaceRights, Requester, Source};
+use kiseki_composition::rights::JudgedBy;
 use kiseki_log::error::LogError;
 use kiseki_log::traits::LogOps;
 
-use super::{gateway_read_retry_budget, same_tenant, unconfirmed_namespace, InMemoryGateway};
+use super::{
+    composition_error, gateway_read_retry_budget, same_tenant, unconfirmed_namespace,
+    InMemoryGateway,
+};
 use crate::error::GatewayError;
 use crate::ops::path_fits;
+
+/// This node cannot tell now which rights count: what it knows is too old, or it
+/// cannot read it. Nobody may do anything until it can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RightsUnavailable;
+
+/// What counts for a namespace now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceNow {
+    /// Its list and policy.
+    pub rights: NamespaceRights,
+    /// Where they are from.
+    pub source: Source,
+    /// Up to where this node has to have applied each shard's log before it
+    /// judges anything by them (ADR-059 D7). Whoever set them had seen as much:
+    /// they may have cleaned a file and then opened the namespace.
+    pub judged_by: JudgedBy,
+}
+
+/// Whether somebody may make a namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MayMake {
+    /// They may not.
+    No,
+    /// They may, and nothing is stored for it. What counts for a namespace that
+    /// nobody set rights for lets its maker in; a list with their entry alone
+    /// would shut everybody else out, and a maker without an identity too.
+    Unset,
+    /// They may, and this is its list beside its maker's entry.
+    With(Vec<Entry>),
+}
+
+/// Knows what is in the log.
+#[async_trait::async_trait]
+pub trait SeenNow: Send + Sync {
+    /// A position in each shard of a namespace of `tenant` that has every change
+    /// acknowledged before this call.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` if this node cannot tell.
+    async fn seen_now(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<JudgedBy, GatewayError>;
+}
+
+#[async_trait::async_trait]
+impl SeenNow for InMemoryGateway {
+    async fn seen_now(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<JudgedBy, GatewayError> {
+        let confirmed = self.await_floor_of_now(namespace).await?;
+        let ns = self.compositions.namespace(namespace);
+        let ns = ns.filter(|ns| confirmed && same_tenant(ns.tenant_id, tenant));
+        let ns = ns.ok_or_else(|| unconfirmed_namespace(namespace))?;
+        let mut shards = self.namespace_read_shards(&ns);
+        let mut seen = Vec::new();
+        while let Some((shard, _)) = shards.get(seen.len()).copied() {
+            let at = self.compositions.applied(shard);
+            seen.push((shard, at.map_err(|e| composition_error(&e))?));
+            self.with_children(shard, &mut shards);
+        }
+        Ok(JudgedBy::of(seen))
+    }
+}
+
+/// The rights that the control plane keeps (ADR-059 D8).
+#[async_trait::async_trait]
+pub trait RightsSource: Send + Sync {
+    /// The rights that count for a namespace of `tenant`.
+    ///
+    /// # Errors
+    /// [`RightsUnavailable`], also if the tenant has no such namespace.
+    async fn namespace(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+    ) -> Result<NamespaceNow, RightsUnavailable>;
+
+    /// Whether `requester` may make a namespace now, and with what list.
+    ///
+    /// # Errors
+    /// [`RightsUnavailable`].
+    async fn new_namespace(&self, requester: &Requester) -> Result<MayMake, RightsUnavailable>;
+}
 
 /// The name and those of the directories above it, whether somebody made them or
 /// not. The namespace's root has no name.

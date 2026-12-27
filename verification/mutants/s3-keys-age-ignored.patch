@@ -1,10 +1,10 @@
---- a/crates/kiseki-server/src/cluster_control/access_keys.rs
-+++ b/crates/kiseki-server/src/cluster_control/access_keys.rs
-@@ -190,7 +190,7 @@
+--- a/crates/kiseki-server/src/cluster_control/current.rs
++++ b/crates/kiseki-server/src/cluster_control/current.rs
+@@ -89,7 +89,7 @@
  impl Confirmed {
      fn is_recent(&self) -> bool {
          let as_of = *self.as_of.lock().unwrap_or_else(PoisonError::into_inner);
--        as_of.is_some_and(|t| t.elapsed() <= ACCESS_KEY_STATE_MAX_AGE)
+-        as_of.is_some_and(|t| t.elapsed() <= MAX_AGE)
 +        as_of.is_some()
      }
  

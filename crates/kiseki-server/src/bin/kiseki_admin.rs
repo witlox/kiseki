@@ -17,6 +17,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+#[path = "admin/rights.rs"]
+mod rights;
+
 // ---------------------------------------------------------------------------
 // ANSI colour helpers
 // ---------------------------------------------------------------------------
@@ -906,6 +909,13 @@ enum Command {
         bucket: String,
         control: ServerTarget,
     },
+    /// `rights <show|set>`: the rights inside the tenant whose admin asks
+    /// (ADR-059 D8), as [`Command::AccessKey`].
+    Rights {
+        step: rights::Step,
+        of: rights::Of,
+        control: ServerTarget,
+    },
     /// `config show [--node N | --all]`
     ConfigShow {
         node: Option<String>,
@@ -1040,6 +1050,10 @@ fn print_usage() {
          \x20 unnamed name <bucket> <id> <name>   Give one a name that nothing has\n\
          \x20 unnamed remove <bucket> <id>   Remove one (IRREVERSIBLE)\n\
          \x20     with --control, --ca, --cert, --key as for access-key\n\
+         \x20 rights show <bucket>|--tenant  Who may do what, as your tenant's admin\n\
+         \x20 rights set <bucket>|--tenant <file>   Put what the file says in its place, in the\n\
+         \x20                                form that show prints; - is the standard input\n\
+         \x20     with --control, --ca, --cert, --key as for access-key\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\
          \x20 help                           Show this message\n\
@@ -1164,6 +1178,7 @@ fn parse_subcommand(args: &[String], start: usize) -> Result<Command, String> {
         "keys" => parse_keys(&args[i..]),
         "access-key" => parse_access_key(&args[i..]),
         "unnamed" => parse_unnamed(&args[i..]),
+        "rights" => parse_rights(&args[i..]),
         "config" => parse_config(&args[i..]),
         "version" | "--version" | "-V" => Ok(Command::Version),
         "help" | "--help" | "-h" => Ok(Command::Help),
@@ -2027,6 +2042,42 @@ fn parse_unnamed(rest: &[String]) -> Result<Command, String> {
         bucket,
         control,
     })
+}
+
+fn parse_rights(rest: &[String]) -> Result<Command, String> {
+    use rights::{Of, Step};
+    let mut flags = ServerFlags::from_env("--control", "KISEKI_CONTROL");
+    let (mut words, mut tenant) = (Vec::new(), false);
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == "--tenant" {
+            tenant = true;
+        } else if !rest[i].starts_with("--") {
+            words.push(rest[i].clone());
+        } else if !flags.take(rest, &mut i)? {
+            return Err(format!("unknown rights option: {}", rest[i]));
+        }
+        i += 1;
+    }
+    let mut words = words.into_iter();
+    let step = words.next();
+    let of = if tenant {
+        Some(Of::Tenant)
+    } else {
+        words.next().map(Of::Bucket)
+    };
+    let step = match step.as_deref() {
+        Some("show") => Some(Step::Show),
+        Some("set") => words.next().map(|file| Step::Set { file }),
+        _ => None,
+    };
+    let (Some(step), Some(of), None) = (step, of, words.next()) else {
+        return Err(
+            "rights takes `show <bucket>|--tenant` or `set <bucket>|--tenant <file>`".into(),
+        );
+    };
+    let control = flags.target("rights")?;
+    Ok(Command::Rights { step, of, control })
 }
 
 fn parse_keys_rotate(rest: &[String]) -> Result<Command, String> {
@@ -3112,6 +3163,7 @@ fn main() {
             bucket,
             control,
         } => run_unnamed(&step, &bucket, &control, json),
+        Command::Rights { step, of, control } => rights::run(&step, &of, &control, json),
         Command::KeysRotate { reason, keyserver } => run_keys_rotate(&reason, &keyserver, json),
         Command::KeysShred {
             tenant_id,
@@ -3843,6 +3895,43 @@ mod tests {
             }
         }
         assert!(set("soon").is_err());
+    }
+
+    /// ADR-059 D8: `rights`, for a tenant's admin.
+    #[test]
+    fn parses_the_calls_for_rights() {
+        use rights::{Of, Step};
+        let tls = ["--control", "h:1", "--ca", "a", "--cert", "c", "--key", "k"];
+        let ask = |words: &[&str]| parse(&[&["rights"], words, &tls].concat());
+        let bucket = || Of::Bucket("b".into());
+        let set = |file: &str| Step::Set { file: file.into() };
+        for (words, want) in [
+            (&["show", "b"][..], (Step::Show, bucket())),
+            (&["show", "--tenant"], (Step::Show, Of::Tenant)),
+            (&["set", "b", "-"], (set("-"), bucket())),
+            (&["set", "--tenant", "f"], (set("f"), Of::Tenant)),
+        ] {
+            match ask(words).expect("parses") {
+                Command::Rights { step, of, control } => {
+                    assert_eq!((step, of), want);
+                    assert_eq!(control.addrs, ["h:1"]);
+                }
+                _ => panic!("expected Rights"),
+            }
+        }
+        for words in [
+            &[][..],
+            &["show"],
+            &["show", "b", "c"],
+            &["show", "b", "--tenant"],
+            &["set", "b"],
+            &["set", "--tenant"],
+            &["set", "--tenant", "b", "f"],
+            &["drop", "b"],
+            &["show", "b", "--force"],
+        ] {
+            assert!(ask(words).is_err(), "{words:?}");
+        }
     }
 
     /// ADR-059 D1: `unnamed`, for a tenant's admin.

@@ -37,6 +37,8 @@ pub struct ControlGrpc {
     access_keys: Option<Arc<dyn crate::access_keys::AccessKeyRegistry>>,
     /// ADR-059 D1: the objects that no name leads to. `None` refuses.
     unnamed: Option<Arc<dyn crate::unnamed::UnnamedObjects>>,
+    /// ADR-059 D8: where rights are recorded. `None` refuses them.
+    pub(super) rights: Option<Arc<dyn crate::rights::RightsRegistry>>,
     /// I-A7: commits policy-change records. Without one, the audited
     /// actions refuse (ADR-057 §3).
     audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
@@ -67,6 +69,7 @@ impl ControlGrpc {
             tenant_tags: None,
             access_keys: None,
             unnamed: None,
+            rights: None,
             audit: None,
         }
     }
@@ -109,6 +112,14 @@ impl ControlGrpc {
         self
     }
 
+    /// ADR-059 D8: record the rights inside a tenant in `registry` (the
+    /// control-plane Raft).
+    #[must_use]
+    pub fn with_rights(mut self, registry: Arc<dyn crate::rights::RightsRegistry>) -> Self {
+        self.rights = Some(registry);
+        self
+    }
+
     /// I-T4: keep access requests and their answers in `registry` (the
     /// control-plane Raft), so an approval holds on every node.
     #[must_use]
@@ -132,7 +143,7 @@ impl ControlGrpc {
 impl ControlGrpc {
     /// The recorder an audited action needs, or `FAILED_PRECONDITION`: an
     /// action that could not be recorded is not taken (ADR-057 §3).
-    fn require_audit(
+    pub(super) fn require_audit(
         &self,
         what: &str,
     ) -> Result<&Arc<dyn crate::control_audit::ControlAuditRecorder>, Status> {
@@ -243,7 +254,7 @@ impl ControlGrpc {
     }
 }
 
-fn asked_namespace(id: Option<&pb::NamespaceId>) -> Result<NamespaceId, Status> {
+pub(super) fn asked_namespace(id: Option<&pb::NamespaceId>) -> Result<NamespaceId, Status> {
     let id = id.and_then(|id| uuid::Uuid::parse_str(&id.value).ok());
     id.map(NamespaceId)
         .ok_or_else(|| Status::invalid_argument("namespace_id is not a UUID"))
@@ -317,7 +328,7 @@ fn policy_text(tags: &[ComplianceTag], q: &Quota) -> String {
 
 /// Who asked: the certificate identity the TLS interceptor read, or a
 /// fixed marker on the plaintext development profile.
-fn control_actor<T>(req: &Request<T>) -> String {
+pub(super) fn control_actor<T>(req: &Request<T>) -> String {
     req.extensions()
         .get::<super::authz::AuthenticatedIdentity>()
         .map_or_else(|| "unauthenticated (no TLS)".to_owned(), |a| a.0.clone())
@@ -969,6 +980,38 @@ impl ControlService for ControlGrpc {
         })
         .await?;
         Ok(Response::new(pb::RemoveUnnamedObjectResponse {}))
+    }
+
+    async fn get_namespace_rights(
+        &self,
+        request: Request<pb::GetNamespaceRightsRequest>,
+    ) -> Result<Response<pb::GetNamespaceRightsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetNamespaceRights");
+        self.namespace_rights(request).await
+    }
+
+    async fn set_namespace_rights(
+        &self,
+        request: Request<pb::SetNamespaceRightsRequest>,
+    ) -> Result<Response<pb::SetNamespaceRightsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetNamespaceRights");
+        self.change_namespace_rights(request).await
+    }
+
+    async fn get_tenant_rights(
+        &self,
+        request: Request<pb::GetTenantRightsRequest>,
+    ) -> Result<Response<pb::GetTenantRightsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.GetTenantRights");
+        self.tenant_rights(request).await
+    }
+
+    async fn set_tenant_rights(
+        &self,
+        request: Request<pb::SetTenantRightsRequest>,
+    ) -> Result<Response<pb::SetTenantRightsResponse>, Status> {
+        let _s = kiseki_tracing::span("ControlService.SetTenantRights");
+        self.change_tenant_rights(request).await
     }
 
     async fn list_flavors(
@@ -1706,7 +1749,7 @@ mod role_tests {
 
 /// I-A7: the remaining audited actions on `ControlService`, route (a).
 #[cfg(test)]
-mod action_audit_tests {
+pub(super) mod action_audit_tests {
     use super::super::authz::{AuthenticatedIdentity, AuthenticatedRole, CallerRole};
     use super::*;
     use crate::control_audit::{AuditPhase, ControlAuditRecorder};
@@ -1715,9 +1758,9 @@ mod action_audit_tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct Trail {
-        down: AtomicBool,
-        seen: Mutex<Vec<(String, ControlAuditAction, AuditPhase)>>,
+    pub(in crate::grpc) struct Trail {
+        pub(in crate::grpc) down: AtomicBool,
+        pub(in crate::grpc) seen: Mutex<Vec<(String, ControlAuditAction, AuditPhase)>>,
     }
 
     #[tonic::async_trait]
@@ -1742,7 +1785,7 @@ mod action_audit_tests {
     impl Trail {
         /// The one action recorded since the last call, which must have
         /// been requested and then applied, by `actor`.
-        fn one(&self, actor: &str) -> ControlAuditAction {
+        pub(in crate::grpc) fn one(&self, actor: &str) -> ControlAuditAction {
             let seen = std::mem::take(&mut *self.seen.lock().unwrap());
             assert_eq!(seen.len(), 2, "{seen:?}");
             assert_eq!(seen[0].2, AuditPhase::Requested);
@@ -1753,9 +1796,9 @@ mod action_audit_tests {
         }
     }
 
-    const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
+    pub(in crate::grpc) const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
 
-    fn by<T>(role: CallerRole, name: &str, body: T) -> Request<T> {
+    pub(in crate::grpc) fn by<T>(role: CallerRole, name: &str, body: T) -> Request<T> {
         let mut req = Request::new(body);
         req.extensions_mut().insert(AuthenticatedRole(role));
         req.extensions_mut()
@@ -1767,7 +1810,7 @@ mod action_audit_tests {
         by(CallerRole::ClusterAdmin, "CN=alice", body)
     }
 
-    fn fixture() -> (ControlGrpc, Arc<Trail>) {
+    pub(in crate::grpc) fn fixture() -> (ControlGrpc, Arc<Trail>) {
         let trail = Arc::new(Trail::default());
         let svc = ControlGrpc::new(Arc::new(TenantStore::new()))
             .with_audit_recorder(Arc::clone(&trail) as Arc<dyn ControlAuditRecorder>);

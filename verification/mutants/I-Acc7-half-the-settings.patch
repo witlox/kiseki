@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -218,7 +218,7 @@
+         let rights = rights.ok_or_else(|| Status::invalid_argument("rights are missing"))?;
+         let settings = TenantRights {
+             who_makes_namespaces: asked_list(rights.who_makes_namespaces, maker_fault)?,
+-            new_namespace: asked_list(rights.new_namespace, entry_fault)?,
++            new_namespace: asked_list(rights.new_namespace.or_else(|| Some(pb::RightsList { version: 1, ..Default::default() })), entry_fault)?,
+         };
+         let replaces = asked_replaces(&req.replaces)?;
+         let recorder = Arc::clone(self.require_audit("SetTenantRights")?);

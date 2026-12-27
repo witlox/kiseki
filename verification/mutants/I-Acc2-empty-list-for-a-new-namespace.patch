@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -131,7 +131,7 @@
+         Ok(match settings {
+             Some(settings) => MayMake::With(settings.new_namespace),
+             None if in_force(None, unset).1 == Source::Nothing => MayMake::With(Vec::new()),
+-            None => MayMake::Unset,
++            None => MayMake::With(Vec::new()),
+         })
+     }
+ }

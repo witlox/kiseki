@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -46,7 +46,7 @@
+         let known = RIGHTS.iter().find(|(right, _)| *right as i32 == asked);
+         known.map(|(_, right)| *right)
+     };
+-    let rights: Option<Vec<Right>> = entry.rights.into_iter().map(right).collect();
++    let rights: Option<Vec<Right>> = Some(entry.rights.into_iter().filter_map(right).collect());
+     let entry = Entry {
+         who,
+         allow,

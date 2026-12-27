@@ -35,6 +35,7 @@ pub mod node_lifecycle;
 pub mod policy;
 pub mod replication;
 pub mod retention;
+pub mod rights;
 pub mod shard_topology;
 pub mod shard_topology_kernel;
 pub mod storage_admin;

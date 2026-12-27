@@ -51,6 +51,13 @@ service ControlService {
   rpc NameUnnamedObject(NameUnnamedObjectRequest) returns (NameUnnamedObjectResponse);
   rpc RemoveUnnamedObject(RemoveUnnamedObjectRequest) returns (RemoveUnnamedObjectResponse);
 
+  // Rights inside a tenant (ADR-059 D8), for the tenant's admin alone: the
+  // certificate says which tenant. Asked of the node that leads the control plane.
+  rpc GetNamespaceRights(GetNamespaceRightsRequest) returns (GetNamespaceRightsResponse);
+  rpc SetNamespaceRights(SetNamespaceRightsRequest) returns (SetNamespaceRightsResponse);
+  rpc GetTenantRights(GetTenantRightsRequest) returns (GetTenantRightsResponse);
+  rpc SetTenantRights(SetTenantRightsRequest) returns (SetTenantRightsResponse);
+
   // Maintenance
   rpc SetMaintenanceMode(SetMaintenanceModeRequest) returns (SetMaintenanceModeResponse);
 }
@@ -292,3 +299,118 @@ message RemoveUnnamedObjectRequest {
 }
 
 message RemoveUnnamedObjectResponse {}
+
+// --- Rights inside a tenant (ADR-059 D5, D8) ---
+
+enum Right {
+  RIGHT_UNSPECIFIED = 0;
+  RIGHT_READ = 1;
+  RIGHT_WRITE = 2;
+  RIGHT_DELETE = 3;
+  RIGHT_LIST = 4;
+  RIGHT_ADD = 5;
+  RIGHT_PASS = 6;
+  RIGHT_CHANGE_RIGHTS = 7;
+}
+
+enum RightsEffect {
+  RIGHTS_EFFECT_UNSPECIFIED = 0;
+  RIGHTS_EFFECT_ALLOW = 1;
+  RIGHTS_EFFECT_DENY = 2;
+}
+
+message NamedByIssuer {
+  string issuer = 1;
+  // The identity's subject, or the group's name.
+  string name = 2;
+}
+
+// An entry in which a server finds something missing or unknown is refused: it
+// could be one that denies. A new field needs a new `RightsList.version`.
+message RightsEntry {
+  oneof who {
+    NamedByIssuer identity = 1;
+    NamedByIssuer group = 2;
+    // Every identity of the tenant.
+    bool every = 3;
+    // Every request with a credential of the tenant, without an identity too.
+    bool anyone = 4;
+  }
+  RightsEffect effect = 5;
+  repeated Right rights = 6;
+  // What it is for: the thing that has the list, and the files and directories
+  // that are made below it.
+  bool itself = 7;
+  bool files = 8;
+  bool directories = 9;
+}
+
+// The first entry that is for whoever asks, and names the right, decides.
+message RightsList {
+  repeated RightsEntry entries = 1;
+  // Now 1. Any other is refused, by servers and by tools: they would leave out
+  // what they do not know, and nothing would say so.
+  uint32 version = 2;
+}
+
+message GetNamespaceRightsRequest {
+  NamespaceId namespace_id = 1;
+}
+
+message GetNamespaceRightsResponse {
+  // Unset if nobody set one.
+  RightsList list = 1;
+  // The change that set it, for `replaces`. Empty if nobody did.
+  string change = 2;
+  // Where the rights that count now are from.
+  RightsSource source = 3;
+}
+
+enum RightsSource {
+  RIGHTS_SOURCE_UNSPECIFIED = 0;
+  // Somebody set them.
+  RIGHTS_SOURCE_SET = 1;
+  // Everybody may do everything: a cluster for development, without TLS.
+  RIGHTS_SOURCE_DEVELOPMENT = 2;
+  // Everybody may do everything but change rights: the tenant has no identity
+  // provider, so nobody can be told from anybody else.
+  RIGHTS_SOURCE_NO_PROVIDER = 3;
+  // Nobody set any, so nobody has any.
+  RIGHTS_SOURCE_NOTHING = 4;
+}
+
+message SetNamespaceRightsRequest {
+  NamespaceId namespace_id = 1;
+  RightsList list = 2;
+  // The change whose list this one takes the place of; empty if there is none.
+  // Refused if there is another one by now.
+  string replaces = 3;
+}
+
+message SetNamespaceRightsResponse {
+  string change = 1;
+}
+
+message TenantRights {
+  // Who may make a namespace: whom this gives `add`.
+  RightsList who_makes_namespaces = 1;
+  // What a new namespace's list has beside its creator's entry.
+  RightsList new_namespace = 2;
+}
+
+message GetTenantRightsRequest {}
+
+message GetTenantRightsResponse {
+  // Unset if nobody made any.
+  TenantRights rights = 1;
+  string change = 2;
+}
+
+message SetTenantRightsRequest {
+  TenantRights rights = 1;
+  string replaces = 2;
+}
+
+message SetTenantRightsResponse {
+  string change = 1;
+}

@@ -1,0 +1,20 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -162,14 +162,11 @@
+         let replaces = asked_replaces(&req.replaces)?;
+         let recorder = Arc::clone(self.require_audit("SetNamespaceRights")?);
+         let registry = self.ready_rights().await?;
+-        let action = ControlAuditAction::ChangeRights {
+-            tenant,
+-            namespace: Some(namespace),
+-        };
+-        let change = audited(recorder, actor, action, move || async move {
++        let _ = (recorder, actor);
++        let change = async move {
+             let set = registry.set_namespace(tenant, namespace, list, replaces);
+             set.await
+-        });
++        };
+         let change = change.await?.to_string();
+         Ok(Response::new(pb::SetNamespaceRightsResponse { change }))
+     }

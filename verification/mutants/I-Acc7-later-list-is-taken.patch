@@ -1,0 +1,11 @@
+--- a/crates/kiseki-control/src/grpc/rights.rs
++++ b/crates/kiseki-control/src/grpc/rights.rs
+@@ -70,7 +70,7 @@
+     fault: fn(&Entry) -> Option<&'static str>,
+ ) -> Result<Vec<Entry>, Status> {
+     let list = list.ok_or_else(|| Status::invalid_argument("a list is missing"))?;
+-    if list.version != LIST_VERSION {
++    if false {
+         let why = "a list is of a version that this server does not know";
+         return Err(Status::invalid_argument(why));
+     }

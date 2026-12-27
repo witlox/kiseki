@@ -1,0 +1,10 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -137,7 +137,6 @@
+ /// it, and give its own snapshot without it to others. So a node that is behind
+ /// takes no snapshot of a later version until it is upgraded too.
+ #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+-#[serde(deny_unknown_fields)]
+ pub struct ControlSnapshot {
+     /// All namespaces known to the control plane.
+     pub namespaces: HashMap<String, NamespaceShardMapSnapshot>,
