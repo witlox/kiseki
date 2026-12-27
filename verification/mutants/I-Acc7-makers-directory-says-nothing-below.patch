@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -316,7 +316,7 @@
+             files: true,
+             directories: true,
+         };
+-        (Rights::ALL, everywhere)
++        (Rights::ALL, AppliesTo { files: false, ..everywhere })
+     } else {
+         let of_a_file = [
+             Right::Read,

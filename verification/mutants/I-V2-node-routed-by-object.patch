@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
-index 7d4899f3..292b7e31 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4321,7 +4321,7 @@ impl GatewayOps for InMemoryGateway {
+@@ -4621,7 +4621,7 @@
              tenant: tenant_id,
              namespace: namespace_id,
              home: ns.shard_id,
 -            key: key.token(namespace_id, name).0,
 +            key: kiseki_composition::composition_hash_key(namespace_id, id),
          };
-         let payload = kiseki_composition::encode_node_create_payload(id, namespace_id, name, &node)
-             .map_err(|e| name_error(&e))?;
+         let directory = node.kind == kiseki_composition::node::NodeKind::Directory;
+         let rights = self

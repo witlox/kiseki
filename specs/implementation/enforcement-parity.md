@@ -19712,7 +19712,7 @@ Slice e is the decision itself, and too much for one review. While nobody has st
 | | What | Its proof |
 |---|---|---|
 | e1 | **The look and the judgement.** One read of the composition store that takes from one snapshot the name, its row, its list and those of the directories above, and says which positions in `judged_by` this node has not applied. Over it one function for a read and one for a change, with the namespace's rights from `RightsSource` under a bound that the caller gives (F6 of slice d), and the answers of `I-Acc5`. Nothing calls it | tests against D6's table, row by row; mutants: two snapshots, a directory left out, an unapplied position passed over, an unreadable list taken for an empty one |
-| e2 | **Lists are made.** Creator's entry and inheriting in every Create; a Create judged as new content brings what is inherited only; a rename writes the list down, and nothing while D8's exception holds; `judged_by` in every delta | flips `I-Acc7`, except for the view of owner and mode (step 7) |
+| e2 | **Lists are made.** Creator's entry and inheriting in every Create; a Create judged as new content brings what is inherited only; a rename writes the list down, and nothing while D8's exception holds; `judged_by` in every delta | mutants for each rule of D5 about making and moving. **Flips nothing**, see below |
 | e3 | **Reads ask**, on S3, NFS, pNFS and native: content, attributes, names, keys, layouts, leases for reading, ACCESS. The server's own looks are told apart from a client's (F5) | `I-Acc2`, `I-Acc5` as far as the exception lets them |
 | e4 | **Changes ask**, after the body, with the rights barrier started at the headers and beside the sealing; the buffer of NFS writes; uploads with who started them, sealed. **The cost is measured again before the merge** | `I-Acc3` likewise |
 | e5 | **What is left:** leases with their holder, DeleteBucket, HeadBucket, ListBuckets, GetTopology; a namespace together with its first list; the tenant's admin as a requester of their own; a request is never sent on whole (F10). Then the notice in `rights set` goes | the gate `requester-table` also demands that each row's operation asks |
@@ -19740,4 +19740,32 @@ Slice e is the decision itself, and too much for one review. While nobody has st
 *Architect default (told to the owner 2026-12-27):* a directory also gets the entries that are for files only, does not count for them itself and hands them on, as NFSv4 does (D5).
 
 - *Who makes the lists before who asks for them:* otherwise the objects made between e3 and e2 would have no creator.
-- *`I-Acc7` and owner and mode:* the lemma's last sentences are about the view for POSIX clients. Whether the row can say WIRED without it is decided at e2 with the text of the lemma at hand. If not, it flips at step 7.
+- *`I-Acc7` does not flip at e2 (2026-12-27).* The lemma says that an object has a list **from its creation on**, and that owner and mode are a view of it. Until step 5 a tenant without a provider makes objects without one (D8), and the view comes with step 7. The row stays UNBUILT until then, with a note of what is there. The first row of (Z) that can move is looked for again at e3 and e4.
+
+**e2, the lists are made: design (2026-12-27, architect defaults)**
+
+- *When.* Whenever a node makes something in a namespace whose rights are stored, or worked out for development, or are nothing. Not while D8's exception for a tenant without a provider holds: then no Create and no rename writes a list down, and nobody pays for a look.
+- *Which list.* Nothing has the name: the maker's entry, then what is inherited. Something has it, so the request is new content: what is inherited only. The log keeps the list that is there in either case. A flush of a file says nothing: if the file is gone, the flush does nothing. A maker without an identity gets no entry.
+- *One maker, one entry.* The maker's entry is the first and covers all that can be asked of the thing and of what is below it. An inherited entry that *allows* the same identity something can therefore never decide, and is left out. One that denies stays (review, F3). Otherwise the list of a directory would grow with each level that one person makes.
+- *Too many.* 64 entries and 8 KiB stay the limit. When different people make directories in each other's, a list can grow beyond it. Then the thing is **not made**, and the answer says why (S3 400, NFS and FUSE `ENOSPC`, as `setfacl` answers). No entry is left out in silence: it could be one that denies.
+- *Rename.* It carries the list that counts at the old place if the row has none of its own. The log gives it to a row that has none by then.
+- *`judged_by`* moves to **e4**. It names what a change was judged by, and until then no change is judged. The barrier that gives cheap positions comes there too.
+- *The node cannot tell* (its copy of the control plane is older than 60 s, or a row is not applied yet in time): 503. What was made without its maker's entry would be lost to them.
+- *A store without a log* is for tests; the server always has one. It makes no lists.
+- *Uploads:* the one who completes an upload counts as the maker, until e4 keeps who started it.
+
+**e2, adversary review (2026-12-27): one high, three medium, five low**
+
+| Finding | What it was | Outcome |
+|---|---|---|
+| F1 high | after a merge of two shards, a node that has the upper one from a base answers 503 for ever to whoever makes something in a bucket with a stored list | fixed in e1, whose look it is (e1's F9), before either is merged |
+| F2 medium | `cli.md` said that a stored list has no effect yet. What is made copies it for good, and nothing can change that copy yet | the page and `rights set` say so. *Architect default:* a list is copied also while the tenant has no provider: a list that counts for requests without an identity has to hold for what they make |
+| F3 medium | the maker's inherited entries were left out, also those that deny. A denial counts for requests without an identity too (`I-Acc4`) | fixed |
+| F4 medium | whoever makes a thing only where nothing is (a lock file, MKDIR, `If-None-Match`) got no entry if this node still had the one before | fixed: under that condition whoever asks is the maker |
+| F5 low | a plain PUT looks without a floor, so somebody who writes again what they just deleted elsewhere can lose their entry | **e4**: the look comes after the barrier, and `new_content_of_a_file_that_is_gone_makes_nobody_its_maker` has to change then: there the delete was acknowledged before the PUT began |
+| F6 low | once the tenant's admin is a requester of their own, `unnamed name` would make them the maker and let them read (`I-Acc10`) | **e5**, with a test |
+| F7 low | a completion that is in the log already asked for the rights first, and could answer 503 | fixed. That a node whose copy of the control plane is older than 60 s makes nothing is D8. The wait for a new copy is up to 5 s, as for S3 keys. To refresh it before it is too old: measured at e4 |
+| F8 low | a bucket's list of 64 entries for files leaves no room for a maker | refused when it is set. **e4** does the same for the list of a directory |
+| F9 low | no test for a symlink, a directory without a list that is renamed, a denial, and the wiring in the server | the first three are there. The wiring shows from outside only when somebody asks: **e3**, a scenario on a cluster and a mutant that takes the source away |
+
+18 mutants of e2, all killed (2026-12-27). The one of F4 survived twice, since a conditional write and a CREATE both wait for what is in the log before they look. The test now removes the lock file after that wait and before the log has the new one, which is the only time that this can happen.

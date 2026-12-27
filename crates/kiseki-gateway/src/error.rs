@@ -112,6 +112,11 @@ pub enum GatewayError {
     #[error("name too long")]
     NameTooLong,
 
+    /// What would be made inherits more entries than a rights list holds
+    /// (ADR-059 D5). It is not made: an entry that is left out could deny.
+    #[error("the rights list that this would inherit is too long")]
+    RightsListFull,
+
     /// I-L8: a rename that more than one shard would have to agree on. The
     /// client copies and deletes instead, as POSIX callers do on `EXDEV`.
     #[error("cross-shard rename (EXDEV)")]

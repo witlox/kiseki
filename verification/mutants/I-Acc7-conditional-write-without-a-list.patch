@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5877,7 +5877,7 @@
+                     &[],
+                     None,
+                 );
+-                describe_object(req.content_type.as_deref(), condition, &rights, payload)?
++                describe_object(req.content_type.as_deref(), condition, &RightsNote::default(), payload)?
+             };
+             tracing::debug!(
+                 comp_id = %comp_id.0,

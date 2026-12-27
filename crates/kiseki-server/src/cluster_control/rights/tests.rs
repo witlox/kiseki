@@ -320,3 +320,43 @@ async fn a_list_that_is_too_long_is_refused() {
     }
     assert_eq!(admin.tenant(TENANT).await.unwrap(), None);
 }
+
+/// Whatever is made gets what the bucket's list has for it, and its maker's entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_leaves_no_room_for_a_maker_is_refused() {
+    let admin = admin(&Arc::default(), None).await;
+    let entry = |n: usize, applies_to: AppliesTo, longer: usize| Entry {
+        who: Who::Group {
+            issuer: "https://idp.example".into(),
+            name: format!("{n}{}", "x".repeat(longer)),
+        },
+        applies_to,
+        ..list(&[Right::Read]).remove(0)
+    };
+    let below = AppliesTo {
+        files: true,
+        ..AppliesTo::ITSELF
+    };
+    let of = |n: usize, applies_to, longer| (0..n).map(|n| entry(n, applies_to, longer)).collect();
+    // Entries for the bucket alone go to nobody.
+    for (list, fits) in [
+        (of(63, below, 0), true),
+        (of(64, below, 0), false),
+        (of(64, AppliesTo::ITSELF, 0), true),
+        (of(40, below, 170), false),
+        (of(40, AppliesTo::ITSELF, 170), true),
+    ] {
+        let list: Vec<Entry> = list;
+        assert!(sized(&list).is_ok(), "it is not too long itself");
+        let settings = TenantRights {
+            who_makes_namespaces: Vec::new(),
+            new_namespace: list.clone(),
+        };
+        let replaces = admin.tenant(TENANT).await.unwrap().map(|set| set.change);
+        let new = admin.set_tenant(TENANT, settings, replaces).await;
+        assert_eq!(new.map_err(|e| e.code()).is_ok(), fits, "{}", list.len());
+        assert_eq!(leaves_room(&list).is_ok(), fits);
+    }
+    let set = admin.set_namespace(TENANT, bootstrap_namespace(), of(64, below, 0), None);
+    assert_eq!(set.await.unwrap_err().code(), Code::InvalidArgument);
+}

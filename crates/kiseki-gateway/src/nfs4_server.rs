@@ -377,6 +377,7 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,
         E::DirectoryNotEmpty => nfs4_status::NFS4ERR_NOTEMPTY,
         E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,
+        E::RightsListFull => nfs4_status::NFS4ERR_NOSPC,
         E::OperationNotSupported(_) => nfs4_status::NFS4ERR_NOTSUPP,
         _ => io_or_retry(e),
     }
@@ -426,7 +427,7 @@ fn write_failure(e: &crate::error::GatewayError) -> u32 {
         E::NotFound(_) => nfs4_status::NFS4ERR_STALE,
         E::InvalidArgument(_) => nfs4_status::NFS4ERR_INVAL,
         E::AlreadyExists(_) => nfs4_status::NFS4ERR_EXIST,
-        E::InsufficientStorage(_) => nfs4_status::NFS4ERR_NOSPC,
+        E::InsufficientStorage(_) | E::RightsListFull => nfs4_status::NFS4ERR_NOSPC,
         E::ReadOnlyNamespace => nfs4_status::NFS4ERR_ROFS,
         E::NotADirectory => nfs4_status::NFS4ERR_NOTDIR,
         E::NameTooLong => nfs4_status::NFS4ERR_NAMETOOLONG,

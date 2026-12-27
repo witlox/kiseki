@@ -1,0 +1,16 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/made.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
+@@ -106,10 +106,9 @@
+             GatewayError::NamespaceNotFound(missing.to_string())
+         })?;
+         let now = source.namespace(tenant, namespace, OLDEST_RIGHTS).await;
+-        let now = now.map_err(|_| {
+-            let why = "ADR-059: this node cannot tell now which rights count here";
+-            GatewayError::ServiceUnavailable(why.into())
+-        })?;
++        let Ok(now) = now else {
++            return Ok(None);
++        };
+         if now.source == Source::NoProvider {
+             return Ok(None);
+         }

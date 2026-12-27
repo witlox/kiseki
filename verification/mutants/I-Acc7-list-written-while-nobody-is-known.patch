@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/made.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
+@@ -110,7 +110,7 @@
+             let why = "ADR-059: this node cannot tell now which rights count here";
+             GatewayError::ServiceUnavailable(why.into())
+         })?;
+-        if now.source == Source::NoProvider {
++        if now.source == Source::NoProvider && false {
+             return Ok(None);
+         }
+         let key = self.tenant_name_key(tenant).await?;

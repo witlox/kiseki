@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4981,7 +4981,7 @@
+             return Ok(());
+         };
+         let rights = match change.to {
+-            Some(_) => self.rights_to_move(who, ns, &change.name).await?,
++            Some(_) => self.rights_to_move(who, ns, change.to.as_deref().unwrap_or_default()).await?,
+             None => RightsNote::default(),
+         };
+         let deadline = std::time::Instant::now() + OUTCOME_WAIT;

@@ -3246,6 +3246,22 @@ pub async fn run_main(
     if let Some(ctrl) = cluster_control_store.as_ref() {
         gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(ctrl))));
     }
+    // Access keys and rights are looked up in this node's copy of the control plane.
+    // Before any listener: what is made without them has no list.
+    let dev = kiseki_common::profile::Profile::from_env()? == kiseki_common::profile::Profile::Dev;
+    let control_copy = cluster_control_store.as_ref();
+    let control_copy =
+        control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
+    let kept_rights = control_copy.as_ref().map(|copy| {
+        Arc::new(crate::cluster_control::rights::KeptRights::new(
+            Arc::clone(copy),
+            Arc::clone(&tenant_key_cache) as _,
+            (dev && cfg.tls.is_none()).then_some(bootstrap_tenant),
+        ))
+    });
+    if let Some(kept) = &kept_rights {
+        gw.set_rights_source(Arc::clone(kept) as _);
+    }
 
     // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):
     // an approval then holds on every node, and past a restart. Without a
@@ -3375,10 +3391,6 @@ pub async fn run_main(
     // ticks the metric with the SigV4-resolved tenant label (S8).
     let s3_gw = kiseki_gateway::s3::S3Gateway::new(Arc::clone(&gw));
     let s3_peer_addrs = compute_s3_peer_addrs(&cfg.raft_peers, cfg.s3_addr);
-    // Access keys and rights are looked up in this node's copy of the control plane.
-    let control_copy = cluster_control_store.as_ref();
-    let control_copy =
-        control_copy.map(|store| crate::cluster_control::current::Current::watch(store.clone()));
     let s3_access = s3_access(cfg.tls.is_some(), bootstrap_tenant, || {
         let copy = Arc::clone(control_copy.as_ref()?);
         let tenant_keys = Arc::clone(&tenant_key_cache);
@@ -4130,20 +4142,14 @@ pub async fn run_main(
         };
         control_grpc = control_grpc.with_access_keys(Arc::new(keys));
     }
-    let dev = kiseki_common::profile::Profile::from_env()? == kiseki_common::profile::Profile::Dev;
-    if let (Some(registry), Some(store), Some(copy)) =
-        (&control_registry, &cluster_control_store, control_copy)
+    if let (Some(registry), Some(store), Some(kept)) =
+        (&control_registry, &cluster_control_store, kept_rights)
     {
-        let kept = crate::cluster_control::rights::KeptRights::new(
-            copy,
-            Arc::clone(&tenant_key_cache) as _,
-            (dev && cfg.tls.is_none()).then_some(bootstrap_tenant),
-        );
         control_grpc =
             control_grpc.with_rights(Arc::new(crate::cluster_control::rights::RightsAdmin {
                 registry: Arc::clone(registry),
                 store: Arc::clone(store),
-                kept: Arc::new(kept),
+                kept,
                 seen: Arc::clone(&gw) as _,
             }));
     }

@@ -348,6 +348,17 @@ fn from_file(file: &str) -> Result<Asked, String> {
     read(&text.map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))
 }
 
+/// What a new list does already.
+fn of_effect(of: &Of) -> &'static str {
+    match of {
+        Of::Bucket(_) => {
+            "Not every operation asks for rights yet. But what is made from now on takes \
+             its list from this one, and keeps it if you change this one later.\n"
+        }
+        Of::Tenant => "",
+    }
+}
+
 /// Show or set rights of the tenant whose admin's certificate this is.
 pub fn run(step: &Step, of: &Of, control: &ServerTarget, json: bool) -> Result<String, String> {
     let change = match (step, of) {
@@ -400,7 +411,7 @@ pub fn run(step: &Step, of: &Of, control: &ServerTarget, json: bool) -> Result<S
     Ok(if json {
         format!(r#"{{"change":"{}"}}"#, json_escape(&change))
     } else {
-        format!("set by change {change}\n")
+        format!("set by change {change}\n{}", of_effect(of))
     })
 }
 

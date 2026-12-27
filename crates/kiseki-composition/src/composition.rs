@@ -595,7 +595,7 @@ pub(crate) fn decode_create(payload: &[u8]) -> Option<(DecodedCompositionCreate,
 }
 
 /// Encode the Create payload of what NFS makes under a name: no chunks, and
-/// the synchronous path, so no sequence.
+/// the synchronous path, so no sequence. `rights` says who may do what with it.
 ///
 /// # Errors
 /// `CompositionError::Storage` if `node` cannot be encoded.
@@ -604,8 +604,11 @@ pub fn encode_node_create_payload(
     namespace_id: NamespaceId,
     name: &str,
     node: &NodeCreate,
+    rights: &RightsNote,
 ) -> Result<Vec<u8>, CompositionError> {
-    encode_flush_payload(comp_id, namespace_id, name, 0, node)
+    let mut out = encode_flush_payload(comp_id, namespace_id, name, 0, node)?;
+    rights.append_to(&mut out)?;
+    Ok(out)
 }
 
 /// The same with data, for a file that has its name on a condition.
@@ -4665,7 +4668,9 @@ mod tests {
             }),
             content_type: Some("text/plain".into()),
         };
-        let bytes = encode_node_create_payload(comp_id, ns_id, "a/link", &node).unwrap();
+        let bytes =
+            encode_node_create_payload(comp_id, ns_id, "a/link", &node, &RightsNote::default())
+                .unwrap();
         let decoded = decode_composition_create_payload(&bytes).unwrap();
         let written_ms = decoded.7;
         assert_eq!(

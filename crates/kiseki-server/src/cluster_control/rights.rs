@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
 use kiseki_common::rights::{
-    in_force, may_make_namespace, Entry, NamespaceRights, Requester, Source, TenantRights, Unset,
+    in_force, made_by, may_make_namespace, Entry, Identity, NamespaceRights, Requester, Source,
+    TenantRights, Unset,
 };
 use kiseki_composition::naming::NameKeySource;
 use kiseki_composition::rights::{JudgedBy, RecordError, SealedRecord, StoredList};
@@ -166,11 +167,32 @@ fn told(e: RecordError) -> Status {
     }
 }
 
+/// Longer than a provider makes an issuer or a subject. `OpenID` Connect allows a
+/// subject 255 bytes.
+const LONG_NAME: usize = 255;
+
 /// A list in the control plane is as long as one in a directory at the most.
 fn sized(list: &[Entry]) -> Result<(), Status> {
     let stored = StoredList::of(list);
     let stored = stored.map_err(|e| Status::invalid_argument(e.to_string()));
     stored.map(drop)
+}
+
+/// As [`sized`], and what is made under `list` still has room for its maker's entry.
+/// Without this, nobody could make anything there.
+fn leaves_room(list: &[Entry]) -> Result<(), Status> {
+    sized(list)?;
+    let maker = Identity {
+        issuer: format!("https://{}", "i".repeat(LONG_NAME)),
+        subject: "s".repeat(LONG_NAME),
+        groups: Vec::new(),
+    };
+    let fits = StoredList::of(&made_by(Some(&maker), list, true)).is_ok();
+    fits.then_some(()).ok_or_else(|| {
+        let why = "the list leaves no room for the entry of whoever makes a file or directory: \
+                   it needs fewer or shorter entries for files and directories";
+        Status::invalid_argument(why)
+    })
 }
 
 impl RightsAdmin {
@@ -229,7 +251,7 @@ impl RightsRegistry for RightsAdmin {
         list: Vec<Entry>,
         replaces: Option<Uuid>,
     ) -> Result<Uuid, Status> {
-        sized(&list)?;
+        leaves_room(&list)?;
         let state = self.now().await?;
         // The policy stays as it is. If it is another one by the time that this is
         // committed, `replaces` no longer fits.
@@ -265,7 +287,7 @@ impl RightsRegistry for RightsAdmin {
         replaces: Option<Uuid>,
     ) -> Result<Uuid, Status> {
         sized(&settings.who_makes_namespaces)?;
-        sized(&settings.new_namespace)?;
+        leaves_room(&settings.new_namespace)?;
         let key = self.kept.keys.name_key(tenant).await;
         let key = key.map_err(|e| told(e.into()))?;
         let change = Uuid::new_v4();

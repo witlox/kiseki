@@ -1,0 +1,10 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/made.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/made.rs
+@@ -77,7 +77,6 @@
+             .as_ref()
+             .is_some_and(|there| there.list.is_none());
+         match Judge::new(who, &now.rights, &look).list() {
+-            Some(list) if has_none => note(list),
+             _ => Ok(RightsNote::default()),
+         }
+     }

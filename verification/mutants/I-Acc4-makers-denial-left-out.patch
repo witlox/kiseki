@@ -1,0 +1,11 @@
+--- a/crates/kiseki-common/src/rights.rs
++++ b/crates/kiseki-common/src/rights.rs
+@@ -309,7 +309,7 @@
+         issuer: issuer.clone(),
+         subject: subject.clone(),
+     };
+-    list.retain(|entry| !entry.allow || entry.who != who);
++    list.retain(|entry| entry.who != who);
+     let (rights, applies_to) = if directory {
+         let everywhere = AppliesTo {
+             itself: true,

@@ -1,10 +1,10 @@
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -199,7 +199,6 @@
+@@ -252,7 +252,6 @@
          list: Vec<Entry>,
          replaces: Option<Uuid>,
      ) -> Result<Uuid, Status> {
--        sized(&list)?;
+-        leaves_room(&list)?;
          let state = self.now().await?;
          // The policy stays as it is. If it is another one by the time that this is
          // committed, `replaces` no longer fits.

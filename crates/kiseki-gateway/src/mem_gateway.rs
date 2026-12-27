@@ -188,6 +188,7 @@ use crate::ops::{
 use kiseki_common::locks::LockOrDie;
 
 pub mod judge;
+mod made;
 pub mod rights;
 pub mod unnamed;
 pub use unnamed::UnnamedObject;
@@ -460,6 +461,8 @@ pub struct InMemoryGateway {
     /// I-CS2: when this node last confirmed its namespace registry and shard
     /// map against the control-plane leader.
     control_confirm: ShardReadConfirm,
+    /// ADR-059: what the control plane keeps of rights, when this node runs one.
+    rights_source: std::sync::RwLock<Option<Arc<dyn rights::RightsSource>>>,
     /// Total gateway requests (reads + writes).
     pub requests_total: AtomicU64,
     /// Cumulative bytes written through the gateway.
@@ -906,6 +909,7 @@ impl InMemoryGateway {
             view_store: None,
             read_confirm: std::sync::Mutex::new(std::collections::HashMap::new()),
             control_read: std::sync::RwLock::new(None),
+            rights_source: std::sync::RwLock::new(None),
             control_confirm: ShardReadConfirm::default(),
             requests_total: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
@@ -1583,6 +1587,14 @@ impl InMemoryGateway {
             Completion::Repeat(sent) => Some(*sent),
             Completion::New => None,
         };
+        let rights = match name {
+            Some(name) => {
+                let (who, ns) = (&upload.who, upload.namespace_id);
+                self.rights_of_new(who, ns, name, false, NameCondition::Any)
+                    .await?
+            }
+            None => RightsNote::default(),
+        };
 
         let relied_since = Stopwatch::start();
         // Wherever the parts were sent: this is what the row will say.
@@ -1723,6 +1735,7 @@ impl InMemoryGateway {
             let route_key = route.key;
             let new_intent = |shard_id| {
                 let (log, emit_params, new_chunks) = (&log, &emit_params, &new_chunks);
+                let rights = &rights;
                 let part_chunks = &part_chunks;
                 async move {
                     log.await_intent_room(shard_id).await;
@@ -1737,6 +1750,8 @@ impl InMemoryGateway {
                         &emit_params.5,
                         Some(seq),
                     );
+                    let async_comp_payload =
+                        describe_object(None, NameCondition::Any, rights, async_comp_payload)?;
                     let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
                         shard_id,
                         emit_params.1,
@@ -2497,16 +2512,17 @@ async fn refresh_turn(
 fn describe_object(
     content_type: Option<&str>,
     condition: NameCondition,
+    rights: &RightsNote,
     mut payload: Vec<u8>,
 ) -> Result<Vec<u8>, GatewayError> {
-    if content_type.is_some() || condition != NameCondition::Any {
+    let has_rights = *rights != RightsNote::default();
+    if content_type.is_some() || condition != NameCondition::Any || has_rights {
         let node = NodeCreate {
             condition,
             content_type: content_type.map(str::to_owned),
             ..NodeCreate::default()
         };
-        let nothing = RightsNote::default();
-        kiseki_composition::describe_object(&mut payload, &node, &nothing)
+        kiseki_composition::describe_object(&mut payload, &node, rights)
             .map_err(|e| name_error(&e))?;
     }
     Ok(payload)
@@ -4607,8 +4623,13 @@ impl GatewayOps for InMemoryGateway {
             home: ns.shard_id,
             key: key.token(namespace_id, name).0,
         };
-        let payload = kiseki_composition::encode_node_create_payload(id, namespace_id, name, &node)
-            .map_err(|e| name_error(&e))?;
+        let directory = node.kind == kiseki_composition::node::NodeKind::Directory;
+        let rights = self
+            .rights_of_new(who, namespace_id, name, directory, node.condition)
+            .await?;
+        let payload =
+            kiseki_composition::encode_node_create_payload(id, namespace_id, name, &node, &rights);
+        let payload = payload.map_err(|e| name_error(&e))?;
         let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
             self.shard_by(&route)?,
             tenant_id,
@@ -4959,6 +4980,10 @@ impl GatewayOps for InMemoryGateway {
             }
             return Ok(());
         };
+        let rights = match change.to {
+            Some(_) => self.rights_to_move(who, ns, &change.name).await?,
+            None => RightsNote::default(),
+        };
         let deadline = std::time::Instant::now() + OUTCOME_WAIT;
         loop {
             // The key of the object's Create, so this follows it in one shard.
@@ -4976,7 +5001,7 @@ impl GatewayOps for InMemoryGateway {
                 Some(_) => kiseki_log::delta::OperationType::Rename,
                 None => kiseki_log::delta::OperationType::Delete,
             };
-            let payload = kiseki_composition::encode_named_change(&change, &RightsNote::default());
+            let payload = kiseki_composition::encode_named_change(&change, &rights);
             let seq = self.seq_of(sends, change.id);
             let logged = LoggedChange {
                 shard,
@@ -5293,6 +5318,14 @@ impl InMemoryGateway {
             // Confirmed unknown: the answer `create` gives without a condition.
             return Err(no_such_namespace());
         }
+        let rights = match &req.name {
+            Some(name) if named => {
+                self.rights_of_new(&req.who, req.namespace_id, name, false, condition)
+                    .await?
+            }
+            // The log knows the file, and its list stays.
+            _ => RightsNote::default(),
+        };
         // (B6: the conditional check used to live here in its own
         // composition-mutex critical section, then drop, then encrypt,
         // then re-acquire for create+bind_name. Two issues with that:
@@ -5844,7 +5877,7 @@ impl InMemoryGateway {
                     &[],
                     None,
                 );
-                describe_object(req.content_type.as_deref(), condition, payload)?
+                describe_object(req.content_type.as_deref(), condition, &rights, payload)?
             };
             tracing::debug!(
                 comp_id = %comp_id.0,
@@ -5912,6 +5945,7 @@ impl InMemoryGateway {
                     let async_comp_payload = describe_object(
                         req.content_type.as_deref(),
                         condition,
+                        &rights,
                         async_comp_payload,
                     )?;
                     // ADR-047 hot-path timer (gw.build_append) — covers
