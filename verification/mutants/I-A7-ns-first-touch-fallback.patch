@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
---- a/crates/kiseki-gateway/src/mem_gateway.rs
-+++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1847,7 +1847,7 @@
-                 .lock_or_die("mem_gateway.unknown")
-                 .clone();
-             if let Some(p) = provisioner {
--                p.provision(namespace_id, tenant_id).await?;
-+                let _ = p.provision(namespace_id, tenant_id).await; // MUTANT: fall back to a local namespace
-             }
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -99,7 +99,7 @@
+         let provisioner = self.namespace_provisioner.read();
+         let provisioner = provisioner.lock_or_die("mem_gateway.provisioner").clone();
+         if let Some(provisioner) = provisioner {
+-            provisioner.provision(&new).await?;
++            let _ = provisioner.provision(&new).await; // MUTANT: fall back to a local namespace
          }
-         // The map may name an owner before this node's store has it.
+         // Where the control plane has them, sealed, this node keeps none (`I-L7`).
+         let source = self.rights_kept();

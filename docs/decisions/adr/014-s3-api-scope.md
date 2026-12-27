@@ -25,7 +25,7 @@ workloads. Not a complete S3 implementation.
 | ListMultipartUploads | |
 | ListParts | |
 | CreateBucket | Maps to namespace creation |
-| DeleteBucket | Maps to namespace deletion |
+| DeleteBucket | Maps to namespace deletion, which is not built: 501 (ADR-059 D6) |
 | HeadBucket | Existence check |
 | ListBuckets | Per-tenant bucket listing |
 

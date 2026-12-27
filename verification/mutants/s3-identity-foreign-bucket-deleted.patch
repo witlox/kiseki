@@ -1,13 +1,10 @@
-diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
-index 1e582bcf..b4824a1c 100644
---- a/crates/kiseki-gateway/src/s3_server.rs
-+++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1599,7 +1599,7 @@ async fn delete_bucket<G: GatewayOps + Send + Sync + 'static>(
-     Path(bucket): Path<String>,
- ) -> impl IntoResponse {
-     let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
--    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
-+    if buckets.contains_key(&bucket) {
-         buckets.remove(&bucket);
-         StatusCode::NO_CONTENT
-     } else {
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4768,7 +4768,6 @@
+         who: &Requester,
+         namespace_id: kiseki_common::ids::NamespaceId,
+     ) -> Result<(), GatewayError> {
+-        self.see_namespace(who, namespace_id).await?;
+         self.remove(who, namespace_id).await
+     }
+ 

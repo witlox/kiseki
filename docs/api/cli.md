@@ -273,8 +273,9 @@ allow every read,list,pass this,files,directories
 ```
 
 - The first line names the change that made the list. If somebody has changed it since
-  you looked, `set` is refused: show it again. A bucket that nobody set a list for has
-  no such line, and `show` says what counts for it instead.
+  you looked, `set` is refused: show it again. A bucket that has no list has
+  no such line, and `show` says what counts for it instead. A new bucket of a tenant with
+  settings (`--tenant`, below) has a list from the start.
 - Every other line is an entry: `allow` or `deny`; whom it is for (`anyone` with a
   credential of the tenant, `every` identity, `identity:ISSUER#SUBJECT` or
   `group:ISSUER#NAME`, with `%20` for a space and `%25` for `%`); the rights, out of
@@ -290,7 +291,19 @@ allow every read,list,pass this,files,directories
 
 With `--tenant` the file has two lists: under `who-makes-buckets:` whoever has `add`
 may make a bucket (each entry there names `add` and `this`), and under `new-bucket:` is what a new bucket's list has beside the
-entry of whoever made it.
+entry of whoever made it. Over S3 a maker has no entry yet, because nobody can show who
+they are. With `nobody` under `new-bucket:` a new bucket is then shut to everybody until
+you set its list. A bucket that an operator makes (`kiseki-admin topology
+namespace-create`) gets the same list, without an entry for its maker.
+
+Without these settings only the tenant's admin may make a bucket, unless the cluster runs
+with `KISEKI_PROFILE=dev` and without TLS.
+Over S3 nobody can show yet that they are the admin, so set them before the first
+`CreateBucket`. A bucket's name can be taken once, by whichever tenant is first, and a
+bucket cannot be removed yet: `DeleteBucket` answers 501. `ListBuckets` shows those that
+were made over S3 since names are kept. A server of a single node can keep neither
+settings nor names: there everybody in a tenant may make buckets, and `ListBuckets` shows
+those made since it started.
 
 Only the tenant's own admin may use these commands. A change is in the audit log, with
 the bucket and without whom the list names. They take the same options as `access-key`.

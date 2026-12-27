@@ -1,13 +1,11 @@
-diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
-index 1e582bcf..f64ce4b5 100644
---- a/crates/kiseki-gateway/src/s3_server.rs
-+++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -1635,7 +1635,7 @@ async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
-     );
-     let own = buckets
-         .iter()
--        .filter(|(_, owner)| **owner == caller.who.tenant());
-+        .filter(|(_, _owner)| true);
-     let mut sorted: Vec<&String> = own.map(|(name, _)| name).collect();
-     sorted.sort();
-     for name in sorted {
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -179,7 +179,7 @@
+     fn names_made_here(&self, tenant: OrgId) -> Vec<(NamespaceId, String)> {
+         let names = self.names_here.lock().lock_or_die("mem_gateway.names_here");
+         let own = |(id, (owner, name)): (&NamespaceId, &(OrgId, String))| {
+-            same_tenant(*owner, tenant).then(|| (*id, name.clone()))
++            (same_tenant(*owner, tenant) || true).then(|| (*id, name.clone()))
+         };
+         names.iter().filter_map(own).collect()
+     }

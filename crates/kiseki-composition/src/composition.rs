@@ -1383,7 +1383,7 @@ impl CompositionStore {
         Ok(n)
     }
 
-    /// Remove a namespace registration. Used by `ensure_namespace_exists`
+    /// Remove a namespace registration. Used by `register_new_namespace`
     /// to roll back after a Raft replication failure (ADR-040 Phase 18).
     /// Returns the removed namespace if it was registered.
     pub fn remove_namespace(&self, id: NamespaceId) -> Option<Namespace> {

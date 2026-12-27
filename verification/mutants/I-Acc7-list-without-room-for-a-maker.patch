@@ -1,12 +1,11 @@
-diff --git a/crates/kiseki-server/src/cluster_control/rights.rs b/crates/kiseki-server/src/cluster_control/rights.rs
 --- a/crates/kiseki-server/src/cluster_control/rights.rs
 +++ b/crates/kiseki-server/src/cluster_control/rights.rs
-@@ -217,7 +217,7 @@
- /// Without this, nobody could make anything there.
- fn leaves_room(list: &[Entry]) -> Result<(), Status> {
-     sized(list)?;
--    StoredList::leaves_room(list).then_some(()).ok_or_else(|| {
-+    (StoredList::leaves_room(list) || true).then_some(()).ok_or_else(|| {
+@@ -285,7 +285,7 @@
+ }
+ 
+ fn room(there_is: bool) -> Result<(), Status> {
+-    there_is.then_some(()).ok_or_else(|| {
++    (there_is || true).then_some(()).ok_or_else(|| {
          let why = "the list leaves no room for the entry of whoever makes a file or directory: \
                     it needs fewer or shorter entries for files and directories";
          Status::invalid_argument(why)

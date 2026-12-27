@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -302,7 +302,7 @@
+         let (namespace_id, tenant_id) = (new.id, new.tenant);
+         let _one = self.making.lock().await;
+         if self.compositions.namespace(namespace_id).is_some() {
+-            return Err(name_is_taken());
++            return Ok(());
+         }
+         let store = Arc::clone(&self.compositions);
+         audited(

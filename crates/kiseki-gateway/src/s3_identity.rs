@@ -372,16 +372,16 @@ mod tests {
     #[tokio::test]
     async fn a_request_is_its_keys_or_its_certificates_tenants() {
         for (request, owner) in [
-            (plain(Some(A), "PUT", "/b", ""), A),
-            (plain(Some(B), "PUT", "/b", ""), B),
-            (signed(KEY_A, (None, "PUT", "/b"), "", ""), A),
-            (signed(KEY_B, (None, "PUT", "/b"), "", ""), B),
-            (signed(KEY_B, (Some(B), "PUT", "/b"), "", ""), B),
+            (plain(Some(A), "PUT", "/bucket-b", ""), A),
+            (plain(Some(B), "PUT", "/bucket-b", ""), B),
+            (signed(KEY_A, (None, "PUT", "/bucket-b"), "", ""), A),
+            (signed(KEY_B, (None, "PUT", "/bucket-b"), "", ""), B),
+            (signed(KEY_B, (Some(B), "PUT", "/bucket-b"), "", ""), B),
         ] {
             let app = router(&gateway(), judged());
             assert_eq!(send(&app, request).await.status, StatusCode::OK);
             for tenant in [A, B] {
-                let seen = send(&app, plain(Some(tenant), "HEAD", "/b", "")).await;
+                let seen = send(&app, plain(Some(tenant), "HEAD", "/bucket-b", "")).await;
                 assert_eq!(seen.status == StatusCode::OK, tenant == owner);
             }
         }
@@ -396,7 +396,7 @@ mod tests {
             request.headers_mut().insert(name, value.parse().unwrap());
             request
         };
-        let put = |peer| plain(peer, "PUT", "/b", "");
+        let put = |peer| plain(peer, "PUT", "/bucket-b", "");
         let mut unknown_peer = put(None);
         unknown_peer.extensions_mut().remove::<PeerTenant>();
         // The connection is older than the certificate's validity.
@@ -408,17 +408,17 @@ mod tests {
             (unknown_peer, DENIED),
             (expired, DENIED),
             (with("x-forwarded-proto", "http", put(None)), DENIED),
-            (signed(KEY_B, (Some(A), "PUT", "/b"), "", ""), DENIED),
+            (signed(KEY_B, (Some(A), "PUT", "/bucket-b"), "", ""), DENIED),
             (
-                signed(("KEY-A", "wrong"), (Some(A), "PUT", "/b"), "", ""),
+                signed(("KEY-A", "wrong"), (Some(A), "PUT", "/bucket-b"), "", ""),
                 forbidden("SignatureDoesNotMatch"),
             ),
             (
-                signed(("KEY-C", "secret-a"), (Some(A), "PUT", "/b"), "", ""),
+                signed(("KEY-C", "secret-a"), (Some(A), "PUT", "/bucket-b"), "", ""),
                 forbidden("InvalidAccessKeyId"),
             ),
             (
-                plain(Some(A), "PUT", "/b?X-Amz-Signature=00", ""),
+                plain(Some(A), "PUT", "/bucket-b?X-Amz-Signature=00", ""),
                 (StatusCode::BAD_REQUEST, "InvalidRequest"),
             ),
         ] {
@@ -436,12 +436,16 @@ mod tests {
     #[tokio::test]
     async fn without_tls_everybody_is_the_one_tenant() {
         let app = router(&gateway(), S3Access::Everybody(A));
-        let first = send(&app, signed(("NOBODY", "x"), (None, "PUT", "/b"), "", "")).await;
+        let first = send(
+            &app,
+            signed(("NOBODY", "x"), (None, "PUT", "/bucket-b"), "", ""),
+        )
+        .await;
         assert_eq!(first.status, StatusCode::OK);
         for request in [
-            plain(None, "HEAD", "/b", ""),
-            plain(Some(B), "HEAD", "/b", ""),
-            signed(KEY_B, (None, "HEAD", "/b"), "", ""),
+            plain(None, "HEAD", "/bucket-b", ""),
+            plain(Some(B), "HEAD", "/bucket-b", ""),
+            signed(KEY_B, (None, "HEAD", "/bucket-b"), "", ""),
         ] {
             assert_eq!(send(&app, request).await.status, StatusCode::OK);
         }
@@ -455,45 +459,67 @@ mod tests {
         let app = router(&gateway, judged());
         let as_a = |method, uri: &str, body| plain(Some(A), method, uri, body);
         let as_b = |method, uri: &str, body| plain(Some(B), method, uri, body);
-        send(&app, as_a("PUT", "/a", "")).await;
-        send(&app, as_b("PUT", "/b", "")).await;
-        let put = send(&app, as_a("PUT", "/a/k", "content")).await;
+        send(&app, as_a("PUT", "/bucket-a", "")).await;
+        send(&app, as_b("PUT", "/bucket-b", "")).await;
+        let put = send(&app, as_a("PUT", "/bucket-a/k", "content")).await;
         assert_eq!(put.status, StatusCode::OK);
         let id = put.headers["etag"].to_str().unwrap().trim_matches('"');
-        let upload = send(&app, as_a("POST", "/a/big?uploads", "")).await.body;
+        let upload = send(&app, as_a("POST", "/bucket-a/big?uploads", ""))
+            .await
+            .body;
         let upload = upload.split_once("<UploadId>").unwrap().1;
         let upload = upload.split_once("</UploadId>").unwrap().0;
 
         // What B is told of A's, and of what is nowhere.
         let nowhere = uuid::Uuid::from_u128(0xF00).to_string();
         for (method, theirs, none, body) in [
-            ("HEAD", "/a".into(), "/none".into(), ""),
-            ("DELETE", "/a".into(), "/none".into(), ""),
-            ("GET", "/a".into(), "/none".into(), ""),
-            ("GET", "/a/k".into(), "/none/k".into(), ""),
-            ("HEAD", "/a/k".into(), "/none/k".into(), ""),
-            ("PUT", "/a/k".into(), "/none/k".into(), "x"),
-            ("DELETE", "/a/k".into(), "/none/k".into(), ""),
-            ("GET", format!("/b/{id}"), format!("/b/{nowhere}"), ""),
-            ("HEAD", format!("/b/{id}"), format!("/b/{nowhere}"), ""),
-            ("DELETE", format!("/b/{id}"), format!("/b/{nowhere}"), ""),
-            ("GET", format!("/a/{id}"), format!("/none/{id}"), ""),
-            ("DELETE", format!("/a/{id}"), format!("/none/{id}"), ""),
+            ("HEAD", "/bucket-a".into(), "/none".into(), ""),
+            ("DELETE", "/bucket-a".into(), "/none".into(), ""),
+            ("GET", "/bucket-a".into(), "/none".into(), ""),
+            ("GET", "/bucket-a/k".into(), "/none/k".into(), ""),
+            ("HEAD", "/bucket-a/k".into(), "/none/k".into(), ""),
+            ("PUT", "/bucket-a/k".into(), "/none/k".into(), "x"),
+            ("DELETE", "/bucket-a/k".into(), "/none/k".into(), ""),
+            (
+                "GET",
+                format!("/bucket-b/{id}"),
+                format!("/bucket-b/{nowhere}"),
+                "",
+            ),
+            (
+                "HEAD",
+                format!("/bucket-b/{id}"),
+                format!("/bucket-b/{nowhere}"),
+                "",
+            ),
+            (
+                "DELETE",
+                format!("/bucket-b/{id}"),
+                format!("/bucket-b/{nowhere}"),
+                "",
+            ),
+            ("GET", format!("/bucket-a/{id}"), format!("/none/{id}"), ""),
+            (
+                "DELETE",
+                format!("/bucket-a/{id}"),
+                format!("/none/{id}"),
+                "",
+            ),
             (
                 "PUT",
-                format!("/a/big?partNumber=1&uploadId={upload}"),
+                format!("/bucket-a/big?partNumber=1&uploadId={upload}"),
                 format!("/none/big?partNumber=1&uploadId={upload}"),
                 "x",
             ),
             (
                 "DELETE",
-                format!("/a/big?uploadId={upload}"),
+                format!("/bucket-a/big?uploadId={upload}"),
                 format!("/none/big?uploadId={upload}"),
                 "",
             ),
             (
                 "POST",
-                format!("/a/big?uploadId={upload}"),
+                format!("/bucket-a/big?uploadId={upload}"),
                 format!("/none/big?uploadId={upload}"),
                 "",
             ),
@@ -503,38 +529,44 @@ mod tests {
             let same = send(&app, as_b(method, &none, body)).await;
             assert_eq!(told.told(), same.told(), "{method} {theirs}");
             // A listing repeats the name that was asked for.
-            let same = same.body.replace("<Name>none</Name>", "<Name>a</Name>");
+            let same = same
+                .body
+                .replace("<Name>none</Name>", "<Name>bucket-a</Name>");
             assert_eq!(told.body, same, "{method} {theirs}");
         }
-        let taken = send(&app, as_b("PUT", "/a", "")).await;
+        let taken = send(&app, as_b("PUT", "/bucket-a", "")).await;
         assert_eq!(taken.told(), (StatusCode::CONFLICT, "BucketAlreadyExists"));
         let listed = send(&app, as_b("GET", "/", "")).await.body;
-        assert!(listed.contains("<Name>b</Name>") && !listed.contains("<Name>a</Name>"));
+        assert!(
+            listed.contains("<Name>bucket-b</Name>") && !listed.contains("<Name>bucket-a</Name>")
+        );
 
         // And A still has all of it.
-        let read = send(&app, as_a("GET", "/a/k", "")).await;
+        let read = send(&app, as_a("GET", "/bucket-a/k", "")).await;
         assert_eq!(
             (read.status, read.body.as_str()),
             (StatusCode::OK, "content")
         );
-        let part = format!("/a/big?partNumber=1&uploadId={upload}");
+        let part = format!("/bucket-a/big?partNumber=1&uploadId={upload}");
         assert_eq!(
             send(&app, as_a("PUT", &part, "x")).await.status,
             StatusCode::OK
         );
         let listed = send(&app, as_a("GET", "/", "")).await.body;
-        assert!(listed.contains("<Name>a</Name>") && !listed.contains("<Name>b</Name>"));
+        assert!(
+            listed.contains("<Name>bucket-a</Name>") && !listed.contains("<Name>bucket-b</Name>")
+        );
     }
 
     /// The three requests with a body that something is made of.
     async fn with_bodies(app: &Router) -> [(&'static str, String, String); 3] {
-        send(app, plain(Some(A), "PUT", "/b", "")).await;
-        let begun = send(app, plain(Some(A), "POST", "/b/big?uploads", ""))
+        send(app, plain(Some(A), "PUT", "/bucket-b", "")).await;
+        let begun = send(app, plain(Some(A), "POST", "/bucket-b/big?uploads", ""))
             .await
             .body;
         let id = begun.split_once("<UploadId>").unwrap().1;
         let id = id.split_once("</UploadId>").unwrap().0;
-        let part = format!("/b/big?partNumber=1&uploadId={id}");
+        let part = format!("/bucket-b/big?partNumber=1&uploadId={id}");
         let stored = send(app, plain(Some(A), "PUT", &part, "part")).await;
         let etag = stored.headers["etag"].to_str().unwrap();
         let list = format!(
@@ -542,18 +574,18 @@ mod tests {
              </CompleteMultipartUpload>"
         );
         [
-            ("PUT", "/b/k".into(), "content".into()),
+            ("PUT", "/bucket-b/k".into(), "content".into()),
             (
                 "PUT",
-                format!("/b/big?partNumber=2&uploadId={id}"),
+                format!("/bucket-b/big?partNumber=2&uploadId={id}"),
                 "two".into(),
             ),
-            ("POST", format!("/b/big?uploadId={id}"), list),
+            ("POST", format!("/bucket-b/big?uploadId={id}"), list),
         ]
     }
 
     async fn nothing_was_stored(app: &Router) {
-        let listed = send(app, plain(Some(A), "GET", "/b", "")).await;
+        let listed = send(app, plain(Some(A), "GET", "/bucket-b", "")).await;
         assert_eq!(listed.status, StatusCode::OK);
         assert!(!listed.body.contains("<Key>"), "{}", listed.body);
     }
@@ -611,12 +643,12 @@ mod tests {
     async fn a_node_that_cannot_check_keys_asks_to_try_again() {
         let access = S3Access::Judged(Arc::new(Keys::new(0, Err(KeysUnavailable))));
         let app = router(&gateway(), access);
-        let answer = send(&app, signed(KEY_A, (Some(A), "PUT", "/b"), "", "")).await;
+        let answer = send(&app, signed(KEY_A, (Some(A), "PUT", "/bucket-b"), "", "")).await;
         let busy = (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable");
         assert_eq!(answer.told(), busy);
         assert!(answer.headers.contains_key("retry-after"));
         // It can still tell a certificate.
-        let answer = send(&app, plain(Some(A), "PUT", "/b", "")).await;
+        let answer = send(&app, plain(Some(A), "PUT", "/bucket-b", "")).await;
         assert_eq!(answer.status, StatusCode::OK);
     }
 
@@ -629,7 +661,9 @@ mod tests {
             futures::stream::poll_fn(|_| -> std::task::Poll<Option<Result<Vec<u8>, String>>> {
                 panic!("the body was read")
             });
-        let request = Request::builder().method("PUT").uri("/b/k?unknown=1");
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/bucket-b/k?unknown=1");
         let request = request.header("x-kiseki-perspective", "not a token");
         let request = request.body(Body::from_stream(body)).unwrap();
         assert_eq!(send(&app, request).await.told(), DENIED);

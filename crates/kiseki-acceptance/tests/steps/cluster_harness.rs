@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell};
 
 use super::harness::{PortReservation, ServerPorts};
+use super::keyserver_fixture::KeyserverFixture;
 
 /// 3-node cluster — Replication-3 (`defaults_for(3..=5)` selects this);
 /// matches docker-compose.3node.yml.
@@ -164,7 +165,7 @@ pub struct ClusterHarness {
     wire_tap: Option<Arc<WireTap>>,
     /// GH #109: the cluster's keyserver. Every node fetches the system
     /// master key from it with its own `fabric` certificate.
-    keyserver: Arc<crate::steps::keyserver_fixture::KeyserverFixture>,
+    keyserver: Arc<KeyserverFixture>,
 }
 
 /// Phase 24, `I-K2`: a recording TCP forwarder on the inter-node hops.
@@ -368,7 +369,11 @@ impl ClusterHarness {
         extra_env: Vec<(String, String)>,
     ) -> Result<Self, String> {
         let binary = find_server_binary()?;
-        let keyserver = Arc::new(crate::steps::keyserver_fixture::KeyserverFixture::start().await?);
+        // ADR-059 D8: nobody can show on a cluster without TLS that they are a tenant's
+        // admin, so nobody could let anybody make a bucket there, but under `dev`.
+        let profile = if mtls_certs.is_some() { "test" } else { "dev" };
+        let keyserver = KeyserverFixture::start_with_profile(profile).await?;
+        let keyserver = Arc::new(keyserver);
 
         // Reserve all ports up-front and HOLD the listeners for every
         // node. KISEKI_RAFT_PEERS / KISEKI_FABRIC_PEERS are the same
@@ -423,6 +428,7 @@ impl ClusterHarness {
         // D38b S1: with per-node management listeners, every node learns
         // the others' (KISEKI_MGMT_PEERS) for admin forwarding.
         let mut extra_env = extra_env;
+        extra_env.push(("KISEKI_PROFILE".to_owned(), profile.to_owned()));
         if extra_env
             .iter()
             .any(|(k, v)| k == "KISEKI_MGMT_ADDR" && v == "per-node")
@@ -578,7 +584,7 @@ impl ClusterHarness {
     /// Borrow a node by id (panics if unknown — scenarios pass ids 1..=3).
     /// The keyserver every node of this cluster fetches its system master
     /// keys from (GH #109, #358).
-    pub fn keyserver(&self) -> &crate::steps::keyserver_fixture::KeyserverFixture {
+    pub fn keyserver(&self) -> &KeyserverFixture {
         &self.keyserver
     }
 
@@ -1268,7 +1274,7 @@ fn spawn_node(
     mtls_certs: Option<&crate::steps::mtls_certs::MtlsCerts>,
     chunk_device_bytes: Option<u64>,
     extra_env: &[(String, String)],
-    keyserver: &crate::steps::keyserver_fixture::KeyserverFixture,
+    keyserver: &KeyserverFixture,
 ) -> Result<NodeHandle, String> {
     let data_dir = tempfile::tempdir().map_err(|e| format!("tempdir for node-{node_id}: {e}"))?;
     let child = spawn_with_env(
@@ -1330,7 +1336,7 @@ fn spawn_with_env(
     mtls_certs: Option<&crate::steps::mtls_certs::MtlsCerts>,
     chunk_device_bytes: Option<u64>,
     extra_env: &[(String, String)],
-    keyserver: &crate::steps::keyserver_fixture::KeyserverFixture,
+    keyserver: &KeyserverFixture,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(binary);
     cmd.env_clear()
@@ -1360,7 +1366,6 @@ fn spawn_with_env(
         )
         .env("KISEKI_DATA_DIR", data_dir)
         .env("KISEKI_NODE_ID", node_id.to_string())
-        .env("KISEKI_PROFILE", "test")
         .env("KISEKI_RAFT_PEERS", raft_peers_env)
         .env("KISEKI_FABRIC_PEERS", fabric_peers_env)
         // #103: explicit per-node native-data endpoints so the ADR-042 §4

@@ -195,6 +195,10 @@ tenant, and the gateway judges it:
   that the name is taken.
 - **ListBuckets** answers the tenant's buckets that this node saw made. The
   control plane keeps no bucket names (owed, as before).
+- **Since ADR-059 step 3** the control plane keeps them, sealed, and no node has a map
+  of its own. HEAD and ListBuckets answer the same on each node and after a restart,
+  `PUT` of a bucket that is there is 409 on each (`BucketAlreadyOwnedByYou` to whoever
+  may know of it, else `BucketAlreadyExists`), and DELETE is 501 (ADR-059 D6).
 - **An object by its id**: a foreign id answers as an absent one in every
   handler.
 

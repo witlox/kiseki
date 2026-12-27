@@ -58,10 +58,9 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use kiseki_chunk::store::ChunkStore;
-use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
+use kiseki_common::ids::OrgId;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
-use kiseki_composition::namespace::Namespace;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::s3::S3Gateway;
@@ -71,27 +70,9 @@ fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(0x3986_3986))
 }
 
-fn test_namespace() -> NamespaceId {
-    NamespaceId(uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_DNS,
-        b"rfc3986-bucket",
-    ))
-}
-
-fn setup_router() -> axum::Router {
+/// The test makes the bucket itself.
+fn without_the_bucket() -> axum::Router {
     let compositions = CompositionStore::new();
-    compositions.add_namespace(Namespace {
-        id: test_namespace(),
-        tenant_id: test_tenant(),
-        shard_id: ShardId(uuid::Uuid::from_u128(1)),
-        read_only: false,
-        versioning_enabled: false,
-        compliance_tags: Vec::new(),
-        tier_policy: Vec::new(),
-
-        size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
-        read_staleness_pref_ms: None,
-    });
     let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     let gw = InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
@@ -240,7 +221,7 @@ async fn s2_3_unreserved_set_not_encoded() {
 /// below).
 #[tokio::test(flavor = "multi_thread")]
 async fn s3_3_path_segment_percent_encoded_space_decodes_to_space() {
-    let app = setup_router();
+    let app = without_the_bucket();
 
     // Create bucket.
     let req = Request::builder()

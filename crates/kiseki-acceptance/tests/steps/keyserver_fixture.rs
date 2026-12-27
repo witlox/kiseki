@@ -150,6 +150,17 @@ impl KeyserverFixture {
         }
     }
 
+    /// As [`Self::start`], for a cluster of another profile.
+    ///
+    /// # Errors
+    /// As [`Self::start`].
+    pub async fn start_with_profile(profile: &str) -> Result<Self, String> {
+        let mut f = Self::prepare();
+        f.extra_env = vec![("KISEKI_PROFILE".to_owned(), profile.to_owned())];
+        f.start_process().await?;
+        Ok(f)
+    }
+
     /// As [`Self::start`], with a D26a break-glass objection window of
     /// `secs` instead of 24 h.
     ///

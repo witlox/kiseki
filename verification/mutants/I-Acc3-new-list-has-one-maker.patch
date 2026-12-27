@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/rights.rs
++++ b/crates/kiseki-composition/src/rights.rs
+@@ -86,7 +86,7 @@
+     pub fn leaves_room_in_new(beside: &[Entry]) -> bool {
+         // Somebody else than whoever makes a file there: two entries, not one.
+         let mut maker = long_name();
+-        maker.subject.replace_range(..1, "n");
++        maker.subject.replace_range(..1, "s");
+         let list = of_new_namespace(Some(&maker), beside.to_vec());
+         Self::of(&list).is_ok() && Self::leaves_room(&list)
+     }

@@ -129,7 +129,7 @@ impl kiseki_gateway::s3_identity::AccessKeys for S3Keys {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -146,7 +146,7 @@ pub(super) mod tests {
     /// A keyserver on which every tenant but one has the same root, until it
     /// is told to shred them all.
     #[derive(Default)]
-    pub(in crate::cluster_control) struct Roots {
+    pub(crate) struct Roots {
         pub(in crate::cluster_control) shredded: std::sync::atomic::AtomicBool,
     }
 
@@ -164,7 +164,7 @@ pub(super) mod tests {
         access_keys_from(Arc::default()).await
     }
 
-    pub(in crate::cluster_control) async fn access_keys_from(roots: Arc<Roots>) -> AccessKeys {
+    pub(crate) async fn access_keys_from(roots: Arc<Roots>) -> AccessKeys {
         let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
         let peers = BTreeMap::from([(1, "127.0.0.1:1".to_owned())]);
         let hook = Arc::new(super::super::NoopApplyHook);

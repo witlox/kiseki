@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -103,7 +103,7 @@
+         }
+         // Where the control plane has them, sealed, this node keeps none (`I-L7`).
+         let source = self.rights_kept();
+-        if source.is_none_or(|source| !source.keeps_names()) {
++        if source.is_none_or(|source| !source.keeps_names() || true) {
+             let names = || self.names_here.lock().lock_or_die("mem_gateway.names_here");
+             names().insert(id, (tenant, new.name));
+         }

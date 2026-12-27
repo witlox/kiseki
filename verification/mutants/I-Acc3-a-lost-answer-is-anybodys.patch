@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -190,7 +190,7 @@
+     let open = matches!(unsure.code(), DeadlineExceeded | Unavailable | Unknown);
+     if open && control.catch_up(CATCH_UP_WAIT).await.is_ok() {
+         let made_by = control.state().namespace_made_by(namespace).await;
+-        if made_by == Some(change) {
++        if made_by.is_some() {
+             return Ok(());
+         }
+     }

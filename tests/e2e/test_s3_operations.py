@@ -55,13 +55,12 @@ class TestS3BucketCrud:
         assert resp.status_code == 404
 
     def test_delete_bucket(self):
-        """DELETE /<bucket> removes the bucket."""
+        """DELETE /<bucket> is not built: it says so, and the bucket stays."""
         requests.put(f"{S3_URL}/delete-test-bucket")
         resp = requests.delete(f"{S3_URL}/delete-test-bucket")
-        assert resp.status_code == 204
-        # Verify gone.
+        assert resp.status_code == 501
         resp = requests.head(f"{S3_URL}/delete-test-bucket")
-        assert resp.status_code == 404
+        assert resp.status_code == 200
 
     def test_delete_nonexistent_returns_404(self):
         """DELETE /<bucket> for missing bucket returns 404."""

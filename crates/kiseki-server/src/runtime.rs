@@ -796,7 +796,7 @@ fn parse_node_metadata_soft_limit_from_metrics(text: &str) -> Option<u64> {
 ///
 /// Mirrors the local-registration half of what the admin handler
 /// (`api_create_sharded_namespace`, issue #93 block) and
-/// `ensure_namespace_exists` do: register the namespace in the
+/// `register_new_namespace` do: register the namespace in the
 /// composition store + the gateway's lock-free `namespace_meta`
 /// cache. Unlike those paths it does NOT emit a `NamespaceCreate`
 /// delta — the apply hook fires on EVERY node, so each node
@@ -839,7 +839,7 @@ impl crate::cluster_control::NamespaceRegistrar for GatewayNamespaceRegistrar {
             return;
         }
         // Primary/fallback shard pointer — same convention as the
-        // admin handler and `ensure_namespace_exists`. Actual write
+        // admin handler and `register_new_namespace`. Actual write
         // routing goes through the shard_map (`route_to_shard`),
         // which the control-plane apply hydrates independently.
         let ns = fidelity.to_namespace(
@@ -1457,7 +1457,7 @@ pub async fn run_main(
         // * `bootstrap_shard` is created inline above (per-shard Raft
         //   group with full cluster voter set). NFS / FUSE / S3 GET-
         //   by-id paths use it via the legacy single-shard local
-        //   registration in `ensure_namespace_exists`.
+        //   registration in `register_new_namespace`.
         // * Fresh tenant namespaces (created via
         //   `POST /admin/topology/namespaces` or first-touch through
         //   `ControlPlaneNamespaces`) get the formula's full
@@ -3314,11 +3314,13 @@ pub async fn run_main(
             raft_store: Arc::clone(raft_store),
             active_nodes,
             raft_runtime: raft_store.raft_runtime_handle(),
+            keys: Arc::clone(&tenant_key_cache) as _,
         }));
     } else {
         gw.set_namespace_provisioner(Arc::new(crate::first_touch::LocalNamespaces {
             compositions: gw.compositions_handle(),
             audit: namespace_audit,
+            making: tokio::sync::Mutex::default(),
         }));
     }
 
@@ -3489,6 +3491,7 @@ pub async fn run_main(
     let tenants_for_spawn = Arc::clone(&control_tenants_for_ui);
     let namespaces_for_spawn = Arc::clone(&control_namespaces_for_ui);
     let drain_for_spawn = Arc::clone(&drain_orchestrator);
+    let rights_for_spawn = kept_rights.clone();
     let audit_for_spawn = Arc::clone(&audit_for_ui);
     let master_keys_for_ui = gw.master_key_slot();
     let master_key_ready_for_health = Arc::clone(&master_key_ready);
@@ -3506,6 +3509,7 @@ pub async fn run_main(
             metrics_local_chunk_store,
             cluster_control_state_for_ui,
             cluster_control_store_for_ui,
+            rights_for_spawn,
             Some(audit_for_spawn),
             master_keys_for_ui,
             Some(tenants_for_spawn),

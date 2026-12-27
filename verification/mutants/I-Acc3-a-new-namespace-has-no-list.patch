@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -67,7 +67,8 @@
+         if StoredList::of(&list).is_err() || !StoredList::leaves_room(&list) {
+             return Err(GatewayError::RightsListFull);
+         }
+-        Ok(Some(list))
++        let _ = list;
++        Ok(None)
+     }
+ 
+     /// Make a namespace, with the list that it has from its first moment on.

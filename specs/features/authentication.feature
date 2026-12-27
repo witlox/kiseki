@@ -128,6 +128,18 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When the tenant's admin lets anyone write there, and no longer add
     Then within 60 seconds every node replaces that object, and takes no new one
 
+  # Whom the tenant's settings let make a bucket, and what the bucket lets others do
+  # from its first moment (ADR-059 D6, D8). Mutants: I-Acc3-anybody-makes-a-namespace,
+  # I-Acc3-a-new-namespace-has-no-list.
+  @integration @s3 @lemma:I-Acc3 @lemma:I-Acc5
+  Scenario: Buckets are made by whom the tenant's admin lets, and are theirs from the start (I-Acc3, I-Acc5)
+    Given a 3-node mTLS kiseki cluster
+    When a tenant whose admin has said nothing asks each node for a bucket
+    Then every node refuses it, and shows no bucket
+    When the tenant's admin lets anyone make buckets, in which anyone may list and no more
+    Then a bucket made through one node is on every node, lets nobody store, and is made once
+    And nobody removes that bucket without the right to, and whoever has it is told that it is not built
+
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
   # plaintext and unauthenticated: any host that reached it could speak

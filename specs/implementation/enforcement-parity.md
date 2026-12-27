@@ -19966,3 +19966,49 @@ The notes column of the same table, and other tables of the map, still cite line
 - **`I-L3` holds, and the bridge had a gap.** Its hypothesis allowed a shard's log to stay or to get one entry. A shard that is born of a cut gets `1..cut` at once, so in an execution with a split the hypothesis was false and the bridge said nothing. `bridge_I_L3` has that case now: where nothing was committed nothing is changed.
 - **`I-T1` holds.** What a requester is given is asked of `same_tenant` alone. The three other places compare one credential with another, or with the message, before there is a requester. ListBuckets goes through `same_tenant` from e5a on. *Owed, low:* the other two could call it too (e5b touches both).
 - The certificate name `dev`, which the native check lets through, is given by the listener without TLS only. A certificate that carries it is refused (`a_san_that_names_no_org_id_is_not_a_tenant`).
+
+**e5a as built (2026-12-27; architect defaults, beside those above)**
+
+- *A server of one node lets everybody in a tenant make a namespace.* D8 says that everybody may do everything there but change rights. The answer of the code was "no" to all but the admin, and nobody asked it until now. There is no place for settings there, so that no would have been final.
+- *On a TLS cluster without the tenant's settings nobody makes a bucket over S3*, because nobody can show there yet that they are the admin (step 5). `kiseki-admin rights set --tenant` comes first. The mTLS scenarios do that now.
+- *The admin gets no entry* in the list of a namespace that they make (`I-Acc10`), although their certificate names an identity.
+- *An empty list is written* (changed by the review, F1). It shuts the namespace until the tenant's admin sets a list. Without a list it would be open to the whole tenant.
+- *The winner is told by its change.* The name's record carries the change that made it, so a node whose first answer was lost knows its own namespace from that of somebody who was faster. 409 is for the latter.
+- *The settings leave room for two makers:* that of the namespace, and that of a directory in it. The check knew of one.
+- ADR-058's two sentences about buckets (a node keeps whose each is; the control plane keeps no names) are amended there. It named the second as owed.
+- *Made is made.* A namespace that this request made is answered with success also if its shards have no leader within 30 s. "Try again" would find the name taken, by the one who asks. A write says that it has to wait.
+- *409 has two codes, as in AWS:* `BucketAlreadyOwnedByYou` to whoever may know of the namespace, else `BucketAlreadyExists`.
+- *A client backend that cannot make a namespace says so.* Three of them answered "done" and did nothing (NFSv3, NFSv4), or were called by nobody (HTTP). They are gone; the default of the trait is "not supported".
+
+**Added to e5b (2026-12-27, from the evidence review):** the comparisons of one credential with another (`s3_identity.rs::caller`, `enforce_san_payload_tenant_match`) go through `same_tenant` too, so that `I-T1` has one function for every such question.
+
+**Review of e5a (adversary, 2026-12-27): 0 Critical, 1 High, 4 Medium, 6 Low. Nobody can make a bucket without the right to; list, name and namespace come in one step.**
+
+| Finding | What was done |
+|---|---|
+| F1 High: with `new-bucket: nobody` a bucket was open to the whole tenant. The empty list was not stored, and a namespace without a list has what D8 says of a tenant without a provider | the list is always stored if there are settings. ADR-059 D6 is corrected |
+| F2 Medium: the clear name of a new bucket stood in a tracing span (`I-L7`) | left out. The scenario of `I-A3` has its marker in the bucket's name now |
+| F3 Medium: the answer of the control plane is lost, the maker is told to try again, and then finds the name taken by themselves | `first_touch.rs::settled` looks after such an answer whether the change is there |
+| F4 Medium: ten mutants did not apply any more, two that the scenario names did not exist | remade or replaced, see below |
+| F5 Medium: `POST /admin/topology/namespaces` made a namespace without the tenant's list | it gets the list of the settings, without a maker's entry. If they cannot be read nothing is made. `MakeNamespace` has an optional name for this; a forwarded one must have a name |
+| F6 Low: HEAD hid a bucket (404) that PUT and the listing's 403 showed | `I-Acc5` wins over the table in the ADR: that a namespace exists is no secret inside its tenant. HEAD, `?location` and DELETE answer 403, ListBuckets leaves it out, another tenant's stays 404 |
+| F7 Low: one record that cannot be read took ListBuckets away from the whole tenant; each bucket was looked up by itself | names and lists come from one state in one call; what cannot be read is left out and logged |
+| F8 Low: any string was a bucket's name | the rules of AWS for new buckets, else 400 `InvalidBucketName`. **Owed:** a limit on the number of buckets of a tenant, paging of ListBuckets |
+| F9 Low: a node of a cluster kept clear names in memory too, and a destroyed tenant's were listed on a server of one node | kept only where nothing else keeps them, and listed only while the tenant's key is there |
+| F10 Low: without settings nobody makes buckets over S3 on a plaintext cluster either, unless `KISEKI_PROFILE=dev` | the guide says so |
+| F11 Low: comments named a function that is gone | corrected |
+
+Two more were found by the tests when they were run on this: the check whether the settings leave room for a new namespace's maker did not check the namespace's own list (65 entries were taken), and took its maker and the maker of a directory in it for one.
+
+**Second look at e5a (adversary, 2026-12-27): 0 Critical, 0 High, 1 Medium, 6 Low.**
+
+| Finding | What was done |
+|---|---|
+| N1 Medium: the control plane compared the id of a new namespace as it was spelled, and kept its list and name under the id itself. Whoever has a node's certificate could forward `MakeNamespace` for another spelling and replace the list of a bucket that is there | a `MakeNamespace` whose id is not spelled as S3 asks for it is refused when it is applied |
+| N2 Low: settings that the tenant's admin makes between a node's look and the creation did not count; the bucket was open to the whole tenant | the control plane refuses a namespace without a list for a tenant with settings. The client is told to try again |
+| N3 Low, N5 Low: no test said that a lost answer is looked for, and the audit log had "failed" for a bucket that was made | the look is a part of the recorded act, with a test and a mutant |
+| N4 Low: no test for either half of F9 | both have one, with a mutant each |
+| N6 Low: a cluster said "try again" for ever about the buckets of a destroyed tenant, a server of one node "gone" | "gone" on both |
+| N7 Low, stays: a leader that commits after the node has looked. The maker is told to try again and then finds the name taken. It is safe: nobody gets a bucket that is not theirs | recorded |
+
+*Scenarios (2026-12-27).* A bucket that a tenant with settings makes has a list from the start, and what is made in it keeps what it inherited then. So a list that is set later does not count for the objects that are there. Three scenarios change a list and look at an object from before: their bucket is made by an operator for a tenant without settings, and has none. `rights set` in the scenarios now looks at the list first, as the guide says.

@@ -66,6 +66,15 @@ fn setup_router() -> axum::Router {
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
         read_staleness_pref_ms: None,
     });
+    router_over(compositions)
+}
+
+/// The test makes the bucket itself.
+fn without_the_bucket() -> axum::Router {
+    router_over(CompositionStore::new())
+}
+
+fn router_over(compositions: CompositionStore) -> axum::Router {
     let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     let gw = InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
@@ -571,7 +580,7 @@ async fn s15_5_5_404_not_found_on_missing_object() {
 /// (S3 semantics: BucketAlreadyExists).
 #[tokio::test(flavor = "multi_thread")]
 async fn s15_5_10_409_conflict_on_duplicate_bucket() {
-    let app = setup_router();
+    let app = without_the_bucket();
 
     let req = Request::builder()
         .method("PUT")

@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -139,8 +139,7 @@
+         if self.may_see(who, id).await? {
+             return Ok(());
+         }
+-        // That it exists is no secret inside its tenant (`I-Acc5`).
+-        Err(GatewayError::AccessDenied)
++        Err(GatewayError::NamespaceNotFound("no such namespace".into()))
+     }
+ 
+     /// The names of the namespaces that `who` may know of, in their order. One that no

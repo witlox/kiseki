@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -246,7 +246,7 @@
+ 
+     /// Making one is not changing rights, so everybody of the tenant may (D8).
+     async fn new_namespace(&self, _: &Requester) -> Result<MayMake, RightsUnavailable> {
+-        Ok(MayMake::Unset)
++        Ok(MayMake::No)
+     }
+ }
+ 

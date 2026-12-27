@@ -1,0 +1,13 @@
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2832,9 +2832,7 @@
+             "SubmitControlCommand: a forwarded MakeNamespace {why}"
+         )))
+     };
+-    if name.is_none() {
+-        return denied("has a name");
+-    }
++    let _ = name;
+     let [shard] = shards.as_slice() else {
+         return denied("has one shard");
+     };

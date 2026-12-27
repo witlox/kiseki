@@ -20,7 +20,7 @@
 //! | HeadObject        | `s3_server::head_object`   | OK |
 //! | DeleteObject      | `s3_server::delete_or_abort` | OK |
 //! | CreateBucket      | `s3_server::create_bucket` | OK |
-//! | DeleteBucket      | `s3_server::delete_bucket` | OK |
+//! | DeleteBucket      | `s3_server::delete_bucket` | 501 |
 //! | HeadBucket        | `s3_server::head_bucket`   | OK |
 //! | ListBuckets       | `s3_server::list_buckets`  | OK |
 //! | ListObjectsV2     | `s3_server::list_objects`  | OK |
@@ -95,6 +95,15 @@ fn setup_router() -> axum::Router {
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
         read_staleness_pref_ms: None,
     });
+    router_over(compositions)
+}
+
+/// The test makes the bucket itself.
+fn without_the_bucket() -> axum::Router {
+    router_over(CompositionStore::new())
+}
+
+fn router_over(compositions: CompositionStore) -> axum::Router {
     let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     let gw = InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
@@ -112,7 +121,7 @@ fn setup_router() -> axum::Router {
 /// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html>
 #[tokio::test(flavor = "multi_thread")]
 async fn put_object_returns_200_and_etag() {
-    let app = setup_router();
+    let app = without_the_bucket();
 
     // Create bucket.
     let req = Request::builder()
@@ -346,12 +355,12 @@ async fn error_no_such_key_xml_body_shape() {
     );
 }
 
-/// AWS S3 BucketAlreadyExists — `PUT /<bucket>` on an existing
-/// bucket returns 409 with `<Error><Code>BucketAlreadyExists</Code>`
-/// XML body.
+/// AWS S3 BucketAlreadyOwnedByYou — `PUT /<bucket>` on a bucket of the
+/// requester's own returns 409 with that code in an XML body. For somebody
+/// else's it is `BucketAlreadyExists` (`s3_identity.rs`).
 #[tokio::test(flavor = "multi_thread")]
-async fn error_bucket_already_exists_xml_body_shape() {
-    let app = setup_router();
+async fn error_bucket_already_owned_by_you_xml_body_shape() {
+    let app = without_the_bucket();
 
     let req = Request::builder()
         .method("PUT")
@@ -372,9 +381,9 @@ async fn error_bucket_already_exists_xml_body_shape() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let body_str = String::from_utf8_lossy(&body);
     assert!(
-        body_str.contains("<Error>") && body_str.contains("<Code>BucketAlreadyExists</Code>"),
+        body_str.contains("<Error>") && body_str.contains("<Code>BucketAlreadyOwnedByYou</Code>"),
         "AWS S3: 409 response on duplicate bucket MUST be XML \
-         <Error><Code>BucketAlreadyExists</Code>...</Error>; got: {body_str:?}"
+         <Error><Code>BucketAlreadyOwnedByYou</Code>...</Error>; got: {body_str:?}"
     );
 }
 
@@ -450,7 +459,7 @@ async fn aws_s3_error_codes_emitted_pinned() {
 /// Our handler emits this format already (per `s3_server::list_buckets`).
 #[tokio::test(flavor = "multi_thread")]
 async fn list_buckets_xml_body_shape() {
-    let app = setup_router();
+    let app = without_the_bucket();
 
     let req = Request::builder()
         .method("PUT")

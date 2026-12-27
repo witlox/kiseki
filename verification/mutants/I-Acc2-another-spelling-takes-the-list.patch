@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -460,7 +460,7 @@
+             // Its list and its name are kept under the id. Under another spelling of it
+             // they would take the place of those of a namespace that is there.
+             ControlCommand::MakeNamespace { .. }
+-                if namespace_uuid(namespace).to_string() != namespace =>
++                if false =>
+             {
+                 return Some("a new namespace is named by its id, as S3 asks for it");
+             }

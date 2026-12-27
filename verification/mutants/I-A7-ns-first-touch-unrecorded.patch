@@ -1,19 +1,23 @@
-diff --git a/crates/kiseki-server/src/first_touch.rs b/crates/kiseki-server/src/first_touch.rs
 --- a/crates/kiseki-server/src/first_touch.rs
 +++ b/crates/kiseki-server/src/first_touch.rs
-@@ -89,13 +89,8 @@
-     action: ControlAuditAction,
-     cmd: ControlCommand,
- ) -> Result<(), Status> {
+@@ -166,16 +166,10 @@
+     Fut: std::future::Future<Output = Result<(), Status>> + Send + 'static,
+ {
+     let (namespace, change) = new;
 -    let submitted = audited(
 -        audit,
 -        GATEWAY_ACTOR.to_owned(),
 -        action,
--        move || async move { registry.create_namespace(cmd).await },
+-        move || async move {
+-            let told = create().await;
+-            settled(&control, namespace, change, told).await
+-        },
 -    )
 -    .await;
-+    drop((audit, action)); // MUTANT: proposed unrecorded
-+    let submitted = registry.create_namespace(cmd).await;
++    // MUTANT: created unrecorded
++    let _ = (audit, action);
++    let told = create().await;
++    let submitted = settled(&control, namespace, change, told).await;
      match submitted {
          Err(s) if s.code() == tonic::Code::AlreadyExists => Ok(()),
          other => other,

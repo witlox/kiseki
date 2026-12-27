@@ -70,6 +70,15 @@ fn setup_router() -> axum::Router {
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
         read_staleness_pref_ms: None,
     });
+    router_over(compositions)
+}
+
+/// The test makes the bucket itself.
+fn without_the_bucket() -> axum::Router {
+    router_over(CompositionStore::new())
+}
+
+fn router_over(compositions: CompositionStore) -> axum::Router {
     let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     let gw = InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
@@ -172,7 +181,7 @@ async fn s4_2_6_parameters_are_opaque_string_after_semicolon() {
 /// at PUT time and echo it on GET.
 #[tokio::test(flavor = "multi_thread")]
 async fn put_get_content_type_round_trip() {
-    let app = setup_router();
+    let app = without_the_bucket();
 
     // Create bucket.
     let req = Request::builder()

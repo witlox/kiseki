@@ -965,17 +965,62 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
-    /// Ensure a namespace exists in the composition store.
+    /// Make a namespace that `who` calls `name`, and gets the list of (ADR-059 D8).
     ///
-    /// Called by `create_bucket` to register the namespace before any
-    /// object writes target it. Default is a no-op (namespace already exists).
-    async fn ensure_namespace(
+    /// # Errors
+    /// [`GatewayError::AccessDenied`]; [`GatewayError::PreconditionFailed`] if there
+    /// is one already, whoever has it.
+    async fn make_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<(), GatewayError> {
+        let _ = (who, namespace_id, name);
+        Err(GatewayError::OperationNotSupported(
+            "this gateway makes no namespaces".into(),
+        ))
+    }
+
+    /// Whether the namespace is there, for `who` (ADR-059 D6). One that they may not
+    /// know of is answered as one that is not there.
+    ///
+    /// # Errors
+    /// [`GatewayError::NamespaceNotFound`], and as the floor of a read.
+    async fn see_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        self.posix_namespace(who, namespace_id).await
+    }
+
+    /// What the namespaces of the tenant are called that `who` may know of. One that
+    /// no requester made, but an operator, has no name here.
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] when nobody can tell.
+    async fn namespace_names(&self, who: &Requester) -> Result<Vec<String>, GatewayError> {
+        let _ = who;
+        Err(GatewayError::OperationNotSupported(
+            "this gateway does not know the names of namespaces".into(),
+        ))
+    }
+
+    /// Remove a namespace. Nothing can, yet: whoever may is told so.
+    ///
+    /// # Errors
+    /// [`GatewayError::NamespaceNotFound`], [`GatewayError::AccessDenied`],
+    /// [`GatewayError::OperationNotSupported`].
+    async fn remove_namespace(
         &self,
         who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         let _ = (who, namespace_id);
-        Ok(())
+        Err(GatewayError::OperationNotSupported(
+            "a namespace cannot be removed yet".into(),
+        ))
     }
 }
 
@@ -1047,12 +1092,30 @@ impl<G: GatewayOps + ?Sized> GatewayOps for std::sync::Arc<G> {
     async fn abort_multipart(&self, upload: &Upload) -> Result<(), GatewayError> {
         (**self).abort_multipart(upload).await
     }
-    async fn ensure_namespace(
+    async fn make_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<(), GatewayError> {
+        (**self).make_namespace(who, namespace_id, name).await
+    }
+    async fn see_namespace(
         &self,
         who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
-        (**self).ensure_namespace(who, namespace_id).await
+        (**self).see_namespace(who, namespace_id).await
+    }
+    async fn namespace_names(&self, who: &Requester) -> Result<Vec<String>, GatewayError> {
+        (**self).namespace_names(who).await
+    }
+    async fn remove_namespace(
+        &self,
+        who: &Requester,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        (**self).remove_namespace(who, namespace_id).await
     }
     async fn tenant_key_state(&self, who: &Requester) -> Result<TenantKeyState, GatewayError> {
         (**self).tenant_key_state(who).await

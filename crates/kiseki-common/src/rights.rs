@@ -310,7 +310,30 @@ pub fn inherited(above: &[Entry], directory: bool) -> Vec<Entry> {
 /// request without an identity (`I-Acc4`).
 #[must_use]
 pub fn made_by(maker: Option<&Identity>, above: &[Entry], directory: bool) -> Vec<Entry> {
-    let mut list = inherited(above, directory);
+    makers_first(maker, inherited(above, directory), directory)
+}
+
+/// The list of a namespace that `maker` makes (ADR-059 D8): the maker's entry, and
+/// then what its tenant's settings give a new one. If that is nothing, the namespace is
+/// shut until the tenant's admin sets a list. It has to be stored all the same: one
+/// that has none is open to the whole tenant ([`Source::NoProvider`]).
+#[must_use]
+pub fn of_new_namespace(maker: Option<&Identity>, beside: Vec<Entry>) -> Vec<Entry> {
+    makers_first(maker, beside, true)
+}
+
+/// Whether `who` may know that a namespace of its tenant with this list is there, how
+/// full it is and where its data servers are (ADR-059 D6). Whoever has an identity
+/// may, and the tenant's admin; anybody else if the list speaks of `anyone`.
+#[must_use]
+pub fn may_see_namespace(who: &Requester, list: &[Entry]) -> bool {
+    who.identity().is_some()
+        || who.is_tenant_admin()
+        || list.iter().any(|entry| entry.who == Who::Anyone)
+}
+
+/// `list` behind the entry that gives `maker` everything.
+fn makers_first(maker: Option<&Identity>, mut list: Vec<Entry>, directory: bool) -> Vec<Entry> {
     let Some(Identity {
         issuer, subject, ..
     }) = maker

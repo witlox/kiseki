@@ -200,6 +200,9 @@ pub struct RightsRecords {
     pub namespaces: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
     /// Of tenants, by id.
     pub tenants: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
+    /// Not rights: what the namespaces that a requester made are called, by id.
+    #[serde(default)]
+    pub names: std::collections::BTreeMap<uuid::Uuid, SealedRecord>,
 }
 
 /// An S3 access key. Its secret is derived from the tenant's root and is in no
@@ -445,6 +448,30 @@ impl StateMachineInner {
         shards.find(|s| s.shard_id == shard)
     }
 
+    /// Why `cmd` must not make a namespace, if so (ADR-059 D8).
+    fn is_no_new_namespace(
+        &self,
+        cmd: &ControlCommand,
+        namespace: &str,
+        tenant: OrgId,
+    ) -> Option<&'static str> {
+        let list = match cmd {
+            // Its list and its name are kept under the id. Under another spelling of it
+            // they would take the place of those of a namespace that is there.
+            ControlCommand::MakeNamespace { .. }
+                if namespace_uuid(namespace).to_string() != namespace =>
+            {
+                return Some("a new namespace is named by its id, as S3 asks for it");
+            }
+            ControlCommand::MakeNamespace { rights, .. } => rights.as_ref(),
+            _ => None,
+        };
+        // Whoever asked had seen no settings. Without the list that they give, the
+        // namespace would be open to the whole tenant.
+        let unlisted = list.is_none() && self.rights.tenants.contains_key(&tenant.0);
+        unlisted.then_some("the tenant has settings for new namespaces now; try again")
+    }
+
     #[allow(clippy::too_many_lines)] // 4 idempotent variants — splitting hides the parallel structure
     fn apply_command(&mut self, cmd: &ControlCommand) -> ControlResponse {
         match cmd {
@@ -453,6 +480,13 @@ impl StateMachineInner {
                 tenant_id,
                 shards,
                 fidelity,
+            }
+            | ControlCommand::MakeNamespace {
+                namespace_id,
+                tenant_id,
+                shards,
+                fidelity,
+                ..
             } => {
                 let bootstrap = namespace_uuid(namespace_id) == bootstrap_namespace().0;
                 if bootstrap || self.namespaces.contains_key(namespace_id) {
@@ -461,6 +495,10 @@ impl StateMachineInner {
                     return ControlResponse::NamespaceExists {
                         namespace_id: namespace_id.clone(),
                     };
+                }
+                if let Some(reason) = self.is_no_new_namespace(cmd, namespace_id, *tenant_id) {
+                    let reason = reason.to_owned();
+                    return ControlResponse::SplitRejected { reason };
                 }
                 let taken = |s: ShardId| self.is_of_a_split(s) || self.is_merged(s);
                 if let Some(s) = shards.iter().find(|s| taken(s.shard_id)) {
@@ -481,6 +519,13 @@ impl StateMachineInner {
                         fidelity: fidelity.clone(),
                     },
                 );
+                if let ControlCommand::MakeNamespace { rights, name, .. } = cmd {
+                    let id = namespace_uuid(namespace_id);
+                    let list = rights.iter().map(|rights| (id, rights.clone()));
+                    self.rights.namespaces.extend(list);
+                    let name = name.iter().map(|name| (id, name.clone()));
+                    self.rights.names.extend(name);
+                }
                 ControlResponse::NamespaceCreated { shard_count: count }
             }
             ControlCommand::PrepareSplit { .. }
@@ -731,7 +776,8 @@ fn set_rights(
 /// The shards whose groups begin after `cmd`.
 fn shards_made(cmd: &ControlCommand) -> Vec<ShardId> {
     match cmd {
-        ControlCommand::CreateNamespace { shards, .. } => {
+        ControlCommand::CreateNamespace { shards, .. }
+        | ControlCommand::MakeNamespace { shards, .. } => {
             shards.iter().map(|s| s.shard_id).collect()
         }
         ControlCommand::PrepareSplit { new_shard_id, .. } => vec![*new_shard_id],
@@ -926,6 +972,12 @@ impl ControlStateMachine {
                 // Fidelity drives gateway registration via
                 // `on_namespace_applied`; the shard map only routes.
                 fidelity: _,
+            }
+            | ControlCommand::MakeNamespace {
+                namespace_id,
+                tenant_id,
+                shards,
+                ..
             } => {
                 // Use the caller-supplied shards verbatim. The earlier
                 // implementation called `create_namespace(...,
@@ -1042,6 +1094,31 @@ impl ControlStateMachine {
         let inner = self.inner.read().await;
         let rights = inner.rights.namespaces.get(&namespace.0);
         (inner.namespace_tenant(namespace), rights.cloned())
+    }
+
+    /// ADR-059 D6: the namespaces of `tenant` that a requester made, each with what it is
+    /// called and the rights that somebody set.
+    pub(crate) async fn namespace_names(
+        &self,
+        tenant: OrgId,
+    ) -> Vec<(NamespaceId, SealedRecord, Option<SealedRecord>)> {
+        let inner = self.inner.read().await;
+        let names = inner.rights.names.iter();
+        let names = names.map(|(id, name)| (NamespaceId(*id), name));
+        names
+            .filter(|(id, _)| inner.namespace_tenant(*id) == Some(tenant))
+            .map(|(id, name)| {
+                let rights = inner.rights.namespaces.get(&id.0);
+                (id, name.clone(), rights.cloned())
+            })
+            .collect()
+    }
+
+    /// The change that made `namespace`, if a requester did.
+    pub(crate) async fn namespace_made_by(&self, namespace: NamespaceId) -> Option<uuid::Uuid> {
+        let inner = self.inner.read().await;
+        let name = inner.rights.names.get(&namespace.0);
+        name.map(SealedRecord::set_by)
     }
 
     /// ADR-059 D8: the settings of `tenant`.
@@ -2845,9 +2922,13 @@ mod split_rule_tests {
                 inner.apply_outcome(&cmd);
             }
             inner.apply_outcome(&access_key(1, "KS1"));
-            for cmd in [set_list(1, None, 5), set_settings(1, None, 6)] {
+            for cmd in [
+                set_list(1, None, 5),
+                set_settings(1, None, 6),
+                make_namespace(60, 7, false, 7),
+            ] {
                 let set = inner.apply_outcome(&cmd).0;
-                assert_eq!(set, ControlResponse::Applied);
+                assert!(!matches!(set, ControlResponse::AccessRejected { .. }));
             }
             inner.last_applied_log = Some({
                 use openraft::vote::RaftLeaderId;
@@ -2880,6 +2961,9 @@ mod split_rule_tests {
             let tenant = OrgId(uuid::Uuid::from_u128(1));
             let settings = follower.tenant_rights(tenant).await;
             assert_eq!((by(list), by(settings)), (Some(5), Some(6)), "ADR-059 D8");
+            let made = NamespaceId(uuid::Uuid::from_u128(60));
+            let maker = follower.namespace_made_by(made).await;
+            assert_eq!(maker, Some(uuid::Uuid::from_u128(7)), "its name (D6)");
             let mut inner = follower.inner.write().await;
             assert!(inner.access_requests.get("r1").is_some(), "I-T4");
             assert!(
@@ -2915,6 +2999,108 @@ mod split_rule_tests {
             namespace_id: ns,
             replaces: replaces.map(uuid::Uuid::from_u128),
             rights: rights.unwrap(),
+        }
+    }
+
+    fn make_namespace(ns: u128, tenant: u128, list: bool, change: u128) -> ControlCommand {
+        let (ns, change) = (
+            NamespaceId(uuid::Uuid::from_u128(ns)),
+            uuid::Uuid::from_u128(change),
+        );
+        let ControlCommand::SetNamespaceRights { rights, .. } =
+            set_list(tenant, None, change.as_u128())
+        else {
+            unreachable!()
+        };
+        ControlCommand::MakeNamespace {
+            namespace_id: ns.0.to_string(),
+            tenant_id: OrgId(uuid::Uuid::from_u128(tenant)),
+            shards: Vec::new(),
+            fidelity: NamespaceFidelity::default(),
+            rights: list.then_some(rights),
+            name: Some(SealedRecord::of_name(ns, "trials", change, &rights_key()).unwrap()),
+        }
+    }
+
+    /// ADR-059 D6: the first list and the name come in with the namespace, and of
+    /// two who make one the second changes nothing of it.
+    #[tokio::test]
+    async fn a_namespace_has_its_makers_list_and_name_from_the_start() {
+        let sm = ControlStateMachine::new();
+        let id = |n: u128| NamespaceId(uuid::Uuid::from_u128(n));
+        let tenant = |n: u128| OrgId(uuid::Uuid::from_u128(n));
+        sm.apply_for_tests(&make_namespace(60, 7, true, 1)).await;
+        sm.apply_for_tests(&make_namespace(61, 7, false, 2)).await;
+        for (by, change) in [(7, 3), (8, 4)] {
+            sm.apply_for_tests(&make_namespace(60, by, true, change))
+                .await;
+        }
+        let listed = |set: Option<SealedRecord>| set.map(|set| set.set_by().as_u128());
+        assert_eq!(listed(sm.namespace_rights(id(60)).await.1), Some(1));
+        assert_eq!(listed(sm.namespace_rights(id(61)).await.1), None);
+        let made_by = |n| sm.namespace_made_by(id(n));
+        assert_eq!(made_by(60).await, Some(uuid::Uuid::from_u128(1)));
+        assert_eq!(made_by(61).await, Some(uuid::Uuid::from_u128(2)));
+        assert_eq!(made_by(62).await, None);
+        let names = sm.namespace_names(tenant(7)).await;
+        let names: Vec<_> = names
+            .iter()
+            .map(|(id, name, rights)| {
+                let name = name.open_name(*id, &rights_key()).unwrap();
+                (*id, name, listed(rights.clone()))
+            })
+            .collect();
+        let trials = |n, change| (id(n), "trials".to_owned(), change);
+        assert_eq!(names, [trials(60, Some(1)), trials(61, None)]);
+        assert_eq!(sm.namespace_names(tenant(8)).await, []);
+    }
+
+    /// @lemma I-Acc2. A list is kept under the namespace's id, so nobody makes "another"
+    /// namespace under another spelling of it and gives that one a list.
+    #[tokio::test]
+    async fn a_new_namespace_has_one_spelling() {
+        let sm = ControlStateMachine::new();
+        let ns = uuid::Uuid::from_u128(0xab);
+        sm.apply_for_tests(&make_namespace(0xab, 7, true, 1)).await;
+        let bucket = namespace_uuid("trials");
+        for spelling in [ns.to_string().to_uppercase(), "trials".to_owned()] {
+            let mut again = make_namespace(0xab, 7, true, 2);
+            if let ControlCommand::MakeNamespace { namespace_id, .. } = &mut again {
+                *namespace_id = spelling;
+            }
+            let refused = sm.apply_for_tests(&again).await;
+            assert!(
+                matches!(refused, ControlResponse::SplitRejected { .. }),
+                "{refused:?}"
+            );
+        }
+        let made_by = |id| sm.namespace_made_by(NamespaceId(id));
+        assert_eq!(made_by(ns).await, Some(uuid::Uuid::from_u128(1)));
+        assert_eq!(made_by(bucket).await, None);
+    }
+
+    /// @lemma I-Acc3. A node that has not heard yet that the tenant has settings makes
+    /// no namespace without the list that they give: it would be open to everybody.
+    #[tokio::test]
+    async fn with_settings_no_namespace_is_without_a_list() {
+        let sm = ControlStateMachine::new();
+        let create = |n: u128| ControlCommand::CreateNamespace {
+            namespace_id: uuid::Uuid::from_u128(n).to_string(),
+            tenant_id: OrgId(uuid::Uuid::from_u128(7)),
+            shards: Vec::new(),
+            fidelity: NamespaceFidelity::default(),
+        };
+        let made = |r: &ControlResponse| matches!(r, ControlResponse::NamespaceCreated { .. });
+        assert!(made(&sm.apply_for_tests(&create(70)).await));
+        sm.apply_for_tests(&set_settings(7, None, 9)).await;
+        for unlisted in [create(71), make_namespace(72, 7, false, 1)] {
+            assert!(!made(&sm.apply_for_tests(&unlisted).await), "{unlisted}");
+        }
+        for fine in [
+            make_namespace(72, 7, true, 1),
+            make_namespace(73, 8, false, 1),
+        ] {
+            assert!(made(&sm.apply_for_tests(&fine).await), "{fine}");
         }
     }
 

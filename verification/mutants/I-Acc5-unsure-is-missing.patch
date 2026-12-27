@@ -1,0 +1,13 @@
+--- a/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
++++ b/crates/kiseki-gateway/src/mem_gateway/namespaces.rs
+@@ -129,7 +129,9 @@
+             return Ok(true);
+         };
+         let now = source.namespace(who.tenant(), id, super::asked::OLDEST_RIGHTS);
+-        let now = now.await.map_err(cannot_tell)?;
++        let Ok(now) = now.await else {
++            return Ok(false);
++        };
+         Ok(may_see_namespace(who, &now.rights.list))
+     }
+ 

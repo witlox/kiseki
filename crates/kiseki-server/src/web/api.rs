@@ -43,6 +43,8 @@ pub struct UiState {
     /// for #68's multi-shard namespace endpoint). `None` on single-
     /// node deployments — paired with `cluster_control` above.
     pub cluster_control_store: Option<Arc<crate::cluster_control::OpenRaftControlStore>>,
+    /// ADR-059 D8: what a tenant's settings give a new namespace.
+    pub(crate) rights: Option<Arc<crate::cluster_control::rights::KeptRights>>,
     /// In-process audit log. The Audit dashboard tab + `kiseki-admin
     /// audit query` read from here.
     pub audit: Option<super::admin_extra::AuditHandle>,
@@ -1328,6 +1330,7 @@ mod cluster_info_rev2_tests {
             local_chunk_store: None,
             cluster_control: Some(Arc::new(state)),
             cluster_control_store: None,
+            rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
@@ -1418,6 +1421,7 @@ mod cluster_info_rev2_tests {
             local_chunk_store: None,
             cluster_control: None,
             cluster_control_store: None,
+            rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
@@ -1508,6 +1512,7 @@ mod ui_router_auth_tests {
             local_chunk_store: None,
             cluster_control: None,
             cluster_control_store: None,
+            rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,
@@ -1813,6 +1818,7 @@ mod admin_inspect_composition_tests {
             local_chunk_store: None,
             cluster_control: None,
             cluster_control_store: None,
+            rights: None,
             audit: None,
             master_keys: kiseki_gateway::master_keys::MasterKeySlot::default(),
             tenants: None,

@@ -69,6 +69,8 @@ pub mod op {
     pub const SET_NAMESPACE_RIGHTS: &str = "set_namespace_rights";
     /// `SetTenantRights` (ADR-059).
     pub const SET_TENANT_RIGHTS: &str = "set_tenant_rights";
+    /// `MakeNamespace` (ADR-059).
+    pub const MAKE_NAMESPACE: &str = "make_namespace";
     /// `SetReadStaleness` (I-CS2).
     pub const SET_READ_STALENESS: &str = "set_read_staleness";
     /// `PrepareSplit` (I-L17).
@@ -238,6 +240,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::RecordAccessKey { .. } => op::RECORD_ACCESS_KEY,
             super::ControlCommand::RevokeAccessKey { .. } => op::REVOKE_ACCESS_KEY,
             super::ControlCommand::SetNamespaceRights { .. } => op::SET_NAMESPACE_RIGHTS,
+            super::ControlCommand::MakeNamespace { .. } => op::MAKE_NAMESPACE,
             super::ControlCommand::SetTenantRights { .. } => op::SET_TENANT_RIGHTS,
             super::ControlCommand::PrepareSplit { .. } => op::PREPARE_SPLIT,
             super::ControlCommand::AbandonSplit { .. } => op::ABANDON_SPLIT,

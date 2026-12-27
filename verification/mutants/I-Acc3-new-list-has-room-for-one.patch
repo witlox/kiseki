@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -385,7 +385,7 @@
+     ) -> Result<Uuid, Status> {
+         sized(&settings.who_makes_namespaces)?;
+         let of_new = &settings.new_namespace;
+-        room(StoredList::leaves_room_in_new(of_new))?;
++        room(StoredList::leaves_room(of_new))?;
+         let key = self.kept.keys.name_key(tenant).await;
+         let key = key.map_err(|e| told(e.into()))?;
+         let change = Uuid::new_v4();

@@ -379,16 +379,6 @@ impl GatewayOps for Nfs3Client {
             .remove(&upload.id);
         Ok(())
     }
-
-    // -- No-ops for NFSv3 --
-
-    async fn ensure_namespace(
-        &self,
-        _who: &kiseki_common::rights::Requester,
-        _namespace_id: NamespaceId,
-    ) -> Result<(), GatewayError> {
-        Ok(()) // NFSv3 namespaces are implicit (directory tree).
-    }
 }
 
 /// Issue an `NFSv3` READ for `fh` against `req.offset`/`req.length`;
@@ -441,8 +431,7 @@ mod tests {
     //!
     //! These cover only the paths that never touch the network — the
     //! in-memory multipart buffer state machine and the explicit
-    //! no-op `GatewayOps` stubs (`list`,
-    //! `ensure_namespace`). The wire-level paths (`read`, `write`,
+    //! no-op `GatewayOps` stub (`list`). The wire-level paths (`read`, `write`,
     //! `delete`) need a running gateway and are exercised by the
     //! e2e Python suite + BDD acceptance crate.
     use super::*;
@@ -484,20 +473,6 @@ mod tests {
             "NFSv3 list is intentionally empty; got {} entries",
             got.len()
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn ensure_namespace_is_a_noop_returning_ok() {
-        // NFSv3's directory tree is implicit; namespaces aren't
-        // declared via a protocol op. The stub MUST return Ok so the
-        // generic mount path doesn't degrade to an error.
-        let c = client();
-        c.ensure_namespace(
-            &Requester::unidentified(OrgId(uuid::Uuid::nil())),
-            NamespaceId(uuid::Uuid::nil()),
-        )
-        .await
-        .expect("ensure_namespace must succeed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

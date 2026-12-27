@@ -390,28 +390,4 @@ impl GatewayOps for RemoteHttpGateway {
         }
         Ok(())
     }
-
-    async fn ensure_namespace(
-        &self,
-        _who: &kiseki_common::rights::Requester,
-        namespace_id: NamespaceId,
-    ) -> Result<(), GatewayError> {
-        // PUT /{bucket} — CreateBucket
-        let ns = Self::ns_to_path(namespace_id);
-        let url = format!("{}/{}", self.base_url, ns);
-        let resp = self
-            .client
-            .put(&url)
-            .send()
-            .await
-            .map_err(|e| Self::map_error(&e))?;
-        // 200 = created, 409 = already exists — both are success.
-        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::CONFLICT {
-            return Err(GatewayError::ProtocolError(format!(
-                "remote ensure_namespace returned HTTP {}",
-                resp.status()
-            )));
-        }
-        Ok(())
-    }
 }

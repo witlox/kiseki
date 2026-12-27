@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
@@ -28,15 +28,12 @@ use crate::s3::{
 };
 use crate::s3_auth::SignedBody;
 use crate::s3_identity::{Caller, PeerTenant, Refusal, S3Access};
-use kiseki_common::locks::LockOrDie;
 
 /// Shared state for S3 HTTP handlers.
 struct S3State<G: GatewayOps> {
     gateway: S3Gateway<G>,
     /// Who may ask, and as whom.
     access: S3Access,
-    /// The buckets that this node saw made, and whose each is.
-    buckets: Mutex<HashMap<String, OrgId>>,
     /// Optional `kiseki_gateway_requests_total{method,status}`
     /// counter. Wired by the runtime so `/metrics` scrapes reflect
     /// every PUT/GET/HEAD/DELETE/LIST. Tests + library users
@@ -160,7 +157,6 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
     let state = Arc::new(S3State {
         gateway,
         access,
-        buckets: Mutex::new(HashMap::new()),
         requests_total_metric: requests_total,
         request_duration_metric: request_duration,
         peer_s3_addrs,
@@ -505,6 +501,11 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
         GatewayError::NamespaceNotFound(_) | GatewayError::AuthenticationFailed(_) => {
             no_such_bucket()
         }
+        GatewayError::OperationNotSupported(why) => s3_error_response(
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            &why,
+        ),
         other => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             other.to_string(),
@@ -1514,31 +1515,16 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
     let tenant_label = tenant_label(&caller);
     let peers = caller.redirects(&state.peer_s3_addrs);
 
-    // Existence check first — if the bucket name is already cached
-    // we never touch the namespace path. Scope the MutexGuard so it
-    // is dropped before any `.await` point.
-    {
-        let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-        if buckets.contains_key(&bucket) {
-            return s3_error_response(
-                StatusCode::CONFLICT,
-                "BucketAlreadyExists",
-                "The requested bucket name is not available.",
-            );
-        }
+    if !is_bucket_name(&bucket) {
+        let why = "The specified bucket is not valid.";
+        return s3_error_response(StatusCode::BAD_REQUEST, "InvalidBucketName", why);
     }
-
-    // Register the namespace BEFORE inserting into `state.buckets`.
-    // Original ordering (insert-then-ensure) leaked the bucket name on
-    // a partial `ensure_namespace` failure: the cached name made
-    // subsequent `create_bucket` short-circuit with `BucketAlreadyExists`
-    // while every `PutObject` against the same name 404'd because the
-    // namespace was never actually registered. Observed on the
-    // 2026-05-07 GCP compact run — `curl -sf … &` perf scripts ate
-    // the 404s and the bug looked like a perf measurement until a
-    // canary HEAD revealed empty objects.
     let ns_id = namespace_from_bucket(&bucket);
-    if let Err(e) = state.gateway.ensure_namespace(&caller.who, ns_id).await {
+    if let Err(e) = state
+        .gateway
+        .make_namespace(&caller.who, ns_id, &bucket)
+        .await
+    {
         return match e {
             GatewayError::LeaderUnavailable {
                 shard_id,
@@ -1566,64 +1552,65 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            // Another tenant has the name.
-            GatewayError::PreconditionFailed(_) => s3_error_response(
-                StatusCode::CONFLICT,
-                "BucketAlreadyExists",
-                "The requested bucket name is not available.",
-            ),
+            // Somebody has the name. Names that all tenants share cannot hide that.
+            // Whoever may know of the bucket is told whose it is: they may be trying
+            // again because they lost the answer.
+            GatewayError::PreconditionFailed(_) => {
+                let own = state.gateway.see_namespace(&caller.who, ns_id).await;
+                let (code, why) = if own.is_ok() {
+                    let why = "Your tenant has this bucket already.";
+                    ("BucketAlreadyOwnedByYou", why)
+                } else {
+                    let why = "The requested bucket name is not available.";
+                    ("BucketAlreadyExists", why)
+                };
+                s3_error_response(StatusCode::CONFLICT, code, why)
+            }
             other => gateway_error_fallback(other),
         };
     }
 
-    // Namespace is registered (locally + replicated). Now claim the
-    // name. Of two tenants that ask for it at once `ensure_namespace`
-    // refuses one; of two requests of one tenant the second gets 409.
-    let inserted = {
-        let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-        let place = buckets.entry(bucket);
-        let free = matches!(place, std::collections::hash_map::Entry::Vacant(_));
-        place.or_insert(caller.who.tenant());
-        free
-    };
-
-    if inserted {
-        StatusCode::OK.into_response()
-    } else {
-        s3_error_response(
-            StatusCode::CONFLICT,
-            "BucketAlreadyExists",
-            "The requested bucket name is not available.",
-        )
-    }
+    StatusCode::OK.into_response()
 }
 
-/// `DELETE /<bucket>` — delete a bucket. Returns 204 or 404.
+/// AWS's rules for a new bucket's name. One that exists under another name is served.
+fn is_bucket_name(name: &str) -> bool {
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes.iter().all(|c| plain(*c) || matches!(c, b'-' | b'.'))
+        && [bytes.first(), bytes.last()]
+            .into_iter()
+            .flatten()
+            .all(|c| plain(*c))
+        && !name.contains("..")
+}
+
+/// `DELETE /<bucket>`: whoever may is told that it is not built.
 async fn delete_bucket<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
     Extension(caller): Extension<Caller>,
     Path(bucket): Path<String>,
-) -> impl IntoResponse {
-    let mut buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
-        buckets.remove(&bucket);
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+) -> axum::response::Response {
+    let namespace = namespace_from_bucket(&bucket);
+    let removed = state.gateway.remove_namespace(&caller.who, namespace);
+    match removed.await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => gateway_error_fallback(e),
     }
 }
 
-/// `HEAD /<bucket>` — check bucket existence. Returns 200 or 404.
+/// `HEAD /<bucket>`: 200, 403 if the requester may not know more of it, or 404 if their
+/// tenant has none.
 async fn head_bucket<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
     Extension(caller): Extension<Caller>,
     Path(bucket): Path<String>,
-) -> impl IntoResponse {
-    let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-    if buckets.get(&bucket) == Some(&caller.who.tenant()) {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
+) -> axum::response::Response {
+    let namespace = namespace_from_bucket(&bucket);
+    match state.gateway.see_namespace(&caller.who, namespace).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => gateway_error_fallback(e),
     }
 }
 
@@ -1631,27 +1618,24 @@ async fn head_bucket<G: GatewayOps + Send + Sync + 'static>(
 async fn list_buckets<G: GatewayOps + Send + Sync + 'static>(
     State(state): State<Arc<S3State<G>>>,
     Extension(caller): Extension<Caller>,
-) -> impl IntoResponse {
-    let buckets = state.buckets.lock().lock_or_die("s3_server.buckets");
-
+) -> axum::response::Response {
+    let names = match state.gateway.namespace_names(&caller.who).await {
+        Ok(names) => names,
+        Err(e) => return gateway_error_fallback(e),
+    };
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <ListAllMyBucketsResult>\
          <Buckets>",
     );
-    let own = buckets
-        .iter()
-        .filter(|(_, owner)| **owner == caller.who.tenant());
-    let mut sorted: Vec<&String> = own.map(|(name, _)| name).collect();
-    sorted.sort();
-    for name in sorted {
+    for name in &names {
         xml.push_str("<Bucket><Name>");
         xml.push_str(&xml_text(name));
         xml.push_str("</Name></Bucket>");
     }
     xml.push_str("</Buckets></ListAllMyBucketsResult>");
 
-    (StatusCode::OK, [("content-type", "application/xml")], xml)
+    xml_response(xml)
 }
 
 async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
@@ -1660,13 +1644,21 @@ async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
     Path(bucket): Path<String>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if query.contains_key("location") {
-        // Without one it is the region that clients assume.
-        return xml_response(xml_result("LocationConstraint", &[]));
-    }
-    if query.contains_key("versioning") {
-        // Without a status there never were versions.
-        return xml_response(xml_result("VersioningConfiguration", &[]));
+    // Without a location it is the region that clients assume. Without a status there
+    // never were versions.
+    let of_the_bucket = [
+        ("location", "LocationConstraint"),
+        ("versioning", "VersioningConfiguration"),
+    ];
+    let of_the_bucket = of_the_bucket
+        .iter()
+        .find(|(asked, _)| query.contains_key(*asked));
+    if let Some((_, answer)) = of_the_bucket {
+        let namespace = namespace_from_bucket(&bucket);
+        return match state.gateway.see_namespace(&caller.who, namespace).await {
+            Ok(()) => xml_response(xml_result(answer, &[])),
+            Err(e) => gateway_error_fallback(e),
+        };
     }
     let listing = match crate::s3_list::Listing::new(&bucket, query) {
         Ok(listing) => listing,
@@ -2108,10 +2100,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn delete_bucket_returns_204() {
+    async fn a_new_bucket_has_a_name_as_aws_has_them() {
+        let app = test_router();
+        let long = |n| "a".repeat(n);
+        let status = |name: String| {
+            let req = Request::put(format!("/{name}"))
+                .body(Body::empty())
+                .unwrap();
+            let answer = app.clone().oneshot(req);
+            async move { answer.await.unwrap().status() }
+        };
+        for good in ["abc", "2026.runs-a", &long(63)] {
+            assert_eq!(status(good.to_owned()).await, StatusCode::OK, "{good}");
+        }
+        for bad in [
+            "ab",
+            &long(64),
+            "Runs",
+            "my_runs",
+            "-ab",
+            "ab.",
+            "a..b",
+            "a%20b",
+        ] {
+            let told = status(bad.to_owned()).await;
+            assert_eq!(told, StatusCode::BAD_REQUEST, "{bad}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bucket_is_not_said_to_be_removed() {
         let app = test_router();
 
-        // Create, then delete.
         let req = Request::builder()
             .method("PUT")
             .uri("/del-bucket")
@@ -2124,8 +2144,12 @@ mod tests {
             .uri("/del-bucket")
             .body(Body::empty())
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        // It is still there.
+        let head = Request::head("/del-bucket").body(Body::empty()).unwrap();
+        let head = app.clone().oneshot(head).await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2839,10 +2863,11 @@ mod tests {
                 leader_node_id: self.leader_node_id,
             })
         }
-        async fn ensure_namespace(
+        async fn make_namespace(
             &self,
             _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
+            _name: &str,
         ) -> Result<(), crate::error::GatewayError> {
             Ok(())
         }
@@ -2956,7 +2981,7 @@ mod tests {
     // `GatewayError::LeaderUnavailable` / `GatewayError::ForwardToLeader`.
     // The other mutation paths (`delete_or_abort`, `post_multipart`'s
     // `complete_multipart_upload` and `create_multipart_upload` branches,
-    // and `create_bucket`'s `ensure_namespace`) collapsed all errors to
+    // and `create_bucket`'s `make_namespace`) collapsed all errors to
     // 500. These RED tests assert the same 307 contract on each verb;
     // they fail until the corresponding match arms are added to the
     // handlers.
@@ -3015,10 +3040,11 @@ mod tests {
                 uuid::Uuid::from_u128(42),
             )))
         }
-        async fn ensure_namespace(
+        async fn make_namespace(
             &self,
             _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
+            _name: &str,
         ) -> Result<(), crate::error::GatewayError> {
             Err(GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
@@ -3102,10 +3128,11 @@ mod tests {
                 uuid::Uuid::from_u128(42),
             )))
         }
-        async fn ensure_namespace(
+        async fn make_namespace(
             &self,
             _who: &kiseki_common::rights::Requester,
             _namespace_id: kiseki_common::ids::NamespaceId,
+            _name: &str,
         ) -> Result<(), crate::error::GatewayError> {
             Err(GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
@@ -3305,7 +3332,7 @@ mod tests {
     // ----- create_bucket -----
 
     /// PUT /bucket against a follower (`CreateBucket` →
-    /// `ensure_namespace`) must emit 307 when `ensure_namespace`
+    /// `make_namespace`) must emit 307 when `make_namespace`
     /// surfaces `ForwardToLeader`.
     #[tokio::test(flavor = "multi_thread")]
     async fn create_bucket_forward_to_leader_emits_307() {
@@ -3331,7 +3358,7 @@ mod tests {
     }
 
     /// PUT /bucket against a follower must emit 307 when
-    /// `ensure_namespace` surfaces `LeaderUnavailable`.
+    /// `make_namespace` surfaces `LeaderUnavailable`.
     #[tokio::test(flavor = "multi_thread")]
     async fn create_bucket_leader_unavailable_emits_307() {
         let app = build_stub_app_leader_unavailable(None);
@@ -3495,6 +3522,7 @@ mod tests {
                 }
             }
             assert_eq!(send("GET", "/b".into()).await, want, "{verdict:?}: list");
+            assert_eq!(send("GET", "/".into()).await, want, "{verdict:?}: buckets");
             if verdict == DeltaCodecError::KeyUnavailable {
                 let refused = gw.complete_multipart(&upload, Some("mp")).await;
                 assert!(

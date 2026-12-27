@@ -1,0 +1,11 @@
+--- a/crates/kiseki-server/src/cluster_control/rights.rs
++++ b/crates/kiseki-server/src/cluster_control/rights.rs
+@@ -207,7 +207,7 @@
+             });
+             match opened {
+                 Ok(namespace) => namespaces.push(namespace),
+-                Err(e) => drop(unavailable(tenant, Some(id), e)),
++                Err(e) => return Err(unavailable(tenant, Some(id), e)),
+             }
+         }
+         Ok(namespaces)
