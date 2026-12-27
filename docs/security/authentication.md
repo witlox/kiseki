@@ -190,7 +190,8 @@ Kerberos (RPCSEC_GSS) is not a credential of the specification.
 ([`kiseki-admin identity-provider`](../api/cli.md#identity-provider)). The native API takes
 their tokens, beside the tenant's certificate: over gRPC as `authorization: Bearer <token>`,
 over framed TCP in a frame of its own (`show_token`). A token that does not hold is refused
-with "unauthenticated". No client of Kiseki sends one yet, and S3 and NFS take none.
+with "unauthenticated". A mount sends the one in its token file
+([Who the mount is](../guide/fuse-mount.md#who-the-mount-is)). S3 and NFS take none yet.
 
 > **Warning — inside a tenant nobody is told apart.** Every operation asks for
 > rights that the tenant's admin sets

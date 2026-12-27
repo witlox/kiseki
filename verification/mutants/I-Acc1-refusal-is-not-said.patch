@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -243,7 +243,7 @@
+     fn note_refusal(&self, status: WireStatus, reason: &str) {
+         let Some(tokens) = &self.tokens else { return };
+         let turn = tokens.turn();
+-        if status == WireStatus::Unauthenticated
++        if status == WireStatus::Ok
+             && self.refused.swap(turn, Ordering::Relaxed) != turn
+         {
+             tracing::error!(reason, ?tokens, "the cluster refuses this client's token");

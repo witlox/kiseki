@@ -64,7 +64,9 @@ LISTENERS = {
     "crates/kiseki-gateway/src/s3_identity.rs": 3,
     "crates/kiseki-gateway/src/nfs_server.rs": 1,
     "crates/kiseki-gateway/src/pnfs_ds_server.rs": 1,
-    "crates/kiseki-gateway/src/native/server.rs": 3,
+    # The fourth has no identity: whoever's certificate holds hears that the tenant's keys
+    # were destroyed, and nothing else (I-CC12).
+    "crates/kiseki-gateway/src/native/server.rs": 4,
     # The tenant's admin, by the certificate.
     "crates/kiseki-control/src/grpc/authz.rs": 1,
 }

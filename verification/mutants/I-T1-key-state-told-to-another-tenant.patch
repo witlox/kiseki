@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1549,7 +1549,7 @@
+             Err(refused) => {
+                 let own = still_valid(principal)
+                     .and_then(|()| enforce_san_payload_tenant_match(principal, &tenant));
+-                if own.is_err() {
++                if own.is_err() && principal.token().is_none() {
+                     return Err(refused);
+                 }
+                 let nobody = Requester::unidentified(tenant);

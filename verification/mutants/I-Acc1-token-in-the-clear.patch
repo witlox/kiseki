@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/bin/kiseki_client.rs
++++ b/crates/kiseki-client/src/bin/kiseki_client.rs
+@@ -422,7 +422,7 @@
+         })
+     };
+     #[cfg(all(feature = "fuse", feature = "native"))]
+-    if token.is_some() && tls.is_none() {
++    if token.is_none() && tls.is_none() {
+         eprintln!(
+             "Error: --token-file needs TLS (--ca, --cert, --key): whoever sees a token can use it"
+         );

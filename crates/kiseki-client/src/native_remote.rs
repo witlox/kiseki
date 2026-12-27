@@ -26,7 +26,7 @@
 
 #![cfg(feature = "native")]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
@@ -35,8 +35,11 @@ use kiseki_gateway::ops::{
     GatewayOps, ReadRequest, ReadResponse, TenantKeyState, WriteRequest, WriteResponse,
 };
 
+use kiseki_proto::native_contract::wire_tcp_framed::WireStatus;
+
 use crate::native::{TcpFramedClient, TcpFramedClientError};
 use crate::posix::{CallError, PosixServer};
+use crate::token_file::TokenFile;
 
 /// Network-attached `GatewayOps` impl driving the ADR-042 TCP-framed
 /// native binding. Holds a pool of independent connections so
@@ -63,6 +66,11 @@ pub struct NativeRemoteGateway {
     /// hash to slot 0. `Arc`-wrapped so cheap clones share the
     /// counter.
     next: Arc<AtomicUsize>,
+    /// Who this client says it is. Without it, nobody (ADR-059 D3).
+    tokens: Option<Arc<TokenFile>>,
+    /// The turn of the last token that was refused, so that each is told of
+    /// once.
+    refused: Arc<AtomicU64>,
 }
 
 type Connecting = std::pin::Pin<
@@ -85,6 +93,8 @@ impl Clone for NativeRemoteGateway {
             slots: Arc::clone(&self.slots),
             connect: Arc::clone(&self.connect),
             next: Arc::clone(&self.next),
+            tokens: self.tokens.clone(),
+            refused: Arc::clone(&self.refused),
         }
     }
 }
@@ -116,12 +126,16 @@ impl NativeRemoteGateway {
     ) -> std::io::Result<Self> {
         let connect: Connect =
             Arc::new(move || Box::pin(TcpFramedClient::connect_plaintext(addr.clone())));
-        Self::connect(connect, pool).await
+        Self::connect(connect, pool, None).await
     }
 
     /// As [`Self::connect_plaintext`], over TLS. The certificate has to be
     /// `tenant`'s, now and at each later connection. `addr` is `host:port`;
     /// the server's certificate has to name that host and be a storage node's.
+    ///
+    /// With `tokens` the requests are those of the identity they name, which
+    /// is a secret as long as the token holds, so there is no such thing
+    /// without TLS.
     ///
     /// # Errors
     /// As [`Self::connect_plaintext`]; also if a file cannot be used, or the
@@ -131,6 +145,7 @@ impl NativeRemoteGateway {
         files: crate::tls_files::TlsFiles,
         tenant: OrgId,
         pool: usize,
+        tokens: Option<Arc<TokenFile>>,
     ) -> std::io::Result<Self> {
         let files = crate::tls_files::Reader::new(files, tenant);
         let connect: Connect = Arc::new(move || {
@@ -143,22 +158,32 @@ impl NativeRemoteGateway {
                 Ok(client)
             })
         });
-        Self::connect(connect, pool).await
+        Self::connect(connect, pool, tokens).await
     }
 
     /// Whether the server takes requests on these connections. With TLS the
     /// client is connected before the server has judged its certificate.
     ///
-    /// What the answer says does not matter, and none within ten seconds is
-    /// no refusal: the server may be waiting for a key server that is down.
+    /// What the answer says does not matter, except that whoever says who it is
+    /// has to be believed; and none within ten seconds is no refusal: the
+    /// server may be waiting for a key server that is down.
     ///
     /// # Errors
-    /// The server closed the connection.
+    /// The server closed the connection, or does not take the token.
     pub async fn accepted(&self, tenant: OrgId) -> std::io::Result<()> {
         let meta = Self::key_state_request(tenant);
         let client = self.pick().await.map_err(std::io::Error::other)?;
         let answer = client.call_ok("get_tenant_key_state", meta, Vec::new());
         match tokio::time::timeout(ACCEPT_WAIT, answer).await {
+            Ok(Err(TcpFramedClientError::ServerError { status, reason }))
+                if status == WireStatus::Unauthenticated && self.tokens.is_some() =>
+            {
+                let why = format!("the token is refused: {reason}");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    why,
+                ))
+            }
             Ok(Ok(_) | Err(TcpFramedClientError::ServerError { .. })) | Err(_) => Ok(()),
             Ok(Err(e)) => Err(std::io::Error::other(format!("no answer: {e}"))),
         }
@@ -173,7 +198,11 @@ impl NativeRemoteGateway {
         postcard::to_allocvec(&req).expect("a text can be encoded")
     }
 
-    async fn connect(connect: Connect, pool: usize) -> std::io::Result<Self> {
+    async fn connect(
+        connect: Connect,
+        pool: usize,
+        tokens: Option<Arc<TokenFile>>,
+    ) -> std::io::Result<Self> {
         let pool = pool.max(1);
         let mut slots = Vec::with_capacity(pool);
         for _ in 0..pool {
@@ -187,12 +216,43 @@ impl NativeRemoteGateway {
             slots: slots.into(),
             connect,
             next: Arc::new(AtomicUsize::new(0)),
+            tokens,
+            refused: Arc::default(),
         })
+    }
+
+    /// The next connection of the pool, on which the server knows who asks.
+    async fn pick(&self) -> Result<Arc<TcpFramedClient>, GatewayError> {
+        let client = self.connection().await?;
+        if let Some(tokens) = &self.tokens {
+            // The server only takes note of it, so one that is slow with this is gone.
+            let shown = tokio::time::timeout(ACCEPT_WAIT, client.show(tokens)).await;
+            let shown = shown.unwrap_or_else(|_| {
+                client.give_up();
+                Err(TcpFramedClientError::ConnectionClosed)
+            });
+            shown.map_err(|e| {
+                GatewayError::ServiceUnavailable(format!("the token could not be shown: {e}"))
+            })?;
+        }
+        Ok(client)
+    }
+
+    /// Says once for each token that the cluster refuses it. Until the file has
+    /// another one, everything is refused.
+    fn note_refusal(&self, status: WireStatus, reason: &str) {
+        let Some(tokens) = &self.tokens else { return };
+        let turn = tokens.turn();
+        if status == WireStatus::Unauthenticated
+            && self.refused.swap(turn, Ordering::Relaxed) != turn
+        {
+            tracing::error!(reason, ?tokens, "the cluster refuses this client's token");
+        }
     }
 
     /// The next connection of the pool, opened anew if it has died or its
     /// certificate is about to expire.
-    async fn pick(&self) -> Result<Arc<TcpFramedClient>, GatewayError> {
+    async fn connection(&self) -> Result<Arc<TcpFramedClient>, GatewayError> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let slot = &self.slots[idx];
         let usable = || {
@@ -303,6 +363,7 @@ impl PosixServer for NativeRemoteGateway {
         std::mem::forget(given_up);
         answer.map_err(|e| match e {
             TcpFramedClientError::ServerError { status, reason } => {
+                self.note_refusal(status, &reason);
                 CallError::refused(status, &reason)
             }
             TcpFramedClientError::NotSent => CallError::NotSent,
@@ -561,5 +622,65 @@ mod tests {
             let end = tokio::time::timeout(std::time::Duration::from_millis(500), end).await;
             assert_eq!(end.is_ok(), closes, "{verb}");
         }
+    }
+
+    /// The server took the connection and says nothing any more. Whoever waits for its
+    /// token to be shown there is told, and the next one has another connection.
+    #[tokio::test]
+    async fn a_server_that_does_not_take_the_token_is_given_up() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let connect: Connect = Arc::new(move || Box::pin(TcpFramedClient::connect_plaintext(addr)));
+        let tokens = crate::token_file::tests::held(&crate::token_file::tests::of("alice", "one"));
+        let client = NativeRemoteGateway::connect(connect, 1, Some(Arc::new(tokens)));
+        let client = client.await.unwrap();
+        let _there = server.accept().await.unwrap();
+        let was = client.connection().await.unwrap();
+        tokio::time::pause();
+        let told = tokio::time::timeout(2 * ACCEPT_WAIT, client.pick()).await;
+        assert!(matches!(told, Ok(Err(GatewayError::ServiceUnavailable(_)))));
+        assert!(!was.is_usable());
+        assert!(!Arc::ptr_eq(&was, &client.connection().await.unwrap()));
+    }
+
+    /// Whoever runs the mount learns why it refuses everything, once for each token.
+    #[tokio::test]
+    async fn a_refused_token_is_said_once() {
+        #[derive(Clone, Default)]
+        struct Said(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl std::io::Write for Said {
+            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(line);
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let connect: Connect = Arc::new(move || Box::pin(TcpFramedClient::connect_plaintext(addr)));
+        let text = crate::token_file::tests::of("alice", "one");
+        let tokens = Arc::new(crate::token_file::tests::held(&text));
+        let client = NativeRemoteGateway::connect(connect, 1, Some(Arc::clone(&tokens)));
+        let client = client.await.unwrap();
+
+        let said = Said::default();
+        let into = said.clone();
+        let log = tracing_subscriber::fmt().with_writer(move || into.clone());
+        let _log = tracing::subscriber::set_default(log.finish());
+        let lines = || {
+            let said = String::from_utf8(said.0.lock().clone()).unwrap();
+            assert!(!said.contains(&text) && !said.contains("alice"), "{said}");
+            said.matches("it has expired").count()
+        };
+        client.note_refusal(WireStatus::PermissionDenied, "it has expired");
+        assert_eq!(lines(), 0, "that is not about the token");
+        client.note_refusal(WireStatus::Unauthenticated, "it has expired");
+        client.note_refusal(WireStatus::Unauthenticated, "it has expired");
+        assert_eq!(lines(), 1);
+        tokens.becomes(&crate::token_file::tests::of("alice", "two"), 2);
+        client.note_refusal(WireStatus::Unauthenticated, "it has expired");
+        assert_eq!(lines(), 2);
     }
 }

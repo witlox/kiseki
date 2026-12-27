@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -226,7 +226,7 @@
+         let client = self.connection().await?;
+         if let Some(tokens) = &self.tokens {
+             // The server only takes note of it, so one that is slow with this is gone.
+-            let shown = tokio::time::timeout(ACCEPT_WAIT, client.show(tokens)).await;
++            let shown = tokio::time::timeout(100 * ACCEPT_WAIT, client.show(tokens)).await;
+             let shown = shown.unwrap_or_else(|_| {
+                 client.give_up();
+                 Err(TcpFramedClientError::ConnectionClosed)

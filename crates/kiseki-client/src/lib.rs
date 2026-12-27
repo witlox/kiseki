@@ -51,6 +51,8 @@ pub mod native;
 pub mod native_remote;
 #[cfg(feature = "native")]
 pub mod tls_files;
+#[cfg(feature = "native")]
+pub mod token_file;
 
 /// Bench driver — drives PUT/GET against an externally-running
 /// kiseki cluster. The `kiseki-client bench` subcommand uses this

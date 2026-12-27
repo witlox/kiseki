@@ -22,11 +22,14 @@ use std::time::{Duration, SystemTime};
 
 use dashmap::DashMap;
 use kiseki_proto::native_contract::wire_tcp_framed::{
-    build_request_header, decode_response_frame, validate_frame_length, WireDecodeError, WireStatus,
+    build_request_header, decode_response_frame, validate_frame_length, WireDecodeError,
+    WireStatus, VERB_SHOW_TOKEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
+
+use crate::token_file::TokenFile;
 
 /// Bound the TCP connect so an unreachable or firewall-dropped peer
 /// fails fast with a clear `TimedOut` error instead of blocking for
@@ -139,6 +142,11 @@ pub struct TcpFramedClient {
     given_up: tokio::sync::Notify,
     /// Reader task handle. Aborted on drop.
     reader_task: JoinHandle<()>,
+    /// The turn of the token that the server has for this connection, 0 if
+    /// none.
+    shown: AtomicU64,
+    /// One token at a time, so that the last one shown is the one in `shown`.
+    showing: AsyncMutex<()>,
     /// See [`Self::renew_at`].
     renew_at: OnceLock<SystemTime>,
 }
@@ -198,6 +206,8 @@ impl TcpFramedClient {
             given_up: tokio::sync::Notify::new(),
             dead,
             reader_task,
+            shown: AtomicU64::new(0),
+            showing: AsyncMutex::new(()),
             renew_at: OnceLock::new(),
         })
     }
@@ -356,6 +366,26 @@ impl TcpFramedClient {
             .await
             .map_err(|_| TcpFramedClientError::ConnectionClosed)?;
         Ok((status, meta, bulk))
+    }
+
+    /// Have the server take what is sent after this for the requests of whoever
+    /// `tokens` is of now. Sends nothing if it does already.
+    ///
+    /// # Errors
+    /// As [`Self::call_ok`]. That the token does not hold is not one of them:
+    /// each request is told so.
+    pub(crate) async fn show(&self, tokens: &TokenFile) -> Result<(), TcpFramedClientError> {
+        if self.shown.load(Ordering::Acquire) == tokens.turn() {
+            return Ok(());
+        }
+        let _one = self.showing.lock().await;
+        let token = tokens.now();
+        if self.shown.load(Ordering::Acquire) != token.turn() {
+            let text = token.text().as_bytes().to_vec();
+            self.call_ok(VERB_SHOW_TOKEN, Vec::new(), text).await?;
+            self.shown.store(token.turn(), Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Convenience: like [`call`] but maps non-Ok statuses to
@@ -612,6 +642,35 @@ mod tests {
     }
 
     /// `call_ok` happy path returns the payload directly.
+    /// I-Acc1: a connection outlives a token, and the server ends what the old
+    /// one vouched for when its time is over.
+    #[tokio::test]
+    async fn a_renewed_token_is_shown_on_an_open_connection() {
+        use crate::token_file::tests::{held, of};
+        use kiseki_proto::native_contract::wire_tcp_framed::encode_response_frame;
+        let (client_side, mut server_side) = duplex(4096);
+        let client = TcpFramedClient::from_stream(client_side);
+        let server = tokio::spawn(async move {
+            let mut shown = Vec::new();
+            for _ in 0..2 {
+                let (id, verb, _, token) = read_v3_request(&mut server_side).await;
+                assert_eq!(verb, VERB_SHOW_TOKEN);
+                shown.push(String::from_utf8(token).unwrap());
+                let answer = encode_response_frame(WireStatus::Ok, id, &[], &[]).unwrap();
+                server_side.write_all(&answer).await.unwrap();
+            }
+            shown
+        });
+        let tokens = held(&of("alice", "one"));
+        client.show(&tokens).await.unwrap();
+        client.show(&tokens).await.unwrap();
+        tokens.becomes(&of("alice", "two"), 2);
+        client.show(&tokens).await.unwrap();
+        let shown = tokio::time::timeout(Duration::from_secs(5), server).await;
+        let shown = shown.expect("the new one is not shown").unwrap();
+        assert_eq!(shown, [of("alice", "one"), of("alice", "two")]);
+    }
+
     #[tokio::test]
     async fn call_ok_returns_payload_on_success() {
         use kiseki_proto::native_contract::wire_tcp_framed::encode_response_frame;

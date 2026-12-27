@@ -1539,6 +1539,8 @@ mod tests {
         /// The next answer to this verb is lost, and this runs then.
         #[allow(clippy::type_complexity)]
         lost: Mutex<Option<(&'static str, Box<dyn FnOnce() + Send>)>>,
+        /// The server does not believe the client the next time that it asks for these.
+        lapsed: Mutex<Vec<&'static str>>,
     }
 
     impl Asked {
@@ -1590,6 +1592,14 @@ mod tests {
             self.asked.verbs.lock().unwrap().push(verb);
             while *self.asked.held.lock().unwrap() == Some(verb) {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let lapsed = {
+                let mut lapsed = self.asked.lapsed.lock().unwrap();
+                let at = lapsed.iter().position(|v| *v == verb);
+                at.map(|at| lapsed.remove(at)).is_some()
+            };
+            if lapsed {
+                return Err(CallError::NotBelieved);
             }
             let at_most = *self.asked.at_most.lock().unwrap();
             if let Some(most) = at_most.filter(|_| verb == "read") {
@@ -1886,6 +1896,29 @@ mod tests {
         assert_eq!(asked.count("unlink"), 2);
         assert_eq!(asked.count("rename_within_shard"), 2);
         assert_eq!(asked.count("rmdir"), 1);
+    }
+
+    /// I-Acc1: a token can run out a moment before the next one is there. A program
+    /// that was told that it has written does not lose that; what is asked anew is
+    /// refused at once.
+    #[test]
+    fn a_write_waits_for_the_next_token() {
+        let gateway = gateway(false);
+        let (a, asked) = spied_on(Arc::clone(&gateway));
+        let f = a.create("f", Vec::new()).unwrap();
+        // In two parts, so that it is not on disk with the write alone.
+        a.write_by(f, a.handle(), Some(0), b"one").unwrap();
+        a.write_by(f, a.handle(), Some(9), b"two").unwrap();
+        *asked.lapsed.lock().unwrap() = vec!["write", "write", "fsync"];
+        a.fsync(f).unwrap();
+        assert!(asked.lapsed.lock().unwrap().is_empty());
+        let there = mount(&gateway);
+        let g = there.lookup("f").unwrap().ino;
+        assert_eq!(there.read(g, 0, 64).unwrap(), b"one\0\0\0\0\0\0two");
+
+        *asked.lapsed.lock().unwrap() = vec!["lookup", "path_lookup", "mkdir"];
+        assert_eq!(a.mkdir("d").unwrap_err(), libc::EACCES);
+        assert_eq!(asked.count("mkdir"), 1);
     }
 
     /// The same for a file that is cut: another client has written to it since.

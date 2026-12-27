@@ -21,6 +21,9 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tonic::Code;
 
+use super::client_mount::{
+    in_memory, mount_showing, on_mount, when_program_writes_on, ClientMount, CONTENT,
+};
 use super::mtls_certs::{MtlsCerts, TenantClientCert};
 use super::native_gateway::{ctrl, dial_node, ns_id};
 use super::s3_keys::{cluster, identity_provider, rights_file, set_rights, NODES, PROVIDER};
@@ -67,6 +70,8 @@ impl Signer {
 pub struct People {
     provider: Option<Signer>,
     alice: String,
+    /// Where Alice's mount reads her token.
+    file: Option<tempfile::NamedTempFile>,
 }
 
 /// What somebody who asks for the bucket's object `k` is told.
@@ -251,7 +256,7 @@ async fn when_alice(w: &mut KisekiWorld) {
     for who in [format!("{PROVIDER}#alice"), admin] {
         let _ = writeln!(
             entries,
-            "allow identity:{who} pass,read this,files,directories"
+            "allow identity:{who} pass,read,write,add this,files,directories"
         );
     }
     set_rights(w, &entries);
@@ -297,4 +302,143 @@ async fn then_ended(w: &mut KisekiWorld) {
     let provider = w.people.provider.as_ref().expect("a provider");
     let later = provider.token("alice");
     everywhere(w, Some(&later), Told::Served, COUNTS).await;
+}
+
+/// How long a mount may go on with the token that its file had.
+const READ_AGAIN: Duration = Duration::from_secs(12);
+
+/// What a program is told that reads `k` on a mount.
+async fn read_on(dir: std::path::PathBuf) -> Result<Vec<u8>, std::io::ErrorKind> {
+    let read = on_mount(move || std::fs::read(dir.join("k"))).await;
+    read.map_err(|e| e.kind())
+}
+
+/// The file of a mount has a new token, as the program that renews it would write it.
+fn renew(file: &std::path::Path, token: &str) {
+    let new = file.with_extension("new");
+    std::fs::write(&new, token).expect("written");
+    std::fs::rename(new, file).expect("renamed");
+}
+
+async fn mount_with(w: &KisekiWorld, token: Option<&std::path::Path>) -> ClientMount {
+    let tenant = w.s3_keys.keys[0].tenant.parse().expect("a UUID");
+    let mounted = mount_showing(w, 1, tenant, &w.s3_keys.bucket, token).await;
+    mounted.unwrap_or_else(|why| panic!("no mount: {why}"))
+}
+
+#[then("a mount with Alice's token reads the object, and one with Bob's or with none does not")]
+async fn then_mounts(w: &mut KisekiWorld) {
+    let provider = w.people.provider.as_ref().expect("a provider");
+    let bobs = rights_file(&provider.token("bob"));
+    for token in [Some(bobs.path()), None] {
+        let theirs = mount_with(w, token).await;
+        let told = read_on(theirs.path()).await;
+        assert_eq!(told, Err(std::io::ErrorKind::PermissionDenied), "{token:?}");
+    }
+    let forged = rights_file(&Signer::new().token("alice"));
+    let tenant = w.s3_keys.keys[0].tenant.parse().expect("a UUID");
+    let mounted = mount_showing(w, 1, tenant, &w.s3_keys.bucket, Some(forged.path())).await;
+    let why = mounted
+        .err()
+        .expect("mounted with a token that does not hold");
+    assert!(why.contains("the token is refused"), "{why}");
+
+    let file = rights_file(&w.people.alice);
+    let mount = mount_with(w, Some(file.path())).await;
+    read_on(mount.path()).await.expect("Alice may read it");
+    w.client_mounts = vec![mount];
+    w.people.file = Some(file);
+}
+
+#[when("Bob's token is put in the file of Alice's mount")]
+async fn when_bobs_token(w: &mut KisekiWorld) {
+    let provider = w.people.provider.as_ref().expect("a provider");
+    let file = w.people.file.as_ref().expect("a token file");
+    renew(file.path(), &provider.token("bob"));
+}
+
+#[then("that mount goes on as Alice")]
+async fn then_still_alice(w: &mut KisekiWorld) {
+    tokio::time::sleep(READ_AGAIN).await;
+    read_on(w.client_mounts[0].path())
+        .await
+        .expect("it is Alice's mount");
+}
+
+#[then("within 60 seconds the mount is refused, and goes on once its file has a new token")]
+async fn then_goes_on(w: &mut KisekiWorld) {
+    let until = Instant::now() + COUNTS;
+    let dir = w.client_mounts[0].path();
+    while read_on(dir.clone()).await != Err(std::io::ErrorKind::PermissionDenied) {
+        assert!(Instant::now() < until, "the mount reads on");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // What was issued up to 5 s after the end is ended with it.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let provider = w.people.provider.as_ref().expect("a provider");
+    let file = w.people.file.as_ref().expect("a token file");
+    renew(file.path(), &provider.token("alice"));
+    let until = Instant::now() + COUNTS;
+    while let Err(told) = read_on(dir.clone()).await {
+        assert!(Instant::now() < until, "still {told:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// How often this mount's client has what was written there in its memory.
+async fn content_in_client(mount: &ClientMount) -> usize {
+    let client = mount.process.id();
+    let [found, _] = on_mount(move || in_memory(client, [CONTENT; 2])).await;
+    found
+}
+
+#[when("a program has written what it has not synced there, and one on another mount of hers")]
+async fn when_unsynced(w: &mut KisekiWorld) {
+    // Before anything is written: a process that is started has a copy of each open file,
+    // and as it closes them the kernel has the client send what is not sent.
+    let file = w.people.file.as_ref().expect("a token file");
+    let other = mount_with(w, Some(file.path())).await;
+    w.client_mounts.push(other);
+    for _ in 0..w.client_mounts.len() {
+        when_program_writes_on(w).await;
+        // It writes on the first.
+        w.client_mounts.rotate_left(1);
+    }
+}
+
+#[when("the keys of that mount's tenant are destroyed")]
+async fn when_shredded(w: &mut KisekiWorld) {
+    for mount in &w.client_mounts {
+        let had = content_in_client(mount).await;
+        assert!(had > 0, "the search does not find what must be there");
+    }
+    let tenant = OrgId(w.s3_keys.keys[0].tenant.parse().expect("a UUID"));
+    let keyserver = cluster(w).keyserver();
+    let shredded = keyserver.shred_tenant_keys(tenant).await;
+    shredded.expect("ShredTenantKeys");
+}
+
+/// A mount that hears nothing of it keeps the content for 300 s. The first one that asks
+/// is told, and its node drops the tenant's key then: for the other one nobody has an
+/// identity in that tenant any more. That the content is gone is not enough: it may be
+/// gone for another reason.
+#[then("within 90 seconds neither mount's client has what was written, and both say why")]
+async fn then_wiped(w: &mut KisekiWorld) {
+    let start = Instant::now();
+    for mount in &mut w.client_mounts {
+        loop {
+            let has = content_in_client(mount).await;
+            let said = mount.said();
+            let ended = mount.process.try_wait().expect("the client's status");
+            assert!(ended.is_none(), "the client ended: {ended:?}: {said}");
+            if has == 0 && said.contains("its key is destroyed") {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "I-CC12: a client that shows a token has the content {has} times, and said: {said}"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 }

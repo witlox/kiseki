@@ -57,15 +57,21 @@ async fn when_disk_lost(w: &mut KisekiWorld, objects: usize) {
         .expect("replace the disk");
 }
 
-/// Node-2 knows no voters before a group has taken it in.
-#[then(regex = r"^every shard of the namespace has node-2 as a voter again within (\d+) seconds$")]
+/// Node-2 knows no voters before a group has taken it in. Every read asks the first shard
+/// and the control plane as well, whether there is such a namespace.
+#[then(
+    regex = r"^every shard that the namespace needs, and the control plane, has node-2 as a voter again within (\d+) seconds$"
+)]
 async fn then_votes_again(w: &mut KisekiWorld, secs: u64) {
     let ids = w.cluster.name_index_state["fwd_shard_ids"].clone();
     let port = cluster(w).node(LOST).ports.metrics;
     let http = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(secs);
-    for id in ids.split(',') {
-        let url = format!("http://127.0.0.1:{port}/cluster/shards/{id}/leader");
+    let first = super::multi_node_admin::bootstrap_shard_id_string();
+    let shards = ids.split(',').chain([first.as_str()]);
+    let groups = shards.map(|id| format!("cluster/shards/{id}/leader"));
+    for group in groups.chain(["admin/test/control/leader".to_owned()]) {
+        let url = format!("http://127.0.0.1:{port}/{group}");
         loop {
             let view: serde_json::Value = match http.get(&url).send().await {
                 Ok(r) => r.json().await.unwrap_or_default(),
@@ -75,7 +81,7 @@ async fn then_votes_again(w: &mut KisekiWorld, secs: u64) {
             if voters.contains(&LOST.into()) && voters.len() == 3 {
                 break;
             }
-            assert!(Instant::now() < deadline, "shard {id} on node-2: {view}");
+            assert!(Instant::now() < deadline, "{group} on node-2: {view}");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }

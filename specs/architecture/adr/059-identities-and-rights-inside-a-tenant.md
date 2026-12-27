@@ -181,6 +181,16 @@ before they are proposed to the control-plane group.
   reads the file again before the token expires. Every local user who reaches the
   mount acts as that identity, so a mount that others may use is a grant by whoever
   mounted it.
+- *As built* (step 4c): `kiseki-client mount --token-file`, only with TLS. The client reads
+  the file every 10 s and shows a new token on each connection before what comes after it. A
+  token of another issuer or subject is not taken, and the mount keeps the one it has. If
+  that does not hold any more, programs are told "permission denied". What a program has
+  written already waits up to 30 s for the next token. After 300 s without one that holds
+  the mount drops what it has read and answers with an I/O error (`I-CC12`), and opens again
+  within 30 s of a good token. That the tenant's keys were destroyed is told also to a client
+  whose token does not hold, by its certificate: nobody has an identity in such a tenant.
+- The client library sends no token over the gRPC binding yet. Nothing in the tree uses it
+  with a token, and a constructor that took any connection could send one in the clear.
 
 **NFS gets both** (owner, 2026-12-26): a certificate that is made from a token, as
 D4 makes a key, and Kerberos (RPCSEC_GSS). Both belong to the RPC layer, below the
@@ -808,6 +818,11 @@ from issuer and subject, and a mount of another identity does not open it. An op
 is asked of the server every time. Pages of a version that was read with a right may
 be shown to the same identity again without asking, until the file is opened anew
 (`I-Acc6`).
+
+*As built* (step 4c): no client keeps what a server sent on disk. A mount has no disk
+cache, and the cache of the C and Python clients is not connected to a server. The key per
+identity comes with the first cache that is. In memory a mount has one identity for as long
+as it lives, and its content goes with it.
 
 ## Steps
 

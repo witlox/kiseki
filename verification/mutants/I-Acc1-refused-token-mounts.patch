@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -176,7 +176,7 @@
+         let answer = client.call_ok("get_tenant_key_state", meta, Vec::new());
+         match tokio::time::timeout(ACCEPT_WAIT, answer).await {
+             Ok(Err(TcpFramedClientError::ServerError { status, reason }))
+-                if status == WireStatus::Unauthenticated && self.tokens.is_some() =>
++                if status == WireStatus::Unauthenticated && self.tokens.is_none() =>
+             {
+                 let why = format!("the token is refused: {reason}");
+                 Err(std::io::Error::new(

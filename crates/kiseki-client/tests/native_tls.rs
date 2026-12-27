@@ -3,11 +3,14 @@
 //! signs the nodes' certificates and the tenants', so the client has to tell
 //! them apart.
 
+#[cfg(feature = "fuse")]
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kiseki_client::native_remote::NativeRemoteGateway;
 use kiseki_client::tls_files::TlsFiles;
+use kiseki_client::token_file::TokenFile;
 use kiseki_common::ids::OrgId;
 use kiseki_gateway::native::san_interceptor::extract_canonical_tenant_san;
 use kiseki_transport::config::TlsConfig;
@@ -112,7 +115,7 @@ impl Ca {
 
 async fn connect(addr: &str, files: TlsFiles) -> std::io::Result<NativeRemoteGateway> {
     let one = OrgId(uuid::Uuid::from_u128(1));
-    let connecting = NativeRemoteGateway::connect_tls(addr.to_owned(), files, one, 1);
+    let connecting = NativeRemoteGateway::connect_tls(addr.to_owned(), files, one, 1, None);
     tokio::time::timeout(Duration::from_secs(5), connecting)
         .await
         .expect("an answer")
@@ -261,6 +264,117 @@ async fn a_server_that_is_slow_to_answer_has_accepted() {
     gw.accepted(one).await.expect("silence is no refusal");
 }
 
+/// A server that writes down each request: its connection, its verb and, if it
+/// shows one, its token. It takes the token "….good" only.
+async fn listens(ca: &Ca) -> (String, mpsc::UnboundedReceiver<(usize, String, String)>) {
+    use kiseki_proto::native_contract::wire_tcp_framed as wire;
+    use kiseki_proto::v1::native::{GetTenantKeyStateResponse, TenantKeyState};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (cert, key) = ca.sign(NODE, "127.0.0.1");
+    let config =
+        TlsConfig::server_config(ca.pem.as_bytes(), cert.as_bytes(), key.as_bytes()).unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (said, requests) = mpsc::unbounded_channel();
+    let healthy = GetTenantKeyStateResponse {
+        state: TenantKeyState::Healthy as i32,
+        age_ms: 0,
+    };
+    let healthy = postcard::to_allocvec(&healthy).unwrap();
+    tokio::spawn(async move {
+        let mut nth = 0;
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            nth += 1;
+            let mut conn = tls.accept(tcp).await.unwrap();
+            let (said, healthy) = (said.clone(), healthy.clone());
+            tokio::spawn(async move {
+                let mut holds = true;
+                while let Ok(length) = conn.read_u32().await {
+                    let mut body = vec![0; length as usize];
+                    conn.read_exact(&mut body).await.unwrap();
+                    let asked = wire::decode_request_frame(&body).unwrap();
+                    let shown = String::from_utf8(asked.bulk.to_vec()).unwrap();
+                    let verb = asked.verb_tag.to_owned();
+                    let (status, meta) = match verb.as_str() {
+                        wire::VERB_SHOW_TOKEN => {
+                            holds = shown.rsplit('.').next() == Some("good");
+                            (wire::WireStatus::Ok, Vec::new())
+                        }
+                        _ if holds => (wire::WireStatus::Ok, healthy.clone()),
+                        _ => (wire::WireStatus::Unauthenticated, b"expired".to_vec()),
+                    };
+                    let answer =
+                        wire::encode_response_frame(status, asked.request_id, &meta, &[]).unwrap();
+                    let _ = said.send((nth, verb, shown));
+                    conn.write_all(&answer).await.unwrap();
+                }
+            });
+        }
+    });
+    (addr, requests)
+}
+
+/// What Alice's provider signs, or does not.
+fn token(signature: &str) -> String {
+    use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD};
+    let says = BASE64_URL_SAFE_NO_PAD.encode(r#"{"iss":"https://idp.example","sub":"alice"}"#);
+    format!("e30.{says}.{signature}")
+}
+
+/// I-Acc1: a request that went out before the server knows who sends it would
+/// be judged as anyone's.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_connection_shows_the_token_before_anything_else() {
+    let ca = Ca::new();
+    let (node, mut requests) = listens(&ca).await;
+    let file = ca.dir.path().join("token");
+    std::fs::write(&file, token("good")).unwrap();
+    let tokens = TokenFile::open(file).await.unwrap();
+    let one = OrgId(uuid::Uuid::from_u128(1));
+    let gw = NativeRemoteGateway::connect_tls(node, ca.files(ONE), one, 2, Some(tokens));
+    let gw = gw.await.unwrap();
+    let mut said = Vec::new();
+    for _ in 0..4 {
+        gw.accepted(one).await.unwrap();
+    }
+    while let Ok(request) = requests.try_recv() {
+        said.push(request);
+    }
+    for connection in 1..=2 {
+        let of_it: Vec<_> = said.iter().filter(|(nth, ..)| *nth == connection).collect();
+        let verbs: Vec<_> = of_it.iter().map(|(_, verb, _)| verb.as_str()).collect();
+        let asks = "get_tenant_key_state";
+        assert_eq!(verbs, ["show_token", asks, asks], "once is enough");
+        assert_eq!(of_it[0].2, token("good"));
+    }
+    // A connection that is opened later knows no more than the first ones.
+    kiseki_client::posix::PosixServer::let_go(&gw);
+    gw.accepted(one).await.unwrap();
+    assert_eq!(requests.recv().await.unwrap().1, "show_token");
+}
+
+/// Whoever is not believed gets no mount that then refuses everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_is_refused_is_said_at_the_start() {
+    use kiseki_client::posix::{CallError, PosixServer as _};
+    let ca = Ca::new();
+    let (node, _requests) = listens(&ca).await;
+    let file = ca.dir.path().join("token");
+    std::fs::write(&file, token("bad")).unwrap();
+    let tokens = TokenFile::open(file).await.unwrap();
+    let one = OrgId(uuid::Uuid::from_u128(1));
+    let gw = NativeRemoteGateway::connect_tls(node, ca.files(ONE), one, 1, Some(tokens));
+    let gw = gw.await.unwrap();
+    let why = gw.accepted(one).await.unwrap_err();
+    assert_eq!(why.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(why.to_string().contains("expired"), "{why}");
+    let why = gw.call("get_attr", Vec::new(), Vec::new()).await;
+    assert_eq!(why, Err(CallError::NotBelieved));
+}
+
 /// I-CC12: after a wipe the buffers of the connections are gone as well.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wipe_closes_the_connections() {
@@ -298,8 +412,13 @@ fn a_file_that_cannot_be_read_blocks_no_thread() {
                 .status();
             assert!(fifo.unwrap().success());
             let limit = Duration::from_millis(100);
-            let connecting =
-                NativeRemoteGateway::connect_tls(node, files, OrgId(uuid::Uuid::from_u128(1)), 1);
+            let connecting = NativeRemoteGateway::connect_tls(
+                node,
+                files,
+                OrgId(uuid::Uuid::from_u128(1)),
+                1,
+                None,
+            );
             let ended = tokio::time::timeout(limit, connecting).await;
             done.send(ended.is_err()).unwrap();
         });
@@ -378,4 +497,59 @@ fn a_server_that_is_away_is_not_replaced_by_the_sandbox() {
             .status();
     }
     assert!(ended.is_some_and(|e| !e.success()), "{ended:?}");
+}
+
+/// What the program says that is to mount with `args`, how it ends, and whether it
+/// has taken away what was mounted there.
+#[cfg(feature = "fuse")]
+fn mounts(ca: &Ca, args: &[&Path]) -> (String, Option<i32>, bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = ca.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let (tool, taken) = (bin.join("fusermount3"), bin.join("taken"));
+    std::fs::write(&tool, "#!/bin/sh\n: > \"${0%/*}/taken\"\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let there = ca.dir.path().join("there");
+    std::fs::create_dir_all(&there).unwrap();
+    let ended = std::process::Command::new(env!("CARGO_BIN_EXE_kiseki-client"))
+        // Nobody listens there.
+        .args([
+            "mount",
+            "--endpoint",
+            "kiseki://127.0.0.1:1",
+            "--mountpoint",
+        ])
+        .arg(&there)
+        .args(args)
+        .env_clear()
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    let said = String::from_utf8(ended.stderr).unwrap();
+    (said, ended.status.code(), taken.exists())
+}
+
+/// Whoever sees a token can use it, and a mount that is not what was asked for is
+/// none. Whatever is wrong, a mount that works stays.
+#[cfg(feature = "fuse")]
+#[test]
+fn a_mount_that_cannot_be_who_it_should_be_changes_nothing() {
+    let ca = Ca::new();
+    let _ = ca.files(ONE);
+    let at = |name: &str| ca.dir.path().join(name);
+    std::fs::write(at("token"), token("good")).unwrap();
+    let (option, file, none) = (Path::new("--token-file"), at("token"), at("none"));
+    let (said, code, taken) = mounts(&ca, &[option, &file]);
+    assert!(said.contains("--token-file needs TLS"), "{said}");
+    assert_eq!((code, taken), (Some(2), false));
+
+    let [ca_file, cert, key] = ["ca", "cert", "key"].map(at);
+    let [a, b, c] = ["--ca", "--cert", "--key"].map(Path::new);
+    let tls = [a, &*ca_file, b, &*cert, c, &*key];
+    let (said, code, taken) = mounts(&ca, &[&tls[..], &[option, &none]].concat());
+    assert!(said.contains("--token-file"), "{said}");
+    assert_eq!((code, taken), (Some(2), false));
+    let (said, code, taken) = mounts(&ca, &[&tls[..], &[option, &file]].concat());
+    assert!(said.contains("native connect failed"), "{said}");
+    assert_eq!((code, taken), (Some(1), false));
 }

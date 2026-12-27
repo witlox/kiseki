@@ -20121,3 +20121,43 @@ act as somebody else was found. All are fixed before merge:
   a destroyed key stayed in memory. L6 no test failed without the second look, or if a
   listener dropped the office. L7 D3's table was wrong about the plaintext listener.
 - **Not checked:** whether the HTTP libraries print headers at `RUST_LOG=trace`.
+
+*Defaults of 4c (architect):*
+- *A token file, only with TLS.* `kiseki-client mount --token-file`, or `KISEKI_TOKEN_FILE`. Whoever sees a token on the network can use it, so without TLS the client refuses to start.
+- *Read again every 10 s*, and shown on each connection before what comes after it. Nothing asks for a new token by itself: who runs the client renews the file, as Kubernetes does.
+- *A mount stays whom it started as.* A token of another issuer or subject in the file is not taken, since what the mount has read already it could show to that one. The client says so and keeps the old one.
+- *A token that does not hold ends the client at the start, with the reason.* Later it means "permission denied" for programs, and one line per token on the client's standard error (which shows warnings now; before, nothing of them was to be seen).
+- *The key state of the tenant is asked with the token too*, so a mount whose token has ended drops its content after the 300 s of `I-CC12`.
+- *No disk cache per identity is built, because no client has a disk cache with a server's content in it.* D11's rule stands for the first one that has. `I-Acc6` has no row in the obligations, since it is no safety lemma.
+
+**Adversary review of step 4c (2026-12-27): 0 Critical, 0 High, 2 Medium, 5 Low.** Nothing
+lets anybody act as somebody else, and no way for a token to leak was found. All are fixed
+before merge:
+- M1 a mount with a token did not hear that its tenant's keys were destroyed, since nobody has
+  an identity in such a tenant: it kept the content for the 300 s of a client that is cut off.
+  The server tells it now by the certificate alone, and only that. A healthy key still takes a token.
+- M2 a token that ran out a moment before the next one was in the file lost what programs had
+  written and not synced. Such writes wait up to 30 s now. Everything else is refused at once.
+- L1 showing a token had no time limit, so a server that said nothing any more held the mount.
+  L2 the gRPC client took any connection for a token, also one in the clear; nothing used it,
+  and it is gone. L3 the guide did not say what happens after 300 s. L4 a wrong option, or a
+  cluster that did not answer, took away a mount that worked. L5 three rules had no test.
+- *Evidence (2026-12-27).* 22 mutants of the client, the gateway and what they carried over
+  from 4b are killed by unit and integration tests. The scenario "A mount is whom its token file
+  names, and stays that one" passed on a 3-node cluster with TLS.
+  I-Auth1-mount-ignores-its-certificate and
+  I-T1-mount-is-always-the-first-tenants are killed by theirs.
+- *A mutant that survived.* I-CC12-token-hides-the-shred was not killed by that scenario as
+  it was: with one mount on a node, the first question after the shred still finds the
+  tenant's key in the node's memory and is answered the ordinary way; the node drops the key
+  then. The next mount that asks there is the one that needs the answer by the certificate.
+  The scenario has two mounts on one node now, and both have to say that the key is
+  destroyed: with that it is killed (2026-12-27).
+- *The first full run of 4b failed* in "A node that lost its disk is taken in again (I-L2)"
+  (run 52143562414). The scenario stopped node-3 when the namespace's own shards had node-2
+  back, while the first shard, which every read asks, was still without it: two of three
+  voters were away. It waits for that shard and for the control plane now.
+- *Checks of 4c (2026-12-27).* `make`: rc=0, 4,095 + 166 tests and 242 smoke scenarios. The first
+  run failed on `each_connection_shows_the_token_before_anything_else`: a lint fix had made the
+  test's server number its connections from 1, and the test was not run after it. The six slow tests
+  of the client, the gateway and the server pass, and so does the corrected lost-disk scenario.

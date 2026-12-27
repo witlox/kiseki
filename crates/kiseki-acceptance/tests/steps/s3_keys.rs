@@ -31,7 +31,7 @@ pub struct S3Keys {
     replaced: String,
 }
 
-const CONTENT: &str = "what the key's tenant stored";
+pub(super) const CONTENT: &str = "what the key's tenant stored";
 
 pub(super) fn cluster(w: &KisekiWorld) -> &ClusterHarness {
     let guard = w.cluster.cluster_guard.as_ref();

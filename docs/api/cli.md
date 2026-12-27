@@ -514,7 +514,9 @@ On a cluster that has TLS, give the cluster's CA, the tenant's
 certificate and its key: `--ca`, `--cert`, `--key`, or
 `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH`. The certificate
 says which tenant is mounted. `--namespace <name>` picks the bucket
-(default `default`).
+(default `default`). `--token-file <file>`, or `KISEKI_TOKEN_FILE`, says who the mount is
+inside the tenant: the file has a token of the tenant's identity provider
+([Who the mount is](../guide/fuse-mount.md#who-the-mount-is)).
 
 Other flags: `--read-only`, `--read-write`, `--cache-mode`, `--cache-dir`.
 `--cache-mode` and `--cache-dir` are accepted but have no effect; the

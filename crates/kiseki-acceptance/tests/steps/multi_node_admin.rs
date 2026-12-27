@@ -28,7 +28,7 @@ use crate::KisekiWorld;
 /// `Uuid::from_u128(1)`. Every multi-node node creates this same
 /// shard at startup, so it is the canonical target for the `@shard-mgmt`
 /// scenarios (no extra setup needed).
-fn bootstrap_shard_id_string() -> String {
+pub(super) fn bootstrap_shard_id_string() -> String {
     uuid::Uuid::from_u128(1).to_string()
 }
 

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/token_file.rs
++++ b/crates/kiseki-client/src/token_file.rs
+@@ -149,7 +149,7 @@
+         if new.whose != old.whose {
+             return Err(named(&"it is of another identity than this client's"));
+         }
+-        if new.text != old.text {
++        if false && new.text != old.text {
+             let turn = new.turn;
+             *self.now.write() = Arc::new(new);
+             self.turn.store(turn, Ordering::Release);
