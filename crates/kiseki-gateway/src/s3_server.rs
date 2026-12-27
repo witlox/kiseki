@@ -491,6 +491,11 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
             "KeyTooLongError",
             &e.to_string(),
         ),
+        e @ GatewayError::RightsListFull => s3_error_response(
+            axum::http::StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            &e.to_string(),
+        ),
         // Another tenant's bucket is answered as one that is not there (I-T1).
         GatewayError::NamespaceNotFound(_) | GatewayError::AuthenticationFailed(_) => {
             no_such_bucket()

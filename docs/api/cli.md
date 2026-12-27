@@ -254,9 +254,15 @@ kiseki-admin rights set --tenant <file>
 ```
 
 Who may do what inside a tenant
-([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). **The
-server keeps these lists and does not go by them yet.** Until it does, everybody
+([ADR-059](../decisions/adr/059-identities-and-rights-inside-a-tenant.md)). **No
+operation asks for these rights yet.** Until they do, everybody
 with a credential of the tenant can still do everything in its buckets.
+
+**A list is not without effect, though.** What is made in the bucket from then on gets a
+list of its own, with the entries of this one that are for `files` or `directories`. It
+keeps that list if you change the bucket's later, and there is no command yet that
+changes the list of a file. So do not set a list to try it out in a bucket that
+you want to keep.
 
 `show` prints what `set` reads, so a change is: show, edit the file, set.
 
@@ -278,6 +284,8 @@ allow every read,list,pass this,files,directories
   none, the answer is no.
 - A list with no entries is the one line `nobody`. A file without any is refused, so
   that one that was cut off does not close the bucket.
+- A list has at most 64 entries and 8 KiB, and `set` refuses one that leaves no room for
+  the entry that whoever makes a file or directory gets in its list.
 - Lines that start with `//` are left out. `-` instead of a file is the standard input.
 
 With `--tenant` the file has two lists: under `who-makes-buckets:` whoever has `add`

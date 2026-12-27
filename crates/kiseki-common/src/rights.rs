@@ -287,6 +287,55 @@ pub fn inherited(above: &[Entry], directory: bool) -> Vec<Entry> {
     above.iter().filter(goes).map(of).collect()
 }
 
+/// The list of a thing that `maker` makes where nothing is (ADR-059 D5): the maker's
+/// entry, and then what is inherited from `above`. A maker without an identity gets no
+/// entry.
+///
+/// What would be inherited to allow the maker something is left out. Their own entry
+/// comes first and gives them everything there is, here and below, so it could never
+/// decide. With it, a list would grow with every directory that somebody makes in
+/// their own. An entry that denies them something stays: it also decides for a
+/// request without an identity (`I-Acc4`).
+#[must_use]
+pub fn made_by(maker: Option<&Identity>, above: &[Entry], directory: bool) -> Vec<Entry> {
+    let mut list = inherited(above, directory);
+    let Some(Identity {
+        issuer, subject, ..
+    }) = maker
+    else {
+        return list;
+    };
+    let who = Who::Identity {
+        issuer: issuer.clone(),
+        subject: subject.clone(),
+    };
+    list.retain(|entry| !entry.allow || entry.who != who);
+    let (rights, applies_to) = if directory {
+        let everywhere = AppliesTo {
+            itself: true,
+            files: true,
+            directories: true,
+        };
+        (Rights::ALL, everywhere)
+    } else {
+        let of_a_file = [
+            Right::Read,
+            Right::Write,
+            Right::Delete,
+            Right::ChangeRights,
+        ];
+        (Rights::of(&of_a_file), AppliesTo::ITSELF)
+    };
+    let makers = Entry {
+        who,
+        allow: true,
+        rights,
+        applies_to,
+    };
+    list.insert(0, makers);
+    list
+}
+
 /// What `list` says of `right` on the thing that has it: the first entry that
 /// applies decides, and without one the answer is no.
 fn list_allows(list: &[Entry], requester: &Requester, right: Right) -> bool {

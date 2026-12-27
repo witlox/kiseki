@@ -9,6 +9,7 @@ use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::locks::LockOrDie as _;
 use kiseki_common::rights::{Entry, NamespaceRights, Requester, Source};
 use kiseki_composition::look::names_above;
+use kiseki_composition::namespace::Namespace;
 use kiseki_composition::rights::JudgedBy;
 use kiseki_log::error::LogError;
 use kiseki_log::traits::LogOps;
@@ -77,12 +78,10 @@ impl SeenNow for InMemoryGateway {
         let ns = self.compositions.namespace(namespace);
         let ns = ns.filter(|ns| confirmed && same_tenant(ns.tenant_id, tenant));
         let ns = ns.ok_or_else(|| unconfirmed_namespace(namespace))?;
-        let mut shards = self.namespace_read_shards(&ns);
         let mut seen = Vec::new();
-        while let Some((shard, _)) = shards.get(seen.len()).copied() {
+        for shard in self.shards_of(&ns) {
             let at = self.compositions.applied(shard);
             seen.push((shard, at.map_err(|e| composition_error(&e))?));
-            self.with_children(shard, &mut shards);
         }
         Ok(JudgedBy::of(seen))
     }
@@ -113,6 +112,18 @@ pub trait RightsSource: Send + Sync {
 }
 
 impl InMemoryGateway {
+    /// All shards that can have something of `ns`, as far as this node knows: also
+    /// one that was split off and is not in the map yet.
+    pub(super) fn shards_of(&self, ns: &Namespace) -> Vec<ShardId> {
+        let mut shards = self.namespace_read_shards(ns);
+        let mut next = 0;
+        while let Some((shard, _)) = shards.get(next).copied() {
+            self.with_children(shard, &mut shards);
+            next += 1;
+        }
+        shards.into_iter().map(|(shard, _)| shard).collect()
+    }
+
     /// Wait until this node has applied every change about `name`, and about the
     /// directories above it, that was acknowledged before this call (`I-Acc3`).
     /// The leader of each shard that has one of them says up to where that is, and

@@ -775,10 +775,11 @@ pub fn map_gateway_error(e: GatewayError) -> Status {
         GatewayError::CrossShardRename => Status::failed_precondition("EXDEV"),
         GatewayError::FileTooLarge => Status::out_of_range("EFBIG"),
         e @ GatewayError::FileChanged => Status::aborted(e.to_string()),
-        // Of the NFS server's own names.
+        // The first three are of the NFS server's own names.
         e @ (GatewayError::NotADirectory
         | GatewayError::IsADirectory
-        | GatewayError::DirectoryNotEmpty) => Status::failed_precondition(e.to_string()),
+        | GatewayError::DirectoryNotEmpty
+        | GatewayError::RightsListFull) => Status::failed_precondition(e.to_string()),
         e @ GatewayError::NameTooLong => Status::invalid_argument(e.to_string()),
         GatewayError::InsufficientStorage(m) => Status::resource_exhausted(m),
         GatewayError::ServiceUnavailable(m) => Status::unavailable(m),

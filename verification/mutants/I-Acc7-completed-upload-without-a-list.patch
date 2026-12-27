@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1751,7 +1751,7 @@
+                         Some(seq),
+                     );
+                     let async_comp_payload =
+-                        describe_object(None, NameCondition::Any, rights, async_comp_payload)?;
++                        describe_object(None, NameCondition::Any, &RightsNote::default(), async_comp_payload)?;
+                     let append = kiseki_composition::log_bridge::build_chunk_and_delta_request(
+                         shard_id,
+                         emit_params.1,

@@ -4422,7 +4422,7 @@ mod tests {
             ..Default::default()
         };
         let ns = NamespaceId(uuid::Uuid::from_u128(2));
-        crate::encode_node_create_payload(c, ns, name, &node).unwrap()
+        crate::encode_node_create_payload(c, ns, name, &node, &RightsNote::default()).unwrap()
     }
 
     fn enc_file(c: CompositionId, name: &str, condition: NameCondition) -> Vec<u8> {
@@ -4431,7 +4431,7 @@ mod tests {
             ..Default::default()
         };
         let ns = NamespaceId(uuid::Uuid::from_u128(2));
-        crate::encode_node_create_payload(c, ns, name, &node).unwrap()
+        crate::encode_node_create_payload(c, ns, name, &node, &RightsNote::default()).unwrap()
     }
 
     /// The next version of a file, made from that object of it.
@@ -4645,7 +4645,9 @@ mod tests {
             verifier: Some([7; 8]),
             ..Default::default()
         };
-        let empty = crate::encode_node_create_payload(id(1), ns_id, "a", &empty).unwrap();
+        let empty =
+            crate::encode_node_create_payload(id(1), ns_id, "a", &empty, &RightsNote::default())
+                .unwrap();
         append_create(&log, shard, empty, vec![]).await;
         let rename = enc_change(1, "a", Some("b"));
         append_delta_op(&log, shard, OperationType::Rename, rename, vec![]).await;

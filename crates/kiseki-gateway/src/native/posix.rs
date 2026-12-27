@@ -117,7 +117,8 @@ fn refused(e: GatewayError) -> Status {
         E::CrossShardRename => (Code::FailedPrecondition, P::CrossDevice),
         E::NameTooLong => (Code::InvalidArgument, P::NameTooLong),
         E::FileTooLarge => (Code::OutOfRange, P::FileTooLarge),
-        E::InsufficientStorage(_) => (Code::ResourceExhausted, P::NoSpace),
+        // As `setfacl` answers.
+        E::InsufficientStorage(_) | E::RightsListFull => (Code::ResourceExhausted, P::NoSpace),
         E::ReadOnlyNamespace => (Code::FailedPrecondition, P::ReadOnly),
         E::InvalidArgument(_) => (Code::InvalidArgument, P::Invalid),
         E::OperationNotSupported(_) => (Code::Unimplemented, P::NotSupported),

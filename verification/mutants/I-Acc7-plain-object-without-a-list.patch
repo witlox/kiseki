@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2516,7 +2516,7 @@
+     mut payload: Vec<u8>,
+ ) -> Result<Vec<u8>, GatewayError> {
+     let has_rights = *rights != RightsNote::default();
+-    if content_type.is_some() || condition != NameCondition::Any || has_rights {
++    if content_type.is_some() || condition != NameCondition::Any || (has_rights && false) {
+         let node = NodeCreate {
+             condition,
+             content_type: content_type.map(str::to_owned),
