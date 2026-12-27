@@ -367,6 +367,7 @@ lemma-obligations: ## Gate: one evidence row per safety lemma, no verdict above 
 	@# it. Every cited file, symbol, unit, bridge and mutant must exist,
 	@# and a verdict needs the evidence its level names. A row whose
 	@# evidence cannot be located fails; it does not pass.
+	python3 verification/lemma-obligations.py --self-test
 	python3 verification/lemma-obligations.py
 
 .PHONY: adr-impl-refs
