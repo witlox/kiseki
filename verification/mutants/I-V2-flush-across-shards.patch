@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -4579,11 +4579,7 @@
+@@ -5344,11 +5344,7 @@
                      .compositions
                      .with_storage_locked(|s| s.file_lookup(file))
                      .map_err(|e| composition_error(&e.into()))?;
@@ -13,4 +13,4 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 +                { now.ok_or_else(|| composition_missing(file))?; None } // MUTANT
              }
              (Some(name), None) => {
-                 let key = self.tenant_name_key(req.tenant_id).await?;
+                 let key = self.tenant_name_key(req.who.tenant()).await?;

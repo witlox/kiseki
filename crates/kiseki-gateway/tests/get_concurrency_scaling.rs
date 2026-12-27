@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId, ShardId};
+use kiseki_common::rights::Requester;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
@@ -72,7 +73,7 @@ async fn build_warm_gateway() -> (Arc<InMemoryGateway>, CompositionId) {
     let body = vec![0xAB; OBJ_SIZE];
     let resp = gw
         .write(WriteRequest {
-            tenant_id: tenant(),
+            who: Requester::unidentified(tenant()),
             namespace_id: namespace(),
             data: body,
             name: Some("warm.bin".into()),
@@ -94,7 +95,7 @@ async fn build_warm_gateway() -> (Arc<InMemoryGateway>, CompositionId) {
     // reads exercise the cache-hit path.
     let _ = gw
         .read(ReadRequest {
-            tenant_id: tenant(),
+            who: Requester::unidentified(tenant()),
             namespace_id: namespace(),
             composition_id: resp.composition_id,
             offset: 0,
@@ -118,7 +119,7 @@ async fn run_concurrency(parallelism: usize) -> f64 {
             for _ in 0..READS_PER_TASK {
                 let resp = gw
                     .read(ReadRequest {
-                        tenant_id: tenant(),
+                        who: Requester::unidentified(tenant()),
                         namespace_id: namespace(),
                         composition_id: comp_id,
                         offset: 0,

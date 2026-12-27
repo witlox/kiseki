@@ -13,6 +13,11 @@ mod hydrate;
 #[path = "common/nodes.rs"]
 mod nodes;
 
+#[path = "common/who.rs"]
+mod who;
+use kiseki_common::rights::Requester;
+use who::unidentified;
+
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::{AsyncChunkOps, ChunkError};
 use kiseki_chunk_cluster::ec::EcStrategy;
@@ -157,7 +162,11 @@ fn gateway_behind(
 }
 
 fn node(gw: &Arc<InMemoryGateway>) -> Ctx {
-    NfsContext::new(NfsGateway::new(Arc::clone(gw)), TENANT, NS)
+    NfsContext::new(
+        NfsGateway::new(Arc::clone(gw)),
+        Requester::unidentified(TENANT),
+        NS,
+    )
 }
 
 fn args(write: impl FnOnce(&mut XdrWriter)) -> Vec<u8> {
@@ -1227,7 +1236,10 @@ mod directories {
         let [v3, _] = Client::both(&ctx);
         let dir = v3.mkdir(&v3.root(), "a").await.unwrap();
         v3.file(&dir, "x", b"data").await.unwrap();
-        let named = gw.lookup_object_by_name(TENANT, NS, "a/x").await.unwrap();
+        let named = gw
+            .lookup_object_by_name(unidentified(TENANT), NS, "a/x")
+            .await
+            .unwrap();
         assert!(named.is_some());
     }
 
@@ -1539,7 +1551,9 @@ mod directories {
             |fh: &Fh| kiseki_common::ids::CompositionId(uuid::Uuid::from_slice(&fh[..16]).unwrap());
 
         // The gateway is asked past the check that NFS makes first.
-        let f = here.lookup_object_by_name(TENANT, NS, "f").await;
+        let f = here
+            .lookup_object_by_name(unidentified(TENANT), NS, "f")
+            .await;
         let f = f.unwrap().unwrap();
         let change = |file, name: &str, to: Option<&str>| {
             let change = NamedChange {
@@ -1550,7 +1564,10 @@ mod directories {
                 to: to.map(str::to_owned),
             };
             let here = &here;
-            async move { here.change_name(TENANT, change, &Sends::default()).await }
+            async move {
+                here.change_name(unidentified(TENANT), change, &Sends::default())
+                    .await
+            }
         };
         for (what, from, to) in [(f, "f", "d"), (id(&d), "d", "f")] {
             let refused = change(what, from, Some(to)).await;
@@ -1594,7 +1611,10 @@ mod directories {
         let complete = |name: String| {
             let there = Arc::clone(&there);
             async move {
-                let upload = there.start_multipart(TENANT, NS, &name).await.unwrap();
+                let upload = there
+                    .start_multipart(unidentified(TENANT), NS, &name)
+                    .await
+                    .unwrap();
                 there.upload_part(&upload, 1, b"data").await.unwrap();
                 there.complete_multipart(&upload, Some(&name)).await
             }
@@ -1605,11 +1625,8 @@ mod directories {
             let there = Arc::clone(&there);
             async move {
                 let put = WriteRequest {
-                    tenant_id: TENANT,
-                    namespace_id: NS,
-                    data: b"data".to_vec(),
                     name: Some(name),
-                    ..WriteRequest::default()
+                    ..WriteRequest::new(Requester::unidentified(TENANT), NS, b"data".to_vec())
                 };
                 there.write(put).await.map(|_| ())
             }
@@ -1663,21 +1680,29 @@ mod directories {
         ctx.symlink("l", "d").await.unwrap();
         ctx.write_named("f", b"data".to_vec()).await.unwrap();
         ctx.posix_read_floor().await.unwrap();
-        let listed = gw.list_named(TENANT, NS, None).await.unwrap();
+        let listed = gw.list_named(unidentified(TENANT), NS, None).await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(gw.list(TENANT, NS).await.unwrap().len(), 1);
+        assert_eq!(gw.list(unidentified(TENANT), NS).await.unwrap().len(), 1);
         for name in ["d", "l"] {
             let surface = ReadSurface::PosixFloorMet;
-            let there = gw.file_now(TENANT, NS, FileRef::Name(name), surface);
+            let there = gw.file_now(unidentified(TENANT), NS, FileRef::Name(name), surface);
             let id = there.await.unwrap().unwrap().file;
-            let named = gw.lookup_object_by_name(TENANT, NS, name).await;
+            let named = gw
+                .lookup_object_by_name(unidentified(TENANT), NS, name)
+                .await;
             assert_eq!(named.unwrap(), None);
-            assert_eq!(gw.object_size(TENANT, NS, id).await.unwrap(), None);
-            assert!(!gw.delete_by_name(TENANT, NS, name).await.unwrap());
-            let deleted = gw.delete(TENANT, NS, id).await;
+            assert_eq!(
+                gw.object_size(unidentified(TENANT), NS, id).await.unwrap(),
+                None
+            );
+            assert!(!gw
+                .delete_by_name(unidentified(TENANT), NS, name)
+                .await
+                .unwrap());
+            let deleted = gw.delete(unidentified(TENANT), NS, id).await;
             assert!(matches!(deleted, Err(GatewayError::NotFound(_))));
             let read = gw.read(ReadRequest {
-                tenant_id: TENANT,
+                who: Requester::unidentified(TENANT),
                 namespace_id: NS,
                 composition_id: id,
                 offset: 0,
@@ -1689,7 +1714,10 @@ mod directories {
         }
         let refused = ctx.write_named("d", b"data".to_vec()).await;
         assert!(matches!(refused, Err(GatewayError::AlreadyExists(_))));
-        let upload = gw.start_multipart(TENANT, NS, "d").await.unwrap();
+        let upload = gw
+            .start_multipart(unidentified(TENANT), NS, "d")
+            .await
+            .unwrap();
         gw.upload_part(&upload, 1, b"data").await.unwrap();
         let refused = gw.complete_multipart(&upload, Some("d")).await;
         assert!(

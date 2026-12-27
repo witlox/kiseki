@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-log/src/intent_sync.rs b/crates/kiseki-log/src/intent_sync.rs
-index 5c9a6731..fdb59d14 100644
+index f1a55a59..33fa5ffa 100644
 --- a/crates/kiseki-log/src/intent_sync.rs
 +++ b/crates/kiseki-log/src/intent_sync.rs
-@@ -354,7 +354,7 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
+@@ -446,7 +446,7 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                              // input order.
                              Ok(outcomes) => {
                                  let acks: Vec<bool> =

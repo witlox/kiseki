@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-log/src/intent.rs b/crates/kiseki-log/src/intent.rs
-index 2acf2a69..b37c4094 100644
+index a7207edc..e8a7492f 100644
 --- a/crates/kiseki-log/src/intent.rs
 +++ b/crates/kiseki-log/src/intent.rs
-@@ -163,7 +163,7 @@ impl WriteIntent {
+@@ -169,7 +169,7 @@ impl WriteIntent {
              return PutOutcome::Recorded;
          }
          tracing::error!(seq = ?self.perspective_seq, "two writes have one perspective sequence");

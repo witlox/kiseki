@@ -172,6 +172,10 @@ jobs:
         run: |
           python3 verification/absent-producers.py --self-test
           python3 verification/absent-producers.py
+      - name: Check every operation has its row in ADR-059 D6, and who asks is decided at a listener only
+        run: |
+          python3 verification/requester-table.py --self-test
+          python3 verification/requester-table.py
       - name: Check every labelled source of audit text is one that has been looked at (I-A3)
         run: |
           python3 verification/audit-sources.py --self-test

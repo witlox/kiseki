@@ -8,6 +8,11 @@ use std::sync::Arc;
 #[allow(dead_code)] // `apply` is for tests whose log is a spy
 mod hydrate;
 
+#[path = "common/who.rs"]
+mod who;
+use kiseki_common::rights::Requester;
+use who::unidentified;
+
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::AsyncChunkOps;
 use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, ShardId};
@@ -137,7 +142,7 @@ impl Cluster {
 type Names = Vec<(String, CompositionId, CompositionId)>;
 
 async fn names(gw: &InMemoryGateway) -> Names {
-    let files = gw.list_files(TENANT, NS).await.unwrap();
+    let files = gw.list_files(unidentified(TENANT), NS).await.unwrap();
     let mut names: Names = files
         .into_iter()
         .map(|f| (f.name, f.object, f.file))
@@ -153,7 +158,7 @@ fn shard_of(gw: &InMemoryGateway, id: CompositionId) -> ShardId {
 
 fn write(name: Option<&str>, surface: WriteSurface) -> WriteRequest {
     WriteRequest {
-        tenant_id: TENANT,
+        who: Requester::unidentified(TENANT),
         namespace_id: NS,
         data: b"data".to_vec(),
         name: name.map(str::to_owned),
@@ -204,11 +209,11 @@ async fn nodes_agree_in_whatever_order_they_apply_the_shards() {
         // Replaced, then deleted.
         put(&gw, &key(n, "gone")).await;
         let last = put(&gw, &key(n, "gone")).await;
-        gw.delete(TENANT, NS, last).await.unwrap();
+        gw.delete(unidentified(TENANT), NS, last).await.unwrap();
         // Replaced, and what was replaced deleted by its id.
         let first = put(&gw, &key(n, "kept")).await;
         put(&gw, &key(n, "kept")).await;
-        gw.delete(TENANT, NS, first).await.unwrap();
+        gw.delete(unidentified(TENANT), NS, first).await.unwrap();
     }
     let here = names(&gw).await;
     assert_eq!(here.len(), 12);
@@ -218,8 +223,7 @@ async fn nodes_agree_in_whatever_order_they_apply_the_shards() {
     assert_eq!(down, here);
 }
 
-/// @lemma I-V2. The same for objects: none that was deleted by its id, name or
-/// not, comes back with a Create that a node applies later.
+/// @lemma I-V2. The same for objects: none that was deleted by its id comes back with a Create that a node applies later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_object_stays_deleted_on_every_node() {
     let cluster = Cluster::new();
@@ -228,11 +232,8 @@ async fn a_deleted_object_stays_deleted_on_every_node() {
     for n in 0..12 {
         let replaced = put(&gw, &format!("k{n}")).await;
         put(&gw, &format!("k{n}")).await;
-        let nameless = gw.write(write(None, WriteSurface::Nfs)).await.unwrap();
-        for id in [replaced, nameless.composition_id] {
-            gw.delete(TENANT, NS, id).await.unwrap();
-            gone.push(id);
-        }
+        gw.delete(unidentified(TENANT), NS, replaced).await.unwrap();
+        gone.push(replaced);
     }
     let late = cluster.node();
     for shard in cluster.shards.iter().rev() {
@@ -285,7 +286,7 @@ async fn a_move_into_a_slab_frees_nothing() {
     let held = cluster.chunks.read_chunk(&chunk, None).await;
     assert!(held.is_ok(), "the object's bytes: {held:?}");
     let read = gw.read(ReadRequest {
-        tenant_id: TENANT,
+        who: Requester::unidentified(TENANT),
         namespace_id: NS,
         composition_id: moved,
         offset: 0,
@@ -308,12 +309,16 @@ async fn a_rename_is_refused_only_across_shards() {
         condition: NameCondition::Absent,
         ..NodeCreate::default()
     };
-    gw.create_node(TENANT, NS, "d", dir).await.unwrap();
+    gw.create_node(unidentified(TENANT), NS, "d", dir)
+        .await
+        .unwrap();
 
     // What NFS creates is where a PUT of the same name would be.
     for n in 0..8 {
         let (name, node) = (format!("n{n}"), NodeCreate::default());
-        gw.create_node(TENANT, NS, &name, node).await.unwrap();
+        gw.create_node(unidentified(TENANT), NS, &name, node)
+            .await
+            .unwrap();
         let made = names(&gw).await.into_iter().find(|n| n.0 == name).unwrap();
         let shard = shard_of(&gw, made.1);
         assert_eq!(shard, shard_of(&gw, put(&gw, &name).await), "{name}");
@@ -324,14 +329,14 @@ async fn a_rename_is_refused_only_across_shards() {
     let moved = file_of(&there, &from).unwrap();
     let refused = gw
         .change_name(
-            TENANT,
+            unidentified(TENANT),
             change(1, moved, &from, Some(&far)),
             &Sends::default(),
         )
         .await;
     assert!(matches!(refused, Err(GatewayError::CrossShardRename)));
     gw.change_name(
-        TENANT,
+        unidentified(TENANT),
         change(2, moved, &from, Some(&near)),
         &Sends::default(),
     )
@@ -353,9 +358,13 @@ async fn a_rename_is_refused_only_across_shards() {
         names(&gw).await;
         assert_eq!(shard_of(&gw, flushed), before);
     }
-    gw.change_name(TENANT, change(3, file, "f", None), &Sends::default())
-        .await
-        .unwrap();
+    gw.change_name(
+        unidentified(TENANT),
+        change(3, file, "f", None),
+        &Sends::default(),
+    )
+    .await
+    .unwrap();
 
     let here = names(&gw).await;
     assert_eq!(file_of(&here, &from), None);
@@ -386,14 +395,18 @@ async fn a_node_without_the_map_takes_no_write() {
     };
     let put_f = gw.write(write(Some("f"), WriteSurface::S3)).await;
     refused(put_f.map(|_| ()));
-    let nameless = gw.write(write(None, WriteSurface::Nfs)).await;
-    refused(nameless.map(|_| ()));
-    refused(gw.delete(TENANT, NS, file).await);
+    refused(gw.delete(unidentified(TENANT), NS, file).await);
     refused(
-        gw.change_name(TENANT, change(1, file, "f", None), &Sends::default())
-            .await,
+        gw.change_name(
+            unidentified(TENANT),
+            change(1, file, "f", None),
+            &Sends::default(),
+        )
+        .await,
     );
-    let made = gw.create_node(TENANT, NS, "d", NodeCreate::default()).await;
+    let made = gw
+        .create_node(unidentified(TENANT), NS, "d", NodeCreate::default())
+        .await;
     refused(made.map(|_| ()));
     assert!(gw
         .shard_of(&gw.compositions_handle().get(file).unwrap())
@@ -413,8 +426,13 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
     let cluster = Cluster::new();
     let gw = cluster.live();
     let [name, _, other] = cluster.three_names(&gw).await;
-    let upload = gw.start_multipart(TENANT, NS, &name).await.unwrap();
+    let upload = gw
+        .start_multipart(unidentified(TENANT), NS, &name)
+        .await
+        .unwrap();
     gw.upload_part(&upload, 1, b"data").await.unwrap();
+    let wrong = gw.complete_multipart(&upload, Some(&other)).await;
+    assert!(matches!(wrong, Err(GatewayError::NotFound(_))), "{wrong:?}");
     let default = Some(NamespaceId(uuid::Uuid::from_u128(2)));
     gw.set_shard_map(Arc::new(NamespaceShardMapStore::new()), default);
     let refused = gw.complete_multipart(&upload, Some(&name)).await;
@@ -433,7 +451,10 @@ async fn a_completion_is_in_the_shard_of_its_one_name() {
 
     // An object's own id would lead to that shard now and then.
     for _ in 0..10 {
-        let upload = gw.start_multipart(TENANT, NS, &name).await.unwrap();
+        let upload = gw
+            .start_multipart(unidentified(TENANT), NS, &name)
+            .await
+            .unwrap();
         gw.upload_part(&upload, 1, b"data").await.unwrap();
         let made = gw.complete_multipart(&upload, Some(&name)).await.unwrap();
         assert!(names(&gw).await.iter().any(|n| n.1 == made));
@@ -449,7 +470,7 @@ struct ReplacedMeanwhile(std::sync::atomic::AtomicU32);
 impl kiseki_gateway::ops::GatewayOps for ReplacedMeanwhile {
     async fn lookup_object_by_name(
         &self,
-        _: OrgId,
+        _who: &Requester,
         _: NamespaceId,
         name: &str,
     ) -> Result<Option<CompositionId>, GatewayError> {
@@ -472,7 +493,12 @@ impl kiseki_gateway::ops::GatewayOps for ReplacedMeanwhile {
     async fn write(&self, _: WriteRequest) -> Result<WriteResponse, GatewayError> {
         unreachable!()
     }
-    async fn delete(&self, _: OrgId, _: NamespaceId, _: CompositionId) -> Result<(), GatewayError> {
+    async fn delete(
+        &self,
+        _who: &Requester,
+        _: NamespaceId,
+        _: CompositionId,
+    ) -> Result<(), GatewayError> {
         unreachable!()
     }
 }
@@ -605,7 +631,7 @@ async fn the_native_rename_says_exdev() {
 
 async fn read(gw: &InMemoryGateway, id: CompositionId) -> Result<ReadResponse, GatewayError> {
     gw.read(ReadRequest {
-        tenant_id: TENANT,
+        who: Requester::unidentified(TENANT),
         namespace_id: NS,
         composition_id: id,
         offset: 0,
@@ -617,13 +643,16 @@ async fn read(gw: &InMemoryGateway, id: CompositionId) -> Result<ReadResponse, G
 
 async fn directory_and_link(gw: &Arc<InMemoryGateway>) {
     let nfs = kiseki_gateway::nfs::NfsGateway::new(Arc::clone(gw));
-    let nfs = kiseki_gateway::nfs_ops::NfsContext::new(nfs, TENANT, NS);
+    let nfs = kiseki_gateway::nfs_ops::NfsContext::new(nfs, Requester::unidentified(TENANT), NS);
     nfs.mkdir("d").await.unwrap();
     nfs.symlink("l", "elsewhere").await.unwrap();
 }
 
 async fn unnamed(gw: &InMemoryGateway) -> Vec<CompositionId> {
-    let listed = gw.unnamed_objects(TENANT, NS, None, 99).await.unwrap();
+    let listed = gw
+        .unnamed_objects(unidentified(TENANT), NS, None, 99)
+        .await
+        .unwrap();
     listed.into_iter().map(|object| object.id).collect()
 }
 
@@ -637,28 +666,33 @@ async fn a_node_lists_what_no_name_leads_to() {
     let a = Arc::new(a);
     directory_and_link(&a).await;
     let mut want = Vec::new();
-    for n in 0..6 {
+    for n in 0..12 {
         want.push(put(&a, &format!("k{n}")).await);
         put(&a, &format!("k{n}")).await;
-        let nameless = a.write(write(None, WriteSurface::Nfs)).await.unwrap();
-        want.push(nameless.composition_id);
     }
     want.sort_unstable_by_key(|id| id.0);
     assert_eq!(unnamed(&b).await, want);
 
-    let first = b.unnamed_objects(TENANT, NS, None, 5).await.unwrap();
+    let first = b
+        .unnamed_objects(unidentified(TENANT), NS, None, 5)
+        .await
+        .unwrap();
     assert_eq!(first.len(), 5);
     assert!(
         first.iter().all(|o| o.size == 4 && o.written_ms > 0),
         "{first:?}"
     );
-    let rest = b.unnamed_objects(TENANT, NS, Some(first[4].id), 99).await;
+    let rest = b
+        .unnamed_objects(unidentified(TENANT), NS, Some(first[4].id), 99)
+        .await;
     let rest = rest.unwrap();
     let ids: Vec<_> = first.iter().chain(&rest).map(|object| object.id).collect();
     assert_eq!(ids, want);
 
     let stranger = OrgId(uuid::Uuid::from_u128(8));
-    let refused = b.unnamed_objects(stranger, NS, None, 99).await;
+    let refused = b
+        .unnamed_objects(unidentified(stranger), NS, None, 99)
+        .await;
     assert!(
         matches!(refused, Err(GatewayError::NamespaceNotFound(_))),
         "{refused:?}"
@@ -682,7 +716,7 @@ async fn the_admin_gives_an_object_a_name() {
     };
     let new = a.write(new).await.unwrap().composition_id;
 
-    let taken = b.name_unnamed(TENANT, NS, old, "k").await;
+    let taken = b.name_unnamed(unidentified(TENANT), NS, old, "k").await;
     // The answer goes to the audit log too: no name in it (I-A3).
     let Err(GatewayError::PreconditionFailed(why)) = taken else {
         panic!("{taken:?}");
@@ -691,7 +725,10 @@ async fn the_admin_gives_an_object_a_name() {
     assert_eq!(read(&b, new).await.unwrap().data, b"new");
     assert_eq!(unnamed(&b).await, [old]);
 
-    let (made, gone) = b.name_unnamed(TENANT, NS, old, "back").await.unwrap();
+    let (made, gone) = b
+        .name_unnamed(unidentified(TENANT), NS, old, "back")
+        .await
+        .unwrap();
     assert!(gone);
     assert_eq!(unnamed(&a).await, []);
     let there = names(&a).await;
@@ -709,12 +746,14 @@ async fn a_large_object_is_not_given_a_name() {
     let gw = Cluster::new().live();
     let large = gw.compositions_handle();
     let large = large.create(NS, Vec::new(), NAMED_AGAIN_MAX + 1).unwrap();
-    let refused = gw.name_unnamed(TENANT, NS, large, "n").await;
+    let refused = gw.name_unnamed(unidentified(TENANT), NS, large, "n").await;
     assert!(
         matches!(refused, Err(GatewayError::InvalidArgument(_))),
         "{refused:?}"
     );
-    gw.remove_unnamed(TENANT, NS, large).await.unwrap();
+    gw.remove_unnamed(unidentified(TENANT), NS, large)
+        .await
+        .unwrap();
 }
 
 /// @lemma I-Acc10. While an object is renamed it has a name at every instant,
@@ -727,35 +766,55 @@ async fn an_object_that_is_being_renamed_has_a_name() {
     let there = names(&gw).await;
     let file = |name: &str| there.iter().find(|n| n.0 == name).unwrap().2;
     let id = file(&one);
-    gw.change_name(TENANT, change(1, file(&two), &two, None), &Sends::default())
-        .await
-        .unwrap();
+    gw.change_name(
+        unidentified(TENANT),
+        change(1, file(&two), &two, None),
+        &Sends::default(),
+    )
+    .await
+    .unwrap();
     let renaming = tokio::spawn({
         let gw = Arc::clone(&gw);
         async move {
             let (mut from, mut to) = (one, two);
             for n in 0..150 {
                 let renamed = change(10 + n, id, &from, Some(&to));
-                gw.change_name(TENANT, renamed, &Sends::default())
+                gw.change_name(unidentified(TENANT), renamed, &Sends::default())
                     .await
                     .unwrap();
                 std::mem::swap(&mut from, &mut to);
             }
         }
     });
+    let renaming = Arc::new(renaming);
+    // Several ask at once: a rename has to come between two looks of one of them.
+    let asking = (0..4).map(|_| {
+        let (gw, renaming) = (Arc::clone(&gw), Arc::clone(&renaming));
+        tokio::spawn(async move {
+            let mut asked = 0;
+            while !renaming.is_finished() {
+                let refused = gw.remove_unnamed(unidentified(TENANT), NS, id).await;
+                assert!(
+                    matches!(refused, Err(GatewayError::NotFound(_))),
+                    "{refused:?}"
+                );
+                let surface = kiseki_gateway::ops::ReadSurface::Object;
+                let who = unidentified(TENANT);
+                let name = gw.current_name(who, NS, id, surface).await.unwrap();
+                assert!(name.is_some(), "after {asked}");
+                asked += 1;
+                // Nothing above waits, and there may be no thread left for the rename.
+                tokio::task::yield_now().await;
+            }
+            asked
+        })
+    });
     let mut asked = 0;
-    while !renaming.is_finished() {
-        let refused = gw.remove_unnamed(TENANT, NS, id).await;
-        assert!(
-            matches!(refused, Err(GatewayError::NotFound(_))),
-            "{refused:?}"
-        );
-        let surface = kiseki_gateway::ops::ReadSurface::Object;
-        let name = gw.current_name(TENANT, NS, id, surface).await.unwrap();
-        assert!(name.is_some(), "after {asked}");
-        asked += 1;
+    for asking in asking.collect::<Vec<_>>() {
+        asked += asking.await.unwrap();
     }
-    renaming.await.unwrap();
+    let renamed = Arc::into_inner(renaming).unwrap().await;
+    renamed.unwrap();
     assert!(asked > 20, "{asked}");
 }
 
@@ -784,7 +843,7 @@ async fn only_a_halt_in_the_namespace_hides_a_name() {
             .with_storage_locked(|s| s.apply_hydration_batch(halt))
             .unwrap();
     };
-    let absent = || gw.lookup_object_by_name(TENANT, NS, "absent");
+    let absent = || gw.lookup_object_by_name(unidentified(TENANT), NS, "absent");
     halt(ShardId(uuid::Uuid::from_u128(0xF0)));
     assert_eq!(absent().await.unwrap(), None);
     halt(*cluster.shards.last().unwrap());
@@ -815,25 +874,27 @@ async fn only_an_object_without_a_name_is_named_or_removed_by_office() {
     let none = CompositionId(uuid::Uuid::from_u128(5));
     let stranger = OrgId(uuid::Uuid::from_u128(8));
     for id in [named, none].into_iter().chain(others) {
-        let refused = b.remove_unnamed(TENANT, NS, id).await;
+        let refused = b.remove_unnamed(unidentified(TENANT), NS, id).await;
         assert!(
             matches!(refused, Err(GatewayError::NotFound(_))),
             "{refused:?}"
         );
-        let refused = b.name_unnamed(TENANT, NS, id, "n").await;
+        let refused = b.name_unnamed(unidentified(TENANT), NS, id, "n").await;
         assert!(
             matches!(refused, Err(GatewayError::NotFound(_))),
             "{refused:?}"
         );
     }
-    let refused = b.remove_unnamed(stranger, NS, old).await;
+    let refused = b.remove_unnamed(unidentified(stranger), NS, old).await;
     assert!(
         matches!(refused, Err(GatewayError::NamespaceNotFound(_))),
         "{refused:?}"
     );
     assert_eq!(unnamed(&b).await, [old]);
 
-    b.remove_unnamed(TENANT, NS, old).await.unwrap();
+    b.remove_unnamed(unidentified(TENANT), NS, old)
+        .await
+        .unwrap();
     assert_eq!(unnamed(&a).await, []);
     assert!(a.compositions_handle().get(old).is_err());
     assert_eq!(read(&a, named).await.unwrap().data, b"data");

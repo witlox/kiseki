@@ -605,10 +605,10 @@ pub trait LogOps: Send + Sync {
         0
     }
 
-    /// I-SF5: the bytes of a small object that this node's store does not
-    /// have, from another member of the shard; they are kept here. `None` if
-    /// none of those that answer has them, or if this node lacks no small
-    /// object's bytes.
+    /// I-SF5: the bytes of a small object that this node's store did not
+    /// have a moment ago. Another member of the shard is asked for them if any
+    /// may be missing here, and what it sends is kept. `None` if they are not
+    /// here after that.
     async fn fetch_inline_payload(
         &self,
         _shard_id: ShardId,

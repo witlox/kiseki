@@ -1,10 +1,10 @@
 I-SF5: a payload that the small-object store refused is not noted as missing.
 
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index b0f21d5f..c48c72a1 100644
+index 54d0d1c4..d4aab075 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -921,7 +921,7 @@ impl ShardSmInner {
+@@ -1040,7 +1040,7 @@ impl ShardSmInner {
                  }
              }
              // The log entry can be purged, and then only others have it.

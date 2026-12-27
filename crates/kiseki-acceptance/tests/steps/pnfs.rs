@@ -179,7 +179,7 @@ async fn given_composition_with_size(world: &mut KisekiWorld, name: String, kib:
     world.pnfs.composition_bytes = Some(bytes.clone());
 
     let req = kiseki_gateway::ops::WriteRequest {
-        tenant_id: world.legacy.nfs_ctx.tenant_id,
+        who: kiseki_common::rights::Requester::unidentified(world.legacy.nfs_ctx.tenant_id),
         namespace_id: world.legacy.nfs_ctx.namespace_id,
         data: bytes,
         // A data server serves an object only by its name.
@@ -1639,7 +1639,7 @@ fn mds(
     let ctx = Arc::new(
         kiseki_gateway::nfs_ops::NfsContext::with_storage_nodes_and_mgr(
             kiseki_gateway::nfs::NfsGateway::new(Arc::clone(&world.legacy.gateway)),
-            world.legacy.nfs_ctx.tenant_id,
+            kiseki_common::rights::Requester::unidentified(world.legacy.nfs_ctx.tenant_id),
             world.legacy.nfs_ctx.namespace_id,
             vec![],
             Some(layouts),

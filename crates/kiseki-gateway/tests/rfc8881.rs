@@ -65,6 +65,7 @@
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
+use kiseki_common::rights::Requester;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
@@ -230,7 +231,11 @@ fn make_ctx() -> NfsContext<InMemoryGateway> {
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     let gw = InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
     let nfs_gw = NfsGateway::new(gw);
-    NfsContext::new(nfs_gw, test_tenant(), test_namespace())
+    NfsContext::new(
+        nfs_gw,
+        Requester::unidentified(test_tenant()),
+        test_namespace(),
+    )
 }
 
 /// Build an ONC-RPC v2 call frame for an NFSv4 message (RFC 5531 §9 +
@@ -1536,7 +1541,7 @@ async fn s18_15_lookup_by_name_returns_file_handle() {
     let payload = b"phase-15c.3-payload".to_vec();
     ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: payload,
             comp_id_override: None,
@@ -1580,7 +1585,7 @@ async fn s18_26_readdir_lists_compositions_in_namespace() {
     // Seed a composition via the gateway path (S3 PUT-style).
     ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: b"readdir-fixture".to_vec(),
             comp_id_override: None,
@@ -1928,7 +1933,7 @@ async fn s5_8_getattr_after_lookup_returns_actual_composition_size() {
     let payload_len = payload.len() as u64;
     ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: payload,
             comp_id_override: None,
@@ -2039,7 +2044,7 @@ async fn s18_16_4_open_reply_includes_cinfo_attrset_delegation() {
     // Seed so OPEN(NOCREATE) can resolve.
     ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: b"open-fixture".to_vec(),
             comp_id_override: None,
@@ -2151,7 +2156,7 @@ async fn open_stateid_seqid_is_one_for_fresh_state() {
 
     ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: b"open-fixture".to_vec(),
             comp_id_override: None,
@@ -2221,7 +2226,7 @@ async fn s18_16_1_open_args_claim_discriminator_is_required() {
 
     ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: b"open-claim-fixture".to_vec(),
             comp_id_override: None,
@@ -2290,7 +2295,7 @@ async fn s18_22_read_after_lookup_returns_seeded_bytes() {
     let payload = b"phase-15c.3 end-to-end read fixture: hello, kiseki!".to_vec();
     ctx.gateway
         .write(kiseki_gateway::nfs::NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: payload.clone(),
             comp_id_override: None,

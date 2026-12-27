@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -854,7 +854,7 @@
+         fh: &FileHandle,
+     ) -> Result<Option<NfsWriteResponse>, GatewayError> {
+         match self.flush_for(fh, &For::Others).await {
+-            Err(e) if !matches!(e, GatewayError::ServiceUnavailable(_)) => {
++            Err(e) if false && !matches!(e, GatewayError::ServiceUnavailable(_)) => {
+                 tracing::debug!(error = %e, "a held write of somebody else was dropped");
+                 Ok(None)
+             }

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -5066,7 +5066,7 @@
+     ) -> Result<WriteResponse, GatewayError> {
+         // ADR-059 D1: nobody could reach what is stored without a name. A later
+         // version of a file (`continues`) has the file's.
+-        if req.name.is_none() && req.continues.is_none() {
++        if false {
+             return Err(GatewayError::InvalidArgument(
+                 "an object needs a name".into(),
+             ));

@@ -339,7 +339,29 @@ or not.
 | whether the tenant's key is there | | GetTenantKeyState | a credential of the tenant | nothing |
 | workflows and hints | | the advisory calls | a credential of the tenant, as today: they are told of no object's name, and `I-WA3` answers for them | nothing |
 
-- **The table is checked.** A gate takes the operations from `GatewayOps`, the native
+The names that the code has for them. COPY, LINK and MKNOD are refused for everybody.
+
+| Row | GatewayOps | S3 | native | NFSv4 | NFSv3 |
+|---|---|---|---|---|---|
+| read content | `read` | `get_object` | `GetObject` `GetObjectStream` `Readlink` `Read` `AcquireLease` `FetchDek` `BatchFetchDek` | `READ` `READ_PLUS` `READLINK` `SEEK` `LAYOUTGET` | `READ` `READLINK` |
+| attributes | `object_size` `current_name` `lookup_object_by_name` `file_now` | `head_object` | `HeadObject` `LookupByName` `PathLookup` `Getattr` | `GETATTR` `LOOKUP` `ACCESS` | `GETATTR` `LOOKUP` `ACCESS` |
+| names | `list` `list_named` `list_files` | `list_objects` | `ListObjects` `ReadDir` | `READDIR` | `READDIR` `READDIRPLUS` |
+| new object | `write` `write_with_forwarding` `create_node` `bind_object_name` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Create` `Symlink` | `OPEN` `CREATE` | `CREATE` `SYMLINK` |
+| new directory | `create_node` | | `Mkdir` | `CREATE` | `MKDIR` |
+| new content | `write` `write_with_forwarding` `start_multipart` `complete_parts` `complete_multipart` | `put_or_upload_part` `post_multipart` | `PutObject` `PutObjectStream` `InitMultipart` `CompleteMultipart` `Write` `Fsync` `AcquireLease` | `WRITE` `COMMIT` `ALLOCATE` `DEALLOCATE` `LAYOUTGET` | `WRITE` `COMMIT` |
+| remove | `delete` `delete_by_name` `change_name` | `delete_or_abort` | `DeleteObject` `Unlink` `Rmdir` | `REMOVE` | `REMOVE` `RMDIR` |
+| rename | `change_name` | | `RenameWithinShard` | `RENAME` | `RENAME` |
+| times, size as in truncate | `write` | | `Setattr` | `SETATTR` | `SETATTR` |
+| upload a part, abort, list parts | `upload_part` `abort_multipart` | `put_or_upload_part` `delete_or_abort` | `PutPart` `AbortMultipart` | | |
+| lock | | | | `LOCK` | |
+| renew or give back a lease, a lock or a layout | | | `RenewLease` `ReleaseLease` | `CLOSE` `LAYOUTRETURN` | |
+| make a namespace | `ensure_namespace` | `create_bucket` | | | |
+| remove a namespace | | `delete_bucket` | | | |
+| see that a namespace exists, how full it is, where its data servers are | `posix_namespace` | `head_bucket` `list_buckets` | `GetTopology` | `PUTROOTFH` `GETDEVICEINFO` | `PATHCONF` `FSSTAT` `FSINFO` |
+| whether the tenant's key is there | `tenant_key_state` | | `GetTenantKeyState` | | |
+| says nothing of anybody's data | `fsync_pending` `outcome` `write_memory` `posix_read_floor` `presented_read_floor` `perspective_now` `observe_perspective` `names_readable` | | | `EXCHANGE_ID` `CREATE_SESSION` `DESTROY_SESSION` `SEQUENCE` `BIND_CONN_TO_SESSION` `SECINFO_NO_NAME` `DESTROY_CLIENTID` `RECLAIM_COMPLETE` `PUTFH` `GETFH` `SAVEFH` `RESTOREFH` `IO_ADVISE` `LAYOUTERROR` `COPY` `LINK` | `NULL` `MKNOD` `LINK` |
+
+- **The table is checked.** `verification/requester-table.py` takes the operations from `GatewayOps`, the native
   service's definition and the list of NFS procedures, and fails on one that has no row
   here. LINK is not supported and stays so. Copying is answered 501 today; when it is
   built it needs `read` on the source and what a PUT needs.

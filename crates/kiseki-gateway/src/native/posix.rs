@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::rights::Requester;
 use kiseki_composition::node::NodeKind;
 use kiseki_proto::native_contract::posix_errno::PosixErrno;
 use kiseki_proto::native_contract::RequestPrincipal;
@@ -20,11 +21,16 @@ use super::server::{
 };
 use crate::error::GatewayError;
 use crate::nfs::NfsGateway;
-use crate::nfs_ops::{handle_of, CreateHow, FileHandle, HandleKind, NfsAttrs, NfsContext, Place};
+use crate::nfs_ops::{
+    handle_of, CreateHow, FileHandle, HandleKind, NfsAttrs, NfsContext, NfsShared, Place,
+};
 use crate::ops::GatewayOps;
 
-/// The file layer of one namespace.
+/// The file layer of one namespace, as a requester has it.
 pub type Files = NfsContext<Arc<dyn GatewayOps>>;
+
+/// What all of its requesters have together.
+type Shared = NfsShared<Arc<dyn GatewayOps>>;
 
 /// How many names one answer to `ReadDir` has.
 const NAMES_AT_ONCE: usize = 8192;
@@ -36,37 +42,37 @@ const MAX_READ: u64 = 64 * 1024 * 1024;
 /// would each hold unsent writes to the same file.
 #[derive(Default)]
 pub struct FilesOf {
-    known: parking_lot::Mutex<HashMap<(OrgId, NamespaceId), Arc<Files>>>,
+    known: parking_lot::Mutex<HashMap<(OrgId, NamespaceId), Arc<Shared>>>,
 }
 
 impl FilesOf {
     /// Use `files` for its namespace. The NFS server brings its own.
-    pub fn insert(&self, files: Arc<Files>) {
+    pub fn insert(&self, files: &Files) {
         let of = (files.tenant_id, files.namespace_id);
-        self.known.lock().insert(of, files);
+        self.known.lock().insert(of, Arc::clone(files.shared()));
     }
 
     /// The one of a namespace that the tenant owns, which the caller has
     /// checked: what is here stays.
-    fn of(&self, ops: &Arc<dyn GatewayOps>, tenant: OrgId, ns: NamespaceId) -> Arc<Files> {
+    fn of(&self, ops: &Arc<dyn GatewayOps>, who: Requester, ns: NamespaceId) -> Files {
         let mut known = self.known.lock();
-        let files = known.entry((tenant, ns)).or_insert_with(|| {
-            let files = NfsContext::new(NfsGateway::new(Arc::clone(ops)), tenant, ns);
-            let files = Arc::new(files);
-            crate::nfs_server::watch(&files);
-            files
-        });
-        Arc::clone(files)
+        if let Some(files) = known.get(&(who.tenant(), ns)) {
+            return files.asked_by(who);
+        }
+        let files = NfsContext::new(NfsGateway::new(Arc::clone(ops)), who, ns);
+        crate::nfs_server::watch(files.shared());
+        known.insert((files.tenant_id, ns), Arc::clone(files.shared()));
+        files
     }
 
-    fn known(&self, tenant: OrgId, ns: NamespaceId) -> Option<Arc<Files>> {
+    fn known(&self, tenant: OrgId, ns: NamespaceId) -> Option<Arc<Shared>> {
         self.known.lock().get(&(tenant, ns)).cloned()
     }
 }
 
 /// A request that was let in.
 struct Admitted<'a> {
-    files: Arc<Files>,
+    files: Files,
     control: &'a np::ControlFields,
     tenant: OrgId,
     /// A write without `workflow_ref`, to be counted when it is done.
@@ -216,7 +222,7 @@ impl ServerImpl {
         let control = control.ok_or_else(invalid)?;
         validate_idempotency_key(&control.idempotency_key)?;
         let tenant = org_from_proto(control.tenant_id.as_ref())?;
-        self.enforce_tenant(principal, &tenant).await?;
+        let who = self.requester(principal, tenant).await?;
         let ns = ns_from_proto(namespace)?;
         let mut unattributed = false;
         if change {
@@ -225,14 +231,14 @@ impl ServerImpl {
                 .apply_workflow_ref_policy(principal, tenant, present)
                 .await?;
         }
-        let floor = self.ops().posix_namespace(tenant, ns).await;
+        let floor = self.ops().posix_namespace(&who, ns).await;
         // I-L7: what is held in clear ends with the keys.
         if let Some(files) = self.files().known(tenant, ns).filter(|_| floor.is_err()) {
             files.forget_shredded(&floor);
         }
         floor.map_err(refused)?;
         Ok(Admitted {
-            files: self.files().of(self.ops(), tenant, ns),
+            files: self.files().of(self.ops(), who, ns),
             control,
             tenant,
             unattributed,

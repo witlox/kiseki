@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 0b43b318..fa779b7b 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1153,7 +1153,7 @@
+@@ -1162,7 +1162,7 @@ impl ServerImpl {
          let mut until = None;
          loop {
-             let name = self.ops.current_name(tenant, ns, id, floor).await;
+             let name = self.ops.current_name(who, ns, id, floor).await;
 -            if name.map_err(map_gateway_error)?.is_some() {
 +            let _ = name; if true { // MUTANT
                  // What an id leads to does not change.

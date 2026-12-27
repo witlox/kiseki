@@ -4144,13 +4144,15 @@ impl LogOps for RaftShardStore {
         shard_id: ShardId,
         chunk_id: ChunkId,
     ) -> Result<Option<Vec<u8>>, LogError> {
-        // A node that lacks none does not ask: a chunk it cannot read is not
-        // a small object's.
-        let (Some(upto), Some(store)) = (self.payloads_owed(shard_id), &self.inline_store) else {
+        let Some(store) = &self.inline_store else {
             return Ok(None);
         };
-        let keys = vec![chunk_id.0];
-        self.fetch_missing_payloads(shard_id, keys, upto).await?;
+        // A node that lacks none does not ask. It may have got the bytes since
+        // the caller looked for them.
+        if let Some(upto) = self.payloads_owed(shard_id) {
+            let keys = vec![chunk_id.0];
+            self.fetch_missing_payloads(shard_id, keys, upto).await?;
+        }
         store.get(&chunk_id.0).map_err(|e| {
             tracing::warn!(shard_id = %shard_id.0, error = %e, "payloads: store not readable");
             LogError::Unavailable

@@ -3696,14 +3696,12 @@ pub async fn run_main(
     //
     // The native POSIX verbs work on the same file layer: two of them would
     // each hold unsent writes to one file.
-    let bootstrap_files = Arc::new(
-        kiseki_gateway::nfs_ops::NfsContext::with_storage_nodes_and_mgr(
-            nfs_gw,
-            bootstrap_tenant,
-            bootstrap_ns,
-            nfs_storage_nodes,
-            pnfs_layout_mgr_for_nfs,
-        ),
+    let bootstrap_files = kiseki_gateway::nfs_server::files(
+        nfs_gw,
+        bootstrap_tenant,
+        bootstrap_ns,
+        nfs_storage_nodes,
+        pnfs_layout_mgr_for_nfs,
     );
     tokio::spawn(kiseki_gateway::nfs_server::serve_files(
         nfs_listener,
@@ -4520,7 +4518,7 @@ pub async fn run_main(
         // requires workflow_ref until the tenant store carries the flag (D34a).
         .with_unattributed_writes_counter(native_writes_unattributed),
     );
-    native_server.files().insert(bootstrap_files);
+    native_server.files().insert(&bootstrap_files);
     native_server.set_proxy_fallback_enabled(proxy_fallback_enabled);
     // ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
     // its native lease store into drain mode (and a cancel takes it out).

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::nfs3_mount::{proc, MOUNT3_PROGRAM, MOUNT3_VERSION};
 use kiseki_gateway::nfs_ops::file_handle;
@@ -270,7 +270,7 @@ impl GatewayOps for Nfs3Client {
 
     async fn list(
         &self,
-        _tenant_id: OrgId,
+        _who: &kiseki_common::rights::Requester,
         _namespace_id: NamespaceId,
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
         Ok(Vec::new()) // READDIRPLUS is complex; S3 list is primary
@@ -279,7 +279,7 @@ impl GatewayOps for Nfs3Client {
     /// REMOVE takes a name, and an id is not one.
     async fn delete(
         &self,
-        _tenant_id: OrgId,
+        _who: &kiseki_common::rights::Requester,
         _namespace_id: NamespaceId,
         _composition_id: CompositionId,
     ) -> Result<(), GatewayError> {
@@ -292,7 +292,7 @@ impl GatewayOps for Nfs3Client {
 
     async fn start_multipart(
         &self,
-        tenant_id: OrgId,
+        who: &kiseki_common::rights::Requester,
         namespace_id: NamespaceId,
         name: &str,
     ) -> Result<Upload, GatewayError> {
@@ -302,7 +302,7 @@ impl GatewayOps for Nfs3Client {
             .map_err(|e| GatewayError::ProtocolError(format!("lock: {e}")))?
             .insert(upload_id.clone(), Vec::new());
         Ok(Upload {
-            tenant_id,
+            who: who.clone(),
             namespace_id,
             id: upload_id,
             name: Some(name.to_owned()),
@@ -353,10 +353,10 @@ impl GatewayOps for Nfs3Client {
         // Delegate to the normal write path (CREATE + WRITE).
         let resp = self
             .write(WriteRequest {
-                tenant_id: OrgId(uuid::Uuid::nil()),
-                namespace_id: NamespaceId(uuid::Uuid::nil()),
+                who: upload.who.clone(),
+                namespace_id: upload.namespace_id,
                 data: full_data,
-                name: None,
+                name: upload.name.clone(),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -384,7 +384,7 @@ impl GatewayOps for Nfs3Client {
 
     async fn ensure_namespace(
         &self,
-        _tenant_id: OrgId,
+        _who: &kiseki_common::rights::Requester,
         _namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         Ok(()) // NFSv3 namespaces are implicit (directory tree).
@@ -447,6 +447,7 @@ mod tests {
     //! e2e Python suite + BDD acceptance crate.
     use super::*;
     use kiseki_common::ids::{NamespaceId, OrgId};
+    use kiseki_common::rights::Requester;
     use std::net::SocketAddr;
     use std::str::FromStr;
 
@@ -457,7 +458,7 @@ mod tests {
 
     fn no_upload() -> Upload {
         Upload {
-            tenant_id: OrgId(uuid::Uuid::nil()),
+            who: Requester::unidentified(OrgId(uuid::Uuid::nil())),
             namespace_id: NamespaceId(uuid::Uuid::nil()),
             id: "does-not-exist".into(),
             name: None,
@@ -472,7 +473,10 @@ mod tests {
         // paths see consistent semantics rather than a Protocol error.
         let c = client();
         let got = c
-            .list(OrgId(uuid::Uuid::nil()), NamespaceId(uuid::Uuid::nil()))
+            .list(
+                &Requester::unidentified(OrgId(uuid::Uuid::nil())),
+                NamespaceId(uuid::Uuid::nil()),
+            )
             .await
             .expect("list must succeed as a no-op");
         assert!(
@@ -488,9 +492,12 @@ mod tests {
         // declared via a protocol op. The stub MUST return Ok so the
         // generic mount path doesn't degrade to an error.
         let c = client();
-        c.ensure_namespace(OrgId(uuid::Uuid::nil()), NamespaceId(uuid::Uuid::nil()))
-            .await
-            .expect("ensure_namespace must succeed");
+        c.ensure_namespace(
+            &Requester::unidentified(OrgId(uuid::Uuid::nil())),
+            NamespaceId(uuid::Uuid::nil()),
+        )
+        .await
+        .expect("ensure_namespace must succeed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -502,7 +509,7 @@ mod tests {
         let c = client();
         let uid = c
             .start_multipart(
-                OrgId(uuid::Uuid::nil()),
+                &Requester::unidentified(OrgId(uuid::Uuid::nil())),
                 NamespaceId(uuid::Uuid::nil()),
                 "obj",
             )

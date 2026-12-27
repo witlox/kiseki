@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{CompositionId, NamespaceId, OrgId, ShardId};
+use kiseki_common::rights::Requester;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
@@ -69,7 +70,7 @@ async fn build_gateway_with_cache_disabled() -> (Arc<InMemoryGateway>, Compositi
     let body = vec![0xAB; OBJ_SIZE];
     let resp = gw
         .write(WriteRequest {
-            tenant_id: tenant(),
+            who: Requester::unidentified(tenant()),
             namespace_id: namespace(),
             data: body,
             name: Some("cold.bin".into()),
@@ -101,7 +102,7 @@ async fn run_concurrency(parallelism: usize) -> f64 {
             for _ in 0..READS_PER_TASK {
                 let resp = gw
                     .read(ReadRequest {
-                        tenant_id: tenant(),
+                        who: Requester::unidentified(tenant()),
                         namespace_id: namespace(),
                         composition_id: comp_id,
                         offset: 0,

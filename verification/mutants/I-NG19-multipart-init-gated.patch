@@ -1,7 +1,8 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1358,12 +1358,12 @@
-         self.enforce_tenant(principal, &tenant).await?;
+@@ -1378,12 +1378,12 @@
+         let who = self.requester(principal, tenant).await?;
          // I-NG19: refused at init, before any part is buffered
          // (adversary F1: multipart bypassed the policy).
 -        self.apply_workflow_ref_policy(

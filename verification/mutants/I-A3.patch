@@ -31,6 +31,6 @@ index eadb7277..21ac5510 100644
 +            )
 +            .await?;
 +        }
-         self.enforce_tenant(principal, &tenant).await?;
+         let who = self.requester(principal, tenant).await?;
          let ns = ns_from_proto(req.namespace_id.as_ref())?;
          let length = if req.range_end == 0 || req.range_end <= req.range_start {

@@ -1,0 +1,11 @@
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -252,7 +252,7 @@
+         use std::sync::atomic::Ordering;
+         let ticket = self.committed.fetch_add(1, Ordering::SeqCst) + 1;
+         let mut durable = self.durable.lock();
+-        if *durable >= ticket {
++        if *durable > u64::MAX - ticket {
+             // An fsync that started after our commit has already
+             // completed, so our bytes are on disk.
+             return Ok(());

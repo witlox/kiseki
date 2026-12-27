@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+index 44b5a1ad..44ca67da 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-@@ -49,7 +49,7 @@
+@@ -60,7 +60,7 @@ impl InMemoryGateway {
          let mut unnamed: Vec<_> = rows
              .into_iter()
-             .filter(|row| same_tenant(row.tenant_id, tenant_id) && row.node.is_file())
+             .filter(|row| same_tenant(row.tenant_id, who.tenant()) && row.node.is_file())
 -            .filter(|row| after.is_none_or(|after| row.id.0 > after.0))
 +            .filter(|row| after.is_none_or(|_| true))
              .filter(|row| !named.contains(&row.id))

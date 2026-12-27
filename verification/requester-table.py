@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Gate: every operation of a surface has its row in ADR-059 D6, and who asks is
+decided at a listener only (ADR-059 D1).
+
+D6 says what each operation needs. Its second table gives the names that the code
+has for them. This gate reads the operations from the code:
+  GatewayOps  the methods of the trait
+  S3          the handlers in the router
+  native      the calls of the service definition
+  NFSv4, v3   the operations that the servers dispatch, the data server's too
+and fails on one that the table does not have, on a name in the table that the code
+does not have, and on a row that the first table does not have.
+
+It also fails when
+  - a method of `GatewayOps` that has a row does not take the requester, by itself or
+    in its request;
+  - production code outside the listeners makes a `Requester`, or there is another way
+    to make one than the three of `rights.rs`;
+  - a native call that does not say who asks is not one of those counted in `UNASKED`.
+
+Caveat: a regex over source text. It shows that a row exists, not that the code asks
+for what the row says; the tests and mutants of each surface do that. It does not see
+the calls of the framed TCP listener that no service definition has, or a method that
+the gateway has beside the trait.
+
+Usage:
+    requester-table.py              # gate
+    requester-table.py --self-test  # each rule fires on a planted violation
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+_spec = importlib.util.spec_from_file_location("kc", HERE / "kernel-coverage.py")
+kc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(kc)
+
+ADR = "specs/architecture/adr/059-identities-and-rights-inside-a-tenant.md"
+OPS = "crates/kiseki-gateway/src/ops.rs"
+S3 = "crates/kiseki-gateway/src/s3_server.rs"
+PROTO = "specs/architecture/proto/kiseki/v1/gateway_data.proto"
+NFS4 = "crates/kiseki-gateway/src/nfs4_server.rs"
+NFS3 = "crates/kiseki-gateway/src/nfs3_server.rs"
+DS = "crates/kiseki-gateway/src/pnfs_ds_server.rs"
+NATIVE = "crates/kiseki-gateway/src/native/server.rs"
+COLUMNS = ("GatewayOps", "S3", "native", "NFSv4", "NFSv3")
+NOBODYS = "says nothing of anybody's data"
+
+# Where a credential becomes a requester. The client library is no part of a
+# server: what it says there is not sent, and the server makes its own. The number
+# is of the places that were looked at: one more could drop who asked before.
+LISTENERS = {
+    "crates/kiseki-gateway/src/s3_identity.rs": 3,
+    "crates/kiseki-gateway/src/nfs_server.rs": 1,
+    "crates/kiseki-gateway/src/pnfs_ds_server.rs": 1,
+    "crates/kiseki-gateway/src/native/server.rs": 1,
+    # The control service has judged the certificate: it is the tenant's admin's.
+    "crates/kiseki-server/src/cluster_control/unnamed.rs": 1,
+}
+ELSEWHERE = ("crates/kiseki-client/", "crates/kiseki-acceptance/", "crates/kiseki-profile/")
+DEFINITION = "crates/kiseki-common/src/rights.rs"
+CONSTRUCTORS = {"unidentified", "identified", "tenant_admin"}
+# A path to one of them, or a second name for the type that would hide it.
+MAKES = re.compile(r"\bRequester::(?!tenant\b|identity\b)\w+|\bRequester as \w+|\btype \w+ = Requester\b")
+# Leases, keys and the topology: the certificate's tenant is checked, and who asks is
+# not said yet. The slice that decides (ADR-059 step 3e) takes them.
+UNASKED = 6
+VERBS = r"get|put|post|delete|head|patch|options|trace|any|connect"
+
+
+def tables(adr: str) -> tuple[set[str], dict[str, dict[str, set[str]]]]:
+    """The first column of D6's first table, and the second table by row."""
+    d6 = adr.split("### D6.", 1)[1].split("\n### ", 1)[0]
+    parts = d6.split("| Row |", 1)
+    first = {
+        line.split("|")[1].strip()
+        for line in parts[0].splitlines()
+        if line.startswith("| ") and not line.startswith("| Operation")
+    }
+    second = {}
+    for line in (parts[1] if len(parts) == 2 else "").splitlines()[2:]:
+        if not line.startswith("|"):
+            break
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        second[cells[0]] = {
+            c: set(re.findall(r"`(\w+)`", cell)) for c, cell in zip(COLUMNS, cells[1:])
+        }
+    return first, second
+
+
+def methods(ops: str) -> dict[str, str]:
+    """The trait's methods with their parameters."""
+    body = ops.split("pub trait GatewayOps", 1)[1].split("\n}\n", 1)[0]
+    found = re.findall(r"^    (?:async )?fn (\w+)(?:<[^>]*>)?\((.*?)\)\s*(?:->|\{|;)", body, re.M | re.S)
+    return dict(found)
+
+
+def operations(src: dict[str, str]) -> dict[str, set[str]]:
+    # The function that makes the router, as far as that.
+    head, routes = src[S3].split("Router::new()", 1)
+    routes = head[head.rindex("\npub fn ") :] + routes.split(".with_state", 1)[0]
+    handlers = re.findall(rf"\b(?:{VERBS})\(\s*(\w+)|\bon\([^,]+,\s*(\w+)", routes)
+    return {
+        "GatewayOps": set(methods(src[OPS])),
+        "S3": {a or b for a, b in handlers},
+        "native": set(re.findall(r"^\s*rpc (\w+)\(", src[PROTO], re.M)),
+        "NFSv4": set(re.findall(r"\bop::(\w+)(?=(?:\s*\|\s*op::\w+)*\s*=>)", src[NFS4] + src[DS])),
+        "NFSv3": set(re.findall(r"\bproc::(\w+) =>", src[NFS3])),
+    }
+
+
+def problems(src: dict[str, str], makers: list[tuple[str, int, str]]) -> list[str]:
+    out = []
+    first, second = tables(src[ADR])
+    if not first or not second:
+        return ["D6 has no two tables that this gate can read"]
+    for row in sorted(second.keys() - first - {NOBODYS}):
+        out.append(f"D6: `{row}` is in the second table and not in the first")
+    code = operations(src)
+    for column in COLUMNS:
+        known = set().union(*(cells[column] for cells in second.values()))
+        if not code[column]:
+            out.append(f"{column}: no operations found; update this gate")
+        for name in sorted(code[column] - known):
+            out.append(f"{column}: `{name}` has no row in D6")
+        for name in sorted(known - code[column]):
+            out.append(f"{column}: `{name}` is in D6 and not in the code")
+    exempt = second.get(NOBODYS, {}).get("GatewayOps", set())
+    holding = {
+        name
+        for name, fields in re.findall(r"^pub struct (\w+) \{(.*?)^\}", src[OPS], re.M | re.S)
+        if re.search(r"^    pub who: Requester,", fields, re.M)
+    }
+    for name, params in methods(src[OPS]).items():
+        types = set(re.findall(r"\b[A-Z]\w+", params))
+        if name not in exempt and "who: &Requester" not in params and not types & holding:
+            out.append(f"GatewayOps: `{name}` does not take who asks")
+    rights = src[DEFINITION]
+    made = re.findall(r"pub (?:const )?fn (\w+)\([^)]*\) -> (?:Self|Requester|Option<Self>)\b", rights.split("impl Requester {", 1)[1].split("\n}\n", 1)[0])
+    derived = re.search(r"#\[derive\(([^)]*)\)\]\n(?:#\[[^\n]*\n)*pub struct Requester\b", rights)
+    if set(made) != CONSTRUCTORS or rights.count("impl Requester {") != 1:
+        out.append(f"{DEFINITION}: the ways to make a requester are {sorted(made)}")
+    if not derived or set(derived[1].split(", ")) != {"Clone", "Debug", "PartialEq", "Eq", "Hash"}:
+        out.append(f"{DEFINITION}: `Requester` derives more than was looked at")
+    if re.search(r"\bfor Requester\b", rights):
+        out.append(f"{DEFINITION}: a trait for `Requester` can be a way to make one")
+    unasked = len(re.findall(r"\bself\.enforce_tenant\((?!principal, payload_tenant\))", src[NATIVE]))
+    if unasked != UNASKED:
+        out.append(f"{NATIVE}: {unasked} calls do not say who asks, and {UNASKED} is what was looked at")
+    for path, n, text in makers:
+        if path not in LISTENERS:
+            out.append(f"{path}:{n} makes a requester and is no listener: {text}")
+    for path, count in LISTENERS.items():
+        lines = [n for at, n, _ in makers if at == path]
+        if len(lines) != count:
+            out.append(f"{path} makes a requester at lines {lines}, and {count} is what was looked at")
+    return out
+
+
+def makers() -> list[tuple[str, int, str]]:
+    index, _ = kc.build_index(kc.src_files())
+    found = []
+    for path, rows in index.items():
+        path = Path(path).relative_to(REPO).as_posix()
+        if path == DEFINITION or path.startswith(ELSEWHERE) or path.endswith(("/tests.rs", "/test_keys.rs")):
+            continue
+        found += [(path, n, t.strip()) for n, t, _f, test in rows if not test and MAKES.search(t)]
+    return found
+
+
+def sources() -> dict[str, str]:
+    return {p: (REPO / p).read_text() for p in (ADR, OPS, S3, PROTO, NFS4, NFS3, DS, NATIVE, DEFINITION)}
+
+
+def self_test() -> int:
+    src, made = sources(), makers()
+    failed = 0
+    cases = [
+        ("a new method", OPS, "    fn outcome(", "    async fn planted(&self);\n    fn outcome(", "`planted` has no row"),
+        ("a method without a requester", OPS, "        who: &Requester,\n        namespace_id: NamespaceId,\n        composition_id: CompositionId,\n    ) -> Result<(), GatewayError> {", "        tenant_id: OrgId,\n        composition_id: CompositionId,\n    ) -> Result<(), GatewayError> {", "`delete` does not take"),
+        ("a request without a requester", OPS, "    pub who: Requester,", "    pub tenant_id: OrgId,", "`read` does not take"),
+        ("a new handler", S3, "put(create_bucket::<G>)", "put(create_bucket::<G>).post(planted::<G>)", "S3: `planted`"),
+        ("a handler for every method", S3, ".with_state", ".route(\"/x\", any(planted)).with_state", "S3: `planted`"),
+        ("a handler for some methods", S3, ".with_state", ".route(\"/x\", on(MethodFilter::GET, planted::<G>)).with_state", "S3: `planted`"),
+        ("a requester that may be missing", OPS, "        who: &Requester,\n        namespace_id: NamespaceId,\n        composition_id: CompositionId,\n    ) -> Result<(), GatewayError> {", "        who: Option<&Requester>,\n        composition_id: CompositionId,\n    ) -> Result<(), GatewayError> {", "`delete` does not take"),
+        ("a fourth way to make one", DEFINITION, "impl Requester {", "impl Requester {\n    pub fn internal(tenant: OrgId) -> Self {\n        todo!()\n    }\n", "the ways to make"),
+        ("a way by a trait", DEFINITION, "impl Requester {", "impl From<OrgId> for Requester {}\nimpl Requester {", "a trait for"),
+        ("a way by a derive", DEFINITION, "#[derive(Clone, Debug, PartialEq, Eq, Hash)]\n#[must_use", "#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]\n#[must_use", "derives more"),
+        ("a call that does not say who asks", NATIVE, "let who = self.requester(principal, tenant).await?;", "self.enforce_tenant(principal, tenant).await?;", "do not say who asks"),
+        ("an operation of the data server", DS, "op::READ =>", "op::PLANTED => x,\n            op::READ =>", "NFSv4: `PLANTED`"),
+        ("a new call", PROTO, "  rpc Read(", "  rpc Planted(ReadRequest) returns (ReadResponse);\n  rpc Read(", "native: `Planted`"),
+        ("a new NFSv4 operation", NFS4, "        op::SEEK =>", "        op::PLANTED | op::SEEK =>", "NFSv4: `PLANTED`"),
+        ("a new NFSv3 procedure", NFS3, "        proc::LINK =>", "        proc::PLANTED => x,\n        proc::LINK =>", "NFSv3: `PLANTED`"),
+        ("a name that is gone", ADR, "`BatchFetchDek`", "`BatchFetchDek` `Gone`", "`Gone` is in D6"),
+        ("a row of its own", ADR, "| lock | | | | `LOCK`", "| locks | | | | `LOCK`", "`locks` is in the second"),
+    ]
+    for what, path, old, new, said in cases:
+        if old not in src[path]:
+            failed += 1
+            print(f"self-test FAIL: nothing to plant {what} at")
+        elif not any(said in p for p in problems({**src, path: src[path].replace(old, new)}, made)):
+            failed += 1
+            print(f"self-test FAIL: {what} was not reported")
+    planted = "crates/kiseki-gateway/src/mem_gateway.rs"
+    if not any(planted in p for p in problems(src, made + [(planted, 1, "Requester::unidentified(t)")])):
+        failed += 1
+        print("self-test FAIL: a requester made elsewhere was not reported")
+    listener = "crates/kiseki-gateway/src/native/server.rs"
+    if not any(listener in p for p in problems(src, made + [(listener, 1, "Requester::unidentified(t)")])):
+        failed += 1
+        print("self-test FAIL: a second requester in a listener was not reported")
+    if not any(listener in p for p in problems(src, [m for m in made if m[0] != listener])):
+        failed += 1
+        print("self-test FAIL: a listener that makes none was not reported")
+    print(f"self-test: {len(cases) + 3 - failed} of {len(cases) + 3} rules fire")
+    return 1 if failed else 0
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        return self_test()
+    found = problems(sources(), makers())
+    for p in found:
+        print(p)
+    n = sum(len(v) for v in operations(sources()).values())
+    print(f"requester-table: {n} operations, {len(found)} problems")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

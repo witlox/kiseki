@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -721,7 +721,7 @@
+                 // other one may be gone, and somebody may have stored the file since.
+                 let stored = self.flush_locked(file, &For::Others).await;
+                 self.keep_or_drop(file, &stored);
+-                if let Err(e @ GatewayError::ServiceUnavailable(_)) = stored {
++                if let Err(e) = stored {
+                     return Err(e.into());
+                 }
+             }

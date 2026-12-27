@@ -101,7 +101,9 @@ impl PosixServer for Embedded {
     }
 
     async fn tenant_key_state(&self, tenant: OrgId) -> Result<TenantKeyState, GatewayError> {
-        self.ops.tenant_key_state(tenant).await
+        self.ops
+            .tenant_key_state(&kiseki_common::rights::Requester::unidentified(tenant))
+            .await
     }
 }
 

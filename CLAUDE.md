@@ -328,8 +328,8 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 ## Pre-commit
 
 Run `make` before committing. `make verify` is an alias for `check`
-and runs **seventeen** targets, not four: `rust-fmt-check`, `rust-clippy`,
-`test-fast`, `arch-check`, plus **thirteen** Python gates —
+and runs **eighteen** targets, not four: `rust-fmt-check`, `rust-clippy`,
+`test-fast`, `arch-check`, plus **fourteen** Python gates —
 `kernel-coverage`, `invariant-attribution`, `unit-source-integrity`,
 `unbound-steps`, `self-witnessing-steps`, `adr-impl-refs` (ADRs must not
 cite implementation that does not exist), `adr-mirror`
@@ -338,7 +338,9 @@ cite implementation that does not exist), `adr-mirror`
 `lemma-index`, `lemma-obligations` (one evidence row per safety lemma,
 no verdict above its evidence; Phase 24), `absent-producers` (the I-A7
 event classes nothing produces still have no producer),
-`audit-sources` (every labelled source of audit text is an accepted one; I-A3) and
+`audit-sources` (every labelled source of audit text is an accepted one; I-A3),
+`requester-table` (every operation of a surface has its row in ADR-059 D6, and who
+asks is decided at a listener only) and
 `kernel-bridge-sync` (a
 kernel predicate restated in a bridge is byte-identical to its Anneal
 unit's `Spec.lean`; Phase 24 — the fast pre-check; the binding check is
@@ -346,7 +348,7 @@ unit's `Spec.lean`; Phase 24 — the fast pre-check; the binding check is
 unit's own definition by `rfl`). Derive the list
 from the `check:` line rather than trusting this count.
 
-Eleven of the thirteen are regex heuristics over source text — strictly weaker
+Twelve of the fourteen are regex heuristics over source text — strictly weaker
 than the proofs they police, and the only thing connecting the proofs to
 shipped code. `adr-mirror` and `kernel-bridge-sync` are the exceptions:
 they compare bytes, so they are exact. It exists because the two ADR trees are hand-maintained copies and

@@ -7,8 +7,11 @@
 //! Lists and policies are stored. What is not understood when one is read is an
 //! error and never left out: it could be an entry that denies.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
+use crate::ids::OrgId;
 use crate::rights_kernel::{entry_applies, list_step, policy_says, right_granted};
 
 /// Whom the tenant's own identity provider stated. Kiseki keeps no
@@ -33,45 +36,53 @@ impl std::fmt::Debug for Identity {
 
 /// Who asks. It cannot be read from anywhere: a listener makes it, from the
 /// credential that it has checked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[must_use = "whoever asks has to be asked about"]
 pub struct Requester {
-    identity: Option<Identity>,
+    tenant: OrgId,
+    identity: Option<Arc<Identity>>,
     tenant_admin: bool,
 }
 
 impl Requester {
-    /// The credential names the tenant and nobody in it.
-    #[must_use]
-    pub const fn unidentified() -> Self {
+    /// The credential names `tenant` and nobody in it.
+    pub const fn unidentified(tenant: OrgId) -> Self {
         Self {
+            tenant,
             identity: None,
             tenant_admin: false,
         }
     }
 
-    /// A provider of the tenant vouched for `identity`.
-    #[must_use]
-    pub const fn identified(identity: Identity) -> Self {
+    /// A provider of `tenant` vouched for `identity`.
+    pub fn identified(tenant: OrgId, identity: Identity) -> Self {
         Self {
-            identity: Some(identity),
+            tenant,
+            identity: Some(Arc::new(identity)),
             tenant_admin: false,
         }
     }
 
     /// The request showed the certificate of the tenant's admin (`I-Auth6`),
     /// who is `identity` in lists.
-    #[must_use]
-    pub const fn tenant_admin(identity: Identity) -> Self {
+    pub fn tenant_admin(tenant: OrgId, identity: Identity) -> Self {
         Self {
-            identity: Some(identity),
+            tenant,
+            identity: Some(Arc::new(identity)),
             tenant_admin: true,
         }
     }
 
+    /// Whose request it is. Nothing of another tenant is there for it (I-T1).
+    #[must_use]
+    pub const fn tenant(&self) -> OrgId {
+        self.tenant
+    }
+
     /// Whom the provider vouched for.
     #[must_use]
-    pub const fn identity(&self) -> Option<&Identity> {
-        self.identity.as_ref()
+    pub fn identity(&self) -> Option<&Identity> {
+        self.identity.as_deref()
     }
 }
 

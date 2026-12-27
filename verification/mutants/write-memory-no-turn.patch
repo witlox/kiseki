@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
-index ddda6284..af16eea8 100644
+index bb2f645b..92871530 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -772,7 +772,7 @@ impl<G: GatewayOps> NfsContext<G> {
+@@ -334,7 +334,7 @@ impl<G: GatewayOps> NfsShared<G> {
                  return;
              };
              match self.buffers().get_mut(&file) {
@@ -10,4 +10,4 @@ index ddda6284..af16eea8 100644
 +                Some(buffer) if buffer.may_go(by) || true => buffer.room.set_leaving(true),
                  _ => return,
              }
-             let _ = self.store_written(&file_handle(file)).await;
+             self.store_held(file).await;

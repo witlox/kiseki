@@ -9,12 +9,13 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 
 use kiseki_common::ids::{NamespaceId, OrgId};
+use kiseki_common::rights::Requester;
 use rustls::ServerConfig;
 
 use crate::nfs::NfsGateway;
 use crate::nfs3_server::handle_nfs3_connection;
 use crate::nfs4_server::handle_nfs4_connection;
-use crate::nfs_ops::NfsContext;
+use crate::nfs_ops::{NfsContext, NfsShared};
 use crate::nfs_xdr::{RpcCallHeader, XdrReader};
 use crate::ops::GatewayOps;
 
@@ -110,7 +111,7 @@ const NAME_KEY_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 /// I-L7: every request checks the tenant's key before it uses the names and
 /// the data that this server holds in memory. With no requests, this check removes them
 /// after a crypto-shred. It also stores what was written long ago.
-async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsContext<G>>) {
+async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsShared<G>>) {
     loop {
         tokio::time::sleep(NAME_KEY_CHECK).await;
         let Some(ctx) = ctx.upgrade() else { return };
@@ -123,7 +124,7 @@ async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsContex
 }
 
 /// Store what clients wrote when the node's memory for that is full.
-async fn make_room<G: GatewayOps>(ctx: std::sync::Weak<NfsContext<G>>) {
+async fn make_room<G: GatewayOps>(ctx: std::sync::Weak<NfsShared<G>>) {
     /// Before the same files are tried again.
     const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
     while let Some(here) = ctx.upgrade() {
@@ -141,7 +142,7 @@ async fn make_room<G: GatewayOps>(ctx: std::sync::Weak<NfsContext<G>>) {
 }
 
 /// Run both for `ctx` for as long as it is there.
-pub(crate) fn watch<G: GatewayOps + Send + Sync + 'static>(ctx: &Arc<NfsContext<G>>) {
+pub(crate) fn watch<G: GatewayOps + Send + Sync + 'static>(ctx: &Arc<NfsShared<G>>) {
     tokio::spawn(end_names_with_their_keys(Arc::downgrade(ctx)));
     tokio::spawn(make_room(Arc::downgrade(ctx)));
 }
@@ -161,14 +162,32 @@ pub async fn serve_nfs_listener_with_mgr<G: GatewayOps + Send + Sync + 'static>(
     shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
     tls: Option<Arc<ServerConfig>>,
 ) {
-    let ctx = Arc::new(NfsContext::with_storage_nodes_and_mgr(
+    let files = files(
         gateway,
         tenant_id,
         namespace_id,
         storage_nodes,
         mds_layout_manager,
-    ));
-    serve_files(listener, ctx, shutdown, tls).await;
+    );
+    serve_files(listener, files, shutdown, tls).await;
+}
+
+/// The files of a namespace, for whoever comes over NFS: it shows nobody's
+/// identity yet (ADR-059 D3).
+pub fn files<G: GatewayOps>(
+    gateway: NfsGateway<G>,
+    tenant_id: OrgId,
+    namespace_id: NamespaceId,
+    storage_nodes: Vec<String>,
+    mds_layout_manager: Option<Arc<crate::pnfs::MdsLayoutManager>>,
+) -> Arc<NfsContext<G>> {
+    Arc::new(NfsContext::with_storage_nodes_and_mgr(
+        gateway,
+        Requester::unidentified(tenant_id),
+        namespace_id,
+        storage_nodes,
+        mds_layout_manager,
+    ))
 }
 
 /// The same for a file layer that others on this node use too.
@@ -181,7 +200,7 @@ pub async fn serve_files<G: GatewayOps + Send + Sync + 'static>(
     if let Ok(addr) = listener.local_addr() {
         tracing::info!(addr = %addr, "NFS server listening (NFSv3 + NFSv4.2)");
     }
-    watch(&ctx);
+    watch(ctx.shared());
     // Convert to tokio listener for async accept. The std listener
     // was set_nonblocking(true) + busy-looped before; tokio's
     // listener gives us proper readiness notification + cooperative

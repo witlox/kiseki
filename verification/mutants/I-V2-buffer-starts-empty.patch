@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
-index ddda6284..2bfe5143 100644
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -653,7 +653,7 @@ impl<G: GatewayOps> NfsContext<G> {
+@@ -776,7 +776,7 @@
          const PART: u64 = 64 * 1024 * 1024;
          let size = now.size;
          let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
@@ -10,4 +9,4 @@ index ddda6284..2bfe5143 100644
 +        while size == 0 {
              let offset = data.len() as u64;
              let part = self.gateway.read(NfsReadRequest {
-                 tenant_id: self.tenant_id,
+                 who: self.who.clone(),

@@ -1434,45 +1434,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The actual claim: N concurrent barriers issue fewer than N
-    /// fsyncs, while every caller still returns Ok (i.e. durable).
+    /// The actual claim: barriers that wait for the same fsync are all covered by
+    /// the next one, and every caller still returns Ok (i.e. durable).
     #[test]
     fn concurrent_barriers_coalesce_into_fewer_fsyncs() {
-        const THREADS: usize = 16;
-        const PER_THREAD: usize = 20;
+        use std::sync::atomic::Ordering;
+        const THREADS: u64 = 16;
+        const ROUNDS: u64 = 20;
 
         let (db, dir) = gate_test_db("concurrent");
-        let gate = std::sync::Arc::new(HydrationSyncGate::new());
-        let db = std::sync::Arc::new(db);
-
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
-        let mut handles = Vec::new();
-        for _ in 0..THREADS {
-            let (g, d, b) = (gate.clone(), db.clone(), barrier.clone());
-            handles.push(std::thread::spawn(move || {
-                b.wait(); // maximise overlap
-                for _ in 0..PER_THREAD {
-                    g.barrier(&d).expect("barrier must succeed");
+        let gate = HydrationSyncGate::new();
+        for round in 1..=ROUNDS {
+            std::thread::scope(|scope| {
+                // As an fsync that is under way does.
+                let under_way = gate.durable.lock();
+                for _ in 0..THREADS {
+                    scope.spawn(|| gate.barrier(&db).expect("barrier must succeed"));
                 }
-            }));
+                while gate.committed.load(Ordering::SeqCst) < round * THREADS {
+                    std::thread::yield_now();
+                }
+                drop(under_way);
+            });
+            assert_eq!(gate.syncs.load(Ordering::Relaxed), round, "one for all");
+            assert_eq!(*gate.durable.lock(), round * THREADS);
         }
-        for h in handles {
-            h.join().expect("thread");
-        }
-
-        let total = (THREADS * PER_THREAD) as u64;
-        let syncs = gate.syncs.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(syncs >= 1, "at least one real fsync must have happened");
-        assert!(
-            syncs < total,
-            "expected coalescing: {syncs} fsyncs for {total} barriers"
-        );
-        // Every ticket handed out must be accounted for.
-        assert_eq!(
-            gate.committed.load(std::sync::atomic::Ordering::SeqCst),
-            total
-        );
-        eprintln!("coalesced {total} barriers into {syncs} fsyncs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

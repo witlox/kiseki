@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/s3_identity.rs b/crates/kiseki-gateway/src/s3_identity.rs
+index 72a711c4..503a9b87 100644
 --- a/crates/kiseki-gateway/src/s3_identity.rs
 +++ b/crates/kiseki-gateway/src/s3_identity.rs
-@@ -156,7 +156,7 @@
+@@ -182,7 +182,7 @@ impl S3Access {
              return Ok(());
          };
          match keys.find(id).await? {
--            Some((_, tenant)) if tenant == caller.tenant => Ok(()),
+-            Some((_, tenant)) if tenant == caller.who.tenant() => Ok(()),
 +            Some(_) => Ok(()),
              _ => Err(AuthError::UnknownAccessKey.into()),
          }

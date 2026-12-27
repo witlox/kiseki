@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/posix.rs b/crates/kiseki-gateway/src/native/posix.rs
+index abf87e5e..f89150ca 100644
 --- a/crates/kiseki-gateway/src/native/posix.rs
 +++ b/crates/kiseki-gateway/src/native/posix.rs
-@@ -43,7 +43,7 @@
+@@ -49,7 +49,7 @@ impl FilesOf {
      /// Use `files` for its namespace. The NFS server brings its own.
-     pub fn insert(&self, files: Arc<Files>) {
+     pub fn insert(&self, files: &Files) {
          let of = (files.tenant_id, files.namespace_id);
--        self.known.lock().insert(of, files);
+-        self.known.lock().insert(of, Arc::clone(files.shared()));
 +        let _ = (of, files);
      }
  

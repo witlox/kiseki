@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 946e22b9..5f519abd 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -5420,8 +5420,7 @@
+@@ -5612,8 +5612,7 @@ impl InMemoryGateway {
              // here holds for the row, its name and the delta.
              let ns = ns_for_pool
                  .or_else(|| comps.namespace(req.namespace_id))
--                .filter(|ns| same_tenant(ns.tenant_id, req.tenant_id))
+-                .filter(|ns| same_tenant(ns.tenant_id, req.who.tenant()))
 -                .ok_or_else(no_such_namespace)?;
 +                .ok_or_else(no_such_namespace)?; // MUTANT
              let comp_res = {

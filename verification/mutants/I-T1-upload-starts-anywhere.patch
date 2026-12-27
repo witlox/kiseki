@@ -1,10 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 946e22b9..106015c7 100644
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1419,7 +1419,6 @@
+@@ -1423,7 +1423,6 @@ impl InMemoryGateway {
          let missing = kiseki_composition::error::CompositionError::NamespaceNotFound(namespace_id);
          self.compositions
              .namespace(namespace_id)
--            .filter(|ns| same_tenant(ns.tenant_id, tenant_id))
+-            .filter(|ns| same_tenant(ns.tenant_id, who.tenant()))
              .ok_or_else(|| GatewayError::NamespaceNotFound(missing.to_string()))?;
          let id = self
              .compositions

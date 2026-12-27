@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
+index 1e582bcf..4f590534 100644
 --- a/crates/kiseki-gateway/src/s3_server.rs
 +++ b/crates/kiseki-gateway/src/s3_server.rs
-@@ -860,7 +860,11 @@
+@@ -862,7 +862,11 @@ where
      R: std::future::Future<Output = Result<T, GatewayError>>,
  {
-     let lookup = || state.gateway.lookup_object_by_name(tenant, ns_id, key);
+     let lookup = || state.gateway.lookup_object_by_name(who, ns_id, key);
 -    crate::ops::read_named(lookup, &read).await
 +    let named = crate::ops::read_named(lookup, &read).await?;
 +    match (named, uuid::Uuid::parse_str(key)) {

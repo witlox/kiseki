@@ -4,16 +4,17 @@
 //! Full implementation requires an NFS protocol library; this provides
 //! the domain-level read/write path.
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
+use kiseki_common::rights::Requester;
 
 use crate::error::GatewayError;
 use crate::ops::{GatewayOps, ReadRequest, WriteRequest};
 
 /// NFS READ request.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NfsReadRequest {
-    /// Tenant (from mTLS certificate).
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     /// Namespace (NFS export).
     pub namespace_id: NamespaceId,
     /// File handle (mapped to composition ID).
@@ -40,8 +41,8 @@ pub struct NfsReadResponse {
 /// NFS WRITE request.
 #[derive(Clone, Debug)]
 pub struct NfsWriteRequest {
-    /// Tenant.
-    pub tenant_id: OrgId,
+    /// Who asks.
+    pub who: Requester,
     /// Namespace (NFS export).
     pub namespace_id: NamespaceId,
     /// Data to write.
@@ -108,7 +109,7 @@ impl<G: GatewayOps> NfsGateway<G> {
         let read_resp = self
             .inner
             .read(ReadRequest {
-                tenant_id: req.tenant_id,
+                who: req.who.clone(),
                 namespace_id: req.namespace_id,
                 composition_id: req.composition_id,
                 offset: req.offset,
@@ -129,7 +130,7 @@ impl<G: GatewayOps> NfsGateway<G> {
         let write_resp = self
             .inner
             .write(WriteRequest {
-                tenant_id: req.tenant_id,
+                who: req.who.clone(),
                 namespace_id: req.namespace_id,
                 data: req.data,
                 // #127: ride the name into the Create delta's name field
@@ -162,20 +163,20 @@ impl<G: GatewayOps> NfsGateway<G> {
     /// to the requested tenant.
     pub async fn list(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<Vec<(kiseki_common::ids::CompositionId, u64)>, GatewayError> {
-        self.inner.list(tenant_id, namespace_id).await
+        self.inner.list(who, namespace_id).await
     }
     /// The size of one composition; see `GatewayOps::object_size`.
     pub async fn object_size(
         &self,
-        tenant_id: kiseki_common::ids::OrgId,
+        who: &Requester,
         namespace_id: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<Option<u64>, GatewayError> {
         self.inner
-            .object_size(tenant_id, namespace_id, composition_id)
+            .object_size(who, namespace_id, composition_id)
             .await
     }
 
@@ -185,14 +186,12 @@ impl<G: GatewayOps> NfsGateway<G> {
     /// The store or the tenant's key cannot answer.
     pub async fn file_now(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         which: crate::ops::FileRef<'_>,
         surface: crate::ops::ReadSurface,
     ) -> Result<Option<crate::ops::FileNow>, GatewayError> {
-        self.inner
-            .file_now(tenant_id, namespace_id, which, surface)
-            .await
+        self.inner.file_now(who, namespace_id, which, surface).await
     }
 
     /// See [`GatewayOps::list_files`].
@@ -201,10 +200,10 @@ impl<G: GatewayOps> NfsGateway<G> {
     /// The store or the tenant's key cannot answer.
     pub async fn list_files(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
     ) -> Result<Vec<crate::ops::ListedFile>, GatewayError> {
-        self.inner.list_files(tenant_id, namespace_id).await
+        self.inner.list_files(who, namespace_id).await
     }
 
     /// See [`GatewayOps::change_name`].
@@ -213,11 +212,11 @@ impl<G: GatewayOps> NfsGateway<G> {
     /// `NotFound`, `AlreadyExists` or `ServiceUnavailable`.
     pub async fn change_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         change: kiseki_composition::node::NamedChange,
         sends: &crate::ops::Sends,
     ) -> Result<(), GatewayError> {
-        self.inner.change_name(tenant_id, change, sends).await
+        self.inner.change_name(who, change, sends).await
     }
 
     /// See [`GatewayOps::outcome`].
@@ -236,14 +235,12 @@ impl<G: GatewayOps> NfsGateway<G> {
     /// `AlreadyExists`: the name is taken.
     pub async fn create_node(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         name: &str,
         node: kiseki_composition::node::NodeCreate,
     ) -> Result<CompositionId, GatewayError> {
-        self.inner
-            .create_node(tenant_id, namespace_id, name, node)
-            .await
+        self.inner.create_node(who, namespace_id, name, node).await
     }
 
     /// See [`GatewayOps::current_name`].
@@ -252,13 +249,13 @@ impl<G: GatewayOps> NfsGateway<G> {
     /// `ServiceUnavailable`: the read floor is not met yet.
     pub async fn current_name(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
         surface: crate::ops::ReadSurface,
     ) -> Result<Option<String>, GatewayError> {
         self.inner
-            .current_name(tenant_id, namespace_id, composition_id, surface)
+            .current_name(who, namespace_id, composition_id, surface)
             .await
     }
 }

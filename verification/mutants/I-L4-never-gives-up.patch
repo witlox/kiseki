@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-log/src/member_watch.rs b/crates/kiseki-log/src/member_watch.rs
-index beedc44a..acff2d0b 100644
+index 5556ea3d..ef3addf3 100644
 --- a/crates/kiseki-log/src/member_watch.rs
 +++ b/crates/kiseki-log/src/member_watch.rs
-@@ -159,7 +159,7 @@ impl MemberWatch {
+@@ -164,7 +164,7 @@ impl MemberWatch {
      fn gave_up_on(&self, id: u64, now: Instant) -> bool {
          self.wait
              .zip(self.heard.get(&id))

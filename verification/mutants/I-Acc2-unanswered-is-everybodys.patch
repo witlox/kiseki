@@ -1,0 +1,20 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1303,7 +1303,7 @@
+         names: &ChangedName,
+         by: Option<[u8; 8]>,
+     ) -> Result<Asked, GatewayError> {
+-        let own = (self.who.clone(), names.clone());
++        let own = (Requester::unidentified(self.tenant_id), names.clone());
+         let before = self.unanswered().get(&own).cloned();
+         let before = before.filter(|u| u.is_recent() && u.by == by);
+         let Some(Unanswered { change, sends, .. }) = before else {
+@@ -1353,7 +1353,7 @@
+         there: FileNow,
+         again: Option<(NamedChange, Sends)>,
+     ) -> Result<(), GatewayError> {
+-        let own = (self.who.clone(), names);
++        let own = (Requester::unidentified(self.tenant_id), names);
+         let (change, sends) = again.unwrap_or_else(|| {
+             let names = &own.1;
+             let change = NamedChange {

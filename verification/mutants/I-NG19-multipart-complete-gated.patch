@@ -1,7 +1,9 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+index 0b43b318..12b92d3b 100644
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1391,13 +1391,7 @@
-         self.enforce_tenant(principal, &tenant).await?;
+@@ -1460,13 +1460,7 @@ impl ServerImpl {
+         let who = self.requester(principal, tenant).await?;
          // I-NG19: the call that creates the object is gated on its own
          // `workflow_ref`, and counted once it succeeds (adversary F1).
 -        let unattributed = self
@@ -12,6 +14,6 @@
 -            )
 -            .await?;
 +        let unattributed = false; // MUTANT (I-NG19): completion is not gated.
-         let upload = self
-             .open_upload_id(principal, &req.upload_id, &tenant)
-             .await?;
+         let upload = self.open_upload_id(principal, &req.upload_id, &who).await?;
+         // A client that lists nothing means every part.
+         let listed = |part: np::PartEtag| {

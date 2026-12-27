@@ -10,6 +10,7 @@ use std::thread;
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_common::ids::{NamespaceId, OrgId, ShardId};
+use kiseki_common::rights::Requester;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
@@ -54,11 +55,11 @@ async fn nfs_write_read_roundtrip() {
 
     let write_resp = nfs
         .write(NfsWriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: data.clone(),
             comp_id_override: None,
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             continues: None,
         })
         .await
@@ -68,7 +69,7 @@ async fn nfs_write_read_roundtrip() {
 
     let read_resp = nfs
         .read(NfsReadRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             composition_id: write_resp.composition_id,
             offset: 0,
@@ -99,11 +100,11 @@ async fn concurrent_nfs_writes_no_deadlock() {
                 let data = vec![i.wrapping_add(j); 1024];
                 let resp = rt
                     .block_on(nfs.write(NfsWriteRequest {
-                        tenant_id: test_tenant(),
+                        who: Requester::unidentified(test_tenant()),
                         namespace_id: test_namespace(),
                         data,
                         comp_id_override: None,
-                        name: None,
+                        name: Some(uuid::Uuid::new_v4().to_string()),
                         continues: None,
                     }))
                     .unwrap();
@@ -133,11 +134,11 @@ async fn concurrent_nfs_mixed_read_write() {
     for i in 0u8..10 {
         let resp = nfs
             .write(NfsWriteRequest {
-                tenant_id: test_tenant(),
+                who: Requester::unidentified(test_tenant()),
                 namespace_id: test_namespace(),
                 data: vec![i; 2048],
                 comp_id_override: None,
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 continues: None,
             })
             .await
@@ -156,11 +157,11 @@ async fn concurrent_nfs_mixed_read_write() {
             for j in 0..5 {
                 let data = vec![i.wrapping_add(j); 4096];
                 rt.block_on(nfs.write(NfsWriteRequest {
-                    tenant_id: test_tenant(),
+                    who: Requester::unidentified(test_tenant()),
                     namespace_id: test_namespace(),
                     data,
                     comp_id_override: None,
-                    name: None,
+                    name: Some(uuid::Uuid::new_v4().to_string()),
                     continues: None,
                 }))
                 .unwrap();
@@ -178,7 +179,7 @@ async fn concurrent_nfs_mixed_read_write() {
             for _ in 0..5 {
                 let resp = rt
                     .block_on(nfs.read(NfsReadRequest {
-                        tenant_id: test_tenant(),
+                        who: Requester::unidentified(test_tenant()),
                         namespace_id: test_namespace(),
                         composition_id: comp_id,
                         offset: 0,

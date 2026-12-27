@@ -1,9 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
+index 44b5a1ad..677400dd 100644
 --- a/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway/unnamed.rs
-@@ -166,7 +166,7 @@
+@@ -167,7 +167,7 @@ impl InMemoryGateway {
              Ok(row)
                  if row.namespace_id == namespace_id
-                     && same_tenant(row.tenant_id, tenant_id)
+                     && same_tenant(row.tenant_id, who.tenant())
 -                    && row.node.is_file() =>
 +                    /* MUTANT */ =>
              {

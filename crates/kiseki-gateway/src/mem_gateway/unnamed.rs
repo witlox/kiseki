@@ -6,7 +6,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use kiseki_common::ids::{CompositionId, NamespaceId, OrgId};
+use kiseki_common::ids::{CompositionId, NamespaceId};
+use kiseki_common::rights::Requester;
 use kiseki_composition::composition::CompositionOps as _;
 use kiseki_composition::error::CompositionError;
 
@@ -39,12 +40,12 @@ impl InMemoryGateway {
     /// This node cannot tell yet, or the namespace is not the tenant's.
     pub async fn unnamed_objects(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         after: Option<CompositionId>,
         limit: usize,
     ) -> Result<Vec<UnnamedObject>, GatewayError> {
-        self.posix_namespace(tenant_id, namespace_id).await?;
+        self.posix_namespace(who, namespace_id).await?;
         // The rows first: what gets its name after that is not in them, and
         // what loses it has none.
         let store = Arc::clone(&self.compositions);
@@ -54,11 +55,11 @@ impl InMemoryGateway {
             .await
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
         let rows = rows.map_err(|e| composition_error(&e))?;
-        let named = self.list_files(tenant_id, namespace_id).await?;
+        let named = self.list_files(who, namespace_id).await?;
         let named: HashSet<_> = named.into_iter().map(|file| file.object).collect();
         let mut unnamed: Vec<_> = rows
             .into_iter()
-            .filter(|row| same_tenant(row.tenant_id, tenant_id) && row.node.is_file())
+            .filter(|row| same_tenant(row.tenant_id, who.tenant()) && row.node.is_file())
             .filter(|row| after.is_none_or(|after| row.id.0 > after.0))
             .filter(|row| !named.contains(&row.id))
             .map(|row| UnnamedObject {
@@ -82,19 +83,19 @@ impl InMemoryGateway {
     /// [`NAMED_AGAIN_MAX`].
     pub async fn name_unnamed(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         id: CompositionId,
         name: &str,
     ) -> Result<(CompositionId, bool), GatewayError> {
-        let size = self.unnamed_now(tenant_id, namespace_id, id).await?;
+        let size = self.unnamed_now(who, namespace_id, id).await?;
         if size > NAMED_AGAIN_MAX {
             return Err(GatewayError::InvalidArgument(format!(
                 "the object has {size} bytes; one of more than {NAMED_AGAIN_MAX} cannot be given a name yet"
             )));
         }
         let content = ReadRequest {
-            tenant_id,
+            who: who.clone(),
             namespace_id,
             composition_id: id,
             offset: 0,
@@ -104,7 +105,7 @@ impl InMemoryGateway {
         };
         let content = self.read(content).await?;
         let made = WriteRequest {
-            tenant_id,
+            who: who.clone(),
             namespace_id,
             data: content.data,
             name: Some(name.to_owned()),
@@ -120,7 +121,7 @@ impl InMemoryGateway {
             content_type: content.content_type,
         };
         let made = self.write(made).await?.composition_id;
-        let gone = self.delete_confirmed(tenant_id, namespace_id, id, true);
+        let gone = self.delete_confirmed(who.tenant(), namespace_id, id, true);
         let gone = match gone.await {
             // Somebody else removed it.
             Ok(()) | Err(GatewayError::NotFound(_)) => true,
@@ -138,12 +139,12 @@ impl InMemoryGateway {
     /// `NotFound`: there is no such object without a name.
     pub async fn remove_unnamed(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         id: CompositionId,
     ) -> Result<(), GatewayError> {
-        self.unnamed_now(tenant_id, namespace_id, id).await?;
-        self.delete_confirmed(tenant_id, namespace_id, id, true)
+        self.unnamed_now(who, namespace_id, id).await?;
+        self.delete_confirmed(who.tenant(), namespace_id, id, true)
             .await
     }
 
@@ -156,16 +157,16 @@ impl InMemoryGateway {
     /// between would look as if there were none.
     async fn unnamed_now(
         &self,
-        tenant_id: OrgId,
+        who: &Requester,
         namespace_id: NamespaceId,
         id: CompositionId,
     ) -> Result<u64, GatewayError> {
-        self.posix_namespace(tenant_id, namespace_id).await?;
+        self.posix_namespace(who, namespace_id).await?;
         self.writable(namespace_id)?;
         let size = match self.compositions.get(id) {
             Ok(row)
                 if row.namespace_id == namespace_id
-                    && same_tenant(row.tenant_id, tenant_id)
+                    && same_tenant(row.tenant_id, who.tenant())
                     && row.node.is_file() =>
             {
                 row.size

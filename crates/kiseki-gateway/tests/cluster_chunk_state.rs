@@ -17,6 +17,11 @@ mod nodes;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 
+#[path = "common/who.rs"]
+mod who;
+use kiseki_common::rights::Requester;
+use who::unidentified;
+
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::{AsyncChunkOps, ChunkError};
 use kiseki_chunk_cluster::ec::EcStrategy;
@@ -358,10 +363,10 @@ async fn fresh_chunk_write_emits_chunk_and_delta_proposal() {
     // Use a payload large enough to force the chunk path (not inline).
     let plaintext = vec![0xABu8; 4096];
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data: plaintext,
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -416,10 +421,10 @@ async fn a_duplicate_write_names_its_chunk_in_the_log() {
 
     // First write: creates chunk + cluster_chunk_state.
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data: plaintext.clone(),
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -436,10 +441,10 @@ async fn a_duplicate_write_names_its_chunk_in_the_log() {
 
     // Second write of the SAME bytes: dedup hit.
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data: plaintext,
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -485,10 +490,10 @@ async fn fresh_chunk_write_carries_configured_placement() {
     );
 
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data: vec![0xEEu8; 4096],
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -527,10 +532,10 @@ async fn placement_is_capped_at_target_copies_when_cluster_is_larger() {
     );
 
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data: vec![0xC1u8; 4096],
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -571,10 +576,10 @@ async fn single_node_gateway_emits_empty_placement() {
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
 
     gw.write(kiseki_gateway::WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data: vec![0x77u8; 4096],
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -614,7 +619,10 @@ async fn delete(log: &RecordingLog, gw: &InMemoryGateway, id: CompositionId) {
         };
         hydrate::apply_at(gw, delete, 2).await;
     };
-    let (deleted, ()) = tokio::join!(gw.delete(test_tenant(), test_namespace(), id), hydrator);
+    let (deleted, ()) = tokio::join!(
+        gw.delete(unidentified(test_tenant()), test_namespace(), id),
+        hydrator
+    );
     deleted.expect("delete");
 }
 
@@ -633,10 +641,10 @@ async fn composition_delete_emits_decrement_for_each_chunk() {
 
     let resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: vec![0xAAu8; 4096],
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -827,7 +835,7 @@ async fn a_write_looks_once_where_a_chunk_belongs() {
     one_place(&["again", "held"]);
 
     let upload = gw
-        .start_multipart_internal(test_tenant(), test_namespace(), "obj")
+        .start_multipart_internal(unidentified(test_tenant()), test_namespace(), "obj")
         .await;
     let upload = upload.expect("start");
     let part = gw.upload_part_internal(&upload, 1, &[8; 4096]).await;
@@ -854,10 +862,10 @@ async fn a_delete_leaves_the_bytes_to_each_node() {
 
     let resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: vec![0xAFu8; 4096],
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -913,10 +921,10 @@ async fn delete_on_follower_forwards_refcount_decrement_to_leader() {
 
     let resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: vec![0xC1u8; 4096],
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -975,10 +983,10 @@ async fn non_tombstone_decrement_does_not_fan_out() {
 
     let resp = gw
         .write(kiseki_gateway::WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: vec![0xB0u8; 4096],
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1015,7 +1023,7 @@ async fn multipart_complete_records_real_original_len_for_scrub() {
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
 
     let upload_id = gw
-        .start_multipart_internal(test_tenant(), test_namespace(), "obj")
+        .start_multipart_internal(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .expect("start multipart");
 
@@ -1118,6 +1126,9 @@ impl LogOps for ForwardToLeaderLog {
             shard_id: self.shard,
             leader_node_id: NodeId(self.leader),
         })
+    }
+    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
     }
     async fn increment_chunk_refcount(
         &self,
@@ -1260,10 +1271,10 @@ async fn write_to_remote_led_shard_forwards_to_leader() {
 
     let resp = gw
         .write(WriteRequest {
-            tenant_id: test_tenant(),
+            who: Requester::unidentified(test_tenant()),
             namespace_id: test_namespace(),
             data: vec![0xABu8; 4096],
-            name: None,
+            name: Some(uuid::Uuid::new_v4().to_string()),
             conditional: None,
             workflow_ref: None,
             idempotency_key: None,
@@ -1293,10 +1304,10 @@ async fn write_to_remote_led_shard_forwards_to_leader() {
 
 fn put(data: Vec<u8>) -> WriteRequest {
     WriteRequest {
-        tenant_id: test_tenant(),
+        who: Requester::unidentified(test_tenant()),
         namespace_id: test_namespace(),
         data,
-        name: None,
+        name: Some(uuid::Uuid::new_v4().to_string()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -1394,7 +1405,7 @@ async fn a_part_that_is_tried_again_gets_its_quorum() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     nodes.only(&[0]);
@@ -1417,7 +1428,7 @@ async fn an_upload_completes_only_if_its_parts_are_held() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
@@ -1450,7 +1461,7 @@ async fn a_completion_in_the_log_is_acknowledged_only_whole() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
@@ -1571,7 +1582,7 @@ async fn a_slow_completion_asks_again_before_it_is_acknowledged() {
         let log = Arc::new(RecordingLog::default());
         let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
         let upload = gw
-            .start_multipart(test_tenant(), test_namespace(), "obj")
+            .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
             .await
             .unwrap();
         gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
@@ -1591,7 +1602,7 @@ async fn a_slow_completion_tells_the_log_only_of_parts_that_are_held() {
     let log = Arc::new(RecordingLog::default());
     let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
     let upload = gw
-        .start_multipart(test_tenant(), test_namespace(), "obj")
+        .start_multipart(unidentified(test_tenant()), test_namespace(), "obj")
         .await
         .unwrap();
     gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();

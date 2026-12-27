@@ -1,0 +1,11 @@
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -920,7 +920,7 @@
+             For::Writer if by != self.who => &For::Others,
+             who => who,
+         };
+-        self.asked_by(by).flush_own(file, who).await
++        { let _ = by; self.flush_own(file, who).await } // MUTANT
+     }
+ 
+     async fn flush_own(

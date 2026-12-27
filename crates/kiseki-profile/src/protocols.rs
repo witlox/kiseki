@@ -210,10 +210,10 @@ impl Driver for S3Driver {
         let resp = self
             .inner
             .write(WriteRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 data: payload.to_vec(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -237,7 +237,7 @@ impl Driver for S3Driver {
         let resp = self
             .inner
             .read(ReadRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 composition_id: key.composition_id,
                 offset: 0,
@@ -281,10 +281,10 @@ impl Driver for Nfs3Driver {
         let resp = self
             .inner
             .write(WriteRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 data: payload.to_vec(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -308,7 +308,7 @@ impl Driver for Nfs3Driver {
         let resp = self
             .inner
             .read(ReadRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 composition_id: key.composition_id,
                 offset: 0,
@@ -352,10 +352,10 @@ impl Driver for Nfs4Driver {
         let resp = self
             .inner
             .write(WriteRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 data: payload.to_vec(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -379,7 +379,7 @@ impl Driver for Nfs4Driver {
         let resp = self
             .inner
             .read(ReadRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 composition_id: key.composition_id,
                 offset: 0,
@@ -685,10 +685,10 @@ impl Driver for PnfsDriver {
         let resp = self
             .writer
             .write(WriteRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 data: payload.to_vec(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -1015,10 +1015,10 @@ impl Driver for InProcessDriver {
         let resp = self
             .gateway
             .write(WriteRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 data: payload.to_vec(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -1042,7 +1042,7 @@ impl Driver for InProcessDriver {
         let resp = self
             .gateway
             .read(kiseki_gateway::ops::ReadRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 composition_id: key.composition_id,
                 offset: 0,
@@ -1338,10 +1338,10 @@ impl Driver for InProcessPersistentDriver {
         let resp = self
             .gateway
             .write(WriteRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 data: payload.to_vec(),
-                name: None,
+                name: Some(uuid::Uuid::new_v4().to_string()),
                 conditional: None,
                 workflow_ref: None,
                 idempotency_key: None,
@@ -1365,7 +1365,7 @@ impl Driver for InProcessPersistentDriver {
         let resp = self
             .gateway
             .read(kiseki_gateway::ops::ReadRequest {
-                tenant_id: self.tenant_id,
+                who: kiseki_common::rights::Requester::unidentified(self.tenant_id),
                 namespace_id: self.namespace_id,
                 composition_id: key.composition_id,
                 offset: 0,
